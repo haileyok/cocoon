@@ -135,6 +135,15 @@ The socket's parent directory must exist and be writable, and the reverse proxy 
 
 > **Note**: The bundled Docker Compose files set `COCOON_ADDR` to `:8080` and proxy and health-check over TCP. To use a socket there, override `COCOON_ADDR`, share a socket directory between the Cocoon and Caddy containers, point Caddy at `unix//path/to/socket`, and change the health check.
 
+#### Handle Domains
+
+By default, handles live under the hostname (`alice.your-domain.com`). To use a separate domain for handles:
+
+```bash
+# Comma-separated, each starting with a dot (default: .<hostname>)
+COCOON_HANDLE_DOMAINS=".example.social"
+```
+
 #### SMTP Email Settings
 ```bash
 COCOON_SMTP_USER="your-smtp-username"
