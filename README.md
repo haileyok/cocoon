@@ -144,6 +144,8 @@ By default, handles live under the hostname (`alice.your-domain.com`). To use a 
 COCOON_HANDLE_DOMAINS=".example.social"
 ```
 
+> **Note**: The bundled Caddyfiles cover the hostname and `*.<hostname>`. For another handle domain, add it to the site address (`*.example.social`) and point a wildcard DNS record for it at the server.
+
 #### SMTP Email Settings
 ```bash
 COCOON_SMTP_USER="your-smtp-username"
