@@ -212,6 +212,7 @@ func main() {
 
 	if err := app.Run(os.Args); err != nil {
 		fmt.Printf("Error: %v\n", err)
+		os.Exit(1)
 	}
 }
 
