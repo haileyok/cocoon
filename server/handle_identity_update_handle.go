@@ -50,6 +50,12 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 
 	ctx := context.WithValue(e.Request().Context(), "skip-cache", true)
 
+	handle, herr := s.normalizeAndValidateHandle(ctx, req.Handle, repo.Repo.Did)
+	if herr != nil {
+		return herr.respond(e)
+	}
+	req.Handle = handle
+
 	if strings.HasPrefix(repo.Repo.Did, "did:plc:") {
 		lastOp, lastCid, err := s.plcClient.GetLastOp(ctx, repo.Repo.Did)
 		if err != nil {

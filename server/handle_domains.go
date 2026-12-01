@@ -1,8 +1,12 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"strings"
+
+	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/labstack/echo/v4"
 )
 
 // handleDomainsFor normalizes the configured handle domains, defaulting to
@@ -37,4 +41,51 @@ func (s *Server) isServiceHandle(handle string) bool {
 		}
 	}
 	return false
+}
+
+type handleError struct {
+	code, message string
+}
+
+func (e *handleError) respond(c echo.Context) error {
+	return c.JSON(400, map[string]string{"error": e.code, "message": e.message})
+}
+
+// normalizeAndValidateHandle runs the reference PDS's handle checks. A handle
+// off the handle domains needs an existing did that it already resolves to.
+func (s *Server) normalizeAndValidateHandle(ctx context.Context, handle, did string) (string, *handleError) {
+	parsed, err := syntax.ParseHandle(strings.TrimSpace(handle))
+	if err != nil {
+		return "", &handleError{"InvalidHandle", "Invalid handle"}
+	}
+	normalized := parsed.Normalize()
+	if !normalized.AllowedTLD() {
+		return "", &handleError{"InvalidHandle", "Handle TLD is invalid or disallowed"}
+	}
+	h := normalized.String()
+
+	for _, d := range s.handleDomains() {
+		if !strings.HasSuffix(h, d) {
+			continue
+		}
+		name := strings.TrimSuffix(h, d)
+		switch {
+		case strings.Contains(name, "."):
+			return "", &handleError{"InvalidHandle", "Invalid characters in handle"}
+		case len(name) < 3:
+			return "", &handleError{"InvalidHandle", "Handle too short"}
+		case len(name) > 18:
+			return "", &handleError{"InvalidHandle", "Handle too long"}
+		}
+		return h, nil
+	}
+
+	if did == "" {
+		return "", &handleError{"UnsupportedDomain", "Not a supported handle domain"}
+	}
+	resolved, err := s.passport.ResolveHandle(ctx, h)
+	if err != nil || resolved != did {
+		return "", &handleError{"InvalidRequest", "External handle did not resolve to DID"}
+	}
+	return h, nil
 }

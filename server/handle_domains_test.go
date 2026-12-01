@@ -1,12 +1,15 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/haileyok/cocoon/identity"
 )
 
 func TestHandleDomainsFor(t *testing.T) {
@@ -96,5 +99,56 @@ func TestResolveHandleAnswersHandleDomainsLocally(t *testing.T) {
 	rec := resolve("nobody.example.social")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "HandleNotFound") {
 		t.Fatalf("unknown handle on a handle domain: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestNormalizeAndValidateHandle(t *testing.T) {
+	s := handleDomainsServer(t)
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDid("alice.custom.com", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"); err != nil {
+		t.Fatal(err)
+	}
+	s.passport = identity.NewPassport(nil, cache)
+	ctx := context.Background()
+
+	cases := []struct {
+		handle, did, want, code string
+	}{
+		{"Alice.Example.Social", "", "alice.example.social", ""},
+		{"al.example.social", "", "", "InvalidHandle"},
+		{"averyveryverylonghandle.example.social", "", "", "InvalidHandle"},
+		{"a.b.example.social", "", "", "InvalidHandle"},
+		{"alice.example.internal", "", "", "InvalidHandle"},
+		{"not a handle", "", "", "InvalidHandle"},
+		{"alice.custom.com", "", "", "UnsupportedDomain"},
+		{"alice.custom.com", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "alice.custom.com", ""},
+		{"alice.custom.com", "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", "", "InvalidRequest"},
+	}
+	for _, c := range cases {
+		got, herr := s.normalizeAndValidateHandle(ctx, c.handle, c.did)
+		code := ""
+		if herr != nil {
+			code = herr.code
+		}
+		if code != c.code || (c.code == "" && got != c.want) {
+			t.Errorf("%q (did %q): got %q, %q, want %q, %q", c.handle, c.did, got, code, c.want, c.code)
+		}
+	}
+}
+
+func TestCreateAccountRefusesHandlesOutsideTheDomains(t *testing.T) {
+	s := handleDomainsServer(t)
+	for handle, code := range map[string]string{
+		"bright-flint.pds.internal": "InvalidHandle",
+		"alice.custom.com":          "UnsupportedDomain",
+	} {
+		body, _ := json.Marshal(map[string]string{"handle": handle, "email": "a@test.invalid", "password": "correct-horse-battery-staple"})
+		c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.createAccount", string(body), nil)
+		if err := s.handleCreateAccount(c); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), code) {
+			t.Errorf("%s: got %d %s, want 400 %s", handle, rec.Code, rec.Body.String(), code)
+		}
 	}
 }
