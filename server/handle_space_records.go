@@ -37,17 +37,17 @@ func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey strin
 	}
 	rec, err := atdata.UnmarshalJSON(raw)
 	if err != nil {
-		return w, errInvalid("InvalidRecord", "Invalid record: %v", err)
+		return w, errInvalid("InvalidRequest", "Invalid record: %v", err)
 	}
 	switch t := rec["$type"].(type) {
 	case nil:
 		rec["$type"] = collection
 	case string:
 		if t != collection {
-			return w, errInvalid("InvalidRecord", "Invalid $type: expected %s, got %s", collection, t)
+			return w, errInvalid("InvalidRequest", "Invalid $type: expected %s, got %s", collection, t)
 		}
 	default:
-		return w, errInvalid("InvalidRecord", "Invalid $type")
+		return w, errInvalid("InvalidRequest", "Invalid $type")
 	}
 	if w.Rkey == "" {
 		w.Rkey = nextTID("")
@@ -57,17 +57,17 @@ func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey strin
 	}
 	if validate == nil || *validate {
 		if validate != nil && *validate {
-			return w, errInvalid("InvalidRecord", "Unknown lexicon type: %s", collection)
+			return w, errInvalid("InvalidRequest", "Unknown lexicon type: %s", collection)
 		}
 		w.Status = "unknown"
 	}
 	sr, err := space.SerializeRecord(collection, w.Rkey, rec)
 	if err != nil {
-		return w, errInvalid("InvalidRecord", "Invalid record: %v", err)
+		return w, errInvalid("InvalidRequest", "Invalid record: %v", err)
 	}
 	// A repo archive frames each record with at most this many bytes.
 	if len(sr.Bytes) > space.MaxRecordSize {
-		return w, errInvalid("InvalidRecord", "Record too large: %d bytes, max %d", len(sr.Bytes), space.MaxRecordSize)
+		return w, errInvalid("InvalidRequest", "Record too large: %d bytes, max %d", len(sr.Bytes), space.MaxRecordSize)
 	}
 	w.Record = &sr
 	for _, b := range atdata.ExtractBlobs(rec) {
