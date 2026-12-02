@@ -162,7 +162,7 @@ func SpaceModels() []any {
 		&SpaceNotifyRegistration{}, &SpaceNotificationRetry{},
 		&SpaceSyncerNotificationRetry{},
 		&RevokedSpaceCredential{}, &SpaceUsedJti{},
-		&SpacesMigration{}, &SpacesMigrationState{},
+		&SpacesMigration{}, &SpacesMigrationState{}, &ReservedKemKey{},
 	}
 }
 
@@ -185,4 +185,13 @@ type SpacesMigration struct {
 type SpacesMigrationState struct {
 	ID             uint `gorm:"primaryKey"`
 	PublishStartAt time.Time
+}
+
+// ReservedKemKey is a #atproto_kem key reserved with
+// com.atproto.server.reserveKemKey, for an account migrating in.
+type ReservedKemKey struct {
+	KeyDid     string  `gorm:"primaryKey"`
+	Did        *string `gorm:"index"`
+	PrivateKey []byte
+	CreatedAt  time.Time
 }

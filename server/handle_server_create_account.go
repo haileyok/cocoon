@@ -191,9 +191,28 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	}
 
 	// Every account gets a dedicated #atproto_kem key for space repo MACs. A
-	// new DID publishes it in its genesis op. The spaces migration publishes
-	// an account bringing its DID once the account is activated.
+	// new DID publishes it in its genesis op. An account bringing its DID uses
+	// the key it reserved, if any, and the spaces migration publishes it once
+	// the account is activated.
 	var kemKey *atcrypto.PrivateKeyP256
+	if signupDid != "" {
+		reserved, err := s.getReservedKemKey(ctx, signupDid)
+		if err != nil {
+			logger.Error("error looking up reserved kem key", "error", err)
+		}
+		if reserved != nil {
+			if kemKey, err = atcrypto.ParsePrivateBytesP256(reserved.PrivateKey); err != nil {
+				logger.Error("error parsing reserved kem key", "error", err)
+				kemKey = nil
+			} else {
+				defer func() {
+					if err := s.deleteReservedKemKey(ctx, reserved); err != nil {
+						logger.Error("error deleting reserved kem key", "error", err)
+					}
+				}()
+			}
+		}
+	}
 	kemDidKey := ""
 	if kemKey == nil {
 		if kemKey, kemDidKey, err = newKemKey(); err != nil {

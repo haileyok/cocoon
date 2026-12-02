@@ -376,6 +376,41 @@ func TestSpacesMigrationHealth(t *testing.T) {
 	}
 }
 
+func TestReserveKemKey(t *testing.T) {
+	t.Parallel()
+	s := newTestServer(t)
+	reserve := func(body string) string {
+		t.Helper()
+		c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveKemKey", body, nil)
+		if err := s.handleServerReserveKemKey(c); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("reserve: %v %d %s", err, rec.Code, rec.Body)
+		}
+		var out ServerReserveKemKeyResponse
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out.KemKey
+	}
+	did := "did:plc:movingin"
+	key := reserve(`{"did":"` + did + `"}`)
+	pub, err := atcrypto.ParsePublicDIDKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := pub.(*atcrypto.PublicKeyP256); !ok {
+		t.Fatalf("not a P-256 key: %s", key)
+	}
+	if again := reserve(`{"did":"` + did + `"}`); again != key {
+		t.Fatalf("reserved %s, then %s", key, again)
+	}
+	if other := reserve(`{}`); other == key || other == "" {
+		t.Fatalf("a reservation without a DID got %q", other)
+	}
+	for _, by := range []string{did, key} {
+		if got, err := s.getReservedKemKey(context.Background(), by); err != nil || got == nil || got.KeyDid != key {
+			t.Fatalf("by %s: %+v, %v", by, got, err)
+		}
+	}
+}
+
 func TestSpacesMigrationActivationCheck(t *testing.T) {
 	t.Parallel()
 	m := newMigrationEnv(t)
