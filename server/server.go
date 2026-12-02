@@ -437,7 +437,16 @@ func New(args *Args) (*Server, error) {
 		}
 		logger.Info("connected to PostgreSQL database")
 	default:
-		gdb, err = gorm.Open(sqlite.Open(args.DbName), &gorm.Config{})
+		// Every pooled connection waits for the write lock, and transactions
+		// take it up front, so concurrent writers queue instead of failing
+		// with "database is locked".
+		dsn := args.DbName
+		if strings.Contains(dsn, "?") {
+			dsn += "&"
+		} else {
+			dsn += "?"
+		}
+		gdb, err = gorm.Open(sqlite.Open(dsn+"_busy_timeout=10000&_txlock=immediate"), &gorm.Config{})
 		if err != nil {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
