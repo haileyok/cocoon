@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/space"
 )
@@ -116,20 +117,41 @@ func TestSubmitPlcOpChecksKemKey(t *testing.T) {
 	}
 	other, _ := atcrypto.GeneratePrivateKeyP256()
 	otherPub, _ := other.PublicKey()
-	for name, methods := range map[string]map[string]string{
-		"missing": {"atproto": required.VerificationMethods["atproto"]},
-		"other":   {"atproto": required.VerificationMethods["atproto"], "atproto_kem": otherPub.DIDKey()},
-	} {
+	signing := required.VerificationMethods["atproto"]
+	ours := required.VerificationMethods["atproto_kem"]
+	expectRefused := func(name string, methods map[string]string, msg string) {
+		t.Helper()
 		code, body := callSubmitPlcOp(t, s, acct, op(methods))
-		if code != http.StatusBadRequest {
-			t.Fatalf("%s kem key: got %d %s", name, code, body)
-		}
 		var res map[string]string
 		_ = json.Unmarshal([]byte(body), &res)
-		if res["message"] != "Incorrect KEM key" {
-			t.Fatalf("%s kem key: %s", name, body)
+		if code != http.StatusBadRequest || res["error"] != "IncorrectKemKey" || res["message"] != msg {
+			t.Fatalf("%s: got %d %s", name, code, body)
 		}
 	}
+	expectAccepted := func(name string, methods map[string]string) {
+		t.Helper()
+		if code, body := callSubmitPlcOp(t, s, acct, op(methods)); code != http.StatusOK {
+			t.Fatalf("%s: got %d %s", name, code, body)
+		}
+	}
+	setDoc := func(methods map[string]string) {
+		p.log = identity.DidAuditLog{{Did: acct.Did, Operation: identity.DidLogEntry{VerificationMethods: methods}}}
+	}
+
+	// Until the spaces migration is complete, an operation may omit the key,
+	// as tools that build their own operation do, unless the document lists
+	// ours now.
+	setDoc(map[string]string{"atproto": signing})
+	expectAccepted("missing, unpublished", map[string]string{"atproto": signing})
+	setDoc(map[string]string{"atproto": signing, "atproto_kem": ours})
+	expectRefused("missing, published", map[string]string{"atproto": signing}, "Operation would remove the KEM key")
+	expectRefused("other", map[string]string{"atproto": signing, "atproto_kem": otherPub.DIDKey()}, "Incorrect KEM key")
+
+	// Once complete, every key is published, so an operation must keep it.
+	s.config.SpacesMigration.State = spacesMigrationComplete
+	setDoc(map[string]string{"atproto": signing})
+	expectRefused("missing, complete", map[string]string{"atproto": signing}, "Operation would remove the KEM key")
+	expectRefused("other, complete", map[string]string{"atproto": signing, "atproto_kem": otherPub.DIDKey()}, "Incorrect KEM key")
 	if code, body := callSubmitPlcOp(t, s, acct, op(required.VerificationMethods)); code != http.StatusOK {
 		t.Fatalf("matching kem key: got %d %s", code, body)
 	}
