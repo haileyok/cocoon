@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -12,6 +13,8 @@ import (
 	"github.com/bluesky-social/indigo/events"
 	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/space"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -59,6 +62,9 @@ func (s *Server) handleAdminUpdateSubjectStatus(e echo.Context) error {
 
 	did, err := adminRepoSubjectDid(req.Subject)
 	if err != nil {
+		if isSpaceRecordSubject(req.Subject) {
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Space records cannot be taken down"})
+		}
 		return helpers.InputError(e, to.StringPtr("UnsupportedSubject"))
 	}
 
@@ -97,6 +103,9 @@ func (s *Server) handleAdminGetSubjectStatus(e echo.Context) error {
 	did := e.QueryParam("did")
 	if did == "" {
 		uri := e.QueryParam("uri")
+		if strings.HasPrefix(uri, space.SpaceURIPrefix) {
+			return s.spaceRecordSubjectStatus(e, uri)
+		}
 		if uri != "" {
 			return helpers.InputError(e, to.StringPtr("UnsupportedSubject"))
 		}
@@ -148,6 +157,33 @@ func adminRepoSubjectDid(subject any) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported subject")
 	}
+}
+
+// isSpaceRecordSubject reports whether a subject is a strongRef to a space
+// record. Space records have no takedown of their own: taking down the
+// account covers them.
+func isSpaceRecordSubject(subject any) bool {
+	sv, ok := subject.(map[string]any)
+	if !ok {
+		return false
+	}
+	uri, _ := sv["uri"].(string)
+	return strings.HasPrefix(uri, space.SpaceURIPrefix)
+}
+
+// spaceRecordSubjectStatus reports a space record as never taken down.
+func (s *Server) spaceRecordSubjectStatus(e echo.Context, uri string) error {
+	var rec models.SpaceRecord
+	if err := s.db.Raw(e.Request().Context(), "SELECT * FROM space_records WHERE uri = ? LIMIT 1", nil, uri).Scan(&rec).Error; err != nil {
+		return helpers.ServerError(e, nil)
+	}
+	if rec.Uri == "" {
+		return helpers.InputError(e, to.StringPtr("SubjectNotFound"))
+	}
+	return e.JSON(200, map[string]any{
+		"subject":  map[string]string{"$type": "com.atproto.repo.strongRef", "uri": rec.Uri, "cid": rec.Cid},
+		"takedown": &AdminStatusAttr{Applied: to.BoolPtr(false)},
+	})
 }
 
 func adminTakedownStatus(ref *string) *AdminStatusAttr {

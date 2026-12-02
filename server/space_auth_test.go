@@ -22,10 +22,6 @@ package server
 //     addRevokedSpaceCredentials; neither the clock nor the prune is
 //     injectable, and asserting on direct storage writes would test the
 //     assertion rather than the PDS.
-//   - 'refuses space records as takedown subjects' and 'reports a space record
-//     as not taken down': com.atproto.admin.* takes repo subjects only in
-//     Cocoon (any other subject is UnsupportedSubject), and space records have
-//     no admin takedown state to report.
 //   - 'lets an admin read any space repo, including a taken-down one': no admin
 //     credential reaches a space read in Cocoon (the reference's admin_token).
 //   - 'lets a taken-down account export its spaces' is ported with the
@@ -694,6 +690,25 @@ func TestSpaceAuthTakedowns(t *testing.T) {
 		// Nothing beyond export.
 		expectErr(t, josie.get("com.atproto.space.listRecords", params), 400, "RepoTakendown")
 		authExpectMsg(t, doWrite(josie, sp, writeOpts{text: "no"}), 401, "AccountTakedown", "taken down")
+	})
+
+	t.Run("refuses a space record as a takedown subject", func(t *testing.T) {
+		sp := createSpace(t, r.alice, spaceOpts{members: []*actor{r.dan}})
+		w := mustOK(t, doWrite(r.dan, sp, writeOpts{}))
+		r.pds1.s.config.AdminPassword = "admin-pass"
+		admin := map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:admin-pass"))}
+		subject := map[string]any{"$type": "com.atproto.repo.strongRef", "uri": w.str("uri"), "cid": w.str("cid")}
+
+		res := r.pds1.net.do(http.MethodPost, r.pds1.url, "com.atproto.admin.updateSubjectStatus", nil,
+			map[string]any{"subject": subject, "takedown": map[string]any{"applied": true}}, admin)
+		authExpectMsg(t, res, 400, "InvalidRequest", "Space records cannot be taken down")
+
+		// And reports one as not taken down.
+		got := mustOK(t, r.pds1.net.do(http.MethodGet, r.pds1.url, "com.atproto.admin.getSubjectStatus",
+			url.Values{"uri": {w.str("uri")}}, nil, admin))
+		if fmt.Sprint(got.body["subject"]) != fmt.Sprint(subject) || fmt.Sprint(got.body["takedown"]) != "map[applied:false]" {
+			t.Fatalf("getSubjectStatus: %s", got.raw)
+		}
 	})
 
 	t.Run("stops accepting permissioned writes from a taken-down account", func(t *testing.T) {
