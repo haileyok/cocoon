@@ -76,6 +76,10 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 		if !ok {
 			return helpers.InvalidTokenError(e)
 		}
+		// Nor is a space token sent as a bearer token.
+		if typ, _ := token.Header["typ"].(string); space.IsTokenTyp(typ) {
+			return helpers.InvalidTokenError(e)
+		}
 
 		var did string
 		var repo *models.RepoActor

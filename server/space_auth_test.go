@@ -265,9 +265,7 @@ func TestSpaceAuthCredentials(t *testing.T) {
 
 		cred := credentialFor(t, r.carol, r.pds1, sp)
 		res := r.pds1.get("com.atproto.space.getLatestCommit", map[string]string{"space": sp, "repo": r.alice.did}, map[string]string{"Authorization": "Bearer " + cred.credential})
-		if res.status < 400 {
-			t.Fatalf("accepted a credential as a bearer token: %s", res.raw)
-		}
+		expectErr(t, res, 400, "InvalidToken")
 		mustOK(t, cred.get(t, r.pds1, "com.atproto.space.getLatestCommit", map[string]string{"space": sp, "repo": r.alice.did}))
 	})
 
