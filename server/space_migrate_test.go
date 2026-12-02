@@ -498,3 +498,48 @@ func TestSpaceMigrateSimplespaceWithoutConfigs(t *testing.T) {
 	}
 }
 
+// Space URIs stored by the alphas (at://{authority}/space/...) are rewritten
+// to at:space/{authority}/..., in plain columns and inside notice JSON, and
+// a second run changes nothing.
+func TestSpaceMigrateRewritesAlphaURIs(t *testing.T) {
+	gdb := openLegacySpaceDB(t)
+	if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	old := "at://did:plc:alice/space/com.example.group/default"
+	want := "at:space/did:plc:alice/com.example.group/default"
+	rec := old + "/did:plc:bob/com.example.post/3k"
+	rows := []any{
+		&models.Space{Did: "did:plc:alice", Uri: old, Authority: "did:plc:alice", Type: "com.example.group", CreatedAt: "now"},
+		&models.SpaceRecord{Uri: rec, Did: "did:plc:bob", Space: old, Collection: "com.example.post", Rkey: "3k", Cid: "bafy", Value: []byte{1}, RepoRev: "1", IndexedAt: "now"},
+		&models.SpaceRecordOplog{Did: "did:plc:bob", Space: old, Rev: "1", Idx: 0, Action: "create", Uri: rec, Collection: "com.example.post", Rkey: "3k"},
+		&models.SpaceSyncerNotificationRetry{Space: old, Endpoint: "https://syncer.example", Token: "t", NoticeJson: `{"space":"` + old + `"}`, Attempts: 1, RetryAt: 1, ExpiresAt: 2},
+	}
+	for _, r := range rows {
+		if err := gdb.Create(r).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+	}
+
+	var sp models.Space
+	if err := gdb.First(&sp).Error; err != nil || sp.Uri != want {
+		t.Fatalf("space uri = %q, %v", sp.Uri, err)
+	}
+	var r models.SpaceRecord
+	if err := gdb.First(&r).Error; err != nil || r.Space != want || r.Uri != want+"/did:plc:bob/com.example.post/3k" {
+		t.Fatalf("record = %q in %q, %v", r.Uri, r.Space, err)
+	}
+	var op models.SpaceRecordOplog
+	if err := gdb.First(&op).Error; err != nil || op.Space != want || op.Uri != r.Uri {
+		t.Fatalf("oplog = %q in %q, %v", op.Uri, op.Space, err)
+	}
+	var n models.SpaceSyncerNotificationRetry
+	if err := gdb.First(&n).Error; err != nil || n.Space != want || n.NoticeJson != `{"space":"`+want+`"}` {
+		t.Fatalf("notice = %q in %q, %v", n.NoticeJson, n.Space, err)
+	}
+}
