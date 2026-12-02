@@ -26,11 +26,12 @@ package server
 //     as not taken down': com.atproto.admin.* takes repo subjects only in
 //     Cocoon (any other subject is UnsupportedSubject), and space records have
 //     no admin takedown state to report.
-//   - 'lets an admin read any space repo, including a taken-down one' and
-//     'lets a taken-down account export its spaces': neither applies — no admin
-//     credential reaches a space read in Cocoon (the reference's admin_token),
-//     and com.atproto.server.createSession has no allowTakendown, so a
-//     taken-down account cannot obtain the session those cases use.
+//   - 'lets an admin read any space repo, including a taken-down one': no admin
+//     credential reaches a space read in Cocoon (the reference's admin_token).
+//   - 'lets a taken-down account export its spaces' is ported with the
+//     account's ordinary session, since com.atproto.server.createSession has
+//     no allowTakendown. Reads beyond export answer RepoTakendown, where the
+//     reference refuses the takendown session itself with InvalidToken.
 
 import (
 	"context"
@@ -669,6 +670,30 @@ func TestSpaceAuthTakedowns(t *testing.T) {
 		if len(mustOK(t, readOps()).list("ops")) != 1 {
 			t.Fatal("expected one op after the takedown lifted")
 		}
+	})
+
+	t.Run("lets a taken-down account export its spaces", func(t *testing.T) {
+		josie := r.pds1.createActor("josie")
+		sp := createSpace(t, josie, spaceOpts{})
+		blob, blobCid := spaceBlobsUpload(t, josie, []byte{4, 5, 6})
+		mustOK(t, doWrite(josie, sp, writeOpts{record: spaceBlobsRecord("hi", blob)}))
+
+		takedown(t, josie, true)
+		defer takedown(t, josie, false)
+		params := map[string]string{"space": sp, "repo": josie.did}
+		if got := mustOK(t, josie.get("com.atproto.space.listSpaces", nil)).list("spaces"); len(got) != 1 || got[0]["space"] != sp {
+			t.Fatalf("listSpaces: %+v", got)
+		}
+		mustOK(t, josie.get("com.atproto.space.exportSpaceMeta", map[string]string{"space": sp}))
+		mustOK(t, josie.get("com.atproto.space.getRepo", params))
+		if cids := mustOK(t, josie.get("com.atproto.space.listBlobs", params)).body["cids"]; fmt.Sprint(cids) != "["+blobCid+"]" {
+			t.Fatalf("listBlobs: %v", cids)
+		}
+		mustOK(t, josie.get("com.atproto.space.getBlob", map[string]string{"space": sp, "repo": josie.did, "cid": blobCid}))
+
+		// Nothing beyond export.
+		expectErr(t, josie.get("com.atproto.space.listRecords", params), 400, "RepoTakendown")
+		authExpectMsg(t, doWrite(josie, sp, writeOpts{text: "no"}), 401, "AccountTakedown", "taken down")
 	})
 
 	t.Run("stops accepting permissioned writes from a taken-down account", func(t *testing.T) {

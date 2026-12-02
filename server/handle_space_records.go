@@ -394,7 +394,7 @@ func (s *Server) assertRepoAvailability(e echo.Context, did string, isSelf bool)
 	}
 	if takenDown, err := s.isTakenDown(did); err != nil {
 		return nil, err
-	} else if takenDown {
+	} else if takenDown && !(isSelf && exportSelf(e)) {
 		return nil, errInvalid("RepoTakendown", "Repo has been takendown: %s", did)
 	}
 	if repo.Repo.Deactivated && !isSelf {
@@ -407,6 +407,20 @@ type spaceReadParams struct {
 	auth *spaceAuth
 	ref  space.Ref
 	repo string
+}
+
+// exportSelf marks a request from a space export method (getRepo, listBlobs,
+// getBlob): a taken-down account may still export its own space data, but
+// read nothing else.
+func exportSelf(e echo.Context) bool {
+	ok, _ := e.Get("spaceExport").(bool)
+	return ok
+}
+
+// spaceExportAuth is spaceReadAuth for the export methods.
+func (s *Server) spaceExportAuth(e echo.Context) (*spaceReadParams, error) {
+	e.Set("spaceExport", true)
+	return s.spaceReadAuth(e)
 }
 
 // spaceReadAuth authenticates a space read (an account session or a space

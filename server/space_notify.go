@@ -533,7 +533,7 @@ func (s *Server) handleSpaceListWriters(e echo.Context) error {
 }
 
 func (s *Server) handleSpaceGetRepo(e echo.Context) error {
-	p, err := s.spaceReadAuth(e)
+	p, err := s.spaceExportAuth(e)
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
