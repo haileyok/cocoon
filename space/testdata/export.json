@@ -1,17 +1,17 @@
 {
   "generatedBy": "gen-vectors.mjs: @atproto/space writeRepoStar at 0.0.0-spaces-alpha-20261112204144",
   "did": "did:plc:vlpdsspacesrefexport2345",
-  "space": "at://did:plc:vlpdsspacesrefexport2345/space/com.example.group/refexport",
+  "space": "at:space/did:plc:vlpdsspacesrefexport2345/com.example.group/refexport",
   "rev": "3mvzvh4fs222b",
   "data": "aa6651ce0b290b81f8a02dc934f7144157d20e95e09c99ca43258a97d02bf62c",
   "kemPrivateKey": "2b7e151628aed2a6abf7158809cf4f3c762e7160f38b4da56a784d9045190cfe",
-  "keyShare": "did:key:zDnaeuL3Ujo4L2uuxMtKh1JKhYap6nnkUt9uJvNV9dQ6Fz8FJ",
-  "sharedSecret": "b1a7a32f6855c6521b90b3d7794ae491cd31282e58445ee81906900dfbd6ab04",
-  "acceptSignature": "mac=(\"atproto-space-commit\";sf);keyid=\"did:key:zDnaeuL3Ujo4L2uuxMtKh1JKhYap6nnkUt9uJvNV9dQ6Fz8FJ\";tag=\"atproto-space-commit\"",
+  "keyShare": "did:key:zDnaeZ55bLdYeuS9YDHMvXfZrdqpaWG2Wjdvodsr21MMvTceA",
+  "sharedSecret": "ba8c24903e78abcedaae3a376b090d9cd25b4a2b9a53637b2f0bb8e2bfc2c73d",
+  "acceptSignature": "mac=(\"atproto-space-commit\";sf);keyid=\"did:key:zDnaeZ55bLdYeuS9YDHMvXfZrdqpaWG2Wjdvodsr21MMvTceA\";tag=\"atproto-space-commit\"",
   "headers": {
-    "atproto-space-commit": "ver=1, repo=\"did:plc:vlpdsspacesrefexport2345\", space=\"at://did:plc:vlpdsspacesrefexport2345/space/com.example.group/refexport\", rev=\"3mvzvh4fs222b\", data=:qmZRzgspC4H4oC3JNPcUQVfSDpXgnJnKQyWKl9Ar9iw=:",
-    "signature-input": "mac=(\"atproto-space-commit\";sf);keyid=\"did:key:zDnaeuL3Ujo4L2uuxMtKh1JKhYap6nnkUt9uJvNV9dQ6Fz8FJ\";tag=\"atproto-space-commit\"",
-    "signature": "mac=:ir/C+AmZopnJ2L5FEQn47ssf8byjDdS0510h2SnQka8=:"
+    "atproto-space-commit": "ver=1, repo=\"did:plc:vlpdsspacesrefexport2345\", space=\"at:space/did:plc:vlpdsspacesrefexport2345/com.example.group/refexport\", rev=\"3mvzvh4fs222b\", data=:qmZRzgspC4H4oC3JNPcUQVfSDpXgnJnKQyWKl9Ar9iw=:",
+    "signature-input": "mac=(\"atproto-space-commit\";sf);keyid=\"did:key:zDnaeZ55bLdYeuS9YDHMvXfZrdqpaWG2Wjdvodsr21MMvTceA\";tag=\"atproto-space-commit\"",
+    "signature": "mac=:IB5zHGil5cRPJigBuvx+vKHSRAL/nXCmhm0UdZ4kQjI=:"
   },
   "records": [
     {

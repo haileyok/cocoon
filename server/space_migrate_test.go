@@ -124,7 +124,7 @@ func openLegacySpaceDB(t *testing.T) *gorm.DB {
 	if err := gdb.AutoMigrate(&legacySpaceRepo{}, &legacySpaceRecord{}, &legacySpaceWriter{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := gdb.Create(&legacySpaceRecord{Space: "at://did:plc:old/space/x/y", Author: "did:plc:old", Collection: "c", Rkey: "r", CID: "bafyold"}).Error; err != nil {
+	if err := gdb.Create(&legacySpaceRecord{Space: "at:space/did:plc:old/x/y", Author: "did:plc:old", Collection: "c", Rkey: "r", CID: "bafyold"}).Error; err != nil {
 		t.Fatal(err)
 	}
 	return gdb
@@ -157,7 +157,7 @@ func TestSpaceMigrateAfterFailedPlainMigration(t *testing.T) {
 			t.Fatalf("table for %T was not created", model)
 		}
 	}
-	rec := models.SpaceRecord{Uri: "at://x", Did: "did:plc:a", Space: "at://did:plc:a/space/t/s", Collection: "c", Rkey: "r", Cid: "bafy", Value: []byte{1}, RepoRev: "1", IndexedAt: "now"}
+	rec := models.SpaceRecord{Uri: "at://x", Did: "did:plc:a", Space: "at:space/did:plc:a/t/s", Collection: "c", Rkey: "r", Cid: "bafy", Value: []byte{1}, RepoRev: "1", IndexedAt: "now"}
 	if err := gdb.Create(&rec).Error; err != nil {
 		t.Fatalf("space_records unusable: %v", err)
 	}
@@ -222,7 +222,7 @@ func TestSpaceMigrateMovesLegacyTablesAside(t *testing.T) {
 	if err := gdb.Create(&models.SpaceUsedJti{Namespace: "delegation:did:plc:a", Jti: "j", ExpiresAt: 1}).Error; err != nil {
 		t.Fatalf("space_used_jtis unusable: %v", err)
 	}
-	rec := models.SpaceRecord{Uri: "at://x", Did: "did:plc:a", Space: "at://did:plc:a/space/t/s", Collection: "c", Rkey: "r", Cid: "bafy", Value: []byte{1}, RepoRev: "1", IndexedAt: "now"}
+	rec := models.SpaceRecord{Uri: "at://x", Did: "did:plc:a", Space: "at:space/did:plc:a/t/s", Collection: "c", Rkey: "r", Cid: "bafy", Value: []byte{1}, RepoRev: "1", IndexedAt: "now"}
 	if err := gdb.Create(&rec).Error; err != nil {
 		t.Fatalf("space_records unusable: %v", err)
 	}
@@ -256,8 +256,8 @@ func openSimplespaceDB(t *testing.T) *simplespaceFixtures {
 	for _, stmt := range []string{
 		`CREATE TABLE space_credential_recipients (did text NOT NULL, space text NOT NULL, service_did text NOT NULL, service_endpoint text NOT NULL, expires_at text NOT NULL, PRIMARY KEY (did, space, service_did))`,
 		`CREATE TABLE space_deleted_notification_retries (space text NOT NULL, service text NOT NULL, attempts integer NOT NULL, retry_at integer NOT NULL, expires_at integer NOT NULL, PRIMARY KEY (space, service))`,
-		`INSERT INTO space_credential_recipients VALUES ('did:plc:authority', 'at://did:plc:authority/space/x/managed-read', 'did:plc:syncer', 'https://syncer.example', '2026-10-23T00:00:00.000Z')`,
-		`INSERT INTO space_deleted_notification_retries VALUES ('at://did:plc:authority/space/x/managed-read', 'did:plc:syncer', 1, 1, 2)`,
+		`INSERT INTO space_credential_recipients VALUES ('did:plc:authority', 'at:space/did:plc:authority/x/managed-read', 'did:plc:syncer', 'https://syncer.example', '2026-10-23T00:00:00.000Z')`,
+		`INSERT INTO space_deleted_notification_retries VALUES ('at:space/did:plc:authority/x/managed-read', 'did:plc:syncer', 1, 1, 2)`,
 	} {
 		if err := gdb.Exec(stmt).Error; err != nil {
 			t.Fatalf("setup %q: %v", stmt, err)
@@ -269,7 +269,7 @@ func openSimplespaceDB(t *testing.T) *simplespaceFixtures {
 		appWrite  = "did:plc:writeapp#atproto_space"
 	)
 	spaceOf := func(skey string) string {
-		return "at://" + authority + "/space/com.example.group/" + skey
+		return "at:space/" + authority + "/com.example.group/" + skey
 	}
 	configs := []legacySimplespaceConfig{
 		// A managing app on the read side.
@@ -306,7 +306,7 @@ func openSimplespaceDB(t *testing.T) *simplespaceFixtures {
 }
 
 func (f *simplespaceFixtures) space(skey string) string {
-	return "at://did:plc:authority/space/com.example.group/" + skey
+	return "at:space/did:plc:authority/com.example.group/" + skey
 }
 
 // storedPolicies reads the migrated policies.
@@ -482,7 +482,7 @@ func TestSpaceMigrateSimplespaceWithoutConfigs(t *testing.T) {
 	if err := gdb.AutoMigrate(&legacySimplespaceMember{}); err != nil {
 		t.Fatal(err)
 	}
-	spaceURI := "at://did:plc:authority/space/com.example.group/no-config"
+	spaceURI := "at:space/did:plc:authority/com.example.group/no-config"
 	if err := gdb.Create(&legacySimplespaceMember{Did: "did:plc:authority", Space: spaceURI, MemberDid: "did:plc:one", Read: true, Write: true}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -497,3 +497,4 @@ func TestSpaceMigrateSimplespaceWithoutConfigs(t *testing.T) {
 		t.Fatalf("member row did not survive the rename: n=%d err=%v", n, err)
 	}
 }
+

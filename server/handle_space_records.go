@@ -699,7 +699,7 @@ func (s *Server) handleSpaceListSpaces(e echo.Context) error {
 	return writeSpaceResult(e, body, err)
 }
 
-// validAtURI is a loose check of an at:// URI used as a cursor.
+// validAtURI is a loose check of an AT URI used as a cursor, at:// or at:space/.
 func validAtURI(s string) bool {
-	return strings.HasPrefix(s, "at://") && !strings.ContainsAny(s, " \t\r\n")
+	return (strings.HasPrefix(s, "at://") || strings.HasPrefix(s, space.SpaceURIPrefix)) && !strings.ContainsAny(s, " \t\r\n")
 }

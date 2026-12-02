@@ -100,7 +100,7 @@ func newNotifNet(t *testing.T) *notifNet {
 		return status, body
 	}
 	n.host = n.net.newMockService("atproto_pds", n.defaultRespond)
-	n.spaceURI = "at://" + n.host.did + "/space/" + testSpaceType + "/notifications"
+	n.spaceURI = "at:space/" + n.host.did + "/" + testSpaceType + "/notifications"
 	return n
 }
 
@@ -1004,7 +1004,7 @@ func TestSpaceNotificationsSyncerNotices(t *testing.T) {
 
 	t.Run("drops retries once the authority account is gone", func(t *testing.T) {
 		reset(t)
-		gone := "at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/space/" + testSpaceType + "/gone"
+		gone := "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/" + testSpaceType + "/gone"
 		notice, err := json.Marshal(map[string]any{"$type": typeSpaceDeleted})
 		if err != nil {
 			t.Fatal(err)

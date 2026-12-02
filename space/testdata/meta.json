@@ -1,6 +1,6 @@
 {
   "generatedBy": "gen-vectors.mjs: @atproto/space writeSpaceMetaStar at 0.0.0-spaces-alpha-20261112204144",
-  "space": "at://did:plc:vlpdsspacesrefexport2345/space/com.example.group/refmeta",
+  "space": "at:space/did:plc:vlpdsspacesrefexport2345/com.example.group/refmeta",
   "policy": {
     "$type": "com.atproto.memberspace.policy",
     "publicRead": false,
