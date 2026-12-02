@@ -26,7 +26,7 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 	}
 	parsed, err := space.ParseSpaceToken(space.TokenClientAttestation, attestation)
 	if err != nil {
-		return "", invalid("Invalid client attestation: %v", err)
+		return "", invalid("Malformed client attestation: %v", err)
 	}
 	clientID := parsed.Payload.Iss
 
