@@ -375,3 +375,35 @@ func TestSpacesMigrationHealth(t *testing.T) {
 		t.Fatal("summary reported once complete")
 	}
 }
+
+func TestSpacesMigrationActivationCheck(t *testing.T) {
+	t.Parallel()
+	m := newMigrationEnv(t)
+	acct := m.s.createTestAccount(t, "check.pds.test")
+	required := m.s.requiredCreds(t, acct)
+	repo := mustRepoActor(t, m.s, acct.Did)
+	serve := func(withKem bool) {
+		methods := map[string]string{"atproto": required.VerificationMethods["atproto"]}
+		if withKem {
+			methods["atproto_kem"] = required.VerificationMethods["atproto_kem"]
+		}
+		m.p.log = identity.DidAuditLog{{Did: acct.Did, Operation: identity.DidLogEntry{
+			RotationKeys: required.RotationKeys, VerificationMethods: methods,
+			AlsoKnownAs: required.AlsoKnownAs, Services: map[string]identity.OperationService(required.Services),
+		}}}
+	}
+
+	// Until the migration is complete, a key may not be published yet.
+	serve(false)
+	if !m.s.validAccountDID(m.ctx, repo) {
+		t.Fatal("refused a document without the key before the migration is complete")
+	}
+	m.s.config.SpacesMigration.State = spacesMigrationComplete
+	if m.s.validAccountDID(m.ctx, repo) {
+		t.Fatal("accepted a document without the key once complete")
+	}
+	serve(true)
+	if !m.s.validAccountDID(m.ctx, repo) {
+		t.Fatal("refused a document with the key")
+	}
+}
