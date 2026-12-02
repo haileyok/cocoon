@@ -1504,6 +1504,49 @@ func TestSpaceNotificationsRegistration(t *testing.T) {
 		}
 	})
 
+	for _, status := range []string{"deactivated", "takendown"} {
+		t.Run("notifies no one while the authority is "+status+", then prompts a lapsed registration on the first update after", func(t *testing.T) {
+			spaceURI := newSpace(t)
+			subscribe(t, spaceURI, "active-token")
+			subscribe(t, spaceURI, "lapsed-token")
+			setStatus := func(on bool) {
+				t.Helper()
+				if status == "takendown" {
+					takedown(t, alice, on)
+					return
+				}
+				if err := pds.s.db.Exec(context.Background(),
+					"UPDATE repos SET deactivated = ? WHERE did = ?", nil, on, alice.did).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			setStatus(true)
+			if err := pds.s.db.Exec(context.Background(),
+				"UPDATE space_notify_registrations SET expires_at = ? WHERE space = ? AND token = ?",
+				nil, isoTime(time.Now().Add(-time.Minute)), spaceURI, "lapsed-token").Error; err != nil {
+				t.Fatal(err)
+			}
+			writeAndForward(t, spaceURI)
+			if got := syncer.callsTo(lxmNotifySpaceUpdate); len(got) != 0 {
+				t.Fatalf("notified while the authority is %s: %+v", status, got)
+			}
+			setStatus(false)
+
+			writeAndForward(t, spaceURI)
+			byToken := map[string]string{}
+			for _, c := range syncer.callsTo(lxmNotifySpaceUpdate) {
+				tok, _ := c.body["token"].(string)
+				u, _ := c.body["update"].(map[string]any)
+				typ, _ := u["$type"].(string)
+				byToken[tok] += typ + " "
+			}
+			if byToken["active-token"] != typeRepoWrite+" " || byToken["lapsed-token"] != typeRegistrationExpired+" " {
+				t.Fatalf("after reinstatement: %+v", byToken)
+			}
+		})
+	}
+
 	t.Run("keeps a registration through a suspended authority", func(t *testing.T) {
 		// A taken-down or deactivated authority cannot authorize, but neither is
 		// a refusal of access, so the registration stays.
