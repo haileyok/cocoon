@@ -47,6 +47,10 @@ func (s *Server) handleServerActivateAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
+	if err := s.unparkSpacesMigration(ctx, urepo.Repo.Did); err != nil {
+		logger.Error("error unparking spaces migration", "error", err)
+	}
+
 	s.evtman.AddEvent(context.TODO(), &events.XRPCStreamEvent{
 		RepoAccount: &atproto.SyncSubscribeRepos_Account{
 			Active: true,

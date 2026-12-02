@@ -115,6 +115,8 @@ type Server struct {
 	spaceHTTP     *http.Client
 	spaceHTTPOnce sync.Once
 
+	spacesMigration *spacesMigrationPublisher
+
 	// Responses from other services are forwarded with this client. It is never
 	// nil in production: the proxy paths must not fall back to
 	// http.DefaultClient, which has no response-header timeout.
@@ -182,6 +184,10 @@ type Args struct {
 	// AgentsPerHour bounds how many agents one principal creates an hour
 	// (default 120).
 	AgentsPerHour int
+
+	// SpacesMigration paces publishing the #atproto_kem keys of accounts
+	// created before they existed.
+	SpacesMigration SpacesMigrationConfig
 }
 
 type config struct {
@@ -201,6 +207,7 @@ type config struct {
 	FallbackProxy     string
 	AgentPrincipals   []string
 	AgentsPerHour     int
+	SpacesMigration   SpacesMigrationConfig
 }
 
 type CustomValidator struct {
@@ -331,6 +338,14 @@ func New(args *Args) (*Server, error) {
 
 	if args.Addr == "" {
 		return nil, fmt.Errorf("addr must be set")
+	}
+
+	switch args.SpacesMigration.State {
+	case "":
+		args.SpacesMigration.State = spacesMigrationEnabled
+	case spacesMigrationEnabled, "disabled", spacesMigrationComplete:
+	default:
+		return nil, fmt.Errorf("spaces migration must be enabled, disabled or complete, not %q", args.SpacesMigration.State)
 	}
 
 	if args.DbName == "" {
@@ -531,6 +546,7 @@ func New(args *Args) (*Server, error) {
 			RequireInvite:     args.RequireInvite,
 			AgentPrincipals:   args.AgentPrincipals,
 			AgentsPerHour:     args.AgentsPerHour,
+			SpacesMigration:   args.SpacesMigration,
 			SmtpName:          args.SmtpName,
 			SmtpEmail:         args.SmtpEmail,
 			SessionCookieKey:  args.SessionCookieKey,
@@ -566,6 +582,7 @@ func New(args *Args) (*Server, error) {
 				Hostname: args.Hostname,
 			},
 		}),
+		spacesMigration: newSpacesMigrationPublisher(args.SpacesMigration),
 	}
 
 	s.loadTemplates()
@@ -787,7 +804,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	go s.backupRoutine()
 	s.startSpaceWorkers()
-	go s.kemKeyBackfillRoutine(ctx)
+	go s.spacesMigrationRoutine(ctx)
 	go s.oauthTokenCleanupRoutine(ctx)
 
 	go func() {

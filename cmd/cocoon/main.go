@@ -103,6 +103,24 @@ func main() {
 				Value:   120,
 			},
 			&cli.StringFlag{
+				Name:    "spaces-migration",
+				Usage:   "publishing of existing accounts' #atproto_kem keys: enabled, disabled or complete",
+				EnvVars: []string{"COCOON_SPACES_MIGRATION"},
+				Value:   "enabled",
+			},
+			&cli.DurationFlag{
+				Name:    "spaces-migration-publish-interval",
+				Usage:   "pause between two accounts' #atproto_kem key publishes",
+				EnvVars: []string{"COCOON_SPACES_MIGRATION_PUBLISH_INTERVAL"},
+				Value:   4500 * time.Millisecond,
+			},
+			&cli.DurationFlag{
+				Name:    "spaces-migration-jitter-window",
+				Usage:   "window the first #atproto_kem key publish starts at random within",
+				EnvVars: []string{"COCOON_SPACES_MIGRATION_JITTER_WINDOW"},
+				Value:   24 * time.Hour,
+			},
+			&cli.StringFlag{
 				Name:    "smtp-user",
 				EnvVars: []string{"COCOON_SMTP_USER"},
 			},
@@ -286,6 +304,11 @@ var runServe = &cli.Command{
 			PlcURL:            cmd.String("plc-url"),
 			YubicoClientID:    cmd.String("yubico-client-id"),
 			YubicoAPIKey:      cmd.String("yubico-api-key"),
+			SpacesMigration: server.SpacesMigrationConfig{
+				State:           cmd.String("spaces-migration"),
+				PublishInterval: cmd.Duration("spaces-migration-publish-interval"),
+				JitterWindow:    cmd.Duration("spaces-migration-jitter-window"),
+			},
 		})
 		if err != nil {
 			fmt.Printf("error creating cocoon: %v", err)
