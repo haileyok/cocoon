@@ -136,6 +136,17 @@ func TestNormalizeAndValidateHandle(t *testing.T) {
 	}
 }
 
+func TestNormalizeAndValidateHandleRefusesTheHostname(t *testing.T) {
+	s := handleDomainsServer(t)
+	s.config.Hostname = "pds.example.social"
+	if _, herr := s.normalizeAndValidateHandle(context.Background(), "PDS.example.social", ""); herr == nil || herr.code != "InvalidHandle" {
+		t.Fatalf("the PDS hostname was accepted as a handle: %v", herr)
+	}
+	if got, herr := s.normalizeAndValidateHandle(context.Background(), "alice.example.social", ""); herr != nil || got != "alice.example.social" {
+		t.Fatalf("a handle beside the hostname was refused: %q %v", got, herr)
+	}
+}
+
 func TestCreateAccountRefusesHandlesOutsideTheDomains(t *testing.T) {
 	s := handleDomainsServer(t)
 	for handle, code := range map[string]string{

@@ -63,6 +63,10 @@ func (s *Server) normalizeAndValidateHandle(ctx context.Context, handle, did str
 		return "", &handleError{"InvalidHandle", "Handle TLD is invalid or disallowed"}
 	}
 	h := normalized.String()
+	if h == strings.ToLower(s.config.Hostname) {
+		// The hostname can sit under a handle domain, but it names the PDS.
+		return "", &handleError{"InvalidHandle", "Reserved handle"}
+	}
 
 	for _, d := range s.handleDomains() {
 		if !strings.HasSuffix(h, d) {

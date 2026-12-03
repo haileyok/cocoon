@@ -146,6 +146,8 @@ COCOON_HANDLE_DOMAINS=".example.social"
 
 > **Note**: The bundled Caddyfiles cover the hostname and `*.<hostname>`. For another handle domain, add it to the site address (`*.example.social`) and point a wildcard DNS record for it at the server.
 
+> **Note**: Handles are verified over HTTPS at `https://<handle>/.well-known/atproto-did`, so each handle domain needs a wildcard DNS record pointing at the server, including the default `*.<hostname>`. The bundled Docker Compose files don't pass `COCOON_HANDLE_DOMAINS` through; add it to the `cocoon` service's `environment` when you set it.
+
 #### SMTP Email Settings
 ```bash
 COCOON_SMTP_USER="your-smtp-username"

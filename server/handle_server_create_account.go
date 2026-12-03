@@ -116,7 +116,8 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		}
 	}
 
-	handle, herr := s.normalizeAndValidateHandle(ctx, request.Handle, signupDid)
+	// An external handle has to resolve to the DID now, not per a cached answer.
+	handle, herr := s.normalizeAndValidateHandle(context.WithValue(ctx, "skip-cache", true), request.Handle, signupDid)
 	if herr != nil {
 		return herr.respond(e)
 	}
