@@ -342,20 +342,50 @@ func (s *Server) handleSpaceImportRepo(e echo.Context) error {
 		if err != nil {
 			return nil, archiveError(&space.RepoVerificationError{Message: "invalid space"}, "InvalidRepoFile")
 		}
-		seen := map[string]bool{}
-		for _, rec := range records {
-			if seen[rec.Collection] {
-				continue
-			}
-			seen[rec.Collection] = true
-			if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Action: "create", Collection: rec.Collection}); err != nil {
+		// An import replaces the account's whole repo in the space, so it
+		// takes full access to the space rather than grants for the
+		// collections it happens to hold.
+		if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Action: "read"}); err != nil {
+			return nil, err
+		}
+		for _, action := range []string{"create", "update", "delete"} {
+			if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Action: action, Collection: "*"}); err != nil {
 				return nil, err
+			}
+		}
+		// Policy and member records are only written by the PDS, so the
+		// archive's are left out. In the authority's own repo, they're
+		// published again from the configuration importSpaceMeta set.
+		imported := records[:0]
+		for _, rec := range records {
+			if !containsString(publishedCollections, rec.Collection) {
+				imported = append(imported, rec)
 			}
 		}
 		unlock := s.lockRepoWrite(a.did)
 		defer unlock()
 		return nil, s.db.Client().WithContext(e.Request().Context()).Transaction(func(tx *gorm.DB) error {
-			return s.spaceStore(tx, a.did).importRepo(ref, records)
+			st := s.spaceStore(tx, a.did)
+			if err := st.importRepo(ref, imported); err != nil {
+				return err
+			}
+			if ref.Authority != a.did {
+				return nil
+			}
+			policy, err := st.getActiveSpacePolicy(ref.String())
+			if err != nil {
+				return err
+			}
+			writes, err := preparePolicyRecordWrites(st, ref, policy)
+			if err != nil {
+				return err
+			}
+			memberWrites, err := prepareMemberListWrites(st, ref, policy)
+			if err != nil {
+				return err
+			}
+			_, err = st.applyWrites(ref, append(writes, memberWrites...))
+			return err
 		})
 	}()
 	return writeSpaceResult(e, body, err)

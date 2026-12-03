@@ -1,13 +1,11 @@
 // Generates vectors.json, export.star, export.json, meta.star and meta.json
-// from the published reference (@atproto/space and @atproto/crypto
-// 0.0.0-spaces-alpha-20261112204144).
+// from the published reference (@atproto/space 0.1.0 and @atproto/crypto
+// 0.5.9, as released with @atproto/pds 0.6.0).
 //
-// To re-run: in an empty directory, write a pnpm-workspace.yaml that overrides
-// every @atproto/* package to that version (a bare ^0.0.0-spaces-alpha range
-// otherwise resolves to broken 0.0.0 publishes), then
-//   npm install @atproto/space@V @atproto/crypto@V @atproto/lex-cbor@V @atproto/lex-data@V @atproto/star@V @atproto/syntax@V
-//   (with the same overrides in package.json's "overrides")
+// To re-run, in an empty directory:
+//   npm install @atproto/space@0.1.0 @atproto/crypto@0.5.9 @atproto/lex-cbor@0.1.11 @atproto/lex-data@0.1.11 @atproto/star@0.1.0 @atproto/syntax@0.8.0
 //   node gen-vectors.mjs <out dir>
+// @atproto/crypto must be the copy @atproto/space uses: older ones have no ECDH.
 // Signatures, token jtis and KEM key shares are random, so a re-run changes
 // those (and only those) values.
 import { writeFileSync } from 'node:fs'
@@ -30,7 +28,7 @@ const collect = async (gen) => {
 }
 
 const now = 1790000000
-const SPACE = 'at://did:example:space/space/app.bsky.group/test'
+const SPACE = 'at:space/did:example:space/app.bsky.group/test'
 const REPO = 'did:example:alice'
 const k256 = await Secp256k1Keypair.import(fromHex('706db12b4b77eed65bdcfa1395368cf36e5e553c4ff58d092d973f0045e2c32c'), { exportable: true })
 const p256 = await P256Keypair.import(fromHex('9f3c1a0b5e7d2c4f6a8b0c1d2e3f405162738495a6b7c8d9eaf00112233445566'.slice(0, 64)), { exportable: true })
@@ -158,7 +156,7 @@ writeFileSync(join(out, 'vectors.json'), JSON.stringify({ now, lthash, commits, 
 
 // A repo as getRepo serves it, records in path order
 const DID = 'did:plc:vlpdsspacesrefexport2345'
-const EXPORT_SPACE = `at://${DID}/space/com.example.group/refexport`
+const EXPORT_SPACE = `at:space/${DID}/com.example.group/refexport`
 const values = [
   ['com.example.spaceNote', '3lzzzzzzzzz23', { $type: 'com.example.spaceNote', text: 'note' }],
   ['com.example.spaceNote', 'longer-record-key-than-the-others', { $type: 'com.example.spaceNote', text: 'long key' }],
@@ -203,7 +201,7 @@ writeFileSync(
 )
 
 // A space meta archive as exportSpaceMeta serves it
-const META_SPACE = `at://${DID}/space/com.example.group/refmeta`
+const META_SPACE = `at:space/${DID}/com.example.group/refmeta`
 const metaArchive = {
   space: META_SPACE,
   policy: { $type: 'com.atproto.memberspace.policy', publicRead: false, publicWrite: false, publishPolicy: true, publishMembers: false },

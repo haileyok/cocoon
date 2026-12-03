@@ -18,8 +18,8 @@ import (
 // Ported from packages/space/tests/mac.test.ts and tests/_util.ts.
 
 const (
-	macURI   = "at://did:example:space/space/app.bsky.group/test/did:example:alice/app.bsky.feed.post/1"
-	macSpace = "at://did:example:space/space/app.bsky.group/test"
+	macURI   = "at:space/did:example:space/app.bsky.group/test/did:example:alice/app.bsky.feed.post/1"
+	macSpace = "at:space/did:example:space/app.bsky.group/test"
 	keyShare = "did:key:zDnaExample"
 )
 

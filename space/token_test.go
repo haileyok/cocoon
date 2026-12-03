@@ -15,7 +15,7 @@ import (
 // Ported from packages/space/tests/credential.test.ts.
 
 const (
-	tSpace     = "at://did:example:space/space/app.bsky.group/test"
+	tSpace     = "at:space/did:example:space/app.bsky.group/test"
 	tUser      = "did:example:alice"
 	tAuthority = "did:example:space"
 	tSpaceHost = tAuthority + "#atproto_pds"
@@ -112,7 +112,7 @@ func TestDelegationToken(t *testing.T) {
 	if tokenCode(t, err) != "BadJwtAudience" {
 		t.Fatal(err)
 	}
-	_, err = VerifySpaceToken(TokenDelegation, create(), VerifyTokenOpts{GetSigningKey: keyFn(didKeyOf(t, userKey)), Aud: tSpaceHost, Sub: "at://did:example:space/space/app.bsky.group/other"})
+	_, err = VerifySpaceToken(TokenDelegation, create(), VerifyTokenOpts{GetSigningKey: keyFn(didKeyOf(t, userKey)), Aud: tSpaceHost, Sub: "at:space/did:example:space/app.bsky.group/other"})
 	if tokenCode(t, err) != "BadJwtSub" {
 		t.Fatal(err)
 	}

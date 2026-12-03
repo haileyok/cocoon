@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 
@@ -46,6 +47,9 @@ func migrateSpaceTables(db *gorm.DB, logger *slog.Logger) error {
 		if err := db.AutoMigrate(model); err != nil {
 			errs = append(errs, fmt.Errorf("%T: %w", model, err))
 		}
+	}
+	if err := migrateSpaceURIs(db, logger); err != nil {
+		errs = append(errs, fmt.Errorf("space uris: %w", err))
 	}
 	return errors.Join(errs...)
 }
@@ -205,4 +209,63 @@ func quoteCol(db *gorm.DB, name string) string {
 	var b strings.Builder
 	db.Dialector.QuoteTo(&b, name)
 	return b.String()
+}
+
+// alphaSpaceURI matches a space URI, or the start of a space record URI, in
+// the format of the alphas: at://{authority}/space/{spaceType}/{skey}.
+var alphaSpaceURI = regexp.MustCompile(`at://(did:[a-z]+:[^/"\s]+)/space/`)
+
+// spaceURIColumns lists every column that holds a space URI or a space record
+// URI, including inside JSON.
+var spaceURIColumns = []struct {
+	model  any
+	column string
+}{
+	{&models.Space{}, "uri"},
+	{&models.SpacePolicy{}, "uri"},
+	{&models.MemberspaceMember{}, "space"},
+	{&models.SpaceRecord{}, "uri"},
+	{&models.SpaceRecord{}, "space"},
+	{&models.SpaceRecordBlob{}, "record_uri"},
+	{&models.SpaceRepo{}, "space"},
+	{&models.SpaceRecordOplog{}, "space"},
+	{&models.SpaceRecordOplog{}, "uri"},
+	{&models.SpaceWriter{}, "space"},
+	{&models.SpaceNotifyRegistration{}, "space"},
+	{&models.SpaceNotificationRetry{}, "space"},
+	{&models.SpaceSyncerNotificationRetry{}, "space"},
+	{&models.SpaceSyncerNotificationRetry{}, "notice_json"},
+	{&models.RevokedSpaceCredential{}, "space"},
+}
+
+// migrateSpaceURIs rewrites stored space URIs from the alpha format
+// (at://{authority}/space/{spaceType}/{skey}) to the one atproto settled on
+// (at:space/{authority}/{spaceType}/{skey}). Space record URIs keep their
+// /{author}/{collection}/{rkey} suffix. Rows already in the new format are
+// left alone, so this runs once in effect.
+func migrateSpaceURIs(db *gorm.DB, logger *slog.Logger) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, c := range spaceURIColumns {
+			if !tx.Migrator().HasTable(c.model) {
+				continue
+			}
+			var olds []string
+			if err := tx.Model(c.model).Where(c.column+" LIKE ?", "%at://%/space/%").Distinct().Pluck(c.column, &olds).Error; err != nil {
+				return err
+			}
+			for _, old := range olds {
+				updated := alphaSpaceURI.ReplaceAllString(old, "at:space/$1/")
+				if updated == old {
+					continue
+				}
+				if err := tx.Model(c.model).Where(c.column+" = ?", old).Update(c.column, updated).Error; err != nil {
+					return err
+				}
+			}
+			if len(olds) > 0 {
+				logger.Info("rewrote space uris to the at:space/ format", "model", fmt.Sprintf("%T", c.model), "column", c.column, "values", len(olds))
+			}
+		}
+		return nil
+	})
 }

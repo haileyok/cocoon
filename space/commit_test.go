@@ -17,7 +17,7 @@ var (
 )
 
 var testCtx = CommitCtx{
-	Space: "at://did:example:space/space/app.bsky.group/test",
+	Space: "at:space/did:example:space/app.bsky.group/test",
 	Repo:  "did:example:alice",
 	Rev:   "3kbcq3p7ad400",
 }
@@ -135,7 +135,7 @@ func TestVerifyCommit(t *testing.T) {
 	}
 	for name, p := range map[string]VerifyCommitParams{
 		"other secret": {Space: testCtx.Space, Repo: testCtx.Repo, VerifyMacParams: commitMacParams(t, c, bytes.Repeat([]byte{8}, 32), secret)},
-		"other space":  {Space: "at://did:example:space/space/app.bsky.group/other", Repo: testCtx.Repo, VerifyMacParams: mac},
+		"other space":  {Space: "at:space/did:example:space/app.bsky.group/other", Repo: testCtx.Repo, VerifyMacParams: mac},
 		"other repo":   {Space: testCtx.Space, Repo: "did:example:bob", VerifyMacParams: mac},
 	} {
 		if VerifyCommit(c, p) == nil {

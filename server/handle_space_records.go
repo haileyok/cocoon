@@ -37,17 +37,17 @@ func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey strin
 	}
 	rec, err := atdata.UnmarshalJSON(raw)
 	if err != nil {
-		return w, errInvalid("InvalidRecord", "Invalid record: %v", err)
+		return w, errInvalid("InvalidRequest", "Invalid record: %v", err)
 	}
 	switch t := rec["$type"].(type) {
 	case nil:
 		rec["$type"] = collection
 	case string:
 		if t != collection {
-			return w, errInvalid("InvalidRecord", "Invalid $type: expected %s, got %s", collection, t)
+			return w, errInvalid("InvalidRequest", "Invalid $type: expected %s, got %s", collection, t)
 		}
 	default:
-		return w, errInvalid("InvalidRecord", "Invalid $type")
+		return w, errInvalid("InvalidRequest", "Invalid $type")
 	}
 	if w.Rkey == "" {
 		w.Rkey = nextTID("")
@@ -57,17 +57,17 @@ func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey strin
 	}
 	if validate == nil || *validate {
 		if validate != nil && *validate {
-			return w, errInvalid("InvalidRecord", "Unknown lexicon type: %s", collection)
+			return w, errInvalid("InvalidRequest", "Unknown lexicon type: %s", collection)
 		}
 		w.Status = "unknown"
 	}
 	sr, err := space.SerializeRecord(collection, w.Rkey, rec)
 	if err != nil {
-		return w, errInvalid("InvalidRecord", "Invalid record: %v", err)
+		return w, errInvalid("InvalidRequest", "Invalid record: %v", err)
 	}
 	// A repo archive frames each record with at most this many bytes.
 	if len(sr.Bytes) > space.MaxRecordSize {
-		return w, errInvalid("InvalidRecord", "Record too large: %d bytes, max %d", len(sr.Bytes), space.MaxRecordSize)
+		return w, errInvalid("InvalidRequest", "Record too large: %d bytes, max %d", len(sr.Bytes), space.MaxRecordSize)
 	}
 	w.Record = &sr
 	for _, b := range atdata.ExtractBlobs(rec) {
@@ -394,7 +394,7 @@ func (s *Server) assertRepoAvailability(e echo.Context, did string, isSelf bool)
 	}
 	if takenDown, err := s.isTakenDown(did); err != nil {
 		return nil, err
-	} else if takenDown {
+	} else if takenDown && !(isSelf && exportSelf(e)) {
 		return nil, errInvalid("RepoTakendown", "Repo has been takendown: %s", did)
 	}
 	if repo.Repo.Deactivated && !isSelf {
@@ -407,6 +407,20 @@ type spaceReadParams struct {
 	auth *spaceAuth
 	ref  space.Ref
 	repo string
+}
+
+// exportSelf marks a request from a space export method (getRepo, listBlobs,
+// getBlob): a taken-down account may still export its own space data, but
+// read nothing else.
+func exportSelf(e echo.Context) bool {
+	ok, _ := e.Get("spaceExport").(bool)
+	return ok
+}
+
+// spaceExportAuth is spaceReadAuth for the export methods.
+func (s *Server) spaceExportAuth(e echo.Context) (*spaceReadParams, error) {
+	e.Set("spaceExport", true)
+	return s.spaceReadAuth(e)
 }
 
 // spaceReadAuth authenticates a space read (an account session or a space
@@ -699,7 +713,7 @@ func (s *Server) handleSpaceListSpaces(e echo.Context) error {
 	return writeSpaceResult(e, body, err)
 }
 
-// validAtURI is a loose check of an at:// URI used as a cursor.
+// validAtURI is a loose check of an AT URI used as a cursor, at:// or at:space/.
 func validAtURI(s string) bool {
-	return strings.HasPrefix(s, "at://") && !strings.ContainsAny(s, " \t\r\n")
+	return (strings.HasPrefix(s, "at://") || strings.HasPrefix(s, space.SpaceURIPrefix)) && !strings.ContainsAny(s, " \t\r\n")
 }

@@ -229,6 +229,13 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			tokenType = "DPoP"
 		}
 
+		// An app granted space access needs the account's KEM key published.
+		if grantsSpaceAccess(expandedScope) {
+			if err := s.bumpSpacesMigration(ctx, repo.Repo.Did); err != nil {
+				s.logger.Error("failed to prioritize space authorization", "did", repo.Repo.Did, "error", err)
+			}
+		}
+
 		e.Response().Header().Set("content-type", "application/json")
 
 		return e.JSON(200, OauthTokenResponse{

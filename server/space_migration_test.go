@@ -18,14 +18,13 @@ package server
 //   - the store reads the reference makes through actorStore (writers) become
 //     spaceStore reads here, of the same rows.
 //
-// Two cases here have no counterpart in the reference suite, which is why they
-// are written against the handlers instead:
+// TestSpaceMigrationImportScopes ports the two 'OAuth scopes' cases ('requires
+// a grant to create and update the space to import it' and 'requires full
+// access to the space to import a repo into it') in one network.
 //
-//   - TestSpaceMigrationImportScopes: space-scope.test.ts unit-tests the
-//     matcher and auth.test.ts drives the record methods, but no reference case
-//     covers the scope checks the two import methods make (create per
-//     collection for importRepo, manage=create and manage=update for
-//     importSpaceMeta).
+// One case here has no counterpart in the reference suite, which is why it is
+// written against the handler instead:
+//
 //   - 'without the STAR content type': the reference's xrpc layer enforces the
 //     lexicon's encoding, while Cocoon checks the header in the handler.
 
@@ -722,23 +721,21 @@ func TestSpaceMigrationImportScopes(t *testing.T) {
 		t.Fatalf("message = %q, want it to name manage=update", res.message())
 	}
 
-	// importRepo asks for create on every collection the archive carries.
-	oneCollection := scoped(grant("collection=" + testCollection + "&action=create&manage=create&manage=update"))
-	mustOK(t, migrationImportSpaceMeta(t, oneCollection, meta))
-	res = migrationImportRepo(t, oneCollection, repo)
-	expectErr(t, res, 403, "InsufficientScope")
-	if !bytes.Contains([]byte(res.message()), []byte(testCollectionAlt)) {
-		t.Fatalf("message = %q, want it to name %s", res.message(), testCollectionAlt)
+	manage := "&manage=create&manage=update"
+	mustOK(t, migrationImportSpaceMeta(t, scoped(grant(collections+manage)), meta))
+
+	// importRepo takes full access to the space. Grants for each collection
+	// in the archive fall short, since an import replaces the records of
+	// every collection.
+	expectMsg := func(res xres, want string) {
+		t.Helper()
+		expectErr(t, res, 403, "InsufficientScope")
+		if !bytes.Contains([]byte(res.message()), []byte(want)) {
+			t.Fatalf("message = %q, want it to name %s", res.message(), want)
+		}
 	}
-
-	// A grant that names an action but no collection confers no write targets at
-	// all, so importRepo cannot be covered by one.
-	noCollection := scoped(grant("action=create&manage=create&manage=update"))
-	mustOK(t, migrationImportSpaceMeta(t, noCollection, meta))
-	expectErr(t, migrationImportRepo(t, noCollection, repo), 403, "InsufficientScope")
-
-	// The whole grant covers both.
-	both := scoped(grant(collections + "&manage=create&manage=update"))
-	mustOK(t, migrationImportSpaceMeta(t, both, meta))
-	mustOK(t, migrationImportRepo(t, both, repo))
+	perCollection := "collection=" + testCollection + "&collection=" + testCollectionAlt
+	expectMsg(migrationImportRepo(t, scoped(grant(perCollection)), repo), "collection=*")
+	expectMsg(migrationImportRepo(t, scoped(grant("collection=*&action=create&action=update&action=delete")), repo), "action=read")
+	mustOK(t, migrationImportRepo(t, scoped(grant("collection=*")), repo))
 }

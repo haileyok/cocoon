@@ -70,9 +70,11 @@ func (s *Server) handleSubmitPlcOperation(e echo.Context) error {
 	if op.VerificationMethods["atproto"] != required.VerificationMethods["atproto"] {
 		return helpers.InputError(e, nil)
 	}
-	// When this PDS holds a KEM key, the operation must publish it.
-	if kemDidKey != "" && op.VerificationMethods["atproto_kem"] != kemDidKey {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Incorrect KEM key"})
+	if msg, err := s.checkOpKemKey(e.Request().Context(), repo.Repo.Did, op.VerificationMethods["atproto_kem"], kemDidKey); err != nil {
+		logger.Error("error reading did data", "error", err)
+		return helpers.ServerError(e, nil)
+	} else if msg != "" {
+		return e.JSON(400, map[string]string{"error": "IncorrectKemKey", "message": msg})
 	}
 	if len(op.AlsoKnownAs) == 0 || op.AlsoKnownAs[0] != required.AlsoKnownAs[0] {
 		// Reference parity: alsoKnownAs.at(0) must be at://<current handle>.
@@ -102,4 +104,36 @@ func (s *Server) handleSubmitPlcOperation(e echo.Context) error {
 	})
 
 	return nil
+}
+
+// checkOpKemKey returns why an operation's #atproto_kem key is refused, if it
+// is. Once the spaces migration is complete, every key this PDS holds is
+// published, so an operation must keep it. Until then, an operation may omit
+// it, so that inbound migrations from tools that build their own operation
+// still work, unless that would drop the key the document lists now.
+func (s *Server) checkOpKemKey(ctx context.Context, did, opKemKey, ourKemKey string) (string, error) {
+	if s.config.SpacesMigration.State == spacesMigrationComplete {
+		switch {
+		case opKemKey == ourKemKey:
+			return "", nil
+		case opKemKey == "":
+			return "Operation would remove the KEM key", nil
+		default:
+			return "Incorrect KEM key", nil
+		}
+	}
+	if opKemKey == "" {
+		current, err := s.plcClient.GetData(ctx, did)
+		if err != nil {
+			return "", err
+		}
+		if k := current.VerificationMethods["atproto_kem"]; k != "" && k == ourKemKey {
+			return "Operation would remove the KEM key", nil
+		}
+		return "", nil
+	}
+	if opKemKey != ourKemKey {
+		return "Incorrect KEM key", nil
+	}
+	return "", nil
 }

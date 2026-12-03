@@ -201,7 +201,7 @@ func (c *Client) SendOperation(ctx context.Context, did string, op *Operation) e
 	// wrong prev, tombstoned DID, ...) is reported as success and callers
 	// mutate local state while PLC state is unchanged.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("error sending operation: status code %d, response: %s", resp.StatusCode, string(b))
+		return &StatusError{StatusCode: resp.StatusCode, msg: fmt.Sprintf("error sending operation: status code %d, response: %s", resp.StatusCode, string(b))}
 	}
 
 	return nil
@@ -228,7 +228,7 @@ func (c *Client) GetLastOp(ctx context.Context, did string) (*identity.DidLogEnt
 
 	if resp.StatusCode != 200 {
 		io.Copy(io.Discard, resp.Body)
-		return nil, "", fmt.Errorf("could not find identity in plc registry")
+		return nil, "", &StatusError{StatusCode: resp.StatusCode, msg: "could not find identity in plc registry"}
 	}
 
 	var log identity.DidAuditLog
@@ -243,6 +243,14 @@ func (c *Client) GetLastOp(ctx context.Context, did string) (*identity.DidLogEnt
 	latest := log[len(log)-1]
 	return &latest.Operation, latest.Cid, nil
 }
+
+// StatusError is a PLC response with an unexpected status code.
+type StatusError struct {
+	StatusCode int
+	msg        string
+}
+
+func (e *StatusError) Error() string { return e.msg }
 
 func DidFromOp(op *Operation) (string, error) {
 	b, err := op.MarshalCBOR()

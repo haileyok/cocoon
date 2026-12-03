@@ -198,12 +198,34 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	}
 
 	// Every account gets a dedicated #atproto_kem key for space repo MACs. A
-	// new DID publishes it in its genesis op; an account bringing its DID
-	// publishes it itself, from getRecommendedDidCredentials.
-	kemKey, kemDidKey, err := newKemKey()
-	if err != nil {
-		logger.Error("error creating kem key", "endpoint", "com.atproto.server.createAccount", "error", err)
-		return helpers.ServerError(e, nil)
+	// new DID publishes it in its genesis op. An account bringing its DID uses
+	// the key it reserved, if any, and the spaces migration publishes it once
+	// the account is activated.
+	var kemKey *atcrypto.PrivateKeyP256
+	if signupDid != "" {
+		reserved, err := s.getReservedKemKey(ctx, signupDid)
+		if err != nil {
+			logger.Error("error looking up reserved kem key", "error", err)
+		}
+		if reserved != nil {
+			if kemKey, err = atcrypto.ParsePrivateBytesP256(reserved.PrivateKey); err != nil {
+				logger.Error("error parsing reserved kem key", "error", err)
+				kemKey = nil
+			} else {
+				defer func() {
+					if err := s.deleteReservedKemKey(ctx, reserved); err != nil {
+						logger.Error("error deleting reserved kem key", "error", err)
+					}
+				}()
+			}
+		}
+	}
+	kemDidKey := ""
+	if kemKey == nil {
+		if kemKey, kemDidKey, err = newKemKey(); err != nil {
+			logger.Error("error creating kem key", "endpoint", "com.atproto.server.createAccount", "error", err)
+			return helpers.ServerError(e, nil)
+		}
 	}
 
 	if signupDid == "" {
@@ -269,6 +291,14 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	if err != nil {
 		logger.Error("error initializing genesis repo", "error", err)
 		return helpers.ServerError(e, nil)
+	}
+
+	// A brought DID's document doesn't name the KEM key yet.
+	if request.Did != nil {
+		if err := s.registerSpacesMigration(ctx, urepo.Did, urepo.Deactivated); err != nil {
+			logger.Error("error registering spaces migration", "error", err)
+			return helpers.ServerError(e, nil)
+		}
 	}
 
 	if urepo.Active() {

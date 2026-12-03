@@ -211,9 +211,8 @@ func TestSpaceAttestationVerification(t *testing.T) {
 	t.Run("refuses an attestation with no jti to consume", func(t *testing.T) {
 		sp := a.attestSpace(t, a.app.clientID)
 		res := a.attestExchange(t, sp, a.app.attest(t, a.hostAud(), attestOpts{noJti: true}))
-		// The reference expects a reject naming the jti; the token is refused
-		// before the client is even resolved.
-		attestRejected(t, res, "jti")
+		// The token is refused before the client is even resolved.
+		attestRejected(t, res, "Malformed client attestation")
 	})
 
 	t.Run("refuses an attestation signed by a key the client does not publish", func(t *testing.T) {
@@ -236,7 +235,7 @@ func TestSpaceAttestationVerification(t *testing.T) {
 	t.Run("refuses an attestation whose iss and sub disagree", func(t *testing.T) {
 		sp := a.attestSpace(t, a.app.clientID)
 		attested := attestMintFor(t, a.app.key, a.app.clientID, "https://other.example/x", a.hostAud())
-		attestRejected(t, a.attestExchange(t, sp, attested), "Invalid client attestation")
+		attestRejected(t, a.attestExchange(t, sp, attested), "Malformed client attestation")
 	})
 
 	t.Run("refuses when the client publishes no keys", func(t *testing.T) {

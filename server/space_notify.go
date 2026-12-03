@@ -248,7 +248,16 @@ func (s *Server) forwardSpaceUpdate(ref space.Ref, update map[string]any, spaceR
 // deliverSpaceUpdate delivers an update to each active registration, on a
 // best-effort basis. A registration that has lapsed since the last update is
 // sent an expiry notice in place of the update, which is delivered reliably.
+//
+// Nothing is delivered while the authority is taken down or deactivated. Its
+// spaces are suspended, so a registration that lapses then keeps its expiry
+// notice for the first update after they resume. Active registrations see the
+// gap in prevSpaceRev and catch up through listWriters.
 func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update map[string]any, spaceRev string) {
+	authority, err := s.getRepoActorByDid(ctx, ref.Authority)
+	if err != nil || authority.Repo.Deactivated || authority.Repo.TakedownRef != nil {
+		return
+	}
 	uri := ref.String()
 	st := s.spaceStore(nil, ref.Authority)
 	regs, err := st.getNotifyRegistrations(uri)
@@ -524,7 +533,7 @@ func (s *Server) handleSpaceListWriters(e echo.Context) error {
 }
 
 func (s *Server) handleSpaceGetRepo(e echo.Context) error {
-	p, err := s.spaceReadAuth(e)
+	p, err := s.spaceExportAuth(e)
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}

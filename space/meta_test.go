@@ -15,7 +15,7 @@ import (
 // Ported from packages/space/src/space-meta-archive.test.ts, plus an archive
 // the reference wrote (testdata/meta.star).
 
-const metaSpaceURI = "at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/space/com.example.group/g"
+const metaSpaceURI = "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.group/g"
 
 func sampleMeta() SpaceMetaArchive {
 	return SpaceMetaArchive{
