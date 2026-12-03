@@ -122,6 +122,61 @@ func TestServeListenerRejectsLiveSocket(t *testing.T) {
 	conn.Close() //nolint:errcheck // test cleanup
 }
 
+func TestServeListenerKeepsSocketWhenProbeIsInconclusive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cocoon.sock")
+
+	live, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen on unix socket: %v", err)
+	}
+	defer live.Close() //nolint:errcheck // test cleanup
+
+	// A timeout or permission error doesn't show the socket is stale; only a
+	// refused connection does.
+	for _, probeErr := range []error{os.ErrDeadlineExceeded, os.ErrPermission} {
+		dial := func(string) error { return &net.OpError{Op: "dial", Net: "unix", Err: probeErr} }
+		ln, err := listenUnix(context.Background(), path, dial)
+		if err == nil {
+			ln.Close() //nolint:errcheck // test cleanup
+			t.Fatalf("%v: expected an error for an inconclusive probe", probeErr)
+		}
+		conn, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatalf("%v: live socket was unlinked: %v", probeErr, err)
+		}
+		conn.Close() //nolint:errcheck // test cleanup
+	}
+}
+
+type failingListener struct{ net.Listener }
+
+func (failingListener) Accept() (net.Conn, error) { return nil, errors.New("accept exploded") }
+
+func TestServeReturnsHTTPServerFailure(t *testing.T) {
+	s := newTestServer(t)
+	s.echo = echo.New()
+	s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
+	s.listen = func(ctx context.Context, addr string) (net.Listener, error) {
+		ln, err := serveListener(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+		return failingListener{ln}, nil
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(context.Background()) }()
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "accept exploded") {
+			t.Fatalf("Serve returned %v, want the HTTP server's error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve kept running after the HTTP server failed")
+	}
+}
+
 func TestServeListenerRefusesRegularFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cocoon.sock")
 	if err := os.WriteFile(path, []byte("not a socket"), 0600); err != nil {

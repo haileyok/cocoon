@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -76,6 +77,7 @@ type Server struct {
 
 	http          *http.Client
 	httpd         *http.Server
+	listen        func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
 	mail          *mailyak.MailYak
 	mailLk        *sync.Mutex
 	echo          *echo.Echo
@@ -781,17 +783,34 @@ func serveListener(ctx context.Context, addr string) (net.Listener, error) {
 // existing file that is not a socket is left alone, and a socket another
 // process is still listening on is never hijacked.
 func serveUnixListener(ctx context.Context, path string) (net.Listener, error) {
+	return listenUnix(ctx, path, probeUnixSocket)
+}
+
+func probeUnixSocket(path string) error {
+	conn, err := net.DialTimeout("unix", path, 100*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+func listenUnix(ctx context.Context, path string, probe func(path string) error) (net.Listener, error) {
 	fi, err := os.Lstat(path)
 	switch {
 	case err == nil && fi.Mode()&os.ModeSocket == 0:
 		return nil, fmt.Errorf("unix socket path %q exists and is not a socket", path)
 	case err == nil:
-		conn, dialErr := net.DialTimeout("unix", path, 100*time.Millisecond)
-		if dialErr == nil {
-			conn.Close() //nolint:errcheck // probe connection only
+		probeErr := probe(path)
+		if probeErr == nil {
 			return nil, fmt.Errorf("unix socket path %q is already in use", path)
 		}
-		if err := os.Remove(path); err != nil {
+		// Only a refused connection shows nothing is listening. A timeout or
+		// a permission error can come from a live listener, whose socket
+		// must not be unlinked out from under it.
+		if !errors.Is(probeErr, syscall.ECONNREFUSED) && !errors.Is(probeErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("unix socket path %q exists and could not be probed: %w", path, probeErr)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("remove stale unix socket %q: %w", path, err)
 		}
 	case !errors.Is(err, os.ErrNotExist):
@@ -815,20 +834,18 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	logger.Info("starting cocoon")
 
-	ln, err := serveListener(ctx, s.httpd.Addr)
+	listen := s.listen
+	if listen == nil {
+		listen = serveListener
+	}
+	ln, err := listen(ctx, s.httpd.Addr)
 	if err != nil {
 		return fmt.Errorf("listen on %q: %w", s.httpd.Addr, err)
 	}
 	logger.Info("listening for HTTP", "network", ln.Addr().Network(), "addr", ln.Addr())
 
-	var serveWG sync.WaitGroup
-	serveWG.Add(1)
-	go func() {
-		defer serveWG.Done()
-		if err := s.httpd.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", err)
-		}
-	}()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- s.httpd.Serve(ln) }()
 
 	go s.backupRoutine()
 	s.startSpaceWorkers()
@@ -841,14 +858,26 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 	}()
 
-	<-ctx.Done()
+	var httpErr error
+	select {
+	case <-ctx.Done():
+	case httpErr = <-serveErr:
+		// The HTTP server stopped on its own: fail rather than keep running
+		// a process that serves nothing.
+		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", httpErr)
+	}
 
 	// Closing the server also closes its listeners, which unlinks the unix
 	// socket. Without this the socket would be left behind on a clean shutdown.
 	if err := s.httpd.Close(); err != nil {
 		logger.Error("error closing http server", "err", err)
 	}
-	serveWG.Wait()
+	if httpErr != nil {
+		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
+	}
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", err)
+	}
 
 	fmt.Println("shut down")
 
