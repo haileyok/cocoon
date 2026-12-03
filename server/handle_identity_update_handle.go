@@ -39,7 +39,15 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	actor, err := s.getActorByHandle(e.Request().Context(), req.Handle)
+	ctx := context.WithValue(e.Request().Context(), "skip-cache", true)
+
+	handle, herr := s.normalizeAndValidateHandle(ctx, req.Handle, repo.Repo.Did)
+	if herr != nil {
+		return herr.respond(e)
+	}
+	req.Handle = handle
+
+	actor, err := s.getActorByHandle(ctx, req.Handle)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		logger.Error("error looking up handle in db", "error", err)
 		return helpers.ServerError(e, nil)
@@ -47,8 +55,6 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 	if err == nil && actor.Did != repo.Repo.Did {
 		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
 	}
-
-	ctx := context.WithValue(e.Request().Context(), "skip-cache", true)
 
 	if strings.HasPrefix(repo.Repo.Did, "did:plc:") {
 		lastOp, lastCid, err := s.plcClient.GetLastOp(ctx, repo.Repo.Did)

@@ -82,8 +82,7 @@ func (s *Server) handleAtprotoDid(e echo.Context) error {
 		return e.String(200, s.config.Did)
 	}
 
-	suffix := "." + s.config.Hostname
-	if !strings.HasSuffix(host, suffix) {
+	if !s.isServiceHandle(host) {
 		return e.NoContent(404)
 	}
 

@@ -145,6 +145,7 @@ type Args struct {
 	Version         string
 	Did             string
 	Hostname        string
+	HandleDomains   []string
 	RotationKeyPath string
 	JwkPath         string
 	ContactEmail    string
@@ -191,6 +192,7 @@ type config struct {
 	Version           string
 	Did               string
 	Hostname          string
+	HandleDomains     []string
 	ContactEmail      string
 	EnforcePeering    bool
 	Relays            []string
@@ -330,6 +332,11 @@ func New(args *Args) (*Server, error) {
 	}
 
 	logger := args.Logger.With("name", "New")
+
+	handleDomains, err := handleDomainsFor(args.Hostname, args.HandleDomains)
+	if err != nil {
+		return nil, err
+	}
 
 	if args.Addr == "" {
 		return nil, fmt.Errorf("addr must be set")
@@ -528,6 +535,7 @@ func New(args *Args) (*Server, error) {
 			Version:           args.Version,
 			Did:               args.Did,
 			Hostname:          args.Hostname,
+			HandleDomains:     handleDomains,
 			ContactEmail:      args.ContactEmail,
 			EnforcePeering:    false,
 			Relays:            args.Relays,
@@ -614,6 +622,7 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/xrpc/_health", s.handleHealth)
 	s.echo.GET("/.well-known/did.json", s.handleWellKnown)
 	s.echo.GET("/.well-known/atproto-did", s.handleAtprotoDid)
+	s.echo.GET("/tls-check", s.handleTLSCheck)
 	s.echo.GET("/.well-known/oauth-protected-resource", s.handleOauthProtectedResource)
 	s.echo.GET("/.well-known/oauth-authorization-server", s.handleOauthAuthorizationServer)
 	s.echo.GET("/robots.txt", s.handleRobots)

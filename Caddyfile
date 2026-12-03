@@ -1,4 +1,13 @@
-{$COCOON_HOSTNAME} {
+{
+	on_demand_tls {
+		ask http://localhost:8080/tls-check
+	}
+}
+
+{$COCOON_HOSTNAME}, *.{$COCOON_HOSTNAME} {
+	tls {
+		on_demand
+	}
 	reverse_proxy localhost:8080
 
 	encode gzip

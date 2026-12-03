@@ -116,6 +116,13 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		}
 	}
 
+	// An external handle has to resolve to the DID now, not per a cached answer.
+	handle, herr := s.normalizeAndValidateHandle(context.WithValue(ctx, "skip-cache", true), request.Handle, signupDid)
+	if herr != nil {
+		return herr.respond(e)
+	}
+	request.Handle = handle
+
 	// see if the handle is already taken
 	actor, err := s.getActorByHandle(ctx, request.Handle)
 	if err != nil && err != gorm.ErrRecordNotFound {
