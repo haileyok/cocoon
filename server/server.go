@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -76,6 +77,7 @@ type Server struct {
 
 	http          *http.Client
 	httpd         *http.Server
+	listen        func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
 	mail          *mailyak.MailYak
 	mailLk        *sync.Mutex
 	echo          *echo.Echo
@@ -136,7 +138,7 @@ type Args struct {
 	Logger *slog.Logger
 
 	LogLevel        slog.Level
-	Addr            string
+	Addr            string // TCP address (":8080") or "unix:/path/to/socket"
 	DbName          string
 	DbType          string
 	DatabaseURL     string
@@ -331,6 +333,10 @@ func New(args *Args) (*Server, error) {
 
 	if args.Addr == "" {
 		return nil, fmt.Errorf("addr must be set")
+	}
+
+	if _, _, err := parseListenAddr(args.Addr); err != nil {
+		return nil, fmt.Errorf("invalid addr: %w", err)
 	}
 
 	if args.DbName == "" {
@@ -743,21 +749,84 @@ func (s *Server) Migrate() error {
 	return errors.Join(errs...)
 }
 
-// serveListener binds addr for the HTTP server with Multipath TCP explicitly
-// disabled. Go 1.24 enabled MPTCP on listeners by default on Linux, and a
-// GODEBUG value in the environment overrides the go.mod default, so the socket
-// is opted out here where nothing in the environment can turn it back on.
-// Cocoon only ever speaks plain TCP.
+// parseListenAddr resolves addr into the network and address for net.Listen.
+// A "unix:" prefix selects a Unix domain socket; everything else is TCP.
+func parseListenAddr(addr string) (network, address string, err error) {
+	if path, ok := strings.CutPrefix(addr, "unix:"); ok {
+		if path == "" {
+			return "", "", fmt.Errorf("unix socket path must not be empty")
+		}
+		return "unix", path, nil
+	}
+
+	return "tcp", addr, nil
+}
+
+// serveListener binds addr for the HTTP server. TCP listeners explicitly
+// disable Multipath TCP: Go 1.24 enabled it by default on Linux, and a GODEBUG
+// value in the environment overrides the go.mod default, so the socket is
+// opted out here where nothing in the environment can turn it back on.
 func serveListener(ctx context.Context, addr string) (net.Listener, error) {
 	// ListenAndServe defaulted to :http for an empty address; keep that.
 	if addr == "" {
 		addr = ":http"
 	}
 
+	network, address, err := parseListenAddr(addr)
+	if err != nil {
+		return nil, err
+	}
+	if network == "unix" {
+		return serveUnixListener(ctx, address)
+	}
+
 	var lc net.ListenConfig
 	lc.SetMultipathTCP(false)
 
-	return lc.Listen(ctx, "tcp", addr)
+	return lc.Listen(ctx, network, address)
+}
+
+// serveUnixListener binds a Unix domain socket at path. A socket left behind by
+// an unclean shutdown cannot be bound again, so stale sockets are removed. An
+// existing file that is not a socket is left alone, and a socket another
+// process is still listening on is never hijacked.
+func serveUnixListener(ctx context.Context, path string) (net.Listener, error) {
+	return listenUnix(ctx, path, probeUnixSocket)
+}
+
+func probeUnixSocket(path string) error {
+	conn, err := net.DialTimeout("unix", path, 100*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+func listenUnix(ctx context.Context, path string, probe func(path string) error) (net.Listener, error) {
+	fi, err := os.Lstat(path)
+	switch {
+	case err == nil && fi.Mode()&os.ModeSocket == 0:
+		return nil, fmt.Errorf("unix socket path %q exists and is not a socket", path)
+	case err == nil:
+		probeErr := probe(path)
+		if probeErr == nil {
+			return nil, fmt.Errorf("unix socket path %q is already in use", path)
+		}
+		// Only a refused connection shows nothing is listening. A timeout or
+		// a permission error can come from a live listener, whose socket
+		// must not be unlinked out from under it.
+		if !errors.Is(probeErr, syscall.ECONNREFUSED) && !errors.Is(probeErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("unix socket path %q exists and could not be probed: %w", path, probeErr)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("remove stale unix socket %q: %w", path, err)
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, fmt.Errorf("check unix socket path %q: %w", path, err)
+	}
+
+	var lc net.ListenConfig
+	return lc.Listen(ctx, "unix", path)
 }
 
 func (s *Server) Serve(ctx context.Context) error {
@@ -773,16 +842,18 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	logger.Info("starting cocoon")
 
-	go func() {
-		ln, err := serveListener(ctx, s.httpd.Addr)
-		if err != nil {
-			panic(err)
-		}
+	listen := s.listen
+	if listen == nil {
+		listen = serveListener
+	}
+	ln, err := listen(ctx, s.httpd.Addr)
+	if err != nil {
+		return fmt.Errorf("listen on %q: %w", s.httpd.Addr, err)
+	}
+	logger.Info("listening for HTTP", "network", ln.Addr().Network(), "addr", ln.Addr())
 
-		if err := s.httpd.Serve(ln); err != nil {
-			panic(err)
-		}
-	}()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- s.httpd.Serve(ln) }()
 
 	go s.backupRoutine()
 	s.startSpaceWorkers()
@@ -795,7 +866,26 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 	}()
 
-	<-ctx.Done()
+	var httpErr error
+	select {
+	case <-ctx.Done():
+	case httpErr = <-serveErr:
+		// The HTTP server stopped on its own: fail rather than keep running
+		// a process that serves nothing.
+		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", httpErr)
+	}
+
+	// Closing the server also closes its listeners, which unlinks the unix
+	// socket. Without this the socket would be left behind on a clean shutdown.
+	if err := s.httpd.Close(); err != nil {
+		logger.Error("error closing http server", "err", err)
+	}
+	if httpErr != nil {
+		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
+	}
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", err)
+	}
 
 	fmt.Println("shut down")
 
