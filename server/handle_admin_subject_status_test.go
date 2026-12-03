@@ -230,8 +230,8 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 		if err := h(c); err != nil {
 			t.Fatalf("handler error: %v", err)
 		}
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400 without admin credentials, got %d: %s", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without admin credentials, got %d: %s", rec.Code, rec.Body.String())
 		}
 	})
 }
