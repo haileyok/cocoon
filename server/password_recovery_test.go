@@ -64,6 +64,60 @@ func resetWithCode(s *Server, code string) *httptest.ResponseRecorder {
 	return recoveryRequest(s, "POST", "/xrpc/com.atproto.server.resetPassword", `{"token":"`+code+`","password":"new-recovery-password"}`)
 }
 
+func TestPasswordRecoveryRequestAfterEmailChange(t *testing.T) {
+	for _, challenge := range []string{"cleared", "replaced"} {
+		t.Run(challenge, func(t *testing.T) {
+			s, account := recoveryServer(t)
+			s.setEmailConfirmed(t, account.Did, true)
+			s.setEmailUpdateCode(t, account.Did, updateEmailTestToken)
+			oldCode := requestRecoveryCode(t, s, account)
+			stale, err := s.getRepoActorByDid(context.Background(), account.Did)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			status, body := callUpdateEmail(t, s, account, `{"email":"new@test.invalid","token":"`+updateEmailTestToken+`"}`)
+			if status != 200 {
+				t.Fatalf("change email: %d %s", status, body)
+			}
+			if w := resetWithCode(s, oldCode); w.Code != 400 {
+				t.Fatalf("reset with code issued before email change: %d", w.Code)
+			}
+			var newCode string
+			if challenge == "replaced" {
+				account.Email = "new@test.invalid"
+				newCode = requestRecoveryCode(t, s, account)
+			}
+			before, err := s.getRepoActorByDid(context.Background(), account.Did)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Resume a request that read the old mailbox before updateEmail.
+			c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.requestPasswordReset", "", nil)
+			c.Set("repo", stale)
+			if err := s.handleServerRequestPasswordReset(c); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != 400 {
+				t.Errorf("request using old mailbox: %d, want 400", rec.Code)
+			}
+			after, err := s.getRepoActorByDid(context.Background(), account.Did)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(before, after) {
+				t.Error("stale request recreated or replaced the recovery challenge")
+			}
+			if newCode != "" {
+				if w := resetWithCode(s, newCode); w.Code != 200 {
+					t.Fatalf("reset with code for current mailbox: %d %s", w.Code, w.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func browserSignin(t *testing.T, s *Server, account *testAccount, password string) *http.Cookie {
 	t.Helper()
 	form := url.Values{"username": {account.Handle}, "password": {password}}
