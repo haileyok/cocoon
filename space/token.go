@@ -41,6 +41,16 @@ var TokenSpecs = map[TokenType]TokenSpec{
 	TokenClientAttestation: {Typ: "atproto-client-attestation+jwt", ExpiresInSec: 60, RequireAud: true, SingleUse: true},
 }
 
+// IsTokenTyp reports whether typ is the JWT typ of a space token.
+func IsTokenTyp(typ string) bool {
+	for _, spec := range TokenSpecs {
+		if spec.Typ == typ {
+			return true
+		}
+	}
+	return false
+}
+
 const (
 	// ClockSkewSec is the allowance applied to exp, and to a credential's iat.
 	ClockSkewSec = 5

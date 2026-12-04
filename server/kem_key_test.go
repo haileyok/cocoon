@@ -8,15 +8,15 @@ import (
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
-	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/space"
 )
 
 // #atproto_kem keys (the reference's createAccount.ts,
-// getRecommendedDidCredentials.ts, submitPlcOperation.ts and
-// kem-key-backfill.ts at bluesky-social/atproto ac0c9f15, with cases from
-// plc-operations.test.ts and space/kem-key-backfill.test.ts).
+// getRecommendedDidCredentials.ts and submitPlcOperation.ts at
+// bluesky-social/atproto @atproto/pds@0.6.0, with cases from
+// plc-operations.test.ts). The spaces migration's tests are in
+// spaces_migration_test.go.
 
 func kemDidKeyOf(t *testing.T, s *Server, did string) string {
 	t.Helper()
@@ -117,96 +117,43 @@ func TestSubmitPlcOpChecksKemKey(t *testing.T) {
 	}
 	other, _ := atcrypto.GeneratePrivateKeyP256()
 	otherPub, _ := other.PublicKey()
-	for name, methods := range map[string]map[string]string{
-		"missing": {"atproto": required.VerificationMethods["atproto"]},
-		"other":   {"atproto": required.VerificationMethods["atproto"], "atproto_kem": otherPub.DIDKey()},
-	} {
+	signing := required.VerificationMethods["atproto"]
+	ours := required.VerificationMethods["atproto_kem"]
+	expectRefused := func(name string, methods map[string]string, msg string) {
+		t.Helper()
 		code, body := callSubmitPlcOp(t, s, acct, op(methods))
-		if code != http.StatusBadRequest {
-			t.Fatalf("%s kem key: got %d %s", name, code, body)
-		}
 		var res map[string]string
 		_ = json.Unmarshal([]byte(body), &res)
-		if res["message"] != "Incorrect KEM key" {
-			t.Fatalf("%s kem key: %s", name, body)
+		if code != http.StatusBadRequest || res["error"] != "IncorrectKemKey" || res["message"] != msg {
+			t.Fatalf("%s: got %d %s", name, code, body)
 		}
 	}
+	expectAccepted := func(name string, methods map[string]string) {
+		t.Helper()
+		if code, body := callSubmitPlcOp(t, s, acct, op(methods)); code != http.StatusOK {
+			t.Fatalf("%s: got %d %s", name, code, body)
+		}
+	}
+	setDoc := func(methods map[string]string) {
+		p.log = identity.DidAuditLog{{Did: acct.Did, Operation: identity.DidLogEntry{VerificationMethods: methods}}}
+	}
+
+	// Until the spaces migration is complete, an operation may omit the key,
+	// as tools that build their own operation do, unless the document lists
+	// ours now.
+	setDoc(map[string]string{"atproto": signing})
+	expectAccepted("missing, unpublished", map[string]string{"atproto": signing})
+	setDoc(map[string]string{"atproto": signing, "atproto_kem": ours})
+	expectRefused("missing, published", map[string]string{"atproto": signing}, "Operation would remove the KEM key")
+	expectRefused("other", map[string]string{"atproto": signing, "atproto_kem": otherPub.DIDKey()}, "Incorrect KEM key")
+
+	// Once complete, every key is published, so an operation must keep it.
+	s.config.SpacesMigration.State = spacesMigrationComplete
+	setDoc(map[string]string{"atproto": signing})
+	expectRefused("missing, complete", map[string]string{"atproto": signing}, "Operation would remove the KEM key")
+	expectRefused("other, complete", map[string]string{"atproto": signing, "atproto_kem": otherPub.DIDKey()}, "Incorrect KEM key")
 	if code, body := callSubmitPlcOp(t, s, acct, op(required.VerificationMethods)); code != http.StatusOK {
 		t.Fatalf("matching kem key: got %d %s", code, body)
-	}
-}
-
-func TestKemKeyBackfill(t *testing.T) {
-	t.Parallel()
-	s := newTestServer(t)
-	p := newPlcTestServer(t)
-	plcClient := s.attachPlcClient(t, p)
-	rotationKey, err := plcClient.RotationKeyDID()
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-
-	ours := s.createTestAccount(t, "ours.pds.test")
-	movedAway := s.createTestAccount(t, "moved.pds.test")
-	done := s.createTestAccount(t, "done.pds.test")
-	doneKem := kemDidKeyOf(t, s, done.Did)
-	if err := s.db.Exec(ctx, "UPDATE repos SET kem_key = NULL WHERE did IN (?, ?)", nil, ours.Did, movedAway.Did).Error; err != nil {
-		t.Fatal(err)
-	}
-
-	// The PLC stand-in serves one audit log for every DID: first one this PDS
-	// can update, then one naming another PDS.
-	p.log = identity.DidAuditLog{{
-		Did: ours.Did, Cid: "bafyprev",
-		Operation: identity.DidLogEntry{
-			RotationKeys:        []string{rotationKey},
-			VerificationMethods: map[string]string{"atproto": "did:key:zQ3shtCGgFrAtUwdiHRYzKQqNUNiLNGoXjSaMfZxNhbRvbbRS"},
-			AlsoKnownAs:         []string{"at://ours.pds.test"},
-			Services:            map[string]identity.OperationService{"atproto_pds": {Type: "AtprotoPersonalDataServer", Endpoint: plcClient.PdsEndpoint()}},
-		},
-	}}
-	if err := s.backfillKemKey(ctx, ours.Did); err != nil {
-		t.Fatal(err)
-	}
-	oursKem := kemDidKeyOf(t, s, ours.Did)
-	if oursKem == "" || len(p.ops) != 1 {
-		t.Fatalf("kem %q, ops %d", oursKem, len(p.ops))
-	}
-	op := p.ops[0]
-	if op.VerificationMethods["atproto_kem"] != oursKem || op.VerificationMethods["atproto"] == "" || op.Prev == nil || *op.Prev != "bafyprev" || op.Sig == "" {
-		t.Fatalf("published op %+v", op)
-	}
-
-	p.log[0].Operation.Services = map[string]identity.OperationService{"atproto_pds": {Type: "AtprotoPersonalDataServer", Endpoint: "https://elsewhere.example"}}
-	failed, err := s.backfillKemKeys(ctx)
-	if err != nil || failed != 0 {
-		t.Fatalf("backfill: %d failed, %v", failed, err)
-	}
-	if kemDidKeyOf(t, s, movedAway.Did) == "" {
-		t.Fatal("an account this PDS can't publish for still gets a key to publish itself")
-	}
-	if len(p.ops) != 1 {
-		t.Fatalf("published for an account on another PDS: %d ops", len(p.ops))
-	}
-	if kemDidKeyOf(t, s, ours.Did) != oursKem || kemDidKeyOf(t, s, done.Did) != doneKem {
-		t.Fatal("backfill replaced an existing key")
-	}
-
-	// A failed publish leaves the account for a later run.
-	retry := s.createTestAccount(t, "retry.pds.test")
-	if err := s.db.Exec(ctx, "UPDATE repos SET kem_key = NULL WHERE did = ?", nil, retry.Did).Error; err != nil {
-		t.Fatal(err)
-	}
-	p.log[0].Operation.Services = map[string]identity.OperationService{"atproto_pds": {Type: "AtprotoPersonalDataServer", Endpoint: plcClient.PdsEndpoint()}}
-	p.status = http.StatusBadRequest
-	if failed, _ := s.backfillKemKeys(ctx); failed != 1 || kemDidKeyOf(t, s, retry.Did) != "" {
-		t.Fatalf("failed %d, key %q", failed, kemDidKeyOf(t, s, retry.Did))
-	}
-	var n int64
-	s.db.Client().Model(&models.Repo{}).Where("kem_key IS NULL").Count(&n)
-	if n != 1 {
-		t.Fatalf("%d accounts without keys", n)
 	}
 }
 

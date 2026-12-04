@@ -38,6 +38,7 @@ func main() {
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:    "addr",
+				Usage:   "TCP listen address, or unix:/path/to/socket for a Unix domain socket",
 				Value:   ":8080",
 				EnvVars: []string{"COCOON_ADDR"},
 			},
@@ -65,6 +66,11 @@ func main() {
 			&cli.StringFlag{
 				Name:    "hostname",
 				EnvVars: []string{"COCOON_HOSTNAME"},
+			},
+			&cli.StringSliceFlag{
+				Name:    "handle-domains",
+				Usage:   "domains that handles on this PDS live under, each starting with a dot (default: .<hostname>)",
+				EnvVars: []string{"COCOON_HANDLE_DOMAINS"},
 			},
 			&cli.StringFlag{
 				Name:    "rotation-key-path",
@@ -101,6 +107,24 @@ func main() {
 				Usage:   "how many agent accounts one principal may create an hour",
 				EnvVars: []string{"COCOON_AGENTS_PER_HOUR"},
 				Value:   120,
+			},
+			&cli.StringFlag{
+				Name:    "spaces-migration",
+				Usage:   "publishing of existing accounts' #atproto_kem keys: enabled, disabled or complete",
+				EnvVars: []string{"COCOON_SPACES_MIGRATION"},
+				Value:   "enabled",
+			},
+			&cli.DurationFlag{
+				Name:    "spaces-migration-publish-interval",
+				Usage:   "pause between two accounts' #atproto_kem key publishes",
+				EnvVars: []string{"COCOON_SPACES_MIGRATION_PUBLISH_INTERVAL"},
+				Value:   4500 * time.Millisecond,
+			},
+			&cli.DurationFlag{
+				Name:    "spaces-migration-jitter-window",
+				Usage:   "window the first #atproto_kem key publish starts at random within",
+				EnvVars: []string{"COCOON_SPACES_MIGRATION_JITTER_WINDOW"},
+				Value:   24 * time.Hour,
 			},
 			&cli.StringFlag{
 				Name:    "smtp-user",
@@ -212,6 +236,7 @@ func main() {
 
 	if err := app.Run(os.Args); err != nil {
 		fmt.Printf("Error: %v\n", err)
+		os.Exit(1)
 	}
 }
 
@@ -254,6 +279,7 @@ var runServe = &cli.Command{
 			DatabaseURL:     cmd.String("database-url"),
 			Did:             cmd.String("did"),
 			Hostname:        cmd.String("hostname"),
+			HandleDomains:   cmd.StringSlice("handle-domains"),
 			RotationKeyPath: cmd.String("rotation-key-path"),
 			JwkPath:         cmd.String("jwk-path"),
 			ContactEmail:    cmd.String("contact-email"),
@@ -286,6 +312,11 @@ var runServe = &cli.Command{
 			PlcURL:            cmd.String("plc-url"),
 			YubicoClientID:    cmd.String("yubico-client-id"),
 			YubicoAPIKey:      cmd.String("yubico-api-key"),
+			SpacesMigration: server.SpacesMigrationConfig{
+				State:           cmd.String("spaces-migration"),
+				PublishInterval: cmd.Duration("spaces-migration-publish-interval"),
+				JitterWindow:    cmd.Duration("spaces-migration-jitter-window"),
+			},
 		})
 		if err != nil {
 			fmt.Printf("error creating cocoon: %v", err)
@@ -705,6 +736,7 @@ func newAgentServer(cmd *cli.Context) (*server.Server, error) {
 		DatabaseURL:       cmd.String("database-url"),
 		Did:               cmd.String("did"),
 		Hostname:          cmd.String("hostname"),
+		HandleDomains:     cmd.StringSlice("handle-domains"),
 		RotationKeyPath:   cmd.String("rotation-key-path"),
 		JwkPath:           cmd.String("jwk-path"),
 		ContactEmail:      cmd.String("contact-email"),

@@ -1,5 +1,7 @@
 package models
 
+import "time"
+
 // Spaces (permissioned data). The reference PDS keeps these tables in each
 // account's own store; here they share one database, so every row carries the
 // DID of the account it belongs to (Did).
@@ -160,5 +162,36 @@ func SpaceModels() []any {
 		&SpaceNotifyRegistration{}, &SpaceNotificationRetry{},
 		&SpaceSyncerNotificationRetry{},
 		&RevokedSpaceCredential{}, &SpaceUsedJti{},
+		&SpacesMigration{}, &SpacesMigrationState{}, &ReservedKemKey{},
 	}
+}
+
+// SpacesMigration tracks publishing an account's #atproto_kem key to its DID
+// document: accounts from before the key existed, and accounts that brought
+// their DID. An account whose genesis operation published its key has no row.
+type SpacesMigration struct {
+	Did                 string `gorm:"primaryKey"`
+	KemPublishedAt      *time.Time
+	UnpublishableReason *string
+	Attempts            int
+	LastError           *string
+	// NextAttemptAt is nil while the account waits to be activated.
+	NextAttemptAt *time.Time `gorm:"index"`
+	Priority      int
+}
+
+// SpacesMigrationState is when this PDS starts publishing keys, picked once
+// at random within the jitter window. A single row, ID 1.
+type SpacesMigrationState struct {
+	ID             uint `gorm:"primaryKey"`
+	PublishStartAt time.Time
+}
+
+// ReservedKemKey is a #atproto_kem key reserved with
+// com.atproto.server.reserveKemKey, for an account migrating in.
+type ReservedKemKey struct {
+	KeyDid     string  `gorm:"primaryKey"`
+	Did        *string `gorm:"index"`
+	PrivateKey []byte
+	CreatedAt  time.Time
 }

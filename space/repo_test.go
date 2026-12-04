@@ -19,7 +19,7 @@ import (
 // Ported from packages/space/src/star.test.ts and packages/space/tests/sync.test.ts.
 
 const (
-	repoSpace = "at://did:example:space/space/app.bsky.group/test"
+	repoSpace = "at:space/did:example:space/app.bsky.group/test"
 	repoDid   = "did:example:alice"
 )
 
@@ -298,7 +298,7 @@ func TestRepoStar(t *testing.T) {
 		p.Repo = "did:example:bob"
 		expectVerr(t, archive, p, "commit is not for the repo and space requested")
 		p = repoParams(t, commit)
-		p.Space = "at://did:example:space/space/app.bsky.group/other"
+		p.Space = "at:space/did:example:space/app.bsky.group/other"
 		expectVerr(t, archive, p, "commit is not for the repo and space requested")
 		expectVerr(t, writeRawRepo(t, with("repo", "did:example:bob"), pairsOf(recs)), repoParams(t, commit), "commit is not for the repo and space requested")
 		expectVerr(t, writeRawRepo(t, with("$type", "other"), pairsOf(recs)), repoParams(t, commit), "invalid repo metadata")

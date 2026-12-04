@@ -25,7 +25,7 @@ func (s *Server) handleAdminMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
 		username, password, ok := e.Request().BasicAuth()
 		if !ok || username != "admin" || password != s.config.AdminPassword {
-			return helpers.InputError(e, to.StringPtr("Unauthorized"))
+			return e.JSON(401, map[string]string{"error": "AuthenticationRequired"})
 		}
 
 		if err := next(e); err != nil {
@@ -33,6 +33,17 @@ func (s *Server) handleAdminMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 		}
 
 		return nil
+	}
+}
+
+func (s *Server) handleModeratorMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
+	admin := s.handleAdminMiddleware(next)
+	return func(e echo.Context) error {
+		if strings.HasPrefix(e.Request().Header.Get("authorization"), "Bearer ") {
+			// TODO: accept service auth from a configured moderation service (ozone)
+			return e.JSON(401, map[string]string{"error": "UntrustedIss"})
+		}
+		return admin(e)
 	}
 }
 
@@ -74,6 +85,10 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 		}
 		claims, ok := token.Claims.(jwt.MapClaims)
 		if !ok {
+			return helpers.InvalidTokenError(e)
+		}
+		// Nor is a space token sent as a bearer token.
+		if typ, _ := token.Header["typ"].(string); space.IsTokenTyp(typ) {
 			return helpers.InvalidTokenError(e)
 		}
 

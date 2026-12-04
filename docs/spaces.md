@@ -1,20 +1,18 @@
 # Spaces (permissioned data)
 
-Cocoon implements the ATProto Spaces alpha: permissioned data that never
-reaches the firehose. It tracks the reference implementation's November 12,
-2026 alpha (`permissioned-data-alpha` at `d4def6e9`, published as
-`0.0.0-spaces-alpha-20261112204144`). The lexicons are vendored unmodified in
+Cocoon implements ATProto Spaces: permissioned data that never reaches the
+firehose. It tracks the reference PDS 0.6.0 (`@atproto/pds@0.6.0`), the first
+release with spaces. The lexicons are vendored unmodified in
 `lexicons/com/atproto/{space,memberspace,managedspace,personalspace}` (see
-`lexicons/SOURCE`). The alpha changes often and has no backwards
-compatibility, so a format change upstream replaces the old one here.
+`lexicons/SOURCE`).
 
 ## What a space is
 
 A space is a group's private data, addressed as
-`at://{authority}/space/{spaceType}/{skey}`. Its authority (a DID) decides who
+`at:space/{authority}/{spaceType}/{skey}`. Its authority (a DID) decides who
 may read and write. Each member who writes keeps a space repo for it on their
 own PDS, and the space is the union of those repos. A record in a space is
-addressed as `at://{authority}/space/{spaceType}/{skey}/{author}/{collection}/{rkey}`.
+addressed as `at:space/{authority}/{spaceType}/{skey}/{author}/{collection}/{rkey}`.
 
 A space repo is a flat set of records rather than an MST. Its commit names the
 repo, space and rev and carries the digest of an LtHash set hash (`data`), but
@@ -84,14 +82,33 @@ archive: the commit as metadata, then each record in path order).
   `listRepoOps` and `getRecord` answer with an `Atproto-Space-Commit` or
   `Atproto-Space-Record` header and an `hmac-sha256` signature over it, keyed by
   the HPKE secret export (DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, export-only
-  AEAD, info `atproto-mac`). Accounts created before KEM keys existed get one
-  from a background backfill at startup, which publishes it to PLC when this
-  PDS holds a rotation key for the account and is its current PDS. Otherwise
-  the account must publish the key itself, from `getRecommendedDidCredentials`.
+  AEAD, info `atproto-mac`). Accounts created before KEM keys existed, and
+  accounts that bring their DID, get theirs from the spaces migration (below).
 - **Migration**: `exportSpaceMeta` and `importSpaceMeta` carry a space's
   policy, member list and writer set between hosts as a STAR archive
   (`atproto-space-meta`), and `getRepo` / `importRepo` carry an account's repo,
-  all as `application/vnd.dasl.star`.
+  all as `application/vnd.dasl.star`. An account migrating in can reserve its
+  KEM key with `com.atproto.server.reserveKemKey` and name it in its DID
+  document before it moves.
+
+## Spaces migration
+
+Every account needs its `#atproto_kem` key in its DID document. A new account
+publishes it in its genesis operation. For every other account, a background
+publisher adds it to PLC, one account at a time, starting at a random time
+within a window and backing off when PLC answers 429 or 5xx. Deactivated
+accounts wait until they're activated. An account it can't publish for (a
+did:web, a tombstoned DID, or a rotation or signing key this PDS doesn't hold)
+publishes the key itself, from `getRecommendedDidCredentials`. Progress is in
+`/xrpc/_health` under `spacesMigration`.
+
+Settings:
+
+| Setting | Default | |
+| --- | --- | --- |
+| `COCOON_SPACES_MIGRATION` | `enabled` | `enabled`, `disabled`, or `complete` once every key is published. When complete, `submitPlcOperation` refuses every operation without the key (`IncorrectKemKey`), and activation requires the document to name it. Before that, it refuses one only when the current document lists the key. |
+| `COCOON_SPACES_MIGRATION_PUBLISH_INTERVAL` | `4.5s` | Pause between two accounts. |
+| `COCOON_SPACES_MIGRATION_JITTER_WINDOW` | `24h` | Window the first publish starts within. |
 
 ## OAuth
 
@@ -122,13 +139,19 @@ the reference.
   can't write, manage its spaces or mint delegation tokens, as in the
   reference. A taken-down or deactivated space authority stops issuing
   credentials and listing writers (`RepoTakendown`, `RepoDeactivated`), but
-  keeps accepting repo update notifications. Cocoon does not accept its admin
-  password on the space read methods, nor a session created with
-  `allowTakendown` for exporting a taken-down account's spaces; both are
-  reference-only conveniences.
-- **One retry worker.** The reference elects a notification retry worker and a
-  KEM key backfill worker with leases. Cocoon runs each once in process. The
-  worker also resends syncer notices (deletion and registration expiry).
+  keeps accepting repo update notifications. A taken-down account exports its
+  own spaces with its usual session, since Cocoon has no `allowTakendown`
+  sessions. Cocoon does not accept its admin password on the space read
+  methods.
+- **One retry worker.** The reference elects a notification retry worker and
+  leases spaces migration rows to several publishers. Cocoon runs each once in
+  process. The worker also resends syncer notices (deletion and registration
+  expiry).
+- **No rate limits.** The reference limits space writes per account and
+  notifications per sender. Cocoon has no rate limiter, for repo writes either.
+- **No import settings.** The reference's `acceptingImports` and
+  `maxImportSize` settings aren't here. Space imports take the same size
+  limit as `com.atproto.repo.importRepo`.
 - **No garbage collection.** Like the reference, Cocoon does not yet discard
   empty space repos or drop empty and removed repos from the writer set.
 - **Syncer registrations.** The reference keeps them in the authority's actor
@@ -148,6 +171,16 @@ the reference.
 - **Unresolvable space type.** The reference refuses to issue a token when a
   bare `space:<type>` grant's declaration can't be resolved. Cocoon issues the
   grant unchanged, which permits no writes.
+
+## Upgrading from the November 12 alpha
+
+- Space URIs changed from `at://{authority}/space/{spaceType}/{skey}` to
+  `at:space/{authority}/{spaceType}/{skey}`. Stored URIs are rewritten when the
+  PDS starts, and the old form is refused afterwards, as in the reference.
+- The KEM key backfill is replaced by the spaces migration (above).
+
+Syncers, managing apps and other repo hosts must be upgraded too: a host on
+the old URI format can't name the same space.
 
 ## Upgrading from the October 22 alpha
 
@@ -191,7 +224,8 @@ the reference case it ports.
 | `pds/tests/space/migration.test.ts` | `server/space_migration_test.go` |
 | `pds/tests/space-scope.test.ts` | `server/space_scope_test.go` |
 | `pds/tests/client-attestation.test.ts` | `server/space_attestation_test.go` |
-| `pds/tests/space/kem-key-backfill.test.ts`, `plc-operations.test.ts` (KEM keys) | `server/kem_key_test.go` |
+| `pds/tests/plc-operations.test.ts` (KEM keys) | `server/kem_key_test.go` |
+| `pds/src/spaces-migration/*.test.ts`, `pds/tests/kem-key-*.test.ts` | `server/spaces_migration_test.go` |
 
 The server tests run on a network of in-process PDSes sharing one in-memory DID
 directory (`server/space_net_test.go`, `server/space_net_creds_test.go`), the
@@ -201,6 +235,5 @@ simplespace configs.
 
 Cases that don't apply, each noted in its test file: the app-password cases,
 the cases that mock the clock or a background queue, the retry-worker and
-backfill leases, the admin-token and `allowTakendown` export cases, the
-space-record takedown subject cases, and the upstream `it.todo` for oplog
+publisher leases, the admin-token case, and the upstream `it.todo` for oplog
 pruning.

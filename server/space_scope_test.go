@@ -258,22 +258,23 @@ func TestSpaceScopeManagementGrants(t *testing.T) {
 		mustOK(t, scopeRawPost(t, authOAuth(alice, grant("manage=create&manage=update")), "com.atproto.space.importSpaceMeta", starContentType, archive))
 	})
 
-	t.Run("imports a repo with create on every collection it carries", func(t *testing.T) {
+	t.Run("imports a repo with full access to the space", func(t *testing.T) {
 		sp := createSpace(t, alice, spaceOpts{skey: "archive-import"})
 		mustOK(t, doWrite(alice, sp, writeOpts{collection: testCollection, rkey: "archived"}))
 		mustOK(t, doWrite(alice, sp, writeOpts{collection: testCollectionAlt, rkey: "archived"}))
 		archive := mustOK(t, alice.get("com.atproto.space.getRepo", map[string]string{"space": sp, "repo": alice.did})).raw
 
 		for _, params := range []string{
-			// An update grant does not let an archive in: importRepo creates.
-			"collection=*&action=update",
-			// Nor does a create grant for only one of the two collections.
-			"collection=" + testCollection + "&action=create",
+			// An import replaces every collection, so creating them is not
+			// enough.
+			"collection=*&action=create",
+			// Nor is every action on just the collections the archive holds.
+			"collection=" + testCollection + "&collection=" + testCollectionAlt,
 		} {
 			res := scopeRawPost(t, authOAuth(alice, grant(params)), "com.atproto.space.importRepo", starContentType, archive)
 			expectErr(t, res, 403, "InsufficientScope")
 		}
-		mustOK(t, scopeRawPost(t, authOAuth(alice, grant("collection=*&action=create")), "com.atproto.space.importRepo", starContentType, archive))
+		mustOK(t, scopeRawPost(t, authOAuth(alice, grant("collection=*")), "com.atproto.space.importRepo", starContentType, archive))
 	})
 
 	t.Run("names the space type with the spaceType parameter", func(t *testing.T) {

@@ -644,7 +644,7 @@ func TestSpaceRecordsValidation(t *testing.T) {
 		res := doWrite(r.alice, sp, writeOpts{
 			collection: testCollection, record: testRecord(testCollectionAlt, "mismatched"),
 		})
-		expectErr(t, res, 400, "InvalidRecord")
+		expectErr(t, res, 400, "InvalidRequest")
 	})
 
 	t.Run("reports unknown for a collection with no resolvable schema", func(t *testing.T) {
@@ -656,7 +656,7 @@ func TestSpaceRecordsValidation(t *testing.T) {
 
 	t.Run("refuses an unvalidatable record when validation is demanded", func(t *testing.T) {
 		sp := createSpace(t, r.alice, spaceOpts{})
-		expectErr(t, doWrite(r.alice, sp, writeOpts{text: "strict", validate: boolp(true)}), 400, "InvalidRecord")
+		expectErr(t, doWrite(r.alice, sp, writeOpts{text: "strict", validate: boolp(true)}), 400, "InvalidRequest")
 	})
 
 	t.Run("refuses a record over the size limit", func(t *testing.T) {

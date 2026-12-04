@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
@@ -76,6 +77,7 @@ type Server struct {
 
 	http          *http.Client
 	httpd         *http.Server
+	listen        func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
 	mail          *mailyak.MailYak
 	mailLk        *sync.Mutex
 	echo          *echo.Echo
@@ -115,6 +117,8 @@ type Server struct {
 	spaceHTTP     *http.Client
 	spaceHTTPOnce sync.Once
 
+	spacesMigration *spacesMigrationPublisher
+
 	// Responses from other services are forwarded with this client. It is never
 	// nil in production: the proxy paths must not fall back to
 	// http.DefaultClient, which has no response-header timeout.
@@ -136,13 +140,14 @@ type Args struct {
 	Logger *slog.Logger
 
 	LogLevel        slog.Level
-	Addr            string
+	Addr            string // TCP address (":8080") or "unix:/path/to/socket"
 	DbName          string
 	DbType          string
 	DatabaseURL     string
 	Version         string
 	Did             string
 	Hostname        string
+	HandleDomains   []string
 	RotationKeyPath string
 	JwkPath         string
 	ContactEmail    string
@@ -182,6 +187,10 @@ type Args struct {
 	// AgentsPerHour bounds how many agents one principal creates an hour
 	// (default 120).
 	AgentsPerHour int
+
+	// SpacesMigration paces publishing the #atproto_kem keys of accounts
+	// created before they existed.
+	SpacesMigration SpacesMigrationConfig
 }
 
 type config struct {
@@ -189,6 +198,7 @@ type config struct {
 	Version           string
 	Did               string
 	Hostname          string
+	HandleDomains     []string
 	ContactEmail      string
 	EnforcePeering    bool
 	Relays            []string
@@ -201,6 +211,7 @@ type config struct {
 	FallbackProxy     string
 	AgentPrincipals   []string
 	AgentsPerHour     int
+	SpacesMigration   SpacesMigrationConfig
 }
 
 type CustomValidator struct {
@@ -329,8 +340,25 @@ func New(args *Args) (*Server, error) {
 
 	logger := args.Logger.With("name", "New")
 
+	handleDomains, err := handleDomainsFor(args.Hostname, args.HandleDomains)
+	if err != nil {
+		return nil, err
+	}
+
 	if args.Addr == "" {
 		return nil, fmt.Errorf("addr must be set")
+	}
+
+	if _, _, err := parseListenAddr(args.Addr); err != nil {
+		return nil, fmt.Errorf("invalid addr: %w", err)
+	}
+
+	switch args.SpacesMigration.State {
+	case "":
+		args.SpacesMigration.State = spacesMigrationEnabled
+	case spacesMigrationEnabled, "disabled", spacesMigrationComplete:
+	default:
+		return nil, fmt.Errorf("spaces migration must be enabled, disabled or complete, not %q", args.SpacesMigration.State)
 	}
 
 	if args.DbName == "" {
@@ -373,7 +401,14 @@ func New(args *Args) (*Server, error) {
 
 	e.Pre(middleware.RemoveTrailingSlash())
 	e.Pre(slogecho.New(args.Logger.With("component", "slogecho")))
-	e.Use(echo_session.Middleware(sessions.NewCookieStore([]byte(args.SessionSecret))))
+	store := sessions.NewCookieStore([]byte(args.SessionSecret))
+	// Every decoded session inherits these defaults, including flash-only saves.
+	store.MaxAge(int(AccountSessionMaxAge.Seconds()))
+	store.Options.HttpOnly = true
+	store.Options.SameSite = http.SameSiteLaxMode
+	store.Options.Secure = args.Version != "dev"
+	e.Use(browserSecurityHeaders)
+	e.Use(echo_session.Middleware(store))
 	e.Use(echoprometheus.NewMiddleware("cocoon"))
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
 		AllowOrigins:     []string{"*"},
@@ -437,7 +472,16 @@ func New(args *Args) (*Server, error) {
 		}
 		logger.Info("connected to PostgreSQL database")
 	default:
-		gdb, err = gorm.Open(sqlite.Open(args.DbName), &gorm.Config{})
+		// Every pooled connection waits for the write lock, and transactions
+		// take it up front, so concurrent writers queue instead of failing
+		// with "database is locked".
+		dsn := args.DbName
+		if strings.Contains(dsn, "?") {
+			dsn += "&"
+		} else {
+			dsn += "?"
+		}
+		gdb, err = gorm.Open(sqlite.Open(dsn+"_busy_timeout=10000&_txlock=immediate"), &gorm.Config{})
 		if err != nil {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
@@ -515,6 +559,7 @@ func New(args *Args) (*Server, error) {
 			Version:           args.Version,
 			Did:               args.Did,
 			Hostname:          args.Hostname,
+			HandleDomains:     handleDomains,
 			ContactEmail:      args.ContactEmail,
 			EnforcePeering:    false,
 			Relays:            args.Relays,
@@ -522,6 +567,7 @@ func New(args *Args) (*Server, error) {
 			RequireInvite:     args.RequireInvite,
 			AgentPrincipals:   args.AgentPrincipals,
 			AgentsPerHour:     args.AgentsPerHour,
+			SpacesMigration:   args.SpacesMigration,
 			SmtpName:          args.SmtpName,
 			SmtpEmail:         args.SmtpEmail,
 			SessionCookieKey:  args.SessionCookieKey,
@@ -557,6 +603,7 @@ func New(args *Args) (*Server, error) {
 				Hostname: args.Hostname,
 			},
 		}),
+		spacesMigration: newSpacesMigrationPublisher(args.SpacesMigration),
 	}
 
 	s.loadTemplates()
@@ -601,6 +648,7 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/xrpc/_health", s.handleHealth)
 	s.echo.GET("/.well-known/did.json", s.handleWellKnown)
 	s.echo.GET("/.well-known/atproto-did", s.handleAtprotoDid)
+	s.echo.GET("/tls-check", s.handleTLSCheck)
 	s.echo.GET("/.well-known/oauth-protected-resource", s.handleOauthProtectedResource)
 	s.echo.GET("/.well-known/oauth-authorization-server", s.handleOauthAuthorizationServer)
 	s.echo.GET("/robots.txt", s.handleRobots)
@@ -611,6 +659,7 @@ func (s *Server) addRoutes() {
 	s.echo.POST("/xrpc/com.atproto.server.createSession", s.handleCreateSession)
 	s.echo.GET("/xrpc/com.atproto.server.describeServer", s.handleDescribeServer)
 	s.echo.POST("/xrpc/com.atproto.server.reserveSigningKey", s.handleServerReserveSigningKey)
+	s.echo.POST("/xrpc/com.atproto.server.reserveKemKey", s.handleServerReserveKemKey)
 
 	s.echo.GET("/xrpc/com.atproto.repo.describeRepo", s.handleDescribeRepo, s.handleRepoReadMiddleware)
 	s.echo.GET("/xrpc/com.atproto.sync.listRepos", s.handleListRepos)
@@ -696,8 +745,8 @@ func (s *Server) addRoutes() {
 	// admin routes
 	s.echo.POST("/xrpc/com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)
 	s.echo.POST("/xrpc/com.atproto.server.createInviteCodes", s.handleCreateInviteCodes, s.handleAdminMiddleware)
-	s.echo.GET("/xrpc/com.atproto.admin.getSubjectStatus", s.handleAdminGetSubjectStatus, s.handleAdminMiddleware)
-	s.echo.POST("/xrpc/com.atproto.admin.updateSubjectStatus", s.handleAdminUpdateSubjectStatus, s.handleAdminMiddleware)
+	s.echo.GET("/xrpc/com.atproto.admin.getSubjectStatus", s.handleAdminGetSubjectStatus, s.handleModeratorMiddleware)
+	s.echo.POST("/xrpc/com.atproto.admin.updateSubjectStatus", s.handleAdminUpdateSubjectStatus, s.handleModeratorMiddleware)
 
 	s.addSpaceRoutes()
 
@@ -736,21 +785,84 @@ func (s *Server) Migrate() error {
 	return errors.Join(errs...)
 }
 
-// serveListener binds addr for the HTTP server with Multipath TCP explicitly
-// disabled. Go 1.24 enabled MPTCP on listeners by default on Linux, and a
-// GODEBUG value in the environment overrides the go.mod default, so the socket
-// is opted out here where nothing in the environment can turn it back on.
-// Cocoon only ever speaks plain TCP.
+// parseListenAddr resolves addr into the network and address for net.Listen.
+// A "unix:" prefix selects a Unix domain socket; everything else is TCP.
+func parseListenAddr(addr string) (network, address string, err error) {
+	if path, ok := strings.CutPrefix(addr, "unix:"); ok {
+		if path == "" {
+			return "", "", fmt.Errorf("unix socket path must not be empty")
+		}
+		return "unix", path, nil
+	}
+
+	return "tcp", addr, nil
+}
+
+// serveListener binds addr for the HTTP server. TCP listeners explicitly
+// disable Multipath TCP: Go 1.24 enabled it by default on Linux, and a GODEBUG
+// value in the environment overrides the go.mod default, so the socket is
+// opted out here where nothing in the environment can turn it back on.
 func serveListener(ctx context.Context, addr string) (net.Listener, error) {
 	// ListenAndServe defaulted to :http for an empty address; keep that.
 	if addr == "" {
 		addr = ":http"
 	}
 
+	network, address, err := parseListenAddr(addr)
+	if err != nil {
+		return nil, err
+	}
+	if network == "unix" {
+		return serveUnixListener(ctx, address)
+	}
+
 	var lc net.ListenConfig
 	lc.SetMultipathTCP(false)
 
-	return lc.Listen(ctx, "tcp", addr)
+	return lc.Listen(ctx, network, address)
+}
+
+// serveUnixListener binds a Unix domain socket at path. A socket left behind by
+// an unclean shutdown cannot be bound again, so stale sockets are removed. An
+// existing file that is not a socket is left alone, and a socket another
+// process is still listening on is never hijacked.
+func serveUnixListener(ctx context.Context, path string) (net.Listener, error) {
+	return listenUnix(ctx, path, probeUnixSocket)
+}
+
+func probeUnixSocket(path string) error {
+	conn, err := net.DialTimeout("unix", path, 100*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+func listenUnix(ctx context.Context, path string, probe func(path string) error) (net.Listener, error) {
+	fi, err := os.Lstat(path)
+	switch {
+	case err == nil && fi.Mode()&os.ModeSocket == 0:
+		return nil, fmt.Errorf("unix socket path %q exists and is not a socket", path)
+	case err == nil:
+		probeErr := probe(path)
+		if probeErr == nil {
+			return nil, fmt.Errorf("unix socket path %q is already in use", path)
+		}
+		// Only a refused connection shows nothing is listening. A timeout or
+		// a permission error can come from a live listener, whose socket
+		// must not be unlinked out from under it.
+		if !errors.Is(probeErr, syscall.ECONNREFUSED) && !errors.Is(probeErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("unix socket path %q exists and could not be probed: %w", path, probeErr)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("remove stale unix socket %q: %w", path, err)
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, fmt.Errorf("check unix socket path %q: %w", path, err)
+	}
+
+	var lc net.ListenConfig
+	return lc.Listen(ctx, "unix", path)
 }
 
 func (s *Server) Serve(ctx context.Context) error {
@@ -766,20 +878,22 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	logger.Info("starting cocoon")
 
-	go func() {
-		ln, err := serveListener(ctx, s.httpd.Addr)
-		if err != nil {
-			panic(err)
-		}
+	listen := s.listen
+	if listen == nil {
+		listen = serveListener
+	}
+	ln, err := listen(ctx, s.httpd.Addr)
+	if err != nil {
+		return fmt.Errorf("listen on %q: %w", s.httpd.Addr, err)
+	}
+	logger.Info("listening for HTTP", "network", ln.Addr().Network(), "addr", ln.Addr())
 
-		if err := s.httpd.Serve(ln); err != nil {
-			panic(err)
-		}
-	}()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- s.httpd.Serve(ln) }()
 
 	go s.backupRoutine()
 	s.startSpaceWorkers()
-	go s.kemKeyBackfillRoutine(ctx)
+	go s.spacesMigrationRoutine(ctx)
 	go s.oauthTokenCleanupRoutine(ctx)
 
 	go func() {
@@ -788,7 +902,26 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 	}()
 
-	<-ctx.Done()
+	var httpErr error
+	select {
+	case <-ctx.Done():
+	case httpErr = <-serveErr:
+		// The HTTP server stopped on its own: fail rather than keep running
+		// a process that serves nothing.
+		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", httpErr)
+	}
+
+	// Closing the server also closes its listeners, which unlinks the unix
+	// socket. Without this the socket would be left behind on a clean shutdown.
+	if err := s.httpd.Close(); err != nil {
+		logger.Error("error closing http server", "err", err)
+	}
+	if httpErr != nil {
+		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
+	}
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", err)
+	}
 
 	fmt.Println("shut down")
 

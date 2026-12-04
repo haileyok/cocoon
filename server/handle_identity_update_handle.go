@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 type ComAtprotoIdentityUpdateHandleRequest struct {
@@ -38,6 +40,21 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 	}
 
 	ctx := context.WithValue(e.Request().Context(), "skip-cache", true)
+
+	handle, herr := s.normalizeAndValidateHandle(ctx, req.Handle, repo.Repo.Did)
+	if herr != nil {
+		return herr.respond(e)
+	}
+	req.Handle = handle
+
+	actor, err := s.getActorByHandle(ctx, req.Handle)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		logger.Error("error looking up handle in db", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+	if err == nil && actor.Did != repo.Repo.Did {
+		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
+	}
 
 	if strings.HasPrefix(repo.Repo.Did, "did:plc:") {
 		lastOp, lastCid, err := s.plcClient.GetLastOp(ctx, repo.Repo.Did)

@@ -105,13 +105,13 @@ func (s *Server) handleCreateAgentXrpc(e echo.Context) error {
 	if err := e.Bind(&in); err != nil {
 		return helpers.InputError(e, nil)
 	}
-	domain := "." + s.config.Hostname
+	domains := s.handleDomains()
 	handle := strings.ToLower(strings.TrimSpace(in.Handle))
 	if handle == "" {
-		handle = "a-" + strings.ToLower(helpers.RandomVarchar(10)) + domain
+		handle = "a-" + strings.ToLower(helpers.RandomVarchar(10)) + domains[0]
 	}
-	if !strings.HasSuffix(handle, domain) || len(handle) <= len(domain) {
-		return e.JSON(400, map[string]string{"error": "InvalidHandle", "message": "an agent's handle ends in " + domain})
+	if !slices.ContainsFunc(domains, func(d string) bool { return strings.HasSuffix(handle, d) && len(handle) > len(d) }) {
+		return e.JSON(400, map[string]string{"error": "InvalidHandle", "message": "an agent's handle ends in " + strings.Join(domains, " or ")})
 	}
 	if in.RecoveryKey != "" {
 		if _, err := atcrypto.ParsePublicDIDKey(in.RecoveryKey); err != nil {

@@ -7,7 +7,10 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
-// Ref names a space: at://{authority}/space/{spaceType}/{skey}.
+// SpaceURIPrefix starts every space URI.
+const SpaceURIPrefix = "at:space/"
+
+// Ref names a space: at:space/{authority}/{spaceType}/{skey}.
 type Ref struct {
 	Authority string
 	Type      string
@@ -16,15 +19,15 @@ type Ref struct {
 
 // ParseRef parses a space URI (the lexicon's space-ref format).
 func ParseRef(s string) (Ref, error) {
-	rest, ok := strings.CutPrefix(s, "at://")
+	rest, ok := strings.CutPrefix(s, SpaceURIPrefix)
 	if !ok {
 		return Ref{}, fmt.Errorf("not a space uri: %s", s)
 	}
 	parts := strings.Split(rest, "/")
-	if len(parts) != 4 || parts[1] != "space" {
+	if len(parts) != 3 {
 		return Ref{}, fmt.Errorf("not a space uri: %s", s)
 	}
-	r := Ref{Authority: parts[0], Type: parts[2], Skey: parts[3]}
+	r := Ref{Authority: parts[0], Type: parts[1], Skey: parts[2]}
 	if _, err := syntax.ParseDID(r.Authority); err != nil {
 		return Ref{}, fmt.Errorf("not a space uri: %s", s)
 	}
@@ -38,11 +41,11 @@ func ParseRef(s string) (Ref, error) {
 }
 
 func (r Ref) String() string {
-	return "at://" + r.Authority + "/space/" + r.Type + "/" + r.Skey
+	return SpaceURIPrefix + r.Authority + "/" + r.Type + "/" + r.Skey
 }
 
 // RecordURI is a record's URI within the space:
-// at://{authority}/space/{spaceType}/{skey}/{author}/{collection}/{rkey}.
+// at:space/{authority}/{spaceType}/{skey}/{author}/{collection}/{rkey}.
 func (r Ref) RecordURI(author, collection, rkey string) string {
 	return r.String() + "/" + author + "/" + collection + "/" + rkey
 }

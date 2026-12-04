@@ -22,15 +22,12 @@ package server
 //     addRevokedSpaceCredentials; neither the clock nor the prune is
 //     injectable, and asserting on direct storage writes would test the
 //     assertion rather than the PDS.
-//   - 'refuses space records as takedown subjects' and 'reports a space record
-//     as not taken down': com.atproto.admin.* takes repo subjects only in
-//     Cocoon (any other subject is UnsupportedSubject), and space records have
-//     no admin takedown state to report.
-//   - 'lets an admin read any space repo, including a taken-down one' and
-//     'lets a taken-down account export its spaces': neither applies — no admin
-//     credential reaches a space read in Cocoon (the reference's admin_token),
-//     and com.atproto.server.createSession has no allowTakendown, so a
-//     taken-down account cannot obtain the session those cases use.
+//   - 'lets an admin read any space repo, including a taken-down one': no admin
+//     credential reaches a space read in Cocoon (the reference's admin_token).
+//   - 'lets a taken-down account export its spaces' is ported with the
+//     account's ordinary session, since com.atproto.server.createSession has
+//     no allowTakendown. Reads beyond export answer RepoTakendown, where the
+//     reference refuses the takendown session itself with InvalidToken.
 
 import (
 	"context"
@@ -265,9 +262,7 @@ func TestSpaceAuthCredentials(t *testing.T) {
 
 		cred := credentialFor(t, r.carol, r.pds1, sp)
 		res := r.pds1.get("com.atproto.space.getLatestCommit", map[string]string{"space": sp, "repo": r.alice.did}, map[string]string{"Authorization": "Bearer " + cred.credential})
-		if res.status < 400 {
-			t.Fatalf("accepted a credential as a bearer token: %s", res.raw)
-		}
+		expectErr(t, res, 400, "InvalidToken")
 		mustOK(t, cred.get(t, r.pds1, "com.atproto.space.getLatestCommit", map[string]string{"space": sp, "repo": r.alice.did}))
 	})
 
@@ -670,6 +665,49 @@ func TestSpaceAuthTakedowns(t *testing.T) {
 		// Gated, not deleted.
 		if len(mustOK(t, readOps()).list("ops")) != 1 {
 			t.Fatal("expected one op after the takedown lifted")
+		}
+	})
+
+	t.Run("lets a taken-down account export its spaces", func(t *testing.T) {
+		josie := r.pds1.createActor("josie")
+		sp := createSpace(t, josie, spaceOpts{})
+		blob, blobCid := spaceBlobsUpload(t, josie, []byte{4, 5, 6})
+		mustOK(t, doWrite(josie, sp, writeOpts{record: spaceBlobsRecord("hi", blob)}))
+
+		takedown(t, josie, true)
+		defer takedown(t, josie, false)
+		params := map[string]string{"space": sp, "repo": josie.did}
+		if got := mustOK(t, josie.get("com.atproto.space.listSpaces", nil)).list("spaces"); len(got) != 1 || got[0]["space"] != sp {
+			t.Fatalf("listSpaces: %+v", got)
+		}
+		mustOK(t, josie.get("com.atproto.space.exportSpaceMeta", map[string]string{"space": sp}))
+		mustOK(t, josie.get("com.atproto.space.getRepo", params))
+		if cids := mustOK(t, josie.get("com.atproto.space.listBlobs", params)).body["cids"]; fmt.Sprint(cids) != "["+blobCid+"]" {
+			t.Fatalf("listBlobs: %v", cids)
+		}
+		mustOK(t, josie.get("com.atproto.space.getBlob", map[string]string{"space": sp, "repo": josie.did, "cid": blobCid}))
+
+		// Nothing beyond export.
+		expectErr(t, josie.get("com.atproto.space.listRecords", params), 400, "RepoTakendown")
+		authExpectMsg(t, doWrite(josie, sp, writeOpts{text: "no"}), 401, "AccountTakedown", "taken down")
+	})
+
+	t.Run("refuses a space record as a takedown subject", func(t *testing.T) {
+		sp := createSpace(t, r.alice, spaceOpts{members: []*actor{r.dan}})
+		w := mustOK(t, doWrite(r.dan, sp, writeOpts{}))
+		r.pds1.s.config.AdminPassword = "admin-pass"
+		admin := map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:admin-pass"))}
+		subject := map[string]any{"$type": "com.atproto.repo.strongRef", "uri": w.str("uri"), "cid": w.str("cid")}
+
+		res := r.pds1.net.do(http.MethodPost, r.pds1.url, "com.atproto.admin.updateSubjectStatus", nil,
+			map[string]any{"subject": subject, "takedown": map[string]any{"applied": true}}, admin)
+		authExpectMsg(t, res, 400, "InvalidRequest", "Space records cannot be taken down")
+
+		// And reports one as not taken down.
+		got := mustOK(t, r.pds1.net.do(http.MethodGet, r.pds1.url, "com.atproto.admin.getSubjectStatus",
+			url.Values{"uri": {w.str("uri")}}, nil, admin))
+		if fmt.Sprint(got.body["subject"]) != fmt.Sprint(subject) || fmt.Sprint(got.body["takedown"]) != "map[applied:false]" {
+			t.Fatalf("getSubjectStatus: %s", got.raw)
 		}
 	})
 

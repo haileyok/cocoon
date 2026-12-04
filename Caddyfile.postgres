@@ -1,4 +1,13 @@
-{$COCOON_HOSTNAME} {
+{
+	on_demand_tls {
+		ask http://cocoon:8080/tls-check
+	}
+}
+
+{$COCOON_HOSTNAME}, *.{$COCOON_HOSTNAME} {
+	tls {
+		on_demand
+	}
 	reverse_proxy cocoon:8080
 
 	encode gzip

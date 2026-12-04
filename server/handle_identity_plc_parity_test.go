@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,8 +41,10 @@ import (
 type plcTestServer struct {
 	srv    *httptest.Server
 	status int
-	log    identity.DidAuditLog
-	ops    []plc.Operation
+	// readStatus, when set, answers reads of the log and data with it.
+	readStatus int
+	log        identity.DidAuditLog
+	ops        []plc.Operation
 }
 
 func newPlcTestServer(t *testing.T) *plcTestServer {
@@ -55,9 +58,25 @@ func newPlcTestServer(t *testing.T) *plcTestServer {
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
+		if r.Method == http.MethodGet && p.readStatus != 0 {
+			w.WriteHeader(p.readStatus)
+			return
+		}
 		if len(path) > 10 && path[len(path)-10:] == "/log/audit" {
 			w.Header().Set("content-type", "application/json")
 			json.NewEncoder(w).Encode(p.log)
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(path, "/data") && len(p.log) > 0 {
+			last := p.log[len(p.log)-1]
+			w.Header().Set("content-type", "application/json")
+			json.NewEncoder(w).Encode(identity.DidData{
+				Did:                 last.Did,
+				VerificationMethods: last.Operation.VerificationMethods,
+				RotationKeys:        last.Operation.RotationKeys,
+				AlsoKnownAs:         last.Operation.AlsoKnownAs,
+				Services:            last.Operation.Services,
+			})
 			return
 		}
 		if r.Method != http.MethodPost {

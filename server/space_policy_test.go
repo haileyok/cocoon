@@ -225,7 +225,7 @@ func TestSpacePolicyLifecycle(t *testing.T) {
 	// Reference: lifecycle / "creates a space anchored on the caller own DID".
 	t.Run("creates a space anchored on the caller own DID", func(t *testing.T) {
 		sp := createSpace(t, r.alice, spaceOpts{})
-		if !strings.HasPrefix(sp, "at://"+r.alice.did+"/space/") {
+		if !strings.HasPrefix(sp, "at:space/"+r.alice.did+"/") {
 			t.Fatalf("space %s not anchored on %s", sp, r.alice.did)
 		}
 		listed := mustOK(t, r.alice.get("com.atproto.space.listSpaces", nil)).list("spaces")
@@ -336,7 +336,7 @@ func TestSpacePolicyLifecycle(t *testing.T) {
 	// Reference: lifecycle / "refuses an authority write until createSpace".
 	t.Run("refuses an authority write until createSpace", func(t *testing.T) {
 		skey := "lazy"
-		sp := "at://" + r.alice.did + "/space/" + testSpaceType + "/" + skey
+		sp := "at:space/" + r.alice.did + "/" + testSpaceType + "/" + skey
 		expectErr(t, doWrite(r.alice, sp, writeOpts{text: "too early"}), 400, "SpaceNotFound")
 		createSpace(t, r.alice, spaceOpts{skey: skey})
 		mustOK(t, doWrite(r.alice, sp, writeOpts{text: "lazy space"}))
