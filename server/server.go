@@ -154,6 +154,7 @@ type Args struct {
 	Relays          []string
 	AdminPassword   string
 	RequireInvite   bool
+	BlobUploadLimit int64
 
 	SmtpUser  string
 	SmtpPass  string
@@ -204,6 +205,7 @@ type config struct {
 	Relays            []string
 	AdminPassword     string
 	RequireInvite     bool
+	BlobUploadLimit   int64
 	SmtpEmail         string
 	SmtpName          string
 	SessionCookieKey  string
@@ -339,6 +341,13 @@ func New(args *Args) (*Server, error) {
 	}
 
 	logger := args.Logger.With("name", "New")
+
+	if args.BlobUploadLimit < 0 {
+		return nil, fmt.Errorf("blob upload limit must not be negative")
+	}
+	if args.BlobUploadLimit == 0 {
+		args.BlobUploadLimit = DefaultBlobUploadLimit
+	}
 
 	handleDomains, err := handleDomainsFor(args.Hostname, args.HandleDomains)
 	if err != nil {
@@ -565,6 +574,7 @@ func New(args *Args) (*Server, error) {
 			Relays:            args.Relays,
 			AdminPassword:     args.AdminPassword,
 			RequireInvite:     args.RequireInvite,
+			BlobUploadLimit:   args.BlobUploadLimit,
 			AgentPrincipals:   args.AgentPrincipals,
 			AgentsPerHour:     args.AgentsPerHour,
 			SpacesMigration:   args.SpacesMigration,
