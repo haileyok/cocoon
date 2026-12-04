@@ -216,26 +216,27 @@ func quoteCol(db *gorm.DB, name string) string {
 var alphaSpaceURI = regexp.MustCompile(`at://(did:[a-z]+:[^/"\s]+)/space/`)
 
 // spaceURIColumns lists every column that holds a space URI or a space record
-// URI, including inside JSON.
+// URI. A json column holds them inside a JSON document instead.
 var spaceURIColumns = []struct {
 	model  any
 	column string
+	json   bool
 }{
-	{&models.Space{}, "uri"},
-	{&models.SpacePolicy{}, "uri"},
-	{&models.MemberspaceMember{}, "space"},
-	{&models.SpaceRecord{}, "uri"},
-	{&models.SpaceRecord{}, "space"},
-	{&models.SpaceRecordBlob{}, "record_uri"},
-	{&models.SpaceRepo{}, "space"},
-	{&models.SpaceRecordOplog{}, "space"},
-	{&models.SpaceRecordOplog{}, "uri"},
-	{&models.SpaceWriter{}, "space"},
-	{&models.SpaceNotifyRegistration{}, "space"},
-	{&models.SpaceNotificationRetry{}, "space"},
-	{&models.SpaceSyncerNotificationRetry{}, "space"},
-	{&models.SpaceSyncerNotificationRetry{}, "notice_json"},
-	{&models.RevokedSpaceCredential{}, "space"},
+	{&models.Space{}, "uri", false},
+	{&models.SpacePolicy{}, "uri", false},
+	{&models.MemberspaceMember{}, "space", false},
+	{&models.SpaceRecord{}, "uri", false},
+	{&models.SpaceRecord{}, "space", false},
+	{&models.SpaceRecordBlob{}, "record_uri", false},
+	{&models.SpaceRepo{}, "space", false},
+	{&models.SpaceRecordOplog{}, "space", false},
+	{&models.SpaceRecordOplog{}, "uri", false},
+	{&models.SpaceWriter{}, "space", false},
+	{&models.SpaceNotifyRegistration{}, "space", false},
+	{&models.SpaceNotificationRetry{}, "space", false},
+	{&models.SpaceSyncerNotificationRetry{}, "space", false},
+	{&models.SpaceSyncerNotificationRetry{}, "notice_json", true},
+	{&models.RevokedSpaceCredential{}, "space", false},
 }
 
 // migrateSpaceURIs rewrites stored space URIs from the alpha format
@@ -243,29 +244,79 @@ var spaceURIColumns = []struct {
 // (at:space/{authority}/{spaceType}/{skey}). Space record URIs keep their
 // /{author}/{collection}/{rkey} suffix. Rows already in the new format are
 // left alone, so this runs once in effect.
+//
+// It runs before the server listens, so a plain column is rewritten with one
+// UPDATE: a statement per distinct value scans the table once per record
+// where the column has no index (space_record_oplogs.uri), which on a real
+// PDS takes hours.
 func migrateSpaceURIs(db *gorm.DB, logger *slog.Logger) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		for _, c := range spaceURIColumns {
 			if !tx.Migrator().HasTable(c.model) {
 				continue
 			}
-			var olds []string
-			if err := tx.Model(c.model).Where(c.column+" LIKE ?", "%at://%/space/%").Distinct().Pluck(c.column, &olds).Error; err != nil {
-				return err
+			var n int64
+			var err error
+			if c.json {
+				n, err = rewriteSpaceURIsInJSON(tx, c.model, c.column)
+			} else {
+				n, err = rewriteSpaceURIColumn(tx, c.model, c.column)
 			}
-			for _, old := range olds {
-				updated := alphaSpaceURI.ReplaceAllString(old, "at:space/$1/")
-				if updated == old {
-					continue
-				}
-				if err := tx.Model(c.model).Where(c.column+" = ?", old).Update(c.column, updated).Error; err != nil {
-					return err
-				}
+			if err != nil {
+				return fmt.Errorf("%T.%s: %w", c.model, c.column, err)
 			}
-			if len(olds) > 0 {
-				logger.Info("rewrote space uris to the at:space/ format", "model", fmt.Sprintf("%T", c.model), "column", c.column, "values", len(olds))
+			if n > 0 {
+				logger.Info("rewrote space uris to the at:space/ format", "model", fmt.Sprintf("%T", c.model), "column", c.column, "rows", n)
 			}
 		}
 		return nil
 	})
+}
+
+// rewriteSpaceURIColumn rewrites a column whose values are space URIs or
+// space record URIs: at://{authority}/space/{rest} becomes
+// at:space/{authority}/{rest}. With s the column and i the position of the
+// slash after the authority within substr(s, 6), the authority is
+// substr(s, 6, i-1), "space/" is substr(s, 6+i, 6) and the rest starts at
+// 12+i.
+func rewriteSpaceURIColumn(tx *gorm.DB, model any, column string) (int64, error) {
+	stmt := &gorm.Statement{DB: tx}
+	if err := stmt.Parse(model); err != nil {
+		return 0, err
+	}
+	instr := "instr"
+	if tx.Dialector.Name() == "postgres" {
+		instr = "strpos"
+	}
+	col := quoteCol(tx, column)
+	slash := fmt.Sprintf("%s(substr(%s, 6), '/')", instr, col)
+	sql := fmt.Sprintf(
+		"UPDATE %s SET %s = 'at:space/' || substr(%s, 6, %s - 1) || '/' || substr(%s, 12 + %s) "+
+			"WHERE %s LIKE 'at://did:%%' AND %s > 0 AND substr(%s, 6 + %s, 6) = 'space/'",
+		quoteCol(tx, stmt.Schema.Table), col, col, slash, col, slash, col, slash, col, slash)
+	res := tx.Exec(sql)
+	return res.RowsAffected, res.Error
+}
+
+// rewriteSpaceURIsInJSON rewrites space URIs inside a column of JSON
+// documents, one distinct document at a time. Only the syncer notification
+// retry queue has one, and it is small.
+func rewriteSpaceURIsInJSON(tx *gorm.DB, model any, column string) (int64, error) {
+	var olds []string
+	if err := tx.Model(model).Where(column+" LIKE ?", "%at://%/space/%").Distinct().Pluck(column, &olds).Error; err != nil {
+		return 0, err
+	}
+	var n int64
+	for _, old := range olds {
+		updated := alphaSpaceURI.ReplaceAllString(old, "at:space/$1/")
+		if updated == old {
+			continue
+		}
+		res := tx.Model(model).Where(column+" = ?", old).Update(column, updated)
+		if res.Error != nil {
+			return n, res.Error
+		}
+		n += res.RowsAffected
+	}
+	return n, nil
 }

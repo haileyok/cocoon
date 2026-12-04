@@ -21,6 +21,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"reflect"
@@ -541,5 +542,42 @@ func TestSpaceMigrateRewritesAlphaURIs(t *testing.T) {
 	var n models.SpaceSyncerNotificationRetry
 	if err := gdb.First(&n).Error; err != nil || n.Space != want || n.NoticeJson != `{"space":"`+want+`"}` {
 		t.Fatalf("notice = %q in %q, %v", n.NoticeJson, n.Space, err)
+	}
+}
+
+// The URI rewrite runs at startup, before the server listens, so it has to
+// finish quickly on a real PDS. Rewriting one distinct URI at a time scans
+// space_record_oplogs (whose uri column has no index) once per record: on a
+// PDS with ~100k oplog entries that took hours and kept the server down.
+func TestSpaceMigrateRewritesManyAlphaURIsQuickly(t *testing.T) {
+	gdb := openLegacySpaceDB(t)
+	if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	const n = 20000
+	old := "at://did:plc:alice/space/com.example.group/default"
+	ops := make([]models.SpaceRecordOplog, n)
+	for i := range ops {
+		rkey := fmt.Sprintf("3k%06d", i)
+		ops[i] = models.SpaceRecordOplog{Did: "did:plc:bob", Space: old, Rev: rkey, Action: "create", Uri: old + "/did:plc:bob/com.example.post/" + rkey, Collection: "com.example.post", Rkey: rkey}
+	}
+	if err := gdb.CreateInBatches(ops, 500).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("rewriting %d oplog URIs took %v", n, took)
+	}
+	var left int64
+	if err := gdb.Model(&models.SpaceRecordOplog{}).Where("uri LIKE ? OR space LIKE ?", "at://%", "at://%").Count(&left).Error; err != nil || left != 0 {
+		t.Fatalf("%d oplog rows still in the alpha form (%v)", left, err)
+	}
+	var op models.SpaceRecordOplog
+	if err := gdb.Where("rkey = ?", "3k000042").First(&op).Error; err != nil || op.Uri != "at:space/did:plc:alice/com.example.group/default/did:plc:bob/com.example.post/3k000042" || op.Space != "at:space/did:plc:alice/com.example.group/default" {
+		t.Fatalf("oplog = %q in %q, %v", op.Uri, op.Space, err)
 	}
 }
