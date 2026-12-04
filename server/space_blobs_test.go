@@ -101,6 +101,11 @@ func TestSpaceBlobs(t *testing.T) {
 			}
 		}
 		expectErr(t, spaceBlobsPublicGet(alice, blobCid), 400, "BlobNotFound")
+		// An inaccurate legacy count must not make a private payload public.
+		if err := pds1.s.db.Exec(context.Background(), "UPDATE blobs SET ref_count = 7 WHERE did = ? AND cid = ?", nil, alice.did, mustCid(t, blobCid).Bytes()).Error; err != nil {
+			t.Fatal(err)
+		}
+		expectErr(t, spaceBlobsPublicGet(alice, blobCid), 400, "BlobNotFound")
 	})
 
 	t.Run("keeps a blob shared with a public record", func(t *testing.T) {
@@ -113,6 +118,14 @@ func TestSpaceBlobs(t *testing.T) {
 		mustOK(t, doWrite(alice, sp, writeOpts{rkey: "shared", record: spaceBlobsRecord("shared", blob)}))
 		if res := spaceBlobsPublicGet(alice, blobCid); res.status != 200 {
 			t.Fatalf("%d %s", res.status, res.raw)
+		}
+
+		// Conversely, an old under-count must not hide a public payload.
+		if err := pds1.s.db.Exec(context.Background(), "UPDATE blobs SET ref_count = 0 WHERE did = ? AND cid = ?", nil, alice.did, mustCid(t, blobCid).Bytes()).Error; err != nil {
+			t.Fatal(err)
+		}
+		if res := spaceBlobsPublicGet(alice, blobCid); res.status != 200 || !bytes.Equal(res.raw, []byte{7, 7, 7}) {
+			t.Fatalf("public payload with stale count: %d %s", res.status, res.raw)
 		}
 
 		// Deleting the public record must not strand the space record's bytes.

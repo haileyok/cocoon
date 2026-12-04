@@ -4,8 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -248,5 +253,157 @@ func TestInactiveSyncCredentials(t *testing.T) {
 				t.Fatalf("public status: %d %s", w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestSyncListBlobsPagination(t *testing.T) {
+	for _, limit := range []string{"1", "2", "1000", ""} {
+		t.Run("limit="+limit, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			s.repoman = NewRepoMan(s)
+			other := s.createTestAccount(t, "other-blobs.pds.test")
+			count := 5
+			if limit == "" || limit == "1000" {
+				count = 1003
+			}
+			var want []string
+			// References, rather than upload order or timestamps, define the list.
+			for i := range count {
+				c, record := blobRecord(t, fmt.Sprintf("referenced-%d", i))
+				want = append(want, c.String())
+				insertTestRecord(t, s, account.Did, "app.bsky.feed.post", fmt.Sprint(i), map[string]any(record))
+				if i == 0 {
+					insertTestRecord(t, s, account.Did, "app.bsky.feed.post", "duplicate", map[string]any(record))
+				}
+			}
+			sort.Strings(want)
+			// Unreferenced uploads, incomplete uploads, another account's records,
+			// and space-only references must not enter public sync.
+			uploadTestBlob(t, s, account, "unreferenced")
+			if err := s.db.Create(t.Context(), &models.Blob{Did: account.Did}, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			private, record := blobRecord(t, "private")
+			insertTestRecord(t, s, other.Did, "app.bsky.feed.post", "foreign", map[string]any(record))
+			if err := s.db.Create(t.Context(), &models.SpaceRecordBlob{Did: account.Did, BlobCid: private.String(), RecordUri: "at://" + account.Did + "/com.example.private/one"}, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			cursor := ""
+			for page := 0; ; page++ {
+				if page > count {
+					t.Fatal("pagination did not terminate")
+				}
+				w := httptest.NewRecorder()
+				s.echo.ServeHTTP(w, httptest.NewRequest("GET", "/xrpc/com.atproto.sync.listBlobs?did="+account.Did+"&limit="+limit+"&cursor="+url.QueryEscape(cursor), nil))
+				if w.Code != 200 {
+					t.Fatalf("list: %d %s", w.Code, w.Body.String())
+				}
+				var result ComAtprotoSyncListBlobsResponse
+				if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+					t.Fatal(err)
+				}
+				pageSize := map[string]int{"1": 1, "2": 2, "1000": 1000, "": 500}[limit]
+				remaining := len(want) - len(got)
+				if len(result.Cids) != min(pageSize, remaining) {
+					t.Fatalf("page size = %d; want %d", len(result.Cids), min(pageSize, remaining))
+				}
+				got = append(got, result.Cids...)
+				if len(result.Cids) == 0 {
+					if result.Cursor != nil {
+						t.Fatal("empty page returned a cursor")
+					}
+					break
+				}
+				if result.Cursor == nil || *result.Cursor != result.Cids[len(result.Cids)-1] {
+					t.Fatal("nonempty page cursor must be its last CID")
+				}
+				if *result.Cursor <= cursor {
+					t.Fatal("cursor did not advance")
+				}
+				cursor = *result.Cursor
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("listed CIDs: got %v; want %v", got, want)
+			}
+			for _, invalid := range []string{"0", "-1", "1001", "not-an-integer"} {
+				w := httptest.NewRecorder()
+				s.echo.ServeHTTP(w, httptest.NewRequest("GET", "/xrpc/com.atproto.sync.listBlobs?did="+account.Did+"&limit="+invalid, nil))
+				if w.Code != 400 {
+					t.Fatalf("invalid limit %q: %d", invalid, w.Code)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncListBlobsAfterUpgrade(t *testing.T) {
+	s, account := endpointTestServer(t)
+	// More than one backfill batch, including a malformed last record. A
+	// failed upgrade must not start serving an incomplete list.
+	for i := range 2051 {
+		_, record := blobRecord(t, fmt.Sprintf("legacy-%d", i))
+		insertTestRecord(t, s, account.Did, "app.bsky.feed.post", fmt.Sprintf("%06d", i), map[string]any(record))
+	}
+	if err := s.db.Client().Model(&models.Record{}).Where("did = ? AND rkey = ?", account.Did, "002050").Update("value", []byte{0xff}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migratePublicBlobIndexes(t.Context()); err == nil {
+		t.Fatal("upgrade accepted malformed legacy record")
+	}
+	// Repair the bad record and resume. Previously committed batches must
+	// neither duplicate references nor omit the remaining records.
+	if err := s.db.Client().Where("did = ? AND rkey = ?", account.Did, "002050").Delete(&models.Record{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	_, record := blobRecord(t, "legacy-2050")
+	insertTestRecord(t, s, account.Did, "app.bsky.feed.post", "002050", map[string]any(record))
+	if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+		t.Fatalf("repeat upgrade: %v", err)
+	}
+	// An ordinary listing must finish even while a writer holds the mutex.
+	release := sync.OnceFunc(s.lockRepoWrite(account.Did))
+	defer release()
+	var got []string
+	cursor := ""
+	for range 4 {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/xrpc/com.atproto.sync.listBlobs?did="+account.Did+"&limit=1000&cursor="+url.QueryEscape(cursor), nil)
+		done := make(chan struct{})
+		go func() {
+			s.echo.ServeHTTP(w, r)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			release()
+			<-done
+			t.Fatal("listing waited for the repository write lock")
+		}
+		if w.Code != 200 {
+			t.Fatalf("upgraded list: %d %s", w.Code, w.Body.String())
+		}
+		var result ComAtprotoSyncListBlobsResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, result.Cids...)
+		if result.Cursor == nil {
+			break
+		}
+		cursor = *result.Cursor
+	}
+	var want []string
+	for i := range 2051 {
+		c, _ := blobRecord(t, fmt.Sprintf("legacy-%d", i))
+		want = append(want, c.String())
+	}
+	sort.Strings(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("upgraded enumeration: got %d CIDs, want %d in sorted order", len(got), len(want))
 	}
 }

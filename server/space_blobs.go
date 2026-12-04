@@ -77,9 +77,28 @@ func (st *spaceStore) recordBlobs(recordURI string) ([]string, error) {
 
 // gcBlobs deletes blobs no record, public or space, references any more.
 func (st *spaceStore) gcBlobs(cids []string) error {
+	if len(cids) == 0 {
+		return nil
+	}
+	var index models.PublicBlobIndex
+	if err := st.db.Where("did = ?", st.did).Find(&index).Error; err != nil {
+		return err
+	}
+	if !index.Complete {
+		// Legacy ref_count values are not authoritative until public records
+		// have been indexed. Retain bytes rather than infer absence.
+		return nil
+	}
 	for _, cs := range cids {
 		c, err := cid.Decode(cs)
 		if err != nil {
+			continue
+		}
+		var inPublic int64
+		if err := st.db.Model(&models.PublicBlobRef{}).Where("did = ? AND blob_cid = ?", st.did, cs).Count(&inPublic).Error; err != nil {
+			return err
+		}
+		if inPublic > 0 {
 			continue
 		}
 		var inSpaces int64
@@ -123,11 +142,11 @@ func (st *spaceStore) isBlobInSpace(uri, blobCid string) (bool, error) {
 // isSpaceOnlyBlob reports whether only space records reference a blob, which
 // public sync must not serve.
 func (s *Server) isSpaceOnlyBlob(ctx context.Context, did string, c cid.Cid) (bool, error) {
-	var rows []struct{ RefCount int }
-	if err := s.db.Raw(ctx, "SELECT ref_count FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&rows).Error; err != nil {
+	var inPublic int64
+	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM public_blob_refs WHERE did = ? AND blob_cid = ?", nil, did, c.String()).Scan(&inPublic).Error; err != nil {
 		return false, err
 	}
-	if len(rows) == 0 || rows[0].RefCount > 0 {
+	if inPublic > 0 {
 		return false, nil
 	}
 	var n int64
