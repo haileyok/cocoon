@@ -320,18 +320,24 @@ func TestUploadBlobDefaultLimit(t *testing.T) {
 	s := newTestServer(t)
 	s.repoman = NewRepoMan(s)
 	acct := s.createTestAccount(t, "default-upload.pds.test")
+	if DefaultBlobUploadLimit != 300*1024*1024 {
+		t.Fatalf("DefaultBlobUploadLimit = %d, want 300 MiB", DefaultBlobUploadLimit)
+	}
 	for _, tc := range []struct {
-		name       string
-		size, want int
+		name          string
+		size, want    int
+		contentLength int64
 	}{
-		{"exactly 5 MiB", 5 * 1024 * 1024, 200},
-		{"one byte over 5 MiB", 5*1024*1024 + 1, 400},
+		// Video uploads (forwarded by the video service) routinely exceed 5 MiB.
+		{"6 MiB video-sized upload", 6 * 1024 * 1024, 200, -1},
+		// Declared oversize is rejected before reading, so no body is needed.
+		{"declared one byte over default", 0, 400, DefaultBlobUploadLimit + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.uploadBlob", "", nil)
 			c.Set("repo", mustRepoActor(t, s, acct.Did))
 			c.Request().Body = io.NopCloser(bytes.NewReader(make([]byte, tc.size)))
-			c.Request().ContentLength = -1
+			c.Request().ContentLength = tc.contentLength
 			if err := s.handleRepoUploadBlob(c); err != nil {
 				t.Fatal(err)
 			}

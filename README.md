@@ -160,9 +160,10 @@ COCOON_SMTP_NAME="Cocoon PDS"
 
 #### Blob Upload Limit
 
-`com.atproto.repo.uploadBlob` accepts at most 5 MiB (5,242,880 bytes) per file
-by default, including requests without a Content-Length header. This matches
-the reference PDS default. Set `COCOON_BLOB_UPLOAD_LIMIT` or `--blob-upload-limit`
+`com.atproto.repo.uploadBlob` accepts at most 300 MiB (314,572,800 bytes) per
+file by default, including requests without a Content-Length header. This
+matches the limit the official PDS installer configures, which leaves room for
+video uploads forwarded by the video service. Set `COCOON_BLOB_UPLOAD_LIMIT` or `--blob-upload-limit`
 to a positive byte count to change it; zero uses the default and negative values
 are rejected. Larger uploads return `BlobTooLarge`. This setting does not apply
 to Spaces uploads or repository imports.

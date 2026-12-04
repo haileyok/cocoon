@@ -20,7 +20,7 @@ import (
 
 const (
 	blockSize                    = 0x10000
-	DefaultBlobUploadLimit int64 = 5 * 1024 * 1024
+	DefaultBlobUploadLimit int64 = 300 * 1024 * 1024
 )
 
 type ComAtprotoRepoUploadBlobResponse struct {
