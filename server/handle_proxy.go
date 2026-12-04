@@ -124,12 +124,14 @@ func (s *Server) handleProxy(e echo.Context) error {
 			aud = svcDid
 		}
 
+		now := time.Now().UTC()
 		payload := map[string]any{
 			"iss": repo.Repo.Did,
 			"aud": aud,
 			"lxm": lxm,
 			"jti": uuid.NewString(),
-			"exp": time.Now().Add(1 * time.Minute).UTC().Unix(),
+			"iat": now.Unix(),
+			"exp": now.Add(1 * time.Minute).Unix(),
 		}
 		pj, err := json.Marshal(payload)
 		if err != nil {

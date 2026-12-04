@@ -200,6 +200,12 @@ func TestProxyRPCPermissions(t *testing.T) {
 			if claims["iss"] != account.Did || claims["aud"] != wantAud || claims["lxm"] != wantLxm {
 				t.Fatal("incorrect service-auth claims")
 			}
+			// The XRPC spec requires iat on service-auth tokens.
+			iat, iatOK := claims["iat"].(float64)
+			exp, expOK := claims["exp"].(float64)
+			if !iatOK || !expOK || exp-iat != 60 || time.Since(time.Unix(int64(iat), 0)).Abs() > time.Minute {
+				t.Fatalf("iat = %v, exp = %v; want iat now and exp 60s later", claims["iat"], claims["exp"])
+			}
 		})
 	}
 }
