@@ -189,6 +189,11 @@ func TestUploadBlobS3Publication(t *testing.T) {
 			s := newTestServer(t)
 			s.repoman = NewRepoMan(s)
 			acct := s.createTestAccount(t, "s3upload.pds.test")
+			// Finish startup indexing before injecting a lost acknowledgment
+			// into the upload transaction, not into the upgrade transaction.
+			if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+				t.Fatal(err)
+			}
 			payload := bytes.Repeat([]byte("s3 payload"), 8193)
 			wantCID, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum(payload)
 			if err != nil {

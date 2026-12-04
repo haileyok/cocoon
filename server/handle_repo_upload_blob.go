@@ -98,17 +98,25 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 
 	unlock := s.lockRepoWrite(urepo.Repo.Did)
 	defer unlock()
-	var records []models.Record
-	if err := s.db.Client().WithContext(ctx).Select("value").Where("did = ?", urepo.Repo.Did).Find(&records).Error; err != nil {
+	// Deletion may have committed while authentication/spooling ran. Never
+	// recreate payload or index rows for an account that no longer exists.
+	urepo, err = s.getRepoActorByDid(ctx, urepo.Repo.Did)
+	if err != nil {
+		return helpers.InputError(e, nil)
+	}
+	if urepo.Repo.TakenDown() {
+		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
+	}
+	if err := s.preparePublicBlobIndex(ctx, urepo.Repo.Did); err != nil {
+		logger.Error("error preparing blob references", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+	var refs int64
+	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM public_blob_refs WHERE did = ? AND blob_cid = ?", nil, urepo.Repo.Did, c.String()).Scan(&refs).Error; err != nil {
 		logger.Error("error reading blob references", "error", err)
 		return helpers.ServerError(e, nil)
 	}
-	refs, err := countBlobRefs(records)
-	if err != nil {
-		logger.Error("error decoding blob references", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	blob := models.Blob{Did: urepo.Repo.Did, Cid: c.Bytes(), RefCount: refs[c], CreatedAt: s.repoman.clock.Next().String(), Storage: "sqlite"}
+	blob := models.Blob{Did: urepo.Repo.Did, Cid: c.Bytes(), RefCount: int(refs), CreatedAt: s.repoman.clock.Next().String(), Storage: "sqlite"}
 	s3Upload := s.s3Config != nil && s.s3Config.BlobstoreEnabled
 	if s3Upload {
 		blob.Storage = "s3"

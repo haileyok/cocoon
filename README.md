@@ -175,6 +175,27 @@ acknowledgment could otherwise cause a successful upload to be deleted.
 Failed S3 publication can therefore leave an unreferenced object. This is not
 crash-safe cleanup, a total storage quota, or a rate limit.
 
+#### Public Blob Listings and Index Upgrade
+
+`com.atproto.sync.listBlobs` lists distinct files referenced by public records,
+including references whose payload has not arrived yet during migration. Unused
+uploads and Space-only files are excluded. Pages use ascending CID cursors,
+default to 500 entries and accept limits from 1 to 1,000. Restart an in-progress
+listing without its old timestamp cursor after upgrading. Revision filtering
+with `since` is not implemented yet.
+
+The first startup builds a persistent public-reference index before accepting
+traffic. Allow extra startup time and database space for large accounts. Progress
+commits in batches of 2,048 records; a failed upgrade resumes at the last completed
+batch. Malformed legacy records stop startup with the affected account in the
+error rather than serving an incomplete list. Stop other database writers during
+the upgrade and take a database backup before starting this version. Once this
+version has started, even if startup failed, do not run an older version without
+restoring that backup: partial index progress may already be committed, and older
+writers do not maintain it. A rollback requires the matching database backup, not
+just an older executable. Normal listings do not take a repository write lock,
+and uploads no longer rescan all public records.
+
 #### S3 Storage
 
 Cocoon supports S3-compatible storage for both database backups (SQLite only) and blob storage (images, videos, etc.):
