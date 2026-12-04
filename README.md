@@ -158,6 +158,23 @@ COCOON_SMTP_EMAIL="noreply@example.com"
 COCOON_SMTP_NAME="Cocoon PDS"
 ```
 
+#### Blob Upload Limit
+
+`com.atproto.repo.uploadBlob` accepts at most 300 MiB (314,572,800 bytes) per
+file by default, including requests without a Content-Length header. This
+matches the limit the official PDS installer configures, which leaves room for
+video uploads forwarded by the video service. Set `COCOON_BLOB_UPLOAD_LIMIT` or `--blob-upload-limit`
+to a positive byte count to change it; zero uses the default and negative values
+are rejected. Larger uploads return `BlobTooLarge`. This setting does not apply
+to Spaces uploads or repository imports.
+
+Uploads spool to temporary files before persistence, so allow temporary disk
+space for concurrent uploads. Database-backed blob metadata and parts commit
+together. S3 objects are not deleted on failure: a lost upload or commit
+acknowledgment could otherwise cause a successful upload to be deleted.
+Failed S3 publication can therefore leave an unreferenced object. This is not
+crash-safe cleanup, a total storage quota, or a rate limit.
+
 #### S3 Storage
 
 Cocoon supports S3-compatible storage for both database backups (SQLite only) and blob storage (images, videos, etc.):

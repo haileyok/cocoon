@@ -102,6 +102,12 @@ func main() {
 				Usage:   "DIDs of accounts here that may create agent accounts (at.hailey.cocoon.createAgent)",
 				EnvVars: []string{"COCOON_AGENT_PRINCIPALS"},
 			},
+			&cli.Int64Flag{
+				Name:    "blob-upload-limit",
+				Usage:   "maximum bytes per ordinary blob upload (0 uses the default)",
+				EnvVars: []string{"COCOON_BLOB_UPLOAD_LIMIT"},
+				Value:   server.DefaultBlobUploadLimit,
+			},
 			&cli.IntFlag{
 				Name:    "agents-per-hour",
 				Usage:   "how many agent accounts one principal may create an hour",
@@ -307,6 +313,7 @@ var runServe = &cli.Command{
 			},
 			SessionSecret:     cmd.String("session-secret"),
 			SessionCookieKey:  cmd.String("session-cookie-key"),
+			BlobUploadLimit:   cmd.Int64("blob-upload-limit"),
 			BlockstoreVariant: server.MustReturnBlockstoreVariant(cmd.String("blockstore-variant")),
 			FallbackProxy:     cmd.String("fallback-proxy"),
 			PlcURL:            cmd.String("plc-url"),
