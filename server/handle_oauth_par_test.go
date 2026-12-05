@@ -232,3 +232,40 @@ func TestHandleOauthParWithoutDpopProof(t *testing.T) {
 		t.Fatalf("expected no authorization request rows, got %d", n)
 	}
 }
+
+// TestHandleOauthParRejectsPlainPkce verifies that PAR refuses the plain PKCE
+// method, which atproto OAuth does not allow, before persisting any request.
+func TestHandleOauthParRejectsPlainPkce(t *testing.T) {
+	s := newTestServer(t)
+	attachOauthProvider(t, s)
+
+	form, err := url.ParseQuery(parForm("http://127.0.0.1/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	form.Set("code_challenge_method", "plain")
+
+	proof := newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)
+	c, rec := newRequestContext(http.MethodPost, "/oauth/par", form.Encode(), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"DPoP":         proof,
+	})
+
+	if err := s.handleOauthPar(c); err != nil {
+		c.Error(err)
+	}
+
+	if rec.Code != 400 {
+		t.Fatalf("expected 400 for the plain PKCE method, got %d (body %s)", rec.Code, rec.Body.String())
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body["error"] != "invalid_request" {
+		t.Fatalf("expected error invalid_request, got %q", body["error"])
+	}
+	if n := countAuthRequests(t, s); n != 0 {
+		t.Fatalf("expected no authorization request rows, got %d", n)
+	}
+}
