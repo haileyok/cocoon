@@ -255,7 +255,7 @@ func TestEndpointEmailConfirmation(t *testing.T) {
 	for _, code := range []string{"correct-code", "wrong-code"} {
 		t.Run(code, func(t *testing.T) {
 			s, account := endpointTestServer(t)
-			if err := s.db.Exec(context.Background(), "UPDATE repos SET email_verification_code = ?, email_verification_code_expires_at = ? WHERE did = ?", nil, "correct-code", time.Now().Add(time.Hour), account.Did).Error; err != nil {
+			if err := s.db.Exec(context.Background(), "UPDATE repos SET email_verification_code = ?, email_verification_code_expires_at = ? WHERE did = ?", nil, "correct-code", time.Now().Add(time.Hour).UTC(), account.Did).Error; err != nil {
 				t.Fatal(err)
 			}
 			body, err := json.Marshal(map[string]string{"email": account.Email, "token": code})
