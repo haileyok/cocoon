@@ -59,14 +59,9 @@ func (s *Server) handleListRecords(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	if req.Limit <= 0 {
-		req.Limit = 50
-	} else if req.Limit > 100 {
-		req.Limit = 100
-	}
-
+	// The lexicon allows a limit from 1 to 100.
 	limit, err := getLimitFromContext(e, 50)
-	if err != nil {
+	if err != nil || limit < 1 || limit > 100 {
 		return helpers.InputError(e, nil)
 	}
 
@@ -91,12 +86,12 @@ func (s *Server) handleListRecords(e echo.Context) error {
 	params := []any{did, req.Collection}
 	if req.Cursor != "" {
 		params = append(params, req.Cursor)
-		cursorquery = "AND created_at " + dir + " ?"
+		cursorquery = "AND rkey " + dir + " ?"
 	}
 	params = append(params, limit)
 
 	var records []models.Record
-	if err := s.db.Raw(ctx, "SELECT * FROM records WHERE did = ? AND nsid = ? "+cursorquery+" ORDER BY created_at "+sort+" limit ?", nil, params...).Scan(&records).Error; err != nil {
+	if err := s.db.Raw(ctx, "SELECT * FROM records WHERE did = ? AND nsid = ? "+cursorquery+" ORDER BY rkey "+sort+" limit ?", nil, params...).Scan(&records).Error; err != nil {
 		logger.Error("error getting records", "error", err)
 		return helpers.ServerError(e, nil)
 	}
@@ -115,9 +110,11 @@ func (s *Server) handleListRecords(e echo.Context) error {
 		})
 	}
 
+	// Records are ordered by rkey, and the cursor is the last one's rkey, as
+	// in the reference PDS.
 	var newcursor *string
-	if len(records) == limit {
-		newcursor = to.StringPtr(records[len(records)-1].CreatedAt)
+	if len(records) > 0 {
+		newcursor = to.StringPtr(records[len(records)-1].Rkey)
 	}
 
 	return e.JSON(200, ComAtprotoRepoListRecordsResponse{
