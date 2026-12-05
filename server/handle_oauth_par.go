@@ -33,6 +33,14 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
+	// atproto OAuth requires S256. With plain, the challenge is the verifier.
+	if parRequest.CodeChallengeMethod != "S256" {
+		return e.JSON(400, map[string]string{
+			"error":             "invalid_request",
+			"error_description": "code_challenge_method must be S256",
+		})
+	}
+
 	// TODO: this seems wrong. should be a way to get the entire request url i believe, but this will work for now
 	dpopProof, err := s.oauthProvider.DpopManager.CheckProof(e.Request().Method, "https://"+s.config.Hostname+e.Request().URL.String(), e.Request().Header, nil)
 	if err != nil {
