@@ -42,7 +42,9 @@ func newTestServer(t *testing.T) *Server {
 	t.Helper()
 
 	dbPath := filepath.Join(t.TempDir(), "cocoon-test.db")
-	gdb, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{
+	// Match production: every pooled connection waits for writers, and
+	// transactions reserve the write lock before reading a snapshot.
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_busy_timeout=10000&_txlock=immediate"), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
 	})
 	if err != nil {
@@ -50,7 +52,6 @@ func newTestServer(t *testing.T) *Server {
 	}
 	gdb.Exec("PRAGMA journal_mode=WAL")
 	gdb.Exec("PRAGMA synchronous=NORMAL")
-	gdb.Exec("PRAGMA busy_timeout=5000")
 
 	dbw := db.NewDB(gdb)
 	if err := dbw.AutoMigrate(

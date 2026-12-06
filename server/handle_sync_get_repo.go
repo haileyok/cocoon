@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"errors"
 
+	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/carstore"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
@@ -10,6 +12,7 @@ import (
 	cbor "github.com/ipfs/go-ipld-cbor"
 	"github.com/ipld/go-car"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 func (s *Server) handleSyncGetRepo(e echo.Context) error {
@@ -22,8 +25,12 @@ func (s *Server) handleSyncGetRepo(e echo.Context) error {
 	}
 
 	urepo, err := s.getRepoActorByDid(ctx, did)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
+	}
 	if err != nil {
-		return err
+		s.logger.Error("error looking up repo", "endpoint", "com.atproto.sync.getRepo", "error", err)
+		return helpers.ServerError(e, nil)
 	}
 
 	rc, err := cid.Cast(urepo.Root)
