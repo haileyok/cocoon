@@ -1,8 +1,12 @@
 package server
 
 import (
+	"errors"
+
+	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 type ComAtprotoSyncGetRepoStatusResponse struct {
@@ -22,8 +26,12 @@ func (s *Server) handleSyncGetRepoStatus(e echo.Context) error {
 	}
 
 	urepo, err := s.getRepoActorByDid(ctx, did)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
+	}
 	if err != nil {
-		return err
+		s.logger.Error("error looking up repo", "endpoint", "com.atproto.sync.getRepoStatus", "error", err)
+		return helpers.ServerError(e, nil)
 	}
 
 	return e.JSON(200, ComAtprotoSyncGetRepoStatusResponse{
