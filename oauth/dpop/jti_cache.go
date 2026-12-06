@@ -24,5 +24,10 @@ func newJTICache(size int) *jtiCache {
 func (c *jtiCache) add(jti string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.cache.Add(jti, true)
+	// Add reports whether an entry was evicted, not whether jti was already present.
+	if c.cache.Contains(jti) {
+		return true
+	}
+	c.cache.Add(jti, true)
+	return false
 }
