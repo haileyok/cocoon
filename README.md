@@ -183,11 +183,13 @@ dedicated key-generation rate limit. Unlike the reference PDS, Cocoon caps store
 reservations at 10,000 per database. At capacity, new reservations return HTTP 503;
 existing reservations for a DID remain reusable.
 
-Reservations do not expire or get evicted: a migration may already have published
-the key. Failed account creation retains the reservation; successful creation
-removes only the consumed key after an identical account copy is stored. This
-protects keys but means abandoned reservations can fill the pool and block new
-migrations. SQLite and PostgreSQL coordinate the capacity check across processes;
+Reservations for a DID do not expire or get evicted: a migration may already have
+published the key. Failed account creation retains the reservation; successful
+creation removes only the consumed key after an identical account copy is stored.
+This protects keys but means abandoned reservations for a DID can fill the pool and
+block new migrations. Account creation only uses reservations made for a DID, so
+reservations made without one expire after 24 hours, and at capacity the oldest of
+them is removed to make room. SQLite and PostgreSQL coordinate the capacity check across processes;
 all writers must run this version for that bound to hold. These limits do not
 apply to Spaces KEM key reservations.
 

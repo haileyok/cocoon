@@ -20,6 +20,13 @@ import (
 
 const maxReservedSigningKeys = 10_000
 
+// createAccount consumes reservations only by DID, so one made without a DID
+// is never used. Such reservations expire, and give way at capacity, rather
+// than letting anonymous requests hold the pool and block migrations.
+const anonymousReservationTTL = 24 * time.Hour
+
+const anonymousReservation = "(did IS NULL OR did = '')"
+
 var errReservationCapacity = errors.New("signing key reservation capacity reached")
 
 type ServerReserveSigningKeyRequest struct {
@@ -93,12 +100,22 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 				return nil
 			}
 		}
+		if err := tx.Exec(ctx, "DELETE FROM reserved_keys WHERE "+anonymousReservation+" AND created_at < ?", nil, time.Now().UTC().Add(-anonymousReservationTTL)).Error; err != nil {
+			return err
+		}
 		var count int64
 		if err := tx.Client().Model(&models.ReservedKey{}).Count(&count).Error; err != nil {
 			return err
 		}
 		if count >= maxReservedSigningKeys {
-			return errReservationCapacity
+			need := count - maxReservedSigningKeys + 1
+			result := tx.Exec(ctx, "DELETE FROM reserved_keys WHERE key_did IN (SELECT key_did FROM reserved_keys WHERE "+anonymousReservation+" ORDER BY created_at, key_did LIMIT ?)", nil, need)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected < need {
+				return errReservationCapacity
+			}
 		}
 		k, err := atcrypto.GeneratePrivateKeyK256()
 		if err != nil {

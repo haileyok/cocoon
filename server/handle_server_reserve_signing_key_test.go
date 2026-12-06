@@ -195,7 +195,8 @@ func TestReserveSigningKeyConcurrentAdmission(t *testing.T) {
 					if !sameDID {
 						rows := make([]models.ReservedKey, 9999)
 						for i := range rows {
-							rows[i] = models.ReservedKey{KeyDid: fmt.Sprintf("existing-%05d", i), CreatedAt: time.Now().Add(-time.Hour)}
+							existing := fmt.Sprintf("did:web:existing%05d.test", i)
+							rows[i] = models.ReservedKey{KeyDid: fmt.Sprintf("existing-%05d", i), Did: &existing, CreatedAt: time.Now().Add(-time.Hour)}
 						}
 						if err := s.db.Client().CreateInBatches(rows, 200).Error; err != nil {
 							t.Fatal(err)
@@ -294,5 +295,82 @@ func TestReserveSigningKeyDatabaseFailure(t *testing.T) {
 	var count int64
 	if err := s.db.Client().Model(&models.ReservedKey{}).Count(&count).Error; err != nil || count != 0 {
 		t.Fatalf("failed insert left state: %d %v", count, err)
+	}
+}
+
+func countReservations(t *testing.T, s *Server, where string, args ...any) int64 {
+	t.Helper()
+	var count int64
+	if err := s.db.Client().Model(&models.ReservedKey{}).Where(where, args...).Count(&count).Error; err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+// Cocoon's createAccount only consumes reservations by DID, so a reservation
+// made without one is never used: it expires instead of holding capacity.
+func TestReserveSigningKeyExpiresAnonymousReservations(t *testing.T) {
+	s := newTestServer(t)
+	did := "did:web:kept.test"
+	empty := ""
+	if err := s.db.Client().Create(&[]models.ReservedKey{
+		{KeyDid: "anonymous-old", CreatedAt: time.Now().Add(-25 * time.Hour)},
+		{KeyDid: "anonymous-empty-old", Did: &empty, CreatedAt: time.Now().Add(-25 * time.Hour)},
+		{KeyDid: "anonymous-new", CreatedAt: time.Now().Add(-time.Hour)},
+		{KeyDid: "did-old", Did: &did, CreatedAt: time.Now().Add(-25 * time.Hour)},
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", `{}`, nil)
+	if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 200 {
+		t.Fatalf("reserve: %d %v", w.Code, err)
+	}
+	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-old", "anonymous-empty-old"}); n != 0 {
+		t.Fatalf("expired anonymous reservations kept: %d", n)
+	}
+	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-new", "did-old"}); n != 2 {
+		t.Fatalf("unexpired or DID reservations removed: %d remain", n)
+	}
+}
+
+// At capacity, the oldest anonymous reservation makes room; reservations for
+// a DID are never evicted.
+func TestReserveSigningKeyEvictsAnonymousAtCapacity(t *testing.T) {
+	s := newTestServer(t)
+	rows := make([]models.ReservedKey, maxReservedSigningKeys)
+	for i := range rows {
+		rows[i] = models.ReservedKey{KeyDid: fmt.Sprintf("existing-%05d", i), CreatedAt: time.Now().Add(-time.Hour)}
+		if i >= 2 {
+			did := fmt.Sprintf("did:web:existing%05d.test", i)
+			rows[i].Did = &did
+		}
+	}
+	rows[1].CreatedAt = time.Now().Add(-2 * time.Hour) // the oldest anonymous one
+	if err := s.db.Client().CreateInBatches(rows, 200).Error; err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []struct {
+		body    string
+		code    int
+		evicted string
+	}{
+		{`{"did":"did:web:new0.test"}`, 200, "existing-00001"},
+		{`{}`, 200, "existing-00000"},
+		{`{"did":"did:web:new1.test"}`, 200, ""},
+		{`{"did":"did:web:new2.test"}`, 503, ""},
+	} {
+		c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", want.body, nil)
+		if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != want.code {
+			t.Fatalf("request %d: %d %v, want %d", i, w.Code, err, want.code)
+		}
+		if want.evicted != "" && countReservations(t, s, "key_did = ?", want.evicted) != 0 {
+			t.Fatalf("request %d did not evict %s", i, want.evicted)
+		}
+		if n := countReservations(t, s, "1 = 1"); n != maxReservedSigningKeys {
+			t.Fatalf("request %d: %d reservations, want %d", i, n, maxReservedSigningKeys)
+		}
+	}
+	if n := countReservations(t, s, "did IS NOT NULL AND did <> ''"); n != maxReservedSigningKeys {
+		t.Fatalf("a DID reservation was evicted: %d remain", n)
 	}
 }
