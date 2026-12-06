@@ -36,7 +36,7 @@ func parseRepoSwap(raw json.RawMessage, nullable bool) (*cid.Cid, error) {
 
 type ComAtprotoRepoApplyWritesInput struct {
 	Repo       string                          `json:"repo" validate:"required,atproto-did"`
-	Validate   *bool                           `json:"bool,omitempty"`
+	Validate   *bool                           `json:"validate,omitempty"`
 	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes"`
 	SwapCommit json.RawMessage                 `json:"swapCommit,omitempty"`
 }

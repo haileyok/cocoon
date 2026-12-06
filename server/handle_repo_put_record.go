@@ -15,7 +15,7 @@ type ComAtprotoRepoPutRecordInput struct {
 	Repo       string          `json:"repo" validate:"required,atproto-did"`
 	Collection string          `json:"collection" validate:"required,atproto-nsid"`
 	Rkey       string          `json:"rkey" validate:"required,atproto-rkey"`
-	Validate   *bool           `json:"bool,omitempty"`
+	Validate   *bool           `json:"validate,omitempty"`
 	Record     MarshalableMap  `json:"record" validate:"required"`
 	SwapRecord json.RawMessage `json:"swapRecord,omitempty"`
 	SwapCommit json.RawMessage `json:"swapCommit,omitempty"`
