@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -63,6 +64,26 @@ func assertBlobRefs(t *testing.T, s *Server, did string, c cid.Cid, want int) {
 	}
 }
 
+func assertListedBlobs(t *testing.T, s *Server, did string, cids ...cid.Cid) {
+	t.Helper()
+	e, w := newRequestContext("GET", "/xrpc/com.atproto.sync.listBlobs?did="+did, "", nil)
+	if err := s.handleSyncListBlobs(e); err != nil || w.Code != 200 {
+		t.Fatalf("list blobs: %d %s %v", w.Code, w.Body.String(), err)
+	}
+	var got ComAtprotoSyncListBlobsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := make([]string, 0, len(cids))
+	for _, c := range cids {
+		want = append(want, c.String())
+	}
+	sort.Strings(want)
+	if !reflect.DeepEqual(got.Cids, want) {
+		t.Fatalf("listed blobs = %v, want %v", got.Cids, want)
+	}
+}
+
 func TestImportedBlobReferences(t *testing.T) {
 	for _, order := range []string{"repo-first", "blob-first"} {
 		t.Run(order, func(t *testing.T) {
@@ -83,6 +104,7 @@ func TestImportedBlobReferences(t *testing.T) {
 				if code, msg := callImportRepo(t, s, account, bytes.NewReader(body)); code != 200 {
 					t.Fatalf("import: %d %s", code, msg)
 				}
+				assertListedBlobs(t, s, account.Did, blobCID)
 			}
 			repo, err := s.getRepoActorByDid(context.Background(), account.Did)
 			if err != nil {
@@ -136,13 +158,16 @@ func TestImportedBlobReferences(t *testing.T) {
 			assertBlobRefs(t, s, account.Did, blobCID, 2)
 			mustApply(t, s, account.Did, Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr("one")})
 			assertBlobRefs(t, s, account.Did, blobCID, 1)
+			assertListedBlobs(t, s, account.Did, blobCID)
 			ctx, w = newRequestContext("GET", fmt.Sprintf("/xrpc/com.atproto.sync.getBlob?did=%s&cid=%s", account.Did, blobCID), "", nil)
 			if err := s.handleSyncGetBlob(ctx); err != nil || w.Code != 200 || w.Body.String() != payload {
 				t.Fatalf("public blob: %d %q %v", w.Code, w.Body.String(), err)
 			}
 			mustApply(t, s, account.Did, Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("two"), Record: &rec})
 			assertBlobRefs(t, s, account.Did, blobCID, 1)
+			assertListedBlobs(t, s, account.Did, blobCID)
 			mustApply(t, s, account.Did, Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr("two")})
+			assertListedBlobs(t, s, account.Did)
 			var count int64
 			if err := s.db.Client().Model(&models.Blob{}).Where("did = ?", account.Did).Count(&count).Error; err != nil {
 				t.Fatal(err)
@@ -189,7 +214,7 @@ func TestBlobCleanupChecksExistingRecords(t *testing.T) {
 }
 
 func TestImportBlobRefsRollbackAndReplacement(t *testing.T) {
-	for _, fail := range []string{"blobs", "repos", "none"} {
+	for _, fail := range []string{"public_blob_refs", "blobs", "repos", "none"} {
 		t.Run(fail, func(t *testing.T) {
 			s := newTestServer(t)
 			s.repoman = NewRepoMan(s)
@@ -203,7 +228,11 @@ func TestImportBlobRefsRollbackAndReplacement(t *testing.T) {
 			mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("old"), Record: &old})
 			before := importState(t, s, account.Did)
 			if fail != "none" {
-				if err := s.db.Exec(context.Background(), "CREATE TRIGGER fail_blob_import BEFORE UPDATE ON "+fail+" BEGIN SELECT RAISE(ABORT, 'test failure'); END", nil).Error; err != nil {
+				event := "UPDATE"
+				if fail == "public_blob_refs" {
+					event = "INSERT"
+				}
+				if err := s.db.Exec(context.Background(), "CREATE TRIGGER fail_blob_import BEFORE "+event+" ON "+fail+" BEGIN SELECT RAISE(ABORT, 'test failure'); END", nil).Error; err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -213,17 +242,23 @@ func TestImportBlobRefsRollbackAndReplacement(t *testing.T) {
 				if status != 500 || !reflect.DeepEqual(before, importState(t, s, account.Did)) {
 					t.Fatalf("failed import changed state: %d %s", status, msg)
 				}
+				assertListedBlobs(t, s, account.Did, oldCID)
 			} else {
 				if status != 200 {
 					t.Fatalf("import: %d %s", status, msg)
 				}
 				assertBlobRefs(t, s, account.Did, oldCID, 0)
 				assertBlobRefs(t, s, account.Did, newCID, 1)
+				assertListedBlobs(t, s, account.Did, newCID)
+				if indexRev, repoRev := publicBlobIndexRev(t, s, account.Did); indexRev != repoRev {
+					t.Fatalf("import left index at rev %q, repo at %q", indexRev, repoRev)
+				}
 				root, all, _ = importFixture(t, account.Did, nil)
 				if status, _ := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, all))); status != 200 {
 					t.Fatalf("empty import: %d", status)
 				}
 				assertBlobRefs(t, s, account.Did, newCID, 0)
+				assertListedBlobs(t, s, account.Did)
 			}
 		})
 	}
@@ -385,5 +420,63 @@ func TestUploadPublicationSerializesWithImport(t *testing.T) {
 	get, response := newRequestContext("GET", fmt.Sprintf("/xrpc/com.atproto.sync.getBlob?did=%s&cid=%s", account.Did, blobCID), "", nil)
 	if err := s.handleSyncGetBlob(get); err != nil || response.Code != 200 || response.Body.String() != payload {
 		t.Fatalf("public blob: %d %q %v", response.Code, response.Body.String(), err)
+	}
+}
+
+func publicBlobIndexRev(t *testing.T, s *Server, did string) (string, string) {
+	t.Helper()
+	var index models.PublicBlobIndex
+	if err := s.db.Client().Where("did = ?", did).Take(&index).Error; err != nil {
+		t.Fatal(err)
+	}
+	repo, err := s.getRepoActorByDid(context.Background(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return index.Rev, repo.Rev
+}
+
+// An older build does not maintain the public blob index. If it wrote records
+// after this version ran (a rollback, then a roll-forward), the index no longer
+// matches the repository: startup must rebuild it rather than trust it, or a
+// blob a record still references could be listed as absent and collected.
+func TestPublicBlobIndexRebuildsAfterRollback(t *testing.T) {
+	s := newTestServer(t)
+	s.repoman = NewRepoMan(s)
+	s.evtman = s.newTestEvtman(t)
+	account := s.createTestAccount(t, "rollback.pds.test")
+	s.seedGenesisRepo(t, account.Did, account.SigningKey)
+	keptCID, kept := blobRecord(t, "kept")
+	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("kept"), Record: &kept})
+	goneCID, gone := blobRecord(t, "gone")
+	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("gone"), Record: &gone})
+	if indexRev, repoRev := publicBlobIndexRev(t, s, account.Did); indexRev != repoRev {
+		t.Fatalf("write left index at rev %q, repo at %q", indexRev, repoRev)
+	}
+	assertListedBlobs(t, s, account.Did, keptCID, goneCID)
+
+	// A restart with an up-to-date index keeps it.
+	if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertListedBlobs(t, s, account.Did, keptCID, goneCID)
+
+	// The older build deletes one record and adds another, advancing the rev
+	// without touching public_blob_refs.
+	addedCID, added := blobRecord(t, "added")
+	insertTestRecord(t, s, account.Did, "app.bsky.feed.post", "added", map[string]any(added))
+	if err := s.db.Client().Where("did = ? AND rkey = ?", account.Did, "gone").Delete(&models.Record{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Exec(context.Background(), "UPDATE repos SET rev = ? WHERE did = ?", nil, "3zzzzzzzzzzzz", account.Did).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertListedBlobs(t, s, account.Did, keptCID, addedCID)
+	if indexRev, repoRev := publicBlobIndexRev(t, s, account.Did); indexRev != repoRev {
+		t.Fatalf("rebuild left index at rev %q, repo at %q", indexRev, repoRev)
 	}
 }
