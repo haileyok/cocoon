@@ -175,6 +175,28 @@ acknowledgment could otherwise cause a successful upload to be deleted.
 Failed S3 publication can therefore leave an unreferenced object. This is not
 crash-safe cleanup, a total storage quota, or a rate limit.
 
+#### Signing Key Reservations
+
+`com.atproto.server.reserveSigningKey` accepts JSON bodies up to 150 KiB, matching
+the reference PDS's JSON limit, and validates the optional DID. There is no
+dedicated key-generation rate limit. Unlike the reference PDS, Cocoon caps stored
+reservations at 10,000 per database. At capacity, new reservations return HTTP 503;
+existing reservations for a DID remain reusable.
+
+Reservations for a DID do not expire or get evicted: a migration may already have
+published the key. Failed account creation retains the reservation; successful
+creation removes only the consumed key after an identical account copy is stored.
+This protects keys but means abandoned reservations for a DID can fill the pool and
+block new migrations. Account creation only uses reservations made for a DID, so
+reservations made without one expire after 24 hours, and at capacity the oldest of
+them is removed to make room. SQLite and PostgreSQL coordinate the capacity check across processes;
+all writers must run this version for that bound to hold. These limits do not
+apply to Spaces KEM key reservations.
+
+The reference PDS can apply a shared IP limit of 3,000 requests per five minutes.
+Cocoon does not currently have that server-wide limiter; these reservation
+controls do not provide equivalent request-rate protection.
+
 #### Public Blob Listings and Index Upgrade
 
 `com.atproto.sync.listBlobs` lists distinct files referenced by public records,

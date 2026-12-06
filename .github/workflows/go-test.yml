@@ -9,8 +9,23 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: cocoon
+          POSTGRES_PASSWORD: cocoon-test
+          POSTGRES_DB: cocoon_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cocoon -d cocoon_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       CGO_ENABLED: "1"
+      COCOON_TEST_POSTGRES_URL: postgres://cocoon:cocoon-test@localhost:5432/cocoon_test?sslmode=disable
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
