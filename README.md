@@ -197,6 +197,27 @@ The reference PDS can apply a shared IP limit of 3,000 requests per five minutes
 Cocoon does not currently have that server-wide limiter; these reservation
 controls do not provide equivalent request-rate protection.
 
+#### Public Blob Listings and Index Upgrade
+
+`com.atproto.sync.listBlobs` lists distinct files referenced by public records,
+including references whose payload has not arrived yet during migration. Unused
+uploads and Space-only files are excluded. Pages use ascending CID cursors,
+default to 500 entries and accept limits from 1 to 1,000. Restart an in-progress
+listing without its old timestamp cursor after upgrading. Revision filtering
+with `since` is not implemented yet.
+
+The first startup builds a persistent public-reference index before accepting
+traffic. Allow extra startup time and database space for large accounts. Progress
+commits in batches of 2,048 records; a failed upgrade resumes at the last completed
+batch. Malformed legacy records stop startup with the affected account in the
+error rather than serving an incomplete list. Stop other database writers during
+the upgrade and take a database backup before starting this version. The index
+records the repository revision it matches. Older versions do not maintain it, so
+if one runs after this version and changes an account's records, the next startup
+of this version finds the revision mismatch and rebuilds that account's index
+before serving. Normal listings do not take a repository write lock, and uploads
+no longer rescan all public records.
+
 #### S3 Storage
 
 Cocoon supports S3-compatible storage for both database backups (SQLite only) and blob storage (images, videos, etc.):
