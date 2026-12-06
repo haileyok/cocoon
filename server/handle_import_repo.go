@@ -117,7 +117,7 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 		if result.RowsAffected != 1 {
 			return conflict
 		}
-		return nil
+		return syncPublicBlobIndexRev(ctx, tx, urepo.Repo.Did)
 	})
 	if errors.Is(err, conflict) {
 		return e.JSON(http.StatusConflict, map[string]string{"error": "InvalidSwap", "message": conflict.Error()})

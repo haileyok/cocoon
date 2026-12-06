@@ -187,12 +187,14 @@ type PublicBlobRef struct {
 }
 
 // PublicBlobIndex tracks the durable keyset cursor of the legacy backfill.
-// Only Complete authorizes treating a missing reference as absent.
+// Only Complete authorizes treating a missing reference as absent. Rev is the
+// repository revision the index was last brought up to date with.
 type PublicBlobIndex struct {
 	Did      string `gorm:"primaryKey"`
 	Nsid     string
 	Rkey     string
 	Complete bool
+	Rev      string
 }
 
 type Block struct {

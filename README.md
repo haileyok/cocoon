@@ -189,12 +189,12 @@ traffic. Allow extra startup time and database space for large accounts. Progres
 commits in batches of 2,048 records; a failed upgrade resumes at the last completed
 batch. Malformed legacy records stop startup with the affected account in the
 error rather than serving an incomplete list. Stop other database writers during
-the upgrade and take a database backup before starting this version. Once this
-version has started, even if startup failed, do not run an older version without
-restoring that backup: partial index progress may already be committed, and older
-writers do not maintain it. A rollback requires the matching database backup, not
-just an older executable. Normal listings do not take a repository write lock,
-and uploads no longer rescan all public records.
+the upgrade and take a database backup before starting this version. The index
+records the repository revision it matches. Older versions do not maintain it, so
+if one runs after this version and changes an account's records, the next startup
+of this version finds the revision mismatch and rebuilds that account's index
+before serving. Normal listings do not take a repository write lock, and uploads
+no longer rescan all public records.
 
 #### S3 Storage
 

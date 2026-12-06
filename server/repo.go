@@ -31,6 +31,7 @@ import (
 	cbor "github.com/ipfs/go-ipld-cbor"
 	"github.com/ipld/go-car"
 	"github.com/multiformats/go-multihash"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -697,6 +698,9 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 		if err := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, newroot.Bytes(), rev, urepo.Did).Error; err != nil {
 			return err
 		}
+		if err := syncPublicBlobIndexRev(ctx, tx, urepo.Did); err != nil {
+			return err
+		}
 		return persisted.DeleteMany(ctx, removedCids)
 	}
 	if urepo.Active() {
@@ -925,7 +929,10 @@ func (s *Server) preparePublicBlobIndex(ctx context.Context, did string) error {
 			}
 			var err error
 			complete, err = advancePublicBlobIndex(ctx, tx, did)
-			return err
+			if err != nil {
+				return err
+			}
+			return syncPublicBlobIndexRev(ctx, tx, did)
 		})
 		if err != nil || complete {
 			return err
@@ -933,17 +940,45 @@ func (s *Server) preparePublicBlobIndex(ctx context.Context, did string) error {
 	}
 }
 
+// syncPublicBlobIndexRev records that the index matches the repository's
+// current revision. Call it in the transaction that changes the records.
+func syncPublicBlobIndexRev(ctx context.Context, tx *db.DB, did string) error {
+	return tx.Client().WithContext(ctx).Model(&models.PublicBlobIndex{}).Where("did = ?", did).
+		Update("rev", gorm.Expr("(SELECT rev FROM repos WHERE repos.did = ?)", did)).Error
+}
+
 // Migrations run with no other process writing the database.
 func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 	last := ""
 	for {
 		var repo models.Repo
-		result := s.db.Client().WithContext(ctx).Select("did").Where("did > ?", last).Order("did").Limit(1).Find(&repo)
+		result := s.db.Client().WithContext(ctx).Select("did", "rev").Where("did > ?", last).Order("did").Limit(1).Find(&repo)
 		if result.Error != nil {
 			return result.Error
 		}
 		if result.RowsAffected == 0 {
 			return nil
+		}
+		// An older build that ran after this one changed records without
+		// maintaining the index: its revision no longer matches. Rebuild it
+		// rather than trust references that may be missing.
+		var index models.PublicBlobIndex
+		found := s.db.Client().WithContext(ctx).Where("did = ?", repo.Did).Find(&index)
+		if found.Error != nil {
+			return found.Error
+		}
+		if found.RowsAffected != 0 && index.Rev != repo.Rev {
+			s.logger.Warn("public blob index is behind the repository, rebuilding", "did", repo.Did, "indexRev", index.Rev, "repoRev", repo.Rev)
+			if err := s.db.Transaction(ctx, func(tx *db.DB) error {
+				for _, model := range []any{&models.PublicBlobRef{}, &models.PublicBlobIndex{}} {
+					if err := tx.Client().WithContext(ctx).Where("did = ?", repo.Did).Delete(model).Error; err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("resetting public blob index for %s: %w", repo.Did, err)
+			}
 		}
 		if err := s.preparePublicBlobIndex(ctx, repo.Did); err != nil {
 			return fmt.Errorf("indexing public blobs for %s: %w", repo.Did, err)
