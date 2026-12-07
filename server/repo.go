@@ -175,21 +175,19 @@ func openRepo(ctx context.Context, bs atp.RepoBlockSource, rootCid cid.Cid, did 
 	}, nil
 }
 
-// readCommitData reads the commit block at root and returns its `data` field:
-// the root CID of that commit's MST. This is the value the firehose reports as
-// `prevData` for the next commit.
-func readCommitData(ctx context.Context, bs blockstore.Blockstore, root cid.Cid) (cid.Cid, error) {
+// readRepoCommit reads the previous commit for the firehose's since and prevData.
+func readRepoCommit(ctx context.Context, bs blockstore.Blockstore, root cid.Cid) (*atp.Commit, error) {
 	commitBlock, err := bs.Get(ctx, root)
 	if err != nil {
-		return cid.Undef, fmt.Errorf("reading commit block: %w", err)
+		return nil, fmt.Errorf("reading commit block: %w", err)
 	}
 
 	var commit atp.Commit
 	if err := commit.UnmarshalCBOR(bytes.NewReader(commitBlock.RawData())); err != nil {
-		return cid.Undef, fmt.Errorf("parsing commit block: %w", err)
+		return nil, fmt.Errorf("parsing commit block: %w", err)
 	}
 
-	return commit.Data, nil
+	return &commit, nil
 }
 
 func commitRepo(ctx context.Context, bs blockstore.Blockstore, r *atp.Repo, signingKey []byte) (cid.Cid, string, error) {
@@ -378,14 +376,17 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	dbs := sqlite_blockstore.NewReadOnly(urepo.Did, rm.db)
 	bs := recording_blockstore.New(dbs)
 
-	// Capture the previous commit's MST root so the firehose can advertise it as
-	// prevData (required for the inductive firehose). applyWrites always runs on
-	// an existing repo, so there is always a previous commit to read.
-	prevData, err := readCommitData(ctx, dbs, rootcid)
+	// Use the signed commit for both previous-state fields, as the reference PDS
+	// does. Legacy database revisions can be malformed or stale.
+	previous, err := readRepoCommit(ctx, dbs, rootcid)
 	if err != nil {
 		return nil, err
 	}
-	prevDataLink := lexutil.LexLink(prevData)
+	prevDataLink := lexutil.LexLink(previous.Data)
+	var since *string
+	if isValidRev(previous.Rev) {
+		since = &previous.Rev
+	}
 
 	var results []ApplyWriteResult
 	var ops []*atp.Operation
@@ -675,7 +676,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			Repo:     urepo.Did,
 			Blocks:   buf.Bytes(),
 			Rev:      rev,
-			Since:    &urepo.Rev,
+			Since:    since,
 			Commit:   lexutil.LexLink(newroot),
 			PrevData: &prevDataLink,
 			Time:     time.Now().Format(time.RFC3339Nano),
