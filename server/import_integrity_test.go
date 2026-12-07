@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -80,6 +81,186 @@ func importCAR(t *testing.T, roots []cid.Cid, all []blocks.Block) []byte {
 	return buf.Bytes()
 }
 
+func TestImportRevisionOrdering(t *testing.T) {
+	s := newTestServer(t)
+	s.repoman = NewRepoMan(s)
+	s.evtman = s.newTestEvtman(t)
+	account := s.createTestAccount(t, "ordering.pds.test")
+	s.seedGenesisRepo(t, account.Did, account.SigningKey)
+	destination, err := s.getRepoActorByDid(context.Background(), account.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := destination.Rev
+	for _, offset := range []time.Duration{2 * time.Minute, time.Minute, 4*time.Minute + 30*time.Second} {
+		blob, record := blobRecord(t, offset.String())
+		_, all, r := importFixture(t, account.Did, []string{"app.bsky.feed.post/one"}, record)
+		clock := syntax.ClockFromTID(syntax.NewTIDFromTime(time.Now().Add(offset), 7))
+		r.Clock = &clock
+		root, sourceRev, err := commitRepo(context.Background(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		block, err := r.RecordStore.Get(context.Background(), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := importCAR(t, []cid.Cid{root}, append(all, block))
+		code, response := callImportRepo(t, s, account, bytes.NewReader(body))
+		if code != 200 {
+			t.Fatalf("import: %d %s", code, response)
+		}
+		indexRev, current := publicBlobIndexRev(t, s, account.Did)
+		if current <= previous || current <= sourceRev || indexRev != current {
+			t.Fatalf("import revision %s (index %s) must follow destination %s and source %s", current, indexRev, previous, sourceRev)
+		}
+		t.Run(offset.String(), func(t *testing.T) {
+			assertBlobsSince(t, s, account.Did, previous, blob)
+			assertBlobsSince(t, s, account.Did, sourceRev, blob)
+			assertBlobsSince(t, s, account.Did, current)
+		})
+		previous = current
+	}
+	// A regular edit must keep advancing the imported future-dated clock.
+	blob, record := blobRecord(t, "ordinary edit")
+	mustApply(t, s, account.Did, Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: &record})
+	_, current := publicBlobIndexRev(t, s, account.Did)
+	if current <= previous {
+		t.Fatalf("write revision %s must follow imported revision %s", current, previous)
+	}
+	assertBlobsSince(t, s, account.Did, previous, blob)
+	assertBlobsSince(t, s, account.Did, current)
+	// Reject sources beyond the relay's five-minute drift window. This also
+	// prevents accepting an exhausted timestamp that would brick later writes.
+	before := importState(t, s, account.Did)
+	_, all, r := importFixture(t, account.Did, []string{"app.bsky.feed.post/overflow"}, record)
+	for _, seed := range []syntax.TID{
+		syntax.NewTIDFromTime(time.Now().Add(5*time.Minute+30*time.Second), 7),
+		syntax.NewTIDFromTime(time.Now().Add(24*time.Hour), 7),
+		syntax.NewTIDFromTime(time.Now().Add(48*time.Hour), 7),
+		syntax.NewTIDFromTime(time.Now().Add(72*time.Hour), 7),
+		syntax.NewTID((1<<53)-3, 7),
+		syntax.NewTID((1<<53)-2, 7),
+	} {
+		t.Run(seed.String(), func(t *testing.T) {
+			clock := syntax.ClockFromTID(seed)
+			r.Clock = &clock
+			root, _, err := commitRepo(t.Context(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			block, err := r.RecordStore.Get(t.Context(), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, response := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, append(all, block))))
+			if status != 400 || !reflect.DeepEqual(before, importState(t, s, account.Did)) {
+				t.Fatalf("future revision import: %d %s; state must remain unchanged", status, response)
+			}
+		})
+	}
+	// Older builds could already have accepted far-future commits. Seed a
+	// signed legacy head and ensure a normal source cannot rewind it.
+	destination, err = s.getRepoActorByDid(t.Context(), account.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := cid.Cast(destination.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs := s.getBlockstore(account.Did)
+	live, err := openRepo(t.Context(), bs, head, account.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyClock := syntax.ClockFromTID(syntax.NewTIDFromTime(time.Now().Add(24*time.Hour), 7))
+	live.Clock = &legacyClock
+	head, legacyRev, err := commitRepo(t.Context(), bs, live, account.SigningKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateRepo(t.Context(), account.Did, head, legacyRev); err != nil {
+		t.Fatal(err)
+	}
+	root, all, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/one"}, record)
+	status, response := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, all)))
+	if status != 200 {
+		t.Fatalf("import into legacy head: %d %s", status, response)
+	}
+	_, after := publicBlobIndexRev(t, s, account.Did)
+	if after <= legacyRev {
+		t.Fatalf("import rewound legacy revision %s to %s", legacyRev, after)
+	}
+	assertBlobsSince(t, s, account.Did, legacyRev, blob)
+	assertBlobsSince(t, s, account.Did, after)
+}
+
+func TestStoredRevisionCompatibility(t *testing.T) {
+	for _, operation := range []string{"write", "import"} {
+		for _, tc := range []struct {
+			name, rev         string
+			writeOK, importOK bool
+		}{
+			{"legacy", badRev, true, true},
+			{"invalid-high", "zzzzzzzzzzzz", true, true},
+			{"future", syntax.NewTIDFromTime(time.Now().Add(time.Hour), 0).String(), false, true},
+			{"exhausted", syntax.NewTID((1<<53)-1, 7).String(), false, false},
+		} {
+			t.Run(operation+"/"+tc.name, func(t *testing.T) {
+				stored := tc.rev
+				s, account := endpointTestServer(t)
+				s.repoman = NewRepoMan(s)
+				s.evtman = s.newTestEvtman(t)
+				s.seedGenesisRepo(t, account.Did, account.SigningKey)
+				// Like historical malformed revisions, change only the stored
+				// revision; the signed root remains valid and behind this value.
+				if err := s.db.Exec(t.Context(), "UPDATE repos SET rev = ? WHERE did = ?", nil, stored, account.Did).Error; err != nil {
+					t.Fatal(err)
+				}
+				before := importState(t, s, account.Did)
+				blob, record := blobRecord(t, "recovered reference")
+				var status int
+				var response string
+				if operation == "import" {
+					root, all, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/one"}, record)
+					status, response = callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, all)))
+				} else {
+					session, err := s.createSession(t.Context(), &mustRepoActor(t, s, account.Did).Repo)
+					if err != nil {
+						t.Fatal(err)
+					}
+					w := httptest.NewRecorder()
+					s.echo.ServeHTTP(w, repoSwapRequest(t, account.Did, session.AccessToken, "createRecord", map[string]any{
+						"collection": "app.bsky.feed.post", "rkey": "one", "record": record,
+					}))
+					status, response = w.Code, w.Body.String()
+				}
+				wantOK := tc.importOK
+				if operation == "write" {
+					wantOK = tc.writeOK
+				}
+				if !wantOK {
+					if status < 400 || !reflect.DeepEqual(before, importState(t, s, account.Did)) || len(eventTypesFor(t, s, account.Did)) != 0 {
+						t.Fatalf("%s rewound a valid stored revision or published changes: %d %s", operation, status, response)
+					}
+					return
+				}
+				if status != 200 {
+					t.Fatalf("%s with stored revision %q: %d %s", operation, stored, status, response)
+				}
+				_, after := publicBlobIndexRev(t, s, account.Did)
+				_, storedErr := syntax.ParseTID(stored)
+				if _, err := syntax.ParseTID(after); err != nil || (storedErr == nil && after <= stored) {
+					t.Fatalf("unexpected resulting revision %s after %s", after, stored)
+				}
+				assertListedBlobs(t, s, account.Did, blob)
+				assertBlobsSince(t, s, account.Did, after)
+			})
+		}
+	}
+}
+
 func importState(t *testing.T, s *Server, did string) any {
 	t.Helper()
 	state := struct {
@@ -88,6 +269,8 @@ func importState(t *testing.T, s *Server, did string) any {
 		Records []models.Record
 		Blobs   []models.Blob
 		Parts   []models.BlobPart
+		Refs    []models.PublicBlobRef
+		Index   []models.PublicBlobIndex
 	}{}
 	var err error
 	state.Repo, err = s.getRepoActorByDid(context.Background(), did)
@@ -104,6 +287,12 @@ func importState(t *testing.T, s *Server, did string) any {
 		t.Fatal(err)
 	}
 	if err := s.db.Client().Where("blob_id IN (SELECT id FROM blobs WHERE did = ?)", did).Order("blob_id, idx").Find(&state.Parts).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Client().Where("did = ?", did).Order("nsid, rkey, blob_cid").Find(&state.Refs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Client().Where("did = ?", did).Find(&state.Index).Error; err != nil {
 		t.Fatal(err)
 	}
 	return state

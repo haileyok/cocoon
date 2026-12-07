@@ -581,6 +581,9 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 		if commitErr != nil {
 			return cid.Undef, commitErr
 		}
+		if isValidRev(urepo.Rev) && rev <= urepo.Rev {
+			return cid.Undef, fmt.Errorf("repository revision cannot advance beyond %s", urepo.Rev)
+		}
 
 		// Compute the blocks superseded by this commit, mirroring the
 		// reference PDS: every MST node CID that was reachable before and is
@@ -690,7 +693,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				return err
 			}
 		}
-		blobs, err := indexRecords(ctx, tx, urepo.Did, entries)
+		blobs, err := indexRecords(ctx, tx, urepo.Did, rev, entries)
 		if err != nil {
 			return err
 		}
@@ -898,7 +901,7 @@ func advancePublicBlobIndex(ctx context.Context, tx *db.DB, did string) (bool, e
 		records = records[:publicBlobBackfillBatch]
 	}
 	for _, record := range records {
-		if _, err := replacePublicBlobRefs(ctx, tx, record); err != nil {
+		if _, err := replacePublicBlobRefs(ctx, tx, record, ""); err != nil {
 			return false, err
 		}
 		state.Nsid, state.Rkey = record.Nsid, record.Rkey
@@ -949,6 +952,14 @@ func syncPublicBlobIndexRev(ctx context.Context, tx *db.DB, did string) error {
 
 // Migrations run with no other process writing the database.
 func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
+	// The covering index also serves unfiltered listings. Retire its redundant
+	// prefix only after the schema migration has created the replacement.
+	migrator := s.db.Client().WithContext(ctx).Migrator()
+	if migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid_rev") && migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid") {
+		if err := migrator.DropIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid"); err != nil {
+			return err
+		}
+	}
 	last := ""
 	for {
 		var repo models.Repo
@@ -987,7 +998,7 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 	}
 }
 
-func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record) ([]cid.Cid, error) {
+func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record, rev string) ([]cid.Cid, error) {
 	var cids []cid.Cid
 	if record.Cid != "" {
 		var err error
@@ -1001,7 +1012,7 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record)
 	}
 	refs := make([]models.PublicBlobRef, 0, len(cids))
 	for _, c := range cids {
-		refs = append(refs, models.PublicBlobRef{Did: record.Did, Nsid: record.Nsid, Rkey: record.Rkey, BlobCid: c.String()})
+		refs = append(refs, models.PublicBlobRef{Did: record.Did, Nsid: record.Nsid, Rkey: record.Rkey, BlobCid: c.String(), Rev: rev})
 	}
 	if len(refs) > 0 {
 		if err := tx.Client().WithContext(ctx).CreateInBatches(&refs, 100).Error; err != nil {
@@ -1011,7 +1022,7 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record)
 	return cids, nil
 }
 
-func indexRecords(ctx context.Context, database *db.DB, did string, entries []models.Record) ([]lexutil.LexLink, error) {
+func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries []models.Record) ([]lexutil.LexLink, error) {
 	var blobs []lexutil.LexLink
 	err := database.Transaction(ctx, func(tx *db.DB) error {
 		if tx.Client().Dialector.Name() == "sqlite" {
@@ -1040,7 +1051,7 @@ func indexRecords(ctx context.Context, database *db.DB, did string, entries []mo
 			for _, c := range previous {
 				deltas[c]--
 			}
-			current, err := replacePublicBlobRefs(ctx, tx, entry)
+			current, err := replacePublicBlobRefs(ctx, tx, entry, rev)
 			if err != nil {
 				return err
 			}
