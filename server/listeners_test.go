@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 func TestParseListenAddr(t *testing.T) {
@@ -152,6 +154,75 @@ func TestServeListenerKeepsSocketWhenProbeIsInconclusive(t *testing.T) {
 type failingListener struct{ net.Listener }
 
 func (failingListener) Accept() (net.Conn, error) { return nil, errors.New("accept exploded") }
+
+func TestServeCancelledStartup(t *testing.T) {
+	for _, stage := range []string{"indexing", "listen", "listen failure during cancellation"} {
+		t.Run(stage, func(t *testing.T) {
+			s := newTestServer(t)
+			s.echo = echo.New()
+			s.httpd = &http.Server{Addr: "127.0.0.1:0"}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			listenErr := errors.New("listen failed independently of cancellation")
+			if stage == "indexing" {
+				cancel()
+			}
+			s.listen = func(context.Context, string) (net.Listener, error) {
+				if stage == "indexing" {
+					t.Error("attempted to listen after indexing was cancelled")
+				}
+				cancel()
+				if stage == "listen failure during cancellation" {
+					return nil, listenErr
+				}
+				return nil, ctx.Err()
+			}
+			err := s.Serve(ctx)
+			if stage == "listen failure during cancellation" {
+				if !errors.Is(err, listenErr) {
+					t.Fatalf("cancellation hid an independent startup failure: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("routine stop during %s reported a startup failure: %v", stage, err)
+			}
+		})
+	}
+}
+
+func TestServeIndexingTransactionFailure(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancelled=%t", cancelled), func(t *testing.T) {
+			s := newTestServer(t)
+			s.echo = echo.New()
+			s.httpd = &http.Server{Addr: "127.0.0.1:0"}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			// database/sql may report ErrTxDone instead of context.Canceled
+			// when cancellation rolls back a transaction before its commit.
+			if err := s.db.Client().Callback().Query().After("gorm:query").Register("test_index_transaction_failure", func(tx *gorm.DB) {
+				if tx.Statement.Table == "repos" {
+					if cancelled {
+						cancel()
+					}
+					tx.AddError(fmt.Errorf("index transaction: %w", sql.ErrTxDone))
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			s.listen = func(context.Context, string) (net.Listener, error) {
+				t.Error("attempted to listen after interrupted indexing")
+				return nil, errors.New("unexpected listener")
+			}
+			err := s.Serve(ctx)
+			if cancelled && err != nil {
+				t.Fatalf("cancelled transaction reported a startup failure: %v", err)
+			}
+			if !cancelled && !errors.Is(err, sql.ErrTxDone) {
+				t.Fatalf("uncancelled transaction failure was hidden: %v", err)
+			}
+		})
+	}
+}
 
 func TestServeRefusesIncompleteBlobIndex(t *testing.T) {
 	s := newTestServer(t)
@@ -301,6 +372,80 @@ func TestNewValidatesAddr(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("New error = %v, want it to contain %q", err, tt.wantErr)
 			}
+		})
+	}
+}
+
+func TestServeDrainsRequests(t *testing.T) {
+	for _, finish := range []bool{true, false} {
+		t.Run(fmt.Sprintf("finishes=%t", finish), func(t *testing.T) {
+			s := newTestServer(t)
+			s.echo = echo.New()
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			exited := make(chan struct{})
+			s.echo.GET("/drain", func(c echo.Context) error {
+				close(entered)
+				defer close(exited)
+				<-release
+				return c.String(http.StatusOK, "finished")
+			})
+			s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- s.Serve(ctx) }()
+			base := "http://" + s.httpd.Addr
+			waitForStatus(t, base+"/xrpc/_health", nil)
+			response := make(chan string, 1)
+			go func() {
+				resp, err := http.Get(base + "/drain")
+				if err != nil {
+					response <- err.Error()
+					return
+				}
+				defer resp.Body.Close()
+				body, _ := io.ReadAll(resp.Body)
+				response <- string(body)
+			}()
+			<-entered
+			start := time.Now()
+			cancel()
+			if finish {
+				// Keep the request active after cancellation, then let it finish
+				// well inside the reference PDS's one-second HTTP grace.
+				time.Sleep(100 * time.Millisecond)
+				close(release)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Errorf("Serve: %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("shutdown exceeded its one-second grace")
+				_ = s.httpd.Close()
+			}
+			if !finish {
+				close(release)
+				if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+					t.Errorf("request interrupted after %s, before the one-second grace", elapsed)
+				}
+			}
+			<-exited
+			result := <-response
+			if finish && result != "finished" {
+				t.Errorf("in-flight response = %q, want finished", result)
+			}
+			if !finish && result == "finished" {
+				t.Error("request beyond the deadline was not disconnected")
+			}
+			// Straggling handlers and workers may still use the database.
+			db, _ := s.db.Client().DB()
+			if err := db.Ping(); err != nil {
+				t.Errorf("shutdown closed the database: %v", err)
+			}
+			s.stopSpaceWorkers()
 		})
 	}
 }
