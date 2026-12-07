@@ -2,6 +2,7 @@ package server
 
 import (
 	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/labstack/echo/v4"
 )
@@ -20,7 +21,12 @@ func (s *Server) handleSyncListBlobs(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	// TODO: add tid param
+	since := e.QueryParam("since")
+	if since != "" {
+		if _, err := syntax.ParseTID(since); err != nil {
+			return helpers.InputError(e, nil)
+		}
+	}
 	cursor := e.QueryParam("cursor")
 	limit, err := getLimitFromContext(e, 500)
 	if err != nil || limit < 1 || limit > 1000 {
@@ -43,7 +49,9 @@ func (s *Server) handleSyncListBlobs(e echo.Context) error {
 	// Startup finishes the legacy backfill before accepting requests; this
 	// read never takes a writer lock or decodes record/payload bytes.
 	cstrs := make([]string, 0, limit)
-	if err := s.db.Raw(ctx, "SELECT DISTINCT blob_cid FROM public_blob_refs WHERE did = ? AND blob_cid > ? ORDER BY blob_cid LIMIT ?", nil, did, cursor, limit).Scan(&cstrs).Error; err != nil {
+	// Legacy/backfilled references have unknown revisions. Re-list them rather
+	// than omit a blob that a migrating client may not have downloaded yet.
+	if err := s.db.Raw(ctx, "SELECT DISTINCT blob_cid FROM public_blob_refs WHERE did = ? AND blob_cid > ? AND (rev = '' OR rev > ?) ORDER BY blob_cid LIMIT ?", nil, did, cursor, since, limit).Scan(&cstrs).Error; err != nil {
 		logger.Error("error getting blob references", "error", err)
 		return helpers.ServerError(e, nil)
 	}

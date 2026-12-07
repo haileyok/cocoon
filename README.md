@@ -203,8 +203,30 @@ controls do not provide equivalent request-rate protection.
 including references whose payload has not arrived yet during migration. Unused
 uploads and Space-only files are excluded. Pages use ascending CID cursors,
 default to 500 entries and accept limits from 1 to 1,000. Restart an in-progress
-listing without its old timestamp cursor after upgrading. Revision filtering
-with `since` is not implemented yet.
+listing without its old timestamp cursor after upgrading. An optional `since`
+repository revision lists files referenced by records written strictly after
+that revision, including updates that keep the same file. Malformed `since`
+values return HTTP 400. Imports stamp all public references with a new revision
+after both the source and any valid destination revision. Source revisions more
+than five minutes ahead of the server clock are rejected, matching Indigo's
+relay drift tolerance. An account already carrying a far-future revision from
+an older build keeps that ordering; relays may reject its commits until the
+server clock catches up. An already exhausted destination revision cannot be
+advanced; writes and imports fail without changing the repository.
+
+References with unknown history, including those indexed during an upgrade,
+are always included rather than risking an incomplete migration. Updating their
+record or importing the repository gives them a known revision. Versions that
+maintain public references but do not stamp revisions recreate changed references
+with unknown history; returning to this version safely re-lists those files.
+Startup does not invent revisions for old references.
+
+Do not import repositories on an older build after upgrading: those imports can
+move revisions backwards and invalidate incremental listing boundaries. Plan
+rollback with matching database and blob backups before accepting new writes;
+account for later writes before restoring backups. Older builds may recreate a
+redundant blob index that this version removes on startup, so allow extra startup
+time when moving between versions on a large database.
 
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress

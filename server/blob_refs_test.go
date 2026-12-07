@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"reflect"
 	"sort"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
@@ -81,6 +83,144 @@ func assertListedBlobs(t *testing.T, s *Server, did string, cids ...cid.Cid) {
 	sort.Strings(want)
 	if !reflect.DeepEqual(got.Cids, want) {
 		t.Fatalf("listed blobs = %v, want %v", got.Cids, want)
+	}
+}
+
+func assertBlobsSince(t *testing.T, s *Server, did, since string, cids ...cid.Cid) {
+	t.Helper()
+	want := make([]string, 0, len(cids))
+	for _, c := range cids {
+		want = append(want, c.String())
+	}
+	sort.Strings(want)
+	got := make([]string, 0)
+	cursor := ""
+	for {
+		e, w := newRequestContext("GET", "/xrpc/com.atproto.sync.listBlobs?did="+did+"&since="+url.QueryEscape(since)+"&limit=1&cursor="+url.QueryEscape(cursor), "", nil)
+		if err := s.handleSyncListBlobs(e); err != nil || w.Code != 200 {
+			t.Fatalf("list since %q: %d %s %v", since, w.Code, w.Body.String(), err)
+		}
+		var page ComAtprotoSyncListBlobsResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Cids) == 0 {
+			if page.Cursor != nil {
+				t.Fatal("empty page has a cursor")
+			}
+			break
+		}
+		got = append(got, page.Cids...)
+		if len(page.Cids) != 1 || len(got) > len(want) || page.Cursor == nil || *page.Cursor != page.Cids[0] || *page.Cursor <= cursor {
+			t.Fatalf("unexpected incremental page: %+v; want %v", page, want)
+		}
+		cursor = *page.Cursor
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("since %s: got %v, want %v", since, got, want)
+	}
+}
+
+func TestSyncListBlobsSince(t *testing.T) {
+	s := newTestServer(t)
+	s.repoman = NewRepoMan(s)
+	s.evtman = s.newTestEvtman(t)
+	account := s.createTestAccount(t, "since.pds.test")
+	s.seedGenesisRepo(t, account.Did, account.SigningKey)
+	a, first := blobRecord(t, "first")
+	b, second := blobRecord(t, "second")
+	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("first"), Record: &first})
+	_, r1 := publicBlobIndexRev(t, s, account.Did)
+	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("second"), Record: &second})
+	_, r2 := publicBlobIndexRev(t, s, account.Did)
+	other := s.createTestAccount(t, "other-since.pds.test")
+	s.seedGenesisRepo(t, other.Did, other.SigningKey)
+	_, unrelated := blobRecord(t, "other account")
+	mustApply(t, s, other.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("other"), Record: &unrelated})
+	assertBlobsSince(t, s, account.Did, "", a, b)
+	assertBlobsSince(t, s, account.Did, r1, b)
+	assertBlobsSince(t, s, account.Did, syntax.NewTIDFromInteger(syntax.TID(r2).Integer()-1).String(), b)
+	assertBlobsSince(t, s, account.Did, r2)
+	// An update counts even when its blob is unchanged. Shared references
+	// are deduplicated, and deleting the new reference restores the boundary.
+	mustApply(t, s, account.Did, Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("first"), Record: &first}, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("shared"), Record: &second})
+	assertBlobsSince(t, s, account.Did, r2, a, b)
+	mustApply(t, s, account.Did, Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr("shared")})
+	assertBlobsSince(t, s, account.Did, r2, a)
+	mustApply(t, s, account.Did, Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr("first")})
+	assertBlobsSince(t, s, account.Did, r2)
+	for _, bad := range []string{"not-a-tid", "3", "zzzzzzzzzzzzz", "3lllllllllll0"} {
+		e, w := newRequestContext("GET", "/xrpc/com.atproto.sync.listBlobs?did="+account.Did+"&since="+url.QueryEscape(bad), "", nil)
+		if err := s.handleSyncListBlobs(e); err != nil || w.Code != 400 {
+			t.Fatalf("invalid since %q: %d %v", bad, w.Code, err)
+		}
+	}
+}
+
+func TestSyncListBlobsUnknownRevisions(t *testing.T) {
+	s := newTestServer(t)
+	s.repoman = NewRepoMan(s)
+	s.evtman = s.newTestEvtman(t)
+	account := s.createTestAccount(t, "unknown-revisions.pds.test")
+	migrator := s.db.Client().Migrator()
+	t.Run("fresh-index", func(t *testing.T) {
+		if migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid") || !migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid_rev") {
+			t.Fatal("fresh schema must have only the covering blob index")
+		}
+	})
+	s.seedGenesisRepo(t, account.Did, account.SigningKey)
+	blob, record := blobRecord(t, "legacy reference")
+	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: &record})
+	_, before := publicBlobIndexRev(t, s, account.Did)
+	// Exercise the real schema upgrade with existing reference rows and a
+	// matching completeness marker, not just a fresh database's default.
+	if err := s.db.Client().Migrator().DropTable(&models.PublicBlobRef{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Exec(t.Context(), "CREATE TABLE public_blob_refs (did TEXT, nsid TEXT, rkey TEXT, blob_cid TEXT, PRIMARY KEY (did, nsid, rkey, blob_cid))", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Exec(t.Context(), "CREATE INDEX idx_public_blob_did_cid ON public_blob_refs (did, blob_cid)", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	legacyInsert := func() {
+		t.Helper()
+		if err := s.db.Exec(t.Context(), "INSERT INTO public_blob_refs (did, nsid, rkey, blob_cid) VALUES (?, ?, ?, ?)", nil, account.Did, "app.bsky.feed.post", "one", blob.String()).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacyInsert()
+	if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid") {
+		t.Fatal("removed the old index before its replacement existed")
+	}
+	if err := s.db.Client().AutoMigrate(&models.PublicBlobRef{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"upgraded", "old-writer"} {
+		t.Run(phase, func(t *testing.T) {
+			if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid") || !migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid_rev") {
+				t.Fatal("upgrade must replace the old index with the covering index")
+			}
+			assertBlobsSince(t, s, account.Did, before, blob)
+			assertBlobsSince(t, s, account.Did, "3zzzzzzzzzzzz", blob)
+			// A new edit gives this reference known history again.
+			mustApply(t, s, account.Did, Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: &record})
+			_, after := publicBlobIndexRev(t, s, account.Did)
+			assertBlobsSince(t, s, account.Did, before, blob)
+			assertBlobsSince(t, s, account.Did, after)
+			before = after
+		})
+		// The previous writer recreates rows without supplying a revision.
+		if err := s.db.Client().Where("did = ?", account.Did).Delete(&models.PublicBlobRef{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		legacyInsert()
 	}
 }
 
@@ -327,7 +467,7 @@ func TestIndexRecordsConcurrentSQLiteWriter(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, err := indexRecords(ctx, s.db, account.Did, []models.Record{{Did: account.Did, Nsid: "app.bsky.feed.post", Rkey: "one", Cid: c.String(), Value: raw}})
+		_, err := indexRecords(ctx, s.db, account.Did, "", []models.Record{{Did: account.Did, Nsid: "app.bsky.feed.post", Rkey: "one", Cid: c.String(), Value: raw}})
 		done <- err
 	}()
 	select {
@@ -476,6 +616,7 @@ func TestPublicBlobIndexRebuildsAfterRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertListedBlobs(t, s, account.Did, keptCID, addedCID)
+	assertBlobsSince(t, s, account.Did, "3zzzzzzzzzzzz", keptCID, addedCID)
 	if indexRev, repoRev := publicBlobIndexRev(t, s, account.Did); indexRev != repoRev {
 		t.Fatalf("rebuild left index at rev %q, repo at %q", indexRev, repoRev)
 	}

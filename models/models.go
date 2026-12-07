@@ -177,13 +177,14 @@ type Record struct {
 }
 
 // PublicBlobRef is one public record's reference, independent of whether the
-// blob payload exists. Keeping record identity allows revision metadata to be
-// added later without changing the identity or deduplication of a reference.
+// blob payload exists. Rev is the last commit that wrote the referring record;
+// an empty revision means unknown history and must never be filtered out.
 type PublicBlobRef struct {
-	Did     string `gorm:"primaryKey;index:idx_public_blob_did_cid,priority:1"`
+	Did     string `gorm:"primaryKey;index:idx_public_blob_did_cid_rev,priority:1"`
 	Nsid    string `gorm:"primaryKey"`
 	Rkey    string `gorm:"primaryKey"`
-	BlobCid string `gorm:"primaryKey;index:idx_public_blob_did_cid,priority:2"`
+	BlobCid string `gorm:"primaryKey;index:idx_public_blob_did_cid_rev,priority:2"`
+	Rev     string `gorm:"not null;default:'';index:idx_public_blob_did_cid_rev,priority:3"`
 }
 
 // PublicBlobIndex tracks the durable keyset cursor of the legacy backfill.
