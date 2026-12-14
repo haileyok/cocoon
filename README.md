@@ -242,7 +242,12 @@ no longer rescan all public records.
 
 #### S3 Storage
 
-Cocoon supports S3-compatible storage for both database backups (SQLite only) and blob storage (images, videos, etc.):
+Cocoon can use S3-compatible storage for SQLite backups, blobs, or both.
+
+> **Warning**: Keep the bucket private. When both features are enabled, SQLite
+> backups share the bucket with blobs. Backups contain account private keys and
+> password hashes. Even a CDN that only serves `blobs/` can expose Space-only
+> attachments, which share that path with public files.
 
 ```bash
 # Enable S3 backups (SQLite databases only - hourly backups)
@@ -258,21 +263,29 @@ COCOON_S3_BUCKET="your-bucket"
 COCOON_S3_ENDPOINT="https://s3.amazonaws.com"
 COCOON_S3_ACCESS_KEY="your-access-key"
 COCOON_S3_SECRET_KEY="your-secret-key"
-
-# Optional: CDN/public URL for blob redirects
-# When set, com.atproto.sync.getBlob redirects to this URL instead of proxying
-COCOON_S3_CDN_URL="https://cdn.example.com"
 ```
 
 **Blob Storage Options:**
 - `COCOON_S3_BLOBSTORE_ENABLED=false` (default): Blobs stored in the database
 - `COCOON_S3_BLOBSTORE_ENABLED=true`: Blobs stored in S3 bucket under `blobs/{did}/{cid}`
 
-**Blob Serving Options:**
-- Without `COCOON_S3_CDN_URL`: Blobs are proxied through the PDS server
-- With `COCOON_S3_CDN_URL`: `getBlob` returns a 302 redirect to `{CDN_URL}/blobs/{did}/{cid}`
+**Blob downloads:** Leave `COCOON_S3_CDN_URL` unset to serve files through
+Cocoon. This keeps Cocoon's access checks in place. Some versions of Cocoon
+serve unattached uploads through public sync to anyone who knows the DID and
+CID. See the [Spaces documentation](docs/spaces.md) for your version.
 
-> **Tip**: For Cloudflare R2, you can use the public bucket URL as the CDN URL. For AWS S3, you can use CloudFront or the S3 bucket URL directly if public access is enabled.
+If you set `COCOON_S3_CDN_URL`, `com.atproto.sync.getBlob` returns a 302
+redirect to `{CDN_URL}/blobs/{did}/{cid}` for S3 blobs. Cocoon sets no expiry
+on this URL. A public CDN can keep serving the file directly even after Cocoon
+stops serving it.
+
+If you previously allowed public access, also disable it on the bucket and CDN,
+purge cached copies and review what was exposed. Unsetting the URL alone does
+not revoke old links or recall downloaded copies.
+
+**Retention:** Deleting a record or account does not remove files from S3.
+Do not expire `blobs/` by age alone. Older files may still be in use by public
+or Space records, or needed to restore a database backup.
 
 #### Outbound proxy requests
 
