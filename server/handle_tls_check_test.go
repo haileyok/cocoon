@@ -14,6 +14,7 @@ func TestTLSCheck(t *testing.T) {
 		"alice.example.social":  http.StatusOK,
 		"ALICE.example.social":  http.StatusOK,
 		"nobody.example.social": http.StatusNotFound,
+		"example.social":        http.StatusBadRequest,
 		"alice." + testHostname: http.StatusBadRequest,
 		"example.com":           http.StatusBadRequest,
 		"":                      http.StatusBadRequest,

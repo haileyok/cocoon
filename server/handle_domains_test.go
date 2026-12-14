@@ -78,10 +78,15 @@ func TestAtprotoDidServesHandleDomains(t *testing.T) {
 	if rec := atprotoDid(t, s, testHostname); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != s.config.Did {
 		t.Fatalf("hostname still answers with the server DID: %d %q", rec.Code, rec.Body.String())
 	}
+	s.createTestAccount(t, "example.social")
+	if rec := atprotoDid(t, s, "example.social"); rec.Code != http.StatusNotFound {
+		t.Fatalf("bare root of handle domain is not a service handle: %d %q", rec.Code, rec.Body.String())
+	}
 }
 
 func TestResolveHandleAnswersHandleDomainsLocally(t *testing.T) {
 	s := handleDomainsServer(t)
+	s.config.Hostname = "pds.example.social"
 	acct := s.createTestAccount(t, "alice.example.social")
 
 	resolve := func(handle string) *httptest.ResponseRecorder {
@@ -96,16 +101,79 @@ func TestResolveHandleAnswersHandleDomainsLocally(t *testing.T) {
 	if rec := resolve("alice.example.social"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), acct.Did) {
 		t.Fatalf("local handle: %d %q", rec.Code, rec.Body.String())
 	}
-	rec := resolve("nobody.example.social")
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "HandleNotFound") {
-		t.Fatalf("unknown handle on a handle domain: %d %q", rec.Code, rec.Body.String())
+	for _, missing := range []string{"nobody.example.social", "pds.example.social"} {
+		rec := resolve(missing)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "HandleNotFound") {
+			t.Fatalf("unknown handle on a handle domain (%s): %d %q", missing, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+type failRoundTripper struct{}
+
+func (failRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, http.ErrHandlerTimeout
+}
+
+func TestResolveHandleResolvesRootOfHandleDomainAndReturns400OnMiss(t *testing.T) {
+	const rootDid = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+
+	s := handleDomainsServer(t)
+	s.config.Hostname = "pds.example.social"
+	cache := identity.NewMemCache(10)
+	s.passport = identity.NewPassport(
+		&http.Client{Transport: failRoundTripper{}},
+		cache,
+		identity.WithTXTLookup(func(ctx context.Context, name string) ([]string, error) {
+			if name == "_atproto.example.social" {
+				return []string{"did=" + rootDid}, nil
+			}
+			return nil, nil
+		}),
+	)
+
+	resolve := func(handle string) *httptest.ResponseRecorder {
+		e, rec := newRequestContext(http.MethodGet, "/xrpc/com.atproto.identity.resolveHandle?handle="+handle, "", nil)
+		if err := s.handleResolveHandle(e); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+
+	// Bare root of a separate handle domain falls through to external verification.
+	rec := resolve("Example.Social")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), rootDid) {
+		t.Fatalf("root of handle domain: got %d %q, want 200 with %s", rec.Code, rec.Body.String(), rootDid)
+	}
+	if cached, ok := cache.GetDid("example.social"); !ok || cached != rootDid {
+		t.Fatalf("expected normalized cache entry for example.social, got %q %v", cached, ok)
+	}
+	if _, ok := cache.GetDid("Example.Social"); ok {
+		t.Fatalf("mixed-case key should not be stored in cache")
+	}
+
+	// Unresolved external handle returns 400 InvalidRequest, not 500.
+	rec = resolve("unverified.custom.com")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unresolved external handle: got %d %q, want 400", rec.Code, rec.Body.String())
+	}
+	var errBody map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil {
+		t.Fatalf("decoding error body %q: %v", rec.Body.String(), err)
+	}
+	if errBody["error"] != "InvalidRequest" || errBody["message"] != "Unable to resolve handle" {
+		t.Fatalf("unresolved external handle body = %+v", errBody)
 	}
 }
 
 func TestNormalizeAndValidateHandle(t *testing.T) {
 	s := handleDomainsServer(t)
+	s.config.Hostname = "pds.example.social"
 	cache := identity.NewMemCache(10)
 	if err := cache.PutDid("alice.custom.com", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.PutDid("example.social", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"); err != nil {
 		t.Fatal(err)
 	}
 	s.passport = identity.NewPassport(nil, cache)
@@ -123,6 +191,9 @@ func TestNormalizeAndValidateHandle(t *testing.T) {
 		{"alice.custom.com", "", "", "UnsupportedDomain"},
 		{"alice.custom.com", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "alice.custom.com", ""},
 		{"alice.custom.com", "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", "", "InvalidRequest"},
+		{"example.social", "", "", "UnsupportedDomain"},
+		{"Example.Social", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "example.social", ""},
+		{"example.social", "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", "", "InvalidRequest"},
 	}
 	for _, c := range cases {
 		got, herr := s.normalizeAndValidateHandle(ctx, c.handle, c.did)

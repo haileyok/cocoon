@@ -332,3 +332,164 @@ func TestDidToDocUrlRefusesMalformedDids(t *testing.T) {
 		}
 	}
 }
+
+func TestParseHandleTXTRecords(t *testing.T) {
+	const (
+		didA = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+		didB = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+		didW = "did:web:example.com"
+	)
+
+	cases := []struct {
+		name    string
+		recs    []string
+		want    string
+		wantErr bool
+	}{
+		{name: "single did:plc", recs: []string{"did=" + didA}, want: didA},
+		{name: "single did:web", recs: []string{"did=" + didW}, want: didW},
+		{
+			name: "ignores non-did TXT records",
+			recs: []string{"v=spf1 -all", didA, "atproto=" + didA, "did=" + didA, "google-site-verification=abc"},
+			want: didA,
+		},
+		{name: "empty records", recs: nil, wantErr: true},
+		{name: "no did prefix", recs: []string{"v=spf1 -all", didA}, wantErr: true},
+		{name: "multiple distinct did records", recs: []string{"did=" + didA, "did=" + didB}, wantErr: true},
+		{name: "duplicate identical did records", recs: []string{"did=" + didA, "did=" + didA}, wantErr: true},
+		{name: "invalid did before valid did", recs: []string{"did=not-a-did", "did=" + didA}, wantErr: true},
+		{name: "valid did before invalid did", recs: []string{"did=" + didA, "did=not-a-did"}, wantErr: true},
+		{name: "trailing space in did record", recs: []string{"did=" + didA + " "}, wantErr: true},
+		{name: "empty did value", recs: []string{"did="}, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseHandleTXTRecords(tc.recs)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseHandleTXTRecords(%q) = %q, want error", tc.recs, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseHandleTXTRecords(%q): unexpected error: %v", tc.recs, err)
+			}
+			if got != tc.want {
+				t.Fatalf("parseHandleTXTRecords(%q) = %q, want %q", tc.recs, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveHandleFromWellKnownTrimsWhitespace(t *testing.T) {
+	const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+
+	cases := []struct {
+		name    string
+		body    string
+		want    string
+		wantErr bool
+	}{
+		{name: "bare did", body: did, want: did},
+		{name: "trailing LF", body: did + "\n", want: did},
+		{name: "trailing CRLF", body: did + "\r\n", want: did},
+		{name: "leading and trailing whitespace", body: " \n " + did + " \r\n ", want: did},
+		{name: "multiple lines with second did", body: did + "\ndid:plc:bbbbbbbbbbbbbbbbbbbbbbbb\n", wantErr: true},
+		{name: "whitespace only", body: "  \n\t ", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/.well-known/atproto-did" {
+					http.NotFound(w, r)
+					return
+				}
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+
+			host := strings.TrimPrefix(srv.URL, "https://")
+			got, err := ResolveHandleFromWellKnown(context.Background(), srv.Client(), host)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("body %q: got %q, want error", tc.body, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("body %q: unexpected error: %v", tc.body, err)
+			}
+			if got != tc.want {
+				t.Fatalf("body %q: got %q, want %q", tc.body, got, tc.want)
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestPassportResolveHandleContextAndNormalizedCache(t *testing.T) {
+	const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+
+	t.Run("canceled context stops before well-known fallback", func(t *testing.T) {
+		var httpCalls atomic.Int64
+		cli := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
+			return nil, errors.New("unexpected http call")
+		})}
+		p := NewPassport(cli, NewMemCache(10), WithTXTLookup(func(ctx context.Context, name string) ([]string, error) {
+			return nil, ctx.Err()
+		}))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := p.ResolveHandle(ctx, "example.social"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("got err %v, want context.Canceled", err)
+		}
+		if httpCalls.Load() != 0 {
+			t.Fatalf("expected 0 HTTP fallback calls on canceled context, got %d", httpCalls.Load())
+		}
+	})
+
+	t.Run("normalizes handle for lookup and cache", func(t *testing.T) {
+		var lookups atomic.Int64
+		var seenName string
+		cache := NewMemCache(10)
+		cli := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return nil, errors.New("unexpected http call")
+		})}
+		p := NewPassport(cli, cache, WithTXTLookup(func(ctx context.Context, name string) ([]string, error) {
+			lookups.Add(1)
+			seenName = name
+			return []string{"did=" + did}, nil
+		}))
+
+		got, err := p.ResolveHandle(context.Background(), "Alice.Example.Social")
+		if err != nil || got != did {
+			t.Fatalf("first resolve: %q, %v", got, err)
+		}
+		if seenName != "_atproto.alice.example.social" {
+			t.Fatalf("TXT lookup name = %q, want _atproto.alice.example.social", seenName)
+		}
+		if cached, ok := cache.GetDid("alice.example.social"); !ok || cached != did {
+			t.Fatalf("normalized cache entry missing: %q %v", cached, ok)
+		}
+		if _, ok := cache.GetDid("Alice.Example.Social"); ok {
+			t.Fatalf("mixed-case key should not be cached")
+		}
+
+		// Second call in lowercase should hit the cache.
+		got, err = p.ResolveHandle(context.Background(), "alice.example.social")
+		if err != nil || got != did {
+			t.Fatalf("cached resolve: %q, %v", got, err)
+		}
+		if lookups.Load() != 1 {
+			t.Fatalf("expected 1 TXT lookup with cache hit, got %d", lookups.Load())
+		}
+	})
+}

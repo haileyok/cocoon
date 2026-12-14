@@ -15,23 +15,43 @@ import (
 	"github.com/bluesky-social/indigo/util"
 )
 
-func ResolveHandleFromTXT(ctx context.Context, handle string) (string, error) {
+type txtLookupFunc func(ctx context.Context, name string) ([]string, error)
+
+func parseHandleTXTRecords(recs []string) (string, error) {
+	var found string
+	for _, rec := range recs {
+		did, ok := strings.CutPrefix(rec, "did=")
+		if !ok {
+			continue
+		}
+		if found != "" {
+			return "", fmt.Errorf("handle could not be resolved via txt: multiple did records found")
+		}
+		if _, err := syntax.ParseDID(did); err != nil {
+			return "", fmt.Errorf("handle could not be resolved via txt: invalid did in record")
+		}
+		found = did
+	}
+	if found == "" {
+		return "", fmt.Errorf("handle could not be resolved via txt: no record found")
+	}
+	return found, nil
+}
+
+func resolveHandleFromTXT(ctx context.Context, lookupTXT txtLookupFunc, handle string) (string, error) {
+	if lookupTXT == nil {
+		lookupTXT = net.DefaultResolver.LookupTXT
+	}
 	name := fmt.Sprintf("_atproto.%s", handle)
-	recs, err := net.LookupTXT(name)
+	recs, err := lookupTXT(ctx, name)
 	if err != nil {
 		return "", fmt.Errorf("handle could not be resolved via txt: %w", err)
 	}
+	return parseHandleTXTRecords(recs)
+}
 
-	for _, rec := range recs {
-		if strings.HasPrefix(rec, "did=") {
-			maybeDid := strings.Split(rec, "did=")[1]
-			if _, err := syntax.ParseDID(maybeDid); err == nil {
-				return maybeDid, nil
-			}
-		}
-	}
-
-	return "", fmt.Errorf("handle could not be resolved via txt: no record found")
+func ResolveHandleFromTXT(ctx context.Context, handle string) (string, error) {
+	return resolveHandleFromTXT(ctx, net.DefaultResolver.LookupTXT, handle)
 }
 
 func ResolveHandleFromWellKnown(ctx context.Context, cli *http.Client, handle string) (string, error) {
@@ -61,7 +81,7 @@ func ResolveHandleFromWellKnown(ctx context.Context, cli *http.Client, handle st
 		return "", fmt.Errorf("handle could not be resolved via web: invalid status code %d", resp.StatusCode)
 	}
 
-	maybeDid := string(b)
+	maybeDid := strings.TrimSpace(string(b))
 
 	if _, err := syntax.ParseDID(maybeDid); err != nil {
 		return "", fmt.Errorf("handle could not be resolved via web: invalid did in document")
@@ -70,25 +90,34 @@ func ResolveHandleFromWellKnown(ctx context.Context, cli *http.Client, handle st
 	return maybeDid, nil
 }
 
-func ResolveHandle(ctx context.Context, cli *http.Client, handle string) (string, error) {
+func resolveHandle(ctx context.Context, cli *http.Client, lookupTXT txtLookupFunc, handle string) (string, error) {
 	if cli == nil {
 		cli = util.RobustHTTPClient()
 	}
 
-	_, err := syntax.ParseHandle(handle)
+	parsed, err := syntax.ParseHandle(handle)
 	if err != nil {
 		return "", err
 	}
+	normalized := parsed.Normalize().String()
 
-	if maybeDidFromTxt, err := ResolveHandleFromTXT(ctx, handle); err == nil {
+	if maybeDidFromTxt, err := resolveHandleFromTXT(ctx, lookupTXT, normalized); err == nil {
 		return maybeDidFromTxt, nil
+	} else if ctx.Err() != nil {
+		return "", err
 	}
 
-	if maybeDidFromWeb, err := ResolveHandleFromWellKnown(ctx, cli, handle); err == nil {
+	if maybeDidFromWeb, err := ResolveHandleFromWellKnown(ctx, cli, normalized); err == nil {
 		return maybeDidFromWeb, nil
+	} else if ctx.Err() != nil {
+		return "", err
 	}
 
 	return "", fmt.Errorf("handle could not be resolved")
+}
+
+func ResolveHandle(ctx context.Context, cli *http.Client, handle string) (string, error) {
+	return resolveHandle(ctx, cli, net.DefaultResolver.LookupTXT, handle)
 }
 
 // DefaultPlcURL is the public PLC directory used when no override is configured.
