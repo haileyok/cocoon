@@ -43,7 +43,12 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 	token := strings.TrimSpace(rawToken)
 
 	parsedToken, err := jwt.ParseWithClaims(token, jwt.MapClaims{}, func(token *jwt.Token) (interface{}, error) {
-		did := syntax.DID(token.Claims.(jwt.MapClaims)["iss"].(string))
+		// Checked again with the other claims below; here it must not panic.
+		iss, ok := token.Claims.(jwt.MapClaims)["iss"].(string)
+		if !ok {
+			return nil, fmt.Errorf("missing iss")
+		}
+		did := syntax.DID(iss)
 		didDoc, err := s.passport.FetchDoc(ctx, did.String())
 		if err != nil {
 			return nil, fmt.Errorf("unable to resolve did %s: %s", did, err)
@@ -90,10 +95,20 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 	return claims["iss"].(string), nil
 }
 
-// validateServiceAuthClaims enforces that a service-auth JWT is addressed to
-// this PDS (aud) and scoped to the expected lexicon method (lxm). Without the
+// validateServiceAuthClaims enforces that a service-auth JWT expires, is
+// addressed to this PDS (aud) and is scoped to the expected lexicon method
+// (lxm). Without the
 // aud check a token a user minted for another service could be replayed here.
 func validateServiceAuthClaims(claims jwt.MapClaims, expectedAud, expectedLxm string) error {
+	// As in the reference PDS, a service token must carry iss and exp: one
+	// without exp would never expire. jwt.Parse has already refused an exp
+	// in the past.
+	if _, ok := claims["iss"].(string); !ok {
+		return fmt.Errorf("poorly formatted jwt: missing iss")
+	}
+	if _, ok := claims["exp"].(float64); !ok {
+		return fmt.Errorf("poorly formatted jwt: missing exp")
+	}
 	if lxm, _ := claims["lxm"].(string); lxm != expectedLxm {
 		return fmt.Errorf("bad jwt lexicon method (\"lxm\"). must match: %s", expectedLxm)
 	}
