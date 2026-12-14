@@ -189,7 +189,7 @@ func main() {
 			&cli.StringFlag{
 				Name:    "s3-cdn-url",
 				EnvVars: []string{"COCOON_S3_CDN_URL"},
-				Usage:   "Public URL for S3 blob redirects (e.g., https://cdn.example.com). When set, getBlob redirects to this URL instead of proxying.",
+				Usage:   "Base URL for S3 blob redirects. Leave unset to proxy downloads through Cocoon. Keep the bucket private.",
 			},
 			&cli.StringFlag{
 				Name:    "session-secret",
