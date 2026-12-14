@@ -70,6 +70,7 @@ func TestSpaceBlobs(t *testing.T) {
 		// until a space record names it. Cocoon keeps uploaded bytes in SQLite,
 		// unlike the reference's separate temporary blobstore, so this checks the
 		// same permanence boundary through the public space API.
+		expectErr(t, spaceBlobsPublicGet(alice, blobCid), 400, "BlobNotFound")
 		expectErr(t, spaceBlobsGet(t, cred, pds1, sp, alice.did, blobCid), 400, "BlobNotFound")
 
 		mustOK(t, doWrite(alice, sp, writeOpts{rkey: "with-blob", record: spaceBlobsRecord("has a blob", blob)}))
@@ -105,6 +106,10 @@ func TestSpaceBlobs(t *testing.T) {
 		if err := pds1.s.db.Exec(context.Background(), "UPDATE blobs SET ref_count = 7 WHERE did = ? AND cid = ?", nil, alice.did, mustCid(t, blobCid).Bytes()).Error; err != nil {
 			t.Fatal(err)
 		}
+		expectErr(t, spaceBlobsPublicGet(alice, blobCid), 400, "BlobNotFound")
+
+		// The stale count can keep the upload after its last space reference is gone.
+		mustOK(t, doDel(alice, sp, "", "private-blob"))
 		expectErr(t, spaceBlobsPublicGet(alice, blobCid), 400, "BlobNotFound")
 	})
 

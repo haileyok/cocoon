@@ -19,15 +19,14 @@ import (
 	"github.com/ipfs/go-cid"
 )
 
-func TestGetBlobMissingMetadata(t *testing.T) {
+func TestGetBlobRequiresPublicReferenceAndMetadata(t *testing.T) {
 	for _, storage := range []string{"sqlite", "s3", "cdn"} {
 		t.Run(storage, func(t *testing.T) {
-			s := newTestServer(t)
-			account := s.createTestAccount(t, "blobs.pds.test")
+			s, account := endpointTestServer(t)
 			other := s.createTestAccount(t, "other.pds.test")
 			const payload = "stored blob bytes"
-			c, _ := blobRecord(t, payload)
-			blob := models.Blob{Did: account.Did, Cid: c.Bytes(), Storage: "sqlite", RefCount: 1}
+			c, record := blobRecord(t, payload)
+			blob := models.Blob{Did: account.Did, Cid: c.Bytes(), Storage: "sqlite"}
 			key := "blobs/" + account.Did + "/" + c.String()
 			if storage != "sqlite" {
 				blob.Storage = "s3"
@@ -46,38 +45,47 @@ func TestGetBlobMissingMetadata(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, state := range []string{"present", "other account", "removed"} {
-				t.Run(state, func(t *testing.T) {
-					did := account.Did
-					if state == "other account" {
-						did = other.Did
-					} else if state == "removed" {
-						// Leave payload storage intact: metadata is the lookup authority.
-						if err := s.db.Client().Delete(&blob).Error; err != nil {
-							t.Fatal(err)
-						}
-					}
-					e, w := newRequestContext("GET", "/xrpc/com.atproto.sync.getBlob?did="+did+"&cid="+c.String(), "", nil)
-					if err := s.handleSyncGetBlob(e); err != nil {
-						t.Fatal(err)
-					}
-					if state != "present" {
-						var body map[string]string
-						if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-							t.Fatal(err)
-						}
-						if w.Code != 400 || body["error"] != "BlobNotFound" || w.Header().Get("Location") != "" {
-							t.Fatalf("missing blob: %d %s, location=%q", w.Code, w.Body.String(), w.Header().Get("Location"))
-						}
-					} else if storage == "cdn" {
-						if w.Code != 302 || w.Header().Get("Location") != s.s3Config.CDNUrl+"/"+key {
-							t.Fatalf("CDN redirect: %d %q", w.Code, w.Header().Get("Location"))
-						}
-					} else if w.Code != 200 || w.Body.String() != payload {
-						t.Fatalf("blob bytes: %d %s", w.Code, w.Body.String())
-					}
-				})
+			get := func(did string) *httptest.ResponseRecorder {
+				w := httptest.NewRecorder()
+				s.echo.ServeHTTP(w, httptest.NewRequest("GET", "/xrpc/com.atproto.sync.getBlob?did="+did+"&cid="+c.String(), nil))
+				return w
 			}
+			wantMissing := func(did string) {
+				t.Helper()
+				w := get(did)
+				var body map[string]string
+				if w.Code != 400 || w.Header().Get("Location") != "" ||
+					json.Unmarshal(w.Body.Bytes(), &body) != nil || body["error"] != "BlobNotFound" {
+					t.Fatalf("missing blob: %d %s, location=%q", w.Code, w.Body.String(), w.Header().Get("Location"))
+				}
+			}
+
+			s.repoman = NewRepoMan(s)
+			s.evtman = s.newTestEvtman(t)
+			s.seedGenesisRepo(t, account.Did, account.SigningKey)
+			s.seedGenesisRepo(t, other.Did, other.SigningKey)
+			// Neither another account's reference nor this account's other file counts.
+			_, unrelated := blobRecord(t, "other file")
+			mustApply(t, s, other.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("foreign"), Record: &record})
+			mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("other"), Record: &unrelated})
+			wantMissing(account.Did)
+			wantMissing(other.Did)
+
+			mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("public"), Record: &record})
+			w := get(account.Did)
+			if storage == "cdn" {
+				if w.Code != 302 || w.Header().Get("Location") != s.s3Config.CDNUrl+"/"+key {
+					t.Fatalf("CDN redirect: %d %q", w.Code, w.Header().Get("Location"))
+				}
+			} else if w.Code != 200 || w.Body.String() != payload {
+				t.Fatalf("blob bytes: %d %s", w.Code, w.Body.String())
+			}
+
+			// Leave the public reference and stored payload intact.
+			if err := s.db.Client().Delete(&blob).Error; err != nil {
+				t.Fatal(err)
+			}
+			wantMissing(account.Did)
 		})
 	}
 }
