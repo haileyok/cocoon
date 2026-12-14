@@ -2,12 +2,15 @@ package identity
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bluesky-social/gttp"
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
 )
 
@@ -22,11 +25,12 @@ type BackingCache interface {
 }
 
 type Passport struct {
-	h       *http.Client
-	plcHTTP *http.Client
-	bc      BackingCache
-	plcURL  string
-	mu      sync.RWMutex
+	h         *http.Client
+	plcHTTP   *http.Client
+	lookupTXT txtLookupFunc
+	bc        BackingCache
+	plcURL    string
+	mu        sync.RWMutex
 }
 
 // PassportOption configures optional Passport behavior.
@@ -38,6 +42,15 @@ func WithPlcURL(plcURL string) PassportOption {
 	return func(p *Passport) {
 		if plcURL != "" {
 			p.plcURL = plcURL
+		}
+	}
+}
+
+// WithTXTLookup overrides the DNS TXT lookup used for handle resolution.
+func WithTXTLookup(fn func(ctx context.Context, name string) ([]string, error)) PassportOption {
+	return func(p *Passport) {
+		if fn != nil {
+			p.lookupTXT = fn
 		}
 	}
 }
@@ -58,10 +71,11 @@ func NewPassport(h *http.Client, bc BackingCache, opts ...PassportOption) *Passp
 	}
 
 	p := &Passport{
-		h:       h,
-		plcHTTP: plcHTTP,
-		bc:      bc,
-		plcURL:  DefaultPlcURL,
+		h:         h,
+		plcHTTP:   plcHTTP,
+		lookupTXT: net.DefaultResolver.LookupTXT,
+		bc:        bc,
+		plcURL:    DefaultPlcURL,
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -100,6 +114,15 @@ func (p *Passport) FetchDoc(ctx context.Context, did string) (*DidDoc, error) {
 }
 
 func (p *Passport) ResolveHandle(ctx context.Context, handle string) (string, error) {
+	parsed, err := syntax.ParseHandle(handle)
+	if err != nil {
+		return "", err
+	}
+	if !parsed.AllowedTLD() {
+		return "", fmt.Errorf("handle TLD is invalid or disallowed")
+	}
+	handle = parsed.Normalize().String()
+
 	skipCache, _ := ctx.Value("skip-cache").(bool)
 
 	if !skipCache {
@@ -112,7 +135,7 @@ func (p *Passport) ResolveHandle(ctx context.Context, handle string) (string, er
 		}
 	}
 
-	did, err := ResolveHandle(ctx, p.h, handle)
+	did, err := resolveHandle(ctx, p.h, p.lookupTXT, handle)
 	if err != nil {
 		return "", err
 	}
@@ -131,6 +154,9 @@ func (p *Passport) BustDoc(ctx context.Context, did string) error {
 }
 
 func (p *Passport) BustDid(ctx context.Context, handle string) error {
+	if parsed, err := syntax.ParseHandle(handle); err == nil {
+		handle = parsed.Normalize().String()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.bc.BustDid(handle)

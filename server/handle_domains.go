@@ -33,10 +33,20 @@ func (s *Server) handleDomains() []string {
 	return []string{"." + s.config.Hostname}
 }
 
+// isServiceSubdomain reports whether handle is a subdomain under one of the handle domains.
+func (s *Server) isServiceSubdomain(handle string) bool {
+	for _, d := range s.handleDomains() {
+		if len(handle) > len(d) && strings.HasSuffix(handle, d) {
+			return true
+		}
+	}
+	return false
+}
+
 // isServiceHandle reports whether handle is on one of the handle domains.
 func (s *Server) isServiceHandle(handle string) bool {
 	for _, d := range s.handleDomains() {
-		if strings.HasSuffix(handle, d) || handle == d[1:] {
+		if (len(handle) > len(d) && strings.HasSuffix(handle, d)) || handle == d[1:] {
 			return true
 		}
 	}
