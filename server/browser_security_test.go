@@ -353,7 +353,7 @@ func newServerFromArgs(t *testing.T, version string) *Server {
 			_ = sqlDB.Close()
 		}
 	})
-	if err := s.Migrate(); err != nil {
+	if err := s.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	s.addRoutes()

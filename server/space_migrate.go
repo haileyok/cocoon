@@ -23,14 +23,19 @@ import (
 // match is renamed aside, keeping its rows, and recreated.
 //
 // Each table migrates on its own so one failure doesn't block the rest. All
-// failures are returned together.
+// failures are returned together. A cancelled context ends the migration at
+// the next step instead.
 func migrateSpaceTables(db *gorm.DB, logger *slog.Logger) error {
 	var errs []error
+	stopped := func() error { return db.Statement.Context.Err() }
 	legacyErr := migrateSimplespace(db, logger)
 	if legacyErr != nil {
 		errs = append(errs, fmt.Errorf("simplespace tables: %w", legacyErr))
 	}
 	for _, model := range models.SpaceModels() {
+		if err := stopped(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 		// Until the legacy tables are converted, don't create the tables that
 		// replace them: an empty memberspace_members next to a legacy
 		// simplespace_members would hide the rows from the next attempt.
@@ -47,6 +52,9 @@ func migrateSpaceTables(db *gorm.DB, logger *slog.Logger) error {
 		if err := db.AutoMigrate(model); err != nil {
 			errs = append(errs, fmt.Errorf("%T: %w", model, err))
 		}
+	}
+	if err := stopped(); err != nil {
+		return errors.Join(append(errs, err)...)
 	}
 	if err := migrateSpaceURIs(db, logger); err != nil {
 		errs = append(errs, fmt.Errorf("space uris: %w", err))
@@ -100,17 +108,21 @@ func moveIncompatibleTable(db *gorm.DB, model any, logger *slog.Logger) error {
 	table := stmt.Schema.Table
 	legacy := fmt.Sprintf("%s_legacy_%d", table, time.Now().Unix())
 	logger.Warn("moving aside a space table from an older version", "table", table, "renamed_to", legacy, "missing_columns", missing, "unknown_columns", unknown)
-	if err := m.RenameTable(table, legacy); err != nil {
-		return err
-	}
-	// Postgres keeps the primary key index's name with the renamed table,
-	// which would clash with the new table's.
-	if db.Dialector.Name() == "postgres" {
-		if err := db.Exec(fmt.Sprintf(`ALTER INDEX IF EXISTS %q RENAME TO %q`, table+"_pkey", legacy+"_pkey")).Error; err != nil {
+	// Both renames or neither: a stop between them would leave the primary
+	// key index clashing with the new table's on every later start.
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Migrator().RenameTable(table, legacy); err != nil {
 			return err
 		}
-	}
-	return nil
+		// Postgres keeps the primary key index's name with the renamed table,
+		// which would clash with the new table's.
+		if tx.Dialector.Name() == "postgres" {
+			if err := tx.Exec(fmt.Sprintf(`ALTER INDEX IF EXISTS %q RENAME TO %q`, table+"_pkey", legacy+"_pkey")).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // migrateSimplespace upgrades the tables of the October 22 alpha, as the

@@ -154,7 +154,7 @@ func TestOauthTokenRefreshRotation(t *testing.T) {
 					t.Fatal(err)
 				}
 				for range 2 {
-					if err := s.Migrate(); err != nil {
+					if err := s.Migrate(context.Background()); err != nil {
 						t.Fatal(err)
 					}
 				}

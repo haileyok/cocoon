@@ -251,7 +251,7 @@ func TestServeContinuesAfterUnrelatedMigrationFailure(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.Migrate(); err == nil {
+	if err := s.Migrate(context.Background()); err == nil {
 		t.Fatal("fixture must fail schema migration")
 	}
 	s.httpd = &http.Server{Addr: "127.0.0.1:0"}
