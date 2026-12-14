@@ -12,7 +12,6 @@ import (
 	"github.com/haileyok/cocoon/space"
 	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
-	"gorm.io/gorm"
 )
 
 // Space record writes and reads (com.atproto.space.*), following the
@@ -89,8 +88,7 @@ func (s *Server) commitSpaceWrites(e echo.Context, did string, ref space.Ref, fn
 	defer unlock()
 	var commit *spaceCommit
 	var writes []spaceWrite
-	err := s.db.Client().WithContext(e.Request().Context()).Transaction(func(tx *gorm.DB) error {
-		st := s.spaceStore(tx, did)
+	err := s.spaceWriteTx(e.Request().Context(), did, func(st *spaceStore) error {
 		var err error
 		writes, err = fn(st)
 		if err != nil {

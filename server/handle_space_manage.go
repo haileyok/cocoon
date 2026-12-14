@@ -13,7 +13,6 @@ import (
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
 	"github.com/labstack/echo/v4"
-	"gorm.io/gorm"
 )
 
 // com.atproto.space.{createSpace,updateSpace,getSpace,deleteSpace,
@@ -364,8 +363,7 @@ func (s *Server) handleSpaceImportRepo(e echo.Context) error {
 		}
 		unlock := s.lockRepoWrite(a.did)
 		defer unlock()
-		return nil, s.db.Client().WithContext(e.Request().Context()).Transaction(func(tx *gorm.DB) error {
-			st := s.spaceStore(tx, a.did)
+		return nil, s.spaceWriteTx(e.Request().Context(), a.did, func(st *spaceStore) error {
 			if err := st.importRepo(ref, imported); err != nil {
 				return err
 			}

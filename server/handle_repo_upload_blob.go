@@ -129,6 +129,11 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		if err != nil {
 			return helpers.ServerError(e, nil)
 		}
+		// A queued delete of this key would remove the new upload.
+		if s.s3Pending.has(blob.Did, c) {
+			e.Response().Header().Set("Retry-After", "1")
+			return e.JSON(http.StatusServiceUnavailable, map[string]string{"error": "BlobPendingDeletion", "message": "This file is being removed from storage. Try again shortly."})
+		}
 		key := s3BlobKey(blob.Did, c)
 		// Do not delete on failure: a lost PUT/COMMIT acknowledgment or a
 		// concurrent publisher may leave a successful upload using this key.

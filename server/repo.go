@@ -687,6 +687,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			TooBig:   false,
 		},
 	}
+	var s3Deletes []cid.Cid
 	write := func(tx *db.DB) error {
 		persisted := sqlite_blockstore.New(urepo.Did, tx)
 		for _, block := range bs.GetWriteLog() {
@@ -694,11 +695,11 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				return err
 			}
 		}
-		blobs, err := indexRecords(ctx, tx, urepo.Did, rev, entries)
+		var err error
+		event.RepoCommit.Blobs, s3Deletes, err = indexRecords(ctx, tx, urepo.Did, rev, entries)
 		if err != nil {
 			return err
 		}
-		event.RepoCommit.Blobs = blobs
 		if err := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, newroot.Bytes(), rev, urepo.Did).Error; err != nil {
 			return err
 		}
@@ -715,6 +716,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	if err != nil {
 		return nil, err
 	}
+	rm.s.queueS3Deletes(urepo.Did, s3Deletes)
 
 	for _, result := range results {
 		if result.Type != nil {
@@ -1023,8 +1025,9 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record,
 	return cids, nil
 }
 
-func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries []models.Record) ([]lexutil.LexLink, error) {
+func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries []models.Record) ([]lexutil.LexLink, []cid.Cid, error) {
 	var blobs []lexutil.LexLink
+	var s3Deletes []cid.Cid
 	err := database.Transaction(ctx, func(tx *db.DB) error {
 		if tx.Client().Dialector.Name() == "sqlite" {
 			// Reserve write intent before reading a WAL snapshot; no rows change.
@@ -1037,6 +1040,7 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			return err
 		}
 		deltas := make(map[cid.Cid]int)
+		keep := make(map[cid.Cid]bool)
 		for _, entry := range entries {
 			if entry.Did != did {
 				return fmt.Errorf("record DID does not match repository")
@@ -1072,6 +1076,7 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			}
 			for _, c := range current {
 				deltas[c]++
+				keep[c] = true
 				blobs = append(blobs, lexutil.LexLink(c))
 			}
 		}
@@ -1091,7 +1096,9 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ? WHERE did = ? AND cid = ?", nil, count, did, c.Bytes()).Error; err != nil {
 				return err
 			}
-			if count > 0 {
+			// As in the reference PDS, keep uploads named by any create or
+			// update even if a later write in this batch removes the link.
+			if count > 0 || keep[c] {
 				continue
 			}
 			// A blob a space record still names keeps its bytes.
@@ -1102,15 +1109,15 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			if inSpaces > 0 {
 				continue
 			}
-			if err := tx.Exec(ctx, "DELETE FROM blob_parts WHERE blob_id IN (SELECT id FROM blobs WHERE did = ? AND cid = ? AND ref_count = 0)", nil, did, c.Bytes()).Error; err != nil {
+			inS3, err := deleteUnreferencedBlob(tx.Client(), did, c)
+			if err != nil {
 				return err
 			}
-			// S3 object cleanup remains separate from database reference accounting.
-			if err := tx.Exec(ctx, "DELETE FROM blobs WHERE did = ? AND cid = ? AND ref_count = 0", nil, did, c.Bytes()).Error; err != nil {
-				return err
+			if inS3 {
+				s3Deletes = append(s3Deletes, c)
 			}
 		}
 		return nil
 	})
-	return blobs, err
+	return blobs, s3Deletes, err
 }
