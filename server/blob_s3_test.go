@@ -82,6 +82,7 @@ func fakeS3(t *testing.T, bucket string, objects map[string]string) *httptest.Se
 // duplicate keys and any unexpected requests for another account's files.
 func recordS3Deletes(t *testing.T, s *Server) func(...string) {
 	t.Helper()
+	isolateAWSEnv(t)
 	var mu sync.Mutex
 	var keys []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -454,6 +455,7 @@ func TestS3CleanupQueueWaitDoesNotConsumeTimeout(t *testing.T) {
 }
 
 func TestS3CleanupContinuesAfterBatchFailure(t *testing.T) {
+	isolateAWSEnv(t)
 	s := newTestServer(t)
 	var logs bytes.Buffer
 	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
@@ -492,6 +494,7 @@ func TestS3CleanupContinuesAfterBatchFailure(t *testing.T) {
 // A queued delete that lands after the same file is uploaded again would
 // remove the new upload, so the upload is refused until the delete is done.
 func TestS3CleanupRefusesUploadDuringDelete(t *testing.T) {
+	isolateAWSEnv(t)
 	for _, outcome := range []string{"answered", "no answer"} {
 		t.Run(outcome, func(t *testing.T) {
 			s := newTestServer(t)
@@ -824,6 +827,18 @@ func TestS3ClientCompatibility(t *testing.T) {
 				env:      map[string]string{"AWS_USE_DUALSTACK_ENDPOINT": "true"},
 				wantHost: "bucket.s3.dualstack.us-east-1.amazonaws.com",
 			},
+			{
+				name:     "ignores_aws_endpoint_url_s3",
+				region:   "us-east-1",
+				env:      map[string]string{"AWS_ENDPOINT_URL_S3": "https://override.example.com"},
+				wantHost: "bucket.s3.us-east-1.amazonaws.com",
+			},
+			{
+				name:     "ignores_aws_endpoint_url",
+				region:   "us-east-1",
+				env:      map[string]string{"AWS_ENDPOINT_URL": "https://fallback.example.com"},
+				wantHost: "bucket.s3.us-east-1.amazonaws.com",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				for k, v := range tc.env {
@@ -857,6 +872,55 @@ func TestS3ClientCompatibility(t *testing.T) {
 				body.Close()
 				if gotHost != tc.wantHost {
 					t.Fatalf("host = %q, want %q", gotHost, tc.wantHost)
+				}
+			})
+		}
+	})
+
+	t.Run("custom_endpoint_overrides_fips_dualstack_and_missing_profile", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			env  map[string]string
+		}{
+			{"fips", map[string]string{"AWS_USE_FIPS_ENDPOINT": "true"}},
+			{"dualstack", map[string]string{"AWS_USE_DUALSTACK_ENDPOINT": "true"}},
+			{"missing_profile", map[string]string{"AWS_PROFILE": "nonexistent-profile"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				previous := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = previous })
+				var gotHost, gotPath string
+				http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+					gotHost = r.URL.Host
+					gotPath = r.URL.Path
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("ok")),
+						Request:    r,
+					}, nil
+				})
+				s := newTestServer(t)
+				s.s3Config = &S3Config{
+					BlobstoreEnabled: true,
+					Endpoint:         "https://storage.example.com:444/s3/",
+					Region:           "us-east-1",
+					Bucket:           "bucket",
+					AccessKey:        "k",
+					SecretKey:        "s",
+				}
+				c, _ := blobRecord(t, "custom-endpoint-test")
+				body, err := s.getS3Blob(t.Context(), testDid, c)
+				if err != nil {
+					t.Fatalf("getS3Blob: %v", err)
+				}
+				body.Close()
+				wantPath := "/s3/bucket/" + s3BlobKey(testDid, c)
+				if gotHost != "storage.example.com:444" || gotPath != wantPath {
+					t.Fatalf("request = %s %s, want storage.example.com:444 %s", gotHost, gotPath, wantPath)
 				}
 			})
 		}

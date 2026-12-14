@@ -130,6 +130,7 @@ func TestBackupRoutineSlowUpload(t *testing.T) {
 }
 
 func TestBackupRejectedThenRetried(t *testing.T) {
+	isolateAWSEnv(t)
 	t.Chdir(t.TempDir())
 	s := newTestServer(t)
 	const old = "2020-01-02T12:34:56Z"
@@ -219,6 +220,7 @@ func TestBackupStopsWaitingForDatabase(t *testing.T) {
 }
 
 func TestServeWaitsForSnapshotCleanup(t *testing.T) {
+	isolateAWSEnv(t)
 	t.Chdir(t.TempDir())
 	s := newTestServer(t)
 	s.echo = echo.New()
@@ -298,6 +300,7 @@ func TestServeWaitsForSnapshotCleanup(t *testing.T) {
 }
 
 func TestServeStopsBackup(t *testing.T) {
+	isolateAWSEnv(t)
 	for _, stop := range []string{"shutdown", "HTTP server stopped"} {
 		t.Run(stop, func(t *testing.T) {
 			t.Chdir(t.TempDir())

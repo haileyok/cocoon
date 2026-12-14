@@ -171,6 +171,7 @@ func TestUploadBlobBoundsAndAtomicity(t *testing.T) {
 }
 
 func TestUploadBlobS3Publication(t *testing.T) {
+	isolateAWSEnv(t)
 	for _, tc := range []struct {
 		name                                     string
 		oversize, failPut, failDB, prior, cancel bool

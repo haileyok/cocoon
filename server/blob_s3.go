@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +20,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -49,6 +53,12 @@ func (s *Server) s3Client(ctx context.Context) (*s3.Client, error) {
 		loadOpts = append(loadOpts, awsconfig.WithRegion(want.Region))
 	}
 	cfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
+	var missingProfile awsconfig.SharedConfigProfileNotExistError
+	if errors.As(err, &missingProfile) {
+		// SDK v1 did not fail on a missing AWS_PROFILE when explicit settings
+		// were provided without AWS_SDK_LOAD_CONFIG=1; fall back to env config.
+		cfg, err = loadS3EnvConfig(want)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -67,11 +77,56 @@ func (s *Server) s3Client(ctx context.Context) (*s3.Client, error) {
 			}
 			o.BaseEndpoint = aws.String(endpoint)
 			o.UsePathStyle = true
+			// SDK v2 rejects custom endpoints combined with inherited AWS
+			// FIPS or dual-stack flags; scope those flags to AWS endpoints.
+			o.EndpointOptions.UseFIPSEndpoint = aws.FIPSEndpointStateDisabled
+			o.EndpointOptions.UseDualStackEndpoint = aws.DualStackEndpointStateDisabled
+		} else {
+			// Match SDK v1, which did not read AWS_ENDPOINT_URL or
+			// AWS_ENDPOINT_URL_S3 to redirect requests away from AWS.
+			o.BaseEndpoint = nil
 		}
 	})
 	s.s3CachedClient = client
 	s.s3CachedConfig = want
 	return client, nil
+}
+
+func loadS3EnvConfig(want S3Config) (aws.Config, error) {
+	envCfg, err := awsconfig.NewEnvConfig()
+	if err != nil {
+		return aws.Config{}, err
+	}
+	region := want.Region
+	if region == "" {
+		region = envCfg.Region
+	}
+	cfg := aws.Config{
+		Region:                     region,
+		Credentials:                credentials.NewStaticCredentialsProvider(want.AccessKey, want.SecretKey, ""),
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
+		RetryMaxAttempts:           envCfg.RetryMaxAttempts,
+		RetryMode:                  envCfg.RetryMode,
+		ConfigSources:              []any{envCfg},
+	}
+	if envCfg.CustomCABundle != "" {
+		pemBytes, err := os.ReadFile(envCfg.CustomCABundle)
+		if err != nil {
+			return aws.Config{}, fmt.Errorf("reading AWS_CA_BUNDLE: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return aws.Config{}, fmt.Errorf("invalid PEM in AWS_CA_BUNDLE")
+		}
+		cfg.HTTPClient = awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+			if tr.TLSClientConfig == nil {
+				tr.TLSClientConfig = &tls.Config{}
+			}
+			tr.TLSClientConfig.RootCAs = pool
+		})
+	}
+	return cfg, nil
 }
 
 // s3DeleteOptions replaces SDK v2's default CRC32 checksum on DeleteObjects
