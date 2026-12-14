@@ -49,19 +49,22 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 			e.Set("inactiveRepoRead", did)
 			return next(e)
 		}
-		if repo.Repo.TakenDown() {
-			// A taken-down account's repo is hidden from everyone, its owner
-			// included, except the admin.
-			if s.isAdminBasicAuth(e) {
-				return allow(e)
-			}
-			return helpers.InputError(e, to.StringPtr("RepoTakedown"))
-		}
 		if repo.Active() {
 			return next(e)
 		}
 
+		// An inactive repo is hidden, except from the admin and, on sync
+		// reads, from its owner, so the owner can still export it to move
+		// elsewhere. The reference PDS's assertRepoAvailability makes the same
+		// exception for a taken-down repo as for a deactivated one.
 		deny := func() error { return helpers.InputError(e, to.StringPtr("RepoDeactivated")) }
+		if repo.Repo.TakenDown() {
+			// The admin can read a taken-down repo through any read method.
+			if s.isAdminBasicAuth(e) {
+				return allow(e)
+			}
+			deny = func() error { return helpers.InputError(e, to.StringPtr("RepoTakedown")) }
+		}
 		if !syncRead || e.Request().Header.Get("Authorization") == "" {
 			return deny()
 		}

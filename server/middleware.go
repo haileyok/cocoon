@@ -196,16 +196,16 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 		scope, _ := claims["scope"].(string)
 
 		// A taken-down account signed in with allowTakendown holds a restricted
-		// session that can only ask for a createAccount service token, so it can
-		// still migrate away. Endpoint policy is permissive by default, so the
-		// restriction is enforced here, by path, rather than per route.
+		// session, accepted only on the methods the reference PDS opens to its
+		// com.atproto.takendown scope. Endpoint policy is permissive by default,
+		// so the restriction is enforced here, by path, rather than per route.
 		takendown := !hasLxm && !isRefresh && scope == takendownScope
 		if isRefresh && (hasLxm || scope != "com.atproto.refresh") {
 			return helpers.InvalidTokenError(e)
 		} else if !hasLxm && !isRefresh && scope != "com.atproto.access" && !takendown {
 			return helpers.InvalidTokenError(e)
 		}
-		if takendown && e.Request().URL.Path != "/xrpc/com.atproto.server.getServiceAuth" {
+		if takendown && !takendownSessionAllowed(e.Request().URL.Path) {
 			return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
 		}
 
@@ -265,10 +265,11 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			kind = credentialLegacyRefresh
 		} else if hasLxm {
 			kind = credentialService
-		} else if takendown {
-			kind = credentialLegacyTakendown
 		}
 		e.Set("credentialKind", kind)
+		// On the methods it may reach, a takendown session acts as an access
+		// session; getServiceAuth narrows what it may mint.
+		e.Set("takendownSession", takendown)
 
 		// The credential is valid by now, so an error from here on is the
 		// handler's own. Return it as is so echo logs and reports it.
@@ -367,4 +368,25 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 
 		return s.authorizeEndpoint(e, next)
 	}
+}
+
+// takendownSessionAllowed lists what a taken-down account's restricted
+// session may call: the methods the reference PDS opens to its
+// com.atproto.takendown auth scope that cocoon serves. They cover leaving
+// (export the repo and blobs, sign a PLC operation, mint a createAccount
+// token, deactivate), reading preferences, and reporting or appealing.
+func takendownSessionAllowed(path string) bool {
+	switch path {
+	case "/xrpc/com.atproto.server.getServiceAuth",
+		"/xrpc/com.atproto.server.deactivateAccount",
+		"/xrpc/com.atproto.identity.requestPlcOperationSignature",
+		"/xrpc/com.atproto.identity.signPlcOperation",
+		"/xrpc/com.atproto.sync.getRepo",
+		"/xrpc/com.atproto.sync.getBlob",
+		"/xrpc/com.atproto.sync.listBlobs",
+		"/xrpc/app.bsky.actor.getPreferences",
+		"/xrpc/com.atproto.moderation.createReport":
+		return true
+	}
+	return strings.HasPrefix(path, "/xrpc/tools.ozone.inbox.")
 }

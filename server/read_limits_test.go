@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -131,8 +132,11 @@ func TestRequestBodyLimit(t *testing.T) {
 		t.Fatalf("declared 8 MiB body: %d %s, read %d bytes", w.Code, w.Body.String(), body.read)
 	}
 	w, body = post("/xrpc/com.atproto.server.createSession", 8<<20, true)
-	if w.Code == 200 || body.read > defaultBodyLimit+64<<10 {
+	if w.Code != http.StatusRequestEntityTooLarge || body.read > defaultBodyLimit+64<<10 {
 		t.Fatalf("chunked 8 MiB body: %d, read %d bytes", w.Code, body.read)
+	}
+	if w, _ := post("/xrpc/com.atproto.server.createSession", 10, true); w.Code == http.StatusRequestEntityTooLarge {
+		t.Fatal("small chunked body refused")
 	}
 
 	// Routes with their own limits, and the proxy, are not cut to 150 KiB.
@@ -152,5 +156,41 @@ func TestRequestBodyLimit(t *testing.T) {
 	}
 	if w, _ := post("/xrpc/com.atproto.space.createRecord", 2<<20, false); w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("space.createRecord: 2 MiB body got %d, want 413", w.Code)
+	}
+}
+
+// Methods whose limits the reference PDS raises accept bodies above 150 KiB
+// from a signed-in account.
+func TestRaisedBodyLimitsAcceptLargeWrites(t *testing.T) {
+	s, acct := endpointTestServer(t)
+	s.repoman = NewRepoMan(s)
+	s.evtman = s.newTestEvtman(t)
+	if _, _, err := s.initializeGenesisRepo(context.Background(), acct.Did, acct.SigningKey); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := s.createSession(context.Background(), &mustRepoActor(t, s, acct.Did).Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := map[string]string{"Authorization": "Bearer " + sess.AccessToken}
+	text := strings.Repeat("a", 200<<10)
+	record := `{"$type":"app.bsky.feed.post","text":"` + text + `","createdAt":"2026-01-01T00:00:00Z"}`
+
+	for name, tc := range map[string]struct{ path, body string }{
+		"createRecord":   {"/xrpc/com.atproto.repo.createRecord", `{"repo":"` + acct.Did + `","collection":"app.bsky.feed.post","rkey":"big1","validate":false,"record":` + record + `}`},
+		"putRecord":      {"/xrpc/com.atproto.repo.putRecord", `{"repo":"` + acct.Did + `","collection":"app.bsky.feed.post","rkey":"big2","validate":false,"record":` + record + `}`},
+		"applyWrites":    {"/xrpc/com.atproto.repo.applyWrites", `{"repo":"` + acct.Did + `","validate":false,"writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"app.bsky.feed.post","rkey":"big3","value":` + record + `}]}`},
+		"putPreferences": {"/xrpc/app.bsky.actor.putPreferences", `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","note":"` + text + `"}]}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if w := serve(s, http.MethodPost, tc.path, tc.body, auth); w.Code != 200 {
+				t.Fatalf("%d KiB body: %d %.200s", len(tc.body)>>10, w.Code, w.Body.String())
+			}
+		})
+	}
+
+	big := `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","note":"` + strings.Repeat("a", 400<<10) + `"}]}`
+	if w := serve(s, http.MethodPost, "/xrpc/app.bsky.actor.putPreferences", big, auth); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("400 KiB preferences: %d, want 413", w.Code)
 	}
 }

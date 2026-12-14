@@ -39,12 +39,13 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	if e.Get("credentialKind") == credentialLegacyTakendown {
-		// A taken-down account may only ask for what it needs to migrate away.
-		if req.Lxm != "com.atproto.server.createAccount" {
-			return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
-		}
-	} else if !s.hasRPCScope(e, req.Aud, req.Lxm) {
+	// As in the reference PDS, a taken-down account may only mint the token it
+	// needs to create its account elsewhere.
+	if e.Get("takendownSession") == true && req.Lxm != "com.atproto.server.createAccount" {
+		return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
+	}
+
+	if !s.hasRPCScope(e, req.Aud, req.Lxm) {
 		lxm := req.Lxm
 		if lxm == "" {
 			lxm = "*"

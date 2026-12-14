@@ -69,10 +69,13 @@ func (s *Server) handleAdminUpdateSubjectStatus(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("UnsupportedSubject"))
 	}
 
+	if (req.Takedown != nil && req.Takedown.Applied == nil) || (req.Deactivated != nil && req.Deactivated.Applied == nil) {
+		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "applied is required"})
+	}
+
 	// As in the reference PDS, one request can't both take an account down and
 	// reactivate it.
-	if req.Takedown != nil && req.Takedown.Applied != nil && *req.Takedown.Applied &&
-		req.Deactivated != nil && req.Deactivated.Applied != nil && !*req.Deactivated.Applied {
+	if req.Takedown != nil && *req.Takedown.Applied && req.Deactivated != nil && !*req.Deactivated.Applied {
 		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Cannot activate and takedown an account at the same time"})
 	}
 

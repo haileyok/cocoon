@@ -174,9 +174,22 @@ func TestTakedownEndsSessionsAndRefusesSignIn(t *testing.T) {
 	}
 }
 
-func TestTakendownSessionCanOnlyMigrate(t *testing.T) {
-	s, acct, _ := takedownTestServer(t)
+// A taken-down account's restricted session reaches what the reference PDS
+// opens to its com.atproto.takendown scope (enough to leave: export the repo,
+// mint a createAccount token, deactivate) and nothing else.
+func TestTakendownSessionCanLeave(t *testing.T) {
+	s, acct, evts := takedownTestServer(t)
+	ctx := context.Background()
+	if _, _, err := s.initializeGenesisRepo(ctx, acct.Did, acct.SigningKey); err != nil {
+		t.Fatal(err)
+	}
+	other := s.createTestAccount(t, "other.pds.test")
+	if _, _, err := s.initializeGenesisRepo(ctx, other.Did, other.SigningKey); err != nil {
+		t.Fatal(err)
+	}
+	setTakedown(t, s, other.Did, true, "")
 	setTakedown(t, s, acct.Did, true, "")
+	nextAccountEvent(t, evts, acct.Did)
 
 	w := signIn(s, acct, true)
 	if w.Code != 200 {
@@ -195,29 +208,91 @@ func TestTakendownSessionCanOnlyMigrate(t *testing.T) {
 		return serve(s, http.MethodGet, "/xrpc/com.atproto.server.getServiceAuth?"+q.Encode(), "", auth)
 	}
 
+	// What it needs to leave.
 	if w := mint("did:web:new-pds.test", "com.atproto.server.createAccount"); w.Code != 200 {
 		t.Fatalf("migration token: %d %s", w.Code, w.Body.String())
 	}
+	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did, "", auth); w.Code != 200 {
+		t.Fatalf("exporting its own repo: %d %s", w.Code, w.Body.String())
+	}
+	if w := serve(s, http.MethodGet, "/xrpc/app.bsky.actor.getPreferences", "", auth); w.Code != 200 {
+		t.Fatalf("getPreferences: %d %s", w.Code, w.Body.String())
+	}
+
+	// Still hidden from everyone else, and the session reaches no one else's.
+	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did, "", nil); errorName(w) != "RepoTakedown" {
+		t.Fatalf("anonymous export: %d %s", w.Code, w.Body.String())
+	}
+	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+other.Did, "", auth); errorName(w) != "RepoTakedown" {
+		t.Fatalf("another taken-down repo: %d %s", w.Code, w.Body.String())
+	}
+
+	// Nothing else.
 	if w := mint("did:web:api.bsky.test", "app.bsky.feed.getTimeline"); w.Code != 400 || errorName(w) != "InvalidToken" {
 		t.Fatalf("other service token: %d %s, want 400 InvalidToken", w.Code, w.Body.String())
 	}
 	for _, target := range []string{
 		"/xrpc/com.atproto.server.getSession",
-		"/xrpc/app.bsky.actor.getPreferences",
 		"/xrpc/com.atproto.repo.listMissingBlobs",
+		"/xrpc/com.atproto.sync.getLatestCommit?did=" + acct.Did,
+		"/xrpc/app.bsky.feed.getTimeline",
 	} {
 		if w := serve(s, http.MethodGet, target, "", auth); w.Code == 200 {
 			t.Fatalf("%s accepted the restricted session: %s", target, w.Body.String())
 		}
+	}
+	body := `{"repo":"` + acct.Did + `","collection":"app.bsky.feed.post","record":{"$type":"app.bsky.feed.post","text":"x","createdAt":"2026-01-01T00:00:00Z"}}`
+	if w := serve(s, http.MethodPost, "/xrpc/com.atproto.repo.createRecord", body, auth); w.Code == 200 {
+		t.Fatalf("createRecord accepted the restricted session: %s", w.Body.String())
 	}
 	w = serve(s, http.MethodPost, "/xrpc/com.atproto.server.refreshSession", "", map[string]string{"Authorization": "Bearer " + sess.RefreshJwt})
 	if w.Code != 401 || errorName(w) != "AccountTakedown" {
 		t.Fatalf("refresh: %d %s, want 401 AccountTakedown", w.Code, w.Body.String())
 	}
 
+	// Deactivating keeps the takedown in what it announces.
+	if w := serve(s, http.MethodPost, "/xrpc/com.atproto.server.deactivateAccount", "{}", auth); w.Code != 200 {
+		t.Fatalf("deactivateAccount: %d %s", w.Code, w.Body.String())
+	}
+	if ev := nextAccountEvent(t, evts, acct.Did); ev.Active || ev.Status == nil || *ev.Status != "takendown" {
+		t.Fatalf("deactivation while taken down announced active=%v status=%v", ev.Active, ev.Status)
+	}
+
 	// Lifting the takedown restores ordinary sign-in.
 	setTakedown(t, s, acct.Did, false, "")
 	if w := signIn(s, acct, false); w.Code != 200 {
 		t.Fatalf("sign-in after reversal: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestTakedownRefusesBrowserSignin(t *testing.T) {
+	s, _, _ := manageServer(t)
+	s.evtman = s.newTestEvtman(t)
+	acct := s.createTestAccount(t, "takendown.pds.test")
+	signin := func(a *testAccount) string {
+		w := browserDo(s, nil, "POST", "/account/signin", url.Values{"username": {a.Handle}, "password": {a.Password}})
+		if w.Code != 303 {
+			t.Fatalf("sign-in: %d", w.Code)
+		}
+		return w.Header().Get("Location")
+	}
+	control := s.createTestAccount(t, "control.pds.test")
+	if loc := signin(control); strings.HasPrefix(loc, "/account/signin") {
+		t.Fatalf("control sign-in went back to %q", loc)
+	}
+	setTakedown(t, s, acct.Did, true, "")
+	if loc := signin(acct); !strings.HasPrefix(loc, "/account/signin") {
+		t.Fatalf("taken-down account signed in, redirected to %q", loc)
+	}
+}
+
+func TestUpdateSubjectStatusRequiresApplied(t *testing.T) {
+	s, acct, _ := takedownTestServer(t)
+	for _, body := range []string{`"takedown":{}`, `"deactivated":{}`} {
+		code, res := adminCall(t, s, http.MethodPost, "/xrpc/com.atproto.admin.updateSubjectStatus",
+			`{"subject":{"$type":"com.atproto.admin.defs#repoRef","did":"`+acct.Did+`"},`+body+`}`)
+		if code != 400 {
+			t.Fatalf("%s: %d %s, want 400", body, code, res)
+		}
 	}
 }

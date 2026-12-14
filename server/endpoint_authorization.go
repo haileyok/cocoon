@@ -19,10 +19,6 @@ const (
 	credentialLegacyRefresh
 	credentialOAuth
 	credentialService
-	// credentialLegacyTakendown is a taken-down account's restricted session
-	// (createSession with allowTakendown). The middleware only accepts it on
-	// getServiceAuth.
-	credentialLegacyTakendown
 )
 
 // authorizeEndpoint applies endpoint policy after authentication, before handler execution.

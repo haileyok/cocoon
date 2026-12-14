@@ -73,7 +73,7 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 	}
 
 	// Fetch every block before answering, so a missing one is a 400 rather
-	// than a truncated CAR.
+	// than a truncated CAR. Memory is bounded by the dedupe and the cap above.
 	bs := s.getBlockstore(urepo.Repo.Did)
 	found := make([]blocks.Block, 0, len(cids))
 	var missing []string
@@ -102,7 +102,7 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	// Stream the CAR instead of building a second copy of it in memory.
+	// Write the CAR straight to the response.
 	res := e.Response()
 	res.Header().Set(echo.HeaderContentType, "application/vnd.ipld.car")
 	res.WriteHeader(200)

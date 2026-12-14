@@ -1,13 +1,8 @@
 package server
 
 import (
-	"context"
 	"time"
 
-	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
@@ -37,15 +32,11 @@ func (s *Server) handleServerDeactivateAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	s.evtman.AddEvent(context.TODO(), &events.XRPCStreamEvent{
-		RepoAccount: &atproto.SyncSubscribeRepos_Account{
-			Active: false,
-			Did:    urepo.Repo.Did,
-			Status: to.StringPtr("deactivated"),
-			Seq:    time.Now().UnixMicro(), // TODO: bad puppy
-			Time:   time.Now().Format(util.ISO8601),
-		},
-	})
+	// A taken-down account may deactivate too; the event reports the stored
+	// status, which keeps the takedown.
+	if err := s.emitAccountStatus(ctx, urepo.Repo.Did); err != nil {
+		logger.Error("error announcing account status", "error", err)
+	}
 
 	return e.NoContent(200)
 }
