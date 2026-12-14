@@ -225,7 +225,7 @@ func publicCredential(t *testing.T, authority *spacePDS, spaceURI, attestation s
 // waitSpaceJobs waits for background space work on every PDS.
 func (n *spaceNet) waitSpaceJobs() {
 	for _, p := range n.pdses {
-		p.s.spaceJobs.Wait()
+		p.s.spaceJobs.wg.Wait()
 	}
 }
 

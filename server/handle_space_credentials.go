@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/haileyok/cocoon/models"
@@ -298,15 +299,85 @@ func (s *Server) handleSpaceNotifyCredentialsRevoked(e echo.Context) error {
 	return writeSpaceResult(e, body, err)
 }
 
-// goSpace runs background space work, tracked so tests can wait for it.
-func (s *Server) goSpace(fn func(ctx context.Context)) {
-	s.spaceJobs.Add(1)
+// spaceJobsGrace is how long shutdown lets running Spaces jobs deliver before
+// cancelling them, so undelivered notices are queued for retry instead.
+const spaceJobsGrace = time.Second
+
+// spaceJobs tracks background Spaces work so shutdown can finish it. Slots are
+// only reserved under mu before closed is set, so none is added once
+// drainSpaceJobs begins waiting.
+type spaceJobs struct {
+	mu     sync.Mutex
+	closed bool
+	parent context.Context // cancelled to cut running jobs short
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// spaceJob is a reserved slot that shutdown waits for until it is run and
+// finishes, or is released.
+type spaceJob struct {
+	jobs *spaceJobs
+	once sync.Once
+}
+
+// errShuttingDown refuses work whose notices could no longer be sent.
+func errShuttingDown() *xrpcError {
+	return &xrpcError{Status: http.StatusServiceUnavailable, Name: "ServiceUnavailable", Message: "Server is shutting down; try again shortly"}
+}
+
+// reserveSpaceJob reserves a slot for background Spaces work, or returns nil
+// once shutdown has stopped accepting it.
+func (s *Server) reserveSpaceJob() *spaceJob {
+	j := &s.spaceJobs
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed {
+		return nil
+	}
+	if j.parent == nil {
+		j.parent, j.cancel = context.WithCancel(context.Background())
+	}
+	j.wg.Add(1)
+	return &spaceJob{jobs: j}
+}
+
+// run starts the reserved work in the background.
+func (r *spaceJob) run(fn func(ctx context.Context)) {
 	go func() {
-		defer s.spaceJobs.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer r.release()
+		ctx, cancel := context.WithTimeout(r.jobs.parent, 30*time.Second)
 		defer cancel()
 		fn(ctx)
 	}()
+}
+
+// release gives up the slot. It is safe to call more than once.
+func (r *spaceJob) release() {
+	r.once.Do(r.jobs.wg.Done)
+}
+
+// goSpace runs background space work, unless shutdown has stopped accepting
+// it.
+func (s *Server) goSpace(fn func(ctx context.Context)) {
+	if r := s.reserveSpaceJob(); r != nil {
+		r.run(fn)
+	}
+}
+
+// drainSpaceJobs stops accepting Spaces jobs and waits for the reserved ones.
+// After spaceJobsGrace their context is cancelled, so pending deliveries fail
+// as retryable and are queued rather than lost.
+func (s *Server) drainSpaceJobs() {
+	j := &s.spaceJobs
+	j.mu.Lock()
+	j.closed = true
+	cancel := j.cancel
+	j.mu.Unlock()
+	if cancel != nil {
+		defer time.AfterFunc(spaceJobsGrace, cancel).Stop()
+	}
+	j.wg.Wait()
 }
 
 // sendNotify posts a notification from a local account to a service.

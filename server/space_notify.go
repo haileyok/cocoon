@@ -239,6 +239,8 @@ func (s *Server) forwardWriterRemoved(ref space.Ref, removed removedWriter) {
 // forwardSpaceUpdate forwards a sequenced change to the writer set to the
 // syncers registered for the space. Fan-out stays in the background so
 // neither a local write nor a remote PDS waits on downstream syncing services.
+// During shutdown it is skipped: updates are best-effort, and lapsed
+// registrations stay unclaimed until a later update sends their notices.
 func (s *Server) forwardSpaceUpdate(ref space.Ref, update map[string]any, spaceRev string) {
 	s.goSpace(func(ctx context.Context) {
 		s.deliverSpaceUpdate(ctx, ref, update, spaceRev)
@@ -259,7 +261,7 @@ func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update m
 		return
 	}
 	uri := ref.String()
-	st := s.spaceStore(nil, ref.Authority)
+	st := s.spaceStore(s.db.Client().WithContext(ctx), ref.Authority)
 	regs, err := st.getNotifyRegistrations(uri)
 	if err != nil {
 		s.logger.Error("could not read space notify registrations", "space", uri, "err", err)
@@ -618,7 +620,7 @@ func (s *Server) stopSpaceWorkers() {
 		}
 		<-s.spaceWorker.done
 	}
-	s.spaceJobs.Wait()
+	s.spaceJobs.wg.Wait()
 }
 
 // retrySpaceNotifications resends due notifications.

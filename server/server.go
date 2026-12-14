@@ -107,7 +107,7 @@ type Server struct {
 	relayStreams   relayStreams
 
 	// spaceJobs tracks background Spaces work (notification fan-out).
-	spaceJobs sync.WaitGroup
+	spaceJobs spaceJobs
 	// spaceWorker resends failed write notifications.
 	spaceWorker spaceWorker
 	// spaceFetchHTTP fetches client metadata and JWKS for client
@@ -979,6 +979,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err := s.httpd.Close(); err != nil {
 		logger.Error("error closing http server", "err", err)
 	}
+	// Like the reference PDS's background queue, finish accepted Spaces jobs:
+	// their notices to syncers were committed before they were sent.
+	s.drainSpaceJobs()
 	<-streamsDone
 	// SQLite can finish a disk sync after cancellation. Let it release the
 	// snapshot and journal before the process exits, even after HTTP drains.

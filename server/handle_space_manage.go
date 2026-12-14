@@ -162,11 +162,11 @@ func (s *Server) handleSpaceDeleteSpace(e echo.Context) error {
 		if sp.DeletedAt != nil {
 			return nil, nil
 		}
-		regs, err := s.deleteSpace(e.Request().Context(), ref)
+		regs, job, err := s.deleteSpace(e.Request().Context(), ref)
 		if err != nil {
 			return nil, err
 		}
-		s.goSpace(func(ctx context.Context) {
+		job.run(func(ctx context.Context) {
 			s.notifySyncers(ctx, ref, regs, syncerNotice{deleted: true})
 		})
 		return nil, nil
