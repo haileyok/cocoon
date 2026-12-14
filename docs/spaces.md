@@ -22,6 +22,11 @@ secret), so a leaked response proves nothing to a third party. Syncers pull a
 repo's changes with `listRepoOps` and its full state with `getRepo` (a STAR
 archive: the commit as metadata, then each record in path order).
 
+Uploading a blob does not make it public. Once a space record references it,
+authorized readers can fetch it with `com.atproto.space.getBlob`. If a public
+record in the same account also references the blob, anyone can fetch it through
+`com.atproto.sync.getBlob` while that public reference exists.
+
 ## Roles Cocoon plays
 
 - **Repo host**: an account's own space repos. The account writes with
@@ -131,10 +136,6 @@ the reference.
   bundled schemas. Cocoon has no lexicon catalog, so a validated space write
   always reports `unknown`, and `validate: true` refuses it. Every space
   collection in the reference's tests behaves the same way.
-- **Public blob sync.** With Spaces, the reference serves a blob over
-  `com.atproto.sync.getBlob` only if a public record references it. Cocoon
-  refuses only blobs that space records alone reference, so an upload is still
-  served before any record names it.
 - **Takedowns.** A taken-down account's space repos aren't served and it
   can't write, manage its spaces or mint delegation tokens, as in the
   reference. A taken-down or deactivated space authority stops issuing

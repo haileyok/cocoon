@@ -41,16 +41,12 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("RepoDeactivated"))
 	}
 
-	// A blob only space records reference is permissioned data.
-	if spaceOnly, err := s.isSpaceOnlyBlob(ctx, did, c); err != nil {
-		logger.Error("error checking blob references", "error", err)
-		return helpers.ServerError(e, nil)
-	} else if spaceOnly {
-		return e.JSON(400, map[string]string{"error": "BlobNotFound", "message": "Blob not found"})
-	}
-
+	// Use the same public references as listBlobs. An upload alone isn't public.
 	var blob models.Blob
-	if err := s.db.Raw(ctx, "SELECT * FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&blob).Error; err != nil {
+	if err := s.db.Raw(ctx, `SELECT id, storage FROM blobs
+		WHERE did = ? AND cid = ? AND EXISTS (
+			SELECT 1 FROM public_blob_refs WHERE did = blobs.did AND blob_cid = ?
+		)`, nil, did, c.Bytes(), c.String()).Scan(&blob).Error; err != nil {
 		logger.Error("error looking up blob", "error", err)
 		return helpers.ServerError(e, nil)
 	}

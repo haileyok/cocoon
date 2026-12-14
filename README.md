@@ -199,6 +199,11 @@ controls do not provide equivalent request-rate protection.
 
 #### Public Blob Listings and Index Upgrade
 
+`com.atproto.sync.getBlob` now serves a file or redirects to it only while a
+public record in that account references it. For unattached uploads and
+Space-only files, it returns `BlobNotFound`. Clients should preview the local
+file before publishing and use `com.atproto.space.getBlob` for Space attachments.
+
 `com.atproto.sync.listBlobs` lists distinct files referenced by public records,
 including references whose payload has not arrived yet during migration. Unused
 uploads and Space-only files are excluded. Pages use ascending CID cursors,
