@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/db"
@@ -234,7 +233,7 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*atp.Repo, []
 		if err != nil {
 			return err
 		}
-		if _, err := atdata.UnmarshalCBOR(block.RawData()); err != nil {
+		if _, err := unmarshalRecordCBOR(block.RawData()); err != nil {
 			return err
 		}
 		records = append(records, models.Record{
