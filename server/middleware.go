@@ -199,6 +199,13 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 
 		scope, _ := claims["scope"].(string)
 
+		// deleteSession revokes the session a refresh token belongs to, as in
+		// the reference PDS, which is what official clients send there. Access
+		// tokens are still accepted on it, and revoke their own session.
+		if !hasLxm && scope == "com.atproto.refresh" && e.Request().URL.Path == "/xrpc/com.atproto.server.deleteSession" {
+			isRefresh = true
+		}
+
 		// A taken-down account signed in with allowTakendown holds a restricted
 		// session, accepted only on the methods the reference PDS opens to its
 		// com.atproto.takendown scope. Endpoint policy is permissive by default,
