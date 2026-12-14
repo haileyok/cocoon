@@ -23,6 +23,14 @@ const (
 	DefaultBlobUploadLimit int64 = 300 * 1024 * 1024
 )
 
+// blobUploadLimit returns the effective maximum blob size in bytes.
+func (s *Server) blobUploadLimit() int64 {
+	if s.config.BlobUploadLimit == 0 {
+		return DefaultBlobUploadLimit
+	}
+	return s.config.BlobUploadLimit
+}
+
 type ComAtprotoRepoUploadBlobResponse struct {
 	Blob struct {
 		Type string `json:"$type"`
@@ -48,10 +56,7 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		mime = "application/octet-stream"
 	}
 
-	limit := s.config.BlobUploadLimit
-	if limit == 0 {
-		limit = DefaultBlobUploadLimit
-	}
+	limit := s.blobUploadLimit()
 	if e.Request().ContentLength > limit {
 		if e.Request().ProtoMajor == 1 {
 			e.Response().Header().Set("Connection", "close")

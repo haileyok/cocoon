@@ -18,6 +18,7 @@ type ComAtprotoServerDescribeServerResponse struct {
 	Links                     ComAtprotoServerDescribeServerResponseLinks   `json:"links"`
 	Contact                   ComAtprotoServerDescribeServerResponseContact `json:"contact"`
 	Did                       string                                        `json:"did"`
+	BlobUploadLimit           int64                                         `json:"blobUploadLimit"`
 }
 
 func (s *Server) handleDescribeServer(e echo.Context) error {
@@ -32,6 +33,7 @@ func (s *Server) handleDescribeServer(e echo.Context) error {
 		Contact: ComAtprotoServerDescribeServerResponseContact{
 			Email: s.config.ContactEmail,
 		},
-		Did: s.config.Did,
+		Did:             s.config.Did,
+		BlobUploadLimit: s.blobUploadLimit(),
 	})
 }
