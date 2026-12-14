@@ -81,7 +81,8 @@ func TestValidateServiceAuthClaims(t *testing.T) {
 // legacy session middleware: a token whose aud does not equal this PDS's DID
 // must be rejected; one with the correct aud must pass through.
 func TestLegacyMiddlewareServiceAuthAud(t *testing.T) {
-	const lxm = "com.atproto.repo.createRecord"
+	// uploadBlob is the method that accepts a service token.
+	const lxm = "com.atproto.repo.uploadBlob"
 	target := "/xrpc/" + lxm
 
 	run := func(t *testing.T, aud string) (called bool, code int) {

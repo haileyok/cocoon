@@ -188,10 +188,10 @@ func TestEndpointLegacyAndServicePolicy(t *testing.T) {
 				w := httptest.NewRecorder()
 				s.echo.ServeHTTP(w, r)
 				want := 204
-				if auth == service && isProtectedMethod(nsid) {
-					want = 400 // refused before any endpoint policy: Bad token method
-				} else if auth == service && nsid != "com.atproto.repo.uploadBlob" {
-					want = 403
+				if auth == service && nsid != "com.atproto.repo.uploadBlob" {
+					// Only uploadBlob takes a service token: refused before
+					// any endpoint policy, Bad token method.
+					want = 400
 				}
 				if w.Code != want {
 					t.Fatalf("status %d, want %d", w.Code, want)

@@ -1,10 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,5 +147,43 @@ func TestProtectedMethodsNeedASession(t *testing.T) {
 		if w.Code != 400 || errorName(w) != "InvalidToken" {
 			t.Errorf("proxying %s: %d %s, want 400 InvalidToken", target, w.Code, w.Body.String())
 		}
+	}
+}
+
+// An OAuth grant that may call createRecord but holds no repo: scope can
+// mint a service token for that method addressed to this PDS. The token must
+// not stand in for a session there: as in the reference PDS, a service token
+// is taken only by uploadBlob (and createAccount), so it can't write records
+// the grant itself can't.
+func TestServiceTokenCannotBypassOAuthRepoScope(t *testing.T) {
+	const scope = "atproto rpc:com.atproto.repo.createRecord?aud=*"
+	s, acct := endpointTestServer(t)
+	s.repoman = NewRepoMan(s)
+	s.evtman = s.newTestEvtman(t)
+	s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+
+	target := "/xrpc/com.atproto.server.getServiceAuth?" + url.Values{"aud": {testDid}, "lxm": {"com.atproto.repo.createRecord"}}.Encode()
+	r := httptest.NewRequest(http.MethodGet, target, nil)
+	setProxyTestOAuth(t, s, r, acct.Did, scope)
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	var minted struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &minted); err != nil || w.Code != http.StatusOK || minted.Token == "" {
+		t.Fatalf("getServiceAuth: %d %s", w.Code, w.Body.String())
+	}
+
+	body, _ := json.Marshal(map[string]any{"repo": acct.Did, "collection": "app.bsky.feed.post", "rkey": "minted", "record": postRecord("written without repo scope")})
+	r = httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.repo.createRecord", bytes.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+minted.Token)
+	w = httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "InvalidToken") {
+		t.Fatalf("createRecord with a minted service token: %d %s, want 400 InvalidToken", w.Code, w.Body.String())
+	}
+	if _, ok := walkMstLeaves(t, s, acct.Did)["app.bsky.feed.post/minted"]; ok {
+		t.Fatal("the service token wrote a record")
 	}
 }

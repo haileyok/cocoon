@@ -59,6 +59,15 @@ func isProtectedMethod(lxm string) bool {
 	return protectedMethods[strings.ToLower(lxm)]
 }
 
+// serviceTokenMethods are the methods on this PDS that accept a user's own
+// service-auth token in place of a session, as in the reference PDS: blob
+// upload (authorizationOrUserServiceAuth). createAccount takes one too, but
+// validates it itself. Anywhere else a service token would bypass the scopes
+// of the OAuth grant that minted it through getServiceAuth.
+var serviceTokenMethods = map[string]bool{
+	"com.atproto.repo.uploadBlob": true,
+}
+
 // isChatMethod matches the chat.bsky namespace case-insensitively, as the
 // reference PDS does, so a case-mutated name can't slip past transition:generic.
 func isChatMethod(lxm string) bool {
