@@ -58,19 +58,19 @@ func TestNormalizePlcURL(t *testing.T) {
 }
 
 func TestDidToDocUrlUsesPlcURL(t *testing.T) {
-	got, err := DidToDocUrl("http://localhost:2582", "did:plc:abc123")
+	got, err := DidToDocUrl("http://localhost:2582", "did:plc:abcdefghijklmnopqrstuvwx")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "http://localhost:2582/did:plc:abc123"; got != want {
+	if want := "http://localhost:2582/did:plc:abcdefghijklmnopqrstuvwx"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
-	got, err = DidToDocUrl("", "did:plc:abc123")
+	got, err = DidToDocUrl("", "did:plc:abcdefghijklmnopqrstuvwx")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "https://plc.directory/did:plc:abc123"; got != want {
+	if want := "https://plc.directory/did:plc:abcdefghijklmnopqrstuvwx"; got != want {
 		t.Fatalf("empty plc url: got %q, want %q", got, want)
 	}
 
@@ -91,12 +91,12 @@ func fakePlc(t *testing.T) (*httptest.Server, *[]string) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
 		switch r.URL.Path {
-		case "/did:plc:abc123":
-			json.NewEncoder(w).Encode(DidDoc{Id: "did:plc:abc123"})
-		case "/did:plc:abc123/data":
-			json.NewEncoder(w).Encode(DidData{Did: "did:plc:abc123"})
-		case "/did:plc:abc123/log/audit":
-			json.NewEncoder(w).Encode(DidAuditLog{{Did: "did:plc:abc123"}})
+		case "/did:plc:abcdefghijklmnopqrstuvwx":
+			json.NewEncoder(w).Encode(DidDoc{Id: "did:plc:abcdefghijklmnopqrstuvwx"})
+		case "/did:plc:abcdefghijklmnopqrstuvwx/data":
+			json.NewEncoder(w).Encode(DidData{Did: "did:plc:abcdefghijklmnopqrstuvwx"})
+		case "/did:plc:abcdefghijklmnopqrstuvwx/log/audit":
+			json.NewEncoder(w).Encode(DidAuditLog{{Did: "did:plc:abcdefghijklmnopqrstuvwx"}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -109,31 +109,31 @@ func TestFetchHelpersUseConfiguredPlcURL(t *testing.T) {
 	srv, paths := fakePlc(t)
 	ctx := context.Background()
 
-	doc, err := FetchDidDoc(ctx, srv.Client(), srv.URL, "did:plc:abc123")
+	doc, err := FetchDidDoc(ctx, srv.Client(), srv.URL, "did:plc:abcdefghijklmnopqrstuvwx")
 	if err != nil {
 		t.Fatalf("FetchDidDoc: %v", err)
 	}
-	if doc.Id != "did:plc:abc123" {
+	if doc.Id != "did:plc:abcdefghijklmnopqrstuvwx" {
 		t.Fatalf("unexpected doc id %q", doc.Id)
 	}
 
-	data, err := FetchDidData(ctx, srv.Client(), srv.URL, "did:plc:abc123")
+	data, err := FetchDidData(ctx, srv.Client(), srv.URL, "did:plc:abcdefghijklmnopqrstuvwx")
 	if err != nil {
 		t.Fatalf("FetchDidData: %v", err)
 	}
-	if data.Did != "did:plc:abc123" {
+	if data.Did != "did:plc:abcdefghijklmnopqrstuvwx" {
 		t.Fatalf("unexpected data did %q", data.Did)
 	}
 
-	log, err := FetchDidAuditLog(ctx, srv.Client(), srv.URL, "did:plc:abc123")
+	log, err := FetchDidAuditLog(ctx, srv.Client(), srv.URL, "did:plc:abcdefghijklmnopqrstuvwx")
 	if err != nil {
 		t.Fatalf("FetchDidAuditLog: %v", err)
 	}
-	if len(log) != 1 || log[0].Did != "did:plc:abc123" {
+	if len(log) != 1 || log[0].Did != "did:plc:abcdefghijklmnopqrstuvwx" {
 		t.Fatalf("unexpected audit log %+v", log)
 	}
 
-	want := []string{"/did:plc:abc123", "/did:plc:abc123/data", "/did:plc:abc123/log/audit"}
+	want := []string{"/did:plc:abcdefghijklmnopqrstuvwx", "/did:plc:abcdefghijklmnopqrstuvwx/data", "/did:plc:abcdefghijklmnopqrstuvwx/log/audit"}
 	if len(*paths) != len(want) {
 		t.Fatalf("paths = %v, want %v", *paths, want)
 	}
@@ -148,14 +148,14 @@ func TestPassportUsesConfiguredPlcURL(t *testing.T) {
 	srv, paths := fakePlc(t)
 
 	p := NewPassport(nil, NewMemCache(10), WithPlcURL(srv.URL))
-	doc, err := p.FetchDoc(context.Background(), "did:plc:abc123")
+	doc, err := p.FetchDoc(context.Background(), "did:plc:abcdefghijklmnopqrstuvwx")
 	if err != nil {
 		t.Fatalf("FetchDoc: %v", err)
 	}
-	if doc.Id != "did:plc:abc123" {
+	if doc.Id != "did:plc:abcdefghijklmnopqrstuvwx" {
 		t.Fatalf("unexpected doc id %q", doc.Id)
 	}
-	if len(*paths) != 1 || (*paths)[0] != "/did:plc:abc123" {
+	if len(*paths) != 1 || (*paths)[0] != "/did:plc:abcdefghijklmnopqrstuvwx" {
 		t.Fatalf("fake PLC was not queried as expected: %v", *paths)
 	}
 }
@@ -179,11 +179,17 @@ func TestPassportBlocksPrivateWebFetches(t *testing.T) {
 	}
 	for _, host := range []string{"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1", "10.0.0.1", "169.254.169.254"} {
 		t.Run(host, func(t *testing.T) {
-			host = net.JoinHostPort(host, port)
+			// A did:web names a bare host (port 443). An IPv6 literal isn't a
+			// valid did:web host at all, so it's refused before any lookup.
 			_, err := p.FetchDoc(context.Background(), "did:web:"+host)
-			if !errors.Is(err, gttp.ErrBlockedByIPPolicy) {
+			if strings.Contains(host, ":") {
+				if err == nil {
+					t.Fatal("DID fetch: want an error")
+				}
+			} else if !errors.Is(err, gttp.ErrBlockedByIPPolicy) {
 				t.Fatalf("DID fetch: want IP-policy rejection, got %v", err)
 			}
+			host = net.JoinHostPort(host, port)
 			_, err = ResolveHandleFromWellKnown(context.Background(), p.h, host)
 			if !errors.Is(err, gttp.ErrBlockedByIPPolicy) {
 				t.Fatalf("handle fetch: want IP-policy rejection, got %v", err)
@@ -266,7 +272,7 @@ func TestPassportPlcFetchLimits(t *testing.T) {
 			var redirected atomic.Int64
 			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				redirected.Add(1)
-				json.NewEncoder(w).Encode(DidDoc{Id: "did:plc:abc123"})
+				json.NewEncoder(w).Encode(DidDoc{Id: "did:plc:abcdefghijklmnopqrstuvwx"})
 			}))
 			defer target.Close()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -283,7 +289,7 @@ func TestPassportPlcFetchLimits(t *testing.T) {
 			p := NewPassport(nil, NewMemCache(10), WithPlcURL(srv.URL))
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			_, err := p.FetchDoc(ctx, "did:plc:abc123")
+			_, err := p.FetchDoc(ctx, "did:plc:abcdefghijklmnopqrstuvwx")
 			if err == nil {
 				t.Fatal("expected fetch rejection")
 			}
@@ -297,5 +303,32 @@ func TestPassportPlcFetchLimits(t *testing.T) {
 				t.Fatalf("PLC redirect reached another server: %d requests", redirected.Load())
 			}
 		})
+	}
+}
+
+func TestDidToDocUrlRefusesMalformedDids(t *testing.T) {
+	for _, did := range []string{
+		"did:plc:aaaa/../../admin/secret?drop=1",
+		"did:plc:abcdefghijklmnopqrstuvwx/x",
+		"did:plc:ABCDEFGHIJKLMNOPQRSTUVWX",
+		"did:plc:abc.def",
+		"did:plc:abc%2F..",
+		"did:plc:",
+		"did:web:example.com/path",
+		"did:web:example.com?x=1",
+		"did:web:user@internal.test",
+		"did:web:example.com%3A8080",
+		"did:web:example.com:8080",
+		"did:web:",
+		"did:web:-bad.example",
+	} {
+		if u, err := DidToDocUrl("http://plc.test", did); err == nil {
+			t.Errorf("%q: got %q, want an error", did, u)
+		}
+	}
+	for _, did := range []string{"did:plc:abcdefghijklmnopqrstuvwx", "did:web:example.com", "did:web:203.0.113.10", "did:web:localhost"} {
+		if _, err := DidToDocUrl("http://plc.test", did); err != nil {
+			t.Errorf("%q: %v", did, err)
+		}
 	}
 }

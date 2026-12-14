@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -127,13 +128,30 @@ func plcBase(plcURL string) string {
 	return strings.TrimRight(plcURL, "/")
 }
 
+// plcDidPattern bounds a did:plc identifier to a single path segment. Real
+// identifiers are 24 characters of base32; this is looser, so tests' made-up
+// DIDs still work, and strict enough that the DID can't add path or query.
+var plcDidPattern = regexp.MustCompile(`^did:plc:[a-z0-9]{1,64}$`)
+
+// webDidHostPattern is the hostname of a did:web, the only form atproto
+// supports: no path, and no port.
+var webDidHostPattern = regexp.MustCompile(`^([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
+
 // DidToDocUrl returns the URL of the DID document for did. did:plc documents
-// are fetched from plcURL (DefaultPlcURL when empty).
+// are fetched from plcURL (DefaultPlcURL when empty). The DID is pasted into
+// the URL, so anything but a well-formed DID is refused: a path, query or
+// "@" in it would otherwise choose what is fetched.
 func DidToDocUrl(plcURL, did string) (string, error) {
 	if strings.HasPrefix(did, "did:plc:") {
+		if !plcDidPattern.MatchString(did) {
+			return "", fmt.Errorf("invalid did:plc %q", did)
+		}
 		return fmt.Sprintf("%s/%s", plcBase(plcURL), did), nil
-	} else if after, ok := strings.CutPrefix(did, "did:web:"); ok {
-		return fmt.Sprintf("https://%s/.well-known/did.json", after), nil
+	} else if host, ok := strings.CutPrefix(did, "did:web:"); ok {
+		if len(host) > 253 || !webDidHostPattern.MatchString(host) {
+			return "", fmt.Errorf("invalid did:web %q", did)
+		}
+		return fmt.Sprintf("https://%s/.well-known/did.json", host), nil
 	} else {
 		return "", fmt.Errorf("did was not a supported did type")
 	}
