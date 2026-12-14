@@ -91,3 +91,58 @@ func TestServiceAuthLxmMustBeAMethod(t *testing.T) {
 		t.Errorf("minting an ordinary method: %d %s, want 200", w.Code, w.Body.String())
 	}
 }
+
+func TestProtectedMethodsNeedASession(t *testing.T) {
+	s, acct := endpointTestServer(t)
+	headers := seedProxyTarget(t, s)
+	repo, err := s.getRepoActorByDid(context.Background(), acct.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := s.createSession(context.Background(), &repo.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := map[string]string{"Authorization": "Bearer " + sess.AccessToken}
+
+	mint := func(aud, lxm string) (int, string) {
+		q := url.Values{"aud": {aud}, "lxm": {lxm}}
+		w := serve(s, http.MethodGet, "/xrpc/com.atproto.server.getServiceAuth?"+q.Encode(), "", session)
+		return w.Code, errorName(w)
+	}
+	for _, lxm := range []string{
+		"com.atproto.identity.signPlcOperation",
+		"com.atproto.server.updateEmail",
+		"COM.ATPROTO.server.createAppPassword", // matched case-insensitively
+	} {
+		if code, name := mint("did:web:elsewhere.test", lxm); code != 400 || name != "InvalidRequest" {
+			t.Errorf("minting %q: %d %s, want 400 InvalidRequest", lxm, code, name)
+		}
+	}
+	if code, _ := mint("did:web:elsewhere.test", "app.bsky.feed.getTimeline"); code != 200 {
+		t.Errorf("minting an ordinary method: %d, want 200", code)
+	}
+
+	// A service token addressed here isn't accepted for one either.
+	w := serve(s, http.MethodGet, "/xrpc/com.atproto.server.getSession", "", map[string]string{
+		"Authorization": "Bearer " + signServiceToken(t, acct, s.config.Did, "com.atproto.server.getSession"),
+	})
+	if w.Code != 400 || errorName(w) != "InvalidToken" {
+		t.Errorf("getSession with a service token: %d %s, want 400 InvalidToken", w.Code, w.Body.String())
+	}
+
+	// And the proxy forwards none of them. (Without a session the request
+	// is already refused before the proxy, with 401.)
+	for _, target := range []string{
+		"/xrpc/com.atproto.server.createAppPassword",
+		"/xrpc/com.atproto.server.listAppPasswords",
+		"/xrpc/com.atproto.admin.sendEmail",
+		"/xrpc/com.atproto.server.GETSESSION",
+	} {
+		h := map[string]string{"atproto-proxy": headers["atproto-proxy"], "Authorization": session["Authorization"]}
+		w := serve(s, http.MethodPost, target, "{}", h)
+		if w.Code != 400 || errorName(w) != "InvalidToken" {
+			t.Errorf("proxying %s: %d %s, want 400 InvalidToken", target, w.Code, w.Body.String())
+		}
+	}
+}
