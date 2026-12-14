@@ -52,10 +52,11 @@ func (s *Server) handleProxy(e echo.Context) error {
 
 	repo, isAuthed := e.Get("repo").(*models.RepoActor)
 
-	pts := strings.Split(e.Request().URL.Path, "/")
-	if len(pts) != 3 {
-		return fmt.Errorf("incorrect number of parts")
+	method, ok := xrpcMethod(e)
+	if !ok {
+		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "invalid xrpc method"})
 	}
+	pts := []string{"", "xrpc", method}
 
 	endpoint, svcDid, audience, err := s.getAtprotoProxyEndpointFromRequest(e)
 	if err != nil {

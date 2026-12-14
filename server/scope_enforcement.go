@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
@@ -44,7 +43,7 @@ func (s *Server) hasRPCScope(e echo.Context, aud, lxm string) bool {
 			continue
 		}
 		if sc.Resource == scopes.ResourceTransition {
-			chat := strings.HasPrefix(lxm, "chat.bsky.")
+			chat := isChatMethod(lxm)
 			if (sc.Transition == "generic" && !chat) || (sc.Transition == "chat.bsky" && chat) {
 				return true
 			}

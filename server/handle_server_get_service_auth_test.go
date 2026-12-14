@@ -34,6 +34,7 @@ func TestGetServiceAuthPermissions(t *testing.T) {
 		{"wildcard audience", "rpc:" + method + "?aud=*", "did:web:appview.test", method, false, 200},
 		{"generic", "atproto transition:generic", "did:web:appview.test", method, false, 200},
 		{"generic excludes chat", "transition:generic", "did:web:chat.test", "chat.bsky.convo.getConvo", false, 403},
+		{"generic excludes chat in any case", "transition:generic", "did:web:chat.test", "Chat.Bsky.convo.getConvo", false, 403},
 		{"chat", "transition:chat.bsky", "did:web:chat.test", "chat.bsky.convo.getConvo", false, 200},
 		{"chat excludes other RPCs", "transition:chat.bsky", "did:web:appview.test", method, false, 403},
 		{"email grants no RPC", "transition:email", "did:web:appview.test", method, false, 403},
