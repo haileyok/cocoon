@@ -114,6 +114,20 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		if authDid != signupDid {
 			return helpers.ForbiddenError(e, to.StringPtr("auth did did not match signup did"))
 		}
+
+		// Bringing a DID creates its account here; it never re-creates one.
+		// The service token only proves the caller can sign as the DID, and
+		// this PDS signs such tokens for its own accounts on request, so
+		// letting it through would hand out a fresh session and overwrite the
+		// existing repo.
+		exists, err := s.accountExists(ctx, signupDid)
+		if err != nil {
+			logger.Error("error looking up existing account", "endpoint", "com.atproto.server.createAccount", "error", err)
+			return helpers.ServerError(e, nil)
+		}
+		if exists {
+			return e.JSON(400, map[string]string{"error": "AlreadyExists", "message": "an account with this did already exists on this server"})
+		}
 	}
 
 	// An external handle has to resolve to the DID now, not per a cached answer.
@@ -129,7 +143,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		logger.Error("error looking up handle in db", "endpoint", "com.atproto.server.createAccount", "error", err)
 		return helpers.ServerError(e, nil)
 	}
-	if err == nil && actor.Did != signupDid {
+	if err == nil {
 		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
 	}
 
@@ -142,12 +156,12 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	}
 
 	// see if the email is already taken
-	existingRepo, err := s.getRepoByEmail(ctx, request.Email)
+	_, err = s.getRepoByEmail(ctx, request.Email)
 	if err != nil && err != gorm.ErrRecordNotFound {
 		logger.Error("error looking up email in db", "endpoint", "com.atproto.server.createAccount", "error", err)
 		return helpers.ServerError(e, nil)
 	}
-	if err == nil && existingRepo.Did != signupDid {
+	if err == nil {
 		return helpers.InputError(e, to.StringPtr("EmailNotAvailable"))
 	}
 
@@ -262,26 +276,21 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		Deactivated:           request.Did != nil,
 	}
 
-	if actor == nil {
-		actor = &models.Actor{
-			Did:    signupDid,
-			Handle: request.Handle,
-		}
+	actor = &models.Actor{
+		Did:    signupDid,
+		Handle: request.Handle,
+	}
 
-		if err := s.db.Create(ctx, &urepo, nil).Error; err != nil {
-			logger.Error("error inserting new repo", "error", err)
-			return helpers.ServerError(e, nil)
-		}
+	// The primary keys on repos and actors refuse a concurrent signup for
+	// the same DID that slipped past the existence check above.
+	if err := s.db.Create(ctx, &urepo, nil).Error; err != nil {
+		logger.Error("error inserting new repo", "error", err)
+		return helpers.ServerError(e, nil)
+	}
 
-		if err := s.db.Create(ctx, &actor, nil).Error; err != nil {
-			logger.Error("error inserting new actor", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-	} else {
-		if err := s.db.Save(ctx, &actor, nil).Error; err != nil {
-			logger.Error("error inserting new actor", "error", err)
-			return helpers.ServerError(e, nil)
-		}
+	if err := s.db.Create(ctx, &actor, nil).Error; err != nil {
+		logger.Error("error inserting new actor", "error", err)
+		return helpers.ServerError(e, nil)
 	}
 
 	root, rev, err := s.initializeGenesisRepo(context.TODO(), urepo.Did, urepo.SigningKey)

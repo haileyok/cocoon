@@ -57,6 +57,14 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("may not generate auth tokens recursively"))
 	}
 
+	// A createAccount token proves control of the DID to the PDS an account
+	// is moving to. This PDS already hosts the account, so a token for it
+	// has no legitimate use and would only let the holder impersonate the
+	// account owner at signup.
+	if audDid, _, _ := strings.Cut(req.Aud, "#"); audDid == s.config.Did && req.Lxm == "com.atproto.server.createAccount" {
+		return helpers.InputError(e, to.StringPtr("may not generate createAccount tokens for this server"))
+	}
+
 	var maxExp int64
 	if req.Lxm != "" {
 		maxExp = now + (60 * 60)

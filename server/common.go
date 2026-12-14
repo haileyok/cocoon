@@ -18,6 +18,15 @@ func (s *Server) getActorByHandle(ctx context.Context, handle string) (*models.A
 	return &actor, nil
 }
 
+// accountExists reports whether the DID has a repo or an actor row here.
+func (s *Server) accountExists(ctx context.Context, did string) (bool, error) {
+	var n int64
+	if err := s.db.Raw(ctx, "SELECT (SELECT COUNT(*) FROM repos WHERE did = ?) + (SELECT COUNT(*) FROM actors WHERE did = ?)", nil, did, did).Scan(&n).Error; err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func (s *Server) getRepoByEmail(ctx context.Context, email string) (*models.Repo, error) {
 	var repo models.Repo
 	if err := s.db.First(ctx, &repo, models.Repo{Email: email}).Error; err != nil {
