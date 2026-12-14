@@ -797,6 +797,11 @@ func (s *Server) Migrate(ctx context.Context) error {
 	); err != nil {
 		errs = append(errs, fmt.Errorf("migration failed: %w", err))
 	}
+	// A stopped server migrates nothing more: probes on a cancelled context
+	// fail, and a failed probe can read as "table absent".
+	if ctx.Err() != nil {
+		return errors.Join(append(errs, ctx.Err())...)
+	}
 	if err := migrateSpaceTables(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("space table migration failed; spaces will not work: %w", err))
 	}
@@ -892,7 +897,11 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	err := s.Migrate(ctx)
 	if ctx.Err() != nil {
-		logger.Info("startup stopped; migrations will run again on next start", "err", err)
+		var details []any
+		if err != nil {
+			details = append(details, "err", err)
+		}
+		logger.Info("startup stopped; migrations will run again on next start", details...)
 		return nil
 	}
 	if err != nil {

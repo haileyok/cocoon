@@ -31,13 +31,22 @@ func TestServeStopsDuringMigration(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			reached := false
+			reached, stopped := false, false
+			afterStop := 0
+			count := func(*gorm.DB) {
+				if stopped {
+					afterStop++
+				}
+			}
+			s.db.Client().Callback().Raw().Before("gorm:raw").Register("test:count_raw", count)
+			s.db.Client().Callback().Row().Before("gorm:row").Register("test:count_row", count)
 			err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("test:stop", func(tx *gorm.DB) {
 				if !strings.HasPrefix(tx.Statement.SQL.String(), "CREATE TABLE `"+table+"`") {
 					return
 				}
 				reached = true
 				cancel()
+				stopped = true
 				select {
 				case <-tx.Statement.Context.Done():
 				case <-time.After(time.Second):
@@ -53,6 +62,9 @@ func TestServeStopsDuringMigration(t *testing.T) {
 			}
 			if !reached {
 				t.Fatal("test never reached the migration")
+			}
+			if afterStop != 0 {
+				t.Fatalf("%d statements ran after the stop", afterStop)
 			}
 			if s.db.Client().Migrator().HasTable(table) {
 				t.Fatalf("%s was created after the stop", table)
