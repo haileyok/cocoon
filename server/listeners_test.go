@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -447,6 +449,81 @@ func TestServeDrainsRequests(t *testing.T) {
 			}
 			s.stopSpaceWorkers()
 		})
+	}
+}
+
+func TestServeWaitsForSpaceJobs(t *testing.T) {
+	s := newTestServer(t)
+	s.echo = echo.New()
+	s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx) }()
+	waitForStatus(t, "http://"+s.httpd.Addr+"/xrpc/_health", nil)
+
+	// Stands in for a fan-out of deletion or expiry notices, which are
+	// committed before they are sent and so cannot be recovered on restart.
+	release := make(chan struct{})
+	s.goSpace(func(context.Context) { <-release })
+	cancel()
+
+	select {
+	case err := <-done:
+		close(release)
+		t.Fatalf("Serve returned (%v) while a space job was running", err)
+	case <-time.After(shutdownGracePeriod + 500*time.Millisecond):
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not return after the space job finished")
+	}
+	s.stopSpaceWorkers()
+}
+
+// Handlers can outlive the HTTP drain and reserve Spaces jobs while shutdown
+// waits for them. Each reservation is either refused or run or released
+// before the drain returns.
+func TestDrainSpaceJobsBoundary(t *testing.T) {
+	for range 500 {
+		var s Server
+		var accepted, finished, refused atomic.Int64
+		var submitters sync.WaitGroup
+		start := make(chan struct{})
+		for i := range 50 {
+			submitters.Add(1)
+			go func() {
+				defer submitters.Done()
+				<-start
+				job := s.reserveSpaceJob()
+				if job == nil {
+					refused.Add(1)
+					return
+				}
+				accepted.Add(1)
+				if i%2 == 0 {
+					finished.Add(1)
+					job.release()
+					return
+				}
+				job.run(func(context.Context) { finished.Add(1) })
+			}()
+		}
+		close(start)
+		s.drainSpaceJobs()
+		finishedAtDrain := finished.Load()
+		submitters.Wait()
+		if finishedAtDrain != accepted.Load() {
+			t.Fatalf("drain returned with %d of %d reserved jobs finished", finishedAtDrain, accepted.Load())
+		}
+		if got := accepted.Load() + refused.Load(); got != 50 {
+			t.Fatalf("%d reservations accounted for, want 50", got)
+		}
 	}
 }
 

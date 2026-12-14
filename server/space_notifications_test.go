@@ -51,7 +51,9 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -61,6 +63,7 @@ import (
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
+	"gorm.io/gorm"
 )
 
 // notifNet is the network for the write-notification retry cases: a writer and
@@ -1185,6 +1188,166 @@ func TestSpaceNotificationsSyncerNotices(t *testing.T) {
 		}
 		if !notice.deleted {
 			t.Fatalf("queued notice is not the deletion: %s", rows[0].NoticeJson)
+		}
+	})
+}
+
+// Shutdown must not lose a notice to a syncer: deleting a space drops its
+// registrations, and claiming a lapsed one marks it notified, before the
+// notice is sent. Only delivery or a queued retry keeps it.
+func TestSpaceNotificationsAtShutdown(t *testing.T) {
+	const token = "syncer-token"
+	setup := func(t *testing.T, expiresAt time.Time) (*spacePDS, *actor, *notifSyncer, string) {
+		n := newSpaceNet(t)
+		pds := n.newPDS()
+		writer := pds.createActor("writer")
+		syncer := newNotifSyncer(n)
+		sp := createSpace(t, writer, spaceOpts{})
+		notifPutRegistration(t, pds, sp, syncer.url, token, expiresAt)
+		return pds, writer, syncer, sp
+	}
+	queued := func(t *testing.T, pds *spacePDS, sp, endpoint string) syncerNotice {
+		t.Helper()
+		rows := notifSyncerRetries(t, pds)
+		if len(rows) != 1 || rows[0].Space != sp || rows[0].Endpoint != endpoint || rows[0].Token != token {
+			t.Fatalf("queued %+v, want one notice for %s", rows, endpoint)
+		}
+		notice, err := parseSyncerNotice(rows[0].NoticeJson)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return notice
+	}
+	drainAfterGrace := func(t *testing.T, pds *spacePDS) {
+		t.Helper()
+		start := time.Now()
+		pds.s.drainSpaceJobs()
+		if elapsed := time.Since(start); elapsed < spaceJobsGrace || elapsed > spaceJobsGrace+5*time.Second {
+			t.Errorf("drain took %s, want the %s grace and then the cancelled delivery", elapsed, spaceJobsGrace)
+		}
+	}
+	intact := func(t *testing.T, pds *spacePDS, writer *actor, sp, endpoint string) {
+		t.Helper()
+		got, err := pds.s.spaceStore(nil, writer.did).getSpace(sp)
+		if err != nil || got == nil || got.DeletedAt != nil {
+			t.Fatalf("space = %+v, %v; want it intact", got, err)
+		}
+		if notifRegistration(t, pds, sp, endpoint, token) == nil {
+			t.Fatal("the registration was dropped")
+		}
+		if rows := notifSyncerRetries(t, pds); len(rows) != 0 {
+			t.Fatalf("queued %+v", rows)
+		}
+	}
+
+	t.Run("queues a deletion notice whose delivery is cut off", func(t *testing.T) {
+		pds, writer, syncer, sp := setup(t, time.Now().Add(time.Hour))
+		delivered, _, restore := syncer.hold(func(mockCall) bool { return true })
+		defer restore()
+		mustOK(t, writer.post("com.atproto.space.deleteSpace", map[string]any{"space": sp}))
+		delivered()
+		drainAfterGrace(t, pds)
+		if notice := queued(t, pds, sp, syncer.url); !notice.deleted {
+			t.Fatalf("queued %+v, want a deletion notice", notice)
+		}
+	})
+
+	t.Run("queues a claimed expiry notice whose delivery is cut off", func(t *testing.T) {
+		pds, _, syncer, sp := setup(t, time.Now().Add(-time.Minute))
+		delivered, _, restore := syncer.hold(func(c mockCall) bool {
+			u, _ := c.body["update"].(map[string]any)
+			return u["$type"] == typeRegistrationExpired
+		})
+		defer restore()
+		pds.s.forwardSpaceUpdate(notifMustParseRef(t, sp), map[string]any{"$type": typeRepoRemoved, "repo": "did:plc:gone"}, nextTID(""))
+		delivered()
+		drainAfterGrace(t, pds)
+		if notice := queued(t, pds, sp, syncer.url); notice.deleted || notice.expiredAt == "" {
+			t.Fatalf("queued %+v, want an expiry notice", notice)
+		}
+		if r := notifRegistration(t, pds, sp, syncer.url, token); r == nil || !r.ExpiryNotified {
+			t.Fatalf("registration = %+v, want it claimed", r)
+		}
+	})
+
+	t.Run("cancels a job waiting on the database", func(t *testing.T) {
+		pds, _, _, sp := setup(t, time.Now().Add(time.Hour))
+		pool, err := pds.s.db.Client().DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.SetMaxOpenConns(1)
+		// Take the only connection as the job reads its registrations, so
+		// the read waits until its context is cancelled.
+		held := make(chan *sql.Conn, 1)
+		cb := pds.s.db.Client().Callback().Query()
+		if err := cb.Before("gorm:query").Register("test:hold_connection", func(db *gorm.DB) {
+			if db.Statement.Table == "space_notify_registrations" {
+				conn, err := pool.Conn(context.Background())
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				held <- conn
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pds.s.forwardSpaceUpdate(notifMustParseRef(t, sp), map[string]any{"$type": typeRepoRemoved, "repo": "did:plc:gone"}, nextTID(""))
+		select {
+		case conn := <-held:
+			defer conn.Close()
+		case <-time.After(3 * time.Second):
+			t.Fatal("the job never read its registrations")
+		}
+		if err := cb.Remove("test:hold_connection"); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() { pds.s.drainSpaceJobs(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(spaceJobsGrace + 2*time.Second):
+			t.Fatal("drain still blocked on the registration read after cancelling")
+		}
+	})
+
+	t.Run("refuses a deletion after the cutoff and keeps the space", func(t *testing.T) {
+		pds, writer, syncer, sp := setup(t, time.Now().Add(time.Hour))
+		pds.s.drainSpaceJobs()
+		expectErr(t, writer.post("com.atproto.space.deleteSpace", map[string]any{"space": sp}), http.StatusServiceUnavailable, "ServiceUnavailable")
+		intact(t, pds, writer, sp, syncer.url)
+		if calls := syncer.callsTo(lxmNotifySpaceUpdate); len(calls) != 0 {
+			t.Fatalf("delivered %d notices after the cutoff", len(calls))
+		}
+	})
+
+	t.Run("releases the job when the deletion rolls back", func(t *testing.T) {
+		pds, writer, syncer, sp := setup(t, time.Now().Add(time.Hour))
+		cb := pds.s.db.Client().Callback().Delete()
+		if err := cb.Before("gorm:delete").Register("test:fail_policy_delete", func(db *gorm.DB) {
+			if db.Statement.Table == "space_policies" {
+				db.AddError(errors.New("injected failure"))
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		res := writer.post("com.atproto.space.deleteSpace", map[string]any{"space": sp})
+		if err := cb.Remove("test:fail_policy_delete"); err != nil {
+			t.Fatal(err)
+		}
+		if res.status != http.StatusInternalServerError {
+			t.Fatalf("deleteSpace status = %d, want 500", res.status)
+		}
+		intact(t, pds, writer, sp, syncer.url)
+		done := make(chan struct{})
+		go func() { pds.s.drainSpaceJobs(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(spaceJobsGrace / 2):
+			// Free the leaked slot so cleanup doesn't wait on it too.
+			pds.s.spaceJobs.wg.Done()
+			t.Fatal("drain waited on the rolled-back deletion's job")
 		}
 	})
 }
