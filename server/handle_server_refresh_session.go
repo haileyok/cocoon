@@ -28,6 +28,9 @@ func (s *Server) handleRefreshSession(e echo.Context) error {
 	}
 	token := e.Get("token").(string)
 	repo := e.Get("repo").(*models.RepoActor)
+	if repo.Repo.TakenDown() {
+		return accountTakedownError(e)
+	}
 
 	invalidRefresh := errors.New("refresh token is no longer valid")
 	var sess *Session

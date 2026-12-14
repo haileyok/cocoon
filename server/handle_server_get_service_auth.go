@@ -30,13 +30,19 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 	logger := s.logger.With("name", "handleServerGetServiceAuth")
 
 	var req ServerGetServiceAuthRequest
-	if err := e.Bind(&req); err != nil {
+	if err := bindQuery(e, &req); err != nil {
 		logger.Error("could not bind service auth request", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 
 	if err := e.Validate(req); err != nil || !validServiceAuthAudience(req.Aud) {
 		return helpers.InputError(e, nil)
+	}
+
+	// As in the reference PDS, a taken-down account may only mint the token it
+	// needs to create its account elsewhere.
+	if e.Get("takendownSession") == true && req.Lxm != "com.atproto.server.createAccount" {
+		return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
 	}
 
 	if !s.hasRPCScope(e, req.Aud, req.Lxm) {

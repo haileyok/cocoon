@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/haileyok/cocoon/models"
+	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
 
@@ -70,4 +71,11 @@ func (s *Server) getRepoActorByDid(ctx context.Context, did string) (*models.Rep
 		return nil, gorm.ErrRecordNotFound
 	}
 	return &repo, nil
+}
+
+// bindQuery binds only the URL query parameters. echo's Bind also decodes a
+// request body, which on GET handlers would let a body override the very
+// parameters a middleware vetted.
+func bindQuery(e echo.Context, i any) error {
+	return (&echo.DefaultBinder{}).BindQueryParams(e, i)
 }

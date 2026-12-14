@@ -115,12 +115,17 @@ func (r *Repo) SignFor(ctx context.Context, did string, msg []byte) ([]byte, err
 	return sig, nil
 }
 
+// Status is the account status reported in sessions, getRepoStatus,
+// listRepos and #account events. A takedown outranks deactivation, as in the
+// reference PDS's formatAccountStatus.
 func (r *Repo) Status() *string {
-	var status *string
-	if r.Deactivated {
-		status = to.StringPtr("deactivated")
+	switch {
+	case r.TakedownRef != nil:
+		return to.StringPtr("takendown")
+	case r.Deactivated:
+		return to.StringPtr("deactivated")
 	}
-	return status
+	return nil
 }
 
 func (r *Repo) Active() bool {

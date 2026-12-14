@@ -11,6 +11,8 @@ import (
 func TestAdminAuth(t *testing.T) {
 	s, account := endpointTestServer(t)
 	s.config.AdminPassword = "correct"
+	// updateSubjectStatus announces the account's status on the firehose.
+	s.evtman = s.newTestEvtman(t)
 
 	call := func(method, nsid, body string, auth func(r *http.Request)) (int, string) {
 		r := httptest.NewRequest(method, "/xrpc/"+nsid, strings.NewReader(body))

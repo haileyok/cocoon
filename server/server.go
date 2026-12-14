@@ -648,6 +648,10 @@ func New(args *Args) (*Server, error) {
 }
 
 func (s *Server) addRoutes() {
+	// Registered here, rather than in New, so tests that build their own echo
+	// with addRoutes get the same limits as production.
+	s.echo.Use(requestBodyLimit)
+
 	// static
 	if s.config.Version == "dev" {
 		s.echo.Static("/static", "server/static")

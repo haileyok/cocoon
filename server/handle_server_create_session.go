@@ -21,6 +21,7 @@ type ComAtprotoServerCreateSessionRequest struct {
 	Identifier      string  `json:"identifier" validate:"required"`
 	Password        string  `json:"password" validate:"required"`
 	AuthFactorToken *string `json:"authFactorToken,omitempty"`
+	AllowTakendown  bool    `json:"allowTakendown,omitempty"`
 }
 
 type ComAtprotoServerCreateSessionResponse struct {
@@ -123,7 +124,18 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	sess, err := s.createSession(ctx, &repo.Repo)
+	// As in the reference PDS, a taken-down account gets no session unless the
+	// client asks for the restricted one, which can only request a
+	// createAccount service token to migrate away.
+	accessScope := "com.atproto.access"
+	if repo.Repo.TakenDown() {
+		if !req.AllowTakendown {
+			return accountTakedownError(e)
+		}
+		accessScope = takendownScope
+	}
+
+	sess, err := s.createSessionWithScope(ctx, s.db, &repo.Repo, accessScope)
 	if err != nil {
 		logger.Error("error creating session", "error", err)
 		return helpers.ServerError(e, nil)
@@ -140,6 +152,12 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 		Active:          repo.Active(),
 		Status:          repo.Status(),
 	})
+}
+
+// accountTakedownError is the reference PDS's AuthRequiredError for a
+// taken-down account.
+func accountTakedownError(e echo.Context) error {
+	return e.JSON(http.StatusUnauthorized, map[string]string{"error": "AccountTakedown", "message": "Account has been taken down"})
 }
 
 func (s *Server) clearTwoFactorCode(ctx context.Context, did string) error {

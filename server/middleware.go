@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
@@ -195,10 +196,18 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 
 		scope, _ := claims["scope"].(string)
 
+		// A taken-down account signed in with allowTakendown holds a restricted
+		// session, accepted only on the methods the reference PDS opens to its
+		// com.atproto.takendown scope. Endpoint policy is permissive by default,
+		// so the restriction is enforced here, by path, rather than per route.
+		takendown := !hasLxm && !isRefresh && scope == takendownScope
 		if isRefresh && (hasLxm || scope != "com.atproto.refresh") {
 			return helpers.InvalidTokenError(e)
-		} else if !hasLxm && !isRefresh && scope != "com.atproto.access" {
+		} else if !hasLxm && !isRefresh && scope != "com.atproto.access" && !takendown {
 			return helpers.InvalidTokenError(e)
+		}
+		if takendown && !takendownSessionAllowed(e) {
+			return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
 		}
 
 		table := "tokens"
@@ -259,6 +268,9 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			kind = credentialService
 		}
 		e.Set("credentialKind", kind)
+		// On the methods it may reach, a takendown session acts as an access
+		// session; getServiceAuth narrows what it may mint.
+		e.Set("takendownSession", takendown)
 
 		// The credential is valid by now, so an error from here on is the
 		// handler's own. Return it as is so echo logs and reports it.
@@ -357,4 +369,42 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 
 		return s.authorizeEndpoint(e, next)
 	}
+}
+
+// takendownSessionAllowed lists what a taken-down account's restricted
+// session may call: the methods the reference PDS opens to its
+// com.atproto.takendown auth scope that cocoon serves. They cover leaving
+// (export the repo and blobs, sign a PLC operation, mint a createAccount
+// token, deactivate), reading preferences, and reporting or appealing.
+//
+// It goes by the route echo matched, not the decoded path, so a
+// percent-encoded name of a local method can't reach the service proxy.
+// Through the proxy, as in the reference's pipethrough, only reports and
+// ozone inbox methods are open.
+func takendownSessionAllowed(e echo.Context) bool {
+	switch e.Path() {
+	case "/xrpc/com.atproto.server.getServiceAuth",
+		"/xrpc/com.atproto.server.deactivateAccount",
+		"/xrpc/com.atproto.identity.requestPlcOperationSignature",
+		"/xrpc/com.atproto.identity.signPlcOperation",
+		"/xrpc/com.atproto.sync.getRepo",
+		"/xrpc/com.atproto.sync.getBlob",
+		"/xrpc/com.atproto.sync.listBlobs",
+		"/xrpc/app.bsky.actor.getPreferences":
+		return true
+	case "/xrpc/*":
+		u := e.Request().URL
+		if u.RawPath != "" {
+			return false // percent-encoded: not a plain method name
+		}
+		method, ok := strings.CutPrefix(u.Path, "/xrpc/")
+		if !ok {
+			return false
+		}
+		if _, err := syntax.ParseNSID(method); err != nil {
+			return false
+		}
+		return method == "com.atproto.moderation.createReport" || strings.HasPrefix(method, "tools.ozone.inbox.")
+	}
+	return false
 }

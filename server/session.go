@@ -21,13 +21,21 @@ func (s *Server) createSession(ctx context.Context, repo *models.Repo) (*Session
 
 // createSessionWithDB lets refresh rotation persist both tokens in its transaction.
 func (s *Server) createSessionWithDB(ctx context.Context, database *db.DB, repo *models.Repo) (*Session, error) {
+	return s.createSessionWithScope(ctx, database, repo, "com.atproto.access")
+}
+
+// takendownScope marks a taken-down account's restricted access token, as the
+// reference PDS's com.atproto.takendown auth scope does.
+const takendownScope = "com.atproto.takendown"
+
+func (s *Server) createSessionWithScope(ctx context.Context, database *db.DB, repo *models.Repo, accessScope string) (*Session, error) {
 	now := time.Now()
 	accexp := now.Add(3 * time.Hour)
 	refexp := now.Add(7 * 24 * time.Hour)
 	jti := uuid.NewString()
 
 	accessClaims := jwt.MapClaims{
-		"scope": "com.atproto.access",
+		"scope": accessScope,
 		"aud":   s.config.Did,
 		"sub":   repo.Did,
 		"iat":   now.UTC().Unix(),
