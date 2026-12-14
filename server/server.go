@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"database/sql"
 	"embed"
 	"errors"
 	"fmt"
@@ -58,6 +59,8 @@ import (
 
 const (
 	AccountSessionMaxAge = 30 * 24 * time.Hour // one week
+	// Match the reference PDS's http-terminator HTTP grace period.
+	shutdownGracePeriod = time.Second
 )
 
 type S3Config struct {
@@ -103,6 +106,7 @@ type Server struct {
 	yubiCloud *yubicloud.Client
 
 	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
+	relayStreams   relayStreams
 
 	// spaceJobs tracks background Spaces work (notification fan-out).
 	spaceJobs sync.WaitGroup
@@ -890,6 +894,12 @@ func (s *Server) Serve(ctx context.Context) error {
 	// Preserve unrelated migration handling, but never serve an incomplete
 	// public blob index for an existing account.
 	if err := s.migratePublicBlobIndexes(ctx); err != nil {
+		// Cancellation may roll back a transaction before Commit sees it,
+		// producing ErrTxDone rather than the context error.
+		if ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone)) {
+			logger.Info("startup stopped; public blob indexing will resume on next start")
+			return nil
+		}
 		return fmt.Errorf("public blob indexing failed: %w", err)
 	}
 
@@ -901,6 +911,10 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	ln, err := listen(ctx, s.httpd.Addr)
 	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			logger.Info("startup stopped before listening")
+			return nil
+		}
 		return fmt.Errorf("listen on %q: %w", s.httpd.Addr, err)
 	}
 	logger.Info("listening for HTTP", "network", ln.Addr().Network(), "addr", ln.Addr())
@@ -928,11 +942,27 @@ func (s *Server) Serve(ctx context.Context) error {
 		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", httpErr)
 	}
 
-	// Closing the server also closes its listeners, which unlinks the unix
-	// socket. Without this the socket would be left behind on a clean shutdown.
+	// Hijacked relay streams are not owned by net/http. Drain both kinds of
+	// connection within the same budget, without waiting on background workers
+	// or closing the database underneath a handler that outlives the deadline.
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)
+	defer cancelDrain()
+	streamsDone := make(chan struct{})
+	go func() {
+		s.relayStreams.shutdown(drainCtx)
+		close(streamsDone)
+	}()
+	if httpErr == nil {
+		if err := s.httpd.Shutdown(drainCtx); err != nil {
+			logger.Warn("HTTP drain ended; closing remaining connections", "err", err)
+		}
+	}
+	// Close also unlinks Unix sockets. After the grace period, unfinished
+	// requests are disconnected just as they are by the reference PDS.
 	if err := s.httpd.Close(); err != nil {
 		logger.Error("error closing http server", "err", err)
 	}
+	<-streamsDone
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}

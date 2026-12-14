@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bluesky-social/go-util/pkg/telemetry"
@@ -330,7 +332,12 @@ var runServe = &cli.Command{
 			return err
 		}
 
-		if err := s.Serve(cmd.Context); err != nil {
+		ctx, stop := signal.NotifyContext(cmd.Context, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		// A second signal can force exit during the drain. Other CLI commands
+		// retain their normal first-signal behavior.
+		context.AfterFunc(ctx, stop)
+		if err := s.Serve(ctx); err != nil {
 			fmt.Printf("error starting cocoon: %v", err)
 			return err
 		}

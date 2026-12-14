@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
@@ -142,7 +144,52 @@ func writeEventFrame(conn *websocket.Conn, header *events.EventHeader, evt *even
 	return header.MsgType, nil
 }
 
+// relayStreams owns connections hijacked by subscribeRepos. Admission and
+// shutdown share the mutex so a late upgrade cannot escape the drain.
+type relayStreams struct {
+	mu       sync.Mutex
+	active   map[*websocket.Conn]context.CancelFunc
+	handlers sync.WaitGroup
+	deadline time.Time // nonzero once shutdown begins
+}
+
+func (r *relayStreams) shutdown(ctx context.Context) {
+	r.mu.Lock()
+	r.deadline, _ = ctx.Deadline()
+	for _, cancel := range r.active {
+		cancel()
+	}
+	r.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		r.handlers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		// A blocked frame write does not observe context cancellation. Closing
+		// its socket interrupts it without waiting for the normal write timeout.
+		r.mu.Lock()
+		for conn := range r.active {
+			_ = conn.Close()
+		}
+		r.mu.Unlock()
+	}
+}
+
 func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
+	streams := &s.relayStreams
+	streams.mu.Lock()
+	if !streams.deadline.IsZero() {
+		streams.mu.Unlock()
+		return e.NoContent(http.StatusServiceUnavailable)
+	}
+	streams.handlers.Add(1)
+	streams.mu.Unlock()
+	defer streams.handlers.Done()
+
 	ctx, cancel := context.WithCancel(e.Request().Context())
 	defer cancel()
 
@@ -153,6 +200,18 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		logger.Error("unable to establish websocket with relay", "err", err)
 		return err
 	}
+	streams.mu.Lock()
+	stopping := !streams.deadline.IsZero()
+	if streams.active == nil {
+		streams.active = make(map[*websocket.Conn]context.CancelFunc)
+	}
+	streams.active[conn] = cancel
+	streams.mu.Unlock()
+	defer func() {
+		streams.mu.Lock()
+		delete(streams.active, conn)
+		streams.mu.Unlock()
+	}()
 
 	ident := e.RealIP() + "-" + e.Request().UserAgent()
 	logger = logger.With("ident", ident)
@@ -163,15 +222,26 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	// crash on the peer's side — the relay logs it as "close 1006 (abnormal
 	// closure)" — which turns a routine teardown into an apparent outage.
 	defer func() {
+		deadline := time.Now().Add(wsWriteTimeout)
+		streams.mu.Lock()
+		if !streams.deadline.IsZero() && streams.deadline.Before(deadline) {
+			deadline = streams.deadline
+		}
+		streams.mu.Unlock()
 		if err := conn.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseGoingAway, ""),
-			time.Now().Add(wsWriteTimeout)); err != nil && !errors.Is(err, websocket.ErrCloseSent) {
+			deadline); err != nil && !errors.Is(err, websocket.ErrCloseSent) {
 			logger.Warn("error sending websocket close frame", "err", err)
 		}
 		if err := conn.Close(); err != nil {
 			logger.Warn("error closing websocket", "err", err)
 		}
 	}()
+	if stopping {
+		// The upgrade raced shutdown. Send the close frame, but do not start
+		// a subscription after the active streams were cancelled.
+		return nil
+	}
 
 	// A subscribeRepos stream can be silent for minutes: an idle PDS emits
 	// nothing at all. Two things follow, and both are handled here.
@@ -346,6 +416,12 @@ forward:
 	// we should tell the relay to request a new crawl at this point if we got disconnected
 	// use a new context since the old one might be cancelled at this point
 	go func() {
+		streams.mu.Lock()
+		stopping := !streams.deadline.IsZero()
+		streams.mu.Unlock()
+		if stopping {
+			return
+		}
 		retryCtx, retryCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer retryCancel()
 		if err := s.requestCrawl(retryCtx); err != nil {

@@ -25,6 +25,37 @@ import (
 // (server/handle_sync_subscribe_repos.go) and the #commit op encoding
 // (server/repo.go).
 
+func TestServeClosesRelayStreams(t *testing.T) {
+	s := newSubscribeTestServer(t)
+	s.echo = echo.New()
+	s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx) }()
+	waitForStatus(t, "http://"+s.httpd.Addr+"/xrpc/_health", nil)
+	c, _, err := websocket.DefaultDialer.Dial("ws://"+s.httpd.Addr+"/xrpc/com.atproto.sync.subscribeRepos", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	cancel()
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, err = c.ReadMessage()
+	if !websocket.IsCloseError(err, websocket.CloseGoingAway) {
+		t.Errorf("relay shutdown = %v, want going-away close frame", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("shutdown waited for relay indefinitely")
+	}
+	s.stopSpaceWorkers()
+}
+
 func handlerGoroutines() int {
 	buf := make([]byte, 1<<22)
 	n := runtime.Stack(buf, true)
