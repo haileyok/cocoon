@@ -604,3 +604,16 @@ func TestPasswordRecoverySchemaUpgrade(t *testing.T) {
 		t.Fatalf("migrated legacy session: %d", w.Code)
 	}
 }
+
+// Asking for a reset reveals nothing about whether an account has the email.
+func TestPasswordRecoveryRequestDoesNotRevealAccounts(t *testing.T) {
+	s, account := recoveryServer(t)
+	known := recoveryRequest(s, "POST", "/xrpc/com.atproto.server.requestPasswordReset", `{"email":"`+account.Email+`"}`)
+	unknown := recoveryRequest(s, "POST", "/xrpc/com.atproto.server.requestPasswordReset", `{"email":"nobody@test.invalid"}`)
+	if known.Code != 200 || unknown.Code != known.Code || unknown.Body.String() != known.Body.String() {
+		t.Fatalf("known: %d %q, unknown: %d %q", known.Code, known.Body.String(), unknown.Code, unknown.Body.String())
+	}
+	if repo, err := s.getRepoActorByDid(context.Background(), account.Did); err != nil || repo.PasswordResetCode == nil {
+		t.Fatalf("no reset code issued for the real account: %v", err)
+	}
+}
