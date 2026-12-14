@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
@@ -205,7 +206,7 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 		} else if !hasLxm && !isRefresh && scope != "com.atproto.access" && !takendown {
 			return helpers.InvalidTokenError(e)
 		}
-		if takendown && !takendownSessionAllowed(e.Request().URL.Path) {
+		if takendown && !takendownSessionAllowed(e) {
 			return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
 		}
 
@@ -375,8 +376,13 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 // com.atproto.takendown auth scope that cocoon serves. They cover leaving
 // (export the repo and blobs, sign a PLC operation, mint a createAccount
 // token, deactivate), reading preferences, and reporting or appealing.
-func takendownSessionAllowed(path string) bool {
-	switch path {
+//
+// It goes by the route echo matched, not the decoded path, so a
+// percent-encoded name of a local method can't reach the service proxy.
+// Through the proxy, as in the reference's pipethrough, only reports and
+// ozone inbox methods are open.
+func takendownSessionAllowed(e echo.Context) bool {
+	switch e.Path() {
 	case "/xrpc/com.atproto.server.getServiceAuth",
 		"/xrpc/com.atproto.server.deactivateAccount",
 		"/xrpc/com.atproto.identity.requestPlcOperationSignature",
@@ -384,9 +390,21 @@ func takendownSessionAllowed(path string) bool {
 		"/xrpc/com.atproto.sync.getRepo",
 		"/xrpc/com.atproto.sync.getBlob",
 		"/xrpc/com.atproto.sync.listBlobs",
-		"/xrpc/app.bsky.actor.getPreferences",
-		"/xrpc/com.atproto.moderation.createReport":
+		"/xrpc/app.bsky.actor.getPreferences":
 		return true
+	case "/xrpc/*":
+		u := e.Request().URL
+		if u.RawPath != "" {
+			return false // percent-encoded: not a plain method name
+		}
+		method, ok := strings.CutPrefix(u.Path, "/xrpc/")
+		if !ok {
+			return false
+		}
+		if _, err := syntax.ParseNSID(method); err != nil {
+			return false
+		}
+		return method == "com.atproto.moderation.createReport" || strings.HasPrefix(method, "tools.ozone.inbox.")
 	}
-	return strings.HasPrefix(path, "/xrpc/tools.ozone.inbox.")
+	return false
 }

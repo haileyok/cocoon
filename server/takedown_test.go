@@ -12,6 +12,7 @@ import (
 
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/oauth/provider"
 )
 
@@ -293,6 +294,68 @@ func TestUpdateSubjectStatusRequiresApplied(t *testing.T) {
 			`{"subject":{"$type":"com.atproto.admin.defs#repoRef","did":"`+acct.Did+`"},`+body+`}`)
 		if code != 400 {
 			t.Fatalf("%s: %d %s, want 400", body, code, res)
+		}
+	}
+}
+
+// The restricted session is matched on the route echo picked, so an encoded
+// method name can't slip into the service proxy, and through the proxy only
+// reports and ozone inbox methods are open, as in the reference PDS.
+func TestTakendownSessionRouteMatching(t *testing.T) {
+	s, acct, _ := takedownTestServer(t)
+	setTakedown(t, s, acct.Did, true, "")
+	w := signIn(s, acct, true)
+	var sess ComAtprotoServerCreateSessionResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &sess); err != nil || sess.AccessJwt == "" {
+		t.Fatalf("allowTakendown sign-in: %d %s", w.Code, w.Body.String())
+	}
+	// Proxied calls name a DID whose cached document has no such service, so
+	// a call let through fails at the proxy without any network lookup.
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDoc("did:web:elsewhere.test", &identity.DidDoc{Id: "did:web:elsewhere.test"}); err != nil {
+		t.Fatal(err)
+	}
+	s.passport = identity.NewPassport(nil, cache)
+	refused := func(method, target string) bool {
+		r := httptest.NewRequest(method, target, strings.NewReader("{}"))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+sess.AccessJwt)
+		r.Header.Set("atproto-proxy", "did:web:elsewhere.test#svc")
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		var out struct{ Error, Message string }
+		_ = json.Unmarshal(w.Body.Bytes(), &out)
+		return w.Code == 400 && out.Error == "InvalidToken" && out.Message == "Bad token scope"
+	}
+
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/xrpc/com.atproto.identity.requestPlcOperationSignature"},
+		{"POST", "/xrpc/com.atproto.identity.signPlcOperation"},
+		{"POST", "/xrpc/com.atproto.server.deactivateAccount"},
+		{"GET", "/xrpc/com.atproto.sync.getBlob?did=" + acct.Did + "&cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy"},
+		{"GET", "/xrpc/com.atproto.sync.listBlobs?did=" + acct.Did},
+		{"POST", "/xrpc/com.atproto.moderation.createReport"},
+		{"GET", "/xrpc/tools.ozone.inbox.listThreads"},
+	} {
+		if refused(tc.method, tc.path) {
+			t.Errorf("%s %s: refused, want it open to the restricted session", tc.method, tc.path)
+		}
+	}
+	for _, tc := range []struct{ method, path string }{
+		// Encoded names of open local methods fall to the proxy.
+		{"POST", "/xrpc/com.atproto.identity%2EsignPlcOperation"},
+		{"GET", "/xrpc/com.atproto.server%2EgetServiceAuth?aud=did:web:x.test&lxm=com.atproto.server.createAccount"},
+		{"GET", "/xrpc/tools.ozone.inbox%2ElistThreads"},
+		// Other proxied methods.
+		{"GET", "/xrpc/app.bsky.feed.getTimeline"},
+		{"POST", "/xrpc/tools.ozone.moderation.emitEvent"},
+		// Other local methods.
+		{"POST", "/xrpc/com.atproto.identity.submitPlcOperation"},
+		{"POST", "/xrpc/com.atproto.server.activateAccount"},
+		{"GET", "/xrpc/com.atproto.sync.getLatestCommit?did=" + acct.Did},
+	} {
+		if !refused(tc.method, tc.path) {
+			t.Errorf("%s %s: let through, want it refused", tc.method, tc.path)
 		}
 	}
 }
