@@ -18,14 +18,21 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// agentEmailDomain is the placeholder domain for agent account emails. An
-// account whose email is under it is an agent account (isAgentRepo).
+// agentEmailDomain is the placeholder domain for agent account emails. It is
+// reserved for them: no other account may use an address under it.
 const agentEmailDomain = "agents.invalid"
 
 // isAgentRepo reports whether an account was created as an agent's: it may
-// not change its own identity, or create agents itself.
+// not change its own identity or email, or create agents itself. It reads the
+// Agent column, which only account creation writes; the email used to be the
+// marker, but the account could change that.
 func isAgentRepo(r *models.Repo) bool {
-	return r != nil && strings.HasSuffix(strings.ToLower(r.Email), "@"+agentEmailDomain)
+	return r != nil && r.Agent
+}
+
+// isAgentEmail reports whether email is under the domain reserved for agents.
+func isAgentEmail(email string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(email)), "@"+agentEmailDomain)
 }
 
 // CreateAgentArgs describes an agent account to create.
@@ -39,6 +46,8 @@ type CreateAgentArgs struct {
 	// AlsoKnownAs are extra https URIs for the genesis operation, after the
 	// handle, such as https://ident.link/agent-of/<principal DID>.
 	AlsoKnownAs []string
+	// Principal is the DID of the account creating the agent, if any.
+	Principal string
 }
 
 // CreateAgentResult reports the created agent account.
@@ -121,6 +130,10 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 		Password:              string(hashed),
 		SigningKey:            k.Bytes(),
 		KemKey:                kemKey.Bytes(),
+		Agent:                 true,
+	}
+	if args.Principal != "" {
+		urepo.AgentPrincipal = &args.Principal
 	}
 	actor := models.Actor{Did: did, Handle: handle}
 	if err := s.db.Create(ctx, &urepo, nil).Error; err != nil {

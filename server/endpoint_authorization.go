@@ -40,6 +40,13 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 			return e.JSON(403, map[string]string{"error": "Forbidden", "message": "agent accounts can't change their identity"})
 		}
 	}
+	// Nor its email: an agent has a placeholder address and signs in with
+	// OAuth, and a real mailbox would open password reset to it.
+	if nsid == "com.atproto.server.requestEmailUpdate" || nsid == "com.atproto.server.updateEmail" {
+		if ra, ok := e.Get("repo").(*models.RepoActor); ok && isAgentRepo(&ra.Repo) {
+			return e.JSON(403, map[string]string{"error": "Forbidden", "message": "agent accounts can't change their email"})
+		}
+	}
 	required := ""
 	switch nsid {
 	case "com.atproto.server.requestEmailUpdate", "com.atproto.server.updateEmail",

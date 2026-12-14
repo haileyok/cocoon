@@ -50,6 +50,12 @@ type Repo struct {
 	// until which further attempts are refused once too many have failed.
 	TwoFactorFailedAttempts int `gorm:"not null;default:0"`
 	TwoFactorLockedUntil    *time.Time
+	// Agent marks an account created as an automated agent's. It is set when
+	// the account is created and nothing the account can do changes it.
+	Agent bool `gorm:"not null;default:false"`
+	// AgentPrincipal is the DID of the account that created the agent, when
+	// it was created through createAgent; nil for agents created otherwise.
+	AgentPrincipal *string
 }
 
 type TwoFactorCredentialType string
