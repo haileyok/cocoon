@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/api/atproto"
+	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -106,10 +107,11 @@ func TestApplyWritesEmitsPrevData(t *testing.T) {
 	// capture the expected prevData before the write: the previous commit's
 	// MST root. (The previous commit block itself is deleted once superseded,
 	// matching the reference PDS, so it cannot be read back afterwards.)
-	wantPrev, err := readCommitData(ctx, s.getBlockstore(acct.Did), root)
+	previous, err := readRepoCommit(ctx, s.getBlockstore(acct.Did), root)
 	if err != nil {
-		t.Fatalf("readCommitData: %v", err)
+		t.Fatalf("readRepoCommit: %v", err)
 	}
+	wantPrev := previous.Data
 
 	rec := MarshalableMap{
 		"$type":     "app.bsky.feed.post",
@@ -137,6 +139,98 @@ func TestApplyWritesEmitsPrevData(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for #commit event")
+	}
+}
+
+func TestCommitSinceUsesPreviousCommit(t *testing.T) {
+	for _, state := range []string{"normal", "malformed-database", "empty-database", "stale-database", "malformed-commit"} {
+		t.Run(state, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			s.evtman = s.newTestEvtman(t)
+			s.repoman = NewRepoMan(s)
+			root, rev := s.seedGenesisRepo(t, account.Did, account.SigningKey)
+			bs := s.getBlockstore(account.Did)
+			block, err := bs.Get(t.Context(), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var previous atp.Commit
+			if err := previous.UnmarshalCBOR(bytes.NewReader(block.RawData())); err != nil {
+				t.Fatal(err)
+			}
+			wantSince := previous.Rev
+			switch state {
+			case "malformed-database":
+				rev = badRev
+			case "empty-database":
+				rev = ""
+			case "stale-database":
+				rev = syntax.NewTID(1, 0).String()
+			case "malformed-commit":
+				previous.Rev = badRev
+				key, err := atcrypto.ParsePrivateBytesK256(account.SigningKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := previous.Sign(key); err != nil {
+					t.Fatal(err)
+				}
+				data := MarshalableMap(previous.AsData())
+				root, err = putRecordBlock(t.Context(), bs, &data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rev, wantSince = badRev, ""
+			}
+			if err := s.UpdateRepo(t.Context(), account.Did, root, rev); err != nil {
+				t.Fatal(err)
+			}
+			session, err := s.createSession(t.Context(), &mustRepoActor(t, s, account.Did).Repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, cursor := seedEvents(t, s, 1)
+			for _, text := range []string{"recovered", "next edit"} {
+				w := httptest.NewRecorder()
+				s.echo.ServeHTTP(w, repoSwapRequest(t, account.Did, session.AccessToken, "putRecord", map[string]any{
+					"collection": "app.bsky.feed.post", "rkey": "one", "record": postRecord(text),
+				}))
+				if w.Code != http.StatusOK {
+					t.Fatalf("write: %d %s", w.Code, w.Body.String())
+				}
+			}
+			// Replay the persisted events over the public WebSocket endpoint.
+			conn := dialSubscribeRepos(t, startSubscribeReposServer(t, s), &cursor)
+			defer conn.Close()
+			for range 2 {
+				frame := readWSFrame(t, conn)
+				if frame.header.MsgType != "#commit" {
+					t.Fatalf("expected commit, got %q", frame.header.MsgType)
+				}
+				var event atproto.SyncSubscribeRepos_Commit
+				if err := event.UnmarshalCBOR(bytes.NewReader(frame.body)); err != nil {
+					t.Fatal(err)
+				}
+				if (wantSince == "" && event.Since != nil) || (wantSince != "" && (event.Since == nil || *event.Since != wantSince)) {
+					got := "<null>"
+					if event.Since != nil {
+						got = *event.Since
+					}
+					t.Fatalf("since = %q, want previous commit revision %q (empty means null)", got, wantSince)
+				}
+				if event.PrevData == nil || cid.Cid(*event.PrevData) != previous.Data {
+					t.Fatal("previous tree root changed")
+				}
+				if _, err := atp.VerifyCommitMessage(t.Context(), &event); err != nil {
+					t.Fatalf("Indigo commit verification: %v", err)
+				}
+				commit, _, err := atp.LoadCommitFromCAR(t.Context(), bytes.NewReader(event.Blocks))
+				if err != nil {
+					t.Fatal(err)
+				}
+				previous, wantSince = *commit, event.Rev
+			}
+		})
 	}
 }
 
