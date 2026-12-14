@@ -264,6 +264,15 @@ func (s *Server) lookupSigninRepo(ctx context.Context, username string) (*models
 // finishSignin adds the account to the browser session and sends the user on.
 func (s *Server) finishSignin(e echo.Context, sess *sessions.Session, repo *models.RepoActor, returnQuery string) error {
 	clearPendingSignin(sess)
+	// A taken-down account can't sign in to the browser (and so can't
+	// authorize OAuth apps), as in the reference PDS's OAuth store.
+	if repo.Repo.TakenDown() {
+		sess.AddFlash("This account has been taken down.", "error")
+		if err := sess.Save(e.Request(), e.Response()); err != nil {
+			return err
+		}
+		return e.Redirect(303, signinPath(returnQuery))
+	}
 	s.applyAccountSessionOptions(sess, int(AccountSessionMaxAge.Seconds()))
 	setActiveSessionDid(sess, repo.Repo.Did)
 	sess.Values["version:"+repo.Repo.Did] = repo.SessionVersion

@@ -30,7 +30,7 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 	logger := s.logger.With("name", "handleServerGetServiceAuth")
 
 	var req ServerGetServiceAuthRequest
-	if err := e.Bind(&req); err != nil {
+	if err := bindQuery(e, &req); err != nil {
 		logger.Error("could not bind service auth request", "error", err)
 		return helpers.ServerError(e, nil)
 	}
@@ -39,7 +39,12 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	if !s.hasRPCScope(e, req.Aud, req.Lxm) {
+	if e.Get("credentialKind") == credentialLegacyTakendown {
+		// A taken-down account may only ask for what it needs to migrate away.
+		if req.Lxm != "com.atproto.server.createAccount" {
+			return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
+		}
+	} else if !s.hasRPCScope(e, req.Aud, req.Lxm) {
 		lxm := req.Lxm
 		if lxm == "" {
 			lxm = "*"

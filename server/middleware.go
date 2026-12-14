@@ -195,10 +195,18 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 
 		scope, _ := claims["scope"].(string)
 
+		// A taken-down account signed in with allowTakendown holds a restricted
+		// session that can only ask for a createAccount service token, so it can
+		// still migrate away. Endpoint policy is permissive by default, so the
+		// restriction is enforced here, by path, rather than per route.
+		takendown := !hasLxm && !isRefresh && scope == takendownScope
 		if isRefresh && (hasLxm || scope != "com.atproto.refresh") {
 			return helpers.InvalidTokenError(e)
-		} else if !hasLxm && !isRefresh && scope != "com.atproto.access" {
+		} else if !hasLxm && !isRefresh && scope != "com.atproto.access" && !takendown {
 			return helpers.InvalidTokenError(e)
+		}
+		if takendown && e.Request().URL.Path != "/xrpc/com.atproto.server.getServiceAuth" {
+			return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
 		}
 
 		table := "tokens"
@@ -257,6 +265,8 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			kind = credentialLegacyRefresh
 		} else if hasLxm {
 			kind = credentialService
+		} else if takendown {
+			kind = credentialLegacyTakendown
 		}
 		e.Set("credentialKind", kind)
 

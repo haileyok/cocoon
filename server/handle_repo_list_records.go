@@ -50,7 +50,7 @@ func (s *Server) handleListRecords(e echo.Context) error {
 	logger := s.logger.With("name", "handleListRecords")
 
 	var req ComAtprotoRepoListRecordsRequest
-	if err := e.Bind(&req); err != nil {
+	if err := bindQuery(e, &req); err != nil {
 		logger.Error("could not bind list records request", "error", err)
 		return helpers.ServerError(e, nil)
 	}
