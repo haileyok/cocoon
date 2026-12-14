@@ -23,6 +23,7 @@ import (
 )
 
 func TestBackupRestore(t *testing.T) {
+	isolateAWSEnv(t)
 	t.Chdir(t.TempDir())
 	s := newTestServer(t)
 	account := s.createTestAccount(t, "restore.pds.test")
@@ -80,6 +81,7 @@ type backupTransport func(*http.Request) (*http.Response, error)
 func (f backupTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestBackupRoutineSlowUpload(t *testing.T) {
+	isolateAWSEnv(t)
 	t.Chdir(t.TempDir())
 	s := newTestServer(t)
 	s.s3Config = &S3Config{BackupsEnabled: true, Endpoint: "http://localhost:1", Bucket: "bucket", Region: "test", AccessKey: "test", SecretKey: "test"}

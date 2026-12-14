@@ -135,12 +135,15 @@ type Server struct {
 	clientDisplays    cache.Cache[string, clientDisplay]
 	clientDisplayOnce sync.Once
 
-	dbName        string
-	dbType        string
-	s3Config      *S3Config
-	s3DeleteOnce  sync.Once
-	s3DeleteSlots chan struct{}
-	s3Pending     s3PendingDeletes
+	dbName         string
+	dbType         string
+	s3Config       *S3Config
+	s3ClientMu     sync.Mutex
+	s3CachedClient *s3.Client
+	s3CachedConfig S3Config
+	s3DeleteOnce   sync.Once
+	s3DeleteSlots  chan struct{}
+	s3Pending      s3PendingDeletes
 }
 
 type Args struct {

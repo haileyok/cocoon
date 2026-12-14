@@ -2,6 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -24,16 +28,25 @@ import (
 	"gorm.io/gorm"
 )
 
-// s3Client builds an S3 client from standard AWS environment/profile config
-// overlaid with the server's explicit S3 settings.
+// s3Client returns a cached S3 client built from standard AWS environment and
+// profile config overlaid with the server's explicit S3 settings. Reusing one
+// client avoids re-reading AWS config/CA bundles and leaking HTTP transports
+// across requests.
 func (s *Server) s3Client(ctx context.Context) (*s3.Client, error) {
+	want := *s.s3Config
+	s.s3ClientMu.Lock()
+	defer s.s3ClientMu.Unlock()
+	if s.s3CachedClient != nil && s.s3CachedConfig == want {
+		return s.s3CachedClient, nil
+	}
+
 	loadOpts := []func(*awsconfig.LoadOptions) error{
-		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(s.s3Config.AccessKey, s.s3Config.SecretKey, "")),
+		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(want.AccessKey, want.SecretKey, "")),
 		awsconfig.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
 		awsconfig.WithResponseChecksumValidation(aws.ResponseChecksumValidationWhenRequired),
 	}
-	if s.s3Config.Region != "" {
-		loadOpts = append(loadOpts, awsconfig.WithRegion(s.s3Config.Region))
+	if want.Region != "" {
+		loadOpts = append(loadOpts, awsconfig.WithRegion(want.Region))
 	}
 	cfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
@@ -46,30 +59,79 @@ func (s *Server) s3Client(ctx context.Context) (*s3.Client, error) {
 		// Match SDK v1's default budget (1 initial attempt + 3 retries).
 		cfg.RetryMaxAttempts = 4
 	}
-	return s3.NewFromConfig(cfg, func(o *s3.Options) {
-		if s.s3Config.Endpoint != "" {
-			endpoint := s.s3Config.Endpoint
+	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		if want.Endpoint != "" {
+			endpoint := want.Endpoint
 			if !strings.Contains(endpoint, "://") {
 				endpoint = "https://" + endpoint
 			}
 			o.BaseEndpoint = aws.String(endpoint)
 			o.UsePathStyle = true
 		}
-	}), nil
+	})
+	s.s3CachedClient = client
+	s.s3CachedConfig = want
+	return client, nil
 }
 
-// s3DeleteOptions adds Content-MD5 for S3-compatible providers that require it
-// on DeleteObjects alongside SDK v2's CRC32 checksum.
+// s3DeleteOptions replaces SDK v2's default CRC32 checksum on DeleteObjects
+// with Content-MD5, matching SDK v1 so S3-compatible providers that require
+// Content-MD5 or reject x-amz-checksum-crc32 accept batch deletes.
 func s3DeleteOptions(o *s3.Options) {
-	o.APIOptions = append(o.APIOptions, smithyhttp.AddContentChecksumMiddleware)
+	o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
+		stack.Initialize.Remove("AWSChecksum:SetupInputContext")
+		stack.Build.Remove("AWSChecksum:RequestMetricsTracking")
+		stack.Finalize.Remove("AWSChecksum:ComputeInputPayloadChecksum")
+		stack.Finalize.Remove("addInputChecksumTrailer")
+		return smithyhttp.AddContentChecksumMiddleware(stack)
+	})
 }
 
-// s3PutObjectOptions restores SDK v1's Content-MD5 and signed SHA-256 payload
-// hashing over both HTTP and HTTPS without aws-chunked encoding or CRC32 headers.
+// s3BodyHashMiddleware computes Content-MD5 and the SigV4 SHA-256 payload hash
+// in a single pass over a seekable PutObject stream before retries, matching
+// SDK v1's computeBodyHashes.
+type s3BodyHashMiddleware struct{}
+
+func (*s3BodyHashMiddleware) ID() string { return "CocoonS3BodyHash" }
+
+func (*s3BodyHashMiddleware) HandleBuild(
+	ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler,
+) (middleware.BuildOutput, middleware.Metadata, error) {
+	req, ok := in.Request.(*smithyhttp.Request)
+	if !ok {
+		return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("unknown request type %T", in.Request)
+	}
+	if stream := req.GetStream(); stream != nil {
+		if !req.IsStreamSeekable() {
+			return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("unseekable stream is not supported for computing body hashes")
+		}
+		md5Sum := md5.New()
+		shaSum := sha256.New()
+		if _, err := io.Copy(io.MultiWriter(md5Sum, shaSum), stream); err != nil {
+			return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("computing body hashes: %w", err)
+		}
+		if err := req.RewindStream(); err != nil {
+			return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("rewinding stream after computing body hashes: %w", err)
+		}
+		if req.Header.Get("Content-Md5") == "" {
+			req.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(md5Sum.Sum(nil)))
+		}
+		if v4.GetPayloadHash(ctx) == "" {
+			ctx = v4.SetPayloadHash(ctx, hex.EncodeToString(shaSum.Sum(nil)))
+		}
+	}
+	return next.HandleBuild(ctx, in)
+}
+
+// s3PutObjectOptions restores SDK v1's single-pass Content-MD5 and signed
+// SHA-256 payload hashing over both HTTP and HTTPS without aws-chunked
+// encoding or optional CRC32 headers.
 func s3PutObjectOptions(o *s3.Options) {
 	o.APIOptions = append(o.APIOptions,
-		smithyhttp.AddContentChecksumMiddleware,
 		func(stack *middleware.Stack) error {
+			if err := stack.Build.Add(&s3BodyHashMiddleware{}, middleware.Before); err != nil {
+				return err
+			}
 			m := &v4.ComputePayloadSHA256{}
 			_, err := stack.Finalize.Swap(m.ID(), m)
 			return err
