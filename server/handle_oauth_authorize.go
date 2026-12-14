@@ -69,6 +69,15 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 			return helpers.InputError(e, to.StringPtr("no request uri and invalid parameters"))
 		}
 
+		// As for PAR: atproto OAuth requires S256. With plain, the challenge
+		// is the verifier, so anyone who sees the request can redeem the code.
+		if parRequest.CodeChallengeMethod != "S256" {
+			return e.JSON(400, map[string]string{
+				"error":             "invalid_request",
+				"error_description": "code_challenge_method must be S256",
+			})
+		}
+
 		client, clientAuth, err := s.oauthProvider.AuthenticateClient(ctx, parRequest.AuthenticateClientRequestBase, nil, &provider.AuthenticateClientOptions{
 			AllowMissingDpopProof: true,
 		})

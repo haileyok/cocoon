@@ -513,15 +513,12 @@ func (s *Server) spaceTypeResolver() scopes.SpaceTypeResolver {
 	return r
 }
 
-// verifyPKCE checks a PKCE code_verifier against the stored code_challenge for
-// the given method, comparing values (not pointers). Returns a non-nil error
-// describing the failure, or nil when the verifier satisfies the challenge.
+// verifyPKCE checks a PKCE code_verifier against the stored code_challenge.
+// Only S256 is supported, as atproto OAuth requires: a "plain" challenge is
+// the verifier itself. Returns a non-nil error describing the failure, or nil
+// when the verifier satisfies the challenge.
 func verifyPKCE(challenge, method, verifier string) error {
 	switch method {
-	case "", "plain":
-		if challenge != verifier {
-			return errors.New("invalid code_verifier")
-		}
 	case "S256":
 		expected, err := base64.RawURLEncoding.DecodeString(challenge)
 		if err != nil {
