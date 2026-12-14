@@ -804,6 +804,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return errors.Join(append(errs, ctx.Err())...)
 	}
+	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
+		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
+	}
 	if err := migrateSpaceTables(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("space table migration failed; spaces will not work: %w", err))
 	}

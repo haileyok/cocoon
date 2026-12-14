@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"strings"
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
@@ -28,9 +29,13 @@ func (s *Server) accountExists(ctx context.Context, did string) (bool, error) {
 	return n > 0, nil
 }
 
+// normalizeEmail is the form an email is stored and looked up in. Emails are
+// case-insensitive, as in the reference PDS, which lowercases them likewise.
+func normalizeEmail(email string) string { return strings.ToLower(email) }
+
 func (s *Server) getRepoByEmail(ctx context.Context, email string) (*models.Repo, error) {
 	var repo models.Repo
-	if err := s.db.First(ctx, &repo, models.Repo{Email: email}).Error; err != nil {
+	if err := s.db.First(ctx, &repo, models.Repo{Email: normalizeEmail(email)}).Error; err != nil {
 		return nil, err
 	}
 	if repo.Did == "" {
@@ -41,7 +46,7 @@ func (s *Server) getRepoByEmail(ctx context.Context, email string) (*models.Repo
 
 func (s *Server) getRepoActorByEmail(ctx context.Context, email string) (*models.RepoActor, error) {
 	var repo models.RepoActor
-	if err := s.db.Raw(ctx, "SELECT r.*, a.* FROM repos r LEFT JOIN actors a ON r.did = a.did WHERE r.email= ?", nil, email).Scan(&repo).Error; err != nil {
+	if err := s.db.Raw(ctx, "SELECT r.*, a.* FROM repos r LEFT JOIN actors a ON r.did = a.did WHERE r.email = ?", nil, normalizeEmail(email)).Scan(&repo).Error; err != nil {
 		return nil, err
 	}
 	if repo.Repo.Did == "" {
