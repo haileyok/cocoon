@@ -107,6 +107,9 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			if isProtectedMethod(method) {
 				return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token method"})
 			}
+			if !serviceTokenMethods[method] {
+				return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token method"})
+			}
 
 			if aud, _ := claims["aud"].(string); aud != s.config.Did {
 				logger.Error("service auth aud incorrect", "aud", aud, "expected", s.config.Did)

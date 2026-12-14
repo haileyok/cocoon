@@ -24,7 +24,7 @@ func (s *Server) repoWriteAuthorization(e echo.Context) func(string, string) err
 // An omitted method requests an unrestricted token and requires lxm=*.
 func (s *Server) hasRPCScope(e echo.Context, aud, lxm string) bool {
 	kind := e.Get("credentialKind")
-	if kind == credentialLegacyAccess || kind == credentialService {
+	if kind == credentialLegacyAccess {
 		return true
 	}
 	if kind != credentialOAuth {
@@ -76,7 +76,7 @@ func actionForOpType(t OpType) string {
 // hasRepoScope checks write permission for a collection and action.
 func (s *Server) hasRepoScope(e echo.Context, collection, action string) bool {
 	kind := e.Get("credentialKind")
-	if kind == credentialLegacyAccess || kind == credentialService {
+	if kind == credentialLegacyAccess {
 		return true
 	}
 	if kind != credentialOAuth {
