@@ -270,8 +270,9 @@ COCOON_S3_SECRET_KEY="your-secret-key"
 - `COCOON_S3_BLOBSTORE_ENABLED=true`: Blobs stored in S3 bucket under `blobs/{did}/{cid}`
 
 **Blob downloads:** Leave `COCOON_S3_CDN_URL` unset to serve files through
-Cocoon. This keeps Cocoon's access checks in place, but [unattached uploads](docs/spaces.md#where-cocoon-differs-from-the-reference)
-are still available through public sync to anyone who knows the DID and CID.
+Cocoon. This keeps Cocoon's access checks in place. Some versions of Cocoon
+serve unattached uploads through public sync to anyone who knows the DID and
+CID. See the [Spaces documentation](docs/spaces.md) for your version.
 
 If you set `COCOON_S3_CDN_URL`, `com.atproto.sync.getBlob` returns a 302
 redirect to `{CDN_URL}/blobs/{did}/{cid}` for S3 blobs. Cocoon sets no expiry
