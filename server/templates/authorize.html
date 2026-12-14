@@ -50,7 +50,9 @@
               <div class="menu-sep"></div>
               {{ end }}
               <a class="menu-item" href="{{ .SigninURL }}">+ Sign in to another account</a>
-              <a class="menu-item" href="{{ .SignoutURL }}">Sign out of {{ .Handle }}</a>
+              <form action="{{ .SignoutURL }}" method="post">
+                <button class="menu-item" type="submit">Sign out of {{ .Handle }}</button>
+              </form>
             </div>
           </details>
           {{ end }}

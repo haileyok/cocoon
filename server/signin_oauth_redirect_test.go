@@ -239,7 +239,7 @@ func TestSignoutKeepsOAuthContinuation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, acct, cookie := manageServer(t)
-			w := browserDo(s, cookie, "GET", "/account/signout?"+tc.query, nil)
+			w := sameOriginPost(s, cookie, "/account/signout?"+tc.query, url.Values{})
 			wantSignin := "/account/signin"
 			if tc.wantQuery != "" {
 				wantSignin += "?" + tc.wantQuery
@@ -357,11 +357,11 @@ func TestAuthorizeAccountActionsKeepOAuthRequest(t *testing.T) {
 
 	// Sign out only the active account, preserving the same request through
 	// the sign-in page and a subsequent password sign-in.
-	signout := authorizeAccountLink(t, body, "/account/signout")
+	signout := authorizeAccountForm(t, body, "/account/signout")
 	if signout != "/account/signout?"+query {
-		t.Fatalf("signout link lost OAuth query: %s", signout)
+		t.Fatalf("signout form lost OAuth query: %s", signout)
 	}
-	w = browserDo(s, cookie, "GET", signout, nil)
+	w = sameOriginPost(s, cookie, signout, url.Values{})
 	assertRedirect(w, signin)
 	body = getPage(w.Header().Get("Location"))
 	if strings.Contains(body, acct.Did) || !strings.Contains(body, other.Did) {

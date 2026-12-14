@@ -34,7 +34,9 @@
           {{ end }}
           <div class="menu-sep"></div>
           <a class="menu-item" href="/account/signin?add=1">+ Add another account</a>
-          <a class="menu-item" href="/account/signout">Sign out of {{ .Repo.Handle }}</a>
+          <form action="/account/signout" method="post">
+            <button class="menu-item" type="submit">Sign out of {{ .Repo.Handle }}</button>
+          </form>
         </div>
       </details>
     </header>

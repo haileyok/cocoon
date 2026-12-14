@@ -55,6 +55,21 @@ func authorizeAccountLink(t *testing.T, body, path string) string {
 	return ""
 }
 
+// authorizeAccountForm returns the action of the page's local form posting
+// to path.
+func authorizeAccountForm(t *testing.T, body, path string) string {
+	t.Helper()
+	for _, m := range regexp.MustCompile(`<form action="([^"]*)" method="post"`).FindAllStringSubmatch(body, -1) {
+		action := html.UnescapeString(m[1])
+		u, err := url.Parse(action)
+		if err == nil && u.Path == path && u.Scheme == "" && u.Host == "" {
+			return action
+		}
+	}
+	t.Fatalf("missing local form posting to %s", path)
+	return ""
+}
+
 func TestAuthorizeAccountLinksPreserveQuery(t *testing.T) {
 	for _, state := range []string{"ordinary-state", `"><script>alert(1)</script>&request_uri=evil#fragment + % ' javascript:alert(2)`} {
 		t.Run(state, func(t *testing.T) {
@@ -76,10 +91,11 @@ func TestAuthorizeAccountLinksPreserveQuery(t *testing.T) {
 				},
 				"ActiveDid": "did:plc:alice", "HasLoginHint": false,
 			})
-			for _, path := range []string{"/account/signin", "/account/signout"} {
-				if got, want := authorizeAccountLink(t, out, path), path+"?"+query; got != want {
-					t.Errorf("account link = %q, want %q", got, want)
-				}
+			if got, want := authorizeAccountLink(t, out, "/account/signin"), "/account/signin?"+query; got != want {
+				t.Errorf("sign-in link = %q, want %q", got, want)
+			}
+			if got, want := authorizeAccountForm(t, out, "/account/signout"), "/account/signout?"+query; got != want {
+				t.Errorf("sign-out form = %q, want %q", got, want)
 			}
 			m := queryParamsField.FindStringSubmatch(out)
 			if m == nil || html.UnescapeString(m[1]) != query {

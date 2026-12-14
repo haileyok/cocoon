@@ -704,7 +704,7 @@ func (s *Server) addRoutes() {
 	s.echo.POST("/account/signin", s.handleAccountSigninPost)
 	s.echo.GET("/account/signin/verify", s.handleAccountSigninVerifyGet)
 	s.echo.POST("/account/signin/verify", s.handleAccountSigninVerifyPost)
-	s.echo.GET("/account/signout", s.handleAccountSignout)
+	s.echo.POST("/account/signout", s.handleAccountSignout)
 	s.echo.GET("/account/2fa", s.handleAccountTwoFactor)
 	s.echo.GET("/account/2fa/totp", s.handleAccountTwoFactorTOTPGet)
 	s.echo.POST("/account/2fa/totp", s.handleAccountTwoFactorTOTPPost)
