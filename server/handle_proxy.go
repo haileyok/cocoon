@@ -56,6 +56,10 @@ func (s *Server) handleProxy(e echo.Context) error {
 	if !ok {
 		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "invalid xrpc method"})
 	}
+	// Account management is never proxied, whoever is asking.
+	if isProtectedMethod(method) {
+		return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token method"})
+	}
 	pts := []string{"", "xrpc", method}
 
 	endpoint, svcDid, audience, err := s.getAtprotoProxyEndpointFromRequest(e)

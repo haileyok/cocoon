@@ -63,6 +63,9 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 		if _, err := syntax.ParseNSID(req.Lxm); err != nil {
 			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "lxm must be a valid NSID"})
 		}
+		if isProtectedMethod(req.Lxm) {
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "cannot request a service auth token for the following protected method: " + req.Lxm})
+		}
 	}
 
 	if req.Lxm == "com.atproto.server.getServiceAuth" {

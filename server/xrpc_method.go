@@ -26,6 +26,39 @@ func xrpcMethod(e echo.Context) (string, bool) {
 	return method, true
 }
 
+// protectedMethods are account-management methods that must be called directly
+// with a session: never with a service token, never minted into one, and never
+// proxied. Copied from the reference PDS (pipethrough.ts PROTECTED_METHODS),
+// which matches them case-insensitively.
+var protectedMethods = func() map[string]bool {
+	m := map[string]bool{}
+	for _, lxm := range []string{
+		"com.atproto.admin.sendEmail",
+		"com.atproto.identity.requestPlcOperationSignature",
+		"com.atproto.identity.signPlcOperation",
+		"com.atproto.identity.updateHandle",
+		"com.atproto.server.activateAccount",
+		"com.atproto.server.confirmEmail",
+		"com.atproto.server.createAppPassword",
+		"com.atproto.server.deactivateAccount",
+		"com.atproto.server.getAccountInviteCodes",
+		"com.atproto.server.getSession",
+		"com.atproto.server.listAppPasswords",
+		"com.atproto.server.requestAccountDelete",
+		"com.atproto.server.requestEmailConfirmation",
+		"com.atproto.server.requestEmailUpdate",
+		"com.atproto.server.revokeAppPassword",
+		"com.atproto.server.updateEmail",
+	} {
+		m[strings.ToLower(lxm)] = true
+	}
+	return m
+}()
+
+func isProtectedMethod(lxm string) bool {
+	return protectedMethods[strings.ToLower(lxm)]
+}
+
 // isChatMethod matches the chat.bsky namespace case-insensitively, as the
 // reference PDS does, so a case-mutated name can't slip past transition:generic.
 func isChatMethod(lxm string) bool {
