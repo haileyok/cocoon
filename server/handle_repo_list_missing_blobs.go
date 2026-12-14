@@ -111,7 +111,7 @@ func getBlobsFromRecord(data []byte) []atdata.Blob {
 		return nil
 	}
 
-	decoded, err := atdata.UnmarshalCBOR(data)
+	decoded, err := unmarshalRecordCBOR(data)
 	if err != nil {
 		return nil
 	}

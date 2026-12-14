@@ -839,7 +839,7 @@ func getBlobCidsFromCbor(cbor []byte) ([]cid.Cid, error) {
 		return nil, nil
 	}
 
-	decoded, err := atdata.UnmarshalCBOR(cbor)
+	decoded, err := unmarshalRecordCBOR(cbor)
 	if err != nil {
 		return nil, fmt.Errorf("error unmarshaling cbor: %w", err)
 	}
