@@ -52,6 +52,7 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 const (
@@ -1007,6 +1008,21 @@ func (s *Server) requestCrawl(ctx context.Context) error {
 	return nil
 }
 
+// Keep the snapshot seekable for S3 retries. A slow backup can span multiple
+// hourly ticks as long as the SDK keeps reading it.
+type backupBody struct {
+	io.ReadSeeker
+	idle *time.Timer
+}
+
+func (b *backupBody) Read(p []byte) (int, error) {
+	n, err := b.ReadSeeker.Read(p)
+	if n > 0 {
+		b.idle.Reset(time.Hour)
+	}
+	return n, err
+}
+
 func (s *Server) doBackup(ctx context.Context) {
 	logger := s.logger.With("name", "doBackup")
 
@@ -1014,28 +1030,14 @@ func (s *Server) doBackup(ctx context.Context) {
 		return
 	}
 
-	// A stalled upload must not block all future hourly backups.
-	ctx, cancel := context.WithTimeout(ctx, time.Hour)
-	defer cancel()
 	start := time.Now()
-	logFailure := func(msg string, err error) {
-		switch ctx.Err() {
-		case context.Canceled:
-			logger.Info("backup cancelled")
-		case context.DeadlineExceeded:
-			logger.Error("backup timed out", "duration", time.Since(start).Seconds())
-		default:
-			logger.Error(msg, "err", err)
-		}
-	}
-
 	logger.Info("beginning backup to s3...")
 
 	// VACUUM INTO accepts an empty file. Keep the private, seekable handle
 	// for S3 signing and retries instead of loading the database into memory.
 	file, err := os.CreateTemp("", "cocoon-backup-*.db")
 	if err != nil {
-		logFailure("error creating tmp backup file", err)
+		logger.Error("error creating tmp backup file", "err", err)
 		return
 	}
 	defer func() {
@@ -1043,10 +1045,21 @@ func (s *Server) doBackup(ctx context.Context) {
 			logger.Error("error removing temporary backup", "err", err)
 		}
 	}()
-	defer file.Close()
+	closeFile := sync.OnceFunc(func() {
+		if err := file.Close(); err != nil {
+			logger.Error("error closing temporary backup", "err", err)
+		}
+	})
+	defer closeFile()
 
-	if err := s.db.Exec(ctx, "VACUUM INTO ?", nil, file.Name()).Error; err != nil || ctx.Err() != nil {
-		logFailure("error creating SQLite snapshot", err)
+	// Report snapshot errors here so GORM doesn't log shutdown as a SQL error.
+	snapshot := s.db.Client().Session(&gorm.Session{Context: ctx, Logger: gormlogger.Discard})
+	if err := snapshot.Exec("VACUUM INTO ?", file.Name()).Error; err != nil && !errors.Is(err, ctx.Err()) {
+		logger.Error("error creating SQLite snapshot", "err", err)
+		return
+	}
+	if ctx.Err() != nil {
+		logger.Info("backup cancelled")
 		return
 	}
 
@@ -1057,19 +1070,30 @@ func (s *Server) doBackup(ctx context.Context) {
 
 	svc, err := s.s3Client()
 	if err != nil {
-		logFailure("error creating s3 session", err)
+		logger.Error("error creating s3 session", "err", err)
 		return
 	}
 
+	uploadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(time.Hour, cancel)
+	defer idle.Stop()
 	// The SDK also reads the whole file to hash it before sending the request.
-	stopClose := context.AfterFunc(ctx, func() { file.Close() })
+	stopClose := context.AfterFunc(uploadCtx, closeFile)
 	defer stopClose()
-	if _, err := svc.PutObjectWithContext(ctx, &s3.PutObjectInput{
+	if _, err := svc.PutObjectWithContext(uploadCtx, &s3.PutObjectInput{
 		Bucket: aws.String(s.s3Config.Bucket),
 		Key:    aws.String(key),
-		Body:   file,
+		Body:   &backupBody{ReadSeeker: file, idle: idle},
 	}); err != nil {
-		logFailure("error uploading file to s3", err)
+		switch {
+		case ctx.Err() != nil:
+			logger.Info("backup cancelled")
+		case uploadCtx.Err() != nil:
+			logger.Error("backup upload stalled for an hour")
+		default:
+			logger.Error("error uploading file to s3", "err", err)
+		}
 		return
 	}
 

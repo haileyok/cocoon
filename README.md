@@ -272,11 +272,13 @@ COCOON_S3_SECRET_KEY="your-secret-key"
 
 Hourly SQLite backups stream from a private temporary file. Leave enough space
 in the system temporary directory for one database snapshot. Cocoon runs one
-backup at a time and cancels it after an hour or when shutdown starts. Shutdown
-waits for SQLite to finish any pending disk sync and for Cocoon to remove the
-temporary file. If you run Cocoon in a container, allow enough time for that
-cleanup before forcing it to stop. Only a successful upload updates the last
-backup time.
+backup at a time. Slow uploads can run longer than an hour. Cocoon cancels an
+upload if it makes no progress for an hour. Only a successful upload updates
+the last backup time.
+
+On shutdown, Cocoon cancels the backup and waits for SQLite to finish any
+pending disk sync before removing the temporary file. If you run Cocoon in a
+container, allow enough time for that cleanup before forcing it to stop.
 
 **Blob Storage Options:**
 - `COCOON_S3_BLOBSTORE_ENABLED=false` (default): Blobs stored in the database

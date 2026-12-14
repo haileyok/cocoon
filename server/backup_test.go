@@ -6,16 +6,20 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func TestBackupRestore(t *testing.T) {
@@ -71,10 +75,108 @@ func TestBackupRestore(t *testing.T) {
 	}
 }
 
+type backupTransport func(*http.Request) (*http.Response, error)
+
+func (f backupTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestBackupRoutineSlowUpload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	s := newTestServer(t)
+	s.s3Config = &S3Config{BackupsEnabled: true, Endpoint: "http://localhost:1", Bucket: "bucket", Region: "test", AccessKey: "test", SecretKey: "test"}
+	previous := http.DefaultTransport
+	defer func() { http.DefaultTransport = previous }()
+	synctest.Test(t, func(t *testing.T) {
+		var attempts []time.Duration
+		start := time.Now()
+		http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			attempts = append(attempts, time.Since(start))
+			if len(attempts) > 1 {
+				// S3 stops responding. The worker should eventually try again.
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			// Keep making progress across the next hourly tick.
+			for range 3 {
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-time.After(25 * time.Minute):
+				}
+				if _, err := io.CopyN(io.Discard, r.Body, r.ContentLength/3); err != nil {
+					return nil, err
+				}
+			}
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.backupRoutine(ctx)
+		time.Sleep(140 * time.Minute)
+		synctest.Wait()
+		if len(attempts) != 3 || attempts[0] != 0 || attempts[1] != 75*time.Minute || attempts[2] != 135*time.Minute {
+			t.Errorf("upload starts: %v, want 0, 75 and 135 minutes", attempts)
+		}
+		marker, err := os.ReadFile("last-backup.txt")
+		if err != nil || string(marker) != start.Add(75*time.Minute).Format(time.RFC3339Nano) {
+			t.Errorf("expected the slow backup to succeed, got %q: %v", marker, err)
+		}
+	})
+}
+
+func TestBackupRejectedThenRetried(t *testing.T) {
+	t.Chdir(t.TempDir())
+	s := newTestServer(t)
+	const old = "2020-01-02T12:34:56Z"
+	if err := os.WriteFile("last-backup.txt", []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	requests := make(chan []byte, 4)
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		requests <- data
+		switch len(requests) {
+		case 1:
+			w.WriteHeader(http.StatusForbidden)
+		case 2:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer endpoint.Close()
+	s.s3Config = &S3Config{BackupsEnabled: true, Endpoint: endpoint.URL, Bucket: "bucket", Region: "test", AccessKey: "test", SecretKey: "test"}
+	s.doBackup(t.Context())
+	if marker, err := os.ReadFile("last-backup.txt"); err != nil || string(marker) != old {
+		t.Fatalf("rejected backup changed timestamp: %q, %v", marker, err)
+	}
+	if files, err := os.ReadDir(tmp); err != nil || len(files) != 0 {
+		t.Fatalf("temporary files after rejection: %v, %v", files, err)
+	}
+	s.doBackup(t.Context())
+	if len(requests) != 3 {
+		t.Fatalf("got %d requests, want one rejection and two attempts", len(requests))
+	}
+	<-requests
+	if first, retry := <-requests, <-requests; len(first) == 0 || !bytes.Equal(first, retry) {
+		t.Error("retry did not send the same snapshot")
+	}
+	if marker, err := os.ReadFile("last-backup.txt"); err != nil || string(marker) == old {
+		t.Fatalf("successful retry did not advance timestamp: %q, %v", marker, err)
+	}
+}
+
 func TestBackupStopsWaitingForDatabase(t *testing.T) {
 	s := newTestServer(t)
 	var logs bytes.Buffer
 	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	s.db.Client().Logger = gormlogger.New(log.New(&logs, "", 0), gormlogger.Config{LogLevel: gormlogger.Error})
 	pool, err := s.db.Client().DB()
 	if err != nil {
 		t.Fatal(err)
@@ -109,13 +211,22 @@ func TestBackupStopsWaitingForDatabase(t *testing.T) {
 	if !strings.Contains(logs.String(), "backup cancelled") {
 		t.Errorf("missing cancellation log: %s", logs.String())
 	}
+	if strings.Contains(logs.String(), "VACUUM INTO") {
+		t.Errorf("shutdown logged a database error: %s", logs.String())
+	}
 }
 
 func TestServeWaitsForSnapshotCleanup(t *testing.T) {
 	t.Chdir(t.TempDir())
 	s := newTestServer(t)
 	s.echo = echo.New()
-	s.httpd = &http.Server{Addr: "127.0.0.1:0", Handler: s.echo}
+	entered := make(chan struct{})
+	s.echo.GET("/drain", func(c echo.Context) error {
+		close(entered)
+		<-c.Request().Context().Done()
+		return nil
+	})
+	s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("cancelled snapshot reached S3: %s %s", r.Method, r.URL.Path)
 	}))
@@ -126,6 +237,8 @@ func TestServeWaitsForSnapshotCleanup(t *testing.T) {
 	// SQLite can be finishing a disk sync when it receives the interrupt.
 	// Hold the result of a real VACUUM past the HTTP shutdown deadline.
 	started, release := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
 	if err := s.db.Client().Callback().Raw().After("gorm:raw").Register("test:slow_snapshot", func(tx *gorm.DB) {
 		if strings.HasPrefix(tx.Statement.SQL.String(), "VACUUM INTO") {
 			close(started)
@@ -141,17 +254,33 @@ func TestServeWaitsForSnapshotCleanup(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
-		close(release)
 		t.Fatal("backup did not start")
+	}
+	disconnected := make(chan struct{})
+	go func() {
+		defer close(disconnected)
+		if resp, err := http.Get("http://" + s.httpd.Addr + "/drain"); err == nil {
+			resp.Body.Close()
+			t.Error("unfinished request was not disconnected")
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("request did not reach handler")
 	}
 	cancel()
 	select {
-	case err := <-done:
-		close(release)
-		t.Fatalf("Serve returned before snapshot cleanup: %v", err)
-	case <-time.After(shutdownGracePeriod + 200*time.Millisecond):
+	case <-disconnected:
+	case <-time.After(shutdownGracePeriod + time.Second):
+		t.Fatal("snapshot blocked HTTP shutdown")
 	}
-	close(release)
+	select {
+	case err := <-done:
+		t.Fatalf("Serve returned before snapshot cleanup: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	finish()
 	select {
 	case err := <-done:
 		defer s.stopSpaceWorkers()
