@@ -595,7 +595,7 @@ func TestS3CleanupRefusesUploadDuringDelete(t *testing.T) {
 }
 
 func TestGetS3BlobKeyLayouts(t *testing.T) {
-	t.Parallel()
+	isolateAWSEnv(t)
 
 	const (
 		did  = "did:plc:oisofpd7lj26yvgiivf3lxsi"
@@ -641,7 +641,6 @@ func TestGetS3BlobKeyLayouts(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			srv := fakeS3(t, "bucket", tc.objects)
 			s := newTestServer(t)
 			s.s3Config = &S3Config{
