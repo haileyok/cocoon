@@ -717,7 +717,7 @@ var runCreateAgent = &cli.Command{
 
 		// The offline command may run against a fresh database; apply the
 		// same migrations Serve applies at startup.
-		if err := s.Migrate(); err != nil {
+		if err := s.Migrate(cmd.Context); err != nil {
 			return fmt.Errorf("error migrating database: %w", err)
 		}
 

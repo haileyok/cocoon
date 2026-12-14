@@ -772,9 +772,11 @@ func (s *Server) addRoutes() {
 // Migrate runs the database migrations Serve applies at startup, so offline
 // commands (like create-agent) operate on an up-to-date schema. The space
 // tables are migrated even if the main migration fails, as Serve always has.
-func (s *Server) Migrate() error {
+// Cancelling ctx interrupts the running statement and stops the rest.
+func (s *Server) Migrate(ctx context.Context) error {
+	gdb := s.db.Client().WithContext(ctx)
 	var errs []error
-	if err := s.db.AutoMigrate(
+	if err := gdb.AutoMigrate(
 		&models.Actor{},
 		&models.Repo{},
 		&models.InviteCode{},
@@ -795,7 +797,7 @@ func (s *Server) Migrate() error {
 	); err != nil {
 		errs = append(errs, fmt.Errorf("migration failed: %w", err))
 	}
-	if err := migrateSpaceTables(s.db.Client(), s.logger); err != nil {
+	if err := migrateSpaceTables(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("space table migration failed; spaces will not work: %w", err))
 	}
 	return errors.Join(errs...)
@@ -888,7 +890,12 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	logger.Info("migrating...")
 
-	if err := s.Migrate(); err != nil {
+	err := s.Migrate(ctx)
+	if ctx.Err() != nil {
+		logger.Info("startup stopped; migrations will run again on next start", "err", err)
+		return nil
+	}
+	if err != nil {
 		logger.Error("migrations failed", "err", err)
 	}
 	// Preserve unrelated migration handling, but never serve an incomplete
