@@ -20,6 +20,7 @@ import (
 )
 
 func TestGetBlobRequiresPublicReferenceAndMetadata(t *testing.T) {
+	isolateAWSEnv(t)
 	for _, storage := range []string{"sqlite", "s3", "cdn"} {
 		t.Run(storage, func(t *testing.T) {
 			s, account := endpointTestServer(t)

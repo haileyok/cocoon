@@ -23,6 +23,7 @@ import (
 )
 
 func TestBackupRestore(t *testing.T) {
+	isolateAWSEnv(t)
 	t.Chdir(t.TempDir())
 	s := newTestServer(t)
 	account := s.createTestAccount(t, "restore.pds.test")
@@ -80,6 +81,7 @@ type backupTransport func(*http.Request) (*http.Response, error)
 func (f backupTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestBackupRoutineSlowUpload(t *testing.T) {
+	isolateAWSEnv(t)
 	t.Chdir(t.TempDir())
 	s := newTestServer(t)
 	s.s3Config = &S3Config{BackupsEnabled: true, Endpoint: "http://localhost:1", Bucket: "bucket", Region: "test", AccessKey: "test", SecretKey: "test"}
@@ -128,6 +130,7 @@ func TestBackupRoutineSlowUpload(t *testing.T) {
 }
 
 func TestBackupRejectedThenRetried(t *testing.T) {
+	isolateAWSEnv(t)
 	t.Chdir(t.TempDir())
 	s := newTestServer(t)
 	const old = "2020-01-02T12:34:56Z"
@@ -217,6 +220,7 @@ func TestBackupStopsWaitingForDatabase(t *testing.T) {
 }
 
 func TestServeWaitsForSnapshotCleanup(t *testing.T) {
+	isolateAWSEnv(t)
 	t.Chdir(t.TempDir())
 	s := newTestServer(t)
 	s.echo = echo.New()
@@ -296,6 +300,7 @@ func TestServeWaitsForSnapshotCleanup(t *testing.T) {
 }
 
 func TestServeStopsBackup(t *testing.T) {
+	isolateAWSEnv(t)
 	for _, stop := range []string{"shutdown", "HTTP server stopped"} {
 		t.Run(stop, func(t *testing.T) {
 			t.Chdir(t.TempDir())

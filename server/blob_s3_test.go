@@ -3,13 +3,20 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -75,6 +82,7 @@ func fakeS3(t *testing.T, bucket string, objects map[string]string) *httptest.Se
 // duplicate keys and any unexpected requests for another account's files.
 func recordS3Deletes(t *testing.T, s *Server) func(...string) {
 	t.Helper()
+	isolateAWSEnv(t)
 	var mu sync.Mutex
 	var keys []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -87,8 +95,30 @@ func recordS3Deletes(t *testing.T, s *Server) func(...string) {
 			w.WriteHeader(400)
 			return
 		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading delete body: %v", err)
+			w.WriteHeader(400)
+			return
+		}
+		sum := md5.Sum(body)
+		wantMD5 := base64.StdEncoding.EncodeToString(sum[:])
+		if gotMD5 := r.Header.Get("Content-Md5"); gotMD5 != wantMD5 {
+			t.Errorf("DeleteObjects Content-MD5 = %q, want %q", gotMD5, wantMD5)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `<Error><Code>MissingContentMD5</Code></Error>`)
+			return
+		}
+		for _, hdr := range []string{"X-Amz-Checksum-Crc32", "X-Amz-Sdk-Checksum-Algorithm"} {
+			if v := r.Header.Get(hdr); v != "" {
+				t.Errorf("DeleteObjects unexpected header %s = %q", hdr, v)
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `<Error><Code>InvalidRequest</Code></Error>`)
+				return
+			}
+		}
 		var batch struct{ Object []struct{ Key string } }
-		if err := xml.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch.Object) == 0 || len(batch.Object) > 500 {
+		if err := xml.NewDecoder(bytes.NewReader(body)).Decode(&batch); err != nil || len(batch.Object) == 0 || len(batch.Object) > 500 {
 			t.Errorf("invalid delete batch: %d objects, %v", len(batch.Object), err)
 		}
 		mu.Lock()
@@ -298,8 +328,31 @@ func deleteTestAccount(t *testing.T, s *Server, a *testAccount, want int) {
 	}
 }
 
+func isolateAWSEnv(t *testing.T) {
+	t.Helper()
+	emptyDir := t.TempDir()
+	t.Setenv("AWS_CONFIG_FILE", filepath.Join(emptyDir, "config"))
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(emptyDir, "credentials"))
+	for _, k := range []string{
+		"AWS_PROFILE",
+		"AWS_REGION",
+		"AWS_DEFAULT_REGION",
+		"AWS_CA_BUNDLE",
+		"AWS_ENDPOINT_URL",
+		"AWS_ENDPOINT_URL_S3",
+		"AWS_USE_FIPS_ENDPOINT",
+		"AWS_USE_DUALSTACK_ENDPOINT",
+		"AWS_MAX_ATTEMPTS",
+		"AWS_RETRY_MODE",
+		"AWS_DEFAULTS_MODE",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
 func newTimedS3Server(t *testing.T) *Server {
 	t.Helper()
+	isolateAWSEnv(t)
 	s := newTestServer(t)
 	s.s3Config = &S3Config{BlobstoreEnabled: true, Endpoint: "http://localhost:1", Bucket: "bucket", Region: "test", AccessKey: "k", SecretKey: "s"}
 	previous := http.DefaultTransport
@@ -402,6 +455,7 @@ func TestS3CleanupQueueWaitDoesNotConsumeTimeout(t *testing.T) {
 }
 
 func TestS3CleanupContinuesAfterBatchFailure(t *testing.T) {
+	isolateAWSEnv(t)
 	s := newTestServer(t)
 	var logs bytes.Buffer
 	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
@@ -440,6 +494,7 @@ func TestS3CleanupContinuesAfterBatchFailure(t *testing.T) {
 // A queued delete that lands after the same file is uploaded again would
 // remove the new upload, so the upload is refused until the delete is done.
 func TestS3CleanupRefusesUploadDuringDelete(t *testing.T) {
+	isolateAWSEnv(t)
 	for _, outcome := range []string{"answered", "no answer"} {
 		t.Run(outcome, func(t *testing.T) {
 			s := newTestServer(t)
@@ -540,7 +595,7 @@ func TestS3CleanupRefusesUploadDuringDelete(t *testing.T) {
 }
 
 func TestGetS3BlobKeyLayouts(t *testing.T) {
-	t.Parallel()
+	isolateAWSEnv(t)
 
 	const (
 		did  = "did:plc:oisofpd7lj26yvgiivf3lxsi"
@@ -586,7 +641,6 @@ func TestGetS3BlobKeyLayouts(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			srv := fakeS3(t, "bucket", tc.objects)
 			s := newTestServer(t)
 			s.s3Config = &S3Config{
@@ -619,4 +673,336 @@ func TestGetS3BlobKeyLayouts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestS3ClientCompatibility(t *testing.T) {
+	isolateAWSEnv(t)
+
+	t.Run("schemeless_endpoint_defaults_to_https_and_caches_client", func(t *testing.T) {
+		s := newTestServer(t)
+		s.s3Config = &S3Config{
+			BlobstoreEnabled: true,
+			Endpoint:         "s3.example.com",
+			Region:           "us-east-1",
+			Bucket:           "bucket",
+			AccessKey:        "k",
+			SecretKey:        "s",
+		}
+		client, err := s.s3Client(t.Context())
+		if err != nil {
+			t.Fatalf("s3Client: %v", err)
+		}
+		opts := client.Options()
+		if opts.BaseEndpoint == nil || *opts.BaseEndpoint != "https://s3.example.com" {
+			t.Fatalf("BaseEndpoint = %v, want https://s3.example.com", opts.BaseEndpoint)
+		}
+		if !opts.UsePathStyle {
+			t.Fatal("expected UsePathStyle for custom endpoint")
+		}
+		again, err := s.s3Client(t.Context())
+		if err != nil {
+			t.Fatalf("second s3Client: %v", err)
+		}
+		if again != client {
+			t.Fatal("expected s3Client to reuse cached client for identical config")
+		}
+		s.s3Config.Region = "eu-west-1"
+		rebuilt, err := s.s3Client(t.Context())
+		if err != nil {
+			t.Fatalf("rebuilt s3Client: %v", err)
+		}
+		if rebuilt == client || rebuilt.Options().Region != "eu-west-1" {
+			t.Fatalf("expected new client after config change, got region %q", rebuilt.Options().Region)
+		}
+	})
+
+	checkPutHeaders := func(t *testing.T, headers http.Header, contentLength int64, body []byte) {
+		t.Helper()
+		if contentLength != int64(len(body)) {
+			t.Fatalf("Content-Length = %d, want %d", contentLength, len(body))
+		}
+		if enc := headers.Get("Content-Encoding"); enc != "" {
+			t.Fatalf("unexpected Content-Encoding = %q", enc)
+		}
+		for _, hdr := range []string{"X-Amz-Sdk-Checksum-Algorithm", "X-Amz-Checksum-Crc32", "X-Amz-Trailer"} {
+			if v := headers.Get(hdr); v != "" {
+				t.Fatalf("unexpected header %s = %q", hdr, v)
+			}
+		}
+		md5Sum := md5.Sum(body)
+		wantMD5 := base64.StdEncoding.EncodeToString(md5Sum[:])
+		if gotMD5 := headers.Get("Content-Md5"); gotMD5 != wantMD5 {
+			t.Fatalf("Content-MD5 = %q, want %q", gotMD5, wantMD5)
+		}
+		shaSum := sha256.Sum256(body)
+		wantSHA := hex.EncodeToString(shaSum[:])
+		if gotSHA := headers.Get("X-Amz-Content-Sha256"); gotSHA != wantSHA {
+			t.Fatalf("X-Amz-Content-Sha256 = %q, want %q", gotSHA, wantSHA)
+		}
+	}
+
+	t.Run("https_put_object_blob_retry_and_backup_send_md5_and_signed_sha256", func(t *testing.T) {
+		t.Chdir(t.TempDir())
+		s := newTestServer(t)
+		s.repoman = NewRepoMan(s)
+		acct := s.createTestAccount(t, "compat.pds.test")
+		previous := http.DefaultTransport
+		t.Cleanup(func() { http.DefaultTransport = previous })
+
+		type captured struct {
+			headers http.Header
+			length  int64
+			body    []byte
+		}
+		var reqs []captured
+		failFirst := true
+		http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			body, _ := io.ReadAll(r.Body)
+			reqs = append(reqs, captured{headers: r.Header.Clone(), length: r.ContentLength, body: body})
+			if failFirst {
+				failFirst = false
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     http.Header{"Content-Type": []string{"application/xml"}},
+					Body:       io.NopCloser(strings.NewReader(`<Error><Code>ServiceUnavailable</Code></Error>`)),
+					Request:    r,
+				}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+		})
+		s.s3Config = &S3Config{
+			BlobstoreEnabled: true,
+			BackupsEnabled:   true,
+			Endpoint:         "https://store.example.com",
+			Region:           "us-east-1",
+			Bucket:           "bucket",
+			AccessKey:        "k",
+			SecretKey:        "s",
+		}
+
+		const payload = "compat blob payload"
+		uploadTestBlob(t, s, acct, payload)
+		if len(reqs) != 2 {
+			t.Fatalf("blob upload attempts = %d, want 2", len(reqs))
+		}
+		for i, req := range reqs {
+			if string(req.body) != payload {
+				t.Fatalf("attempt %d blob body = %q, want %q", i+1, req.body, payload)
+			}
+			checkPutHeaders(t, req.headers, req.length, req.body)
+		}
+
+		reqs = nil
+		s.doBackup(t.Context())
+		if len(reqs) != 1 || len(reqs[0].body) == 0 {
+			t.Fatalf("backup upload requests = %d, want 1 non-empty request", len(reqs))
+		}
+		checkPutHeaders(t, reqs[0].headers, reqs[0].length, reqs[0].body)
+	})
+
+	t.Run("aws_env_region_fips_and_dualstack", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			region   string
+			env      map[string]string
+			wantHost string
+		}{
+			{
+				name:     "aws_region_fallback",
+				region:   "",
+				env:      map[string]string{"AWS_REGION": "eu-west-1"},
+				wantHost: "bucket.s3.eu-west-1.amazonaws.com",
+			},
+			{
+				name:     "fips_endpoint",
+				region:   "us-east-1",
+				env:      map[string]string{"AWS_USE_FIPS_ENDPOINT": "true"},
+				wantHost: "bucket.s3-fips.us-east-1.amazonaws.com",
+			},
+			{
+				name:     "dualstack_endpoint",
+				region:   "us-east-1",
+				env:      map[string]string{"AWS_USE_DUALSTACK_ENDPOINT": "true"},
+				wantHost: "bucket.s3.dualstack.us-east-1.amazonaws.com",
+			},
+			{
+				name:     "ignores_aws_endpoint_url_s3",
+				region:   "us-east-1",
+				env:      map[string]string{"AWS_ENDPOINT_URL_S3": "https://override.example.com"},
+				wantHost: "bucket.s3.us-east-1.amazonaws.com",
+			},
+			{
+				name:     "ignores_aws_endpoint_url",
+				region:   "us-east-1",
+				env:      map[string]string{"AWS_ENDPOINT_URL": "https://fallback.example.com"},
+				wantHost: "bucket.s3.us-east-1.amazonaws.com",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				previous := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = previous })
+				var gotHost string
+				http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+					gotHost = r.URL.Host
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("ok")),
+						Request:    r,
+					}, nil
+				})
+				s := newTestServer(t)
+				s.s3Config = &S3Config{
+					BlobstoreEnabled: true,
+					Region:           tc.region,
+					Bucket:           "bucket",
+					AccessKey:        "k",
+					SecretKey:        "s",
+				}
+				c, _ := blobRecord(t, "env-test")
+				body, err := s.getS3Blob(t.Context(), testDid, c)
+				if err != nil {
+					t.Fatalf("getS3Blob: %v", err)
+				}
+				body.Close()
+				if gotHost != tc.wantHost {
+					t.Fatalf("host = %q, want %q", gotHost, tc.wantHost)
+				}
+			})
+		}
+	})
+
+	t.Run("custom_endpoint_overrides_fips_dualstack_and_missing_profile", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			env  map[string]string
+		}{
+			{"fips", map[string]string{"AWS_USE_FIPS_ENDPOINT": "true"}},
+			{"dualstack", map[string]string{"AWS_USE_DUALSTACK_ENDPOINT": "true"}},
+			{"missing_profile", map[string]string{"AWS_PROFILE": "nonexistent-profile"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for k, v := range tc.env {
+					t.Setenv(k, v)
+				}
+				previous := http.DefaultTransport
+				t.Cleanup(func() { http.DefaultTransport = previous })
+				var gotHost, gotPath string
+				http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+					gotHost = r.URL.Host
+					gotPath = r.URL.Path
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader("ok")),
+						Request:    r,
+					}, nil
+				})
+				s := newTestServer(t)
+				s.s3Config = &S3Config{
+					BlobstoreEnabled: true,
+					Endpoint:         "https://storage.example.com:444/s3/",
+					Region:           "us-east-1",
+					Bucket:           "bucket",
+					AccessKey:        "k",
+					SecretKey:        "s",
+				}
+				c, _ := blobRecord(t, "custom-endpoint-test")
+				body, err := s.getS3Blob(t.Context(), testDid, c)
+				if err != nil {
+					t.Fatalf("getS3Blob: %v", err)
+				}
+				body.Close()
+				wantPath := "/s3/bucket/" + s3BlobKey(testDid, c)
+				if gotHost != "storage.example.com:444" || gotPath != wantPath {
+					t.Fatalf("request = %s %s, want storage.example.com:444 %s", gotHost, gotPath, wantPath)
+				}
+			})
+		}
+	})
+
+	t.Run("aws_ca_bundle_trusts_private_ca", func(t *testing.T) {
+		c, _ := blobRecord(t, "tls-test")
+		key := s3BlobKey(testDid, c)
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/bucket/"+key {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = io.WriteString(w, "private-ca-ok")
+		}))
+		defer srv.Close()
+
+		caPath := filepath.Join(t.TempDir(), "ca.pem")
+		pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		if err := os.WriteFile(caPath, pemBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AWS_CA_BUNDLE", caPath)
+
+		s := newTestServer(t)
+		s.s3Config = &S3Config{
+			BlobstoreEnabled: true,
+			Endpoint:         srv.URL,
+			Region:           "us-east-1",
+			Bucket:           "bucket",
+			AccessKey:        "k",
+			SecretKey:        "s",
+		}
+		body, err := s.getS3Blob(t.Context(), testDid, c)
+		if err != nil {
+			t.Fatalf("getS3Blob with AWS_CA_BUNDLE: %v", err)
+		}
+		defer body.Close()
+		got, _ := io.ReadAll(body)
+		if string(got) != "private-ca-ok" {
+			t.Fatalf("got %q, want private-ca-ok", got)
+		}
+	})
+
+	t.Run("retries_four_attempts_like_sdk_v1", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			succeedOn4 bool
+		}{
+			{"recovers_on_fourth_attempt", true},
+			{"stops_after_four_attempts", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := newTimedS3Server(t)
+				c, _ := blobRecord(t, "retry-test")
+				synctest.Test(t, func(t *testing.T) {
+					attempts := 0
+					http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+						defer r.Body.Close()
+						attempts++
+						if !tc.succeedOn4 || attempts < 4 {
+							return &http.Response{
+								StatusCode: http.StatusServiceUnavailable,
+								Header:     http.Header{"Content-Type": []string{"application/xml"}},
+								Body:       io.NopCloser(strings.NewReader(`<Error><Code>ServiceUnavailable</Code></Error>`)),
+								Request:    r,
+							}, nil
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"application/xml"}},
+							Body:       io.NopCloser(strings.NewReader(`<DeleteResult/>`)),
+							Request:    r,
+						}, nil
+					})
+					if !s.deleteS3Blobs(t.Context(), testDid, []cid.Cid{c}) {
+						t.Fatal("expected answered=true")
+					}
+					if attempts != 4 {
+						t.Fatalf("attempts = %d, want 4", attempts)
+					}
+				})
+			})
+		}
+	})
 }
