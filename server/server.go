@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"database/sql"
@@ -22,8 +21,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -922,7 +919,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.httpd.Serve(ln) }()
 
-	go s.backupRoutine()
+	backupCtx, stopBackups := context.WithCancel(ctx)
+	var backups sync.WaitGroup
+	backups.Go(func() { s.backupRoutine(backupCtx) })
 	s.startSpaceWorkers()
 	go s.spacesMigrationRoutine(ctx)
 	go s.oauthTokenCleanupRoutine(ctx)
@@ -942,9 +941,10 @@ func (s *Server) Serve(ctx context.Context) error {
 		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", httpErr)
 	}
 
-	// Hijacked relay streams are not owned by net/http. Drain both kinds of
-	// connection within the same budget, without waiting on background workers
-	// or closing the database underneath a handler that outlives the deadline.
+	// Stop backups even if HTTP failed while the parent context was still live.
+	stopBackups()
+	// Drain HTTP and hijacked relay streams within the same budget. Leave the
+	// database open for handlers that outlive the deadline.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)
 	defer cancelDrain()
 	streamsDone := make(chan struct{})
@@ -963,6 +963,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		logger.Error("error closing http server", "err", err)
 	}
 	<-streamsDone
+	// SQLite can finish a disk sync after cancellation. Let it release the
+	// snapshot and journal before the process exits, even after HTTP drains.
+	backups.Wait()
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}
@@ -1004,29 +1007,46 @@ func (s *Server) requestCrawl(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) doBackup() {
+func (s *Server) doBackup(ctx context.Context) {
 	logger := s.logger.With("name", "doBackup")
 
-	if s.dbType == "postgres" {
-		logger.Info("skipping S3 backup - PostgreSQL backups should be handled externally (pg_dump, managed database backups, etc.)")
+	if ctx.Err() != nil {
 		return
 	}
 
+	// A stalled upload must not block all future hourly backups.
+	ctx, cancel := context.WithTimeout(ctx, time.Hour)
+	defer cancel()
 	start := time.Now()
+	logFailure := func(msg string, err error) {
+		switch ctx.Err() {
+		case context.Canceled:
+			logger.Info("backup cancelled")
+		case context.DeadlineExceeded:
+			logger.Error("backup timed out", "duration", time.Since(start).Seconds())
+		default:
+			logger.Error(msg, "err", err)
+		}
+	}
 
 	logger.Info("beginning backup to s3...")
 
-	tmpFile := fmt.Sprintf("/tmp/cocoon-backup-%s.db", time.Now().Format(time.RFC3339Nano))
-	defer os.Remove(tmpFile)
-
-	if err := s.db.Client().Exec(fmt.Sprintf("VACUUM INTO '%s'", tmpFile)).Error; err != nil {
-		logger.Error("error creating tmp backup file", "err", err)
+	// VACUUM INTO accepts an empty file. Keep the private, seekable handle
+	// for S3 signing and retries instead of loading the database into memory.
+	file, err := os.CreateTemp("", "cocoon-backup-*.db")
+	if err != nil {
+		logFailure("error creating tmp backup file", err)
 		return
 	}
+	defer func() {
+		if err := os.Remove(file.Name()); err != nil {
+			logger.Error("error removing temporary backup", "err", err)
+		}
+	}()
+	defer file.Close()
 
-	backupData, err := os.ReadFile(tmpFile)
-	if err != nil {
-		logger.Error("error reading tmp backup file", "err", err)
+	if err := s.db.Exec(ctx, "VACUUM INTO ?", nil, file.Name()).Error; err != nil || ctx.Err() != nil {
+		logFailure("error creating SQLite snapshot", err)
 		return
 	}
 
@@ -1035,42 +1055,40 @@ func (s *Server) doBackup() {
 	currTime := time.Now().Format("2006-01-02_15-04-05")
 	key := "cocoon-backup-" + currTime + ".db"
 
-	config := &aws.Config{
-		Region:      aws.String(s.s3Config.Region),
-		Credentials: credentials.NewStaticCredentials(s.s3Config.AccessKey, s.s3Config.SecretKey, ""),
-	}
-
-	if s.s3Config.Endpoint != "" {
-		config.Endpoint = aws.String(s.s3Config.Endpoint)
-		config.S3ForcePathStyle = aws.Bool(true)
-	}
-
-	sess, err := session.NewSession(config)
+	svc, err := s.s3Client()
 	if err != nil {
-		logger.Error("error creating s3 session", "err", err)
+		logFailure("error creating s3 session", err)
 		return
 	}
 
-	svc := s3.New(sess)
-
-	if _, err := svc.PutObject(&s3.PutObjectInput{
+	// The SDK also reads the whole file to hash it before sending the request.
+	stopClose := context.AfterFunc(ctx, func() { file.Close() })
+	defer stopClose()
+	if _, err := svc.PutObjectWithContext(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(s.s3Config.Bucket),
 		Key:    aws.String(key),
-		Body:   bytes.NewReader(backupData),
+		Body:   file,
 	}); err != nil {
-		logger.Error("error uploading file to s3", "err", err)
+		logFailure("error uploading file to s3", err)
 		return
 	}
 
 	logger.Info("finished uploading backup to s3", "key", key, "duration", time.Since(start).Seconds())
 
-	os.WriteFile("last-backup.txt", []byte(time.Now().Format(time.RFC3339Nano)), 0644)
+	if err := os.WriteFile("last-backup.txt", []byte(time.Now().Format(time.RFC3339Nano)), 0644); err != nil {
+		logger.Error("error recording backup completion", "err", err)
+	}
 }
 
-func (s *Server) backupRoutine() {
+func (s *Server) backupRoutine(ctx context.Context) {
 	logger := s.logger.With("name", "backupRoutine")
 
 	if s.s3Config == nil || !s.s3Config.BackupsEnabled {
+		return
+	}
+
+	if s.dbType == "postgres" {
+		logger.Info("skipping S3 backup - PostgreSQL backups should be handled externally (pg_dump, managed database backups, etc.)")
 		return
 	}
 
@@ -1094,26 +1112,20 @@ func (s *Server) backupRoutine() {
 		return
 	}
 
-	shouldBackupNow := false
-	lastBackupStr, err := os.ReadFile("last-backup.txt")
-	if err != nil {
-		shouldBackupNow = true
-	} else {
-		lastBackup, err := time.Parse(time.RFC3339Nano, string(lastBackupStr))
-		if err != nil {
-			shouldBackupNow = true
-		} else if time.Since(lastBackup).Seconds() > 3600 {
-			shouldBackupNow = true
-		}
-	}
-
-	if shouldBackupNow {
-		go s.doBackup()
-	}
-
 	ticker := time.NewTicker(time.Hour)
-	for range ticker.C {
-		go s.doBackup()
+	defer ticker.Stop()
+	stamp, err := os.ReadFile("last-backup.txt")
+	lastBackup, parseErr := time.Parse(time.RFC3339Nano, string(stamp))
+	if err != nil || parseErr != nil || time.Since(lastBackup) > time.Hour {
+		s.doBackup(ctx)
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.doBackup(ctx)
+		}
 	}
 }
 
