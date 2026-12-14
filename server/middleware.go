@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
@@ -99,9 +98,11 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 		// service auth tokens
 		lxm, hasLxm := claims["lxm"]
 		if hasLxm {
-			pts := strings.Split(e.Request().URL.String(), "/")
-			if lxm != pts[len(pts)-1] {
-				logger.Error("service auth lxm incorrect", "lxm", lxm, "expected", pts[len(pts)-1], "error", err)
+			// Compare against the method actually routed to, not the raw URL:
+			// its query string could otherwise supply the "method".
+			method, ok := xrpcMethod(e)
+			if !ok || lxm != method {
+				logger.Error("service auth lxm incorrect", "lxm", lxm, "expected", method)
 				return helpers.InputError(e, nil)
 			}
 
@@ -393,18 +394,8 @@ func takendownSessionAllowed(e echo.Context) bool {
 		"/xrpc/app.bsky.actor.getPreferences":
 		return true
 	case "/xrpc/*":
-		u := e.Request().URL
-		if u.RawPath != "" {
-			return false // percent-encoded: not a plain method name
-		}
-		method, ok := strings.CutPrefix(u.Path, "/xrpc/")
-		if !ok {
-			return false
-		}
-		if _, err := syntax.ParseNSID(method); err != nil {
-			return false
-		}
-		return method == "com.atproto.moderation.createReport" || strings.HasPrefix(method, "tools.ozone.inbox.")
+		method, ok := xrpcMethod(e)
+		return ok && (method == "com.atproto.moderation.createReport" || strings.HasPrefix(method, "tools.ozone.inbox."))
 	}
 	return false
 }

@@ -59,6 +59,12 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 		exp = now + 60 // default
 	}
 
+	if req.Lxm != "" {
+		if _, err := syntax.ParseNSID(req.Lxm); err != nil {
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "lxm must be a valid NSID"})
+		}
+	}
+
 	if req.Lxm == "com.atproto.server.getServiceAuth" {
 		return helpers.InputError(e, to.StringPtr("may not generate auth tokens recursively"))
 	}
