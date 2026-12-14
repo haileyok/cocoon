@@ -20,8 +20,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
@@ -1106,9 +1106,9 @@ func (s *Server) doBackup(ctx context.Context) {
 	currTime := time.Now().Format("2006-01-02_15-04-05")
 	key := "cocoon-backup-" + currTime + ".db"
 
-	svc, err := s.s3Client()
+	svc, err := s.s3Client(ctx)
 	if err != nil {
-		logger.Error("error creating s3 session", "err", err)
+		logger.Error("error creating s3 client", "err", err)
 		return
 	}
 
@@ -1119,11 +1119,11 @@ func (s *Server) doBackup(ctx context.Context) {
 	// The SDK also reads the whole file to hash it before sending the request.
 	stopClose := context.AfterFunc(uploadCtx, closeFile)
 	defer stopClose()
-	if _, err := svc.PutObjectWithContext(uploadCtx, &s3.PutObjectInput{
+	if _, err := svc.PutObject(uploadCtx, &s3.PutObjectInput{
 		Bucket: aws.String(s.s3Config.Bucket),
 		Key:    aws.String(key),
 		Body:   &backupBody{ReadSeeker: file, idle: idle},
-	}); err != nil {
+	}, s3PutObjectOptions); err != nil {
 		switch {
 		case ctx.Err() != nil:
 			logger.Info("backup cancelled")

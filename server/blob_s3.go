@@ -5,34 +5,76 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/awserr"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/aws/aws-sdk-go/service/s3"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/ipfs/go-cid"
 	"gorm.io/gorm"
 )
 
-// s3Client builds an S3 client from the server's S3 config.
-func (s *Server) s3Client() (*s3.S3, error) {
-	config := &aws.Config{
-		Region:      aws.String(s.s3Config.Region),
-		Credentials: credentials.NewStaticCredentials(s.s3Config.AccessKey, s.s3Config.SecretKey, ""),
+// s3Client builds an S3 client from standard AWS environment/profile config
+// overlaid with the server's explicit S3 settings.
+func (s *Server) s3Client(ctx context.Context) (*s3.Client, error) {
+	loadOpts := []func(*awsconfig.LoadOptions) error{
+		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(s.s3Config.AccessKey, s.s3Config.SecretKey, "")),
+		awsconfig.WithRequestChecksumCalculation(aws.RequestChecksumCalculationWhenRequired),
+		awsconfig.WithResponseChecksumValidation(aws.ResponseChecksumValidationWhenRequired),
 	}
-	if s.s3Config.Endpoint != "" {
-		config.Endpoint = aws.String(s.s3Config.Endpoint)
-		config.S3ForcePathStyle = aws.Bool(true)
+	if s.s3Config.Region != "" {
+		loadOpts = append(loadOpts, awsconfig.WithRegion(s.s3Config.Region))
 	}
-	sess, err := session.NewSession(config)
+	cfg, err := awsconfig.LoadDefaultConfig(ctx, loadOpts...)
 	if err != nil {
 		return nil, err
 	}
-	return s3.New(sess), nil
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = http.DefaultClient
+	}
+	if cfg.RetryMaxAttempts == 0 {
+		// Match SDK v1's default budget (1 initial attempt + 3 retries).
+		cfg.RetryMaxAttempts = 4
+	}
+	return s3.NewFromConfig(cfg, func(o *s3.Options) {
+		if s.s3Config.Endpoint != "" {
+			endpoint := s.s3Config.Endpoint
+			if !strings.Contains(endpoint, "://") {
+				endpoint = "https://" + endpoint
+			}
+			o.BaseEndpoint = aws.String(endpoint)
+			o.UsePathStyle = true
+		}
+	}), nil
+}
+
+// s3DeleteOptions adds Content-MD5 for S3-compatible providers that require it
+// on DeleteObjects alongside SDK v2's CRC32 checksum.
+func s3DeleteOptions(o *s3.Options) {
+	o.APIOptions = append(o.APIOptions, smithyhttp.AddContentChecksumMiddleware)
+}
+
+// s3PutObjectOptions restores SDK v1's Content-MD5 and signed SHA-256 payload
+// hashing over both HTTP and HTTPS without aws-chunked encoding or CRC32 headers.
+func s3PutObjectOptions(o *s3.Options) {
+	o.APIOptions = append(o.APIOptions,
+		smithyhttp.AddContentChecksumMiddleware,
+		func(stack *middleware.Stack) error {
+			m := &v4.ComputePayloadSHA256{}
+			_, err := stack.Finalize.Swap(m.ID(), m)
+			return err
+		},
+	)
 }
 
 func s3BlobKey(did string, c cid.Cid) string {
@@ -136,27 +178,27 @@ func (s *Server) queueS3Deletes(did string, cids []cid.Cid) {
 // error. A request that got no answer may still be applied.
 func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cid.Cid) bool {
 	logger := s.logger.With("did", did)
-	svc, err := s.s3Client()
+	svc, err := s.s3Client(ctx)
 	if err != nil {
 		logger.Error("creating S3 client for blob deletion", "err", err)
 		return true
 	}
 	answered := true
 	for batch := range slices.Chunk(cids, 500) {
-		objects := make([]*s3.ObjectIdentifier, len(batch))
+		objects := make([]types.ObjectIdentifier, len(batch))
 		for i, c := range batch {
-			objects[i] = &s3.ObjectIdentifier{Key: aws.String(s3BlobKey(did, c))}
+			objects[i] = types.ObjectIdentifier{Key: aws.String(s3BlobKey(did, c))}
 		}
 		batchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		out, err := svc.DeleteObjectsWithContext(batchCtx, &s3.DeleteObjectsInput{
+		out, err := svc.DeleteObjects(batchCtx, &s3.DeleteObjectsInput{
 			Bucket: aws.String(s.s3Config.Bucket),
-			Delete: &s3.Delete{Objects: objects, Quiet: aws.Bool(true)},
-		})
+			Delete: &types.Delete{Objects: objects, Quiet: aws.Bool(true)},
+		}, s3DeleteOptions)
 		cancel()
 		if err != nil {
 			logger.Error("deleting S3 blobs", "count", len(batch), "err", err)
-			var failure awserr.RequestFailure
-			if !errors.As(err, &failure) {
+			var respErr *smithyhttp.ResponseError
+			if !errors.As(err, &respErr) || respErr.Response == nil || respErr.HTTPStatusCode() == 0 {
 				answered = false
 			}
 			if ctx.Err() != nil {
@@ -166,15 +208,19 @@ func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cid.Cid) 
 		}
 		// A successful request can still report failures for individual keys.
 		for _, failure := range out.Errors {
-			logger.Error("deleting S3 blob", "key", aws.StringValue(failure.Key), "code", aws.StringValue(failure.Code))
+			logger.Error("deleting S3 blob", "key", aws.ToString(failure.Key), "code", aws.ToString(failure.Code))
 		}
 	}
 	return answered
 }
 
 func isS3NoSuchKey(err error) bool {
-	var aerr awserr.Error
-	return errors.As(err, &aerr) && aerr.Code() == s3.ErrCodeNoSuchKey
+	var noSuchKey *types.NoSuchKey
+	if errors.As(err, &noSuchKey) {
+		return true
+	}
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchKey"
 }
 
 // getS3Blob opens a blob stored in S3. Blobs are normally stored at
@@ -183,13 +229,13 @@ func isS3NoSuchKey(err error) bool {
 // fall back to the first object under that prefix. The caller must close the
 // returned body. A missing blob yields a NoSuchKey error (see isS3NoSuchKey).
 func (s *Server) getS3Blob(ctx context.Context, did string, c cid.Cid) (io.ReadCloser, error) {
-	svc, err := s.s3Client()
+	svc, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	key := s3BlobKey(did, c)
-	out, err := svc.GetObjectWithContext(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key)})
+	out, err := svc.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key)})
 	if err == nil {
 		return out.Body, nil
 	}
@@ -197,17 +243,17 @@ func (s *Server) getS3Blob(ctx context.Context, did string, c cid.Cid) (io.ReadC
 		return nil, err
 	}
 
-	list, lerr := svc.ListObjectsV2WithContext(ctx, &s3.ListObjectsV2Input{
+	list, lerr := svc.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 		Bucket:  aws.String(s.s3Config.Bucket),
 		Prefix:  aws.String(key + "/"),
-		MaxKeys: aws.Int64(1),
+		MaxKeys: aws.Int32(1),
 	})
 	if lerr != nil || len(list.Contents) == 0 || list.Contents[0].Key == nil {
 		// report the original miss, not the listing outcome
 		return nil, err
 	}
 
-	out, err = svc.GetObjectWithContext(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: list.Contents[0].Key})
+	out, err = svc.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: list.Contents[0].Key})
 	if err != nil {
 		return nil, err
 	}
