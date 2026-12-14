@@ -807,6 +807,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
 	}
+	if err := markAgentRepos(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("marking agent accounts failed: %w", err))
+	}
 	if err := migrateSpaceTables(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("space table migration failed; spaces will not work: %w", err))
 	}

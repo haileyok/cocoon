@@ -156,6 +156,10 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("InvalidInviteCode"))
 	}
 
+	if isAgentEmail(request.Email) {
+		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "this email domain is reserved"})
+	}
+
 	// see if the email is already taken
 	_, err = s.getRepoByEmail(ctx, request.Email)
 	if err != nil && err != gorm.ErrRecordNotFound {

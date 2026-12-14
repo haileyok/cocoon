@@ -130,6 +130,7 @@ func (s *Server) handleCreateAgentXrpc(e echo.Context) error {
 		Handle:      handle,
 		RecoveryKey: in.RecoveryKey,
 		AlsoKnownAs: []string{plc.IdentLinkAgentOfPrefix + principal},
+		Principal:   principal,
 	})
 	if err != nil {
 		if strings.Contains(err.Error(), "not available") {
