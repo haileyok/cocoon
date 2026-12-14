@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -116,6 +117,9 @@ func (p *Passport) ResolveHandle(ctx context.Context, handle string) (string, er
 	parsed, err := syntax.ParseHandle(handle)
 	if err != nil {
 		return "", err
+	}
+	if !parsed.AllowedTLD() {
+		return "", fmt.Errorf("handle TLD is invalid or disallowed")
 	}
 	handle = parsed.Normalize().String()
 

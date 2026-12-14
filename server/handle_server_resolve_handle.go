@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -36,7 +37,7 @@ func (s *Server) handleResolveHandle(e echo.Context) error {
 		logger.Error("error looking up handle", "error", err)
 		return helpers.ServerError(e, nil)
 	}
-	if s.isServiceHandle(normalized) {
+	if s.isServiceSubdomain(normalized) || normalized == strings.ToLower(s.config.Hostname) {
 		return helpers.InputError(e, to.StringPtr("HandleNotFound"))
 	}
 

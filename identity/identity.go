@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -42,7 +43,7 @@ func resolveHandleFromTXT(ctx context.Context, lookupTXT txtLookupFunc, handle s
 	if lookupTXT == nil {
 		lookupTXT = net.DefaultResolver.LookupTXT
 	}
-	name := fmt.Sprintf("_atproto.%s", handle)
+	name := fmt.Sprintf("_atproto.%s.", handle)
 	recs, err := lookupTXT(ctx, name)
 	if err != nil {
 		return "", fmt.Errorf("handle could not be resolved via txt: %w", err)
@@ -72,16 +73,16 @@ func ResolveHandleFromWellKnown(ctx context.Context, cli *http.Client, handle st
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return "", fmt.Errorf("handle could not be resolved via web: invalid status code %d", resp.StatusCode)
+	}
+
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("handle could not be resolved via web: %w", err)
 	}
 
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("handle could not be resolved via web: invalid status code %d", resp.StatusCode)
-	}
-
-	maybeDid := strings.TrimSpace(string(b))
+	maybeDid := string(bytes.TrimSpace(b))
 
 	if _, err := syntax.ParseDID(maybeDid); err != nil {
 		return "", fmt.Errorf("handle could not be resolved via web: invalid did in document")
@@ -99,18 +100,21 @@ func resolveHandle(ctx context.Context, cli *http.Client, lookupTXT txtLookupFun
 	if err != nil {
 		return "", err
 	}
+	if !parsed.AllowedTLD() {
+		return "", fmt.Errorf("handle TLD is invalid or disallowed")
+	}
 	normalized := parsed.Normalize().String()
 
 	if maybeDidFromTxt, err := resolveHandleFromTXT(ctx, lookupTXT, normalized); err == nil {
 		return maybeDidFromTxt, nil
-	} else if ctx.Err() != nil {
-		return "", err
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", fmt.Errorf("handle could not be resolved: %w", ctxErr)
 	}
 
 	if maybeDidFromWeb, err := ResolveHandleFromWellKnown(ctx, cli, normalized); err == nil {
 		return maybeDidFromWeb, nil
-	} else if ctx.Err() != nil {
-		return "", err
+	} else if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", fmt.Errorf("handle could not be resolved: %w", ctxErr)
 	}
 
 	return "", fmt.Errorf("handle could not be resolved")

@@ -78,9 +78,12 @@ func TestAtprotoDidServesHandleDomains(t *testing.T) {
 	if rec := atprotoDid(t, s, testHostname); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != s.config.Did {
 		t.Fatalf("hostname still answers with the server DID: %d %q", rec.Code, rec.Body.String())
 	}
-	s.createTestAccount(t, "example.social")
 	if rec := atprotoDid(t, s, "example.social"); rec.Code != http.StatusNotFound {
-		t.Fatalf("bare root of handle domain is not a service handle: %d %q", rec.Code, rec.Body.String())
+		t.Fatalf("unowned root of handle domain: %d %q", rec.Code, rec.Body.String())
+	}
+	rootAcct := s.createTestAccount(t, "example.social")
+	if rec := atprotoDid(t, s, "example.social"); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != rootAcct.Did {
+		t.Fatalf("existing account on root of handle domain: %d %q", rec.Code, rec.Body.String())
 	}
 }
 
@@ -89,23 +92,32 @@ func TestResolveHandleAnswersHandleDomainsLocally(t *testing.T) {
 	s.config.Hostname = "pds.example.social"
 	acct := s.createTestAccount(t, "alice.example.social")
 
-	resolve := func(handle string) *httptest.ResponseRecorder {
+	resolve := func(srv *Server, handle string) *httptest.ResponseRecorder {
 		e, rec := newRequestContext(http.MethodGet, "/xrpc/com.atproto.identity.resolveHandle?handle="+handle, "", nil)
-		if err := s.handleResolveHandle(e); err != nil {
+		if err := srv.handleResolveHandle(e); err != nil {
 			t.Fatal(err)
 		}
 		return rec
 	}
 
 	// s.passport is nil here, so these only pass without a network lookup.
-	if rec := resolve("alice.example.social"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), acct.Did) {
+	if rec := resolve(s, "alice.example.social"); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), acct.Did) {
 		t.Fatalf("local handle: %d %q", rec.Code, rec.Body.String())
 	}
 	for _, missing := range []string{"nobody.example.social", "pds.example.social"} {
-		rec := resolve(missing)
+		rec := resolve(s, missing)
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "HandleNotFound") {
 			t.Fatalf("unknown handle on a handle domain (%s): %d %q", missing, rec.Code, rec.Body.String())
 		}
+	}
+
+	// Default configuration (handle domain derived from Hostname): the PDS hostname
+	// itself stays local-only and returns HandleNotFound instead of falling through.
+	defaultSrv := newTestServer(t)
+	defaultSrv.config.Hostname = "example.social"
+	defaultSrv.config.HandleDomains = nil
+	if rec := resolve(defaultSrv, "example.social"); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "HandleNotFound") {
+		t.Fatalf("default PDS hostname: %d %q", rec.Code, rec.Body.String())
 	}
 }
 
@@ -116,16 +128,22 @@ func (failRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 func TestResolveHandleResolvesRootOfHandleDomainAndReturns400OnMiss(t *testing.T) {
-	const rootDid = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+	const (
+		staleDid = "did:plc:cccccccccccccccccccccccc"
+		rootDid  = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+	)
 
 	s := handleDomainsServer(t)
 	s.config.Hostname = "pds.example.social"
 	cache := identity.NewMemCache(10)
+	if err := cache.PutDid("example.social", staleDid); err != nil {
+		t.Fatal(err)
+	}
 	s.passport = identity.NewPassport(
 		&http.Client{Transport: failRoundTripper{}},
 		cache,
 		identity.WithTXTLookup(func(ctx context.Context, name string) ([]string, error) {
-			if name == "_atproto.example.social" {
+			if name == "_atproto.example.social." {
 				return []string{"did=" + rootDid}, nil
 			}
 			return nil, nil
@@ -140,13 +158,14 @@ func TestResolveHandleResolvesRootOfHandleDomainAndReturns400OnMiss(t *testing.T
 		return rec
 	}
 
-	// Bare root of a separate handle domain falls through to external verification.
+	// Bare root of a separate handle domain falls through to fresh external verification,
+	// bypassing any stale cached DID and updating the normalized cache entry.
 	rec := resolve("Example.Social")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), rootDid) {
 		t.Fatalf("root of handle domain: got %d %q, want 200 with %s", rec.Code, rec.Body.String(), rootDid)
 	}
 	if cached, ok := cache.GetDid("example.social"); !ok || cached != rootDid {
-		t.Fatalf("expected normalized cache entry for example.social, got %q %v", cached, ok)
+		t.Fatalf("expected refreshed normalized cache entry for example.social, got %q %v", cached, ok)
 	}
 	if _, ok := cache.GetDid("Example.Social"); ok {
 		t.Fatalf("mixed-case key should not be stored in cache")
