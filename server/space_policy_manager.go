@@ -12,7 +12,6 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
-	"gorm.io/gorm"
 )
 
 // Space policy management and authorization, following the reference PDS's
@@ -148,9 +147,7 @@ func prepareMemberListWrites(st *spaceStore, ref space.Ref, p *spacePolicy) ([]s
 func (s *Server) inAuthorityTx(ctx context.Context, authority string, fn func(st *spaceStore) error) error {
 	unlock := s.lockRepoWrite(authority)
 	defer unlock()
-	return s.db.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		return fn(s.spaceStore(tx, authority))
-	})
+	return s.spaceWriteTx(ctx, authority, fn)
 }
 
 func (s *Server) createSpace(ctx context.Context, ref space.Ref, rawPolicy map[string]any) (*spaceCommit, error) {

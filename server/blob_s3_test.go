@@ -1,14 +1,25 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/haileyok/cocoon/models"
+	"github.com/ipfs/go-cid"
 )
 
 // fakeS3 is a minimal path-style S3 endpoint serving GetObject and
@@ -58,6 +69,372 @@ func fakeS3(t *testing.T, bucket string, objects map[string]string) *httptest.Se
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+// Check the actual DeleteObjects requests since the last check, including
+// duplicate keys and any unexpected requests for another account's files.
+func recordS3Deletes(t *testing.T, s *Server) func(...string) {
+	t.Helper()
+	var mu sync.Mutex
+	var keys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			_, _ = io.Copy(io.Discard, r.Body)
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/bucket" || !r.URL.Query().Has("delete") {
+			t.Errorf("unexpected S3 request: %s %s", r.Method, r.URL)
+			w.WriteHeader(400)
+			return
+		}
+		var batch struct{ Object []struct{ Key string } }
+		if err := xml.NewDecoder(r.Body).Decode(&batch); err != nil || len(batch.Object) == 0 || len(batch.Object) > 500 {
+			t.Errorf("invalid delete batch: %d objects, %v", len(batch.Object), err)
+		}
+		mu.Lock()
+		for _, obj := range batch.Object {
+			keys = append(keys, obj.Key)
+		}
+		mu.Unlock()
+		_, _ = io.WriteString(w, `<DeleteResult/>`)
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(s.spaceJobs.wg.Wait)
+	s.s3Config = &S3Config{BlobstoreEnabled: true, Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1", AccessKey: "k", SecretKey: "s"}
+	return func(want ...string) {
+		t.Helper()
+		s.spaceJobs.wg.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		slices.Sort(keys)
+		slices.Sort(want)
+		if !slices.Equal(keys, want) {
+			t.Fatalf("S3 deletes = %v, want %v", keys, want)
+		}
+		keys = nil
+	}
+}
+
+func TestS3CleanupPublicWrites(t *testing.T) {
+	s := newTestServer(t)
+	s.repoman = NewRepoMan(s)
+	s.evtman = s.newTestEvtman(t)
+	account := s.createTestAccount(t, "cleanup.test")
+	s.seedGenesisRepo(t, account.Did, account.SigningKey)
+	check := recordS3Deletes(t, s)
+	c, rec := blobRecord(t, "photo")
+	uploadTestBlob(t, s, account, "photo")
+	uploadTestBlob(t, s, account, "photo")
+	create := Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: &rec}
+	remove := Op{Type: OpTypeDelete, Collection: create.Collection, Rkey: create.Rkey}
+	// A transient link keeps the upload available for later use, but private.
+	mustApply(t, s, account.Did, create, remove)
+	check()
+	assertBlobRefs(t, s, account.Did, c, 0)
+	assertListedBlobs(t, s, account.Did)
+
+	mustApply(t, s, account.Did, create)
+	create.Rkey = strPtr("two")
+	mustApply(t, s, account.Did, remove, create)
+	check()
+
+	// Indexing succeeds, but the enclosing transaction fails to publish.
+	if err := s.db.Client().Exec(`CREATE TRIGGER fail_event BEFORE INSERT ON event_records BEGIN SELECT RAISE(ABORT, 'test failure'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	remove.Rkey = create.Rkey
+	if _, err := s.repoman.applyWrites(t.Context(), mustRepoActor(t, s, account.Did).Repo, []Op{remove}, nil, nil); err == nil {
+		t.Fatal("expected event failure")
+	}
+	check()
+	assertBlobRefs(t, s, account.Did, c, 1)
+	if err := s.db.Client().Exec("DROP TRIGGER fail_event").Error; err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, s, account.Did, remove)
+	check("blobs/" + account.Did + "/" + c.String())
+	uploadTestBlob(t, s, account, "photo")
+	mustApply(t, s, account.Did, create)
+	assertBlobRefs(t, s, account.Did, c, 1)
+	check()
+}
+
+func TestS3CleanupSharedSpaceBlob(t *testing.T) {
+	p := newSpaceNet(t).newPDS()
+	alice := p.createActor("alice")
+	check := recordS3Deletes(t, p.s)
+	sp := createSpace(t, alice, spaceOpts{})
+	blob, c := spaceBlobsUpload(t, alice, []byte("shared"))
+	create := recordsCreateWrite("photo", "shared")
+	create["value"] = spaceBlobsRecord("shared", blob)
+	remove := map[string]any{"$type": "com.atproto.space.applyWrites#delete", "collection": testCollection, "rkey": "photo"}
+	mustOK(t, alice.post("com.atproto.space.applyWrites", map[string]any{
+		"repo": alice.did, "space": sp, "writes": []any{create, remove},
+	}))
+	check()
+	expectErr(t, spaceBlobsPublicGet(alice, c), 400, "BlobNotFound")
+
+	mustOK(t, doWrite(alice, sp, writeOpts{rkey: "photo", record: spaceBlobsRecord("shared", blob)}))
+	mustOK(t, alice.post("com.atproto.repo.createRecord", map[string]any{
+		"repo": alice.did, "collection": "app.bsky.actor.profile", "rkey": "self",
+		"record": map[string]any{"$type": "app.bsky.actor.profile", "avatar": blob},
+	}))
+	mustOK(t, alice.post("com.atproto.repo.deleteRecord", map[string]any{
+		"repo": alice.did, "collection": "app.bsky.actor.profile", "rkey": "self",
+	}))
+	check()
+	mustOK(t, doDel(alice, sp, "", "photo"))
+	check("blobs/" + alice.did + "/" + c)
+
+	// A positive legacy count can keep one of several rows for the same key.
+	blob, c = spaceBlobsUpload(t, alice, []byte("duplicate"))
+	mustOK(t, doWrite(alice, sp, writeOpts{rkey: "next", record: spaceBlobsRecord("next", blob)}))
+	if err := p.s.db.Client().Exec("UPDATE blobs SET ref_count = 1 WHERE did = ?", alice.did).Error; err != nil {
+		t.Fatal(err)
+	}
+	spaceBlobsUpload(t, alice, []byte("duplicate"))
+	mustOK(t, clearRecords(alice, sp))
+	check()
+	assertBlobRefs(t, p.s, alice.did, mustCid(t, c), 1)
+}
+
+func TestS3CleanupClearRecords(t *testing.T) {
+	p := newSpaceNet(t).newPDS()
+	alice := p.createActor("alice")
+	check := recordS3Deletes(t, p.s)
+	sp := createSpace(t, alice, spaceOpts{})
+	var want []string
+	for _, name := range []string{"first", "unknown", "last"} {
+		blob, c := spaceBlobsUpload(t, alice, []byte(name))
+		mustOK(t, doWrite(alice, sp, writeOpts{rkey: name, record: spaceBlobsRecord(name, blob)}))
+		if name == "unknown" {
+			// A missing storage value must neither abort the write nor imply S3.
+			if err := p.s.db.Client().Exec("UPDATE blobs SET storage = NULL WHERE did = ? AND cid = ?", alice.did, mustCid(t, c).Bytes()).Error; err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			want = append(want, "blobs/"+alice.did+"/"+c)
+		}
+	}
+	mustOK(t, clearRecords(alice, sp))
+	check(want...)
+}
+
+func TestS3CleanupSpaceImportRollback(t *testing.T) {
+	p := newSpaceNet(t).newPDS()
+	alice := p.createActor("alice")
+	check := recordS3Deletes(t, p.s)
+	sp := createSpace(t, alice, spaceOpts{policy: memberPolicy(map[string]any{"publishPolicy": true})})
+	archive := migrationGetRepo(t, alice, sp)
+	blob, c := spaceBlobsUpload(t, alice, []byte("photo"))
+	mustOK(t, doWrite(alice, sp, writeOpts{rkey: "photo", record: spaceBlobsRecord("photo", blob)}))
+
+	// Rebuilding the authority's published policy follows removal of the photo.
+	db := p.s.db.Client()
+	if err := db.Exec(`CREATE TRIGGER fail_policy BEFORE INSERT ON space_records BEGIN SELECT RAISE(ABORT, 'test failure'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if res := migrationImportRepo(t, alice, archive); res.status != http.StatusInternalServerError {
+		t.Fatalf("expected policy failure, got %d %s", res.status, res.raw)
+	}
+	check()
+	assertBlobRefs(t, p.s, alice.did, mustCid(t, c), 0)
+	if err := db.Exec("DROP TRIGGER fail_policy").Error; err != nil {
+		t.Fatal(err)
+	}
+	mustOK(t, migrationImportRepo(t, alice, archive))
+	check("blobs/" + alice.did + "/" + c)
+}
+
+func TestS3CleanupDeleteAccount(t *testing.T) {
+	s := newTestServer(t)
+	s.repoman = NewRepoMan(s)
+	s.evtman = s.newTestEvtman(t)
+	a := s.createTestAccount(t, "cleanup.test")
+	other := s.createTestAccount(t, "other.test")
+	uploadTestBlob(t, s, a, "local")
+	uploadTestBlob(t, s, other, "keep")
+	check := recordS3Deletes(t, s)
+	uploadTestBlob(t, s, other, "photo")
+	uploadTestBlob(t, s, a, "photo")
+	uploadTestBlob(t, s, a, "photo")
+	c, _ := blobRecord(t, "photo")
+	// The last statement fails after the account's files have been collected.
+	if err := s.db.Client().Exec(`CREATE TRIGGER fail_account BEFORE DELETE ON repos BEGIN SELECT RAISE(ABORT, 'test failure'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	deleteTestAccount(t, s, a, http.StatusInternalServerError)
+	check()
+	assertBlobRefs(t, s, a.Did, c, 0)
+	if err := s.db.Client().Exec("DROP TRIGGER fail_account").Error; err != nil {
+		t.Fatal(err)
+	}
+	deleteTestAccount(t, s, a, http.StatusOK)
+	check("blobs/" + a.Did + "/" + c.String())
+	assertBlobRefs(t, s, other.Did, c, 0)
+	var parts []models.BlobPart
+	if err := s.db.Client().Find(&parts).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 1 || string(parts[0].Data) != "keep" {
+		t.Fatal("only the other account's local file should remain")
+	}
+}
+
+func deleteTestAccount(t *testing.T, s *Server, a *testAccount, want int) {
+	t.Helper()
+	if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", a.Did).Updates(map[string]any{
+		"account_delete_code": "confirm", "account_delete_code_expires_at": time.Now().Add(time.Hour),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(ComAtprotoServerDeleteAccountRequest{Did: a.Did, Password: a.Password, Token: "confirm"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.deleteAccount", string(body), nil)
+	if err := s.handleServerDeleteAccount(e); err != nil || w.Code != want {
+		t.Fatalf("delete account: %d %s %v, want %d", w.Code, w.Body.String(), err, want)
+	}
+}
+
+func newTimedS3Server(t *testing.T) *Server {
+	t.Helper()
+	s := newTestServer(t)
+	s.s3Config = &S3Config{BlobstoreEnabled: true, Endpoint: "http://localhost:1", Bucket: "bucket", Region: "test", AccessKey: "k", SecretKey: "s"}
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	return s
+}
+
+func TestS3CleanupDeleteAccountAfterBatchTimeout(t *testing.T) {
+	s := newTimedS3Server(t)
+	s.evtman = s.newTestEvtman(t)
+	a := s.createTestAccount(t, "slow.test")
+	var files []models.Blob
+	for i := range 501 {
+		c, _ := blobRecord(t, fmt.Sprint(i))
+		files = append(files, models.Blob{Did: a.Did, Cid: c.Bytes(), Storage: "s3"})
+	}
+	if err := s.db.Client().CreateInBatches(files, 100).Error; err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		var sizes []int
+		http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			var batch struct{ Object []struct{ Key string } }
+			if err := xml.NewDecoder(r.Body).Decode(&batch); err != nil {
+				t.Fatal(err)
+			}
+			sizes = append(sizes, len(batch.Object))
+			if len(sizes) == 1 {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+		})
+		deleteTestAccount(t, s, a, http.StatusOK)
+		if !slices.Equal(sizes, []int{500, 1}) {
+			t.Fatalf("delete batches after timeout = %v, want [500 1]", sizes)
+		}
+	})
+}
+
+func TestS3CleanupShutdown(t *testing.T) {
+	s := newTimedS3Server(t)
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{}, 7)
+		http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			started <- struct{}{}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		for i := range 6 {
+			c, _ := blobRecord(t, fmt.Sprint(i))
+			s.queueS3Deletes(testDid, []cid.Cid{c})
+		}
+		synctest.Wait()
+		if len(started) != 5 {
+			t.Fatalf("started %d requests, want five running and one waiting", len(started))
+		}
+		start := time.Now()
+		s.drainSpaceJobs()
+		if elapsed := time.Since(start); elapsed != spaceJobsGrace {
+			t.Fatalf("shutdown took %s, want %s", elapsed, spaceJobsGrace)
+		}
+		c, _ := blobRecord(t, "after shutdown")
+		s.queueS3Deletes(testDid, []cid.Cid{c})
+		synctest.Wait()
+		if len(started) != 5 {
+			t.Fatal("cleanup started another request during or after shutdown")
+		}
+	})
+}
+
+func TestS3CleanupQueueWaitDoesNotConsumeTimeout(t *testing.T) {
+	s := newTimedS3Server(t)
+	synctest.Test(t, func(t *testing.T) {
+		// Five requests occupy the slots for 20 seconds. The sixth needs
+		// another 20 seconds, longer in total than one request's deadline.
+		start := time.Now()
+		completed := make(chan struct{}, 6)
+		http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			select {
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			case <-time.After(20 * time.Second):
+				completed <- struct{}{}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+			}
+		})
+		for i := range 6 {
+			c, _ := blobRecord(t, fmt.Sprint(i))
+			s.queueS3Deletes(testDid, []cid.Cid{c})
+		}
+		s.spaceJobs.wg.Wait()
+		if elapsed := time.Since(start); len(completed) != 6 || elapsed != 40*time.Second {
+			t.Fatalf("completed %d deletes in %s, want 6 in 40s", len(completed), elapsed)
+		}
+	})
+}
+
+func TestS3CleanupContinuesAfterBatchFailure(t *testing.T) {
+	s := newTestServer(t)
+	var logs bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	var mu sync.Mutex
+	var sizes []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var batch struct{ Object []struct{ Key string } }
+		if err := xml.NewDecoder(r.Body).Decode(&batch); err != nil {
+			t.Error(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		sizes = append(sizes, len(batch.Object))
+		if len(sizes) == 1 {
+			w.WriteHeader(403)
+			_, _ = io.WriteString(w, `<Error><Code>AccessDenied</Code></Error>`)
+			return
+		}
+		_, _ = io.WriteString(w, `<DeleteResult><Error><Key>failed</Key><Code>InvalidRequest</Code></Error></DeleteResult>`)
+	}))
+	defer srv.Close()
+	s.s3Config = &S3Config{BlobstoreEnabled: true, Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1", AccessKey: "k", SecretKey: "s"}
+	var files []cid.Cid
+	for i := range 501 {
+		c, _ := blobRecord(t, fmt.Sprint(i))
+		files = append(files, c)
+	}
+	s.deleteS3Blobs(t.Context(), testDid, files)
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(sizes, []int{500, 1}) || !strings.Contains(logs.String(), "AccessDenied") || !strings.Contains(logs.String(), "InvalidRequest") {
+		t.Fatalf("batch sizes: %v, logs: %s", sizes, logs.String())
+	}
 }
 
 func TestGetS3BlobKeyLayouts(t *testing.T) {

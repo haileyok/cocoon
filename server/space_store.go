@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"slices"
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
@@ -14,8 +16,9 @@ import (
 // (packages/pds/src/actor-store/space), scoped by the owning account's DID.
 
 type spaceStore struct {
-	db  *gorm.DB
-	did string
+	db        *gorm.DB
+	did       string
+	s3Deletes []cid.Cid
 }
 
 func (s *Server) spaceStore(tx *gorm.DB, did string) *spaceStore {
@@ -23,6 +26,20 @@ func (s *Server) spaceStore(tx *gorm.DB, did string) *spaceStore {
 		tx = s.db.Client()
 	}
 	return &spaceStore{db: tx, did: did}
+}
+
+// The caller holds the account write lock. Only queue files collected by a
+// successful transaction, including when an import makes several writes.
+func (s *Server) spaceWriteTx(ctx context.Context, did string, fn func(*spaceStore) error) error {
+	var st *spaceStore
+	err := s.db.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		st = s.spaceStore(tx, did)
+		return fn(st)
+	})
+	if err == nil {
+		s.queueS3Deletes(did, st.s3Deletes)
+	}
+	return err
 }
 
 func notFound(err error) bool { return errors.Is(err, gorm.ErrRecordNotFound) }
@@ -300,6 +317,7 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 	}
 	var ops []models.SpaceRecordOplog
 	var dropped []string
+	keep := make(map[string]bool)
 	for _, w := range writes {
 		prev, err := st.getRecordCid(w.Uri)
 		if err != nil {
@@ -346,6 +364,9 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 			if err := st.setRecordBlobs(w.Uri, w.Blobs); err != nil {
 				return nil, err
 			}
+			for _, b := range w.Blobs {
+				keep[b.String()] = true
+			}
 		}
 		repo.ApplyOp(space.RepoOp{Collection: w.Collection, Rkey: w.Rkey, Cid: cur, Prev: prev})
 		op := models.SpaceRecordOplog{Did: st.did, Space: uri, Rev: rev, Idx: len(ops), Action: w.Action, Uri: w.Uri, Collection: w.Collection, Rkey: w.Rkey}
@@ -366,6 +387,8 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 	if err := st.db.Create(&ops).Error; err != nil {
 		return nil, err
 	}
+	// Preserve uploads even when a later write in the batch removes the link.
+	dropped = slices.DeleteFunc(dropped, func(c string) bool { return keep[c] })
 	if err := st.gcBlobs(dropped); err != nil {
 		return nil, err
 	}

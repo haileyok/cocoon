@@ -108,11 +108,12 @@ func (st *spaceStore) gcBlobs(cids []string) error {
 		if inSpaces > 0 {
 			continue
 		}
-		if err := st.db.Exec("DELETE FROM blob_parts WHERE blob_id IN (SELECT id FROM blobs WHERE did = ? AND cid = ? AND ref_count <= 0)", st.did, c.Bytes()).Error; err != nil {
+		inS3, err := deleteUnreferencedBlob(st.db, st.did, c)
+		if err != nil {
 			return err
 		}
-		if err := st.db.Exec("DELETE FROM blobs WHERE did = ? AND cid = ? AND ref_count <= 0", st.did, c.Bytes()).Error; err != nil {
-			return err
+		if inS3 {
+			st.s3Deletes = append(st.s3Deletes, c)
 		}
 	}
 	return nil

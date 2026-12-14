@@ -10,6 +10,7 @@ import (
 	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
+	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -114,6 +115,27 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		}
 	}
 
+	var s3Deletes []cid.Cid
+	if s.s3Config != nil && s.s3Config.BlobstoreEnabled {
+		var stored [][]byte
+		if err := tx.Raw("SELECT DISTINCT cid FROM blobs WHERE did = ? AND storage = 's3'", req.Did).Scan(&stored).Error; err != nil {
+			logger.Error("error listing account blobs", "error", err)
+			return helpers.ServerError(e, nil)
+		}
+		for _, raw := range stored {
+			c, err := cid.Cast(raw)
+			if err != nil {
+				logger.Warn("skipping invalid S3 blob CID", "err", err)
+				continue
+			}
+			s3Deletes = append(s3Deletes, c)
+		}
+	}
+	// Accounts can still have database-backed files after switching to S3.
+	if err := tx.Exec("DELETE FROM blob_parts WHERE blob_id IN (SELECT id FROM blobs WHERE did = ?)", req.Did).Error; err != nil {
+		logger.Error("error deleting blob parts", "error", err)
+		return helpers.ServerError(e, nil)
+	}
 	if err := tx.Exec("DELETE FROM blobs WHERE did = ?", req.Did).Error; err != nil {
 		logger.Error("error deleting blobs", "error", err)
 		return helpers.ServerError(e, nil)
@@ -176,5 +198,10 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		},
 	})
 
+	if len(s3Deletes) > 0 {
+		// The account is gone. Give each batch its own deadline even if
+		// the client disconnects or an earlier batch times out.
+		s.deleteS3Blobs(context.WithoutCancel(ctx), req.Did, s3Deletes)
+	}
 	return e.NoContent(200)
 }

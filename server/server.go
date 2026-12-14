@@ -106,7 +106,7 @@ type Server struct {
 	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
 	relayStreams   relayStreams
 
-	// spaceJobs tracks background Spaces work (notification fan-out).
+	// spaceJobs tracks notification fan-out and post-commit S3 cleanup.
 	spaceJobs spaceJobs
 	// spaceWorker resends failed write notifications.
 	spaceWorker spaceWorker
@@ -133,9 +133,11 @@ type Server struct {
 	clientDisplays    cache.Cache[string, clientDisplay]
 	clientDisplayOnce sync.Once
 
-	dbName   string
-	dbType   string
-	s3Config *S3Config
+	dbName        string
+	dbType        string
+	s3Config      *S3Config
+	s3DeleteOnce  sync.Once
+	s3DeleteSlots chan struct{}
 }
 
 type Args struct {
@@ -979,8 +981,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err := s.httpd.Close(); err != nil {
 		logger.Error("error closing http server", "err", err)
 	}
-	// Like the reference PDS's background queue, finish accepted Spaces jobs:
-	// their notices to syncers were committed before they were sent.
+	// Like the reference PDS's background queue, drain post-commit work.
 	s.drainSpaceJobs()
 	<-streamsDone
 	// SQLite can finish a disk sync after cancellation. Let it release the

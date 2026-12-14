@@ -303,9 +303,8 @@ func (s *Server) handleSpaceNotifyCredentialsRevoked(e echo.Context) error {
 // cancelling them, so undelivered notices are queued for retry instead.
 const spaceJobsGrace = time.Second
 
-// spaceJobs tracks background Spaces work so shutdown can finish it. Slots are
-// only reserved under mu before closed is set, so none is added once
-// drainSpaceJobs begins waiting.
+// spaceJobs tracks notifications and blob cleanup. Slots are only reserved
+// under mu before closed is set, so none is added once shutdown starts waiting.
 type spaceJobs struct {
 	mu     sync.Mutex
 	closed bool
@@ -326,7 +325,7 @@ func errShuttingDown() *xrpcError {
 	return &xrpcError{Status: http.StatusServiceUnavailable, Name: "ServiceUnavailable", Message: "Server is shutting down; try again shortly"}
 }
 
-// reserveSpaceJob reserves a slot for background Spaces work, or returns nil
+// reserveSpaceJob reserves a slot for background work, or returns nil
 // once shutdown has stopped accepting it.
 func (s *Server) reserveSpaceJob() *spaceJob {
 	j := &s.spaceJobs
@@ -365,7 +364,7 @@ func (s *Server) goSpace(fn func(ctx context.Context)) {
 	}
 }
 
-// drainSpaceJobs stops accepting Spaces jobs and waits for the reserved ones.
+// drainSpaceJobs stops accepting jobs and waits for the reserved ones.
 // After spaceJobsGrace their context is cancelled, so pending deliveries fail
 // as retryable and are queued rather than lost.
 func (s *Server) drainSpaceJobs() {

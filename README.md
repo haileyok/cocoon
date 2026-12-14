@@ -298,9 +298,26 @@ If you previously allowed public access, also disable it on the bucket and CDN,
 purge cached copies and review what was exposed. Unsetting the URL alone does
 not revoke old links or recall downloaded copies.
 
-**Retention:** Deleting a record or account does not remove files from S3.
-Do not expire `blobs/` by age alone. Older files may still be in use by public
-or Space records, or needed to restore a database backup.
+**Cleanup:** With S3 blob storage enabled, Cocoon asks S3 to delete a file
+after a record change removes its last public or Space reference in that
+account. If a batch attaches a file and then removes the link, Cocoon keeps
+the upload. Importing a public repository also keeps existing uploads, even
+if the imported records no longer use them. Space imports check for files
+that are no longer in use.
+
+When you delete an account, Cocoon asks S3 to delete all known files for
+that account, including unattached uploads. Cocoon waits up to 30 seconds
+per batch of 500 files and continues with the next batch if one fails.
+Grant `s3:DeleteObject` only for `blobs/`, not backups.
+
+Cleanup is best effort. Failures and restarts can leave files behind. Cocoon
+does not sweep old uploads or legacy nested keys. Re-uploading the same file
+uses the same key, so a delayed delete can remove the new upload. Versioned
+buckets may keep older copies.
+
+Back up S3 files alongside the database. A database snapshot alone cannot
+restore deleted S3 files. Do not expire `blobs/` by age alone: older files
+may still be in use.
 
 #### Outbound proxy requests
 
