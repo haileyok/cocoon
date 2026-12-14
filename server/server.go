@@ -138,6 +138,7 @@ type Server struct {
 	s3Config      *S3Config
 	s3DeleteOnce  sync.Once
 	s3DeleteSlots chan struct{}
+	s3Pending     s3PendingDeletes
 }
 
 type Args struct {

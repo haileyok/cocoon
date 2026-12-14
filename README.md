@@ -311,9 +311,13 @@ per batch of 500 files and continues with the next batch if one fails.
 Grant `s3:DeleteObject` only for `blobs/`, not backups.
 
 Cleanup is best effort. Failures and restarts can leave files behind. Cocoon
-does not sweep old uploads or legacy nested keys. Re-uploading the same file
-uses the same key, so a delayed delete can remove the new upload. Versioned
-buckets may keep older copies.
+does not sweep old uploads or legacy nested keys. Versioned buckets may keep
+older copies.
+
+Re-uploading the same file uses the same key. While a delete of that key is
+still in progress, `com.atproto.repo.uploadBlob` returns HTTP 503
+`BlobPendingDeletion` so the delete cannot remove the new upload. Retry the
+upload after a moment.
 
 Back up S3 files alongside the database. A database snapshot alone cannot
 restore deleted S3 files. Do not expire `blobs/` by age alone: older files

@@ -437,6 +437,108 @@ func TestS3CleanupContinuesAfterBatchFailure(t *testing.T) {
 	}
 }
 
+// A queued delete that lands after the same file is uploaded again would
+// remove the new upload, so the upload is refused until the delete is done.
+func TestS3CleanupRefusesUploadDuringDelete(t *testing.T) {
+	for _, outcome := range []string{"answered", "no answer"} {
+		t.Run(outcome, func(t *testing.T) {
+			s := newTestServer(t)
+			s.repoman = NewRepoMan(s)
+			s.evtman = s.newTestEvtman(t)
+			account := s.createTestAccount(t, "reupload.test")
+			s.seedGenesisRepo(t, account.Did, account.SigningKey)
+			previous := s3DeleteSettle
+			s3DeleteSettle = 200 * time.Millisecond
+			defer func() { s3DeleteSettle = previous }()
+
+			var mu sync.Mutex
+			objects := map[string]string{}
+			var first sync.Once
+			arrived, release := make(chan struct{}), make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				key := strings.TrimPrefix(r.URL.Path, "/bucket/")
+				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				defer mu.Unlock()
+				switch r.Method {
+				case http.MethodPut:
+					objects[key] = string(body)
+				case http.MethodPost:
+					// The SDK retries a request that got no answer.
+					mu.Unlock()
+					first.Do(func() { close(arrived) })
+					<-release
+					mu.Lock()
+					for k := range objects {
+						if strings.Contains(string(body), k) {
+							delete(objects, k)
+						}
+					}
+					if outcome == "no answer" {
+						// S3 applied the delete but the reply never arrives.
+						panic(http.ErrAbortHandler)
+					}
+					_, _ = io.WriteString(w, `<DeleteResult/>`)
+				case http.MethodGet:
+					if _, ok := objects[key]; !ok {
+						w.WriteHeader(404)
+						_, _ = io.WriteString(w, `<Error><Code>NoSuchKey</Code></Error>`)
+						return
+					}
+					_, _ = io.WriteString(w, objects[key])
+				}
+			}))
+			defer srv.Close()
+			// Release the held delete even when the test fails early.
+			finish := sync.OnceFunc(func() { close(release) })
+			defer finish()
+			s.s3Config = &S3Config{BlobstoreEnabled: true, Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1", AccessKey: "k", SecretKey: "s"}
+			upload := func() int {
+				repo := mustRepoActor(t, s, account.Did)
+				e, w := newRequestContext("POST", "/xrpc/com.atproto.repo.uploadBlob", "photo", map[string]string{"Content-Type": "text/plain"})
+				e.Set("repo", repo)
+				if err := s.handleRepoUploadBlob(e); err != nil {
+					t.Fatal(err)
+				}
+				if w.Code == http.StatusServiceUnavailable && !strings.Contains(w.Body.String(), "BlobPendingDeletion") {
+					t.Fatalf("upload: %d %s", w.Code, w.Body.String())
+				}
+				return w.Code
+			}
+
+			c, rec := blobRecord(t, "photo")
+			if code := upload(); code != 200 {
+				t.Fatalf("first upload: %d", code)
+			}
+			create := Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: &rec}
+			mustApply(t, s, account.Did, create)
+			mustApply(t, s, account.Did, Op{Type: OpTypeDelete, Collection: create.Collection, Rkey: create.Rkey})
+			<-arrived
+			if code := upload(); code != http.StatusServiceUnavailable {
+				t.Fatalf("upload during the delete: %d, want 503", code)
+			}
+			finish()
+			s.spaceJobs.wg.Wait()
+			if outcome == "no answer" {
+				if code := upload(); code != http.StatusServiceUnavailable {
+					t.Fatalf("upload after an unanswered delete: %d, want 503", code)
+				}
+				time.Sleep(2 * s3DeleteSettle)
+			}
+
+			if code := upload(); code != 200 {
+				t.Fatalf("upload after the delete: %d", code)
+			}
+			create.Rkey = strPtr("two")
+			mustApply(t, s, account.Did, create)
+			e, w := newRequestContext("GET", "/xrpc/com.atproto.sync.getBlob?did="+account.Did+"&cid="+c.String(), "", nil)
+			if err := s.handleSyncGetBlob(e); err != nil || w.Code != 200 || w.Body.String() != "photo" {
+				t.Fatalf("getBlob for the new post: %d %s %v", w.Code, w.Body.String(), err)
+			}
+		})
+	}
+}
+
 func TestGetS3BlobKeyLayouts(t *testing.T) {
 	t.Parallel()
 
