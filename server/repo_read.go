@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"strings"
 
@@ -11,10 +13,16 @@ import (
 )
 
 // isAdminBasicAuth reports whether the request carries the admin's basic
-// auth credentials.
+// auth credentials. The password is compared in constant time, over SHA-256
+// digests so that its length doesn't show either.
 func (s *Server) isAdminBasicAuth(e echo.Context) bool {
 	username, password, ok := e.Request().BasicAuth()
-	return ok && s.config.AdminPassword != "" && username == "admin" && password == s.config.AdminPassword
+	if !ok || s.config.AdminPassword == "" {
+		return false
+	}
+	got, want := sha256.Sum256([]byte(password)), sha256.Sum256([]byte(s.config.AdminPassword))
+	passwordOK := subtle.ConstantTimeCompare(got[:], want[:]) == 1
+	return passwordOK && username == "admin"
 }
 
 func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
