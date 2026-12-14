@@ -306,6 +306,10 @@ func (s *Server) handleAccountSigninPost(e echo.Context) error {
 		return e.Redirect(303, signinPath(req.QueryParams))
 	}
 
+	if !s.loginLimits.allow(e, req.Username) {
+		return back("Too many sign-in attempts. Please wait a few minutes and try again.")
+	}
+
 	repo, err := s.lookupSigninRepo(ctx, req.Username)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {

@@ -59,6 +59,10 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 		}
 	}
 
+	if !s.loginLimits.allow(e, req.Identifier) {
+		return rateLimitExceeded(e)
+	}
+
 	req.Identifier = strings.ToLower(req.Identifier)
 	var idtype string
 	if _, err := syntax.ParseDID(req.Identifier); err == nil {
