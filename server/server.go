@@ -340,6 +340,19 @@ func (h *filteredHandler) WithGroup(name string) slog.Handler {
 	return &filteredHandler{level: h.level, handler: h.handler.WithGroup(name)}
 }
 
+// NewGormLogger returns a gorm logger that emits through the given slog logger,
+// so database logs are structured like the rest of the server's output. It
+// keeps the thresholds of gorm's default logger (warnings and errors, queries
+// slower than 200ms, missing records reported).
+func NewGormLogger(logger *slog.Logger) gormlogger.Interface {
+	return gormlogger.NewSlogLogger(logger.With("component", "gorm"), gormlogger.Config{
+		SlowThreshold:             200 * time.Millisecond,
+		LogLevel:                  gormlogger.Warn,
+		IgnoreRecordNotFoundError: false,
+		ParameterizedQueries:      false,
+	})
+}
+
 func New(args *Args) (*Server, error) {
 	if args.Logger == nil {
 		args.Logger = slog.Default()
@@ -492,7 +505,7 @@ func New(args *Args) (*Server, error) {
 		if args.DatabaseURL == "" {
 			return nil, fmt.Errorf("database-url must be set when using postgres")
 		}
-		gdb, err = gorm.Open(postgres.Open(args.DatabaseURL), &gorm.Config{})
+		gdb, err = gorm.Open(postgres.Open(args.DatabaseURL), &gorm.Config{Logger: NewGormLogger(args.Logger)})
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to postgres: %w", err)
 		}
@@ -507,7 +520,7 @@ func New(args *Args) (*Server, error) {
 		} else {
 			dsn += "?"
 		}
-		gdb, err = gorm.Open(sqlite.Open(dsn+"_busy_timeout=10000&_txlock=immediate"), &gorm.Config{})
+		gdb, err = gorm.Open(sqlite.Open(dsn+"_busy_timeout=10000&_txlock=immediate"), &gorm.Config{Logger: NewGormLogger(args.Logger)})
 		if err != nil {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
