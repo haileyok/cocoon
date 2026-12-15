@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/recording_blockstore"
@@ -15,7 +16,6 @@ import (
 	amst "github.com/jcalabro/atmos/mst"
 
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
 	atcrypto "github.com/jcalabro/atmos/crypto"
@@ -352,7 +352,7 @@ func TestApplyWritesFirehoseAfterRemovals(t *testing.T) {
 
 	ctx := context.Background()
 
-	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatalf("subscribe: %v", err)
 	}
@@ -365,7 +365,7 @@ func TestApplyWritesFirehoseAfterRemovals(t *testing.T) {
 			if e.RepoCommit == nil {
 				t.Fatalf("expected #commit event, got %+v", e)
 			}
-			return e.RepoCommit
+			return toIndigoCommit(t, e.RepoCommit)
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for firehose commit event")
 			return nil

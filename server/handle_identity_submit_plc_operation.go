@@ -6,12 +6,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
@@ -95,9 +95,9 @@ func (s *Server) handleSubmitPlcOperation(e echo.Context) error {
 		logger.Warn("error busting did doc", "error", err)
 	}
 
-	s.evtman.AddEvent(context.TODO(), &events.XRPCStreamEvent{
-		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
-			Did:  repo.Repo.Did,
+	s.evtman.AddEvent(context.TODO(), &firehose.Event{
+		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+			DID:  repo.Repo.Did,
 			Seq:  time.Now().UnixMicro(), // TODO: no
 			Time: time.Now().Format(httpclient.ISO8601),
 		},

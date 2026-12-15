@@ -13,8 +13,8 @@ import (
 
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrepo"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
@@ -323,7 +323,7 @@ func sortedKeys(m map[string]cbor.CID) []string {
 }
 
 // nextEvent waits for the next firehose event.
-func nextEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent) *events.XRPCStreamEvent {
+func nextEvent(t *testing.T, evts <-chan *firehose.Event) *firehose.Event {
 	t.Helper()
 	select {
 	case evt := <-evts:
@@ -340,7 +340,7 @@ func nextEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent) *events.XRPCSt
 func writeAfterRepair(t *testing.T, s *Server, did string, want map[string]cbor.CID) {
 	t.Helper()
 	ctx := context.Background()
-	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,8 +352,8 @@ func writeAfterRepair(t *testing.T, s *Server, did string, want map[string]cbor.
 	if sync.RepoSync == nil {
 		t.Fatalf("first event after a repairing write: want #sync, got %+v", sync)
 	}
-	if sync.RepoSync.Did != did {
-		t.Fatalf("#sync did = %s", sync.RepoSync.Did)
+	if sync.RepoSync.DID != did {
+		t.Fatalf("#sync did = %s", sync.RepoSync.DID)
 	}
 	cr, err := car.NewCarReader(bytes.NewReader(sync.RepoSync.Blocks))
 	if err != nil {
@@ -384,13 +384,13 @@ func writeAfterRepair(t *testing.T, s *Server, did string, want map[string]cbor.
 	if commit.RepoCommit == nil {
 		t.Fatalf("second event: want #commit, got %+v", commit)
 	}
-	if commit.RepoCommit.Since == nil || *commit.RepoCommit.Since != rc.Rev {
+	if !commit.RepoCommit.Since.HasVal() || commit.RepoCommit.Since.Val() != rc.Rev {
 		t.Fatalf("#commit since = %v, want the repaired rev %s", commit.RepoCommit.Since, rc.Rev)
 	}
-	if commit.RepoCommit.PrevData == nil || cid.Cid(*commit.RepoCommit.PrevData) != ipfscompat.ToIPFS(rc.Data) {
+	if !commit.RepoCommit.PrevData.HasVal() || cid.MustParse(commit.RepoCommit.PrevData.Val().Link) != ipfscompat.ToIPFS(rc.Data) {
 		t.Fatalf("#commit prevData = %v, want the repaired tree %s", commit.RepoCommit.PrevData, rc.Data)
 	}
-	if _, err := atp.VerifyCommitMessage(ctx, commit.RepoCommit); err != nil {
+	if _, err := atp.VerifyCommitMessage(ctx, toIndigoCommit(t, commit.RepoCommit)); err != nil {
 		t.Fatalf("relay verification of the write after repair: %v", err)
 	}
 
@@ -640,7 +640,7 @@ func TestRepairNegativeControl(t *testing.T) {
 		t.Fatalf("control fixture needs repair: %v", check.Problems())
 	}
 	ctx := context.Background()
-	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,10 +651,10 @@ func TestRepairNegativeControl(t *testing.T) {
 	if evt.RepoCommit == nil {
 		t.Fatalf("want #commit, got %+v", evt)
 	}
-	if evt.RepoCommit.Since == nil || *evt.RepoCommit.Since != l.rev {
+	if !evt.RepoCommit.Since.HasVal() || evt.RepoCommit.Since.Val() != l.rev {
 		t.Fatalf("since = %v, want the legacy rev %s (no repair commit in between)", evt.RepoCommit.Since, l.rev)
 	}
-	if cid.Cid(evt.RepoCommit.Commit) == before {
+	if cid.MustParse(evt.RepoCommit.Commit.Link) == before {
 		t.Fatal("head did not move")
 	}
 }
@@ -737,7 +737,7 @@ func repairState(t *testing.T, s *Server, did string) string {
 }
 
 // noEvent checks nothing was broadcast.
-func noEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent) {
+func noEvent(t *testing.T, evts <-chan *firehose.Event) {
 	t.Helper()
 	select {
 	case evt := <-evts:
@@ -783,7 +783,7 @@ func TestRepairSyncIsAtomic(t *testing.T) {
 	s, acct := newRepairServer(t)
 	l := untrimmedFixture(t, s, acct, 1, 1)
 	ctx := context.Background()
-	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -856,7 +856,7 @@ func TestRepairRefusesMissingNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

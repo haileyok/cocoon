@@ -10,11 +10,11 @@ import (
 	"sync"
 	"time"
 
-	comatproto "github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/lex/util"
 	"github.com/btcsuite/websocket"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/metrics"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 )
 
@@ -47,28 +47,8 @@ var (
 	wsPongTimeout  = 90 * time.Second
 )
 
-// subscribeReposMsgType maps a stream event to its com.atproto.sync.subscribeRepos
-// message frame type and the object to serialize. The bool is false for events
-// that are not message frames (e.g. error frames, handled separately).
-func subscribeReposMsgType(evt *events.XRPCStreamEvent) (string, util.CBOR, bool) {
-	switch {
-	case evt.RepoCommit != nil:
-		return "#commit", evt.RepoCommit, true
-	case evt.RepoSync != nil:
-		return "#sync", evt.RepoSync, true
-	case evt.RepoIdentity != nil:
-		return "#identity", evt.RepoIdentity, true
-	case evt.RepoAccount != nil:
-		return "#account", evt.RepoAccount, true
-	case evt.RepoInfo != nil:
-		return "#info", evt.RepoInfo, true
-	default:
-		return "", nil, false
-	}
-}
-
-// writeFrame writes one frame — the CBOR header followed by the body — to the
-// relay connection.
+// writeFrame writes one complete frame — the CBOR header followed by the body,
+// already encoded — to the relay connection.
 //
 // btcsuite/websocket buffers each frame inside the connection and flushes it
 // only when the writer is closed. A writer abandoned without Close is flushed
@@ -76,9 +56,9 @@ func subscribeReposMsgType(evt *events.XRPCStreamEvent) (string, util.CBOR, bool
 // reach the relay and be read as a malformed event. Every error path here
 // returns before Close and leaves the buffer untouched; the caller tears the
 // connection down so nothing stale is ever written.
-func writeFrame(conn *websocket.Conn, header *events.EventHeader, obj util.CBOR) error {
-	// Bound the whole frame: NextWriter, the CBOR writes below and Close all
-	// flush through the same socket, and any of them can block on a stalled peer.
+func writeFrame(conn *websocket.Conn, frame []byte) error {
+	// Bound the whole frame: NextWriter, the write below and Close all flush
+	// through the same socket, and any of them can block on a stalled peer.
 	if err := conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout)); err != nil {
 		return fmt.Errorf("setting websocket write deadline: %w", err)
 	}
@@ -88,11 +68,8 @@ func writeFrame(conn *websocket.Conn, header *events.EventHeader, obj util.CBOR)
 		return fmt.Errorf("opening websocket writer: %w", err)
 	}
 
-	if err := header.MarshalCBOR(wc); err != nil {
-		return fmt.Errorf("writing event header: %w", err)
-	}
-	if err := obj.MarshalCBOR(wc); err != nil {
-		return fmt.Errorf("writing event body: %w", err)
+	if _, err := wc.Write(frame); err != nil {
+		return fmt.Errorf("writing event frame: %w", err)
 	}
 	if err := wc.Close(); err != nil {
 		return fmt.Errorf("flushing event frame: %w", err)
@@ -104,44 +81,54 @@ func writeFrame(conn *websocket.Conn, header *events.EventHeader, obj util.CBOR)
 // writeErrorFrame writes an error frame (op -1) naming a lexicon error, which
 // is how a stream reports that it will not serve the request at all.
 func writeErrorFrame(conn *websocket.Conn, name, message string) error {
-	header := events.EventHeader{Op: events.EvtKindErrorFrame}
-	return writeFrame(conn, &header, &events.ErrorFrame{Error: name, Message: message})
+	frame, err := (&firehose.Event{Error: &firehose.ErrorFrame{Error: name, Message: message}}).AppendFrame(nil)
+	if err != nil {
+		return err
+	}
+	return writeFrame(conn, frame)
+}
+
+// infoEvent builds an #info message. Message is omitted when empty.
+func infoEvent(name, message string) *firehose.Event {
+	body := &comatproto.SyncSubscribeRepos_Info{Name: name}
+	if message != "" {
+		body.Message = gt.Some(message)
+	}
+	return &firehose.Event{RepoInfo: body}
 }
 
 // writeInfoFrame writes an #info message frame. The stream continues normally
 // afterwards — this is a notice, not a refusal — which is why it is a message
 // frame rather than an error frame.
 func writeInfoFrame(conn *websocket.Conn, name, message string) error {
-	header := events.EventHeader{Op: events.EvtKindMessage, MsgType: "#info"}
-	body := &comatproto.SyncSubscribeRepos_Info{Name: name}
-	if message != "" {
-		body.Message = &message
+	frame, err := infoEvent(name, message).AppendFrame(nil)
+	if err != nil {
+		return err
 	}
-	return writeFrame(conn, &header, body)
+	return writeFrame(conn, frame)
 }
 
-func writeEventFrame(conn *websocket.Conn, header *events.EventHeader, evt *events.XRPCStreamEvent) (string, error) {
-	var obj util.CBOR
-
-	if evt.Error != nil {
-		header.Op = events.EvtKindErrorFrame
-		header.MsgType = ""
-		obj = evt.Error
-	} else {
-		msgType, o, ok := subscribeReposMsgType(evt)
-		if !ok {
-			return "", errSkipEvent
-		}
-		header.Op = events.EvtKindMessage
-		header.MsgType = msgType
-		obj = o
+// writeEventFrame writes evt, reusing the broadcaster's preserialized frame
+// when there is one (played-back events are encoded here).
+func writeEventFrame(conn *websocket.Conn, evt *firehose.Event) (string, error) {
+	msgType, ok := evt.MsgType()
+	if !ok {
+		return "", errSkipEvent
 	}
 
-	if err := writeFrame(conn, header, obj); err != nil {
+	frame := evt.Preserialized
+	if frame == nil {
+		var err error
+		if frame, err = evt.AppendFrame(nil); err != nil {
+			return "", fmt.Errorf("encoding event frame: %w", err)
+		}
+	}
+
+	if err := writeFrame(conn, frame); err != nil {
 		return "", err
 	}
 
-	return header.MsgType, nil
+	return msgType, nil
 }
 
 // relayStreams owns connections hijacked by subscribeRepos. Admission and
@@ -344,7 +331,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		metrics.RelaysConnected.WithLabelValues(ident).Dec()
 	}()
 
-	evts, evtManCancel, err := s.evtman.Subscribe(ctx, ident, func(evt *events.XRPCStreamEvent) bool {
+	evts, evtManCancel, err := s.evtman.Subscribe(ctx, ident, func(evt *firehose.Event) bool {
 		return true
 	}, since)
 	if err != nil {
@@ -367,8 +354,6 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 			}
 		}
 	}()
-
-	header := events.EventHeader{Op: events.EvtKindMessage}
 
 	ping := time.NewTicker(wsPingInterval)
 	defer ping.Stop()
@@ -398,7 +383,7 @@ forward:
 				break forward
 			}
 
-			msgType, err := writeEventFrame(conn, &header, evt)
+			msgType, err := writeEventFrame(conn, evt)
 			if err != nil {
 				if errors.Is(err, errSkipEvent) {
 					logger.Warn("unrecognized event kind")

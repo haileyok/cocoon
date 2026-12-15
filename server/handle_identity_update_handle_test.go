@@ -17,8 +17,8 @@ import (
 
 	"github.com/bluesky-social/gttp"
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/mr-tron/base58"
@@ -204,7 +204,7 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	subCtx, cancelSub := context.WithCancel(context.Background())
 	defer cancelSub()
 	var handleInDBAtEvent string
-	evts, cancelEvt, err := s.evtman.Subscribe(subCtx, "update-handle-test", func(e *events.XRPCStreamEvent) bool {
+	evts, cancelEvt, err := s.evtman.Subscribe(subCtx, "update-handle-test", func(e *firehose.Event) bool {
 		if e.RepoIdentity != nil {
 			if a, err := s.getActorByHandle(context.Background(), newHandle); err == nil {
 				handleInDBAtEvent = a.Handle
@@ -251,7 +251,7 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 
 	select {
 	case evt := <-evts:
-		if evt.RepoIdentity.Did != alice.Did || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != newHandle {
+		if evt.RepoIdentity.DID != alice.Did || !evt.RepoIdentity.Handle.HasVal() || evt.RepoIdentity.Handle.Val() != newHandle {
 			t.Fatalf("unexpected identity event: %+v", evt.RepoIdentity)
 		}
 	case <-time.After(2 * time.Second):
@@ -287,7 +287,7 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	}
 	select {
 	case evt := <-evts:
-		if evt.RepoIdentity.Did != alice.Did || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != newHandle {
+		if evt.RepoIdentity.DID != alice.Did || !evt.RepoIdentity.Handle.HasVal() || evt.RepoIdentity.Handle.Val() != newHandle {
 			t.Fatalf("unexpected replay identity event: %+v", evt.RepoIdentity)
 		}
 	case <-time.After(2 * time.Second):
@@ -363,7 +363,7 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	}
 	select {
 	case evt := <-evts:
-		if evt.RepoIdentity.Did != alice.Did || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != retryHandle {
+		if evt.RepoIdentity.DID != alice.Did || !evt.RepoIdentity.Handle.HasVal() || evt.RepoIdentity.Handle.Val() != retryHandle {
 			t.Fatalf("unexpected retry identity event: %+v", evt.RepoIdentity)
 		}
 	case <-time.After(2 * time.Second):
@@ -563,7 +563,7 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		ServiceEndpoint: "https://" + testHostname,
 	}}
 
-	newDidWebServer := func(t *testing.T, status int, doc *identity.DidDoc) (*Server, *identity.MemCache, <-chan *events.XRPCStreamEvent) {
+	newDidWebServer := func(t *testing.T, status int, doc *identity.DidDoc) (*Server, *identity.MemCache, <-chan *firehose.Event) {
 		t.Helper()
 		s := newTestServer(t)
 		s.evtman = s.newTestEvtman(t)
@@ -614,7 +614,7 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 
 		subCtx, cancelSub := context.WithCancel(context.Background())
 		t.Cleanup(cancelSub)
-		evts, cancelEvt, err := s.evtman.Subscribe(subCtx, "did-web-test", func(e *events.XRPCStreamEvent) bool {
+		evts, cancelEvt, err := s.evtman.Subscribe(subCtx, "did-web-test", func(e *firehose.Event) bool {
 			return e.RepoIdentity != nil
 		}, nil)
 		if err != nil {
@@ -892,7 +892,7 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		}
 		select {
 		case evt := <-evts:
-			if evt.RepoIdentity.Did != webDid || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != newHandle {
+			if evt.RepoIdentity.DID != webDid || !evt.RepoIdentity.Handle.HasVal() || evt.RepoIdentity.Handle.Val() != newHandle {
 				t.Fatalf("unexpected identity event: %+v", evt.RepoIdentity)
 			}
 		case <-time.After(2 * time.Second):
@@ -1116,7 +1116,7 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			}
 			select {
 			case evt := <-evts:
-				if evt.RepoIdentity.Did != webDid || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != newHandle {
+				if evt.RepoIdentity.DID != webDid || !evt.RepoIdentity.Handle.HasVal() || evt.RepoIdentity.Handle.Val() != newHandle {
 					t.Fatalf("unexpected identity event: %+v", evt.RepoIdentity)
 				}
 			case <-time.After(2 * time.Second):

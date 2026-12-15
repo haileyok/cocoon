@@ -8,12 +8,13 @@ import (
 
 	"github.com/jcalabro/atmos/cbor"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/gt"
 	"gorm.io/gorm"
 )
 
@@ -79,7 +80,7 @@ func RunRecommitMigration(ctx context.Context, gdb *gorm.DB, opts RecommitOption
 	s := &Server{
 		db:     dbw,
 		logger: logger,
-		evtman: events.NewEventManager(persister),
+		evtman: firehose.NewEventManager(persister),
 		config: &config{BlockstoreVariant: bsv},
 	}
 	s.repoman = NewRepoMan(s)
@@ -142,17 +143,17 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 
 	now := time.Now().Format(httpclient.ISO8601)
 	handle := urepo.Actor.Handle
-	s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
-			Did:    did,
-			Handle: &handle,
+	s.evtman.AddEvent(ctx, &firehose.Event{
+		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+			DID:    did,
+			Handle: gt.Some(handle),
 			Time:   now,
 		},
 	})
-	s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-		RepoAccount: &atproto.SyncSubscribeRepos_Account{
+	s.evtman.AddEvent(ctx, &firehose.Event{
+		RepoAccount: &comatproto.SyncSubscribeRepos_Account{
 			Active: true,
-			Did:    did,
+			DID:    did,
 			Time:   now,
 		},
 	})

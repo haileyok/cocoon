@@ -8,7 +8,7 @@ import (
 
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/repo"
-	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/jcalabro/atmos"
 )
 
@@ -40,7 +40,7 @@ func TestReproRelayConsecutiveDeletes(t *testing.T) {
 	}
 	mustApply(t, s, did, ops...)
 
-	evts, cancel, err := s.evtman.Subscribe(context.Background(), "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, cancel, err := s.evtman.Subscribe(context.Background(), "test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatalf("subscribe: %v", err)
 	}
@@ -53,7 +53,7 @@ func TestReproRelayConsecutiveDeletes(t *testing.T) {
 			if e.RepoCommit == nil {
 				t.Fatalf("expected #commit, got %+v", e)
 			}
-			return e.RepoCommit
+			return toIndigoCommit(t, e.RepoCommit)
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for #commit event")
 			return nil

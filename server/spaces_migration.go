@@ -9,13 +9,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/plc"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -323,9 +323,9 @@ func (s *Server) publishAccountKemKey(ctx context.Context, repo *models.Repo) (s
 	if err := s.passport.BustDoc(ctx, repo.Did); err != nil {
 		s.logger.Warn("error busting did doc", "did", repo.Did, "err", err)
 	}
-	s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
-			Did:  repo.Did,
+	s.evtman.AddEvent(ctx, &firehose.Event{
+		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+			DID:  repo.Did,
 			Seq:  time.Now().UnixMicro(), // TODO: no
 			Time: time.Now().Format(httpclient.ISO8601),
 		},

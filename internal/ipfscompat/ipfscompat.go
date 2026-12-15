@@ -1,6 +1,7 @@
-// Package ipfscompat converts between atmos CIDs and go-cid at the boundary
-// with indigo's repo, MST, events and the go-ipfs blockstore interface.
-// It goes away once those are replaced (Step 5 and 6 of the atmos migration).
+// Package ipfscompat converts between atmos CIDs and go-cid. Since the
+// firehose moved to atmos types, the server binary uses it only where
+// lexdata accepts a go-cid value a caller may still put in a map; the rest of
+// its callers are the indigo-oracle tests in internal/atmoscompat and legacyrepo.
 package ipfscompat
 
 import (

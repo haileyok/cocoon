@@ -17,6 +17,9 @@ import (
 	"github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/gorilla/websocket"
+	"github.com/haileyok/cocoon/internal/firehose"
+	acomatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -214,10 +217,10 @@ func (f wsFrame) decodeInfo(t *testing.T) comatproto.SyncSubscribeRepos_Info {
 }
 
 func emitAccountEvent(s *Server) {
-	s.evtman.AddEvent(context.Background(), &events.XRPCStreamEvent{
-		RepoAccount: &comatproto.SyncSubscribeRepos_Account{
+	s.evtman.AddEvent(context.Background(), &firehose.Event{
+		RepoAccount: &acomatproto.SyncSubscribeRepos_Account{
 			Active: true,
-			Did:    "did:plc:retire",
+			DID:    "did:plc:retire",
 			Time:   time.Now().Format(time.RFC3339),
 		},
 	})
@@ -292,12 +295,12 @@ func TestSubscribeReposRetiresSubscriberAfterDisconnect(t *testing.T) {
 	}
 
 	// And the retired subscription must not keep absorbing broadcasts.
-	enqueuedBefore := counterTotal(t, "indigo_events_enqueued_for_broadcast_total")
+	enqueuedBefore := counterTotal(t, "cocoon_events_enqueued_for_broadcast_total")
 	for i := 0; i < 500; i++ {
 		emitAccountEvent(s)
 	}
 	time.Sleep(500 * time.Millisecond)
-	enqueuedAfter := counterTotal(t, "indigo_events_enqueued_for_broadcast_total")
+	enqueuedAfter := counterTotal(t, "cocoon_events_enqueued_for_broadcast_total")
 
 	if delta := enqueuedAfter - enqueuedBefore; delta != 0 {
 		t.Errorf("retired subscriber still receiving broadcasts: %.0f events enqueued after disconnect (want 0)", delta)
@@ -433,11 +436,11 @@ func TestSubscribeReposWriteDeadlineUnwindsOnWedgedPeer(t *testing.T) {
 	big := strings.Repeat("x", 256*1024)
 	unpinBy := time.Now().Add(30 * time.Second)
 	for i := 0; i < 20000; i++ {
-		s.evtman.AddEvent(context.Background(), &events.XRPCStreamEvent{
-			RepoAccount: &comatproto.SyncSubscribeRepos_Account{
+		s.evtman.AddEvent(context.Background(), &firehose.Event{
+			RepoAccount: &acomatproto.SyncSubscribeRepos_Account{
 				Active: true,
-				Did:    "did:plc:wedged",
-				Status: &big,
+				DID:    "did:plc:wedged",
+				Status: gt.Some(big),
 				Time:   time.Now().Format(time.RFC3339),
 			},
 		})
@@ -848,7 +851,7 @@ func TestCommitUpdateOpCarriesPrev(t *testing.T) {
 		t.Fatalf("getRepoActorByDid: %v", err)
 	}
 
-	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatalf("subscribe: %v", err)
 	}
@@ -860,7 +863,7 @@ func TestCommitUpdateOpCarriesPrev(t *testing.T) {
 			select {
 			case e := <-evts:
 				if e.RepoCommit != nil {
-					return e.RepoCommit
+					return toIndigoCommit(t, e.RepoCommit)
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("timed out waiting for #commit")

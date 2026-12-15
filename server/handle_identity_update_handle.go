@@ -15,17 +15,18 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/api/atproto"
 	atproto_identity "github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/jcalabro/atmos"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	atcrypto "github.com/jcalabro/atmos/crypto"
+	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -411,10 +412,10 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 	}
 
 	if s.evtman != nil {
-		s.evtman.AddEvent(context.TODO(), &events.XRPCStreamEvent{
-			RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
-				Did:    repo.Repo.Did,
-				Handle: to.StringPtr(req.Handle),
+		s.evtman.AddEvent(context.TODO(), &firehose.Event{
+			RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+				DID:    repo.Repo.Did,
+				Handle: gt.Some(req.Handle),
 				Seq:    time.Now().UnixMicro(), // TODO: no
 				Time:   time.Now().Format(httpclient.ISO8601),
 			},

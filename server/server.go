@@ -22,13 +22,13 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/domodwyer/mailyak/v3"
 	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/go-playground/validator"
 	"github.com/gorilla/sessions"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
@@ -92,7 +92,7 @@ type Server struct {
 	publicKid     string
 	repoman       *RepoMan
 	oauthProvider *provider.Provider
-	evtman        *events.EventManager
+	evtman        *firehose.EventManager
 	evtpersister  *DbPersister
 	passport      *identity.Passport
 	scopeResolver scopes.PermissionSetResolver
@@ -600,7 +600,7 @@ func New(args *Args) (*Server, error) {
 			BlockstoreVariant: args.BlockstoreVariant,
 			FallbackProxy:     args.FallbackProxy,
 		},
-		evtman:        events.NewEventManager(evtPersister),
+		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,
 		passport:      identity.NewPassport(nil, identity.NewMemCache(10_000), identity.WithPlcURL(plcURL)),
 		scopeResolver: scopes.NewIndigoResolverWithPLCURL(plcURL),

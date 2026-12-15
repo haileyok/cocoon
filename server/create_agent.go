@@ -8,14 +8,15 @@ import (
 
 	"github.com/jcalabro/atmos/cbor"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/jcalabro/atmos"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	atcrypto "github.com/jcalabro/atmos/crypto"
+	"github.com/jcalabro/gt"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -153,10 +154,10 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 	// Announce the new identity and repo head on the firehose, like
 	// createAccount does for an active account.
 	if s.evtman != nil {
-		s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-			RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
-				Did:    did,
-				Handle: &handle,
+		s.evtman.AddEvent(ctx, &firehose.Event{
+			RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+				DID:    did,
+				Handle: gt.Some(handle),
 				Time:   time.Now().Format(httpclient.ISO8601),
 			},
 		})
