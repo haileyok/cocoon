@@ -8,18 +8,18 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/jcalabro/atmos"
 )
 
 func localLexiconCBOR(t *testing.T, kind, id string) []byte {
 	t.Helper()
-	doc, err := atdata.UnmarshalJSON([]byte(fmt.Sprintf(`{"$type":"com.atproto.lexicon.schema","lexicon":1,"id":%q,"defs":{"main":{"type":%q,"title":"Local","key":"tid","collections":["com.example.record"],"permissions":[{"type":"permission","resource":"space","spaceType":"com.example.group","collection":["com.example.record"]}]}}}`, id, kind)))
+	doc, err := lexdata.ParseJSON([]byte(fmt.Sprintf(`{"$type":"com.atproto.lexicon.schema","lexicon":1,"id":%q,"defs":{"main":{"type":%q,"title":"Local","key":"tid","collections":["com.example.record"],"permissions":[{"type":"permission","resource":"space","spaceType":"com.example.group","collection":["com.example.record"]}]}}}`, id, kind)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := atdata.MarshalCBOR(doc)
+	raw, err := lexdata.EncodeCBOR(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestLocalLexiconResolution(t *testing.T) {
 					case "deep CBOR":
 						return append(bytes.Repeat([]byte{0x81}, 100), 0xf6), true, nil
 					case "oversized":
-						return make([]byte, atdata.MAX_CBOR_RECORD_SIZE+1), true, nil
+						return make([]byte, lexdata.MaxCBORRecordSize+1), true, nil
 					case "missing":
 						return nil, true, fmt.Errorf("local record missing")
 					case "database error":

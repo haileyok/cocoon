@@ -1,7 +1,9 @@
-// Package recordcbor decodes stored and imported record CBOR the way cocoon
+// Package legacyrecord is cocoon's record reader before Step 3 of the atmos
+// migration, kept as the baseline for differential tests and the inspector.
+// It decodes stored and imported record CBOR the way cocoon
 // serves it: indigo atdata first, then a lenient go-ipld-cbor fallback for
 // records earlier PDS versions wrote (for example with floats).
-package recordcbor
+package legacyrecord
 
 import (
 	"encoding/base64"

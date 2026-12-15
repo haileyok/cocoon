@@ -15,10 +15,12 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/models"
+	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
 	"github.com/jcalabro/atmos"
 	atcrypto "github.com/jcalabro/atmos/crypto"
+	"github.com/multiformats/go-multihash"
 )
 
 // Events share the repository database, as in production.
@@ -176,9 +178,19 @@ func TestCommitSinceUsesPreviousCommit(t *testing.T) {
 				if err := signCommit(&previous, key); err != nil {
 					t.Fatal(err)
 				}
-				data := MarshalableMap(previous.AsData())
-				root, err = putRecordBlock(t.Context(), bs, &data)
+				var buf bytes.Buffer
+				if err := previous.MarshalCBOR(&buf); err != nil {
+					t.Fatal(err)
+				}
+				root, err = cid.NewPrefixV1(cid.DagCBOR, multihash.SHA2_256).Sum(buf.Bytes())
 				if err != nil {
+					t.Fatal(err)
+				}
+				blk, err := blocks.NewBlockWithCid(buf.Bytes(), root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := bs.Put(t.Context(), blk); err != nil {
 					t.Fatal(err)
 				}
 				rev, wantSince = badRev, ""

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/jcalabro/atmos"
 )
 
@@ -52,7 +52,7 @@ func (r *IndigoResolver) resolveSpacePermissions(ctx context.Context, nsidStr st
 	if err != nil {
 		return nil, fmt.Errorf("could not resolve permission set %q: %w", nsidStr, err)
 	}
-	data, err := atdata.UnmarshalJSON(record)
+	data, err := lexdata.ParseJSON(record)
 	if err != nil {
 		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
 	}

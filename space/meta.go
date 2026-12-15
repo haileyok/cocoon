@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/jcalabro/atmos"
 )
 
@@ -76,7 +76,7 @@ func WriteSpaceMetaStar(w io.Writer, a SpaceMetaArchive) error {
 	}
 	type pair struct{ key, value []byte }
 	toPair := func(key string, value map[string]any) (pair, error) {
-		b, err := atdata.MarshalCBOR(value)
+		b, err := lexdata.EncodeCBOR(value)
 		return pair{[]byte(key), b}, err
 	}
 	var state, writers []pair
@@ -89,7 +89,7 @@ func WriteSpaceMetaStar(w io.Writer, a SpaceMetaArchive) error {
 	}
 	for _, wr := range a.Writers {
 		p, err := toPair(metaWriterKeyPrefix+wr.Did, map[string]any{
-			"repoRev": wr.RepoRev, "data": atdata.Bytes(wr.Data), "spaceRev": wr.SpaceRev,
+			"repoRev": wr.RepoRev, "data": lexdata.Bytes(wr.Data), "spaceRev": wr.SpaceRev,
 		})
 		if err != nil {
 			return err
@@ -177,7 +177,7 @@ func ReadSpaceMetaStar(r io.Reader) (*SpaceMetaArchive, error) {
 		}
 		prevKey = key
 
-		m, err := atdata.UnmarshalCBOR(value)
+		m, err := lexdata.DecodeCBOR(value)
 		if err != nil {
 			return nil, metaErr("invalid cbor at %s", keyStr)
 		}
@@ -226,7 +226,7 @@ func parseMetaWriter(key string, m map[string]any) (SpaceMetaWriter, error) {
 			return w, metaErr("invalid writer at %s: %q is not a TID", key, rev)
 		}
 	}
-	data, ok := m["data"].(atdata.Bytes)
+	data, ok := m["data"].(lexdata.Bytes)
 	if !ok {
 		return w, metaErr("invalid writer at %s: data must be bytes", key)
 	}

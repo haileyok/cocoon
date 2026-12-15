@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"gorm.io/driver/sqlite"
@@ -156,7 +156,7 @@ func TestRepoWriteAtomicity(t *testing.T) {
 				t.Fatalf("unexpected committed records: %v", leaves)
 			}
 			for key, record := range map[string]MarshalableMap{"existing": replacement, "created": postRecord("created")} {
-				want, err := atdata.MarshalCBOR(record)
+				want, err := lexdata.EncodeCBOR(record)
 				if err != nil {
 					t.Fatal(err)
 				}

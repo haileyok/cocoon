@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 )
 
 // listRecords orders records by rkey and pages with the last rkey as the cursor, as the reference PDS does,
@@ -16,7 +16,7 @@ import (
 func TestListRecordsOrdersByRkey(t *testing.T) {
 	s := newTestServer(t)
 	acct := s.createTestAccount(t, "lister.pds.test")
-	value, err := atdata.MarshalCBOR(map[string]any{"$type": "com.example.note"})
+	value, err := lexdata.EncodeCBOR(map[string]any{"$type": "com.example.note"})
 	if err != nil {
 		t.Fatal(err)
 	}

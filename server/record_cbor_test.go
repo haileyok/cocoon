@@ -10,10 +10,10 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
@@ -115,17 +115,17 @@ func TestLegacyFloatRecordLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	uploadTestBlob(t, s, account, floatUploadedPayload)
-	floatWithBlobBytes, err := atdata.MarshalCBOR(map[string]any{
+	floatWithBlobBytes, err := lexdata.EncodeCBOR(map[string]any{
 		"$type": "blue.skymap.geo.feature",
 		"title": "with-blob",
 		"lat":   -36.848461,
-		"photo": atdata.Blob{
-			Ref:      atdata.CIDLink(missingBlobCID),
+		"photo": lexdata.Blob{
+			Ref:      lexdata.CIDLink(missingBlobCID),
 			MimeType: "image/jpeg",
 			Size:     18,
 		},
-		"thumb": atdata.Blob{
-			Ref:      atdata.CIDLink(floatUploadedBlobCID),
+		"thumb": lexdata.Blob{
+			Ref:      lexdata.CIDLink(floatUploadedBlobCID),
 			MimeType: "text/plain",
 			Size:     int64(len(floatUploadedPayload)),
 		},
@@ -137,7 +137,7 @@ func TestLegacyFloatRecordLifecycle(t *testing.T) {
 	const uploadedPayload = "uploaded normal blob"
 	uploadedBlobCID, normalBlobRec := blobRecord(t, uploadedPayload)
 	uploadTestBlob(t, s, account, uploadedPayload)
-	normalPostBytes, err := atdata.MarshalCBOR(map[string]any(normalBlobRec))
+	normalPostBytes, err := lexdata.EncodeCBOR(map[string]any(normalBlobRec))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +420,7 @@ func TestLegacyFloatRecordLifecycle(t *testing.T) {
 	}
 }
 
-func TestUnmarshalRecordCBOR(t *testing.T) {
+func TestDecodeStoredRecord(t *testing.T) {
 	blobCID1, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum([]byte("modern blob"))
 	if err != nil {
 		t.Fatal(err)
@@ -462,7 +462,7 @@ func TestUnmarshalRecordCBOR(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := unmarshalRecordCBOR(raw)
+		got, err := lexdata.DecodeStoredRecord(raw)
 		if err != nil {
 			t.Fatalf("unmarshalRecordCBOR: %v", err)
 		}
@@ -478,13 +478,13 @@ func TestUnmarshalRecordCBOR(t *testing.T) {
 		if got["hugeFloat"] != 1e30 {
 			t.Fatalf("hugeFloat = %#v", got["hugeFloat"])
 		}
-		if got["link"] != atdata.CIDLink(linkCID) {
+		if got["link"] != lexdata.CIDLink(linkCID) {
 			t.Fatalf("link = %#v", got["link"])
 		}
-		if !bytes.Equal(got["raw"].(atdata.Bytes), []byte("hello")) {
+		if !bytes.Equal(got["raw"].(lexdata.Bytes), []byte("hello")) {
 			t.Fatalf("raw = %#v", got["raw"])
 		}
-		blobs := atdata.ExtractBlobs(got)
+		blobs := lexdata.ExtractBlobs(got)
 		if len(blobs) != 4 {
 			t.Fatalf("extracted %d blobs, want 4: %+v", len(blobs), blobs)
 		}
@@ -539,7 +539,7 @@ func TestUnmarshalRecordCBOR(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				if _, err := unmarshalRecordCBOR(tc.raw); err == nil {
+				if _, err := lexdata.DecodeStoredRecord(tc.raw); err == nil {
 					t.Fatalf("expected error for %s, got nil", tc.name)
 				}
 			})

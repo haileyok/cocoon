@@ -27,7 +27,8 @@ import (
 	acar "github.com/jcalabro/atmos/car"
 	acbor "github.com/jcalabro/atmos/cbor"
 
-	"github.com/haileyok/cocoon/internal/recordcbor"
+	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrecord"
+	"github.com/haileyok/cocoon/internal/lexdata"
 )
 
 // Dialect names the SQL database flavour, matching cocoon's --db-type.
@@ -93,6 +94,10 @@ const (
 	// Records cocoon reads only through its go-ipld-cbor fallback (indigo
 	// atdata rejects them). Reasons say whether atmos decodes and renders them.
 	KeyRecordNeedsFallback = "records/cocoon-reads-via-fallback-only"
+	// Records cocoon reads today that the Step 3 reader for the table refuses
+	// (lexdata.DecodeStoredRecord for repo records, lexdata.DecodeCBOR for
+	// space records): such a record would stop being served.
+	KeyRecordStep3Refuses = "records/step3-reader-refuses"
 	// Records holding a legacy blob object {cid, mimeType}.
 	KeyRecordLegacyBlob = "records/legacy-blob"
 	// Records cocoon serves whose JSON would differ, or fail, if rendered by
@@ -116,6 +121,7 @@ var Keys = []string{
 	KeyRecordCocoonUnreadable,
 	KeyRecordStrictReject,
 	KeyRecordNeedsFallback,
+	KeyRecordStep3Refuses,
 	KeyRecordLegacyBlob,
 	KeyRecordJSONDiffers,
 	KeyEventNonEmptyBlobs,
@@ -153,8 +159,8 @@ func Run(ctx context.Context, db *sql.DB, dialect Dialect) (*Report, error) {
 		in.stringCIDColumn("space_record_oplogs", "did || ' ' || space || ' ' || rev", "prev"),
 		// Repo records are read with cocoon's lenient reader; space records
 		// only ever with indigo atdata (server/handle_space_records.go).
-		in.recordValues("records", "did || '/' || nsid || '/' || rkey", recordcbor.Unmarshal),
-		in.recordValues("space_records", "uri", atdata.UnmarshalCBOR),
+		in.recordValues("records", "did || '/' || nsid || '/' || rkey", legacyrecord.Unmarshal, lexdata.DecodeStoredRecord),
+		in.recordValues("space_records", "uri", atdata.UnmarshalCBOR, lexdata.DecodeCBOR),
 		in.events,
 	}
 	for _, step := range steps {
@@ -312,11 +318,12 @@ func (in *inspector) stringCIDColumn(table, idExpr, col string) func() error {
 // recordReader is how cocoon decodes a table's stored record values.
 type recordReader func([]byte) (map[string]any, error)
 
-func (in *inspector) recordValues(table, idExpr string, cocoonRead recordReader) func() error {
-	return func() error { return in.recordValuesNow(table, idExpr, cocoonRead) }
+func (in *inspector) recordValues(table, idExpr string, cocoonRead, step3Read recordReader) func() error {
+	return func() error { return in.recordValuesNow(table, idExpr, cocoonRead, step3Read) }
 }
 
-func (in *inspector) recordValuesNow(table, idExpr string, cocoonRead recordReader) error {
+func (in *inspector) recordValuesNow(table, idExpr string, cocoonRead, step3Read recordReader) error {
+	step3 := in.cat(KeyRecordStep3Refuses)
 	unreadable := in.cat(KeyRecordCocoonUnreadable)
 	strict := in.cat(KeyRecordStrictReject)
 	fallback := in.cat(KeyRecordNeedsFallback)
@@ -334,8 +341,14 @@ func (in *inspector) recordValuesNow(table, idExpr string, cocoonRead recordRead
 		strict.Scanned++
 		fallback.Scanned++
 		legacy.Scanned++
+		step3.Scanned++
 
 		cv, cerr := cocoonRead(value)
+		if cerr == nil {
+			if _, err := step3Read(value); err != nil {
+				step3.flag(err.Error(), id)
+			}
+		}
 		_, ierr := atdata.UnmarshalCBOR(value)
 		av, aerr := acbor.Unmarshal(value)
 

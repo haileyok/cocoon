@@ -5,6 +5,7 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
@@ -97,7 +98,7 @@ func (s *Server) handleListRecords(e echo.Context) error {
 
 	items := []ComAtprotoRepoListRecordsRecordItem{}
 	for _, r := range records {
-		val, err := unmarshalRecordCBOR(r.Value)
+		val, err := lexdata.DecodeStoredRecord(r.Value)
 		if err != nil {
 			return err
 		}

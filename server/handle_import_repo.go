@@ -14,13 +14,14 @@ import (
 	"github.com/Azure/go-autorest/autorest/to"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
-	"github.com/ipld/go-car"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
@@ -149,7 +150,8 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 
 // Validate against the CAR alone, not blocks left over from an earlier repo.
 func readRepoImport(ctx context.Context, body []byte, did string) (*atp.Repo, []blocks.Block, []models.Record, string, error) {
-	// go-car can return EOF for truncated or empty sections as well as clean EOF.
+	// Frame-check every section up front, so a truncated or empty section is
+	// an error and never mistaken for a clean end of the CAR.
 	for remaining := body; len(remaining) > 0; {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, "", err
@@ -160,11 +162,11 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*atp.Repo, []
 		}
 		remaining = remaining[n+int(size):]
 	}
-	cs, err := car.NewCarReader(bytes.NewReader(body))
+	cs, err := carutil.NewReader(bytes.NewReader(body))
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
-	if len(cs.Header.Roots) != 1 {
+	if len(cs.Roots) != 1 {
 		return nil, nil, nil, "", fmt.Errorf("expected one CAR root")
 	}
 	bs := atp.NewTinyBlockstore()
@@ -185,7 +187,7 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*atp.Repo, []
 		}
 		imported = append(imported, block)
 	}
-	root, err := bs.Get(ctx, cs.Header.Roots[0])
+	root, err := bs.Get(ctx, cs.Roots[0])
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
@@ -199,7 +201,7 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*atp.Repo, []
 	if commit.DID != did {
 		return nil, nil, nil, "", fmt.Errorf("commit DID does not match account")
 	}
-	r, err := openRepo(ctx, bs, cs.Header.Roots[0], did)
+	r, err := openRepo(ctx, bs, cs.Roots[0], did)
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
@@ -234,7 +236,7 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*atp.Repo, []
 		if err != nil {
 			return err
 		}
-		if _, err := unmarshalRecordCBOR(block.RawData()); err != nil {
+		if _, err := lexdata.DecodeStoredRecord(block.RawData()); err != nil {
 			return err
 		}
 		records = append(records, models.Record{

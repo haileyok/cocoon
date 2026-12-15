@@ -7,7 +7,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
 	"github.com/multiformats/go-multihash"
@@ -57,7 +57,7 @@ type SerializedRecord struct {
 
 // SerializeRecord encodes a record (atproto data model) as DRISL.
 func SerializeRecord(collection, rkey string, record map[string]any) (SerializedRecord, error) {
-	b, err := atdata.MarshalCBOR(record)
+	b, err := lexdata.EncodeCBOR(record)
 	if err != nil {
 		return SerializedRecord{}, err
 	}
@@ -72,7 +72,7 @@ func RepoStarMeta(c Commit) map[string]any {
 		"repo":  c.Repo,
 		"space": c.Space,
 		"rev":   c.Rev,
-		"data":  atdata.Bytes(c.Data),
+		"data":  lexdata.Bytes(c.Data),
 	}
 }
 
@@ -105,7 +105,7 @@ func ParseRepoStarMeta(m map[string]any) (Commit, error) {
 	if _, err := atmos.ParseTID(c.Rev); err != nil {
 		return c, errors.New("rev: expected a TID")
 	}
-	data, ok := m["data"].(atdata.Bytes)
+	data, ok := m["data"].(lexdata.Bytes)
 	if !ok {
 		return c, errors.New("data: expected bytes")
 	}
@@ -215,9 +215,9 @@ func (r *RepoStarReader) Next() (*VerifiedRecord, error) {
 		return nil, verr("records out of order at %s", path)
 	}
 	r.prev = key
-	rec, err := atdata.UnmarshalCBOR(value)
+	rec, err := lexdata.DecodeCBOR(value)
 	if err != nil {
-		return nil, verr("invalid record cbor at %s", path)
+		return nil, verr("invalid record cbor at %s: %v", path, err)
 	}
 	c := cidForCBOR(value)
 	r.repo.Add(collection, rkey, c)
@@ -285,7 +285,7 @@ func VerifyRecord(uri, cidStr string, value map[string]any, p VerifyRecordParams
 	if err := VerifyRecordMac(uri, c, p.VerifyMacParams); err != nil {
 		return err
 	}
-	b, err := atdata.MarshalCBOR(value)
+	b, err := lexdata.EncodeCBOR(value)
 	if err != nil {
 		return verr("record value does not match its cid")
 	}

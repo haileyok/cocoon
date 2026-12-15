@@ -6,9 +6,9 @@ import (
 	"os"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -35,7 +35,7 @@ func putLocalLexicon(t *testing.T, s *Server, acct *testAccount, nsid, title str
 		"defs": map[string]any{"main": map[string]any{"type": "permission-set", "title": title, "permissions": []any{}}},
 	}
 	mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "com.atproto.lexicon.schema", Rkey: strPtr(nsid), Record: &record})
-	raw, err := atdata.MarshalCBOR(record)
+	raw, err := lexdata.EncodeCBOR(record)
 	if err != nil {
 		t.Fatal(err)
 	}

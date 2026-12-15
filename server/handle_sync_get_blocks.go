@@ -6,13 +6,11 @@ import (
 	"strings"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/carstore"
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/helpers"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
-	cbor "github.com/ipfs/go-ipld-cbor"
 	ipld "github.com/ipfs/go-ipld-format"
-	"github.com/ipld/go-car"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -93,10 +91,7 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Could not find cids: " + strings.Join(missing, ",")})
 	}
 
-	hb, err := cbor.DumpObject(&car.CarHeader{
-		Roots:   []cid.Cid{rc},
-		Version: 1,
-	})
+	hb, err := carutil.Header(rc)
 	if err != nil {
 		logger.Error("error encoding car header", "error", err)
 		return helpers.ServerError(e, nil)
@@ -106,11 +101,11 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 	res := e.Response()
 	res.Header().Set(echo.HeaderContentType, "application/vnd.ipld.car")
 	res.WriteHeader(200)
-	if _, err := carstore.LdWrite(res, hb); err != nil {
+	if _, err := res.Write(hb); err != nil {
 		return nil // client went away
 	}
 	for _, b := range found {
-		if _, err := carstore.LdWrite(res, b.Cid().Bytes(), b.RawData()); err != nil {
+		if err := carutil.WriteBlock(res, b.Cid().Bytes(), b.RawData()); err != nil {
 			return nil
 		}
 	}

@@ -11,7 +11,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	acbor "github.com/jcalabro/atmos/cbor"
 
-	"github.com/haileyok/cocoon/internal/recordcbor"
+	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrecord"
 )
 
 // Record CBOR built from the same JSON is byte-identical, and atmos renders
@@ -113,7 +113,7 @@ func TestLegacyBlobFromJSONKnownDifference(t *testing.T) {
 }
 
 // Known difference 1: which stored CBOR each decoder accepts. Cocoon reads
-// records with internal/recordcbor (atdata, then a go-ipld-cbor fallback).
+// records with internal/atmoscompat/legacyrecord (atdata, then a go-ipld-cbor fallback).
 // This pins atdata, cocoon's reader and atmos, so Step 3 can keep cocoon's
 // acceptance set exactly.
 func TestStoredRecordLeniency(t *testing.T) {
@@ -144,7 +144,7 @@ func TestStoredRecordLeniency(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, ierr := atdata.UnmarshalCBOR(b)
-			_, cerr := recordcbor.Unmarshal(b)
+			_, cerr := legacyrecord.Unmarshal(b)
 			_, aerr := acbor.Unmarshal(b)
 			if (ierr == nil) != tc.atdata || (cerr == nil) != tc.cocoon || (aerr == nil) != tc.atmo {
 				t.Errorf("accept: atdata=%v (want %v, err %v) cocoon=%v (want %v, err %v) atmos=%v (want %v, err %v)",

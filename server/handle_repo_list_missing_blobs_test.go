@@ -8,7 +8,7 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 )
@@ -27,7 +27,7 @@ func TestListMissingBlobsPagination(t *testing.T) {
 			var all []string
 			for i := range count {
 				c, record := blobRecord(t, fmt.Sprintf("payload-%d", i))
-				value, err := atdata.MarshalCBOR(map[string]any(record))
+				value, err := lexdata.EncodeCBOR(map[string]any(record))
 				if err != nil {
 					t.Fatal(err)
 				}

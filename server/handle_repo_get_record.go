@@ -5,6 +5,8 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
+
+	"github.com/haileyok/cocoon/internal/lexdata"
 )
 
 type ComAtprotoRepoGetRecordResponse struct {
@@ -48,7 +50,7 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 		})
 	}
 
-	val, err := unmarshalRecordCBOR(record.Value)
+	val, err := lexdata.DecodeStoredRecord(record.Value)
 	if err != nil {
 		return helpers.ServerError(e, nil)
 	}

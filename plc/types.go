@@ -3,8 +3,8 @@ package plc
 import (
 	"encoding/json"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	cbg "github.com/whyrusleeping/cbor-gen"
 )
 
@@ -45,7 +45,7 @@ func (po *Operation) MarshalCBOR() ([]byte, error) {
 		return nil, err
 	}
 
-	b, err = atdata.MarshalCBOR(m)
+	b, err = lexdata.EncodeCBOR(m)
 	if err != nil {
 		return nil, err
 	}

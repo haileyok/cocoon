@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
@@ -31,7 +31,7 @@ func blobRecord(t *testing.T, payload string) (cid.Cid, MarshalableMap) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blob := atdata.Blob{Ref: atdata.CIDLink(c), MimeType: "text/plain", Size: int64(len(payload))}
+	blob := lexdata.Blob{Ref: lexdata.CIDLink(c), MimeType: "text/plain", Size: int64(len(payload))}
 	return c, MarshalableMap{"$type": "app.bsky.feed.post", "embed": map[string]any{
 		"images": []any{map[string]any{"image": blob}, map[string]any{"image": blob}},
 	}}
@@ -324,8 +324,8 @@ func TestBlobReferenceExtraction(t *testing.T) {
 	c, rec := blobRecord(t, "nested blob")
 	otherCID, other := blobRecord(t, "another blob")
 	rec["other"] = map[string]any(other)
-	rec["ordinaryLink"] = atdata.CIDLink(cid.MustParse("bafkreigh2akiscaildc5fyk3eg6s6yxu2o2geslabjmxxmjmwkw2lxqg2e"))
-	raw, err := atdata.MarshalCBOR(rec)
+	rec["ordinaryLink"] = lexdata.CIDLink(cid.MustParse("bafkreigh2akiscaildc5fyk3eg6s6yxu2o2geslabjmxxmjmwkw2lxqg2e"))
+	raw, err := lexdata.EncodeCBOR(rec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,7 +432,7 @@ func TestIndexRecordsConcurrentSQLiteWriter(t *testing.T) {
 	account := s.createTestAccount(t, "concurrent-index.pds.test")
 	c, rec := blobRecord(t, "indexed blob")
 	uploadTestBlob(t, s, account, "indexed blob")
-	raw, err := atdata.MarshalCBOR(rec)
+	raw, err := lexdata.EncodeCBOR(rec)
 	if err != nil {
 		t.Fatal(err)
 	}

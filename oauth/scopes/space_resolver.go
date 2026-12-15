@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/lexsyntax"
 	"github.com/jcalabro/atmos"
 )
@@ -57,7 +57,7 @@ func (r *IndigoResolver) resolveSpace(ctx context.Context, nsidStr string) ([]st
 	if err != nil {
 		return nil, fmt.Errorf("could not resolve space type %q: %w", nsidStr, err)
 	}
-	data, err := atdata.UnmarshalJSON(record)
+	data, err := lexdata.ParseJSON(record)
 	if err != nil {
 		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
 	}

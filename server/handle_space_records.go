@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
@@ -34,7 +34,7 @@ func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey strin
 	if len(raw) == 0 || string(raw) == "null" {
 		return w, errInvalid("", "Input must have the property \"record\"")
 	}
-	rec, err := atdata.UnmarshalJSON(raw)
+	rec, err := lexdata.ParseJSON(raw)
 	if err != nil {
 		return w, errInvalid("InvalidRequest", "Invalid record: %v", err)
 	}
@@ -69,7 +69,7 @@ func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey strin
 		return w, errInvalid("InvalidRequest", "Record too large: %d bytes, max %d", len(sr.Bytes), space.MaxRecordSize)
 	}
 	w.Record = &sr
-	for _, b := range atdata.ExtractBlobs(rec) {
+	for _, b := range lexdata.ExtractBlobs(rec) {
 		w.Blobs = append(w.Blobs, b.Ref.CID())
 	}
 	w.Uri = ref.RecordURI(did, collection, w.Rkey)
@@ -447,7 +447,7 @@ func (s *Server) spaceReadAuth(e echo.Context) (*spaceReadParams, error) {
 }
 
 func decodeSpaceValue(b []byte) (map[string]any, error) {
-	return atdata.UnmarshalCBOR(b)
+	return lexdata.DecodeCBOR(b)
 }
 
 func (s *Server) handleSpaceGetRecord(e echo.Context) error {

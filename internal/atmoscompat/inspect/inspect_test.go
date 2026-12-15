@@ -239,7 +239,10 @@ func TestRunCountsEveryCategory(t *testing.T) {
 		KeyRecordStrictReject: 3,
 		// float32 (atmos cannot decode), float64 1.5 (atmos cannot render).
 		KeyRecordNeedsFallback: 2,
-		KeyRecordLegacyBlob:    1,
+		// float32 and unsorted: cocoon reads them today, Step 3 does not.
+		// float64 1.5 is kept (stored floats are allowed).
+		KeyRecordStep3Refuses: 2,
+		KeyRecordLegacyBlob:   1,
 		// float32 and unsorted (atmos cannot decode), float64 1.5 and 2.0
 		// (atmos cannot render).
 		KeyRecordJSONDiffers:  4,

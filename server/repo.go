@@ -12,14 +12,14 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/carstore"
 	"github.com/bluesky-social/indigo/events"
 	lexutil "github.com/bluesky-social/indigo/lex/util"
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/recording_blockstore"
@@ -27,8 +27,6 @@ import (
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	blockstore "github.com/ipfs/go-ipfs-blockstore"
-	cbor "github.com/ipfs/go-ipld-cbor"
-	"github.com/ipld/go-car"
 	"github.com/jcalabro/atmos"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/multiformats/go-multihash"
@@ -128,7 +126,7 @@ type FirehoseOp struct {
 }
 
 func (mm *MarshalableMap) MarshalCBOR(w io.Writer) error {
-	data, err := atdata.MarshalCBOR(*mm)
+	data, err := lexdata.EncodeCBOR(*mm)
 	if err != nil {
 		return err
 	}
@@ -491,7 +489,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				if err != nil {
 					return cid.Undef, err
 				}
-				out, err := atdata.UnmarshalJSON(b)
+				out, err := lexdata.ParseJSON(b)
 				if err != nil {
 					return cid.Undef, err
 				}
@@ -513,7 +511,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				}
 				ops = append(ops, atpOp)
 
-				d, err := atdata.MarshalCBOR(mm)
+				d, err := lexdata.EncodeCBOR(mm)
 				if err != nil {
 					return cid.Undef, err
 				}
@@ -565,7 +563,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				if err != nil {
 					return cid.Undef, err
 				}
-				out, err := atdata.UnmarshalJSON(b)
+				out, err := lexdata.ParseJSON(b)
 				if err != nil {
 					return cid.Undef, err
 				}
@@ -582,7 +580,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				}
 				ops = append(ops, atpOp)
 
-				d, err := atdata.MarshalCBOR(mm)
+				d, err := lexdata.EncodeCBOR(mm)
 				if err != nil {
 					return cid.Undef, err
 				}
@@ -634,11 +632,11 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	buf := new(bytes.Buffer)
 
 	// first write the car header to the buffer
-	hb, err := cbor.DumpObject(&car.CarHeader{
-		Roots:   []cid.Cid{newroot},
-		Version: 1,
-	})
-	if _, err := carstore.LdWrite(buf, hb); err != nil {
+	hb, err := carutil.Header(newroot)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := buf.Write(hb); err != nil {
 		return nil, err
 	}
 
@@ -674,7 +672,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			if err != nil {
 				return nil, err
 			}
-			if _, err := carstore.LdWrite(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
+			if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
 				return nil, err
 			}
 		} else if op.IsDelete() {
@@ -690,7 +688,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			if err != nil {
 				return nil, err
 			}
-			if _, err := carstore.LdWrite(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
+			if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
 				return nil, err
 			}
 		}
@@ -698,7 +696,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 
 	// write the writelog to the buffer
 	for _, blk := range bs.GetWriteLog() {
-		if _, err := carstore.LdWrite(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
+		if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
 			return nil, err
 		}
 	}
@@ -868,13 +866,13 @@ func getBlobCidsFromCbor(cbor []byte) ([]cid.Cid, error) {
 		return nil, nil
 	}
 
-	decoded, err := unmarshalRecordCBOR(cbor)
+	decoded, err := lexdata.DecodeStoredRecord(cbor)
 	if err != nil {
 		return nil, fmt.Errorf("error unmarshaling cbor: %w", err)
 	}
 
 	seen := make(map[cid.Cid]bool)
-	for _, blob := range atdata.ExtractBlobs(decoded) {
+	for _, blob := range lexdata.ExtractBlobs(decoded) {
 		c := cid.Cid(blob.Ref)
 		if !seen[c] {
 			cids = append(cids, c)

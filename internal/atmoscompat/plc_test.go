@@ -1,10 +1,17 @@
 package atmoscompat
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"strings"
 	"testing"
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/plc"
 	acrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -68,5 +75,65 @@ func TestPLCGenesisOpVerifiesWithIndigo(t *testing.T) {
 		if err := sigPub.HashAndVerify(b, raw); err == nil {
 			t.Fatalf("trial %d: wrong key verified", i)
 		}
+	}
+}
+
+// TestPLCOperationCBORParity: plc.Operation.MarshalCBOR (now lexdata) writes
+// the bytes the indigo atdata version wrote, so signatures and genesis DIDs
+// are unchanged. Covers the optional fields (prev, sig), empty and multi-entry
+// maps and lists, and non-ASCII strings.
+func TestPLCOperationCBORParity(t *testing.T) {
+	r := rand.New(rand.NewPCG(9, 10))
+	strs := []string{"", "did:key:zQ3sh", "at://alice.example.com", "https://pds.example.com", "AtprotoPersonalDataServer", "é🙂", "#atproto", "atproto_pds", strings.Repeat("x", 300)}
+	pick := func() string { return strs[r.IntN(len(strs))] + fmt.Sprint(r.IntN(3)) }
+	for range trials(5000, testing.Short()) {
+		op := &plc.Operation{
+			Type:                []string{"plc_operation", "plc_tombstone", "create"}[r.IntN(3)],
+			VerificationMethods: map[string]string{},
+			Services:            map[string]identity.OperationService{},
+		}
+		for range r.IntN(4) {
+			op.VerificationMethods[pick()] = pick()
+		}
+		for range r.IntN(5) {
+			op.RotationKeys = append(op.RotationKeys, pick())
+		}
+		for range r.IntN(4) {
+			op.AlsoKnownAs = append(op.AlsoKnownAs, pick())
+		}
+		for range r.IntN(3) {
+			op.Services[pick()] = identity.OperationService{Type: pick(), Endpoint: pick()}
+		}
+		if r.IntN(2) == 0 {
+			p := pick()
+			op.Prev = &p
+		}
+		if r.IntN(2) == 0 {
+			op.Sig = pick()
+		}
+		got, err := op.MarshalCBOR()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The pre-Step-3 implementation, verbatim but for the package name.
+		b, err := json.Marshal(op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
+		want, err := atdata.MarshalCBOR(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("PLC op CBOR differs for %s\n got =%x\n want=%x", b, got, want)
+		}
+	}
+	var nilOp *plc.Operation
+	if b, err := nilOp.MarshalCBOR(); err != nil || !bytes.Equal(b, []byte{0xf6}) {
+		t.Fatalf("nil op: %x %v", b, err)
 	}
 }

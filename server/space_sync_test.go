@@ -29,8 +29,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/space"
@@ -408,7 +408,7 @@ func syncAtdataFromJSON(v map[string]any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return atdata.UnmarshalJSON(raw)
+	return lexdata.ParseJSON(raw)
 }
 
 func TestSpaceSyncOplogPaging(t *testing.T) {

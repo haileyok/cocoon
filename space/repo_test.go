@@ -12,7 +12,7 @@ import (
 	"testing"
 	"testing/iotest"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
@@ -29,7 +29,7 @@ func starFrame(b []byte) []byte { return append(binary.AppendUvarint(nil, uint64
 
 func mustCBOR(t *testing.T, v map[string]any) []byte {
 	t.Helper()
-	b, err := atdata.MarshalCBOR(v)
+	b, err := lexdata.EncodeCBOR(v)
 	if err != nil {
 		t.Fatal(err)
 	}

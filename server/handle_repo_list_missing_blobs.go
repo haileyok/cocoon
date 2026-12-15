@@ -5,8 +5,8 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
@@ -106,15 +106,15 @@ func (s *Server) handleListMissingBlobs(e echo.Context) error {
 	})
 }
 
-func getBlobsFromRecord(data []byte) []atdata.Blob {
+func getBlobsFromRecord(data []byte) []lexdata.Blob {
 	if len(data) == 0 {
 		return nil
 	}
 
-	decoded, err := unmarshalRecordCBOR(data)
+	decoded, err := lexdata.DecodeStoredRecord(data)
 	if err != nil {
 		return nil
 	}
 
-	return atdata.ExtractBlobs(decoded)
+	return lexdata.ExtractBlobs(decoded)
 }
