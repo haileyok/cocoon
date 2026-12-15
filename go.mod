@@ -1,6 +1,6 @@
 module github.com/haileyok/cocoon
 
-go 1.26.10
+go 1.27.5
 
 godebug multipathtcp=0
 

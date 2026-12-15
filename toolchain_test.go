@@ -21,16 +21,19 @@ func TestSQLiteVersionIncludesWALResetUpdate(t *testing.T) {
 	t.Logf("linked SQLite %s", version)
 }
 
-// minPatchedGo is the oldest Go release that contains the crypto/x509
-// mitigation for CVE-2026-111943, which distrusted the eight eMudhra
-// intermediate CAs revoked with reason cACompromise on 2026-10-18.
+// minPatchedGo is the oldest Go release on the line cocoon builds with that
+// contains the crypto/x509 mitigation for CVE-2026-111943, which distrusted the
+// eight eMudhra intermediate CAs revoked with reason cACompromise on
+// 2026-10-18. The fix shipped in go1.26.10 and go1.27.3 (go.dev/issue/82349)
+// on the same day, so go1.27.0 through go1.27.2 compare above go1.26.10 but are
+// unpatched; the floor has to name the 1.27 release.
 //
 // Go's verifier performs no revocation checking on Linux, and the emSign roots
 // that signed the compromised intermediates are still present in the standard
 // CA bundles, so rebuilding against a patched toolchain is the only thing that
 // stops a forged chain from chaining through to a trusted root. See
 // https://go.dev/issue/82345.
-const minPatchedGo = "1.26.10"
+const minPatchedGo = "1.27.3"
 
 // TestGoToolchainIsPatchedForDistrustedCA guards the build wiring. The x509
 // distrust list is compiled into the toolchain, so a binary only inherits the

@@ -1,5 +1,5 @@
 ### Compile stage
-FROM golang:1.26.10-bookworm AS build-env
+FROM golang:1.27.5-bookworm AS build-env
 
 WORKDIR /dockerbuild
 ADD . .
