@@ -534,7 +534,7 @@ func TestApplyWritesBatchUpdateThenDeleteCleansBlock(t *testing.T) {
 	}
 }
 
-// TestRemovedBlocks unit-tests the diff helper directly.
+// TestRemovedBlocks unit-tests repocore.RemovedBlocks directly.
 func TestRemovedBlocks(t *testing.T) {
 	// leaf returns the record CID a tree assigns to the given key.
 	leaf := func(key string) cbor.CID { return cbor.ComputeCID(cbor.CodecDagCBOR, []byte("leaf-"+key)) }
@@ -557,16 +557,17 @@ func TestRemovedBlocks(t *testing.T) {
 		return root
 	}
 	// apply applies edits (nil removes) to the tree at prev, as applyWrites
-	// does, and returns the set removedBlocks reports.
+	// does, and returns the set RemovedBlocks reports.
 	apply := func(prev cbor.CID, edits map[string]*cbor.CID, extra ...[]byte) (map[cbor.CID]bool, cbor.CID) {
 		rbs := recording_blockstore.New(base)
 		tree := amst.LoadTree(rbs, prev)
-		var paths []string
+		var ops []*repocore.Op
 		for k, v := range edits {
-			paths = append(paths, k)
-			if _, err := repocore.ApplyOp(tree, k, v); err != nil {
+			op, err := repocore.ApplyOp(tree, k, v)
+			if err != nil {
 				t.Fatal(err)
 			}
+			ops = append(ops, op)
 		}
 		for _, b := range extra {
 			if err := rbs.PutBlock(cbor.ComputeCID(cbor.CodecDagCBOR, b), b); err != nil {
@@ -577,7 +578,7 @@ func TestRemovedBlocks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		removed, err := removedBlocks(rbs, tree, prev, data, prevCommit, newCommit, paths)
+		removed, err := repocore.RemovedBlocks(rbs, tree, prev, data, prevCommit, newCommit, ops)
 		if err != nil {
 			t.Fatal(err)
 		}

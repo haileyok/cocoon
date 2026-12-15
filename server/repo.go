@@ -180,36 +180,17 @@ func readRepoCommit(bs mst.BlockStore, root cbor.CID) (*arepo.Commit, error) {
 // commitRepo writes the tree's changed nodes and a new signed commit to bs,
 // and returns the commit's CID and rev.
 func commitRepo(bs mst.BlockStore, r *openedRepo, signingKey []byte) (cbor.CID, string, error) {
-	data, err := r.tree.WriteBlocks(bs)
-	if err != nil {
-		return cbor.CID{}, "", fmt.Errorf("writing MST blocks: %w", err)
-	}
-
-	commit := &arepo.Commit{
-		DID:     r.did,
-		Version: repocore.Version,
-		Data:    data,
-		Rev:     r.clock.Next().String(),
-	}
-
 	privkey, err := atcrypto.ParsePrivateK256(signingKey)
 	if err != nil {
 		return cbor.CID{}, "", fmt.Errorf("parsing signing key: %w", err)
 	}
-	if err := commit.Sign(privkey); err != nil {
-		return cbor.CID{}, "", fmt.Errorf("signing commit: %w", err)
-	}
-
-	commitCid, b, err := repocore.EncodeCommit(commit)
+	rev := r.clock.Next().String()
+	commitCid, data, err := repocore.CommitTree(bs, r.tree, r.did, rev, privkey)
 	if err != nil {
-		return cbor.CID{}, "", fmt.Errorf("marshaling commit: %w", err)
+		return cbor.CID{}, "", err
 	}
-	if err := bs.PutBlock(commitCid, b); err != nil {
-		return cbor.CID{}, "", fmt.Errorf("writing commit block: %w", err)
-	}
-
 	r.data = data
-	return commitCid, commit.Rev, nil
+	return commitCid, rev, nil
 }
 
 func putRecordBlock(bs mst.BlockStore, rec *MarshalableMap) (cbor.CID, error) {
@@ -222,99 +203,6 @@ func putRecordBlock(bs mst.BlockStore, rec *MarshalableMap) (cbor.CID, error) {
 		return cbor.CID{}, err
 	}
 	return c, nil
-}
-
-// removedBlocks returns the blocks a commit supersedes, to delete from
-// storage once it is persisted:
-//
-//   - MST node blocks reachable before and not now;
-//   - record blocks linked before and not now (updates and deletes);
-//   - the previous commit block;
-//   - blocks this commit wrote that ended up unlinked, eg a record created
-//     and then deleted in the same batch.
-//
-// The new commit block is always kept. This mirrors the reference PDS
-// DataDiff removedCids, including its cancel-out for same-batch churn.
-func removedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree, prevData, newData, prevCommit, newCommit cbor.CID, opPaths []string) ([]cbor.CID, error) {
-	diff, err := repocore.DiffTrees(bs, prevData, newData, bs.Wrote)
-	if err != nil {
-		return nil, err
-	}
-
-	// A record CID is linked if any key in the new tree holds it. The keys
-	// this commit touched answer most lookups; the whole tree is walked only
-	// for a CID they do not hold.
-	near := map[cbor.CID]bool{}
-	for _, p := range opPaths {
-		v, err := tree.Get(p)
-		if err != nil {
-			return nil, err
-		}
-		if v != nil {
-			near[*v] = true
-		}
-	}
-	var all map[cbor.CID]bool
-	leafLinked := func(c cbor.CID) (bool, error) {
-		if near[c] {
-			return true, nil
-		}
-		if all == nil {
-			all = map[cbor.CID]bool{}
-			if err := tree.Walk(func(_ string, v cbor.CID) error {
-				all[v] = true
-				return nil
-			}); err != nil {
-				return false, err
-			}
-		}
-		return all[c], nil
-	}
-	linked := func(c cbor.CID) (bool, error) {
-		if c == newCommit || diff.NewNodes[c] {
-			return true, nil
-		}
-		return leafLinked(c)
-	}
-
-	removed := map[cbor.CID]bool{}
-	consider := func(c cbor.CID) error {
-		if removed[c] {
-			return nil
-		}
-		ok, err := linked(c)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			removed[c] = true
-		}
-		return nil
-	}
-	for _, c := range diff.RemovedNodes {
-		if err := consider(c); err != nil {
-			return nil, err
-		}
-	}
-	for _, c := range diff.RemovedLeaves {
-		if err := consider(c); err != nil {
-			return nil, err
-		}
-	}
-	if err := consider(prevCommit); err != nil {
-		return nil, err
-	}
-	for _, b := range bs.GetWriteLog() {
-		if err := consider(b.CID); err != nil {
-			return nil, err
-		}
-	}
-
-	out := make([]cbor.CID, 0, len(removed))
-	for c := range removed {
-		out = append(out, c)
-	}
-	return out, nil
 }
 
 // errAccountTakenDown marks a write refused because the account is taken down.
@@ -439,10 +327,8 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 		prevData := r.data
 
 		entries = make([]models.Record, 0, len(writes))
-		var opPaths []string
 		for _, op := range writes {
 			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
-			opPaths = append(opPaths, path)
 
 			// validate the record key is actually valid
 			_, err := atmos.ParseRecordKey(*op.Rkey)
@@ -582,7 +468,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 		}
 		newData = r.data
 
-		removedCids, err = removedBlocks(bs, r.tree, prevData, newData, rootcid, newroot, opPaths)
+		removedCids, err = repocore.RemovedBlocks(bs, r.tree, prevData, newData, rootcid, newroot, ops)
 		if err != nil {
 			return cbor.CID{}, err
 		}
@@ -593,7 +479,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	}
 
 	// create a buffer for dumping our new cbor into
-	buf, err := commitCAR(bs, dbs, newroot, newData, ops)
+	buf, err := repocore.CommitCAR(bs, newroot, newData, ops)
 	if err != nil {
 		return nil, err
 	}
@@ -697,79 +583,6 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	return results, nil
 }
 
-// commitCAR is the firehose #commit's blocks: the new commit, the record
-// each create or update wrote and each delete removed, every block the
-// commit wrote, and every node on the path to each changed key in the new
-// tree. Those nodes are what a consumer needs to invert the commit; indigo
-// wrote them because it marked them dirty, atmos writes only nodes whose
-// content changed.
-func commitCAR(bs *recording_blockstore.RecordingBlockstore, dbs mst.BlockStore, newroot, newData cbor.CID, ops []*repocore.Op) ([]byte, error) {
-	var buf []byte
-	hb, err := carutil.Header(newroot)
-	if err != nil {
-		return nil, err
-	}
-	out := bytesWriter{&buf}
-	out.write(hb)
-	written := map[cbor.CID]bool{}
-	put := func(c cbor.CID) error {
-		if written[c] {
-			return nil
-		}
-		data, err := dbs.GetBlock(c)
-		if err != nil {
-			return err
-		}
-		written[c] = true
-		return carutil.WriteBlock(out, c.Bytes(), data)
-	}
-	for _, op := range ops {
-		switch {
-		case op.IsCreate() || op.IsUpdate():
-			if err := put(*op.Value); err != nil {
-				return nil, err
-			}
-		case op.IsDelete():
-			if err := put(*op.Prev); err != nil {
-				return nil, err
-			}
-		}
-	}
-	for _, blk := range bs.GetWriteLog() {
-		if written[blk.CID] {
-			continue
-		}
-		written[blk.CID] = true
-		if err := carutil.WriteBlock(out, blk.CID.Bytes(), blk.Data); err != nil {
-			return nil, err
-		}
-	}
-	for _, op := range ops {
-		if !op.IsCreate() && !op.IsUpdate() && !op.IsDelete() {
-			continue
-		}
-		path, _, err := repocore.PathNodes(dbs, newData, op.Path)
-		if err != nil {
-			return nil, err
-		}
-		for _, c := range path {
-			if err := put(c); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return buf, nil
-}
-
-type bytesWriter struct{ b *[]byte }
-
-func (w bytesWriter) Write(p []byte) (int, error) {
-	*w.b = append(*w.b, p...)
-	return len(p), nil
-}
-
-func (w bytesWriter) write(p []byte) { *w.b = append(*w.b, p...) }
-
 // getRecordProof returns the head commit and the blocks proving collection/
 // rkey under it: the commit, the MST nodes on the key's path and the record.
 func (rm *RepoMan) getRecordProof(ctx context.Context, urepo models.Repo, collection, rkey string) (cbor.CID, []carutil.Block, error) {
@@ -777,47 +590,12 @@ func (rm *RepoMan) getRecordProof(ctx context.Context, urepo models.Repo, collec
 	if err != nil {
 		return cbor.CID{}, nil, err
 	}
-
-	dbs := rm.s.getBlockstore(ctx, urepo.Did)
-	path := collection + "/" + rkey
-
-	commitData, err := dbs.GetBlock(commitCid)
-	if err != nil {
-		return cbor.CID{}, nil, fmt.Errorf("reading commit block for proof: %w", err)
-	}
-	commit, err := repocore.DecodeCommit(commitData)
-	if err != nil {
-		return cbor.CID{}, nil, fmt.Errorf("parsing commit block: %w", err)
-	}
-	if !validKeyLength(path) {
-		return cbor.CID{}, nil, repocore.ErrInvalidKey
-	}
-	nodes, recordCid, err := repocore.PathNodes(dbs, commit.Data, path)
+	proof, err := repocore.ProofBlocks(rm.s.getBlockstore(ctx, urepo.Did), commitCid, collection+"/"+rkey)
 	if err != nil {
 		return cbor.CID{}, nil, err
 	}
-	if recordCid == nil {
-		return cbor.CID{}, nil, fmt.Errorf("record not found: %s", path)
-	}
-
-	proof := []carutil.Block{{CID: commitCid, Data: commitData}}
-	for _, nc := range nodes {
-		b, err := dbs.GetBlock(nc)
-		if err != nil {
-			return cbor.CID{}, nil, fmt.Errorf("reading MST node for proof: %w", err)
-		}
-		proof = append(proof, carutil.Block{CID: nc, Data: b})
-	}
-	recordBlk, err := dbs.GetBlock(*recordCid)
-	if err != nil {
-		return cbor.CID{}, nil, fmt.Errorf("reading record block for proof: %w", err)
-	}
-	proof = append(proof, carutil.Block{CID: *recordCid, Data: recordBlk})
-
 	return commitCid, proof, nil
 }
-
-func validKeyLength(key string) bool { return len(key) > 0 && len(key) <= 1024 }
 
 // Each record contributes at most one reference to a given blob.
 func getBlobCidsFromCbor(raw []byte) ([]cidutil.Key, error) {

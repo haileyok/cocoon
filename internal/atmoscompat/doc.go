@@ -3,6 +3,8 @@
 // atmos. Each test requires identical bytes, CIDs or accept/reject results, or
 // pins a known difference so that a change on either side is noticed.
 //
-// The package has no non-test code besides this file and the inspect
-// subpackage. It is deleted once indigo is no longer a dependency.
+// The package has no non-test code besides this file. Its subpackages are
+// the inspect tool and the frozen pre-migration baselines the tests compare
+// against (legacyrecord, legacyrepo). All of it is deleted once indigo is no
+// longer a dependency.
 package atmoscompat

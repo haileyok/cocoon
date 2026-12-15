@@ -7,7 +7,11 @@
 //   - Op and ApplyOp, with indigo's operation rules;
 //   - VerifyStructure, indigo's commit structure check;
 //   - walks over node blocks for proofs, garbage collection and the blocks a
-//     commit supersedes.
+//     commit supersedes;
+//   - the commit pipeline (CommitTree, RemovedBlocks, CommitCAR), record
+//     proofs (ProofBlocks), the GC live set (Reachable) and import checks
+//     (ReadImport), kept apart from the server so the differential tests in
+//     internal/atmoscompat can run them against the pre-atmos code.
 package repocore
 
 import (
@@ -28,7 +32,7 @@ const Version = 3
 const maxDepth = 256
 
 // ErrInvalidKey is indigo's error for an empty or over-long key.
-var ErrInvalidKey = errors.New("invalid key")
+var ErrInvalidKey = errors.New("bytestring not a valid MST key")
 
 // maxKeyBytes is indigo's MAX_KEY_BYTES.
 const maxKeyBytes = 1024

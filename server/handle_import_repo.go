@@ -1,27 +1,21 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
-	"github.com/jcalabro/atmos/cbor"
-	"github.com/jcalabro/atmos/mst"
 	"github.com/labstack/echo/v4"
 )
 
@@ -148,96 +142,18 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 
 // Validate against the CAR alone, not blocks left over from an earlier repo.
 func readRepoImport(ctx context.Context, body []byte, did string) (*openedRepo, []carutil.Block, []models.Record, string, error) {
-	// Frame-check every section up front, so a truncated or empty section is
-	// an error and never mistaken for a clean end of the CAR.
-	for remaining := body; len(remaining) > 0; {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, nil, "", err
-		}
-		size, n := binary.Uvarint(remaining)
-		if n <= 0 || size == 0 || size > uint64(len(remaining)-n) {
-			return nil, nil, nil, "", fmt.Errorf("invalid CAR section length")
-		}
-		remaining = remaining[n+int(size):]
-	}
-	cs, err := carutil.NewReader(bytes.NewReader(body))
+	im, err := repocore.ReadImport(ctx, body, did)
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
-	if len(cs.Roots) != 1 {
-		return nil, nil, nil, "", fmt.Errorf("expected one CAR root")
-	}
-	bs := mst.NewMemBlockStore()
-	var imported []carutil.Block
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, nil, "", err
-		}
-		block, err := cs.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, nil, nil, "", err
-		}
-		if err := bs.PutBlock(block.CID, block.Data); err != nil {
-			return nil, nil, nil, "", err
-		}
-		imported = append(imported, block)
-	}
-	rootCid := cs.Roots[0]
-	commit, err := repocore.ReadCommit(bs, rootCid)
-	if err != nil {
-		return nil, nil, nil, "", err
-	}
-	if err := repocore.VerifyStructure(commit); err != nil {
-		return nil, nil, nil, "", err
-	}
-	if commit.DID != did {
-		return nil, nil, nil, "", fmt.Errorf("commit DID does not match account")
-	}
-	// openRepo loads every node, so a missing node (an incomplete tree) or
-	// a non-canonical one is rejected here.
-	r, err := openRepo(bs, rootCid, did)
-	if err != nil {
-		return nil, nil, nil, "", err
-	}
-	var records []models.Record
 	clock := atmos.NewTIDClock(0)
-	var previous string
-	err = r.tree.Walk(func(key string, c cbor.CID) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if key <= previous {
-			return fmt.Errorf("repository keys are not strictly ordered")
-		}
-		previous = key
-		nsid, rkey, ok := strings.Cut(key, "/")
-		if !ok {
-			return fmt.Errorf("invalid record path")
-		}
-		if _, err := atmos.ParseNSID(nsid); err != nil {
-			return err
-		}
-		if _, err := atmos.ParseRecordKey(rkey); err != nil {
-			return err
-		}
-		block, err := bs.GetBlock(c)
-		if err != nil {
-			return err
-		}
-		if _, err := lexdata.DecodeStoredRecord(block); err != nil {
-			return err
-		}
+	records := make([]models.Record, 0, len(im.Records))
+	for _, rec := range im.Records {
 		records = append(records, models.Record{
-			Did: did, CreatedAt: clock.Next().String(), Nsid: nsid, Rkey: rkey,
-			Cid: c.String(), Value: block,
+			Did: did, CreatedAt: clock.Next().String(), Nsid: rec.NSID, Rkey: rec.RKey,
+			Cid: rec.CID.String(), Value: rec.Data,
 		})
-		return nil
-	})
-	if err != nil {
-		return nil, nil, nil, "", err
 	}
-	return r, imported, records, commit.Rev, nil
+	r := &openedRepo{did: did, tree: im.Tree, data: im.Commit.Data, clock: repocore.ClockFor(im.Commit.Rev)}
+	return r, im.Blocks, records, im.Commit.Rev, nil
 }

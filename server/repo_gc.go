@@ -94,16 +94,14 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 	// block itself, all MST node blocks, and all record blocks. Keys compare
 	// rows by their exact bytes, as go-cid did.
 	bs := s.getBlockstore(ctx, did)
-	live := map[cidutil.Key]struct{}{cidutil.KeyOf(head): {}}
-	commit, err := readRepoCommit(bs, head)
+	reachable, err := repocore.Reachable(bs, head)
 	if err != nil {
 		res.Err = fmt.Errorf("open repo at head: %w", err)
 		return res
 	}
-	add := func(c cbor.CID) { live[cidutil.KeyOf(c)] = struct{}{} }
-	if err := repocore.WalkNodes(bs, commit.Data, add, func(_ string, c cbor.CID) { add(c) }); err != nil {
-		res.Err = fmt.Errorf("open repo at head: %w", err)
-		return res
+	live := make(map[cidutil.Key]struct{}, len(reachable))
+	for c := range reachable {
+		live[cidutil.KeyOf(c)] = struct{}{}
 	}
 
 	res.LiveBlocks = int64(len(live))
