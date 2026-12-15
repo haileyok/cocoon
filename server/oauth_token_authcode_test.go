@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/atproto/lexicon"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/internal/lexschema"
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
@@ -179,9 +179,9 @@ func confidentialClientFixture(t *testing.T, s *Server, form url.Values, grantTy
 
 type codeExchangeResolver func(context.Context)
 
-func (f codeExchangeResolver) ResolvePermissionSet(ctx context.Context, _ string) (*lexicon.SchemaPermissionSet, error) {
+func (f codeExchangeResolver) ResolvePermissionSet(ctx context.Context, _ string) (*lexschema.SchemaPermissionSet, error) {
 	f(ctx)
-	return &lexicon.SchemaPermissionSet{Permissions: []lexicon.SchemaPermission{
+	return &lexschema.SchemaPermissionSet{Permissions: []lexschema.SchemaPermission{
 		{Resource: "repo", Collection: []string{"com.example.record"}, Action: []string{"create"}},
 	}}, nil
 }

@@ -18,7 +18,7 @@ type SpaceTypeResolver interface {
 }
 
 // ResolveSpaceCollections resolves a space type's declared collections.
-func (r *IndigoResolver) ResolveSpaceCollections(ctx context.Context, nsidStr string) ([]string, error) {
+func (r *LexiconResolver) ResolveSpaceCollections(ctx context.Context, nsidStr string) ([]string, error) {
 	key := "space:" + nsidStr
 	r.mu.Lock()
 	if e, ok := r.spaceCache[key]; ok && time.Now().Before(e.expires) {
@@ -48,7 +48,7 @@ type spaceCacheEntry struct {
 	expires     time.Time
 }
 
-func (r *IndigoResolver) resolveSpace(ctx context.Context, nsidStr string) ([]string, error) {
+func (r *LexiconResolver) resolveSpace(ctx context.Context, nsidStr string) ([]string, error) {
 	nsid, err := atmos.ParseNSID(nsidStr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)

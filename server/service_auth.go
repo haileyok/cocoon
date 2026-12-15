@@ -5,10 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/identity"
-	atproto_identity "github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/jcalabro/atmos"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -60,39 +58,9 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 			return nil, fmt.Errorf("unable to resolve did %s: %s", did, err)
 		}
 
-		verificationMethods := make([]atproto_identity.DocVerificationMethod, len(didDoc.VerificationMethods))
-		for i, verificationMethod := range didDoc.VerificationMethods {
-			verificationMethods[i] = atproto_identity.DocVerificationMethod{
-				ID:                 verificationMethod.Id,
-				Type:               verificationMethod.Type,
-				PublicKeyMultibase: verificationMethod.PublicKeyMultibase,
-				Controller:         verificationMethod.Controller,
-			}
-		}
-		services := make([]atproto_identity.DocService, len(didDoc.Service))
-		for i, service := range didDoc.Service {
-			services[i] = atproto_identity.DocService{
-				ID:              service.Id,
-				Type:            service.Type,
-				ServiceEndpoint: service.ServiceEndpoint,
-			}
-		}
-		parsedIdentity := atproto_identity.ParseIdentity(&identity.DIDDocument{
-			DID:                syntax.DID(did),
-			AlsoKnownAs:        didDoc.AlsoKnownAs,
-			VerificationMethod: verificationMethods,
-			Service:            services,
-		})
-
-		key, err := parsedIdentity.PublicKey()
+		pub, err := identity.AtprotoSigningKey(did.String(), didDoc.VerificationMethods)
 		if err != nil {
 			return nil, fmt.Errorf("signing key not found for did %s: %s", did, err)
-		}
-		// Identity resolution is still indigo's (until Step 7 of the atmos
-		// migration); carry the key across as its did:key.
-		pub, err := atcrypto.ParsePublicDIDKey(key.DIDKey())
-		if err != nil {
-			return nil, fmt.Errorf("signing key for did %s: %s", did, err)
 		}
 		return pub, nil
 	})

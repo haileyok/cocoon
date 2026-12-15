@@ -1,6 +1,13 @@
 package atmoscompat
 
 import (
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
 	"github.com/ipfs/go-cid"
 	acbor "github.com/jcalabro/atmos/cbor"
 	"github.com/multiformats/go-multihash"
@@ -46,4 +53,41 @@ func trials(full int, short bool) int {
 		return max(full/10, 1)
 	}
 	return full
+}
+
+// indigoTestdata lists files with suffix under a directory of the indigo
+// module (its interop fixtures).
+func indigoTestdata(t *testing.T, dir, suffix string) []string {
+	t.Helper()
+	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/bluesky-social/indigo").Output()
+	if err != nil {
+		t.Fatalf("locating indigo module: %v", err)
+	}
+	root := filepath.Join(strings.TrimSpace(string(out)), dir)
+	var paths []string
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(path, suffix) {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) == 0 {
+		t.Fatalf("no %s files under %s", suffix, root)
+	}
+	return paths
+}
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

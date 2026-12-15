@@ -14,13 +14,13 @@ import (
 // SpacePermissionSetResolver resolves the space permissions an include:
 // permission set grants. Permission sets may hold space permissions
 // ({"resource": "space", "spaceType": ..., "authority", "skey", "collection",
-// "action", "manage"}), which indigo's permission-set schema doesn't model.
+// "action", "manage"}), which the lexschema permission-set type doesn't model.
 type SpacePermissionSetResolver interface {
 	ResolveSpacePermissions(ctx context.Context, nsid string) ([]*SpacePermission, error)
 }
 
 // ResolveSpacePermissions resolves a permission set's space permissions.
-func (r *IndigoResolver) ResolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
+func (r *LexiconResolver) ResolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
 	key := "set:" + nsidStr
 	r.mu.Lock()
 	if e, ok := r.spaceCache[key]; ok && time.Now().Before(e.expires) {
@@ -43,7 +43,7 @@ func (r *IndigoResolver) ResolveSpacePermissions(ctx context.Context, nsidStr st
 	return perms, err
 }
 
-func (r *IndigoResolver) resolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
+func (r *LexiconResolver) resolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
 	nsid, err := atmos.ParseNSID(nsidStr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)

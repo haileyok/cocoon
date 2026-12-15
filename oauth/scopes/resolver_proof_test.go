@@ -10,11 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	indigocrypto "github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
@@ -22,6 +20,7 @@ import (
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/mr-tron/base58"
 	"github.com/multiformats/go-multihash"
+	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
 
 // Builds real signed repository proofs; corruptions retain every other layer
@@ -273,14 +272,13 @@ func TestVerifyLexiconProof(t *testing.T) {
 		} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {
 				proof, pub := lexiconProofFixture(t, kind, mode)
-				ident := &identity.Identity{DID: syntax.DID("did:plc:abcdefghijklmnopqrstuvwx"), Keys: map[string]identity.VerificationMethod{
+				ident := &identity.AtprotoIdentity{DID: "did:plc:abcdefghijklmnopqrstuvwx", Keys: map[string]identity.VerificationMethod{
 					"atproto": {Type: "Multikey", PublicKeyMultibase: pub},
 				}}
 				if strings.HasPrefix(mode, "legacy") {
-					// The legacy verification-method form needs uncompressed
-					// k256 bytes, which only indigo exposes; identity is still
-					// indigo's until Step 7.
-					key, err := indigocrypto.ParsePublicMultibase(pub)
+					// The legacy verification-method form carries uncompressed
+					// SEC1 bytes.
+					key, err := atcrypto.ParsePublicMultibase(pub)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -289,7 +287,7 @@ func TestVerifyLexiconProof(t *testing.T) {
 						keyType = "EcdsaSecp256r1VerificationKey2019"
 					}
 					ident.Keys["atproto"] = identity.VerificationMethod{
-						Type: keyType, PublicKeyMultibase: "z" + base58.Encode(key.UncompressedBytes()),
+						Type: keyType, PublicKeyMultibase: "z" + base58.Encode(uncompressedKeyBytes(t, key)),
 					}
 				}
 				if mode == "missing key" {
@@ -344,4 +342,22 @@ func TestLexiconProofSigningKeyBounds(t *testing.T) {
 			})
 		}
 	}
+}
+
+// uncompressedKeyBytes returns the uncompressed SEC1 encoding of a P-256 or
+// K-256 public key.
+func uncompressedKeyBytes(t *testing.T, key atcrypto.PublicKey) []byte {
+	t.Helper()
+	switch k := key.(type) {
+	case *atcrypto.P256PublicKey:
+		return k.UncompressedBytes()
+	case *atcrypto.K256PublicKey:
+		pub, err := secp256k1secec.NewPublicKey(k.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pub.Point().UncompressedBytes()
+	}
+	t.Fatalf("unexpected key type %T", key)
+	return nil
 }

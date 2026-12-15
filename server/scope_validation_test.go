@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/lexicon"
+	"github.com/haileyok/cocoon/internal/lexschema"
 )
 
 // stubResolver is a hermetic PermissionSetResolver: only NSIDs in valid resolve.
@@ -16,9 +16,9 @@ type stubResolver struct {
 	valid map[string]bool
 }
 
-func (r stubResolver) ResolvePermissionSet(ctx context.Context, nsid string) (*lexicon.SchemaPermissionSet, error) {
+func (r stubResolver) ResolvePermissionSet(ctx context.Context, nsid string) (*lexschema.SchemaPermissionSet, error) {
 	if r.valid[nsid] {
-		return &lexicon.SchemaPermissionSet{}, nil
+		return &lexschema.SchemaPermissionSet{}, nil
 	}
 	return nil, fmt.Errorf("permission set %q not found", nsid)
 }

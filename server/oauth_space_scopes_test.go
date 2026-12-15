@@ -6,18 +6,18 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/lexicon"
+	"github.com/haileyok/cocoon/internal/lexschema"
 	"github.com/haileyok/cocoon/oauth/scopes"
 )
 
 // fakeSpaceSets resolves include: permission sets that grant space access.
 type fakeSpaceSets map[string][]*scopes.SpacePermission
 
-func (f fakeSpaceSets) ResolvePermissionSet(_ context.Context, nsid string) (*lexicon.SchemaPermissionSet, error) {
+func (f fakeSpaceSets) ResolvePermissionSet(_ context.Context, nsid string) (*lexschema.SchemaPermissionSet, error) {
 	if _, ok := f[nsid]; !ok {
 		return nil, errors.New("not found")
 	}
-	return &lexicon.SchemaPermissionSet{}, nil
+	return &lexschema.SchemaPermissionSet{}, nil
 }
 
 func (f fakeSpaceSets) ResolveSpacePermissions(_ context.Context, nsid string) ([]*scopes.SpacePermission, error) {

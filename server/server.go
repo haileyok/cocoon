@@ -603,7 +603,7 @@ func New(args *Args) (*Server, error) {
 		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,
 		passport:      identity.NewPassport(nil, identity.NewMemCache(10_000), identity.WithPlcURL(plcURL)),
-		scopeResolver: scopes.NewIndigoResolverWithPLCURL(plcURL),
+		scopeResolver: scopes.NewLexiconResolverWithPLCURL(plcURL),
 
 		dbName:   args.DbName,
 		dbType:   dbType,
@@ -635,7 +635,7 @@ func New(args *Args) (*Server, error) {
 	s.loadTemplates()
 
 	s.repoman = NewRepoMan(s) // TODO: this is way too lazy, stop it
-	s.scopeResolver.(*scopes.IndigoResolver).SetLocalLexiconReader(s.readLocalLexicon)
+	s.scopeResolver.(*scopes.LexiconResolver).SetLocalLexiconReader(s.readLocalLexicon)
 
 	// TODO: should validate these args
 	if args.SmtpUser == "" || args.SmtpPass == "" || args.SmtpHost == "" || args.SmtpPort == "" || args.SmtpEmail == "" || args.SmtpName == "" {

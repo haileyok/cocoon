@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/jcalabro/atmos"
 )
@@ -36,11 +36,10 @@ func TestLocalLexiconResolution(t *testing.T) {
 				dns := lexiconTestDNS(t, did)
 				// The real guarded transport forbids this PDS endpoint. The
 				// local reader must work without granting a self-fetch exception.
-				dir := identity.NewMockDirectory()
-				dir.Insert(identity.Identity{DID: did, Services: map[string]identity.ServiceEndpoint{
+				dir := mockDirectory{did: {DID: did, Services: map[string]identity.ServiceEndpoint{
 					"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: "http://127.0.0.1:9443"},
-				}})
-				r := NewIndigoResolverWithDirectory(dir)
+				}}}
+				r := NewLexiconResolverWithDirectory(dir)
 				r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
 				r.SetLocalLexiconReader(func(ctx context.Context, authority atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
 					if authority != did || nsid != "com.example.lexicon" || ctx.Err() != nil {
@@ -120,7 +119,7 @@ func TestLocalLexiconRequiresDNSAuthority(t *testing.T) {
 	for _, nsid := range []string{"invalid", "com.example.lexicon"} {
 		t.Run(nsid, func(t *testing.T) {
 			dns := lexiconTestDNS(t, "not-a-did")
-			r := NewIndigoResolverWithDirectory(identity.NewMockDirectory())
+			r := NewLexiconResolverWithDirectory(mockDirectory{})
 			r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
 			r.SetLocalLexiconReader(func(context.Context, atmos.DID, atmos.NSID) ([]byte, bool, error) {
 				t.Fatal("local hook called without a valid DNS authority")

@@ -8,13 +8,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	carutil "github.com/ipld/go-car/util"
 )
 
-func proofIdentity(pub string) *identity.Identity {
-	return &identity.Identity{DID: "did:plc:abcdefghijklmnopqrstuvwx", Keys: map[string]identity.VerificationMethod{
+func proofIdentity(pub string) *identity.AtprotoIdentity {
+	return &identity.AtprotoIdentity{DID: "did:plc:abcdefghijklmnopqrstuvwx", Keys: map[string]identity.VerificationMethod{
 		"atproto": {Type: "Multikey", PublicKeyMultibase: pub},
 	}}
 }
