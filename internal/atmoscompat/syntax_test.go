@@ -51,9 +51,10 @@ var parsers = []parser{
 	{"nsid", "nsid", wrap(syntax.ParseNSID), wrap(atmos.ParseNSID)},
 	{"tid", "tid", wrap(syntax.ParseTID), wrap(atmos.ParseTID)},
 	{"recordkey", "recordkey", wrap(syntax.ParseRecordKey), wrap(atmos.ParseRecordKey)},
-	// atmos.ParseATURI also accepts at:space/ references (see
-	// TestATURIKnownDifference); cocoon parses through lexsyntax.ParseATURI.
-	{"aturi", "aturi", wrap(syntax.ParseATURI), wrap(lexsyntax.ParseATURI)},
+	// atmos.ParseATURI also accepts at:space/ references, which indigo
+	// rejects; that class is pinned in TestATURIKnownDifference and left out
+	// here.
+	{"aturi", "aturi", wrap(syntax.ParseATURI), atmosATURIOutsideSpaceRefs},
 	// atmos's uri and language parsers accept different inputs (see
 	// TestURILanguageKnownDifference), so cocoon keeps indigo's rules in
 	// internal/lexsyntax; compare against that.
@@ -265,26 +266,43 @@ func TestTIDClockParity(t *testing.T) {
 	}
 }
 
-// TestATURIKnownDifference pins that atmos.ParseATURI accepts space
-// references indigo rejects, and that lexsyntax.ParseATURI restores indigo's
-// answer for them.
+// atmosATURIOutsideSpaceRefs is atmos.ParseATURI, except that at:space/
+// inputs report indigo's answer (rejected): the known difference
+// TestATURIKnownDifference pins.
+func atmosATURIOutsideSpaceRefs(s string) (string, bool) {
+	if strings.HasPrefix(s, "at:space/") {
+		return "", false
+	}
+	return wrap(atmos.ParseATURI)(s)
+}
+
+// TestATURIKnownDifference pins that atmos.ParseATURI, which cocoon uses
+// (getFeed included), accepts space references indigo rejects. Hailey chose
+// plain atmos parsing (2026-12-15): a space reference has no repo, so getFeed
+// forwards getRecord with an empty repo and the AppView's 400 comes back.
 func TestATURIKnownDifference(t *testing.T) {
-	for _, s := range readSeeds(t, "aturi") {
+	var n int
+	for _, s := range append(readSeeds(t, "aturi"),
+		"at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self",
+		"at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.generator/foo",
+	) {
 		if !strings.HasPrefix(s, "at:space/") {
 			continue
 		}
+		n++
 		_, ierr := syntax.ParseATURI(s)
-		_, cerr := lexsyntax.ParseATURI(s)
-		if ierr == nil || cerr == nil {
-			t.Fatalf("%q: indigo err %v, cocoon err %v; both must reject", s, ierr, cerr)
+		if ierr == nil {
+			t.Fatalf("indigo now accepts %q; drop this known difference", s)
+		}
+		u, err := atmos.ParseATURI(s)
+		if err != nil {
+			continue // atmos rejects malformed space refs too
+		}
+		if u.Authority().String() != "" {
+			t.Fatalf("%q: atmos gives authority %q; getFeed would query a real repo", s, u.Authority())
 		}
 	}
-	for _, s := range []string{
-		"at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self",
-		"at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.generator/foo",
-	} {
-		if _, err := atmos.ParseATURI(s); err != nil {
-			t.Fatalf("atmos now rejects %q (%v); lexsyntax.ParseATURI may be unnecessary", s, err)
-		}
+	if n < 2 {
+		t.Fatal("no space references in the seeds")
 	}
 }
