@@ -507,6 +507,11 @@ func New(args *Args) (*Server, error) {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
 		gdb.Exec("PRAGMA journal_mode=WAL")
+		sqlDB, err := gdb.DB()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get sqlite connection pool: %w", err)
+		}
+		configureSQLitePool(sqlDB)
 
 		logger.Info("connected to SQLite database", "path", args.DbName)
 	}
@@ -1195,6 +1200,19 @@ func (s *Server) UpdateRepo(ctx context.Context, did string, root cbor.CID, rev 
 	}
 
 	return nil
+}
+
+// sqliteMaxIdleConns is how many SQLite connections the pool keeps open
+// between uses. database/sql's default of 2 closes every connection beyond
+// the second as soon as it is returned, so under concurrent load each query
+// opened a fresh connection and re-ran its PRAGMAs.
+const sqliteMaxIdleConns = 64
+
+// configureSQLitePool keeps enough idle connections that concurrent requests
+// reuse them, and lets ones idle for a while close to free their page caches.
+func configureSQLitePool(db *sql.DB) {
+	db.SetMaxIdleConns(sqliteMaxIdleConns)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 }
 
 // sqliteDSN adds cocoon's connection settings to the SQLite database name.
