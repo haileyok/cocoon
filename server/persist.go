@@ -1,20 +1,16 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
 	"sync"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
-	indigomodels "github.com/bluesky-social/indigo/models"
-	cbg "github.com/whyrusleeping/cbor-gen"
 	"gorm.io/gorm"
 
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 )
 
@@ -24,7 +20,7 @@ type DbPersister struct {
 	Lk  sync.Mutex
 	Seq int64
 
-	Broadcast func(*events.XRPCStreamEvent)
+	Broadcast func(*firehose.Event)
 
 	// how long do we actually want to keep these things around
 	Retention time.Duration
@@ -62,17 +58,17 @@ func NewDbPersister(db *gorm.DB, retention time.Duration) (*DbPersister, error) 
 	return p, nil
 }
 
-func (p *DbPersister) SetEventBroadcaster(brc func(*events.XRPCStreamEvent)) {
+func (p *DbPersister) SetEventBroadcaster(brc func(*firehose.Event)) {
 	p.Broadcast = brc
 }
 
-func (p *DbPersister) Persist(ctx context.Context, e *events.XRPCStreamEvent) error {
+func (p *DbPersister) Persist(ctx context.Context, e *firehose.Event) error {
 	return p.persistWith(ctx, e, func(*db.DB) error { return nil })
 }
 
 // Take the sequence lock before database write locks, and retain it through
 // commit and broadcast so other event writers cannot publish out of order.
-func (p *DbPersister) persistWith(ctx context.Context, e *events.XRPCStreamEvent, write func(*db.DB) error) error {
+func (p *DbPersister) persistWith(ctx context.Context, e *firehose.Event, write func(*db.DB) error) error {
 	p.Lk.Lock()
 	defer p.Lk.Unlock()
 
@@ -90,35 +86,15 @@ func (p *DbPersister) persistWith(ctx context.Context, e *events.XRPCStreamEvent
 	return nil
 }
 
-func (p *DbPersister) insertEvent(ctx context.Context, tx *db.DB, e *events.XRPCStreamEvent) error {
+func (p *DbPersister) insertEvent(ctx context.Context, tx *db.DB, e *firehose.Event) error {
 	p.Seq++
 	seq := p.Seq
 
-	var did string
-	var evtType string
-
-	switch {
-	case e.RepoCommit != nil:
-		e.RepoCommit.Seq = seq
-		did = e.RepoCommit.Repo
-		evtType = "commit"
-	case e.RepoSync != nil:
-		e.RepoSync.Seq = seq
-		did = e.RepoSync.Did
-		evtType = "sync"
-	case e.RepoIdentity != nil:
-		e.RepoIdentity.Seq = seq
-		did = e.RepoIdentity.Did
-		evtType = "identity"
-	case e.RepoAccount != nil:
-		e.RepoAccount.Seq = seq
-		did = e.RepoAccount.Did
-		evtType = "account"
-	default:
+	if !e.SetSeq(seq) {
 		return fmt.Errorf("unknown event type")
 	}
 
-	data, err := serializeEvent(e)
+	evtType, did, data, err := e.MarshalStored()
 	if err != nil {
 		return fmt.Errorf("failed to serialize event: %w", err)
 	}
@@ -138,7 +114,7 @@ func (p *DbPersister) insertEvent(ctx context.Context, tx *db.DB, e *events.XRPC
 	return nil
 }
 
-func (p *DbPersister) Playback(ctx context.Context, since int64, cb func(*events.XRPCStreamEvent) error) error {
+func (p *DbPersister) Playback(ctx context.Context, since int64, cb func(*firehose.Event) error) error {
 	const pageSize = 500
 
 	cursor := since
@@ -157,7 +133,7 @@ func (p *DbPersister) Playback(ctx context.Context, since int64, cb func(*events
 		}
 
 		for _, rec := range records {
-			evt, err := deserializeEvent(rec.Type, rec.Data)
+			evt, err := firehose.UnmarshalStored(rec.Type, rec.Data)
 			if err != nil {
 				return fmt.Errorf("failed to deserialize event %d: %w", rec.Seq, err)
 			}
@@ -202,18 +178,6 @@ func (p *DbPersister) EventSeqRange(ctx context.Context) (oldest, newest int64, 
 	return row.Oldest.Int64, row.Newest.Int64, true, nil
 }
 
-func (p *DbPersister) TakeDownRepo(ctx context.Context, uid indigomodels.Uid) error {
-	return nil
-}
-
-func (p *DbPersister) Flush(ctx context.Context) error {
-	return nil
-}
-
-func (p *DbPersister) Shutdown(ctx context.Context) error {
-	return nil
-}
-
 func (p *DbPersister) cleanupRoutine() {
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
@@ -223,67 +187,5 @@ func (p *DbPersister) cleanupRoutine() {
 		if err := p.Db.Where("created_at < ?", cutoff).Delete(&models.EventRecord{}).Error; err != nil {
 			continue
 		}
-	}
-}
-
-func serializeEvent(e *events.XRPCStreamEvent) ([]byte, error) {
-	buf := new(bytes.Buffer)
-	cw := cbg.NewCborWriter(buf)
-
-	switch {
-	case e.RepoCommit != nil:
-		if err := e.RepoCommit.MarshalCBOR(cw); err != nil {
-			return nil, err
-		}
-	case e.RepoSync != nil:
-		if err := e.RepoSync.MarshalCBOR(cw); err != nil {
-			return nil, err
-		}
-	case e.RepoIdentity != nil:
-		if err := e.RepoIdentity.MarshalCBOR(cw); err != nil {
-			return nil, err
-		}
-	case e.RepoAccount != nil:
-		if err := e.RepoAccount.MarshalCBOR(cw); err != nil {
-			return nil, err
-		}
-	default:
-		return nil, fmt.Errorf("unknown event type")
-	}
-
-	return buf.Bytes(), nil
-}
-
-func deserializeEvent(evtType string, data []byte) (*events.XRPCStreamEvent, error) {
-	r := bytes.NewReader(data)
-	cr := cbg.NewCborReader(r)
-
-	switch evtType {
-	case "commit":
-		evt := &atproto.SyncSubscribeRepos_Commit{}
-		if err := evt.UnmarshalCBOR(cr); err != nil {
-			return nil, err
-		}
-		return &events.XRPCStreamEvent{RepoCommit: evt}, nil
-	case "sync":
-		evt := &atproto.SyncSubscribeRepos_Sync{}
-		if err := evt.UnmarshalCBOR(cr); err != nil {
-			return nil, err
-		}
-		return &events.XRPCStreamEvent{RepoSync: evt}, nil
-	case "identity":
-		evt := &atproto.SyncSubscribeRepos_Identity{}
-		if err := evt.UnmarshalCBOR(cr); err != nil {
-			return nil, err
-		}
-		return &events.XRPCStreamEvent{RepoIdentity: evt}, nil
-	case "account":
-		evt := &atproto.SyncSubscribeRepos_Account{}
-		if err := evt.UnmarshalCBOR(cr); err != nil {
-			return nil, err
-		}
-		return &events.XRPCStreamEvent{RepoAccount: evt}, nil
-	default:
-		return nil, fmt.Errorf("unknown event type: %s", evtType)
 	}
 }

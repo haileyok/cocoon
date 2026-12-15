@@ -10,24 +10,24 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/oauth/provider"
+	acomatproto "github.com/jcalabro/atmos/api/comatproto"
 )
 
 // takedownTestServer is a routed server whose firehose events can be read.
-func takedownTestServer(t *testing.T) (*Server, *testAccount, <-chan *events.XRPCStreamEvent) {
+func takedownTestServer(t *testing.T) (*Server, *testAccount, <-chan *firehose.Event) {
 	t.Helper()
 	s, acct := endpointTestServer(t)
 	persister, err := NewDbPersister(s.db.Client(), time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.evtman = events.NewEventManager(persister)
+	s.evtman = firehose.NewEventManager(persister)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	evts, _, err := s.evtman.Subscribe(ctx, "takedown-test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, _, err := s.evtman.Subscribe(ctx, "takedown-test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,13 +43,13 @@ func setTakedown(t *testing.T, s *Server, did string, applied bool, extra string
 	}
 }
 
-func nextAccountEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent, did string) *atproto.SyncSubscribeRepos_Account {
+func nextAccountEvent(t *testing.T, evts <-chan *firehose.Event, did string) *acomatproto.SyncSubscribeRepos_Account {
 	t.Helper()
 	timeout := time.After(2 * time.Second)
 	for {
 		select {
 		case ev := <-evts:
-			if ev.RepoAccount != nil && ev.RepoAccount.Did == did {
+			if ev.RepoAccount != nil && ev.RepoAccount.DID == did {
 				return ev.RepoAccount
 			}
 		case <-timeout:
@@ -85,7 +85,7 @@ func TestTakedownReportsAndAnnouncesStatus(t *testing.T) {
 
 	setTakedown(t, s, acct.Did, true, "")
 	ev := nextAccountEvent(t, evts, acct.Did)
-	if ev.Active || ev.Status == nil || *ev.Status != "takendown" {
+	if ev.Active || !ev.Status.HasVal() || ev.Status.Val() != "takendown" {
 		t.Fatalf("takedown event: active=%v status=%v", ev.Active, ev.Status)
 	}
 	w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepoStatus?did="+acct.Did, "", nil)
@@ -102,7 +102,7 @@ func TestTakedownReportsAndAnnouncesStatus(t *testing.T) {
 	setTakedown(t, s, acct.Did, false, `,"deactivated":{"applied":true}`)
 	nextAccountEvent(t, evts, acct.Did)
 	ev = nextAccountEvent(t, evts, acct.Did)
-	if ev.Active || ev.Status == nil || *ev.Status != "deactivated" {
+	if ev.Active || !ev.Status.HasVal() || ev.Status.Val() != "deactivated" {
 		t.Fatalf("reversal while deactivated: active=%v status=%v", ev.Active, ev.Status)
 	}
 	setTakedown(t, s, acct.Did, true, "")
@@ -112,7 +112,7 @@ func TestTakedownReportsAndAnnouncesStatus(t *testing.T) {
 		t.Fatalf("reactivate: %d %s", code, res)
 	}
 	ev = nextAccountEvent(t, evts, acct.Did)
-	if ev.Active || ev.Status == nil || *ev.Status != "takendown" {
+	if ev.Active || !ev.Status.HasVal() || ev.Status.Val() != "takendown" {
 		t.Fatalf("reactivating a taken-down account announced active=%v status=%v", ev.Active, ev.Status)
 	}
 
@@ -124,7 +124,7 @@ func TestTakedownReportsAndAnnouncesStatus(t *testing.T) {
 
 	setTakedown(t, s, acct.Did, false, "")
 	ev = nextAccountEvent(t, evts, acct.Did)
-	if !ev.Active || ev.Status != nil {
+	if !ev.Active || ev.Status.HasVal() {
 		t.Fatalf("reversal event: active=%v status=%v", ev.Active, ev.Status)
 	}
 }
@@ -255,7 +255,7 @@ func TestTakendownSessionCanLeave(t *testing.T) {
 	if w := serve(s, http.MethodPost, "/xrpc/com.atproto.server.deactivateAccount", "{}", auth); w.Code != 200 {
 		t.Fatalf("deactivateAccount: %d %s", w.Code, w.Body.String())
 	}
-	if ev := nextAccountEvent(t, evts, acct.Did); ev.Active || ev.Status == nil || *ev.Status != "takendown" {
+	if ev := nextAccountEvent(t, evts, acct.Did); ev.Active || !ev.Status.HasVal() || ev.Status.Val() != "takendown" {
 		t.Fatalf("deactivation while taken down announced active=%v status=%v", ev.Active, ev.Status)
 	}
 

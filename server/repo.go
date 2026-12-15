@@ -11,13 +11,10 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
-	lexutil "github.com/bluesky-social/indigo/lex/util"
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
-	"github.com/haileyok/cocoon/internal/ipfscompat"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/metrics"
@@ -25,10 +22,13 @@ import (
 	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/atmos/api/lextypes"
 	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/jcalabro/atmos/mst"
 	arepo "github.com/jcalabro/atmos/repo"
+	"github.com/jcalabro/gt"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -258,7 +258,19 @@ func treeGet(t *mst.Tree, path string) (*cbor.CID, error) {
 	return t.Get(path)
 }
 
-func lexLink(c cbor.CID) lexutil.LexLink { return lexutil.LexLink(ipfscompat.ToIPFS(c)) }
+func lexLink(c cbor.CID) lextypes.LexCIDLink { return lextypes.LexCIDLink{Link: c.String()} }
+
+// blobLink is the #commit blobs entry for a blob-accounting key. A key atmos
+// cannot represent (a CIDv0 ref in a record an older cocoon stored) has no
+// atmos link and is left out of the deprecated blobs list rather than failing
+// the write.
+func blobLink(k cidutil.Key) (lextypes.LexCIDLink, bool) {
+	c, ok := k.CID()
+	if !ok {
+		return lextypes.LexCIDLink{}, false
+	}
+	return lexLink(c), true
+}
 
 func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
 	unlock := rm.s.lockRepoWrite(urepo.Did)
@@ -311,9 +323,9 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 		return nil, err
 	}
 	prevDataLink := lexLink(previous.Data)
-	var since *string
+	var since gt.Option[string]
 	if isValidRev(previous.Rev) {
-		since = &previous.Rev
+		since = gt.Some(previous.Rev)
 	}
 
 	var results []ApplyWriteResult
@@ -536,7 +548,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	}
 
 	// create the repo ops for the firehose from the tracked operations
-	repoOps := make([]*atproto.SyncSubscribeRepos_RepoOp, 0, len(ops))
+	repoOps := make([]comatproto.SyncSubscribeRepos_RepoOp, 0, len(ops))
 	for _, op := range ops {
 		if op.IsCreate() || op.IsUpdate() {
 			kind := "create"
@@ -544,11 +556,10 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				kind = "update"
 			}
 
-			ll := lexLink(*op.Value)
-			repoOp := &atproto.SyncSubscribeRepos_RepoOp{
+			repoOp := comatproto.SyncSubscribeRepos_RepoOp{
 				Action: kind,
 				Path:   op.Path,
-				Cid:    &ll,
+				CID:    gt.Some(lexLink(*op.Value)),
 			}
 
 			// Updates must advertise the superseded record CID: the lexicon
@@ -557,30 +568,27 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			// without it. A create has no previous value, so the field stays
 			// unset.
 			if op.IsUpdate() {
-				prev := lexLink(*op.Prev)
-				repoOp.Prev = &prev
+				repoOp.Prev = gt.Some(lexLink(*op.Prev))
 			}
 
 			repoOps = append(repoOps, repoOp)
 		} else if op.IsDelete() {
-			ll := lexLink(*op.Prev)
-			repoOps = append(repoOps, &atproto.SyncSubscribeRepos_RepoOp{
+			repoOps = append(repoOps, comatproto.SyncSubscribeRepos_RepoOp{
 				Action: "delete",
 				Path:   op.Path,
-				Cid:    nil,
-				Prev:   &ll,
+				Prev:   gt.Some(lexLink(*op.Prev)),
 			})
 		}
 	}
 
-	event := &events.XRPCStreamEvent{
-		RepoCommit: &atproto.SyncSubscribeRepos_Commit{
+	event := &firehose.Event{
+		RepoCommit: &comatproto.SyncSubscribeRepos_Commit{
 			Repo:     urepo.Did,
 			Blocks:   buf,
 			Rev:      rev,
 			Since:    since,
 			Commit:   lexLink(newroot),
-			PrevData: &prevDataLink,
+			PrevData: gt.Some(prevDataLink),
 			Time:     time.Now().Format(time.RFC3339Nano),
 			Ops:      repoOps,
 			TooBig:   false,
@@ -872,8 +880,8 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record,
 	return cids, nil
 }
 
-func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries []models.Record) ([]lexutil.LexLink, []cidutil.Key, error) {
-	var blobs []lexutil.LexLink
+func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries []models.Record) ([]lextypes.LexCIDLink, []cidutil.Key, error) {
+	var blobs []lextypes.LexCIDLink
 	var s3Deletes []cidutil.Key
 	err := database.Transaction(ctx, func(tx *db.DB) error {
 		if tx.Client().Dialector.Name() == "sqlite" {
@@ -913,7 +921,9 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 					return err
 				}
 				for _, c := range previous {
-					blobs = append(blobs, lexutil.LexLink(ipfscompat.KeyToIPFS(c)))
+					if l, ok := blobLink(c); ok {
+						blobs = append(blobs, l)
+					}
 				}
 				continue
 			}
@@ -925,7 +935,9 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			for _, c := range current {
 				deltas[c]++
 				keep[c] = true
-				blobs = append(blobs, lexutil.LexLink(ipfscompat.KeyToIPFS(c)))
+				if l, ok := blobLink(c); ok {
+					blobs = append(blobs, l)
+				}
 			}
 		}
 		// Apply the batch's net change before removing any unused payloads.

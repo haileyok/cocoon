@@ -10,12 +10,11 @@ import (
 
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrepo"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
-	"github.com/ipfs/go-cid"
 	blockstore "github.com/ipfs/go-ipfs-blockstore"
 	"github.com/jcalabro/atmos/cbor"
 	amst "github.com/jcalabro/atmos/mst"
@@ -50,7 +49,7 @@ func TestApplyWritesMatchesLegacy(t *testing.T) {
 	s, acct := newRepairServer(t)
 	s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
 	ctx := context.Background()
-	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,11 +170,11 @@ func TestApplyWritesMatchesLegacy(t *testing.T) {
 		var got, want []string
 		for _, op := range evt.RepoCommit.Ops {
 			var c, p string
-			if op.Cid != nil {
-				c = cid.Cid(*op.Cid).String()
+			if op.CID.HasVal() {
+				c = op.CID.Val().Link
 			}
-			if op.Prev != nil {
-				p = cid.Cid(*op.Prev).String()
+			if op.Prev.HasVal() {
+				p = op.Prev.Val().Link
 			}
 			got = append(got, op.Action+" "+op.Path+" "+c+" "+p)
 		}
@@ -204,7 +203,7 @@ func TestApplyWritesMatchesLegacy(t *testing.T) {
 		if strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Fatalf("batch %d ops:\nserver %v\nlegacy %v", i, got, want)
 		}
-		if _, err := atp.VerifyCommitMessage(ctx, evt.RepoCommit); err != nil {
+		if _, err := atp.VerifyCommitMessage(ctx, toIndigoCommit(t, evt.RepoCommit)); err != nil {
 			t.Fatalf("batch %d: relay verification: %v", i, err)
 		}
 		verified++

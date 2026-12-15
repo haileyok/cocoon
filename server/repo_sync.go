@@ -5,9 +5,9 @@ import (
 	"context"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/firehose"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/atmos/cbor"
 )
 
@@ -48,9 +48,9 @@ func (s *Server) emitRepoSync(ctx context.Context, did, rev string, root cbor.CI
 		return err
 	}
 
-	s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-		RepoSync: &atproto.SyncSubscribeRepos_Sync{
-			Did:    did,
+	s.evtman.AddEvent(ctx, &firehose.Event{
+		RepoSync: &comatproto.SyncSubscribeRepos_Sync{
+			DID:    did,
 			Rev:    rev,
 			Blocks: blocks,
 			Time:   time.Now().Format(time.RFC3339Nano),

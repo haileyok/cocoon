@@ -9,8 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/labstack/echo/v4"
 )
 
@@ -168,12 +167,12 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 		if err != nil {
 			t.Fatalf("new persister: %v", err)
 		}
-		s.evtman = events.NewEventManager(persister)
+		s.evtman = firehose.NewEventManager(persister)
 		acct := s.createTestAccount(t, "bob.pds.test")
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		evts, _, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+		evts, _, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 		if err != nil {
 			t.Fatalf("subscribe: %v", err)
 		}
@@ -237,7 +236,7 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 }
 
 // waitAccountEvent reads events until an #account event for did appears.
-func waitAccountEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent, did string, active bool, status string) {
+func waitAccountEvent(t *testing.T, evts <-chan *firehose.Event, did string, active bool, status string) {
 	t.Helper()
 	deadline := time.After(2 * time.Second)
 	for {
@@ -249,21 +248,19 @@ func waitAccountEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent, did str
 				continue
 			}
 			acct := ev.RepoAccount
-			if acct.Did != did {
+			if acct.DID != did {
 				continue
 			}
 			if acct.Active != active {
 				t.Fatalf("#account event active=%t, want %t", acct.Active, active)
 			}
-			if status == "" && acct.Status != nil && *acct.Status != "" {
-				t.Fatalf("#account event status=%q, want none", *acct.Status)
+			if status == "" && acct.Status.HasVal() && acct.Status.Val() != "" {
+				t.Fatalf("#account event status=%q, want none", acct.Status.Val())
 			}
-			if status != "" && (acct.Status == nil || *acct.Status != status) {
+			if status != "" && (!acct.Status.HasVal() || acct.Status.Val() != status) {
 				t.Fatalf("#account event status=%v, want %q", acct.Status, status)
 			}
 			return
 		}
 	}
 }
-
-var _ = atproto.SyncSubscribeRepos_Account{}

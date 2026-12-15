@@ -8,14 +8,15 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -256,11 +257,11 @@ func (s *Server) emitAccountStatus(ctx context.Context, did string) error {
 	if err := s.db.First(ctx, &repo, "did = ?", did).Error; err != nil {
 		return err
 	}
-	s.evtman.AddEvent(context.TODO(), &events.XRPCStreamEvent{
-		RepoAccount: &atproto.SyncSubscribeRepos_Account{
+	s.evtman.AddEvent(context.TODO(), &firehose.Event{
+		RepoAccount: &comatproto.SyncSubscribeRepos_Account{
 			Active: repo.Active(),
-			Did:    did,
-			Status: repo.Status(),
+			DID:    did,
+			Status: optString(repo.Status()),
 			Seq:    time.Now().UnixMicro(),
 			Time:   time.Now().Format(httpclient.ISO8601),
 		},
@@ -280,4 +281,12 @@ func (s *Server) setRepoDeactivated(ctx context.Context, did string, applied boo
 	}
 
 	return s.emitAccountStatus(ctx, did)
+}
+
+// optString converts a nullable string to an atmos option.
+func optString(p *string) gt.Option[string] {
+	if p == nil {
+		return gt.None[string]()
+	}
+	return gt.Some(*p)
 }

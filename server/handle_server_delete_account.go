@@ -4,13 +4,13 @@ import (
 	"context"
 	"time"
 
-	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -188,11 +188,11 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	s.evtman.AddEvent(context.TODO(), &events.XRPCStreamEvent{
-		RepoAccount: &atproto.SyncSubscribeRepos_Account{
+	s.evtman.AddEvent(context.TODO(), &firehose.Event{
+		RepoAccount: &comatproto.SyncSubscribeRepos_Account{
 			Active: false,
-			Did:    req.Did,
-			Status: to.StringPtr("deleted"),
+			DID:    req.Did,
+			Status: gt.Some("deleted"),
 			Seq:    time.Now().UnixMicro(),
 			Time:   time.Now().Format(httpclient.ISO8601),
 		},

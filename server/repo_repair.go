@@ -7,15 +7,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
-
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/atmos/mst"
 )
@@ -158,8 +157,8 @@ func (s *Server) repairRepoHead(ctx context.Context, repo models.Repo, opts repa
 		if cerr != nil {
 			return cbor.CID{}, "", cerr
 		}
-		evt := &events.XRPCStreamEvent{RepoSync: &atproto.SyncSubscribeRepos_Sync{
-			Did: repo.Did, Rev: rev, Blocks: car, Time: time.Now().Format(time.RFC3339Nano),
+		evt := &firehose.Event{RepoSync: &comatproto.SyncSubscribeRepos_Sync{
+			DID: repo.Did, Rev: rev, Blocks: car, Time: time.Now().Format(time.RFC3339Nano),
 		}}
 		err = s.evtpersister.persistWith(ctx, evt, write)
 		announced = err == nil

@@ -9,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
+	acomatproto "github.com/jcalabro/atmos/api/comatproto"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
@@ -41,15 +41,15 @@ func TestRepoWriteAtomicity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.evtman = events.NewEventManager(persister)
+			s.evtman = firehose.NewEventManager(persister)
 			s.evtpersister = persister
 			cursor := persister.Seq
 			var published []string
 			broadcast := persister.Broadcast
-			persister.Broadcast = func(evt *events.XRPCStreamEvent) {
+			persister.Broadcast = func(evt *firehose.Event) {
 				if evt.RepoCommit != nil {
 					current := currentRoot(t, s, account.Did)
-					if !current.Equals(cid.Cid(evt.RepoCommit.Commit)) {
+					if !current.Equals(cid.MustParse(evt.RepoCommit.Commit.Link)) {
 						t.Error("published a commit before saving its repository head")
 					}
 					published = append(published, current.String())
@@ -210,8 +210,8 @@ func TestRepoWriteAtomicity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var replayed []*events.XRPCStreamEvent
-			if err := restarted.Playback(context.Background(), cursor, func(evt *events.XRPCStreamEvent) error {
+			var replayed []*firehose.Event
+			if err := restarted.Playback(context.Background(), cursor, func(evt *firehose.Event) error {
 				replayed = append(replayed, evt)
 				return nil
 			}); err != nil {
@@ -221,10 +221,10 @@ func TestRepoWriteAtomicity(t *testing.T) {
 				t.Fatalf("expected one retained commit after restart, got %v", replayed)
 			}
 			commit := replayed[0].RepoCommit
-			if commit.Repo != account.Did || !cid.Cid(commit.Commit).Equals(currentRoot(t, s, account.Did)) || commit.Seq <= cursor || len(commit.Ops) != 3 || len(commit.Blocks) == 0 {
+			if commit.Repo != account.Did || !cid.MustParse(commit.Commit.Link).Equals(currentRoot(t, s, account.Did)) || commit.Seq <= cursor || len(commit.Ops) != 3 || len(commit.Blocks) == 0 {
 				t.Fatalf("retained event does not describe the committed write: %+v", commit)
 			}
-			if err := restarted.Playback(context.Background(), commit.Seq, func(*events.XRPCStreamEvent) error {
+			if err := restarted.Playback(context.Background(), commit.Seq, func(*firehose.Event) error {
 				t.Error("replayed an event at or before the cursor")
 				return nil
 			}); err != nil {
@@ -250,7 +250,7 @@ func TestRepoWriteEventOrdering(t *testing.T) {
 	pool.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	live, unsubscribe, err := s.evtman.Subscribe(ctx, "ordering", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	live, unsubscribe, err := s.evtman.Subscribe(ctx, "ordering", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,8 +275,8 @@ func TestRepoWriteEventOrdering(t *testing.T) {
 		})
 	}
 	writes = append(writes, func() error {
-		return s.evtpersister.Persist(ctx, &events.XRPCStreamEvent{RepoAccount: &atproto.SyncSubscribeRepos_Account{
-			Did: alice.Did, Active: true, Time: time.Now().Format(time.RFC3339Nano),
+		return s.evtpersister.Persist(ctx, &firehose.Event{RepoAccount: &acomatproto.SyncSubscribeRepos_Account{
+			DID: alice.Did, Active: true, Time: time.Now().Format(time.RFC3339Nano),
 		}})
 	})
 	start, done := make(chan struct{}), make(chan error, len(writes))
@@ -297,8 +297,8 @@ func TestRepoWriteEventOrdering(t *testing.T) {
 			t.Fatal("concurrent writes did not finish")
 		}
 	}
-	var replayed []*events.XRPCStreamEvent
-	if err := s.evtpersister.Playback(ctx, 0, func(evt *events.XRPCStreamEvent) error {
+	var replayed []*firehose.Event
+	if err := s.evtpersister.Playback(ctx, 0, func(evt *firehose.Event) error {
 		replayed = append(replayed, evt)
 		return nil
 	}); err != nil {

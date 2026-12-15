@@ -7,11 +7,12 @@ import (
 	"github.com/jcalabro/atmos/cbor"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 )
 
@@ -52,20 +53,19 @@ func (s *Server) handleServerActivateAccount(e echo.Context) error {
 		logger.Error("error unparking spaces migration", "error", err)
 	}
 
-	s.evtman.AddEvent(context.TODO(), &events.XRPCStreamEvent{
-		RepoAccount: &atproto.SyncSubscribeRepos_Account{
+	s.evtman.AddEvent(context.TODO(), &firehose.Event{
+		RepoAccount: &comatproto.SyncSubscribeRepos_Account{
 			Active: true,
-			Did:    urepo.Repo.Did,
-			Status: nil,
+			DID:    urepo.Repo.Did,
 			Seq:    time.Now().UnixMicro(), // TODO: bad puppy
 			Time:   time.Now().Format(httpclient.ISO8601),
 		},
 	})
 
-	s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
-			Did:    urepo.Repo.Did,
-			Handle: to.StringPtr(urepo.Handle),
+	s.evtman.AddEvent(ctx, &firehose.Event{
+		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+			DID:    urepo.Repo.Did,
+			Handle: gt.Some(urepo.Handle),
 			Time:   time.Now().Format(httpclient.ISO8601),
 		},
 	})

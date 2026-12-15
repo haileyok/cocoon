@@ -11,31 +11,31 @@ import (
 
 	"github.com/bluesky-social/indigo/api/atproto"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
 	"github.com/jcalabro/atmos"
+	acomatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	amst "github.com/jcalabro/atmos/mst"
 )
 
 // Events share the repository database, as in production.
-func (s *Server) newTestEvtmanPersister(t *testing.T) (*events.EventManager, *DbPersister) {
+func (s *Server) newTestEvtmanPersister(t *testing.T) (*firehose.EventManager, *DbPersister) {
 	t.Helper()
 	p, err := NewDbPersister(s.db.Client(), time.Hour)
 	if err != nil {
 		t.Fatalf("new persister: %v", err)
 	}
 	s.evtpersister = p
-	return events.NewEventManager(p), p
+	return firehose.NewEventManager(p), p
 }
 
-func (s *Server) newTestEvtman(t *testing.T) *events.EventManager {
+func (s *Server) newTestEvtman(t *testing.T) *firehose.EventManager {
 	t.Helper()
 	m, _ := s.newTestEvtmanPersister(t)
 	return m
@@ -58,25 +58,22 @@ func (s *Server) seedGenesisRepo(t *testing.T, did string, signingKey []byte) (c
 
 func TestSubscribeReposMsgType(t *testing.T) {
 	cases := []struct {
-		evt  *events.XRPCStreamEvent
+		evt  *firehose.Event
 		want string
 	}{
-		{&events.XRPCStreamEvent{RepoCommit: &atproto.SyncSubscribeRepos_Commit{}}, "#commit"},
-		{&events.XRPCStreamEvent{RepoSync: &atproto.SyncSubscribeRepos_Sync{}}, "#sync"},
-		{&events.XRPCStreamEvent{RepoIdentity: &atproto.SyncSubscribeRepos_Identity{}}, "#identity"},
-		{&events.XRPCStreamEvent{RepoAccount: &atproto.SyncSubscribeRepos_Account{}}, "#account"},
-		{&events.XRPCStreamEvent{RepoInfo: &atproto.SyncSubscribeRepos_Info{}}, "#info"},
+		{&firehose.Event{RepoCommit: &acomatproto.SyncSubscribeRepos_Commit{}}, "#commit"},
+		{&firehose.Event{RepoSync: &acomatproto.SyncSubscribeRepos_Sync{}}, "#sync"},
+		{&firehose.Event{RepoIdentity: &acomatproto.SyncSubscribeRepos_Identity{}}, "#identity"},
+		{&firehose.Event{RepoAccount: &acomatproto.SyncSubscribeRepos_Account{}}, "#account"},
+		{&firehose.Event{RepoInfo: &acomatproto.SyncSubscribeRepos_Info{}}, "#info"},
 	}
 	for _, c := range cases {
-		mt, obj, ok := subscribeReposMsgType(c.evt)
+		mt, ok := c.evt.MsgType()
 		if !ok || mt != c.want {
-			t.Fatalf("subscribeReposMsgType = (%q, ok=%v), want %q", mt, ok, c.want)
-		}
-		if obj == nil {
-			t.Fatalf("obj is nil for %q", c.want)
+			t.Fatalf("MsgType = (%q, ok=%v), want %q", mt, ok, c.want)
 		}
 	}
-	if _, _, ok := subscribeReposMsgType(&events.XRPCStreamEvent{}); ok {
+	if _, ok := (&firehose.Event{}).MsgType(); ok {
 		t.Fatal("expected ok=false for an empty event")
 	}
 }
@@ -96,7 +93,7 @@ func TestApplyWritesEmitsPrevData(t *testing.T) {
 		t.Fatalf("getRepoActorByDid: %v", err)
 	}
 
-	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatalf("subscribe: %v", err)
 	}
@@ -129,10 +126,10 @@ func TestApplyWritesEmitsPrevData(t *testing.T) {
 		if evt.RepoCommit == nil {
 			t.Fatalf("expected a #commit event, got %+v", evt)
 		}
-		if evt.RepoCommit.PrevData == nil {
+		if !evt.RepoCommit.PrevData.HasVal() {
 			t.Fatal("RepoCommit.PrevData is nil; want the previous commit's MST root")
 		}
-		if got := ipfscompat.KeyToIPFS(cidutil.KeyOf(wantPrev)); cid.Cid(*evt.RepoCommit.PrevData) != got {
+		if got := evt.RepoCommit.PrevData.Val().Link; got != wantPrev.String() {
 			t.Fatalf("prevData = %s, want %s", got, wantPrev)
 		}
 	case <-time.After(3 * time.Second):
@@ -247,7 +244,7 @@ func TestActivateAccountEmitsRepoSync(t *testing.T) {
 		t.Fatalf("getRepoActorByDid: %v", err)
 	}
 
-	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatalf("subscribe: %v", err)
 	}
@@ -269,8 +266,8 @@ func TestActivateAccountEmitsRepoSync(t *testing.T) {
 			if evt.RepoSync == nil {
 				continue
 			}
-			if evt.RepoSync.Did != acct.Did {
-				t.Fatalf("sync did = %s, want %s", evt.RepoSync.Did, acct.Did)
+			if evt.RepoSync.DID != acct.Did {
+				t.Fatalf("sync did = %s, want %s", evt.RepoSync.DID, acct.Did)
 			}
 			if evt.RepoSync.Rev != rev {
 				t.Fatalf("sync rev = %s, want %s", evt.RepoSync.Rev, rev)
@@ -315,10 +312,10 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 		}
 		return w
 	}
-	readEvents := func() []*events.XRPCStreamEvent {
+	readEvents := func() []*firehose.Event {
 		t.Helper()
-		var got []*events.XRPCStreamEvent
-		if err := persister.Playback(context.Background(), 0, func(evt *events.XRPCStreamEvent) error {
+		var got []*firehose.Event
+		if err := persister.Playback(context.Background(), 0, func(evt *firehose.Event) error {
 			got = append(got, evt)
 			return nil
 		}); err != nil {
@@ -352,7 +349,7 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 		t.Fatalf("expected account, identity, sync after activation: %+v", got)
 	}
 	syncEvent := got[2].RepoSync
-	if syncEvent.Did != account.Did || syncEvent.Rev != staged.Rev {
+	if syncEvent.DID != account.Did || syncEvent.Rev != staged.Rev {
 		t.Fatalf("activation did not announce staged revision: %+v", syncEvent)
 	}
 	cr, err := car.NewCarReader(bytes.NewReader(syncEvent.Blocks))

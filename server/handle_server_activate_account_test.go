@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"gorm.io/gorm"
 )
@@ -21,7 +21,7 @@ func TestActivateAccountValidatesDID(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				s.evtman = events.NewEventManager(persister)
+				s.evtman = firehose.NewEventManager(persister)
 				account := s.createTestAccount(t, "activation.pds.test")
 				if method == "web" {
 					for _, model := range []any{&models.Repo{}, &models.Actor{}} {
@@ -129,8 +129,8 @@ func TestAccountStatusWaitsForRepoWrite(t *testing.T) {
 			if writeErr != nil || statusErr != nil || w.Code != 200 {
 				t.Fatalf("write: %v; status: %v (%d)", writeErr, statusErr, w.Code)
 			}
-			var got []*events.XRPCStreamEvent
-			if err := persister.Playback(context.Background(), 0, func(evt *events.XRPCStreamEvent) error {
+			var got []*firehose.Event
+			if err := persister.Playback(context.Background(), 0, func(evt *firehose.Event) error {
 				got = append(got, evt)
 				return nil
 			}); err != nil {

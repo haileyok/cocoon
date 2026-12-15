@@ -7,11 +7,11 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
+	acomatproto "github.com/jcalabro/atmos/api/comatproto"
 )
 
 const badRev = "3lmbbsbe4m2a" // 12 chars; not a valid TID
@@ -168,8 +168,8 @@ func TestRunRecommitMigrationVisibility(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if err := p.Persist(context.Background(), &events.XRPCStreamEvent{
-						RepoAccount: &atproto.SyncSubscribeRepos_Account{Did: acct.Did, Active: false},
+					if err := p.Persist(context.Background(), &firehose.Event{
+						RepoAccount: &acomatproto.SyncSubscribeRepos_Account{DID: acct.Did, Active: false},
 					}); err != nil {
 						t.Fatal(err)
 					}
@@ -237,8 +237,8 @@ func TestRunRecommitMigrationVisibility(t *testing.T) {
 					if len(newEvents) != 4 || !reflect.DeepEqual(oldEvents[0], newEvents[0]) {
 						t.Fatalf("active migration must preserve history and append exactly three events: %+v", newEvents)
 					}
-					var emitted []*events.XRPCStreamEvent
-					if err := p.Playback(context.Background(), oldEvents[0].Seq, func(evt *events.XRPCStreamEvent) error {
+					var emitted []*firehose.Event
+					if err := p.Playback(context.Background(), oldEvents[0].Seq, func(evt *firehose.Event) error {
 						emitted = append(emitted, evt)
 						return nil
 					}); err != nil {
@@ -247,9 +247,9 @@ func TestRunRecommitMigrationVisibility(t *testing.T) {
 					if len(emitted) != 3 || emitted[0].RepoSync == nil || emitted[1].RepoIdentity == nil || emitted[2].RepoAccount == nil {
 						t.Fatalf("expected sync, identity, account: %+v", emitted)
 					}
-					if emitted[0].RepoSync.Did != acct.Did || emitted[0].RepoSync.Rev != r.NewRev ||
-						emitted[1].RepoIdentity.Did != acct.Did || emitted[1].RepoIdentity.Handle == nil || *emitted[1].RepoIdentity.Handle != before.Handle ||
-						emitted[2].RepoAccount.Did != acct.Did || !emitted[2].RepoAccount.Active {
+					if emitted[0].RepoSync.DID != acct.Did || emitted[0].RepoSync.Rev != r.NewRev ||
+						emitted[1].RepoIdentity.DID != acct.Did || !emitted[1].RepoIdentity.Handle.HasVal() || emitted[1].RepoIdentity.Handle.Val() != before.Handle ||
+						emitted[2].RepoAccount.DID != acct.Did || !emitted[2].RepoAccount.Active {
 						t.Fatal("active migration announced incorrect repo state")
 					}
 				})

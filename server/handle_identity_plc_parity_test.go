@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	atcrypto "github.com/jcalabro/atmos/crypto"
@@ -121,7 +121,7 @@ func (s *Server) attachPlcClient(t *testing.T, p *plcTestServer) *plc.Client {
 	if err != nil {
 		t.Fatalf("new persister: %v", err)
 	}
-	s.evtman = events.NewEventManager(persister)
+	s.evtman = firehose.NewEventManager(persister)
 	s.passport = identity.NewPassport(nil, identity.NewMemCache(10))
 	return c
 }
