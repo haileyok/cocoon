@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 	"github.com/bluesky-social/gttp"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	atproto_identity "github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/bluesky-social/indigo/util"
@@ -29,9 +33,9 @@ type ComAtprotoIdentityUpdateHandleRequest struct {
 }
 
 // updateHandleAlsoKnownAs places at://<newHandle> first in alsoKnownAs (where
-// submitPlcOperation and ATProto consumers expect the primary handle), replaces
-// the single primary handle slot (preferring oldHandle, then an already-present
-// newHandle, then the first at:// entry), deduplicates newHandle, and preserves
+// submitPlcOperation and ATProto consumers expect the primary handle), removes
+// all case-insensitive occurrences of oldHandle and newHandle (falling back to
+// replacing only the first at:// entry when neither is present), and preserves
 // all other aliases (including unrelated secondary at:// entries) in order.
 func updateHandleAlsoKnownAs(existing []string, oldHandle, newHandle string) []string {
 	newEntry := "at://" + newHandle
@@ -40,19 +44,15 @@ func updateHandleAlsoKnownAs(existing []string, oldHandle, newHandle string) []s
 		oldEntry = "at://" + oldHandle
 	}
 
-	replaceIdx := -1
-	if oldEntry != "" {
-		replaceIdx = slices.IndexFunc(existing, func(aka string) bool {
-			return strings.EqualFold(aka, oldEntry)
-		})
-	}
-	if replaceIdx < 0 {
-		replaceIdx = slices.IndexFunc(existing, func(aka string) bool {
-			return strings.EqualFold(aka, newEntry)
-		})
-	}
-	if replaceIdx < 0 {
-		replaceIdx = slices.IndexFunc(existing, func(aka string) bool {
+	hasOld := oldEntry != "" && slices.ContainsFunc(existing, func(aka string) bool {
+		return strings.EqualFold(aka, oldEntry)
+	})
+	hasNew := slices.ContainsFunc(existing, func(aka string) bool {
+		return strings.EqualFold(aka, newEntry)
+	})
+	fallbackIdx := -1
+	if !hasOld && !hasNew {
+		fallbackIdx = slices.IndexFunc(existing, func(aka string) bool {
 			return strings.HasPrefix(aka, "at://")
 		})
 	}
@@ -60,7 +60,13 @@ func updateHandleAlsoKnownAs(existing []string, oldHandle, newHandle string) []s
 	updated := make([]string, 0, len(existing)+1)
 	updated = append(updated, newEntry)
 	for i, aka := range existing {
-		if i == replaceIdx || strings.EqualFold(aka, newEntry) {
+		if strings.EqualFold(aka, newEntry) {
+			continue
+		}
+		if hasOld && strings.EqualFold(aka, oldEntry) {
+			continue
+		}
+		if i == fallbackIdx {
 			continue
 		}
 		updated = append(updated, aka)
@@ -89,25 +95,63 @@ func didDocHandle(doc *identity.DidDoc) string {
 	return ""
 }
 
+// validPDSEndpointURL checks that raw is an http(s) URL with a valid hostname
+// (or IP literal), optional valid port (1-65535), and no userinfo.
+func validPDSEndpointURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return false
+		}
+	}
+	if net.ParseIP(host) != nil || strings.EqualFold(host, "localhost") {
+		return true
+	}
+	_, err = syntax.ParseHandle(host)
+	return err == nil
+}
+
 // validAtprotoDidDoc checks that a live non-PLC DID document identifies did,
 // declares wantHandle as its primary handle, and includes a parseable #atproto
-// signing key and valid #atproto_pds service endpoint (matching the reference
-// PDS's resolveAtprotoData check).
+// signing key controlled by did (supporting Multikey and legacy ATProto key
+// types via indigo) plus a valid #atproto_pds service endpoint.
 func validAtprotoDidDoc(doc *identity.DidDoc, did, wantHandle string) bool {
 	if doc == nil || doc.Id != did || didDocHandle(doc) != wantHandle {
 		return false
 	}
 
-	hasSigningKey := false
+	parsedDID, err := syntax.ParseDID(did)
+	if err != nil {
+		return false
+	}
+	methods := make([]atproto_identity.DocVerificationMethod, 0, len(doc.VerificationMethods))
 	for _, method := range doc.VerificationMethods {
 		if method.Id != "#atproto" && method.Id != did+"#atproto" {
 			continue
 		}
-		_, err := atcrypto.ParsePublicMultibase(method.PublicKeyMultibase)
-		hasSigningKey = err == nil
-		break
+		methods = append(methods, atproto_identity.DocVerificationMethod{
+			ID:                 method.Id,
+			Type:               method.Type,
+			Controller:         method.Controller,
+			PublicKeyMultibase: method.PublicKeyMultibase,
+		})
 	}
-	if !hasSigningKey {
+	parsedID := atproto_identity.ParseIdentity(&atproto_identity.DIDDocument{
+		DID:                parsedDID,
+		VerificationMethod: methods,
+	})
+	if _, err := parsedID.PublicKey(); err != nil {
 		return false
 	}
 
@@ -115,22 +159,20 @@ func validAtprotoDidDoc(doc *identity.DidDoc, did, wantHandle string) bool {
 		if svc.Id != "#atproto_pds" && svc.Id != did+"#atproto_pds" {
 			continue
 		}
-		if svc.Type != "AtprotoPersonalDataServer" {
-			return false
-		}
-		u, err := url.Parse(svc.ServiceEndpoint)
-		return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+		return svc.Type == "AtprotoPersonalDataServer" && validPDSEndpointURL(svc.ServiceEndpoint)
 	}
 	return false
 }
 
 // isDidDocMisconfiguredError distinguishes permanent DID-document problems
-// (4xx responses, malformed JSON, SSRF/size rejections) from transient network
-// or upstream 5xx fetch failures.
+// (4xx responses other than 408/429, malformed JSON, SSRF/size rejections) from
+// transient network or upstream 5xx/rate-limit fetch failures.
 func isDidDocMisconfiguredError(err error) bool {
 	var statusErr *identity.FetchStatusError
 	if errors.As(err, &statusErr) {
-		return statusErr.StatusCode >= 400 && statusErr.StatusCode < 500
+		return statusErr.StatusCode >= 400 && statusErr.StatusCode < 500 &&
+			statusErr.StatusCode != http.StatusRequestTimeout &&
+			statusErr.StatusCode != http.StatusTooManyRequests
 	}
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
@@ -178,6 +220,12 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 		}
 		logger.Error("error reloading account for handle update", "error", err)
 		return helpers.ServerError(e, nil)
+	}
+	if current.TakedownRef != nil {
+		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
+	}
+	if current.SessionVersion != repo.SessionVersion {
+		return helpers.InvalidTokenError(e)
 	}
 	repo = current
 

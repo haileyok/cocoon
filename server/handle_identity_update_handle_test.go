@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	"github.com/mr-tron/base58"
 )
 
 func TestUpdateHandleRefusesATakenHandle(t *testing.T) {
@@ -136,6 +138,13 @@ func TestUpdateHandleAlsoKnownAs(t *testing.T) {
 			newHandle: "alice2.pds.test",
 			want:      []string{"at://alice2.pds.test", "https://alice.example.com"},
 		},
+		{
+			name:      "removes duplicate old handles so retries stay idempotent",
+			existing:  []string{"at://alice.pds.test", "at://ALICE.PDS.TEST", "https://alice.example.com"},
+			oldHandle: "alice.pds.test",
+			newHandle: "alice2.pds.test",
+			want:      []string{"at://alice2.pds.test", "https://alice.example.com"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -143,6 +152,12 @@ func TestUpdateHandleAlsoKnownAs(t *testing.T) {
 			got := updateHandleAlsoKnownAs(tc.existing, tc.oldHandle, tc.newHandle)
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("updateHandleAlsoKnownAs(%v, %q, %q) = %v, want %v", tc.existing, tc.oldHandle, tc.newHandle, got, tc.want)
+			}
+			// A retry after PLC succeeds while the DB still holds oldHandle must
+			// produce the exact same slice so no second PLC operation is posted.
+			retry := updateHandleAlsoKnownAs(got, tc.oldHandle, tc.newHandle)
+			if !reflect.DeepEqual(retry, got) {
+				t.Fatalf("second pass updateHandleAlsoKnownAs(%v, %q, %q) = %v, want %v", got, tc.oldHandle, tc.newHandle, retry, got)
 			}
 		})
 	}
@@ -663,6 +678,40 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			},
 		},
 		{
+			name:       "did doc unsupported signing key type",
+			status:     http.StatusOK,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:          webDid,
+				AlsoKnownAs: []string{"at://" + newHandle},
+				VerificationMethods: []identity.DidDocVerificationMethod{{
+					Id:                 "#atproto",
+					Type:               "Ed25519VerificationKey2020",
+					Controller:         webDid,
+					PublicKeyMultibase: validPub.Multibase(),
+				}},
+				Service: validServices,
+			},
+		},
+		{
+			name:       "did doc signing key controller mismatch",
+			status:     http.StatusOK,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:          webDid,
+				AlsoKnownAs: []string{"at://" + newHandle},
+				VerificationMethods: []identity.DidDocVerificationMethod{{
+					Id:                 "#atproto",
+					Type:               "Multikey",
+					Controller:         "did:web:other.example.com",
+					PublicKeyMultibase: validPub.Multibase(),
+				}},
+				Service: validServices,
+			},
+		},
+		{
 			name:       "did doc missing pds service",
 			status:     http.StatusOK,
 			wantCode:   http.StatusBadRequest,
@@ -674,10 +723,64 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			},
 		},
 		{
+			name:       "did doc pds service missing hostname",
+			status:     http.StatusOK,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:                  webDid,
+				AlsoKnownAs:         []string{"at://" + newHandle},
+				VerificationMethods: validMethods,
+				Service: []identity.DidDocService{{
+					Id:              "#atproto_pds",
+					Type:            "AtprotoPersonalDataServer",
+					ServiceEndpoint: "https://:443",
+				}},
+			},
+		},
+		{
+			name:       "did doc pds service invalid port",
+			status:     http.StatusOK,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:                  webDid,
+				AlsoKnownAs:         []string{"at://" + newHandle},
+				VerificationMethods: validMethods,
+				Service: []identity.DidDocService{{
+					Id:              "#atproto_pds",
+					Type:            "AtprotoPersonalDataServer",
+					ServiceEndpoint: "https://pds.test:99999",
+				}},
+			},
+		},
+		{
+			name:       "did doc pds service trailing empty port",
+			status:     http.StatusOK,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:                  webDid,
+				AlsoKnownAs:         []string{"at://" + newHandle},
+				VerificationMethods: validMethods,
+				Service: []identity.DidDocService{{
+					Id:              "#atproto_pds",
+					Type:            "AtprotoPersonalDataServer",
+					ServiceEndpoint: "https://pds.test:",
+				}},
+			},
+		},
+		{
 			name:       "did doc fetch returns 404",
 			status:     http.StatusNotFound,
 			wantCode:   http.StatusBadRequest,
 			wantSubstr: "DID is not properly configured for handle",
+		},
+		{
+			name:       "transient 429 returns 500 instead of 400",
+			status:     http.StatusTooManyRequests,
+			wantCode:   http.StatusInternalServerError,
+			wantSubstr: "Internal server error",
 		},
 		{
 			name:       "transient 503 returns 500 instead of 400",
@@ -763,4 +866,290 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			t.Fatal("timed out waiting for RepoIdentity event")
 		}
 	})
+
+	legacyK256Multibase := "z" + base58.Encode(validPub.(*atcrypto.PublicKeyK256).UncompressedBytes())
+	p256Priv, err := atcrypto.GeneratePrivateKeyP256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p256Pub, err := p256Priv.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyP256Multibase := "z" + base58.Encode(p256Pub.(*atcrypto.PublicKeyP256).UncompressedBytes())
+
+	rawAcceptCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "raw json string @context, object-valued unrelated serviceEndpoint, and legacy k256 key",
+			raw: fmt.Sprintf(`{
+				"@context": "https://www.w3.org/ns/did/v1",
+				"id": %q,
+				"alsoKnownAs": ["at://%s"],
+				"verificationMethod": [{
+					"id": "%s#atproto",
+					"type": "EcdsaSecp256k1VerificationKey2019",
+					"controller": %q,
+					"publicKeyMultibase": %q
+				}],
+				"service": [
+					{
+						"id": "#linked",
+						"type": "LinkedDomains",
+						"serviceEndpoint": {"origins": ["https://alice.example.com"]}
+					},
+					{
+						"id": "#atproto_pds",
+						"type": "AtprotoPersonalDataServer",
+						"serviceEndpoint": "https://%s:8443"
+					}
+				]
+			}`, webDid, newHandle, webDid, webDid, legacyK256Multibase, testHostname),
+		},
+		{
+			name: "raw json array @context with inline object and legacy p256 key",
+			raw: fmt.Sprintf(`{
+				"@context": ["https://www.w3.org/ns/did/v1", {"@vocab": "https://example.com/vocab#"}],
+				"id": %q,
+				"alsoKnownAs": ["at://%s"],
+				"verificationMethod": [{
+					"id": "#atproto",
+					"type": "EcdsaSecp256r1VerificationKey2019",
+					"controller": %q,
+					"publicKeyMultibase": %q
+				}],
+				"service": [{
+					"id": "%s#atproto_pds",
+					"type": "AtprotoPersonalDataServer",
+					"serviceEndpoint": "https://%s"
+				}]
+			}`, webDid, newHandle, webDid, legacyP256Multibase, webDid, testHostname),
+		},
+	}
+
+	for _, tc := range rawAcceptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, evts := newDidWebServer(t, http.StatusOK, nil)
+			cli := &http.Client{Transport: handleUpdateRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.URL.String() != "https://alice.example.com/.well-known/did.json" {
+					return nil, fmt.Errorf("unexpected URL: %s", r.URL.String())
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(tc.raw)),
+					Header:     make(http.Header),
+				}, nil
+			})}
+			s.passport = identity.NewPassport(cli, identity.NewMemCache(10), identity.WithTXTLookup(func(ctx context.Context, name string) ([]string, error) {
+				if name == "_atproto."+newHandle+"." {
+					return []string{"did=" + webDid}, nil
+				}
+				return nil, nil
+			}))
+
+			code, body := callUpdate(t, s, newHandle)
+			if code != http.StatusOK {
+				t.Fatalf("got %d %s, want 200", code, body)
+			}
+			actor, err := s.getActorByHandle(context.Background(), newHandle)
+			if err != nil || actor.Did != webDid {
+				t.Fatalf("DB handle not updated: %v %v", actor, err)
+			}
+			select {
+			case evt := <-evts:
+				if evt.RepoIdentity.Did != webDid || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != newHandle {
+					t.Fatalf("unexpected identity event: %+v", evt.RepoIdentity)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for RepoIdentity event")
+			}
+		})
+	}
+}
+
+func TestUpdateHandleRechecksTakedownAndSessionVersionUnderLock(t *testing.T) {
+	t.Run("rejects account taken down after auth", func(t *testing.T) {
+		s := newTestServer(t)
+		p := newPlcTestServer(t)
+		s.attachPlcClient(t, p)
+		alice := s.createTestAccount(t, "alice."+testHostname)
+		p.log = identity.DidAuditLog{{
+			Did: alice.Did,
+			Cid: "bafyprev",
+			Operation: identity.DidLogEntry{
+				Type:        "plc_operation",
+				AlsoKnownAs: []string{"at://" + alice.Handle},
+			},
+		}}
+
+		// Snapshot repo before takedown (simulating auth middleware running before lock).
+		staleRepo := mustRepoActor(t, s, alice.Did)
+		ref := "moderation-ref"
+		if err := s.setRepoTakedown(context.Background(), alice.Did, true, &ref); err != nil {
+			t.Fatal(err)
+		}
+
+		e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"alice2.`+testHostname+`"}`, nil)
+		e.Set("repo", staleRepo)
+		if err := s.handleIdentityUpdateHandle(e); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "AccountTakedown") {
+			t.Fatalf("got %d %s, want 400 AccountTakedown", rec.Code, rec.Body.String())
+		}
+		if len(p.ops) != 0 {
+			t.Fatalf("expected 0 PLC ops after takedown, got %d", len(p.ops))
+		}
+	})
+
+	t.Run("rejects stale session version after auth", func(t *testing.T) {
+		s := newTestServer(t)
+		p := newPlcTestServer(t)
+		s.attachPlcClient(t, p)
+		alice := s.createTestAccount(t, "alice."+testHostname)
+		p.log = identity.DidAuditLog{{
+			Did: alice.Did,
+			Cid: "bafyprev",
+			Operation: identity.DidLogEntry{
+				Type:        "plc_operation",
+				AlsoKnownAs: []string{"at://" + alice.Handle},
+			},
+		}}
+
+		staleRepo := mustRepoActor(t, s, alice.Did)
+		if err := s.db.Exec(context.Background(), "UPDATE repos SET session_version = session_version + 1 WHERE did = ?", nil, alice.Did).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"alice2.`+testHostname+`"}`, nil)
+		e.Set("repo", staleRepo)
+		if err := s.handleIdentityUpdateHandle(e); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "InvalidToken") {
+			t.Fatalf("got %d %s, want 400 InvalidToken", rec.Code, rec.Body.String())
+		}
+		if len(p.ops) != 0 {
+			t.Fatalf("expected 0 PLC ops after session version bump, got %d", len(p.ops))
+		}
+	})
+}
+
+func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) {
+	s := newTestServer(t)
+	sqlDB, err := s.db.Client().DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+
+	alice := s.createTestAccount(t, "alice."+testHostname)
+	bob := s.createTestAccount(t, "bob."+testHostname)
+	target := "contested." + testHostname
+
+	// Synchronize both accounts inside PLC SendOperation so both pass the
+	// pre-PLC availability check and race at the DB UPDATE.
+	var (
+		mu       sync.Mutex
+		arrived  int
+		bothHere = make(chan struct{})
+	)
+	plcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/log/audit"):
+			did := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), "/log/audit")
+			handle := alice.Handle
+			if did == bob.Did {
+				handle = bob.Handle
+			}
+			_ = json.NewEncoder(w).Encode(identity.DidAuditLog{{
+				Did: did,
+				Cid: "bafyprev",
+				Operation: identity.DidLogEntry{
+					Type:        "plc_operation",
+					AlsoKnownAs: []string{"at://" + handle},
+				},
+			}})
+		case r.Method == http.MethodPost:
+			mu.Lock()
+			arrived++
+			if arrived == 2 {
+				close(bothHere)
+			}
+			mu.Unlock()
+			select {
+			case <-bothHere:
+			case <-time.After(3 * time.Second):
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(plcSrv.Close)
+
+	rk, err := atcrypto.GeneratePrivateKeyK256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := plc.NewClient(&plc.ClientArgs{
+		H:           plcSrv.Client(),
+		Service:     plcSrv.URL,
+		PdsHostname: testHostname,
+		RotationKey: rk.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.plcClient = client
+	cache := identity.NewMemCache(20)
+	s.passport = identity.NewPassport(plcSrv.Client(), cache, identity.WithPlcURL(plcSrv.URL))
+	_ = cache.PutDoc(alice.Did, &identity.DidDoc{Id: alice.Did})
+	_ = cache.PutDoc(bob.Did, &identity.DidDoc{Id: bob.Did})
+
+	type outcome struct {
+		did  string
+		code int
+		body string
+	}
+	results := make(chan outcome, 2)
+	run := func(acct *testAccount) {
+		e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"`+target+`"}`, nil)
+		e.Set("repo", mustRepoActor(t, s, acct.Did))
+		if err := s.handleIdentityUpdateHandle(e); err != nil {
+			t.Errorf("unexpected handler error for %s: %v", acct.Did, err)
+		}
+		results <- outcome{did: acct.Did, code: rec.Code, body: rec.Body.String()}
+	}
+
+	go run(alice)
+	go run(bob)
+
+	r1, r2 := <-results, <-results
+	var winner, loser outcome
+	switch {
+	case r1.code == http.StatusOK && r2.code == http.StatusBadRequest:
+		winner, loser = r1, r2
+	case r2.code == http.StatusOK && r1.code == http.StatusBadRequest:
+		winner, loser = r2, r1
+	default:
+		t.Fatalf("expected one 200 and one 400, got %+v and %+v", r1, r2)
+	}
+	if !strings.Contains(loser.body, "HandleNotAvailable") {
+		t.Fatalf("loser body = %q, want HandleNotAvailable", loser.body)
+	}
+
+	actor, err := s.getActorByHandle(context.Background(), target)
+	if err != nil || actor.Did != winner.did {
+		t.Fatalf("target handle owner = %+v (%v), want %s", actor, err, winner.did)
+	}
+	// Both accounts posted to PLC, so both cached DID docs must have been busted.
+	if _, ok := cache.GetDoc(alice.Did); ok {
+		t.Fatalf("expected alice cached DID doc to be evicted")
+	}
+	if _, ok := cache.GetDoc(bob.Did); ok {
+		t.Fatalf("expected bob cached DID doc to be evicted")
+	}
 }
