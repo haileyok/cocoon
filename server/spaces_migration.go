@@ -109,7 +109,7 @@ func (s *Server) spacesMigrationRoutine(ctx context.Context) {
 		if startAt, err = s.spacesMigrationStart(ctx, time.Now()); err == nil {
 			break
 		}
-		s.logger.Error("spaces migration could not start, will retry", "err", err)
+		s.logger.Error("spaces migration could not start, will retry", "error", err)
 		if !s.spacesMigrationSleep(ctx, spacesMigrationPollInterval) {
 			return
 		}
@@ -131,9 +131,9 @@ func (s *Server) spacesMigrationRoutine(ctx context.Context) {
 				backoffs++
 				delay = spacesMigrationBackoff(backoffs, spacesMigrationBackoffBase, spacesMigrationBackoffCap)
 				backoffUntil = now.Add(delay)
-				s.logger.Warn("plc pushed back, spaces migration backing off", "for", delay, "err", err)
+				s.logger.Warn("plc pushed back, spaces migration backing off", "for", delay, "error", err)
 			case err != nil:
-				s.logger.Error("spaces migration step failed, will retry", "err", err)
+				s.logger.Error("spaces migration step failed, will retry", "error", err)
 				delay = spacesMigrationPollInterval
 			default:
 				backoffs = 0
@@ -231,7 +231,7 @@ func (s *Server) spacesMigrationStep(ctx context.Context, startAt, now time.Time
 			return 0, err
 		}
 		attempts := row.Attempts + 1
-		s.logger.Warn("failed to publish kem key, will retry", "did", row.Did, "attempts", attempts, "err", err)
+		s.logger.Warn("failed to publish kem key, will retry", "did", row.Did, "attempts", attempts, "error", err)
 		return s.config.SpacesMigration.PublishInterval, db.Updates(map[string]any{
 			"attempts":        attempts,
 			"last_error":      err.Error(),
@@ -321,7 +321,7 @@ func (s *Server) publishAccountKemKey(ctx context.Context, repo *models.Repo) (s
 	}
 
 	if err := s.passport.BustDoc(ctx, repo.Did); err != nil {
-		s.logger.Warn("error busting did doc", "did", repo.Did, "err", err)
+		s.logger.Warn("error busting did doc", "did", repo.Did, "error", err)
 	}
 	s.evtman.AddEvent(ctx, &firehose.Event{
 		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{

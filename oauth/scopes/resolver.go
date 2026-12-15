@@ -15,6 +15,7 @@ import (
 	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexschema"
+	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/jcalabro/atmos"
 )
 
@@ -108,7 +109,13 @@ func newLexiconHTTPClient(plcURL string, opts ...gttp.Option) *http.Client {
 		transport.plc = gttp.New(gttp.WithNoRedirects(), gttp.WithNoProxy(), gttp.WithNoRetries(),
 			gttp.WithTimeout(10*time.Second), gttp.WithMaxResponseBodyBytes(helpers.SafeFetchClientMaxBodyBytes))
 	}
-	client.Transport = transport
+	// Only the configured PLC directory is a trusted host label: other
+	// lexicon and DID hosts come from DNS records and DID documents.
+	trusted := plcURL
+	if trusted == "" {
+		trusted = DefaultPLCURL
+	}
+	client.Transport = outbound.NewTransport(transport, outbound.ServiceLexicon, outbound.TrustHosts(trusted))
 	return client
 }
 

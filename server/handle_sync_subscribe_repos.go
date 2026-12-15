@@ -184,7 +184,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 
 	conn, err := websocket.Upgrade(e.Response().Writer, e.Request(), e.Response().Header(), 1<<10, 1<<10)
 	if err != nil {
-		logger.Error("unable to establish websocket with relay", "err", err)
+		logger.Error("unable to establish websocket with relay", "error", err)
 		return err
 	}
 	streams.mu.Lock()
@@ -218,10 +218,10 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		if err := conn.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(websocket.CloseGoingAway, ""),
 			deadline); err != nil && !errors.Is(err, websocket.ErrCloseSent) {
-			logger.Warn("error sending websocket close frame", "err", err)
+			logger.Warn("error sending websocket close frame", "error", err)
 		}
 		if err := conn.Close(); err != nil {
-			logger.Warn("error closing websocket", "err", err)
+			logger.Warn("error closing websocket", "error", err)
 		}
 	}()
 	if stopping {
@@ -272,7 +272,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	if cursorStr := e.QueryParam("cursor"); cursorStr != "" {
 		cursor, err := strconv.ParseInt(cursorStr, 10, 64)
 		if err != nil {
-			logger.Warn("invalid cursor parameter", "cursor", cursorStr, "err", err)
+			logger.Warn("invalid cursor parameter", "cursor", cursorStr, "error", err)
 		} else {
 			since = &cursor
 			logger.Info("subscribing with cursor", "cursor", cursor)
@@ -293,7 +293,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	// started sequencing, not that the consumer's cursor is invalid.
 	if since != nil && s.evtpersister != nil {
 		if oldest, newest, ok, err := s.evtpersister.EventSeqRange(ctx); err != nil {
-			logger.Error("unable to read retained event range", "err", err)
+			logger.Error("unable to read retained event range", "error", err)
 		} else if ok && *since <= newest {
 			switch {
 			case *since+1 < oldest:
@@ -318,7 +318,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 					"cursor", *since, "oldest", oldest)
 				if err := writeInfoFrame(conn, "OutdatedCursor",
 					"Requested cursor exceeded limit. Possibly missing events"); err != nil {
-					logger.Error("error writing outdated cursor frame", "err", err)
+					logger.Error("error writing outdated cursor frame", "error", err)
 					return err
 				}
 				metrics.RelaySends.WithLabelValues(ident, "OutdatedCursor").Inc()
@@ -347,7 +347,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 				return
 			default:
 				if _, _, err := conn.ReadMessage(); err != nil {
-					logger.Warn("websocket error", "err", err)
+					logger.Warn("websocket error", "error", err)
 					cancel()
 					return
 				}
@@ -374,7 +374,7 @@ forward:
 			// failure should not tear down an otherwise healthy stream.
 			if err := conn.WriteControl(websocket.PingMessage, nil,
 				time.Now().Add(wsWriteTimeout)); err != nil {
-				logger.Warn("error pinging relay", "err", err)
+				logger.Warn("error pinging relay", "error", err)
 			}
 		case evt, ok := <-evts:
 			if !ok {
@@ -390,7 +390,7 @@ forward:
 					continue
 				}
 
-				logger.Error("error writing message to relay", "err", err)
+				logger.Error("error writing message to relay", "error", err)
 				break forward
 			}
 
@@ -409,8 +409,8 @@ forward:
 		}
 		retryCtx, retryCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer retryCancel()
-		if err := s.requestCrawl(retryCtx); err != nil {
-			logger.Error("error requesting crawls", "err", err)
+		if err := s.requestCrawl(retryCtx, crawlTriggerSubscriberDisconnect); err != nil {
+			logger.Error("error requesting crawls", "error", err)
 		}
 	}()
 

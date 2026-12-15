@@ -93,7 +93,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 	defer func() {
 		if status == "error" {
 			if err := tx.Rollback().Error; err != nil {
-				logger.Error("error rolling back after delete failure", "err", err)
+				logger.Error("error rolling back after delete failure", "error", err)
 			}
 		}
 	}()
@@ -125,7 +125,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		for _, raw := range stored {
 			c, err := cidutil.CastKey(raw)
 			if err != nil {
-				logger.Warn("skipping invalid S3 blob CID", "err", err)
+				logger.Warn("skipping invalid S3 blob CID", "error", err)
 				continue
 			}
 			s3Deletes = append(s3Deletes, c)

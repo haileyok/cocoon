@@ -101,7 +101,7 @@ func (s *Server) notifyAndQueue(ctx context.Context, body notifyRepoUpdateBody) 
 	}
 	if !isRetryableNotify(err) {
 		s.clearNotifyRetry(ctx, body.Repo, body.Space, body.RepoRev)
-		s.logger.Warn("space notification will not be retried", "space", body.Space, "repo", body.Repo, "err", err)
+		s.logger.Warn("space notification will not be retried", "space", body.Space, "repo", body.Repo, "error", err)
 		return nil
 	}
 	row := models.SpaceNotificationRetry{
@@ -113,10 +113,10 @@ func (s *Server) notifyAndQueue(ctx context.Context, body notifyRepoUpdateBody) 
 		DoUpdates: clause.AssignmentColumns([]string{"repo_rev", "hash", "attempts", "retry_at", "expires_at"}),
 		Where:     clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "space_notification_retries.repo_rev < excluded.repo_rev"}}},
 	}).Create(&row).Error; err != nil {
-		s.logger.Error("could not queue space notification", "space", body.Space, "repo", body.Repo, "err", err)
+		s.logger.Error("could not queue space notification", "space", body.Space, "repo", body.Repo, "error", err)
 		return fmt.Errorf("could not queue space notification: %w", err)
 	}
-	s.logger.Warn("space notification queued for retry", "space", body.Space, "repo", body.Repo, "err", err)
+	s.logger.Warn("space notification queued for retry", "space", body.Space, "repo", body.Repo, "error", err)
 	return nil
 }
 
@@ -149,7 +149,7 @@ func nextRetryAt(attempts int) time.Time {
 
 func (s *Server) clearNotifyRetry(ctx context.Context, repo, spaceURI, rev string) {
 	if err := s.db.Client().WithContext(ctx).Where("repo = ? AND space = ? AND repo_rev <= ?", repo, spaceURI, rev).Delete(&models.SpaceNotificationRetry{}).Error; err != nil {
-		s.logger.Error("could not clear space notification retry", "err", err)
+		s.logger.Error("could not clear space notification retry", "error", err)
 	}
 }
 
@@ -264,7 +264,7 @@ func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update m
 	st := s.spaceStore(s.db.Client().WithContext(ctx), ref.Authority)
 	regs, err := st.getNotifyRegistrations(uri)
 	if err != nil {
-		s.logger.Error("could not read space notify registrations", "space", uri, "err", err)
+		s.logger.Error("could not read space notify registrations", "space", uri, "error", err)
 		return
 	}
 	now := nowISO()
@@ -277,7 +277,7 @@ func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update m
 	// In parallel, so a slow endpoint doesn't hold up delivery to the others.
 	s.forEachSyncer(active, func(r models.SpaceNotifyRegistration) {
 		if err := s.sendSyncerUpdate(ctx, r.Endpoint, uri, r.Token, update); err != nil {
-			s.logger.Warn("notify failed", "space", uri, "endpoint", r.Endpoint, "err", err)
+			s.logger.Warn("notify failed", "space", uri, "endpoint", r.Endpoint, "error", err)
 		}
 	})
 
@@ -288,7 +288,7 @@ func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update m
 		return err
 	})
 	if err != nil {
-		s.logger.Error("could not claim lapsed space registrations", "space", uri, "err", err)
+		s.logger.Error("could not claim lapsed space registrations", "space", uri, "error", err)
 		return
 	}
 	if len(lapsed) > 0 {
@@ -364,11 +364,11 @@ func (s *Server) notifySyncers(ctx context.Context, ref space.Ref, regs []models
 		}
 		if !isRetryableNotify(err) {
 			s.abandonSyncerNotice(ctx, uri, r.Endpoint, r.Token, notice)
-			s.logger.Warn("syncer notification will not be retried", "space", uri, "endpoint", r.Endpoint, "err", err)
+			s.logger.Warn("syncer notification will not be retried", "space", uri, "endpoint", r.Endpoint, "error", err)
 			return
 		}
 		s.queueSyncerNotice(ctx, uri, r.Endpoint, r.Token, notice)
-		s.logger.Warn("syncer notification queued for retry", "space", uri, "endpoint", r.Endpoint, "err", err)
+		s.logger.Warn("syncer notification queued for retry", "space", uri, "endpoint", r.Endpoint, "error", err)
 	})
 }
 
@@ -393,7 +393,7 @@ func (s *Server) queueSyncerNotice(ctx context.Context, uri, endpoint, token str
 		oc.DoNothing = true
 	}
 	if err := s.db.Client().WithContext(ctx).Clauses(oc).Create(&row).Error; err != nil {
-		s.logger.Error("could not queue syncer notification", "space", uri, "endpoint", endpoint, "err", err)
+		s.logger.Error("could not queue syncer notification", "space", uri, "endpoint", endpoint, "error", err)
 	}
 }
 
@@ -411,7 +411,7 @@ func (s *Server) abandonSyncerNotice(ctx context.Context, uri, endpoint, token s
 		return
 	}
 	if err := s.spaceStore(s.db.Client().WithContext(ctx), ref.Authority).removeLapsedNotifyRegistration(uri, endpoint, token, time.Now()); err != nil {
-		s.logger.Error("could not drop a syncer registration", "space", uri, "endpoint", endpoint, "err", err)
+		s.logger.Error("could not drop a syncer registration", "space", uri, "endpoint", endpoint, "error", err)
 	}
 }
 
@@ -659,7 +659,7 @@ func (s *Server) retryNotifyOne(ctx context.Context, r models.SpaceNotificationR
 	if err := s.deliverNotify(ctx, body); err != nil {
 		if !isRetryableNotify(err) {
 			s.clearNotifyRetry(ctx, r.Repo, r.Space, r.RepoRev)
-			s.logger.Warn("space notification will not be retried", "space", r.Space, "repo", r.Repo, "err", err)
+			s.logger.Warn("space notification will not be retried", "space", r.Space, "repo", r.Repo, "error", err)
 			return
 		}
 		s.rescheduleNotify(ctx, r)
@@ -728,11 +728,11 @@ func (s *Server) retrySyncerNotice(ctx context.Context, r models.SpaceSyncerNoti
 		if !isRetryableNotify(err) {
 			s.clearSyncerRetry(ctx, r)
 			s.abandonSyncerNotice(ctx, r.Space, r.Endpoint, r.Token, notice)
-			s.logger.Warn("syncer notification will not be retried", "space", r.Space, "endpoint", r.Endpoint, "err", err)
+			s.logger.Warn("syncer notification will not be retried", "space", r.Space, "endpoint", r.Endpoint, "error", err)
 			return
 		}
 		s.rescheduleSyncerRetry(ctx, r, notice)
-		s.logger.Warn("syncer notification retry failed", "space", r.Space, "endpoint", r.Endpoint, "err", err)
+		s.logger.Warn("syncer notification retry failed", "space", r.Space, "endpoint", r.Endpoint, "error", err)
 		return
 	}
 	s.clearSyncerRetry(ctx, r)
@@ -773,12 +773,12 @@ func (s *Server) rescheduleSyncerRetry(ctx context.Context, r models.SpaceSyncer
 	if err := s.db.Client().WithContext(ctx).Model(&models.SpaceSyncerNotificationRetry{}).
 		Where("space = ? AND endpoint = ? AND token = ? AND retry_at = ?", r.Space, r.Endpoint, r.Token, r.RetryAt).
 		Updates(map[string]any{"attempts": attempts, "retry_at": nextSyncerRetryAt(attempts).UnixMilli()}).Error; err != nil {
-		s.logger.Error("could not reschedule syncer notification", "space", r.Space, "endpoint", r.Endpoint, "err", err)
+		s.logger.Error("could not reschedule syncer notification", "space", r.Space, "endpoint", r.Endpoint, "error", err)
 	}
 }
 
 func (s *Server) clearSyncerRetry(ctx context.Context, r models.SpaceSyncerNotificationRetry) {
 	if err := s.db.Client().WithContext(ctx).Where("space = ? AND endpoint = ? AND token = ? AND retry_at = ?", r.Space, r.Endpoint, r.Token, r.RetryAt).Delete(&models.SpaceSyncerNotificationRetry{}).Error; err != nil {
-		s.logger.Error("could not clear syncer notification retry", "err", err)
+		s.logger.Error("could not clear syncer notification retry", "error", err)
 	}
 }

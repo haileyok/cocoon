@@ -29,6 +29,7 @@ import (
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/outbound"
 	"gorm.io/gorm"
 )
 
@@ -65,6 +66,9 @@ func (s *Server) s3Client(ctx context.Context) (*s3.Client, error) {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
 	}
+	// The SDK retries above its HTTP client, so every attempt is counted.
+	// Every S3 host is derived from configuration (endpoint, region, bucket).
+	cfg.HTTPClient = outbound.WrapDoer(cfg.HTTPClient, outbound.ServiceS3, outbound.TrustAllHosts())
 	if cfg.RetryMaxAttempts == 0 {
 		// Match SDK v1's default budget (1 initial attempt + 3 retries).
 		cfg.RetryMaxAttempts = 4
@@ -284,7 +288,7 @@ func (s *Server) queueS3Deletes(did string, cids []cidutil.Key) {
 		case s.s3DeleteSlots <- struct{}{}:
 			defer func() { <-s.s3DeleteSlots }()
 		case <-ctx.Done():
-			s.logger.Error("waiting to delete S3 blobs", "did", did, "err", ctx.Err())
+			s.logger.Error("waiting to delete S3 blobs", "did", did, "error", ctx.Err())
 			return
 		}
 		answered = s.deleteS3Blobs(ctx, did, cids)
@@ -297,7 +301,7 @@ func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cidutil.K
 	logger := s.logger.With("did", did)
 	svc, err := s.s3Client(ctx)
 	if err != nil {
-		logger.Error("creating S3 client for blob deletion", "err", err)
+		logger.Error("creating S3 client for blob deletion", "error", err)
 		return true
 	}
 	answered := true
@@ -313,7 +317,7 @@ func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cidutil.K
 		}, s3DeleteOptions)
 		cancel()
 		if err != nil {
-			logger.Error("deleting S3 blobs", "count", len(batch), "err", err)
+			logger.Error("deleting S3 blobs", "count", len(batch), "error", err)
 			var respErr *smithyhttp.ResponseError
 			if !errors.As(err, &respErr) || respErr.Response == nil || respErr.HTTPStatusCode() == 0 {
 				answered = false

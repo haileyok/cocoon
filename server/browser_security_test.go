@@ -288,6 +288,11 @@ func TestBrowserSecurityDoesNotChangeProtocolCORS(t *testing.T) {
 // session store production uses, then adds routes and migrates like Serve.
 func newServerFromArgs(t *testing.T, version string) *Server {
 	t.Helper()
+	return newServerFromArgsWithLogger(t, version, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logger) *Server {
+	t.Helper()
 	serverDir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -332,7 +337,7 @@ func newServerFromArgs(t *testing.T, version string) *Server {
 	t.Cleanup(func() { prometheus.DefaultRegisterer = registerer })
 
 	s, err := New(&Args{
-		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:           logger,
 		Addr:             "127.0.0.1:0",
 		DbName:           filepath.Join(dir, "test.db"),
 		Version:          version,

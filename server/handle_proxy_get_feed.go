@@ -13,6 +13,8 @@ import (
 )
 
 func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
+	logger := s.logger.With("name", "handleProxyBskyFeedGetFeed")
+
 	feedUri, err := atmos.ParseATURI(e.QueryParam("feed"))
 	if err != nil {
 		return helpers.InputError(e, to.StringPtr("invalid feed uri"))
@@ -20,8 +22,7 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 
 	appViewEndpoint, _, audience, err := s.getAtprotoProxyEndpointFromRequest(e)
 	if err != nil {
-		e.Logger().Error("could not get atproto proxy", "error", err)
-		return helpers.ServerError(e, nil)
+		return s.proxyTargetError(e, logger, err)
 	}
 	// Both operations are authorized against the selected AppView, before
 	// looking up the generator whose DID is used in the outgoing service token.
@@ -35,7 +36,8 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 	if httpClient == nil {
 		httpClient = defaultProxyHTTPClient
 	}
-	feedGeneratorDid, err := feedgen.Lookup(e.Request().Context(), httpClient, appViewEndpoint,
+	ctx := s.proxyMetricsContext(e.Request().Context(), audience, appViewEndpoint)
+	feedGeneratorDid, err := feedgen.Lookup(ctx, httpClient, appViewEndpoint,
 		feedUri.Authority().String(), feedUri.Collection().String(), feedUri.RecordKey().String())
 	var xrpcErr *xrpcclient.Error
 	if errors.As(err, &xrpcErr) && xrpcErr.StatusCode >= 400 && xrpcErr.StatusCode < 500 {
@@ -45,7 +47,7 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("feed uri does not point to a feed generator"))
 	}
 	if err != nil {
-		e.Logger().Error("could not get feed generator record", "error", err)
+		logger.Error("could not get feed generator record", "feed", feedUri.String(), "error", err)
 		return helpers.ServerError(e, nil)
 	}
 

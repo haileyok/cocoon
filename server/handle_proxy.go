@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -19,6 +21,12 @@ import (
 	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
 
+// badProxyTargetError is a proxy target the client got wrong: a missing or
+// malformed atproto-proxy header, or a service its DID document does not have.
+type badProxyTargetError struct{ msg string }
+
+func (e *badProxyTargetError) Error() string { return e.msg }
+
 func (s *Server) getAtprotoProxyEndpointFromRequest(e echo.Context) (string, string, string, error) {
 	svc := e.Request().Header.Get("atproto-proxy")
 	if svc == "" && s.config.FallbackProxy != "" {
@@ -28,10 +36,10 @@ func (s *Server) getAtprotoProxyEndpointFromRequest(e echo.Context) (string, str
 	// did#serviceId, as the reference PDS's parseProxyHeader requires.
 	svcPts := strings.Split(svc, "#")
 	if len(svcPts) != 2 || svcPts[1] == "" || strings.Contains(svc, " ") {
-		return "", "", "", fmt.Errorf("invalid service header")
+		return "", "", "", &badProxyTargetError{"invalid service header"}
 	}
 	if _, err := atmos.ParseDID(svcPts[0]); err != nil {
-		return "", "", "", fmt.Errorf("invalid service header: %w", err)
+		return "", "", "", &badProxyTargetError{"invalid service header: " + err.Error()}
 	}
 
 	svcDid := svcPts[0]
@@ -48,12 +56,33 @@ func (s *Server) getAtprotoProxyEndpointFromRequest(e echo.Context) (string, str
 			endpoint = s.ServiceEndpoint
 		}
 	}
+	if endpoint == "" {
+		return "", "", "", &badProxyTargetError{"could not resolve proxy did service url"}
+	}
 
 	return endpoint, svcDid, svc, nil
 }
 
+// proxyTargetError answers a failed getAtprotoProxyEndpointFromRequest. A
+// client's mistake gets a 400, as in the reference PDS, and only a debug log;
+// a failure to resolve the service DID is ours to look into.
+func (s *Server) proxyTargetError(e echo.Context, logger *slog.Logger, err error) error {
+	attrs := []any{
+		"path", e.Request().URL.Path,
+		"atproto_proxy", e.Request().Header.Get("atproto-proxy"),
+		"error", err,
+	}
+	var bad *badProxyTargetError
+	if errors.As(err, &bad) {
+		logger.Debug("bad atproto proxy target", attrs...)
+		return e.JSON(http.StatusBadRequest, map[string]string{"error": "InvalidRequest", "message": bad.msg})
+	}
+	logger.Error("could not resolve atproto proxy service", attrs...)
+	return helpers.ServerError(e, nil)
+}
+
 func (s *Server) handleProxy(e echo.Context) error {
-	logger := s.logger.With("handler", "handleProxy")
+	logger := s.logger.With("name", "handleProxy")
 
 	repo, isAuthed := e.Get("repo").(*models.RepoActor)
 
@@ -69,8 +98,7 @@ func (s *Server) handleProxy(e echo.Context) error {
 
 	endpoint, svcDid, audience, err := s.getAtprotoProxyEndpointFromRequest(e)
 	if err != nil {
-		logger.Error("could not get atproto proxy", "error", err)
-		return helpers.ServerError(e, nil)
+		return s.proxyTargetError(e, logger, err)
 	}
 	// Authorize the selected DID#service, while retaining the bare DID in
 	// the outgoing service token for compatibility with upstream services.
@@ -90,7 +118,8 @@ func (s *Server) handleProxy(e echo.Context) error {
 	// The inbound context is carried over so a client that disconnects cancels
 	// the upstream call, rather than leaving it to run until the connection is
 	// eventually torn down.
-	req, err := http.NewRequestWithContext(e.Request().Context(), e.Request().Method, requrl.String(), body)
+	ctx := s.proxyMetricsContext(e.Request().Context(), audience, endpoint)
+	req, err := http.NewRequestWithContext(ctx, e.Request().Method, requrl.String(), body)
 	if err != nil {
 		return err
 	}

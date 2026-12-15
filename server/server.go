@@ -30,9 +30,10 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
+	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
@@ -47,7 +48,6 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 	"github.com/lestrrat-go/jwx/v2/jwk"
-	slogecho "github.com/samber/slog-echo"
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -148,9 +148,10 @@ type Server struct {
 }
 
 type Args struct {
+	// Logger receives every record the server writes, including gorm's. Its
+	// handler's level is the server's log level.
 	Logger *slog.Logger
 
-	LogLevel        slog.Level
 	Addr            string // TCP address (":8080") or "unix:/path/to/socket"
 	DbName          string
 	DbType          string
@@ -206,7 +207,6 @@ type Args struct {
 }
 
 type config struct {
-	LogLevel          slog.Level
 	Version           string
 	Did               string
 	Hostname          string
@@ -318,37 +318,23 @@ func (t *TemplateRenderer) Render(w io.Writer, name string, data any, c echo.Con
 	return t.templates.ExecuteTemplate(w, name, data)
 }
 
-type filteredHandler struct {
-	level   slog.Level
-	handler slog.Handler
-}
-
-func (h *filteredHandler) Enabled(ctx context.Context, level slog.Level) bool {
-	return level >= h.level && h.handler.Enabled(ctx, level)
-}
-
-func (h *filteredHandler) Handle(ctx context.Context, r slog.Record) error {
-	return h.handler.Handle(ctx, r)
-}
-
-func (h *filteredHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &filteredHandler{level: h.level, handler: h.handler.WithAttrs(attrs)}
-}
-
-func (h *filteredHandler) WithGroup(name string) slog.Handler {
-	return &filteredHandler{level: h.level, handler: h.handler.WithGroup(name)}
+// NewGormLogger returns a gorm logger that emits through the given slog logger,
+// so database logs are structured like the rest of the server's output. It
+// logs failed queries and queries slower than 200ms. Record not found is
+// left to callers, which treat it as an ordinary result. SQL is logged with
+// placeholders, never bound values: those can be DIDs, emails, tokens or codes.
+func NewGormLogger(logger *slog.Logger) gormlogger.Interface {
+	return gormlogger.NewSlogLogger(logger.With("component", "gorm"), gormlogger.Config{
+		SlowThreshold:             200 * time.Millisecond,
+		LogLevel:                  gormlogger.Warn,
+		IgnoreRecordNotFoundError: true,
+		ParameterizedQueries:      true,
+	})
 }
 
 func New(args *Args) (*Server, error) {
 	if args.Logger == nil {
 		args.Logger = slog.Default()
-	}
-
-	if args.LogLevel != 0 {
-		args.Logger = slog.New(&filteredHandler{
-			level:   args.LogLevel,
-			handler: args.Logger.Handler(),
-		})
 	}
 
 	logger := args.Logger.With("name", "New")
@@ -425,7 +411,8 @@ func New(args *Args) (*Server, error) {
 	e.IPExtractor = echo.ExtractIPFromXFFHeader()
 
 	e.Pre(middleware.RemoveTrailingSlash())
-	e.Pre(slogecho.New(args.Logger.With("component", "slogecho")))
+	e.Logger = newEchoLogger(args.Logger, e.Logger)
+	e.Pre(newRequestLogger(args.Logger))
 	store := sessions.NewCookieStore([]byte(args.SessionSecret))
 	// Every decoded session inherits these defaults, including flash-only saves.
 	store.MaxAge(int(AccountSessionMaxAge.Seconds()))
@@ -491,7 +478,7 @@ func New(args *Args) (*Server, error) {
 		if args.DatabaseURL == "" {
 			return nil, fmt.Errorf("database-url must be set when using postgres")
 		}
-		gdb, err = gorm.Open(postgres.Open(args.DatabaseURL), &gorm.Config{})
+		gdb, err = gorm.Open(postgres.Open(args.DatabaseURL), &gorm.Config{Logger: NewGormLogger(args.Logger)})
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to postgres: %w", err)
 		}
@@ -506,7 +493,7 @@ func New(args *Args) (*Server, error) {
 		} else {
 			dsn += "?"
 		}
-		gdb, err = gorm.Open(sqlite.Open(dsn+"_busy_timeout=10000&_txlock=immediate"), &gorm.Config{})
+		gdb, err = gorm.Open(sqlite.Open(dsn+"_busy_timeout=10000&_txlock=immediate"), &gorm.Config{Logger: NewGormLogger(args.Logger)})
 		if err != nil {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
@@ -522,7 +509,7 @@ func New(args *Args) (*Server, error) {
 		return nil, err
 	}
 
-	h := httpclient.Robust()
+	h := outbound.NewRobustClient(outbound.ServicePLC, outbound.TrustHosts(plcURL))
 
 	plcClient, err := plc.NewClient(&plc.ClientArgs{
 		H:           h,
@@ -554,7 +541,8 @@ func New(args *Args) (*Server, error) {
 		return nil, err
 	}
 
-	oauthCli := helpers.NewSafeFetchClient()
+	// OAuth client IDs are URLs chosen by the client, so no host is trusted.
+	oauthCli := outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceOAuthClientMetadata)
 
 	var nonceSecret []byte
 	maybeSecret, err := os.ReadFile("nonce.secret")
@@ -580,7 +568,6 @@ func New(args *Args) (*Server, error) {
 		publicJwk:  publicJwk,
 		publicKid:  publicKid,
 		config: &config{
-			LogLevel:          args.LogLevel,
 			Version:           args.Version,
 			Did:               args.Did,
 			Hostname:          args.Hostname,
@@ -921,13 +908,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	if ctx.Err() != nil {
 		var details []any
 		if err != nil {
-			details = append(details, "err", err)
+			details = append(details, "error", err)
 		}
 		logger.Info("startup stopped; migrations will run again on next start", details...)
 		return nil
 	}
 	if err != nil {
-		logger.Error("migrations failed", "err", err)
+		logger.Error("migrations failed", "error", err)
 	}
 	// Preserve unrelated migration handling, but never serve an incomplete
 	// public blob index for an existing account.
@@ -968,8 +955,8 @@ func (s *Server) Serve(ctx context.Context) error {
 	go s.oauthTokenCleanupRoutine(ctx)
 
 	go func() {
-		if err := s.requestCrawl(ctx); err != nil {
-			logger.Error("error requesting crawls", "err", err)
+		if err := s.requestCrawl(ctx, crawlTriggerStartup); err != nil {
+			logger.Error("error requesting crawls", "error", err)
 		}
 	}()
 
@@ -979,7 +966,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	case httpErr = <-serveErr:
 		// The HTTP server stopped on its own: fail rather than keep running
 		// a process that serves nothing.
-		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", httpErr)
+		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "error", httpErr)
 	}
 
 	// Stop backups even if HTTP failed while the parent context was still live.
@@ -995,13 +982,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	}()
 	if httpErr == nil {
 		if err := s.httpd.Shutdown(drainCtx); err != nil {
-			logger.Warn("HTTP drain ended; closing remaining connections", "err", err)
+			logger.Warn("HTTP drain ended; closing remaining connections", "error", err)
 		}
 	}
 	// Close also unlinks Unix sockets. After the grace period, unfinished
 	// requests are disconnected just as they are by the reference PDS.
 	if err := s.httpd.Close(); err != nil {
-		logger.Error("error closing http server", "err", err)
+		logger.Error("error closing http server", "error", err)
 	}
 	// Like the reference PDS's background queue, drain post-commit work.
 	s.drainSpaceJobs()
@@ -1013,15 +1000,24 @@ func (s *Server) Serve(ctx context.Context) error {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}
 	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "err", err)
+		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "error", err)
 	}
 
-	fmt.Println("shut down")
+	logger.Info("shut down")
 
 	return nil
 }
 
-func (s *Server) requestCrawl(ctx context.Context) error {
+// What caused a requestCrawl round, for cocoon_relay_request_crawl_triggers_total.
+const (
+	crawlTriggerStartup              = "startup"
+	crawlTriggerSubscriberDisconnect = "subscriber_disconnect"
+
+	crawlOutcomeRequested = "requested"
+	crawlOutcomeThrottled = "throttled"
+)
+
+func (s *Server) requestCrawl(ctx context.Context, trigger string) error {
 	logger := s.logger.With("component", "request-crawl")
 	s.requestCrawlMu.Lock()
 	defer s.requestCrawlMu.Unlock()
@@ -1029,16 +1025,21 @@ func (s *Server) requestCrawl(ctx context.Context) error {
 	logger.Info("requesting crawl with configured relays")
 
 	if time.Since(s.lastRequestCrawl) <= 1*time.Minute {
+		metrics.RelayRequestCrawlTriggers.WithLabelValues(trigger, crawlOutcomeThrottled).Inc()
 		return fmt.Errorf("a crawl request has already been made within the last minute")
 	}
+	metrics.RelayRequestCrawlTriggers.WithLabelValues(trigger, crawlOutcomeRequested).Inc()
 
 	for _, relay := range s.config.Relays {
 		logger := logger.With("relay", relay)
 		logger.Info("requesting crawl from relay")
-		if err := xrpcclient.Procedure(ctx, httpclient.Robust(), relay, "com.atproto.sync.requestCrawl", map[string]string{
+		// A fresh client per relay, counting every retry attempt.
+		err := xrpcclient.Procedure(ctx, outbound.NewRobustClient(outbound.ServiceRelay, outbound.TrustHosts(s.config.Relays...)), relay, "com.atproto.sync.requestCrawl", map[string]string{
 			"hostname": s.config.Hostname,
-		}, nil); err != nil {
-			logger.Error("error requesting crawl", "err", err)
+		}, nil)
+		metrics.RelayRequestCrawls.WithLabelValues(outbound.HostLabel(relay), requestCrawlResult(err)).Inc()
+		if err != nil {
+			logger.Error("error requesting crawl", "error", err)
 		} else {
 			logger.Info("crawl requested successfully")
 		}
@@ -1047,6 +1048,26 @@ func (s *Server) requestCrawl(ctx context.Context) error {
 	s.lastRequestCrawl = time.Now()
 
 	return nil
+}
+
+// requestCrawlResult is the result label for one relay's requestCrawl, after
+// retries: success, a status class (or 429), retries_exhausted, or the
+// outbound error kind of the last attempt.
+func requestCrawlResult(err error) string {
+	if err == nil {
+		return "success"
+	}
+	var xrpcErr *xrpcclient.Error
+	if errors.As(err, &xrpcErr) && xrpcErr.StatusCode != 0 {
+		return outbound.StatusResult(xrpcErr.StatusCode)
+	}
+	kind := outbound.ErrorResult(err)
+	if kind == outbound.ResultOther && strings.Contains(err.Error(), "giving up after") {
+		// retryablehttp discards the last response once it has retried a
+		// 5xx to exhaustion, leaving only this message.
+		return "retries_exhausted"
+	}
+	return kind
 }
 
 // Keep the snapshot seekable for S3 retries. A slow backup can span multiple
@@ -1078,17 +1099,17 @@ func (s *Server) doBackup(ctx context.Context) {
 	// for S3 signing and retries instead of loading the database into memory.
 	file, err := os.CreateTemp("", "cocoon-backup-*.db")
 	if err != nil {
-		logger.Error("error creating tmp backup file", "err", err)
+		logger.Error("error creating tmp backup file", "error", err)
 		return
 	}
 	defer func() {
 		if err := os.Remove(file.Name()); err != nil {
-			logger.Error("error removing temporary backup", "err", err)
+			logger.Error("error removing temporary backup", "error", err)
 		}
 	}()
 	closeFile := sync.OnceFunc(func() {
 		if err := file.Close(); err != nil {
-			logger.Error("error closing temporary backup", "err", err)
+			logger.Error("error closing temporary backup", "error", err)
 		}
 	})
 	defer closeFile()
@@ -1096,7 +1117,7 @@ func (s *Server) doBackup(ctx context.Context) {
 	// Report snapshot errors here so GORM doesn't log shutdown as a SQL error.
 	snapshot := s.db.Client().Session(&gorm.Session{Context: ctx, Logger: gormlogger.Discard})
 	if err := snapshot.Exec("VACUUM INTO ?", file.Name()).Error; err != nil && !errors.Is(err, ctx.Err()) {
-		logger.Error("error creating SQLite snapshot", "err", err)
+		logger.Error("error creating SQLite snapshot", "error", err)
 		return
 	}
 	if ctx.Err() != nil {
@@ -1111,7 +1132,7 @@ func (s *Server) doBackup(ctx context.Context) {
 
 	svc, err := s.s3Client(ctx)
 	if err != nil {
-		logger.Error("error creating s3 client", "err", err)
+		logger.Error("error creating s3 client", "error", err)
 		return
 	}
 
@@ -1133,7 +1154,7 @@ func (s *Server) doBackup(ctx context.Context) {
 		case uploadCtx.Err() != nil:
 			logger.Error("backup upload stalled for an hour")
 		default:
-			logger.Error("error uploading file to s3", "err", err)
+			logger.Error("error uploading file to s3", "error", err)
 		}
 		return
 	}
@@ -1141,7 +1162,7 @@ func (s *Server) doBackup(ctx context.Context) {
 	logger.Info("finished uploading backup to s3", "key", key, "duration", time.Since(start).Seconds())
 
 	if err := os.WriteFile("last-backup.txt", []byte(time.Now().Format(time.RFC3339Nano)), 0644); err != nil {
-		logger.Error("error recording backup completion", "err", err)
+		logger.Error("error recording backup completion", "error", err)
 	}
 }
 
