@@ -15,6 +15,7 @@ import (
 	"net/smtp"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1208,6 +1209,10 @@ func (s *Server) UpdateRepo(ctx context.Context, did string, root cbor.CID, rev 
 // opened a fresh connection and re-ran its PRAGMAs.
 const sqliteMaxIdleConns = 64
 
+// sqliteStmtCacheSize is how many prepared statements each SQLite connection
+// keeps for reuse.
+const sqliteStmtCacheSize = 128
+
 // configureSQLitePool keeps enough idle connections that concurrent requests
 // reuse them, and lets ones idle for a while close to free their page caches.
 func configureSQLitePool(db *sql.DB) {
@@ -1222,6 +1227,9 @@ func configureSQLitePool(db *sql.DB) {
 //   - Every pooled connection waits for the write lock, and transactions
 //     take it up front, so concurrent writers queue instead of failing with
 //     "database is locked".
+//   - Each connection keeps its most recent prepared statements, so a
+//     repeated query skips SQLite's prepare step. The driver resets a
+//     statement before caching it and re-prepares it after a schema change.
 //   - synchronous is NORMAL, the driver's default and what the reference PDS
 //     runs in WAL mode, unless syncFull asks for FULL (the reference PDS's
 //     PDS_SQLITE_SYNCHRONOUS_FULL).
@@ -1234,5 +1242,6 @@ func sqliteDSN(name string, syncFull bool) string {
 	if strings.Contains(name, "?") {
 		sep = "&"
 	}
-	return name + sep + "_busy_timeout=10000&_txlock=immediate&_synchronous=" + sync
+	return name + sep + "_busy_timeout=10000&_txlock=immediate&_synchronous=" + sync +
+		"&_stmt_cache_size=" + strconv.Itoa(sqliteStmtCacheSize)
 }
