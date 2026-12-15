@@ -606,10 +606,8 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	var s3Deletes []cidutil.Key
 	write := func(tx *db.DB) error {
 		persisted := sqlite_blockstore.New(ctx, urepo.Did, tx)
-		for _, block := range bs.GetWriteLog() {
-			if err := persisted.PutBlock(block.CID, block.Data); err != nil {
-				return err
-			}
+		if err := persisted.PutMany(bs.GetWriteLog()); err != nil {
+			return err
 		}
 		var err error
 		event.RepoCommit.Blobs, s3Deletes, err = indexRecords(ctx, tx, urepo.Did, rev, entries)

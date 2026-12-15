@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/haileyok/cocoon/internal/carutil"
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
@@ -80,6 +81,44 @@ func (bs *SqliteBlockstore) PutBlock(c cbor.CID, data []byte) error {
 		Columns:   []clause.Column{{Name: "did"}, {Name: "cid"}},
 		UpdateAll: true,
 	}}).Error
+}
+
+// PutMany writes blocks as PutBlock would, one row each with its own rev in
+// order, but in multi-row INSERT statements instead of one per block. A
+// commit's blocks are written inside the write transaction that holds
+// SQLite's single write lock, so statement count is what the lock waits on.
+func (bs *SqliteBlockstore) PutMany(blocks []carutil.Block) error {
+	if len(blocks) == 0 {
+		return nil
+	}
+	rows := make([]models.Block, len(blocks))
+	// A clock keeps the revs strictly increasing in write order; separate
+	// NewTIDNow calls can repeat within a microsecond.
+	clock := atmos.NewTIDClock(0)
+	for i, b := range blocks {
+		bs.inserts[b.CID] = b.Data
+		rows[i] = models.Block{
+			Did:   bs.did,
+			Cid:   b.CID.Bytes(),
+			Rev:   clock.Next().String(),
+			Value: b.Data,
+		}
+	}
+	if bs.readonly {
+		return nil
+	}
+	// 4 columns a row; 200 rows stays far below SQLite's variable limit.
+	const batch = 200
+	for i := 0; i < len(rows); i += batch {
+		chunk := rows[i:min(i+batch, len(rows))]
+		if err := bs.db.Create(bs.ctx, &chunk, []clause.Expression{clause.OnConflict{
+			Columns:   []clause.Column{{Name: "did"}, {Name: "cid"}},
+			UpdateAll: true,
+		}}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // DeleteMany removes blocks from the database in one transaction.
