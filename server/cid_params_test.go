@@ -98,8 +98,8 @@ func TestGetBlobCIDParams(t *testing.T) {
 			t.Fatalf("%s: %d %s, want BlobNotFound", p, code, body)
 		}
 	}
-	if code, _ := get("not-a-cid"); code != 400 {
-		t.Fatalf("malformed: %d", code)
+	if code, body := get("not-a-cid"); code != 400 || cidErrorName(t, []byte(body)) != "InvalidRequest" {
+		t.Fatalf("malformed: %d %s, want InvalidRequest", code, body)
 	}
 }
 
