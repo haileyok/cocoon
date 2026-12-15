@@ -32,8 +32,7 @@ services:
         condition: service_completed_successfully
     volumes:
       - ./data:/data/cocoon
-      - ./keys/rotation.key:/keys/rotation.key:ro
-      - ./keys/jwk.key:/keys/jwk.key:ro
+      - ./keys:/keys:ro
     environment:
       # Required settings
       COCOON_DID: ${COCOON_DID}
