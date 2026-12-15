@@ -65,7 +65,7 @@ func writeSpaceResult(e echo.Context, body any, err error) error {
 			}
 			return e.JSON(xe.Status, map[string]string{"error": xe.Name, "message": xe.Message})
 		}
-		slog.Error("space request failed", "path", e.Request().URL.Path, "err", err)
+		slog.Error("space request failed", "path", e.Request().URL.Path, "error", err)
 		return helpers.ServerError(e, nil)
 	}
 	if body == nil {

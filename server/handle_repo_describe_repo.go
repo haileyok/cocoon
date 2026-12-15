@@ -51,7 +51,7 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 	if handleIsCorrect {
 		resolvedDid, err := s.passport.ResolveHandle(e.Request().Context(), repo.Handle)
 		if err != nil {
-			e.Logger().Error("error resolving handle", "error", err)
+			logger.Warn("error resolving handle", "did", repo.Repo.Did, "handle", repo.Handle, "error", err)
 			handleIsCorrect = false
 		}
 

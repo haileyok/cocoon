@@ -14,6 +14,8 @@ import (
 )
 
 func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
+	logger := s.logger.With("name", "handleProxyBskyFeedGetFeed")
+
 	feedUri, err := syntax.ParseATURI(e.QueryParam("feed"))
 	if err != nil {
 		return helpers.InputError(e, to.StringPtr("invalid feed uri"))
@@ -21,8 +23,7 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 
 	appViewEndpoint, _, audience, err := s.getAtprotoProxyEndpointFromRequest(e)
 	if err != nil {
-		e.Logger().Error("could not get atproto proxy", "error", err)
-		return helpers.ServerError(e, nil)
+		return s.proxyTargetError(e, logger, err)
 	}
 	// Both operations are authorized against the selected AppView, before
 	// looking up the generator whose DID is used in the outgoing service token.
@@ -46,7 +47,7 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 		if errors.As(err, &xrpcErr) && xrpcErr.StatusCode >= 400 && xrpcErr.StatusCode < 500 {
 			return helpers.InputError(e, to.StringPtr("could not find feed generator record"))
 		}
-		e.Logger().Error("could not get feed generator record", "error", err)
+		logger.Error("could not get feed generator record", "feed", feedUri.String(), "error", err)
 		return helpers.ServerError(e, nil)
 	}
 	if feedRecord == nil || feedRecord.Value == nil {

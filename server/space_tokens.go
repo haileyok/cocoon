@@ -334,7 +334,7 @@ func (s *Server) resolveServiceEndpoint(ctx context.Context, service string) (st
 	did, frag, _ := strings.Cut(service, "#")
 	doc, err := s.fetchDidDoc(ctx, did, false)
 	if err != nil {
-		s.logger.Warn("could not resolve service did", "service", service, "err", err)
+		s.logger.Warn("could not resolve service did", "service", service, "error", err)
 		return "", false
 	}
 	if frag != "" {

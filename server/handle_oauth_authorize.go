@@ -30,7 +30,7 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 
 	var input HandleOauthAuthorizeGetInput
 	if err := e.Bind(&input); err != nil {
-		logger.Error("error binding request", "err", err)
+		logger.Error("error binding request", "error", err)
 		return fmt.Errorf("error binding request")
 	}
 
