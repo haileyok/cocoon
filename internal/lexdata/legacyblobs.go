@@ -29,6 +29,11 @@ func LegacyBlobRefs(b []byte) ([]cid.Cid, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The old reader decoded into a map: anything else at the top level was
+	// an error there (a null was an empty map).
+	if _, ok := v.(map[string]any); !ok && v != nil {
+		return nil, errors.New("top-level datum was not an object")
+	}
 	// Trailing bytes are ignored: the old go-ipld-cbor reader ignored them.
 	var out []cid.Cid
 	if err := legacyBlobs(v, &out); err != nil {
@@ -36,6 +41,10 @@ func LegacyBlobRefs(b []byte) ([]cid.Cid, error) {
 	}
 	return out, nil
 }
+
+// scalar stands for a number, boolean or simple value: blob refs never live
+// in one, but it is not a null.
+type scalar struct{}
 
 // rawLink is a tag-42 link, kept as bytes so any CID version parses.
 type rawLink []byte
@@ -71,7 +80,7 @@ func legacyBlobs(v any, out *[]cid.Cid) error {
 				if !ok || len(ref) != 1 {
 					return errors.New("blob 'ref' is not a link")
 				}
-				c, err := cid.Decode(s)
+				c, err := cid.Parse(s)
 				if err != nil {
 					return err
 				}
@@ -82,14 +91,31 @@ func legacyBlobs(v any, out *[]cid.Cid) error {
 			return nil
 		}
 		if len(x) == 2 {
-			_, hasMime := x["mimeType"].(string)
-			if s, ok := x["cid"].(string); ok && hasMime {
-				c, err := cid.Decode(s)
-				if err != nil {
-					return err
+			if _, ok := x["mimeType"]; ok {
+				if raw, ok := x["cid"]; ok {
+					// The old reader passed this value to cid.Parse, which
+					// takes a string, a link or raw CID bytes.
+					var c cid.Cid
+					var err error
+					switch v := raw.(type) {
+					case string:
+						c, err = cid.Parse(v)
+					case rawLink:
+						c, err = castLink(v)
+					case []byte:
+						c, err = cid.Cast(v)
+					default:
+						err = errors.New("legacy blob 'cid' unexpected type")
+					}
+					if err != nil {
+						return err
+					}
+					if _, ok := x["mimeType"].(string); !ok {
+						return errors.New("blob 'mimeType' missing or not a string")
+					}
+					*out = append(*out, c)
+					return nil
 				}
-				*out = append(*out, c)
-				return nil
 			}
 		}
 		for _, e := range x {
@@ -117,7 +143,9 @@ type walker struct {
 
 var errShort = errors.New("unexpected end of CBOR")
 
-const maxLegacyDepth = 128
+// maxLegacyDepth only guards the stack. The old reader had no limit, and
+// encoding/json lets a client write up to 10000 levels, so stay above that.
+const maxLegacyDepth = 1 << 14
 
 func (w *walker) byte() (byte, error) {
 	if w.pos >= len(w.b) {
@@ -186,7 +214,7 @@ func (w *walker) value(depth int) (any, error) {
 	switch major {
 	case 0, 1:
 		_, err := w.arg(ai)
-		return nil, err // numbers do not matter for blob refs
+		return scalar{}, err
 	case 2, 3:
 		n, err := w.arg(ai)
 		if err != nil {
@@ -208,7 +236,7 @@ func (w *walker) value(depth int) (any, error) {
 		if n > uint64(len(w.b)-w.pos) {
 			return nil, errShort
 		}
-		out := make([]any, 0, n)
+		out := make([]any, 0, min(n, 64))
 		for range n {
 			v, err := w.value(depth + 1)
 			if err != nil {
@@ -225,7 +253,7 @@ func (w *walker) value(depth int) (any, error) {
 		if n > uint64(len(w.b)-w.pos)/2 {
 			return nil, errShort
 		}
-		out := make(map[string]any, n)
+		out := make(map[string]any, min(n, 64))
 		for range n {
 			if err := w.entry(out, depth); err != nil {
 				return nil, err
@@ -251,11 +279,13 @@ func (w *walker) value(depth int) (any, error) {
 		return v, nil
 	case 7:
 		switch {
+		case ai == 22 || ai == 23:
+			return nil, nil // null, undefined (the old reader read both as nil)
 		case ai < 24:
-			return nil, nil // false, true, null, undefined, other simple values
+			return scalar{}, nil // false, true, other simple values
 		case ai == 24:
 			_, err := w.take(1)
-			return nil, err
+			return scalar{}, err
 		case ai == 25 || ai == 26 || ai == 27:
 			s, err := w.take(1 << (ai - 24))
 			if err != nil {
@@ -264,7 +294,7 @@ func (w *walker) value(depth int) (any, error) {
 			if ai == 27 {
 				return math.Float64frombits(binary.BigEndian.Uint64(s)), nil
 			}
-			return nil, nil
+			return scalar{}, nil
 		}
 	}
 	return nil, fmt.Errorf("invalid CBOR initial byte 0x%02x", ib)

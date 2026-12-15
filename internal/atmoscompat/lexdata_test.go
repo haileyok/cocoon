@@ -541,7 +541,9 @@ func TestLexdataMutatedCBOR(t *testing.T) {
 		case lerr == nil:
 			t.Fatalf("lexdata.DecodeCBOR accepts what atdata refuses: %x (%v)", in, ierr)
 		case ierr == nil:
-			if !exoticOrNonCanonical(in, im) {
+			// Known difference: atmos bounds nesting (TestLexdataEdgeCases).
+			deep := strings.Contains(lerr.Error(), "max nesting depth")
+			if !deep && !exoticOrNonCanonical(in, im) {
 				t.Fatalf("lexdata.DecodeCBOR refuses canonical CBOR atdata accepts: %x: %v", in, lerr)
 			}
 			lexOnlyReject++
@@ -583,7 +585,8 @@ func TestLexdataMutatedCBOR(t *testing.T) {
 		case serr == nil:
 			t.Fatalf("DecodeStoredRecord accepts what the old reader refuses: %x (%v)", in, cerr)
 		case cerr == nil:
-			if !storedRefusalAllowed(in, cm) {
+			deep := strings.Contains(serr.Error(), "max nesting depth")
+			if !deep && !storedRefusalAllowed(in, cm) {
 				t.Fatalf("DecodeStoredRecord refuses a record the old reader accepted: %x: %v", in, serr)
 			}
 		}
@@ -744,7 +747,26 @@ func oldEncodings(t *testing.T) []oldEncoding {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A legacy blob whose cid is a link, then raw CID bytes, beside a float32
+	// (only the old import fallback read these).
+	legacyWith := func(cidHex string) []byte {
+		b, err := hex.DecodeString("a2" + text("b") + "a2" + text("cid") + cidHex + text("mimeType") + text("a") + text("f") + "fa3fc00000")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	rawBytes := fmt.Sprintf("58%02x", len(img.Bytes())) + hex.EncodeToString(img.Bytes())
+	// 200 nested maps (deeper than atmos allows) with a blob at the bottom.
+	deep := strings.Repeat("a1"+text("d"), 200) + "a4" + text("ref") + link + text("size") + "01" + text("$type") + text("blob") + text("mimeType") + text("a")
+	deepRaw, err := hex.DecodeString(deep)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return []oldEncoding{
+		{"legacy-blob-link-cid", legacyWith(link), []cid.Cid{img}},
+		{"legacy-blob-bytes-cid", legacyWith(rawBytes), []cid.Cid{img}},
+		{"depth-200", deepRaw, []cid.Cid{img}},
 		{"cidv0-link-and-ref", dump(map[string]any{"$type": "x.y.z", "l": v0, "b": map[string]any{"$type": "blob", "ref": v0, "mimeType": "a", "size": 1}}), []cid.Cid{v0}},
 		{"legacy-blobs", dump(map[string]any{"$type": "x.y.z", "old": map[string]any{"cid": img.String(), "mimeType": "image/png"}, "n": []any{map[string]any{"cid": v0.String(), "mimeType": "b"}}}), []cid.Cid{img, v0}},
 		{"float32-beside-blob", f32, []cid.Cid{img}},
@@ -784,5 +806,120 @@ func TestLegacyBlobRefsOldEncodings(t *testing.T) {
 				t.Fatalf("blobs: old code %v, scan %v, fixture %v", want, got, fixture)
 			}
 		})
+	}
+}
+
+// TestLegacyBlobRefsRefusesNonRecords: values the old reader could not read
+// as a record stay errors (they keep failing startup and writes, as before).
+func TestLegacyBlobRefsRefusesNonRecords(t *testing.T) {
+	for _, h := range []string{"ff", "01deadbeef", "6161", "80", "81a0", "d82a4100", ""} {
+		b, _ := hex.DecodeString(h)
+		if _, err := legacyrecord.Unmarshal(b); err == nil {
+			t.Fatalf("%s: old reader accepts it; pick another case", h)
+		}
+		if _, err := lexdata.LegacyBlobRefs(b); err == nil {
+			t.Errorf("%s: LegacyBlobRefs accepts a non-record", h)
+		}
+	}
+	// A top-level null was an empty record to the old reader.
+	if refs, err := lexdata.LegacyBlobRefs([]byte{0xf6}); err != nil || len(refs) != 0 {
+		t.Fatalf("null: %v %v", refs, err)
+	}
+}
+
+// genOld builds a random record of the kinds an older cocoon could have
+// stored: blobs with CIDv0/v1 refs, legacy blobs whose cid is a string, a
+// link or raw bytes, $link/$bytes maps, floats, deep nesting.
+func genOld(r *rand.Rand, depth int) any {
+	v0, _ := cid.Decode("QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG")
+	pickCID := func() cid.Cid {
+		if r.IntN(3) == 0 {
+			return v0
+		}
+		return rawCID([]byte(fmt.Sprint(r.IntN(50))))
+	}
+	if depth > 6 {
+		return int64(r.IntN(10))
+	}
+	switch r.IntN(12) {
+	case 0:
+		return map[string]any{"$type": "blob", "ref": pickCID(), "mimeType": "a", "size": int64(r.IntN(9))}
+	case 1:
+		c := pickCID()
+		var v any = c.String()
+		switch r.IntN(3) {
+		case 1:
+			v = c
+		case 2:
+			v = c.Bytes()
+		}
+		return map[string]any{"cid": v, "mimeType": "b"}
+	case 2:
+		return map[string]any{"$link": pickCID().String()}
+	case 3:
+		return map[string]any{"$bytes": "aGk"}
+	case 4:
+		return r.Float64()
+	case 5:
+		return pickCID()
+	case 6, 7:
+		n := r.IntN(4)
+		out := make([]any, n)
+		for i := range out {
+			out[i] = genOld(r, depth+1)
+		}
+		return out
+	case 8, 9, 10:
+		m := map[string]any{}
+		for range r.IntN(4) {
+			m[[]string{"a", "b", "img", "$type", "ref", "cid"}[r.IntN(6)]] = genOld(r, depth+1)
+		}
+		return m
+	default:
+		return "s"
+	}
+}
+
+// TestLegacyBlobRefsRandom: on random old-style records and corruptions of
+// them, whenever the old reader reads a value, the scan finds exactly the
+// blobs the old code counted.
+func TestLegacyBlobRefsRandom(t *testing.T) {
+	r := rand.New(rand.NewPCG(11, 12))
+	var compared, withBlobs int
+	for range trials(100000, testing.Short()) {
+		top := map[string]any{"$type": "x.y.z", "v": genOld(r, 0)}
+		in, err := ipldcbor.DumpObject(top)
+		if err != nil {
+			continue
+		}
+		if r.IntN(3) == 0 && len(in) > 0 {
+			in[r.IntN(len(in))] ^= 1 << r.IntN(8)
+		}
+		old, oerr := legacyrecord.Unmarshal(in)
+		if oerr != nil {
+			continue
+		}
+		refs, err := lexdata.LegacyBlobRefs(in)
+		if err != nil {
+			t.Fatalf("scan fails on a value the old reader read: %x: %v", in, err)
+		}
+		var want, got []string
+		for _, b := range atdata.ExtractBlobs(old) {
+			want = append(want, cid.Cid(b.Ref).String())
+		}
+		for _, c := range refs {
+			got = append(got, c.String())
+		}
+		if !sameMultiset(want, got) {
+			t.Fatalf("scan differs for %x\n old=%v\n new=%v", in, want, got)
+		}
+		compared++
+		if len(want) > 0 {
+			withBlobs++
+		}
+	}
+	t.Logf("compared %d values, %d with blobs", compared, withBlobs)
+	if compared < trials(100000, testing.Short())/10 || withBlobs < compared/10 {
+		t.Fatalf("corpus too thin: compared=%d withBlobs=%d", compared, withBlobs)
 	}
 }
