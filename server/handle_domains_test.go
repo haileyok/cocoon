@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -377,6 +379,186 @@ func TestNormalizeAndValidateHandleRefusesTheHostname(t *testing.T) {
 	if got, herr := s.normalizeAndValidateHandle(context.Background(), "alice.example.social", ""); herr != nil || got != "alice.example.social" {
 		t.Fatalf("a handle beside the hostname was refused: %q %v", got, herr)
 	}
+}
+
+func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
+	const (
+		did      = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+		otherDid = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	dnsBroken := &net.DNSError{Err: "server misbehaving", Name: "_atproto.alice.custom.com."}
+
+	cases := []struct {
+		name         string
+		cancel       bool
+		txtRecs      []string
+		txtErr       error
+		webRT        handleUpdateRoundTripper
+		wantOK       bool
+		wantCode     int
+		wantErr      string
+		wantMsg      string
+		wantLogLevel string
+	}{
+		{
+			name:    "matching DID succeeds",
+			txtRecs: []string{"did=" + did},
+			webRT: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			},
+			wantOK: true,
+		},
+		{
+			name: "definitive miss returns 400",
+			webRT: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			},
+			wantCode:     http.StatusBadRequest,
+			wantErr:      "InvalidRequest",
+			wantMsg:      "External handle did not resolve to DID",
+			wantLogLevel: "level=DEBUG",
+		},
+		{
+			name:    "wrong DID returns 400",
+			txtRecs: []string{"did=" + otherDid},
+			webRT: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			},
+			wantCode: http.StatusBadRequest,
+			wantErr:  "InvalidRequest",
+			wantMsg:  "External handle did not resolve to DID",
+		},
+		{
+			name:   "transient DNS failure with well-known 404 returns 500",
+			txtErr: dnsBroken,
+			webRT: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			},
+			wantCode:     http.StatusInternalServerError,
+			wantErr:      "Internal server error",
+			wantLogLevel: "level=ERROR",
+		},
+		{
+			name: "transient HTTP 503 returns 500",
+			webRT: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
+			},
+			wantCode:     http.StatusInternalServerError,
+			wantErr:      "Internal server error",
+			wantLogLevel: "level=ERROR",
+		},
+		{
+			name:   "canceled context returns 500",
+			cancel: true,
+			webRT: func(r *http.Request) (*http.Response, error) {
+				return nil, r.Context().Err()
+			},
+			wantCode:     http.StatusInternalServerError,
+			wantErr:      "Internal server error",
+			wantLogLevel: "level=ERROR",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := handleDomainsServer(t)
+			var logBuf bytes.Buffer
+			s.logger = slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			s.passport = identity.NewPassport(
+				&http.Client{Transport: tc.webRT},
+				identity.NewMemCache(10),
+				identity.WithTXTLookup(func(ctx context.Context, name string) ([]string, error) {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+					return tc.txtRecs, tc.txtErr
+				}),
+			)
+			ctx := context.Background()
+			if tc.cancel {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			got, herr := s.normalizeAndValidateHandle(ctx, "Alice.Custom.Com", did)
+			logs := logBuf.String()
+			if tc.wantLogLevel == "" {
+				if logs != "" {
+					t.Fatalf("logs = %q, want empty", logs)
+				}
+			} else if !strings.Contains(logs, tc.wantLogLevel) || !strings.Contains(logs, "handle=alice.custom.com") {
+				t.Fatalf("logs = %q, want %s and handle=alice.custom.com", logs, tc.wantLogLevel)
+			}
+			if tc.wantOK {
+				if herr != nil || got != "alice.custom.com" {
+					t.Fatalf("got (%q, %+v), want (%q, nil)", got, herr, "alice.custom.com")
+				}
+				return
+			}
+			if herr == nil {
+				t.Fatalf("got nil error (handle %q), want %d", got, tc.wantCode)
+			}
+			e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", "", nil)
+			if err := herr.respond(e); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != tc.wantCode {
+				t.Fatalf("respond got %d %q, want %d", rec.Code, rec.Body.String(), tc.wantCode)
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("unmarshal response %q: %v", rec.Body.String(), err)
+			}
+			wantBody := map[string]string{"error": tc.wantErr}
+			if tc.wantMsg != "" {
+				wantBody["message"] = tc.wantMsg
+			}
+			if !reflect.DeepEqual(body, wantBody) {
+				t.Fatalf("respond body = %v, want %v", body, wantBody)
+			}
+		})
+	}
+
+	t.Run("updateHandle returns 500 on transient resolution failure without changing handle", func(t *testing.T) {
+		s := handleDomainsServer(t)
+		acct := s.createTestAccount(t, "alice.example.social")
+		s.passport = identity.NewPassport(
+			&http.Client{Transport: handleUpdateRoundTripper(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
+			})},
+			identity.NewMemCache(10),
+			identity.WithTXTLookup(func(ctx context.Context, name string) ([]string, error) {
+				return nil, nil
+			}),
+		)
+		repoActor, err := s.getRepoActorByDid(context.Background(), acct.Did)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"alice.custom.com"}`, nil)
+		e.Set("repo", repoActor)
+		if err := s.handleIdentityUpdateHandle(e); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("updateHandle got %d %q, want 500", rec.Code, rec.Body.String())
+		}
+		var body map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("unmarshal response %q: %v", rec.Body.String(), err)
+		}
+		wantBody := map[string]string{"error": "Internal server error"}
+		if !reflect.DeepEqual(body, wantBody) {
+			t.Fatalf("updateHandle body = %v, want %v", body, wantBody)
+		}
+		after, err := s.getRepoActorByDid(context.Background(), acct.Did)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Handle != "alice.example.social" {
+			t.Fatalf("handle changed to %q after transient failure", after.Handle)
+		}
+	})
 }
 
 func TestCreateAccountRefusesHandlesOutsideTheDomains(t *testing.T) {

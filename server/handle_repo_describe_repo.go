@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -51,11 +52,13 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 	if handleIsCorrect {
 		resolvedDid, err := s.passport.ResolveHandle(e.Request().Context(), repo.Handle)
 		if err != nil {
-			e.Logger().Error("error resolving handle", "error", err)
+			if errors.Is(err, identity.ErrHandleNotFound) {
+				logger.Debug("handle does not resolve", "handle", repo.Handle, "error", err)
+			} else {
+				logger.Error("error resolving handle", "handle", repo.Handle, "error", err)
+			}
 			handleIsCorrect = false
-		}
-
-		if resolvedDid != repo.Repo.Did {
+		} else if resolvedDid != repo.Repo.Did {
 			handleIsCorrect = false
 		}
 	}
