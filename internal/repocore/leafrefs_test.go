@@ -19,7 +19,10 @@ import (
 //
 //   - the counts equal a fresh BuildLeafRefs of the tree;
 //   - RemovedBlocks with the counts returns exactly what it returns when it
-//     walks the tree.
+//     walks the tree;
+//   - RemovedBlocks reading through the previous batch's writes, as the
+//     server's cached repo does, returns the same and reads fewer blocks
+//     from the store underneath.
 //
 // Record values come from a small pool, so many keys share a CID and the
 // "still linked from another key" case is exercised constantly.
@@ -52,9 +55,12 @@ func TestLeafRefsMatchTreeWalk(t *testing.T) {
 			}
 			prevCommit := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("commit-0"))
 			sawShared, sawRemovedLeaf := false, false
+			counter := &countingStore{BlockStore: base}
+			var lastWrote map[cbor.CID][]byte
+			var readsPlain, readsCached int
 
 			for batch := 1; batch <= 150; batch++ {
-				rbs := recording_blockstore.New(base)
+				rbs := recording_blockstore.New(counter)
 				tree = mst.LoadTree(rbs, data)
 				var ops []*Op
 				for range 1 + rng.IntN(8) {
@@ -98,10 +104,31 @@ func TestLeafRefsMatchTreeWalk(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				before := counter.reads
+				if _, err := RemovedBlocks(rbs, tree, refs, data, newData, prevCommit, newCommit, ops); err != nil {
+					t.Fatal(err)
+				}
+				readsPlain += counter.reads - before
+				rbs.ReadThrough(lastWrote)
+				before = counter.reads
+				cached, err := RemovedBlocks(rbs, tree, refs, data, newData, prevCommit, newCommit, ops)
+				if err != nil {
+					t.Fatal(err)
+				}
+				readsCached += counter.reads - before
+				lastWrote = map[cbor.CID][]byte{}
+				for _, b := range rbs.GetWriteLog() {
+					lastWrote[b.CID] = b.Data
+				}
+
 				slices.SortFunc(walked, func(a, b cbor.CID) int { return strings.Compare(a.String(), b.String()) })
 				slices.SortFunc(counted, func(a, b cbor.CID) int { return strings.Compare(a.String(), b.String()) })
+				slices.SortFunc(cached, func(a, b cbor.CID) int { return strings.Compare(a.String(), b.String()) })
 				if !slices.Equal(walked, counted) {
 					t.Fatalf("batch %d: RemovedBlocks with refs %v, walking %v", batch, counted, walked)
+				}
+				if !slices.Equal(walked, cached) {
+					t.Fatalf("batch %d: RemovedBlocks reading through the last writes %v, without %v", batch, cached, walked)
 				}
 				for _, c := range walked {
 					if slices.Contains(pool, c) {
@@ -110,9 +137,23 @@ func TestLeafRefsMatchTreeWalk(t *testing.T) {
 				}
 				data, prevCommit = newData, newCommit
 			}
+			if readsCached >= readsPlain {
+				t.Fatalf("reading through the last writes read %d blocks from the store, without it %d", readsCached, readsPlain)
+			}
 			if !sawShared || !sawRemovedLeaf {
 				t.Fatalf("generator too weak: shared leaves %v, removed leaves %v", sawShared, sawRemovedLeaf)
 			}
 		})
 	}
+}
+
+// countingStore counts GetBlock calls that reach the store.
+type countingStore struct {
+	mst.BlockStore
+	reads int
+}
+
+func (s *countingStore) GetBlock(c cbor.CID) ([]byte, error) {
+	s.reads++
+	return s.BlockStore.GetBlock(c)
 }

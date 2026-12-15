@@ -13,7 +13,7 @@ import (
 // the pool keeps the connections between bursts instead of closing and
 // reopening them.
 func TestSQLitePoolReusesConnections(t *testing.T) {
-	db, err := sql.Open("sqlite3", sqliteDSN(filepath.Join(t.TempDir(), "pool.db"), false))
+	db, err := sql.Open(sqliteDriverName, sqliteDSN(filepath.Join(t.TempDir(), "pool.db"), false))
 	if err != nil {
 		t.Fatal(err)
 	}

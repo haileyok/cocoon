@@ -1,6 +1,7 @@
 package helpers
 
 import (
+	"context"
 	crand "crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -24,7 +25,15 @@ func InputError(e echo.Context, custom *string) error {
 	return genericError(e, 400, msg)
 }
 
+// StatusClientClosedRequest is nginx's status for a request whose client went
+// away before the server answered. Nobody receives it; it keeps those
+// requests out of the server-error logs and metrics.
+const StatusClientClosedRequest = 499
+
 func ServerError(e echo.Context, suffix *string) error {
+	if errors.Is(e.Request().Context().Err(), context.Canceled) {
+		return genericError(e, StatusClientClosedRequest, "Client closed request")
+	}
 	msg := "Internal server error"
 	if suffix != nil {
 		msg += ". " + *suffix

@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"runtime"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/gommon/log"
 	slogecho "github.com/samber/slog-echo"
@@ -123,4 +125,18 @@ func (l *echoLogger) Errorf(format string, args ...any) {
 
 func (l *echoLogger) Errorj(j log.JSON) {
 	l.emit(log.ERROR, slog.LevelError, fmt.Sprint(j))
+}
+
+// clientClosedRequest answers 499 instead of 500 when a handler fails because
+// its client went away: the request context is cancelled, so the database
+// call or upstream request it was making returned context.Canceled. Errors
+// helpers.ServerError already wrote are handled there.
+func clientClosedRequest(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		err := next(c)
+		if err != nil && !c.Response().Committed && errors.Is(c.Request().Context().Err(), context.Canceled) {
+			return echo.NewHTTPError(helpers.StatusClientClosedRequest, "client closed request")
+		}
+		return err
+	}
 }

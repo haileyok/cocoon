@@ -4,7 +4,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -22,7 +21,7 @@ func TestSqliteStmtCacheSafe(t *testing.T) {
 		Extra string
 	}
 
-	gdb, err := gorm.Open(sqlite.Open(sqliteDSN(filepath.Join(t.TempDir(), "s.db"), false)), &gorm.Config{})
+	gdb, err := gorm.Open(sqliteDialector(filepath.Join(t.TempDir(), "s.db"), false), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
