@@ -1,6 +1,6 @@
 // Package lexsyntax validates the Lexicon string formats whose atmos parsers
 // accept a different set of inputs than the indigo parsers cocoon used
-// before: "uri", "language" and AT-URIs (atmos also takes space references). It keeps indigo's rules exactly, so that
+// before: "uri" and "language". It keeps indigo's rules exactly, so that
 // moving off indigo does not change which space policies and space types
 // cocoon accepts. internal/atmoscompat checks it against indigo.
 package lexsyntax
@@ -8,9 +8,6 @@ package lexsyntax
 import (
 	"errors"
 	"regexp"
-	"strings"
-
-	"github.com/jcalabro/atmos"
 )
 
 var (
@@ -46,15 +43,4 @@ func ValidLanguage(s string) error {
 		return errors.New("Language syntax didn't validate via regex")
 	}
 	return nil
-}
-
-// ParseATURI parses an "at://" AT-URI. atmos.ParseATURI also accepts
-// "at:space/..." space references, which indigo's parser rejected and which
-// do not name a repo record; refuse those so callers see the indigo accept
-// set.
-func ParseATURI(s string) (atmos.ATURI, error) {
-	if !strings.HasPrefix(s, "at://") {
-		return "", errors.New("AT-URI must start with at://")
-	}
-	return atmos.ParseATURI(s)
 }
