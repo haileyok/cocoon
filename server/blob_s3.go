@@ -288,7 +288,7 @@ func (s *Server) queueS3Deletes(did string, cids []cid.Cid) {
 		case s.s3DeleteSlots <- struct{}{}:
 			defer func() { <-s.s3DeleteSlots }()
 		case <-ctx.Done():
-			s.logger.Error("waiting to delete S3 blobs", "did", did, "err", ctx.Err())
+			s.logger.Error("waiting to delete S3 blobs", "did", did, "error", ctx.Err())
 			return
 		}
 		answered = s.deleteS3Blobs(ctx, did, cids)
@@ -301,7 +301,7 @@ func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cid.Cid) 
 	logger := s.logger.With("did", did)
 	svc, err := s.s3Client(ctx)
 	if err != nil {
-		logger.Error("creating S3 client for blob deletion", "err", err)
+		logger.Error("creating S3 client for blob deletion", "error", err)
 		return true
 	}
 	answered := true
@@ -317,7 +317,7 @@ func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cid.Cid) 
 		}, s3DeleteOptions)
 		cancel()
 		if err != nil {
-			logger.Error("deleting S3 blobs", "count", len(batch), "err", err)
+			logger.Error("deleting S3 blobs", "count", len(batch), "error", err)
 			var respErr *smithyhttp.ResponseError
 			if !errors.As(err, &respErr) || respErr.Response == nil || respErr.HTTPStatusCode() == 0 {
 				answered = false

@@ -256,7 +256,7 @@ func (s *Server) confirmRegistration(ctx context.Context, spaceURI string, notif
 		}
 		err = fmt.Errorf("challenge mismatch")
 	}
-	s.logger.Warn("registration not confirmed", "space", spaceURI, "endpoint", notify.Endpoint, "err", err)
+	s.logger.Warn("registration not confirmed", "space", spaceURI, "endpoint", notify.Endpoint, "error", err)
 	return errInvalid("RegistrationNotConfirmed", "Notify endpoint did not confirm the registration")
 }
 

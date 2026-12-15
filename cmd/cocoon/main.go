@@ -7,10 +7,10 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +20,7 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/logging"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/server"
 	_ "github.com/joho/godotenv/autoload"
@@ -261,26 +262,12 @@ var runServe = &cli.Command{
 	},
 	Action: func(cmd *cli.Context) error {
 
-		logger := telemetry.StartLogger(cmd)
+		logger := newServeLogger(os.Stdout, cmd.String("log-level"), cmd.Bool("debug"))
+		slog.SetDefault(logger)
 		telemetry.StartMetrics(cmd)
-
-		var level slog.Level
-		switch strings.ToLower(cmd.String("log-level")) {
-		case "debug":
-			level = slog.LevelDebug
-		case "info":
-			level = slog.LevelInfo
-		case "warn":
-			level = slog.LevelWarn
-		case "error":
-			level = slog.LevelError
-		default:
-			level = slog.LevelInfo
-		}
 
 		s, err := server.New(&server.Args{
 			Logger:          logger,
-			LogLevel:        level,
 			Addr:            cmd.String("addr"),
 			DbName:          cmd.String("db-name"),
 			DbType:          cmd.String("db-type"),
@@ -328,8 +315,9 @@ var runServe = &cli.Command{
 			},
 		})
 		if err != nil {
-			fmt.Printf("error creating cocoon: %v", err)
-			return err
+			logger.Error("error creating cocoon", "error", err)
+			// Exit without printing the error again as plain text.
+			return cli.Exit("", 1)
 		}
 
 		ctx, stop := signal.NotifyContext(cmd.Context, os.Interrupt, syscall.SIGTERM)
@@ -338,8 +326,8 @@ var runServe = &cli.Command{
 		// retain their normal first-signal behavior.
 		context.AfterFunc(ctx, stop)
 		if err := s.Serve(ctx); err != nil {
-			fmt.Printf("error starting cocoon: %v", err)
-			return err
+			logger.Error("error running cocoon", "error", err)
+			return cli.Exit("", 1)
 		}
 
 		return nil
@@ -784,4 +772,18 @@ func newDb(cmd *cli.Context) (*gorm.DB, error) {
 		}
 		return gorm.Open(sqlite.Open(dbName), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
 	}
+}
+
+// newServeLogger returns the run command's logger: JSON records to w at the
+// level named by --log-level, or debug when --debug is set.
+func newServeLogger(w io.Writer, levelName string, debug bool) *slog.Logger {
+	level, err := logging.ParseLevel(levelName)
+	if debug {
+		level = slog.LevelDebug
+	}
+	logger := logging.New(w, level)
+	if err != nil {
+		logger.Warn("unknown log level, using info", "log_level", levelName)
+	}
+	return logger
 }
