@@ -154,6 +154,7 @@ type Args struct {
 	Addr            string // TCP address (":8080") or "unix:/path/to/socket"
 	DbName          string
 	DbType          string
+	SqliteSyncFull  bool // synchronous=FULL instead of NORMAL on every SQLite connection
 	DatabaseURL     string
 	Version         string
 	Did             string
@@ -497,21 +498,11 @@ func New(args *Args) (*Server, error) {
 		}
 		logger.Info("connected to PostgreSQL database")
 	default:
-		// Every pooled connection waits for the write lock, and transactions
-		// take it up front, so concurrent writers queue instead of failing
-		// with "database is locked".
-		dsn := args.DbName
-		if strings.Contains(dsn, "?") {
-			dsn += "&"
-		} else {
-			dsn += "?"
-		}
-		gdb, err = gorm.Open(sqlite.Open(dsn+"_busy_timeout=10000&_txlock=immediate"), &gorm.Config{})
+		gdb, err = gorm.Open(sqlite.Open(sqliteDSN(args.DbName, args.SqliteSyncFull)), &gorm.Config{})
 		if err != nil {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
 		gdb.Exec("PRAGMA journal_mode=WAL")
-		gdb.Exec("PRAGMA synchronous=NORMAL")
 
 		logger.Info("connected to SQLite database", "path", args.DbName)
 	}
@@ -1200,4 +1191,26 @@ func (s *Server) UpdateRepo(ctx context.Context, did string, root cbor.CID, rev 
 	}
 
 	return nil
+}
+
+// sqliteDSN adds cocoon's connection settings to the SQLite database name.
+// They go in the DSN because the driver applies them to every connection it
+// opens; a PRAGMA run through gorm reaches only one pooled connection.
+//
+//   - Every pooled connection waits for the write lock, and transactions
+//     take it up front, so concurrent writers queue instead of failing with
+//     "database is locked".
+//   - synchronous is NORMAL, the driver's default and what the reference PDS
+//     runs in WAL mode, unless syncFull asks for FULL (the reference PDS's
+//     PDS_SQLITE_SYNCHRONOUS_FULL).
+func sqliteDSN(name string, syncFull bool) string {
+	sync := "NORMAL"
+	if syncFull {
+		sync = "FULL"
+	}
+	sep := "?"
+	if strings.Contains(name, "?") {
+		sep = "&"
+	}
+	return name + sep + "_busy_timeout=10000&_txlock=immediate&_synchronous=" + sync
 }

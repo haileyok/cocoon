@@ -119,6 +119,10 @@ For SQLite (default):
 ```bash
 COCOON_DB_TYPE="sqlite"
 COCOON_DB_NAME="/data/cocoon/cocoon.db"
+# Optional: fsync on every commit (SQLite synchronous=FULL). The default,
+# NORMAL, is what the reference PDS runs; with it a power loss or OS crash
+# can roll back the last few commits, but never corrupts the database.
+COCOON_SQLITE_SYNCHRONOUS_FULL=true
 ```
 
 > **Note**: When using PostgreSQL, database backups to S3 are not handled by Cocoon. Use `pg_dump` or your database provider's backup solution instead.
