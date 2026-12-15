@@ -15,13 +15,13 @@ import (
 	"time"
 
 	"github.com/bluesky-social/go-util/pkg/telemetry"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/server"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	_ "github.com/joho/godotenv/autoload"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/urfave/cli/v2"
@@ -357,7 +357,7 @@ var runCreateRotationKey = &cli.Command{
 		},
 	},
 	Action: func(cmd *cli.Context) error {
-		key, err := atcrypto.GeneratePrivateKeyK256()
+		key, err := atcrypto.GenerateK256()
 		if err != nil {
 			return err
 		}
@@ -434,7 +434,7 @@ var runCreateInviteCode = &cli.Command{
 
 		forDid := "did:plc:123"
 		if cmd.String("for") != "" {
-			did, err := syntax.ParseDID(cmd.String("for"))
+			did, err := atmos.ParseDID(cmd.String("for"))
 			if err != nil {
 				return err
 			}
@@ -477,7 +477,7 @@ var runResetPassword = &cli.Command{
 		defer conn.Close()
 
 		didStr := cmd.String("did")
-		did, err := syntax.ParseDID(didStr)
+		did, err := atmos.ParseDID(didStr)
 		if err != nil {
 			return err
 		}
@@ -523,7 +523,7 @@ var runRecommitRepos = &cli.Command{
 			return fmt.Errorf("at least one --dids value is required")
 		}
 		for _, d := range dids {
-			if _, err := syntax.ParseDID(d); err != nil {
+			if _, err := atmos.ParseDID(d); err != nil {
 				return fmt.Errorf("invalid did %q: %w", d, err)
 			}
 		}
@@ -610,7 +610,7 @@ var runGcRepos = &cli.Command{
 			return fmt.Errorf("at least one --dids value is required")
 		}
 		for _, d := range dids {
-			if _, err := syntax.ParseDID(d); err != nil {
+			if _, err := atmos.ParseDID(d); err != nil {
 				return fmt.Errorf("invalid did %q: %w", d, err)
 			}
 		}

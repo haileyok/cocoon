@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm/clause"
 )
@@ -139,7 +139,7 @@ func (s *Server) verifySpaceCredentialRequest(e echo.Context) (*spaceCredentialA
 		return nil, errAuthRequired("BadJwtIss", "space credential issuer is not the space authority")
 	}
 	audience := e.Request().Header.Get(space.HeaderSpaceAudience)
-	if _, err := syntax.ParseDID(audience); err != nil {
+	if _, err := atmos.ParseDID(audience); err != nil {
 		return nil, errAuthRequired("BadSpaceSignature", "missing or invalid space audience DID")
 	}
 	if err := verifyRequestSignature(e, tok.Payload.Cnf.Kid); err != nil {
@@ -181,7 +181,7 @@ func (s *Server) verifyDelegationToken(ctx context.Context, jwt string) (*delega
 		if tok.Payload.Aud != ref.HostAud() {
 			return nil, errAuthRequired("BadJwtAudience", "delegation token audience does not match the space authority")
 		}
-		if _, err := syntax.ParseDID(tok.Payload.Iss); err != nil {
+		if _, err := atmos.ParseDID(tok.Payload.Iss); err != nil {
 			return nil, errAuthRequired("BadJwtIss", "delegation token issuer is not a DID")
 		}
 		unique, err := s.useSpaceTokenOnce(ctx, "delegation", tok.Payload.Iss, tok.Payload.Jti, tok.Payload.Exp)

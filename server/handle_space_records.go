@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
 	"github.com/ipfs/go-cid"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -21,7 +21,7 @@ import (
 const spaceMaxWrites = 200
 
 func (s *Server) accountSigner(repo models.Repo) (atcrypto.PrivateKey, error) {
-	return atcrypto.ParsePrivateBytesK256(repo.SigningKey)
+	return atcrypto.ParsePrivateK256(repo.SigningKey)
 }
 
 // prepareSpaceWrite builds a create or update: it checks $type against the

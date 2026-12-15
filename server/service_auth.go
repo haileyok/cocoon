@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	atproto_identity "github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 type ES256KSigningMethod struct {
@@ -25,7 +26,12 @@ func (m *ES256KSigningMethod) Verify(signingString string, signature string, key
 	if err != nil {
 		return err
 	}
-	return key.(atcrypto.PublicKey).HashAndVerifyLenient([]byte(signingString), signatureBytes)
+	// Lenient: service-auth JWTs may carry high-S signatures.
+	pub, ok := key.(atcrypto.PublicKey)
+	if !ok {
+		return fmt.Errorf("unsupported service-auth key type %T", key)
+	}
+	return pub.HashAndVerifyLenient([]byte(signingString), signatureBytes)
 }
 
 func (m *ES256KSigningMethod) Sign(signingString string, key interface{}) (string, error) {
@@ -48,7 +54,7 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 		if !ok {
 			return nil, fmt.Errorf("missing iss")
 		}
-		did := syntax.DID(iss)
+		did := atmos.DID(iss)
 		didDoc, err := s.passport.FetchDoc(ctx, did.String())
 		if err != nil {
 			return nil, fmt.Errorf("unable to resolve did %s: %s", did, err)
@@ -72,7 +78,7 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 			}
 		}
 		parsedIdentity := atproto_identity.ParseIdentity(&identity.DIDDocument{
-			DID:                did,
+			DID:                syntax.DID(did),
 			AlsoKnownAs:        didDoc.AlsoKnownAs,
 			VerificationMethod: verificationMethods,
 			Service:            services,
@@ -82,7 +88,13 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 		if err != nil {
 			return nil, fmt.Errorf("signing key not found for did %s: %s", did, err)
 		}
-		return key, nil
+		// Identity resolution is still indigo's (until Step 7 of the atmos
+		// migration); carry the key across as its did:key.
+		pub, err := atcrypto.ParsePublicDIDKey(key.DIDKey())
+		if err != nil {
+			return nil, fmt.Errorf("signing key for did %s: %s", did, err)
+		}
+		return pub, nil
 	})
 	if err != nil {
 		return "", fmt.Errorf("invalid token: %s", err)

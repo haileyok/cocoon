@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/jcalabro/atmos"
 )
 
 type BackingCache interface {
@@ -114,7 +114,7 @@ func (p *Passport) FetchDoc(ctx context.Context, did string) (*DidDoc, error) {
 }
 
 func (p *Passport) ResolveHandle(ctx context.Context, handle string) (string, error) {
-	parsed, err := syntax.ParseHandle(handle)
+	parsed, err := atmos.ParseHandle(handle)
 	if err != nil {
 		return "", err
 	}
@@ -154,7 +154,7 @@ func (p *Passport) BustDoc(ctx context.Context, did string) error {
 }
 
 func (p *Passport) BustDid(ctx context.Context, handle string) error {
-	if parsed, err := syntax.ParseHandle(handle); err == nil {
+	if parsed, err := atmos.ParseHandle(handle); err == nil {
 		handle = parsed.Normalize().String()
 	}
 	p.mu.Lock()

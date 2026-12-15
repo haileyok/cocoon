@@ -1,0 +1,10 @@
+# Space references: atmos.ParseATURI accepts the well-formed ones, indigo
+# rejects every one. Mutations of these exercise the at:space/ branch.
+at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self
+at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.generator/foo
+at:space/did:web:example.com/com.example.space/3jzfcijpj2z2a/did:web:example.com/app.bsky.feed.post/3jzfcijpj2z2a
+at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space
+at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb
+at:space/
+at:space//com.example.space/self
+at://at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self

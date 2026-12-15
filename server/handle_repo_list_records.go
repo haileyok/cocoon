@@ -4,9 +4,9 @@ import (
 	"strconv"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
 
@@ -74,7 +74,7 @@ func (s *Server) handleListRecords(e echo.Context) error {
 	}
 
 	did := req.Repo
-	if _, err := syntax.ParseDID(did); err != nil {
+	if _, err := atmos.ParseDID(did); err != nil {
 		actor, err := s.getActorByHandle(ctx, req.Repo)
 		if err != nil {
 			return helpers.InputError(e, to.StringPtr("RepoNotFound"))

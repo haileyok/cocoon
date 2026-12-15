@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	indigocrypto "github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/repo"
@@ -19,6 +19,7 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
 	carutil "github.com/ipld/go-car/util"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/mr-tron/base58"
 	"github.com/multiformats/go-multihash"
 )
@@ -35,17 +36,14 @@ func lexiconProofFixtureWithCBOR(t *testing.T, kind, mode string, mutate func(st
 	var key atcrypto.PrivateKey
 	var err error
 	if mode == "P256" || mode == "legacy P256" {
-		key, err = atcrypto.GeneratePrivateKeyP256()
+		key, err = atcrypto.GenerateP256()
 	} else {
-		key, err = atcrypto.GeneratePrivateKeyK256()
+		key, err = atcrypto.GenerateK256()
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := key.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := key.PublicKey()
 	doc, err := atdata.UnmarshalJSON([]byte(fmt.Sprintf(`{"$type":"com.atproto.lexicon.schema","lexicon":1,"id":"com.example.lexicon","defs":{"main":{"type":%q,"title":"Example","key":"tid","collections":["com.example.record"],"permissions":[{"type":"permission","resource":"repo","collection":["com.example.record"],"action":["create"]},{"type":"permission","resource":"space","spaceType":"com.example.group","collection":["com.example.record"],"action":["create"]}]}}}`, kind)))
 	if err != nil {
 		t.Fatal(err)
@@ -142,12 +140,16 @@ func lexiconProofFixtureWithCBOR(t *testing.T, kind, mode string, mutate func(st
 		commit.DID = "did:plc:zyxwvutsrqponmlkjihgfedc"
 	}
 	if mode == "forged signature" {
-		key, err = atcrypto.GeneratePrivateKeyK256()
+		key, err = atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := commit.Sign(key); err != nil {
+	unsigned, err := commit.UnsignedBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if commit.Sig, err = key.HashAndSign(unsigned); err != nil {
 		t.Fatal(err)
 	}
 	if mode == "tampered commit" {
@@ -260,7 +262,10 @@ func TestVerifyLexiconProof(t *testing.T) {
 					"atproto": {Type: "Multikey", PublicKeyMultibase: pub},
 				}}
 				if strings.HasPrefix(mode, "legacy") {
-					key, err := atcrypto.ParsePublicMultibase(pub)
+					// The legacy verification-method form needs uncompressed
+					// k256 bytes, which only indigo exposes; identity is still
+					// indigo's until Step 7.
+					key, err := indigocrypto.ParsePublicMultibase(pub)
 					if err != nil {
 						t.Fatal(err)
 					}

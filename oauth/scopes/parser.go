@@ -11,7 +11,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 )
 
 // Resource identifiers for parsed scopes.
@@ -160,7 +160,7 @@ func parseRepo(raw, positional string, hasPositional bool, params url.Values) (*
 		if c == "*" {
 			continue
 		}
-		if _, err := syntax.ParseNSID(c); err != nil {
+		if _, err := atmos.ParseNSID(c); err != nil {
 			return nil, fmt.Errorf("repo scope %q has invalid collection %q: %w", raw, c, err)
 		}
 	}
@@ -196,7 +196,7 @@ func parseRPC(raw, positional string, hasPositional bool, params url.Values) (*S
 			hasWildcardLxm = true
 			continue
 		}
-		if _, err := syntax.ParseNSID(l); err != nil {
+		if _, err := atmos.ParseNSID(l); err != nil {
 			return nil, fmt.Errorf("rpc scope %q has invalid lxm %q: %w", raw, l, err)
 		}
 	}
@@ -303,7 +303,7 @@ func parseInclude(raw, positional string, hasPositional bool, params url.Values)
 	if !hasPositional || positional == "" {
 		return nil, fmt.Errorf("include scope %q requires an nsid", raw)
 	}
-	if _, err := syntax.ParseNSID(positional); err != nil {
+	if _, err := atmos.ParseNSID(positional); err != nil {
 		return nil, fmt.Errorf("include scope %q has invalid nsid %q: %w", raw, positional, err)
 	}
 	return &Scope{Raw: raw, Resource: ResourceInclude, Nsid: positional, Aud: params.Get("aud")}, nil

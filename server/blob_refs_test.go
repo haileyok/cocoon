@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 	"github.com/mattn/go-sqlite3"
 	"github.com/multiformats/go-multihash"
 	"gorm.io/driver/sqlite"
@@ -139,7 +139,7 @@ func TestSyncListBlobsSince(t *testing.T) {
 	mustApply(t, s, other.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("other"), Record: &unrelated})
 	assertBlobsSince(t, s, account.Did, "", a, b)
 	assertBlobsSince(t, s, account.Did, r1, b)
-	assertBlobsSince(t, s, account.Did, syntax.NewTIDFromInteger(syntax.TID(r2).Integer()-1).String(), b)
+	assertBlobsSince(t, s, account.Did, atmos.NewTIDFromInteger(atmos.TID(r2).Integer()-1).String(), b)
 	assertBlobsSince(t, s, account.Did, r2)
 	// An update counts even when its blob is unchanged. Shared references
 	// are deduplicated, and deleting the new reference restores the boundary.

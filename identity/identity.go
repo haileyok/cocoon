@@ -12,8 +12,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/util"
+	"github.com/jcalabro/atmos"
 )
 
 type txtLookupFunc func(ctx context.Context, name string) ([]string, error)
@@ -28,7 +28,7 @@ func parseHandleTXTRecords(recs []string) (string, error) {
 		if found != "" {
 			return "", fmt.Errorf("handle could not be resolved via txt: multiple did records found")
 		}
-		if _, err := syntax.ParseDID(did); err != nil {
+		if _, err := atmos.ParseDID(did); err != nil {
 			return "", fmt.Errorf("handle could not be resolved via txt: invalid did in record")
 		}
 		found = did
@@ -84,7 +84,7 @@ func ResolveHandleFromWellKnown(ctx context.Context, cli *http.Client, handle st
 
 	maybeDid := string(bytes.TrimSpace(b))
 
-	if _, err := syntax.ParseDID(maybeDid); err != nil {
+	if _, err := atmos.ParseDID(maybeDid); err != nil {
 		return "", fmt.Errorf("handle could not be resolved via web: invalid did in document")
 	}
 
@@ -96,7 +96,7 @@ func resolveHandle(ctx context.Context, cli *http.Client, lookupTXT txtLookupFun
 		cli = util.RobustHTTPClient()
 	}
 
-	parsed, err := syntax.ParseHandle(handle)
+	parsed, err := atmos.ParseHandle(handle)
 	if err != nil {
 		return "", err
 	}

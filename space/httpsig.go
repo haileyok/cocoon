@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // HTTP message signatures (RFC 9421) as requests authorized by a space
@@ -50,7 +50,7 @@ func IsP256DIDKey(didKey string) bool {
 	if err != nil {
 		return false
 	}
-	_, ok := pub.(*atcrypto.PublicKeyP256)
+	_, ok := pub.(*atcrypto.P256PublicKey)
 	return ok
 }
 
@@ -59,7 +59,7 @@ func IsP256DIDKey(didKey string) bool {
 // scheme) and its audience DID. It returns the signature-input inner list and
 // the compact signature.
 func CreateSpaceSig(key atcrypto.PrivateKey, authorization, audience string) (string, []byte, error) {
-	if _, ok := key.(*atcrypto.PrivateKeyP256); !ok {
+	if _, ok := key.(*atcrypto.P256PrivateKey); !ok {
 		return "", nil, sigErr("signature key must be a P-256 did:key")
 	}
 	if audience == "" {

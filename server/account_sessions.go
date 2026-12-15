@@ -6,9 +6,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/gorilla/sessions"
 	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos"
 	"gorm.io/gorm"
 )
 
@@ -157,12 +157,12 @@ func (s *Server) resolveLoginHintToDid(ctx context.Context, loginHint string) (s
 		return "", gorm.ErrRecordNotFound
 	}
 
-	if _, err := syntax.ParseDID(loginHint); err == nil {
+	if _, err := atmos.ParseDID(loginHint); err == nil {
 		return loginHint, nil
 	}
 
 	normalizedHandle := strings.ToLower(loginHint)
-	if _, err := syntax.ParseHandle(normalizedHandle); err == nil {
+	if _, err := atmos.ParseHandle(normalizedHandle); err == nil {
 		actor, err := s.getActorByHandle(ctx, normalizedHandle)
 		if err != nil {
 			return "", err

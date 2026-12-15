@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/gorilla/sessions"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/provider"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
@@ -244,9 +244,9 @@ func (s *Server) handleAccountSigninGet(e echo.Context) error {
 func (s *Server) lookupSigninRepo(ctx context.Context, username string) (*models.RepoActor, error) {
 	username = strings.ToLower(strings.TrimSpace(username))
 	var query string
-	if _, err := syntax.ParseDID(username); err == nil {
+	if _, err := atmos.ParseDID(username); err == nil {
 		query = "SELECT r.*, a.* FROM repos r LEFT JOIN actors a ON r.did = a.did WHERE r.did = ?"
-	} else if _, err := syntax.ParseHandle(username); err == nil {
+	} else if _, err := atmos.ParseHandle(username); err == nil {
 		query = "SELECT r.*, a.* FROM actors a LEFT JOIN repos r ON a.did = r.did WHERE a.handle = ?"
 	} else {
 		query = "SELECT r.*, a.* FROM repos r LEFT JOIN actors a ON r.did = a.did WHERE r.email = ?"

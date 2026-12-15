@@ -16,13 +16,14 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
+	"github.com/jcalabro/atmos"
 	"github.com/multiformats/go-multihash"
 )
 
 // verifyLexiconProof accepts only a signed commit and its MST inclusion proof.
 // CAR reads verify each block's hash before it enters the in-memory store; no
 // record or tree links are fetched separately, and unsigned JSON is never used.
-func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Identity, nsid syntax.NSID) (json.RawMessage, error) {
+func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Identity, nsid atmos.NSID) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -105,7 +106,7 @@ func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Ident
 
 // Local actor-store reads skip network proof verification, not the size,
 // nesting, data-model, or document checks applied to remote lexicons.
-func parseLexiconRecord(record []byte, nsid syntax.NSID) (json.RawMessage, error) {
+func parseLexiconRecord(record []byte, nsid atmos.NSID) (json.RawMessage, error) {
 	if len(record) > atdata.MAX_CBOR_RECORD_SIZE {
 		return nil, fmt.Errorf("lexicon record exceeds size limit")
 	}
@@ -177,7 +178,7 @@ func checkProofTree(ctx context.Context, bs *repo.TinyBlockstore, root cid.Cid) 
 // consumes, not the entire Lexicon language. Indigo does not model Spaces.
 // Keep those declarations on our local parser rather than silently dropping
 // them or claiming that SchemaFile.CheckSchema validates them.
-func checkResolvedLexicon(doc map[string]any, nsid syntax.NSID) error {
+func checkResolvedLexicon(doc map[string]any, nsid atmos.NSID) error {
 	if doc["$type"] != "com.atproto.lexicon.schema" || doc["lexicon"] != int64(1) || doc["id"] != nsid.String() {
 		return fmt.Errorf("invalid lexicon document type, version, or ID")
 	}

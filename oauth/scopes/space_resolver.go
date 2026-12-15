@@ -7,7 +7,8 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/lexsyntax"
+	"github.com/jcalabro/atmos"
 )
 
 // SpaceTypeResolver resolves a space type NSID to the collections its
@@ -48,7 +49,7 @@ type spaceCacheEntry struct {
 }
 
 func (r *IndigoResolver) resolveSpace(ctx context.Context, nsidStr string) ([]string, error) {
-	nsid, err := syntax.ParseNSID(nsidStr)
+	nsid, err := atmos.ParseNSID(nsidStr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)
 	}
@@ -123,7 +124,7 @@ func ParseSpaceDeclaration(doc map[string]any) (*SpaceDeclaration, error) {
 		}
 		titleLang = make(map[string]string, len(m))
 		for lang, v := range m {
-			if _, err := syntax.ParseLanguage(lang); err != nil {
+			if err := lexsyntax.ValidLanguage(lang); err != nil {
 				return nil, fmt.Errorf("space type title:lang key %q is not a language tag", lang)
 			}
 			s, ok := v.(string)
@@ -157,7 +158,7 @@ func ParseSpaceDeclaration(doc map[string]any) (*SpaceDeclaration, error) {
 		if !ok {
 			return nil, fmt.Errorf("space type collections must be NSIDs")
 		}
-		if _, err := syntax.ParseNSID(s); err != nil {
+		if _, err := atmos.ParseNSID(s); err != nil {
 			return nil, fmt.Errorf("space type collection %q is not an NSID", s)
 		}
 		cols = append(cols, s)
@@ -176,7 +177,7 @@ func validSpaceKeyType(key string) bool {
 	if !ok || lit == "" {
 		return false
 	}
-	_, err := syntax.ParseRecordKey(lit)
+	_, err := atmos.ParseRecordKey(lit)
 	return err == nil
 }
 

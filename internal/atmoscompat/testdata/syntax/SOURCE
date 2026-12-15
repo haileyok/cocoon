@@ -1,0 +1,4 @@
+Copied verbatim from the atproto syntax interop files vendored by:
+- indigo/   github.com/bluesky-social/indigo@v0.0.0-20260308004230-c55a189a51a9 atproto/syntax/testdata
+- atmos/    github.com/jcalabro/atmos@v0.9.2 testdata
+Used only as seeds for the generated parser parity test in syntax_test.go.

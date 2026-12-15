@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -22,6 +21,8 @@ import (
 	"github.com/ipfs/go-datastore"
 	blockstore "github.com/ipfs/go-ipfs-blockstore"
 	"github.com/ipld/go-car"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"gorm.io/gorm"
 )
 
@@ -43,7 +44,7 @@ func importFixture(t *testing.T, did string, paths []string, records ...Marshala
 			t.Fatal(err)
 		}
 	}
-	key, err := atcrypto.GeneratePrivateKeyK256()
+	key, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,16 +135,16 @@ func TestImportRevisionOrdering(t *testing.T) {
 	// prevents accepting an exhausted timestamp that would brick later writes.
 	before := importState(t, s, account.Did)
 	_, all, r := importFixture(t, account.Did, []string{"app.bsky.feed.post/overflow"}, record)
-	for _, seed := range []syntax.TID{
-		syntax.NewTIDFromTime(time.Now().Add(5*time.Minute+30*time.Second), 7),
-		syntax.NewTIDFromTime(time.Now().Add(24*time.Hour), 7),
-		syntax.NewTIDFromTime(time.Now().Add(48*time.Hour), 7),
-		syntax.NewTIDFromTime(time.Now().Add(72*time.Hour), 7),
-		syntax.NewTID((1<<53)-3, 7),
-		syntax.NewTID((1<<53)-2, 7),
+	for _, seed := range []atmos.TID{
+		atmos.NewTIDFromTime(time.Now().Add(5*time.Minute+30*time.Second), 7),
+		atmos.NewTIDFromTime(time.Now().Add(24*time.Hour), 7),
+		atmos.NewTIDFromTime(time.Now().Add(48*time.Hour), 7),
+		atmos.NewTIDFromTime(time.Now().Add(72*time.Hour), 7),
+		atmos.NewTID((1<<53)-3, 7),
+		atmos.NewTID((1<<53)-2, 7),
 	} {
 		t.Run(seed.String(), func(t *testing.T) {
-			clock := syntax.ClockFromTID(seed)
+			clock := syntax.ClockFromTID(syntax.TID(seed))
 			r.Clock = &clock
 			root, _, err := commitRepo(t.Context(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
 			if err != nil {
@@ -204,8 +205,8 @@ func TestStoredRevisionCompatibility(t *testing.T) {
 		}{
 			{"legacy", badRev, true, true},
 			{"invalid-high", "zzzzzzzzzzzz", true, true},
-			{"future", syntax.NewTIDFromTime(time.Now().Add(time.Hour), 0).String(), false, true},
-			{"exhausted", syntax.NewTID((1<<53)-1, 7).String(), false, false},
+			{"future", atmos.NewTIDFromTime(time.Now().Add(time.Hour), 0).String(), false, true},
+			{"exhausted", atmos.NewTID((1<<53)-1, 7).String(), false, false},
 		} {
 			t.Run(operation+"/"+tc.name, func(t *testing.T) {
 				stored := tc.rev
@@ -250,8 +251,8 @@ func TestStoredRevisionCompatibility(t *testing.T) {
 					t.Fatalf("%s with stored revision %q: %d %s", operation, stored, status, response)
 				}
 				_, after := publicBlobIndexRev(t, s, account.Did)
-				_, storedErr := syntax.ParseTID(stored)
-				if _, err := syntax.ParseTID(after); err != nil || (storedErr == nil && after <= stored) {
+				_, storedErr := atmos.ParseTID(stored)
+				if _, err := atmos.ParseTID(after); err != nil || (storedErr == nil && after <= stored) {
 					t.Fatalf("unexpected resulting revision %s after %s", after, stored)
 				}
 				assertListedBlobs(t, s, account.Did, blob)
@@ -488,15 +489,12 @@ func TestImportReplacesRecords(t *testing.T) {
 		if err := commit.UnmarshalCBOR(bytes.NewReader(block.RawData())); err != nil {
 			t.Fatal(err)
 		}
-		key, err := atcrypto.ParsePrivateBytesK256(account.SigningKey)
+		key, err := atcrypto.ParsePrivateK256(account.SigningKey)
 		if err != nil {
 			t.Fatal(err)
 		}
-		pub, err := key.PublicKey()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := commit.VerifySignature(pub); err != nil {
+		pub := key.PublicKey()
+		if err := verifyCommitSignature(&commit, pub); err != nil {
 			t.Fatal(err)
 		}
 		if commit.Rev != repo.Rev || commit.DID != account.Did {

@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 )
 
 // A space authority's host-side state for one space, carried between hosts
@@ -203,7 +203,7 @@ func ReadSpaceMetaStar(r io.Reader) (*SpaceMetaArchive, error) {
 
 func parseMetaWriter(key string, m map[string]any) (SpaceMetaWriter, error) {
 	did := strings.TrimPrefix(key, metaWriterKeyPrefix)
-	if _, err := syntax.ParseDID(did); err != nil {
+	if _, err := atmos.ParseDID(did); err != nil {
 		return SpaceMetaWriter{}, metaErr("invalid DID in writer key: %s", key)
 	}
 	for k := range m {
@@ -222,7 +222,7 @@ func parseMetaWriter(key string, m map[string]any) (SpaceMetaWriter, error) {
 		return w, metaErr("invalid writer at %s: spaceRev must be a TID", key)
 	}
 	for _, rev := range []string{w.RepoRev, w.SpaceRev} {
-		if _, err := syntax.ParseTID(rev); err != nil {
+		if _, err := atmos.ParseTID(rev); err != nil {
 			return w, metaErr("invalid writer at %s: %q is not a TID", key, rev)
 		}
 	}

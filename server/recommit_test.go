@@ -8,10 +8,10 @@ import (
 	"testing"
 
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 )
 
 const badRev = "3lmbbsbe4m2a" // 12 chars; not a valid TID
@@ -20,7 +20,7 @@ func TestIsValidRev(t *testing.T) {
 	if isValidRev(badRev) {
 		t.Fatalf("expected %q (12 chars) to be invalid", badRev)
 	}
-	good := syntax.NewTIDNow(0).String()
+	good := atmos.NewTIDNow(0).String()
 	if !isValidRev(good) {
 		t.Fatalf("expected freshly minted TID %q to be valid", good)
 	}

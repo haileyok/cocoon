@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -18,6 +17,8 @@ import (
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // Events share the repository database, as in production.
@@ -165,14 +166,14 @@ func TestCommitSinceUsesPreviousCommit(t *testing.T) {
 			case "empty-database":
 				rev = ""
 			case "stale-database":
-				rev = syntax.NewTID(1, 0).String()
+				rev = atmos.NewTID(1, 0).String()
 			case "malformed-commit":
 				previous.Rev = badRev
-				key, err := atcrypto.ParsePrivateBytesK256(account.SigningKey)
+				key, err := atcrypto.ParsePrivateK256(account.SigningKey)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := previous.Sign(key); err != nil {
+				if err := signCommit(&previous, key); err != nil {
 					t.Fatal(err)
 				}
 				data := MarshalableMap(previous.AsData())

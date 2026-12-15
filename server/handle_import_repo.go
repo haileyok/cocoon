@@ -6,12 +6,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/Azure/go-autorest/autorest/to"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/Azure/go-autorest/autorest/to"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/db"
@@ -21,6 +21,7 @@ import (
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
 
@@ -60,7 +61,7 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 	}
 	// Match Indigo's relay drift tolerance. Adopting an arbitrarily future
 	// clock can make the repository uneditable once its timestamp is exhausted.
-	if syntax.TID(sourceRev).Time().After(time.Now().Add(5 * time.Minute)) {
+	if atmos.TID(sourceRev).Time().After(time.Now().Add(5 * time.Minute)) {
 		return helpers.InputError(e, nil)
 	}
 	// Replacing an existing repository must not move its revision backwards,
@@ -209,7 +210,7 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*atp.Repo, []
 		return nil, nil, nil, "", err
 	}
 	var records []models.Record
-	clock := syntax.NewTIDClock(0)
+	clock := atmos.NewTIDClock(0)
 	var previous string
 	err = r.MST.Walk(func(key []byte, c cid.Cid) error {
 		if err := ctx.Err(); err != nil {
@@ -223,10 +224,10 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*atp.Repo, []
 		if !ok {
 			return fmt.Errorf("invalid record path")
 		}
-		if _, err := syntax.ParseNSID(nsid); err != nil {
+		if _, err := atmos.ParseNSID(nsid); err != nil {
 			return err
 		}
-		if _, err := syntax.ParseRecordKey(rkey); err != nil {
+		if _, err := atmos.ParseRecordKey(rkey); err != nil {
 			return err
 		}
 		block, err := bs.Get(ctx, c)

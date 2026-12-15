@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 type TwoFactorType string
@@ -108,7 +108,7 @@ type TwoFactorBackupCode struct {
 }
 
 func (r *Repo) SignFor(ctx context.Context, did string, msg []byte) ([]byte, error) {
-	k, err := atcrypto.ParsePrivateBytesK256(r.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(r.SigningKey)
 	if err != nil {
 		return nil, err
 	}

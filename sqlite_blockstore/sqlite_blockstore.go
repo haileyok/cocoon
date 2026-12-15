@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	ipld "github.com/ipfs/go-ipld-format"
+	"github.com/jcalabro/atmos"
 	"gorm.io/gorm/clause"
 )
 
@@ -78,7 +78,7 @@ func (bs *SqliteBlockstore) Put(ctx context.Context, block blocks.Block) error {
 	b := models.Block{
 		Did:   bs.did,
 		Cid:   block.Cid().Bytes(),
-		Rev:   syntax.NewTIDNow(0).String(), // TODO: WARN, this is bad. don't do this
+		Rev:   atmos.NewTIDNow(0).String(), // TODO: WARN, this is bad. don't do this
 		Value: block.RawData(),
 	}
 
@@ -148,7 +148,7 @@ func (bs *SqliteBlockstore) PutMany(ctx context.Context, blocks []blocks.Block) 
 		b := models.Block{
 			Did:   bs.did,
 			Cid:   block.Cid().Bytes(),
-			Rev:   syntax.NewTIDNow(0).String(), // TODO: WARN, this is bad. don't do this
+			Rev:   atmos.NewTIDNow(0).String(), // TODO: WARN, this is bad. don't do this
 			Value: block.RawData(),
 		}
 

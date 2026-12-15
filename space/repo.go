@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 	"github.com/multiformats/go-multihash"
 )
 
@@ -90,7 +90,7 @@ func ParseRepoStarMeta(m map[string]any) (Commit, error) {
 	if c.Repo, ok = m["repo"].(string); !ok {
 		return c, errors.New("repo: expected a DID")
 	}
-	if _, err := syntax.ParseDID(c.Repo); err != nil {
+	if _, err := atmos.ParseDID(c.Repo); err != nil {
 		return c, errors.New("repo: expected a DID")
 	}
 	if c.Space, ok = m["space"].(string); !ok {
@@ -102,7 +102,7 @@ func ParseRepoStarMeta(m map[string]any) (Commit, error) {
 	if c.Rev, ok = m["rev"].(string); !ok {
 		return c, errors.New("rev: expected a TID")
 	}
-	if _, err := syntax.ParseTID(c.Rev); err != nil {
+	if _, err := atmos.ParseTID(c.Rev); err != nil {
 		return c, errors.New("rev: expected a TID")
 	}
 	data, ok := m["data"].(atdata.Bytes)
@@ -255,10 +255,10 @@ func ParseRecordPath(p string) (string, string, error) {
 	if len(parts) != 2 {
 		return "", "", verr("invalid record path: %s", p)
 	}
-	if _, err := syntax.ParseNSID(parts[0]); err != nil {
+	if _, err := atmos.ParseNSID(parts[0]); err != nil {
 		return "", "", verr("invalid record path: %s", p)
 	}
-	if _, err := syntax.ParseRecordKey(parts[1]); err != nil {
+	if _, err := atmos.ParseRecordKey(parts[1]); err != nil {
 		return "", "", verr("invalid record path: %s", p)
 	}
 	return parts[0], parts[1], nil

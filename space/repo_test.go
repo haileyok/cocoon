@@ -12,8 +12,8 @@ import (
 	"testing"
 	"testing/iotest"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/atproto/atdata"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // Ported from packages/space/src/star.test.ts and packages/space/tests/sync.test.ts.
@@ -421,7 +421,7 @@ func TestReferenceExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kem, err := atcrypto.ParsePrivateBytesP256(unhex(t, exp.KemPrivateKey))
+	kem, err := atcrypto.ParsePrivateP256(unhex(t, exp.KemPrivateKey))
 	if err != nil {
 		t.Fatal(err)
 	}

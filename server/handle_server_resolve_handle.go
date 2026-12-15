@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -25,7 +25,7 @@ func (s *Server) handleResolveHandle(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("Handle must be supplied in request."))
 	}
 
-	parsed, err := syntax.ParseHandle(handle)
+	parsed, err := atmos.ParseHandle(handle)
 	if err != nil {
 		return helpers.InputError(e, to.StringPtr("Invalid handle."))
 	}

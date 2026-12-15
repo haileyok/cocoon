@@ -9,13 +9,13 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -122,7 +122,7 @@ func (s *Server) handleAdminGetSubjectStatus(e echo.Context) error {
 		}
 		return helpers.InputError(e, to.StringPtr("InvalidRequest"))
 	}
-	if _, err := syntax.ParseDID(did); err != nil {
+	if _, err := atmos.ParseDID(did); err != nil {
 		return helpers.InputError(e, to.StringPtr("InvalidRequest"))
 	}
 
@@ -150,7 +150,7 @@ func adminRepoSubjectDid(subject any) (string, error) {
 		if sv.Type != "" && sv.Type != "com.atproto.admin.defs#repoRef" {
 			return "", fmt.Errorf("unsupported subject type %q", sv.Type)
 		}
-		if _, err := syntax.ParseDID(sv.Did); err != nil {
+		if _, err := atmos.ParseDID(sv.Did); err != nil {
 			return "", err
 		}
 		return sv.Did, nil
@@ -159,7 +159,7 @@ func adminRepoSubjectDid(subject any) (string, error) {
 		typ, _ := sv["$type"].(string)
 		did, _ := sv["did"].(string)
 		if typ == "com.atproto.admin.defs#repoRef" {
-			if _, err := syntax.ParseDID(did); err != nil {
+			if _, err := atmos.ParseDID(did); err != nil {
 				return "", err
 			}
 			return did, nil

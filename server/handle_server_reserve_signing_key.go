@@ -9,11 +9,11 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -71,7 +71,7 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 	if req.Did != nil {
-		if _, err := syntax.ParseDID(*req.Did); err != nil {
+		if _, err := atmos.ParseDID(*req.Did); err != nil {
 			return helpers.InputError(e, nil)
 		}
 	}
@@ -117,14 +117,11 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 				return errReservationCapacity
 			}
 		}
-		k, err := atcrypto.GeneratePrivateKeyK256()
+		k, err := atcrypto.GenerateK256()
 		if err != nil {
 			return err
 		}
-		pubKey, err := k.PublicKey()
-		if err != nil {
-			return err
-		}
+		pubKey := k.PublicKey()
 		keyDid = pubKey.DIDKey()
 		return tx.Create(ctx, &models.ReservedKey{KeyDid: keyDid, Did: req.Did, PrivateKey: k.Bytes(), CreatedAt: time.Now().UTC()}, nil).Error
 	})

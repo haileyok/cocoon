@@ -8,8 +8,8 @@ import (
 
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/repo"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
+	"github.com/jcalabro/atmos"
 )
 
 // TestReproRelayConsecutiveDeletes drives many consecutive single-record
@@ -26,7 +26,7 @@ func TestReproRelayConsecutiveDeletes(t *testing.T) {
 	did := acct.Did
 
 	const n = 150
-	clk := syntax.NewTIDClock(0)
+	clk := atmos.NewTIDClock(0)
 	rkeys := make([]string, n)
 	ops := make([]Op, 0, n)
 	for i := 0; i < n; i++ {

@@ -12,7 +12,6 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
@@ -30,6 +29,8 @@ import (
 	blockstore "github.com/ipfs/go-ipfs-blockstore"
 	cbor "github.com/ipfs/go-ipld-cbor"
 	"github.com/ipld/go-car"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/multiformats/go-multihash"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -44,14 +45,14 @@ type cachedRepo struct {
 type RepoMan struct {
 	db    *db.DB
 	s     *Server
-	clock *syntax.TIDClock
+	clock *atmos.TIDClock
 
 	cacheMu sync.Mutex
 	cache   map[string]*cachedRepo
 }
 
 func NewRepoMan(s *Server) *RepoMan {
-	clock := syntax.NewTIDClock(0)
+	clock := atmos.NewTIDClock(0)
 
 	return &RepoMan{
 		s:     s,
@@ -190,6 +191,34 @@ func readRepoCommit(ctx context.Context, bs blockstore.Blockstore, root cid.Cid)
 	return &commit, nil
 }
 
+// signCommit is indigo's Commit.Sign with an atmos key: it signs the
+// commit's unsigned CBOR and sets Sig.
+func signCommit(c *atp.Commit, key atcrypto.PrivateKey) error {
+	unsigned, err := c.UnsignedBytes()
+	if err != nil {
+		return err
+	}
+	sig, err := key.HashAndSign(unsigned)
+	if err != nil {
+		return err
+	}
+	c.Sig = sig
+	return nil
+}
+
+// verifyCommitSignature is indigo's Commit.VerifySignature with an atmos key
+// (strict, low-S only).
+func verifyCommitSignature(c *atp.Commit, pub atcrypto.PublicKey) error {
+	if c.Sig == nil {
+		return fmt.Errorf("commit is not signed")
+	}
+	unsigned, err := c.UnsignedBytes()
+	if err != nil {
+		return err
+	}
+	return pub.HashAndVerify(unsigned, c.Sig)
+}
+
 func commitRepo(ctx context.Context, bs blockstore.Blockstore, r *atp.Repo, signingKey []byte) (cid.Cid, string, error) {
 	if _, err := r.MST.WriteDiffBlocks(ctx, bs); err != nil {
 		return cid.Undef, "", fmt.Errorf("writing MST blocks: %w", err)
@@ -200,11 +229,11 @@ func commitRepo(ctx context.Context, bs blockstore.Blockstore, r *atp.Repo, sign
 		return cid.Undef, "", fmt.Errorf("creating commit: %w", err)
 	}
 
-	privkey, err := atcrypto.ParsePrivateBytesK256(signingKey)
+	privkey, err := atcrypto.ParsePrivateK256(signingKey)
 	if err != nil {
 		return cid.Undef, "", fmt.Errorf("parsing signing key: %w", err)
 	}
-	if err := commit.Sign(privkey); err != nil {
+	if err := signCommit(commit, privkey); err != nil {
 		return cid.Undef, "", fmt.Errorf("signing commit: %w", err)
 	}
 
@@ -450,7 +479,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
 
 			// validate the record key is actually valid
-			_, err := syntax.ParseRecordKey(*op.Rkey)
+			_, err := atmos.ParseRecordKey(*op.Rkey)
 			if err != nil {
 				return cid.Undef, err
 			}

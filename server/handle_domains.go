@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
 
@@ -64,7 +64,7 @@ func (e *handleError) respond(c echo.Context) error {
 // normalizeAndValidateHandle runs the reference PDS's handle checks. A handle
 // off the handle domains needs an existing did that it already resolves to.
 func (s *Server) normalizeAndValidateHandle(ctx context.Context, handle, did string) (string, *handleError) {
-	parsed, err := syntax.ParseHandle(strings.TrimSpace(handle))
+	parsed, err := atmos.ParseHandle(strings.TrimSpace(handle))
 	if err != nil {
 		return "", &handleError{"InvalidHandle", "Invalid handle"}
 	}

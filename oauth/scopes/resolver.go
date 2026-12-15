@@ -17,6 +17,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/lexicon"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/jcalabro/atmos"
 )
 
 // PermissionSetResolver resolves an `include:<nsid>` scope to its permission-set
@@ -29,7 +30,7 @@ type PermissionSetResolver interface {
 // LocalLexiconReader reads committed CBOR from a trusted local actor store.
 // hosted=false, err=nil is the only result that permits remote resolution.
 // Missing/unavailable local records and database failures must return errors.
-type LocalLexiconReader func(context.Context, syntax.DID, syntax.NSID) (record []byte, hosted bool, err error)
+type LocalLexiconReader func(context.Context, atmos.DID, atmos.NSID) (record []byte, hosted bool, err error)
 
 // directory is the subset of indigo's identity.Directory used here.
 type directory = identity.Directory
@@ -121,7 +122,7 @@ type lexiconTransport struct {
 func (t *lexiconTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.plc != nil {
 		if suffix, ok := strings.CutPrefix(req.URL.String(), t.plcURL+"/"); ok && !strings.Contains(suffix, "%") {
-			if did, err := syntax.ParseDID(suffix); err == nil && did.Method() == "plc" {
+			if did, err := atmos.ParseDID(suffix); err == nil && did.Method() == "plc" {
 				return t.plc.Do(req)
 			}
 		}
@@ -147,7 +148,7 @@ func (r *IndigoResolver) ResolvePermissionSet(ctx context.Context, nsidStr strin
 }
 
 func (r *IndigoResolver) resolve(ctx context.Context, nsidStr string) (*lexicon.SchemaPermissionSet, error) {
-	nsid, err := syntax.ParseNSID(nsidStr)
+	nsid, err := atmos.ParseNSID(nsidStr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)
 	}
@@ -174,15 +175,15 @@ func (r *IndigoResolver) resolve(ctx context.Context, nsidStr string) (*lexicon.
 
 // fetchLexicon keeps the HTTP client under the resolver's control; Indigo's
 // ResolveLexiconData/SchemaFile helpers construct an http.DefaultClient caller.
-func (r *IndigoResolver) fetchLexicon(ctx context.Context, nsid syntax.NSID) (json.RawMessage, error) {
+func (r *IndigoResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	did, err := r.dns.ResolveNSID(ctx, nsid)
+	did, err := r.dns.ResolveNSID(ctx, syntax.NSID(nsid))
 	if err != nil {
 		return nil, err
 	}
 	if r.localReader != nil {
-		record, hosted, err := r.localReader(ctx, did, nsid)
+		record, hosted, err := r.localReader(ctx, atmos.DID(did), nsid)
 		if err != nil {
 			return nil, fmt.Errorf("local lexicon: %w", err)
 		}

@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
@@ -21,6 +20,7 @@ import (
 	"github.com/ipfs/go-datastore"
 	blockstore "github.com/ipfs/go-ipfs-blockstore"
 	cbor "github.com/ipfs/go-ipld-cbor"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/multiformats/go-multihash"
 )
 
@@ -60,7 +60,7 @@ func importRawCAR(t *testing.T, did string, rawRecords map[string][]byte) []byte
 			t.Fatalf("insert %s: %v", path, err)
 		}
 	}
-	key, err := atcrypto.GeneratePrivateKeyK256()
+	key, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}

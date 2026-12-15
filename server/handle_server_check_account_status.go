@@ -5,10 +5,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -79,7 +79,7 @@ func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 }
 
 func (s *Server) validAccountDID(ctx context.Context, repo *models.RepoActor) bool {
-	key, err := atcrypto.ParsePrivateBytesK256(repo.SigningKey)
+	key, err := atcrypto.ParsePrivateK256(repo.SigningKey)
 	if err != nil {
 		return false
 	}

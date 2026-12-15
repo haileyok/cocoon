@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 )
 
 // Space repos authenticate commits and records with a MAC rather than a
@@ -130,7 +130,7 @@ func ParseMacRequest(values []string, profile string) (*MacRequest, error) {
 	if !ok {
 		return nil, macErr("missing or malformed keyid")
 	}
-	if _, err := syntax.ParseDID(ks); err != nil {
+	if _, err := atmos.ParseDID(ks); err != nil {
 		return nil, macErr("missing or malformed keyid")
 	}
 	return &MacRequest{Label: label, KeyShare: ks, SignatureParams: serializeSFInnerList(list)}, nil

@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // TestCreateAgent wires a test server like the create-account tests do (test
@@ -15,14 +15,11 @@ import (
 //     writes no records of its own
 //   - a taken handle and an invalid recovery key fail
 func TestCreateAgent(t *testing.T) {
-	recovery, err := atcrypto.GeneratePrivateKeyK256()
+	recovery, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatalf("generate recovery key: %v", err)
 	}
-	recoveryPub, err := recovery.PublicKey()
-	if err != nil {
-		t.Fatalf("derive public key: %v", err)
-	}
+	recoveryPub := recovery.PublicKey()
 	recoveryDidKey := recoveryPub.DIDKey()
 
 	setup := func(t *testing.T) (*Server, *plcTestServer) {

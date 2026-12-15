@@ -2,8 +2,8 @@ package server
 
 import (
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
 
@@ -23,7 +23,7 @@ func (s *Server) handleSyncListBlobs(e echo.Context) error {
 
 	since := e.QueryParam("since")
 	if since != "" {
-		if _, err := syntax.ParseTID(since); err != nil {
+		if _, err := atmos.ParseTID(since); err != nil {
 			return helpers.InputError(e, nil)
 		}
 	}

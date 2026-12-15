@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // Ported from packages/space/src/http-signature.test.ts.
@@ -75,8 +77,8 @@ func TestHTTPSignatures(t *testing.T) {
 			t.Fatalf("%s %d", input, len(sig))
 		}
 		base := "\"authorization\": " + sigAuthorization + "\n\"atproto-space-audience\": " + sigAudience + "\n\"@signature-params\": " + input
-		pub, _ := key.PublicKey()
-		raw := pub.UncompressedBytes()
+		pub := key.PublicKey()
+		raw := pub.(*atcrypto.P256PublicKey).UncompressedBytes()
 		ek := &ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).SetBytes(raw[1:33]), Y: new(big.Int).SetBytes(raw[33:])}
 		d := sha256.Sum256([]byte(base))
 		if !ecdsa.Verify(ek, d[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {

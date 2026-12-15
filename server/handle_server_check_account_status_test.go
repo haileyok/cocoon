@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/ipfs/go-cid"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 func checkAccountStatus(t *testing.T, s *Server, account *testAccount) ComAtprotoServerCheckAccountStatusResponse {
@@ -94,22 +94,16 @@ func TestCheckAccountStatusBlobCounts(t *testing.T) {
 
 func attachStatusDID(t *testing.T, s *Server, account *testAccount, did, scenario string) {
 	t.Helper()
-	rk, err := atcrypto.GeneratePrivateKeyK256()
+	rk, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := rk.PublicKey()
+	pub := rk.PublicKey()
+	sk, err := atcrypto.ParsePrivateK256(account.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sk, err := atcrypto.ParsePrivateBytesK256(account.SigningKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signing, err := sk.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	signing := sk.PublicKey()
 	data := identity.DidData{
 		Did:                 did,
 		VerificationMethods: map[string]string{"atproto": signing.DIDKey()},

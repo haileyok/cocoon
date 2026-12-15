@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // The spaces migration, after the reference's spaces-migration at
@@ -80,14 +80,11 @@ func (m *migrationEnv) row(t *testing.T, did string) models.SpacesMigration {
 
 func signingDidKey(t *testing.T, acct *testAccount) string {
 	t.Helper()
-	k, err := atcrypto.ParsePrivateBytesK256(acct.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := k.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := k.PublicKey()
 	return pub.DIDKey()
 }
 
@@ -395,7 +392,7 @@ func TestReserveKemKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := pub.(*atcrypto.PublicKeyP256); !ok {
+	if _, ok := pub.(*atcrypto.P256PublicKey); !ok {
 		t.Fatalf("not a P-256 key: %s", key)
 	}
 	if again := reserve(`{"did":"` + did + `"}`); again != key {

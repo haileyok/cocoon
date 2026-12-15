@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 )
 
 // SpacePermissionSetResolver resolves the space permissions an include:
@@ -44,7 +44,7 @@ func (r *IndigoResolver) ResolveSpacePermissions(ctx context.Context, nsidStr st
 }
 
 func (r *IndigoResolver) resolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
-	nsid, err := syntax.ParseNSID(nsidStr)
+	nsid, err := atmos.ParseNSID(nsidStr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)
 	}

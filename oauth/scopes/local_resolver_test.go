@@ -10,7 +10,7 @@ import (
 
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 )
 
 func localLexiconCBOR(t *testing.T, kind, id string) []byte {
@@ -42,7 +42,7 @@ func TestLocalLexiconResolution(t *testing.T) {
 				}})
 				r := NewIndigoResolverWithDirectory(dir)
 				r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
-				r.SetLocalLexiconReader(func(ctx context.Context, authority syntax.DID, nsid syntax.NSID) ([]byte, bool, error) {
+				r.SetLocalLexiconReader(func(ctx context.Context, authority atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
 					if authority != did || nsid != "com.example.lexicon" || ctx.Err() != nil {
 						t.Fatalf("wrong authority or NSID: %s/%s", authority, nsid)
 					}
@@ -122,7 +122,7 @@ func TestLocalLexiconRequiresDNSAuthority(t *testing.T) {
 			dns := lexiconTestDNS(t, "not-a-did")
 			r := NewIndigoResolverWithDirectory(identity.NewMockDirectory())
 			r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
-			r.SetLocalLexiconReader(func(context.Context, syntax.DID, syntax.NSID) ([]byte, bool, error) {
+			r.SetLocalLexiconReader(func(context.Context, atmos.DID, atmos.NSID) ([]byte, bool, error) {
 				t.Fatal("local hook called without a valid DNS authority")
 				return nil, true, nil
 			})

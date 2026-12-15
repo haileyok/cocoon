@@ -6,7 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // Ported from packages/space/tests/kem.test.ts.
@@ -58,11 +58,11 @@ func TestKem(t *testing.T) {
 	// Go's crypto/hpke, using info "atproto-mac" and an empty exporter context.
 	t.Run("matches HPKE secret export", func(t *testing.T) {
 		enc := unhex(t, "04d804370b7e24b94749eb1dc8df6d4d4a5d75f9effad01739ebcad5c54a40d57aaa8b4190fc124dbde2e4f1e1d1b012a3bc4038157dc29b55533a932306d8d38d")
-		skRm, err := atcrypto.ParsePrivateBytesP256(unhex(t, "62c3868357a464f8461d03aa0182c7cebcde841036aea7230ddc7339f1088346"))
+		skRm, err := atcrypto.ParsePrivateP256(unhex(t, "62c3868357a464f8461d03aa0182c7cebcde841036aea7230ddc7339f1088346"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		pub, err := atcrypto.ParsePublicUncompressedBytesP256(enc)
+		pub, err := atcrypto.ParsePublicUncompressedP256(enc)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -75,7 +75,7 @@ func TestKem(t *testing.T) {
 
 func TestKemVectors(t *testing.T) {
 	for i, v := range loadVectors(t).Kem {
-		kem, err := atcrypto.ParsePrivateBytesP256(unhex(t, v.KemPrivateKey))
+		kem, err := atcrypto.ParsePrivateP256(unhex(t, v.KemPrivateKey))
 		if err != nil {
 			t.Fatal(err)
 		}

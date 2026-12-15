@@ -13,6 +13,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 	"gorm.io/gorm"
 )
 
@@ -42,7 +43,7 @@ type RecommitResult struct {
 
 // isValidRev reports whether rev is a syntactically valid TID (13 chars).
 func isValidRev(rev string) bool {
-	_, err := syntax.ParseTID(rev)
+	_, err := atmos.ParseTID(rev)
 	return err == nil
 }
 

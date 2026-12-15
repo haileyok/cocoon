@@ -7,12 +7,12 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -40,7 +40,7 @@ func (s *Server) handleSubmitPlcOperation(e echo.Context) error {
 
 	op := req.Operation
 
-	k, err := atcrypto.ParsePrivateBytesK256(repo.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(repo.SigningKey)
 	if err != nil {
 		logger.Error("error parsing key", "error", err)
 		return helpers.ServerError(e, nil)

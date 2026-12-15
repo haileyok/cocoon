@@ -3,7 +3,7 @@ package server
 import (
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
 
@@ -20,7 +20,7 @@ func xrpcMethod(e echo.Context) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if _, err := syntax.ParseNSID(method); err != nil {
+	if _, err := atmos.ParseNSID(method); err != nil {
 		return "", false
 	}
 	return method, true

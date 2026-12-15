@@ -9,12 +9,12 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/multiformats/go-multihash"
 )
 
@@ -686,15 +686,12 @@ func TestApplyWritesRepoStillVerifies(t *testing.T) {
 	if err := commit.UnmarshalCBOR(bytes.NewReader(blk.RawData())); err != nil {
 		t.Fatalf("unmarshal commit: %v", err)
 	}
-	priv, err := atcrypto.ParsePrivateBytesK256(acct.SigningKey)
+	priv, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatalf("parse private key: %v", err)
 	}
-	pub, err := priv.PublicKey()
-	if err != nil {
-		t.Fatalf("derive public key: %v", err)
-	}
-	if err := commit.VerifySignature(pub); err != nil {
+	pub := priv.PublicKey()
+	if err := verifyCommitSignature(&commit, pub); err != nil {
 		t.Fatalf("commit signature verification failed: %v", err)
 	}
 	mstRoot, err := r.MST.RootCID()

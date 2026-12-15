@@ -24,21 +24,30 @@ func TestProxyGetFeedGeneratorLookupFailure(t *testing.T) {
 		name    string
 		handler http.HandlerFunc
 		want    int
+		feed    string // default: a generator AT-URI
 	}{
 		{"upstream server error", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			io.WriteString(w, `{"error":"InternalServerError"}`)
-		}, 500},
+		}, 500, ""},
 		{"record not found", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":"RecordNotFound","message":"Could not locate record"}`)
-		}, 400},
+		}, 400, ""},
 		{"record is not a feed generator", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, `{"uri":"at://did:web:owner.test/app.bsky.feed.generator/test","cid":"bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku","value":{"$type":"app.bsky.feed.post","text":"hi","createdAt":"2026-09-09T00:00:00Z"}}`)
-		}, 400},
+		}, 400, ""},
+		// atmos.ParseATURI accepts space references; indigo did not, and
+		// the handler must still refuse them before calling the AppView.
+		{"space reference feed uri", func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("AppView called for a space reference: %s", r.URL)
+		}, 400, "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.generator/foo"},
+		{"short space reference feed uri", func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("AppView called for a space reference: %s", r.URL)
+		}, 400, "at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := httptest.NewTLSServer(tc.handler)
@@ -62,7 +71,11 @@ func TestProxyGetFeedGeneratorLookupFailure(t *testing.T) {
 			s.echo.Validator = newTestValidator()
 			s.addRoutes()
 
-			target := "/xrpc/" + feed + "?" + url.Values{"feed": {"at://did:web:owner.test/app.bsky.feed.generator/test"}}.Encode()
+			feedURI := tc.feed
+			if feedURI == "" {
+				feedURI = "at://did:web:owner.test/app.bsky.feed.generator/test"
+			}
+			target := "/xrpc/" + feed + "?" + url.Values{"feed": {feedURI}}.Encode()
 			r := httptest.NewRequest("GET", target, strings.NewReader(""))
 			r.Header.Set("atproto-proxy", aud)
 			setProxyTestOAuth(t, s, r, account.Did, scope)
@@ -70,6 +83,9 @@ func TestProxyGetFeedGeneratorLookupFailure(t *testing.T) {
 			s.echo.ServeHTTP(w, r)
 			if w.Code != tc.want {
 				t.Fatalf("status = %d, want %d; body %s", w.Code, tc.want, w.Body.String())
+			}
+			if tc.feed != "" && !strings.Contains(w.Body.String(), "invalid feed uri") {
+				t.Fatalf("want invalid feed uri, got %s", w.Body.String())
 			}
 		})
 	}
