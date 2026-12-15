@@ -8,10 +8,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 

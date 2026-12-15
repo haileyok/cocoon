@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // seedLocalIdentity makes the passport resolve acct's handle to its DID and
@@ -18,14 +18,11 @@ import (
 // does for a locally hosted account.
 func seedLocalIdentity(t *testing.T, s *Server, acct *testAccount) {
 	t.Helper()
-	k, err := atcrypto.ParsePrivateBytesK256(acct.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := k.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := k.PublicKey()
 	cache := identity.NewMemCache(10)
 	if err := cache.PutDid(acct.Handle, acct.Did); err != nil {
 		t.Fatal(err)

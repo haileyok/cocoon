@@ -1,0 +1,24 @@
+ja
+ban
+pt-BR
+hy-Latn-IT-arevela
+en-GB
+zh-Hant
+sgn-BE-NL
+es-419
+en-GB-boont-r-extended-sequence-x-private
+
+# grandfathered
+zh-hakka
+i-default
+i-navajo
+
+# https://github.com/sebinsua/ietf-language-tag-regex/blob/master/test.js
+de-CH-1901
+qaa-Qaaa-QM-x-southern
+
+# Well-formed per the BCP-47 grammar / @atproto/syntax reference regex:
+# tags are case-insensitive, and a 4-letter primary subtag is the
+# script-length language production. (Previously mis-marked invalid.)
+JA
+jaja

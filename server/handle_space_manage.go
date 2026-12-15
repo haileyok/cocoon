@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
 
@@ -620,6 +620,6 @@ func (s *Server) handleMemberspaceListMembers(e echo.Context) error {
 }
 
 func validDID(s string) bool {
-	_, err := syntax.ParseDID(s)
+	_, err := atmos.ParseDID(s)
 	return err == nil
 }

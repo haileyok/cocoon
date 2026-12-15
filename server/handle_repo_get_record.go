@@ -5,6 +5,8 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
+
+	"github.com/haileyok/cocoon/internal/lexdata"
 )
 
 type ComAtprotoRepoGetRecordResponse struct {
@@ -48,8 +50,9 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 		})
 	}
 
-	val, err := unmarshalRecordCBOR(record.Value)
+	val, err := lexdata.DecodeStoredRecord(record.Value)
 	if err != nil {
+		s.logger.Warn("stored record is unreadable", "did", record.Did, "collection", record.Nsid, "rkey", record.Rkey, "error", err)
 		return helpers.ServerError(e, nil)
 	}
 

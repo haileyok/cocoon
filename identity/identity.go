@@ -12,8 +12,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/util"
+	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/jcalabro/atmos"
 )
 
 type txtLookupFunc func(ctx context.Context, name string) ([]string, error)
@@ -28,7 +28,7 @@ func parseHandleTXTRecords(recs []string) (string, error) {
 		if found != "" {
 			return "", fmt.Errorf("handle could not be resolved via txt: multiple did records found")
 		}
-		if _, err := syntax.ParseDID(did); err != nil {
+		if _, err := atmos.ParseDID(did); err != nil {
 			return "", fmt.Errorf("handle could not be resolved via txt: invalid did in record")
 		}
 		found = did
@@ -84,7 +84,7 @@ func ResolveHandleFromWellKnown(ctx context.Context, cli *http.Client, handle st
 
 	maybeDid := string(bytes.TrimSpace(b))
 
-	if _, err := syntax.ParseDID(maybeDid); err != nil {
+	if _, err := atmos.ParseDID(maybeDid); err != nil {
 		return "", fmt.Errorf("handle could not be resolved via web: invalid did in document")
 	}
 
@@ -93,10 +93,10 @@ func ResolveHandleFromWellKnown(ctx context.Context, cli *http.Client, handle st
 
 func resolveHandle(ctx context.Context, cli *http.Client, lookupTXT txtLookupFunc, handle string) (string, error) {
 	if cli == nil {
-		cli = util.RobustHTTPClient()
+		cli = httpclient.Robust()
 	}
 
-	parsed, err := syntax.ParseHandle(handle)
+	parsed, err := atmos.ParseHandle(handle)
 	if err != nil {
 		return "", err
 	}
@@ -203,7 +203,7 @@ func (e *FetchStatusError) Error() string {
 
 func FetchDidDoc(ctx context.Context, cli *http.Client, plcURL, did string) (*DidDoc, error) {
 	if cli == nil {
-		cli = util.RobustHTTPClient()
+		cli = httpclient.Robust()
 	}
 
 	ustr, err := DidToDocUrl(plcURL, did)
@@ -241,7 +241,7 @@ func FetchDidDoc(ctx context.Context, cli *http.Client, plcURL, did string) (*Di
 
 func FetchDidData(ctx context.Context, cli *http.Client, plcURL, did string) (*DidData, error) {
 	if cli == nil {
-		cli = util.RobustHTTPClient()
+		cli = httpclient.Robust()
 	}
 
 	ustr := fmt.Sprintf("%s/%s/data", plcBase(plcURL), did)
@@ -272,7 +272,7 @@ func FetchDidData(ctx context.Context, cli *http.Client, plcURL, did string) (*D
 
 func FetchDidAuditLog(ctx context.Context, cli *http.Client, plcURL, did string) (DidAuditLog, error) {
 	if cli == nil {
-		cli = util.RobustHTTPClient()
+		cli = httpclient.Robust()
 	}
 
 	ustr := fmt.Sprintf("%s/%s/log/audit", plcBase(plcURL), did)
@@ -303,7 +303,7 @@ func FetchDidAuditLog(ctx context.Context, cli *http.Client, plcURL, did string)
 
 func ResolveService(ctx context.Context, cli *http.Client, plcURL, did string) (string, error) {
 	if cli == nil {
-		cli = util.RobustHTTPClient()
+		cli = httpclient.Robust()
 	}
 
 	diddoc, err := FetchDidDoc(ctx, cli, plcURL, did)

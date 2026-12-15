@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // An inbound service token (createAccount's, for migration) must carry exp,
@@ -14,14 +14,11 @@ import (
 func TestInboundServiceAuthRequiresExp(t *testing.T) {
 	s := newTestServer(t)
 	acct := s.createTestAccount(t, "svcexp.pds.test")
-	k, err := atcrypto.ParsePrivateBytesK256(acct.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := k.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := k.PublicKey()
 	cache := identity.NewMemCache(10)
 	if err := cache.PutDoc(acct.Did, &identity.DidDoc{
 		Id: acct.Did,

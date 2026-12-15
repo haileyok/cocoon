@@ -5,12 +5,10 @@ import (
 	"errors"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/carstore"
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
-	cbor "github.com/ipfs/go-ipld-cbor"
-	"github.com/ipld/go-car"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -38,14 +36,15 @@ func (s *Server) handleSyncGetRepo(e echo.Context) error {
 		return err
 	}
 
-	hb, err := cbor.DumpObject(&car.CarHeader{
-		Roots:   []cid.Cid{rc},
-		Version: 1,
-	})
+	hb, err := carutil.Header(rc)
+	if err != nil {
+		logger.Error("error encoding car header", "error", err)
+		return helpers.ServerError(e, nil)
+	}
 
 	buf := new(bytes.Buffer)
 
-	if _, err := carstore.LdWrite(buf, hb); err != nil {
+	if _, err := buf.Write(hb); err != nil {
 		logger.Error("error writing to car", "error", err)
 		return helpers.ServerError(e, nil)
 	}
@@ -56,7 +55,7 @@ func (s *Server) handleSyncGetRepo(e echo.Context) error {
 	}
 
 	for _, block := range blocks {
-		if _, err := carstore.LdWrite(buf, block.Cid, block.Value); err != nil {
+		if err := carutil.WriteBlock(buf, block.Cid, block.Value); err != nil {
 			return err
 		}
 	}

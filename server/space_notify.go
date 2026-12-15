@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -184,7 +184,7 @@ func (s *Server) processNotifyRepoUpdate(ctx context.Context, body notifyRepoUpd
 	if _, err := s.assertSpaceHost(ctx, ref); err != nil {
 		return err
 	}
-	tid, err := syntax.ParseTID(body.RepoRev)
+	tid, err := atmos.ParseTID(body.RepoRev)
 	if err != nil {
 		return errInvalid("", "repoRev must be a valid tid")
 	}
@@ -439,7 +439,7 @@ func (s *Server) handleSpaceNotifyRepoUpdate(e echo.Context) error {
 		if _, err := parseDIDParam("repo", in.Repo); err != nil {
 			return nil, err
 		}
-		if _, err := syntax.ParseTID(in.RepoRev); err != nil {
+		if _, err := atmos.ParseTID(in.RepoRev); err != nil {
 			return nil, errInvalid("", "Input/repoRev must be a valid TID")
 		}
 		if in.Data == nil {

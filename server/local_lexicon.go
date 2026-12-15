@@ -11,6 +11,7 @@ import (
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 	"gorm.io/gorm"
 )
 
@@ -23,7 +24,7 @@ import (
 // when a concurrent write commits. Do not use RepoMan's mutable/staged cache
 // or trust an orphan index entry.
 // The resolver applies bounded CBOR and document validation to the result.
-func (s *Server) readLocalLexicon(ctx context.Context, did syntax.DID, nsid syntax.NSID) ([]byte, bool, error) {
+func (s *Server) readLocalLexicon(ctx context.Context, did atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
 	var record []byte
 	var hosted bool
 	err := s.db.Client().WithContext(ctx).Transaction(func(cli *gorm.DB) error {

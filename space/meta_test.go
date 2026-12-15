@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 )
 
 // Ported from packages/space/src/space-meta-archive.test.ts, plus an archive
@@ -67,7 +67,7 @@ func mustJSONMap(t *testing.T, s string) map[string]any {
 			m[k] = int64(f)
 		}
 		if str, ok := v.(string); ok && k == "data" {
-			m[k] = atdata.Bytes(bytes.Repeat([]byte(str), 32))
+			m[k] = lexdata.Bytes(bytes.Repeat([]byte(str), 32))
 		}
 	}
 	return m

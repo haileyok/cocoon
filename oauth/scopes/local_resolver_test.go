@@ -8,18 +8,18 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/jcalabro/atmos"
 )
 
 func localLexiconCBOR(t *testing.T, kind, id string) []byte {
 	t.Helper()
-	doc, err := atdata.UnmarshalJSON([]byte(fmt.Sprintf(`{"$type":"com.atproto.lexicon.schema","lexicon":1,"id":%q,"defs":{"main":{"type":%q,"title":"Local","key":"tid","collections":["com.example.record"],"permissions":[{"type":"permission","resource":"space","spaceType":"com.example.group","collection":["com.example.record"]}]}}}`, id, kind)))
+	doc, err := lexdata.ParseJSON([]byte(fmt.Sprintf(`{"$type":"com.atproto.lexicon.schema","lexicon":1,"id":%q,"defs":{"main":{"type":%q,"title":"Local","key":"tid","collections":["com.example.record"],"permissions":[{"type":"permission","resource":"space","spaceType":"com.example.group","collection":["com.example.record"]}]}}}`, id, kind)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := atdata.MarshalCBOR(doc)
+	raw, err := lexdata.EncodeCBOR(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestLocalLexiconResolution(t *testing.T) {
 				}})
 				r := NewIndigoResolverWithDirectory(dir)
 				r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
-				r.SetLocalLexiconReader(func(ctx context.Context, authority syntax.DID, nsid syntax.NSID) ([]byte, bool, error) {
+				r.SetLocalLexiconReader(func(ctx context.Context, authority atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
 					if authority != did || nsid != "com.example.lexicon" || ctx.Err() != nil {
 						t.Fatalf("wrong authority or NSID: %s/%s", authority, nsid)
 					}
@@ -58,7 +58,7 @@ func TestLocalLexiconResolution(t *testing.T) {
 					case "deep CBOR":
 						return append(bytes.Repeat([]byte{0x81}, 100), 0xf6), true, nil
 					case "oversized":
-						return make([]byte, atdata.MAX_CBOR_RECORD_SIZE+1), true, nil
+						return make([]byte, lexdata.MaxCBORRecordSize+1), true, nil
 					case "missing":
 						return nil, true, fmt.Errorf("local record missing")
 					case "database error":
@@ -122,7 +122,7 @@ func TestLocalLexiconRequiresDNSAuthority(t *testing.T) {
 			dns := lexiconTestDNS(t, "not-a-did")
 			r := NewIndigoResolverWithDirectory(identity.NewMockDirectory())
 			r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
-			r.SetLocalLexiconReader(func(context.Context, syntax.DID, syntax.NSID) ([]byte, bool, error) {
+			r.SetLocalLexiconReader(func(context.Context, atmos.DID, atmos.NSID) ([]byte, bool, error) {
 				t.Fatal("local hook called without a valid DNS authority")
 				return nil, true, nil
 			})

@@ -8,21 +8,22 @@ import (
 	"io"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/lexicon"
 	"github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/ipfs/go-cid"
-	"github.com/ipld/go-car"
+	"github.com/jcalabro/atmos"
 	"github.com/multiformats/go-multihash"
 )
 
 // verifyLexiconProof accepts only a signed commit and its MST inclusion proof.
 // CAR reads verify each block's hash before it enters the in-memory store; no
 // record or tree links are fetched separately, and unsigned JSON is never used.
-func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Identity, nsid syntax.NSID) (json.RawMessage, error) {
+func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Identity, nsid atmos.NSID) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -39,11 +40,11 @@ func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Ident
 	if err := checkProofCAR(proof); err != nil {
 		return nil, fmt.Errorf("CAR preflight: %w", err)
 	}
-	cr, err := car.NewCarReader(bytes.NewReader(proof))
+	cr, err := carutil.NewReader(bytes.NewReader(proof))
 	if err != nil {
 		return nil, err
 	}
-	if len(cr.Header.Roots) != 1 {
+	if len(cr.Roots) != 1 {
 		return nil, fmt.Errorf("lexicon proof must have exactly one CAR root")
 	}
 	bs := repo.NewTinyBlockstore()
@@ -68,7 +69,7 @@ func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Ident
 			return nil, err
 		}
 	}
-	block, err := bs.Get(ctx, cr.Header.Roots[0])
+	block, err := bs.Get(ctx, cr.Roots[0])
 	if err != nil {
 		return nil, fmt.Errorf("missing commit: %w", err)
 	}
@@ -105,14 +106,14 @@ func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Ident
 
 // Local actor-store reads skip network proof verification, not the size,
 // nesting, data-model, or document checks applied to remote lexicons.
-func parseLexiconRecord(record []byte, nsid syntax.NSID) (json.RawMessage, error) {
-	if len(record) > atdata.MAX_CBOR_RECORD_SIZE {
+func parseLexiconRecord(record []byte, nsid atmos.NSID) (json.RawMessage, error) {
+	if len(record) > lexdata.MaxCBORRecordSize {
 		return nil, fmt.Errorf("lexicon record exceeds size limit")
 	}
 	if err := checkProofCBOR(record); err != nil {
 		return nil, fmt.Errorf("lexicon CBOR preflight: %w", err)
 	}
-	doc, err := atdata.UnmarshalCBOR(record)
+	doc, err := lexdata.DecodeCBOR(record)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +178,7 @@ func checkProofTree(ctx context.Context, bs *repo.TinyBlockstore, root cid.Cid) 
 // consumes, not the entire Lexicon language. Indigo does not model Spaces.
 // Keep those declarations on our local parser rather than silently dropping
 // them or claiming that SchemaFile.CheckSchema validates them.
-func checkResolvedLexicon(doc map[string]any, nsid syntax.NSID) error {
+func checkResolvedLexicon(doc map[string]any, nsid atmos.NSID) error {
 	if doc["$type"] != "com.atproto.lexicon.schema" || doc["lexicon"] != int64(1) || doc["id"] != nsid.String() {
 		return fmt.Errorf("invalid lexicon document type, version, or ID")
 	}

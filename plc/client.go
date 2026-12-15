@@ -13,16 +13,16 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/httpclient"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 type Client struct {
 	h           *http.Client
 	service     string
 	pdsHostname string
-	rotationKey *atcrypto.PrivateKeyK256
+	rotationKey *atcrypto.K256PrivateKey
 }
 
 type ClientArgs struct {
@@ -38,10 +38,10 @@ func NewClient(args *ClientArgs) (*Client, error) {
 	}
 
 	if args.H == nil {
-		args.H = util.RobustHTTPClient()
+		args.H = httpclient.Robust()
 	}
 
-	rk, err := atcrypto.ParsePrivateBytesK256([]byte(args.RotationKey))
+	rk, err := atcrypto.ParsePrivateK256([]byte(args.RotationKey))
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +79,7 @@ func (c *Client) GetData(ctx context.Context, did string) (*identity.DidData, er
 // extraAka are alsoKnownAs entries published after the at:// handle (such as
 // an ident.link agent-of declaration); callers validate them with
 // ValidateExtraAlsoKnownAs.
-func (c *Client) CreateDID(sigkey *atcrypto.PrivateKeyK256, kemKey string, recovery string, handle string, extraAka ...string) (string, *Operation, error) {
+func (c *Client) CreateDID(sigkey *atcrypto.K256PrivateKey, kemKey string, recovery string, handle string, extraAka ...string) (string, *Operation, error) {
 	creds, err := c.CreateDidCredentials(sigkey, kemKey, recovery, handle)
 	if err != nil {
 		return "", nil, err
@@ -110,16 +110,10 @@ func (c *Client) CreateDID(sigkey *atcrypto.PrivateKeyK256, kemKey string, recov
 // CreateDidCredentials is the DID document an account on this PDS should
 // have. kemKey, if set, is its #atproto_kem did:key, which syncers use to
 // establish shared secrets for space repo MACs.
-func (c *Client) CreateDidCredentials(sigkey *atcrypto.PrivateKeyK256, kemKey string, recovery string, handle string) (*DidCredentials, error) {
-	pubsigkey, err := sigkey.PublicKey()
-	if err != nil {
-		return nil, err
-	}
+func (c *Client) CreateDidCredentials(sigkey *atcrypto.K256PrivateKey, kemKey string, recovery string, handle string) (*DidCredentials, error) {
+	pubsigkey := sigkey.PublicKey()
 
-	pubrotkey, err := c.rotationKey.PublicKey()
-	if err != nil {
-		return nil, err
-	}
+	pubrotkey := c.rotationKey.PublicKey()
 
 	// todo
 	rotationKeys := []string{pubrotkey.DIDKey()}
@@ -156,7 +150,7 @@ func (c *Client) CreateDidCredentials(sigkey *atcrypto.PrivateKeyK256, kemKey st
 	return &creds, nil
 }
 
-func (c *Client) SignOp(sigkey *atcrypto.PrivateKeyK256, op *Operation) error {
+func (c *Client) SignOp(sigkey *atcrypto.K256PrivateKey, op *Operation) error {
 	b, err := op.MarshalCBOR()
 	if err != nil {
 		return err
@@ -307,10 +301,7 @@ func DidFromOp(op *Operation) (string, error) {
 
 // RotationKeyDID is the did:key of this PDS's PLC rotation key.
 func (c *Client) RotationKeyDID() (string, error) {
-	pub, err := c.rotationKey.PublicKey()
-	if err != nil {
-		return "", err
-	}
+	pub := c.rotationKey.PublicKey()
 	return pub.DIDKey(), nil
 }
 

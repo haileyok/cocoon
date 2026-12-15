@@ -4,7 +4,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/ipfs/go-cid"
@@ -227,7 +227,7 @@ func (st *spaceStore) importRepo(ref space.Ref, records []space.VerifiedRecord) 
 		// Stored re-encoded, as any other write is. A record that wasn't
 		// canonical DRISL in the archive would no longer match its cid, nor
 		// the commit data.
-		b, err := atdata.MarshalCBOR(r.Record)
+		b, err := lexdata.EncodeCBOR(r.Record)
 		if err != nil || !space.CidForCBOR(b).Equals(r.Cid) {
 			return errInvalid("InvalidRepoFile", "Invalid STAR: record is not canonical DRISL at %s/%s", r.Collection, r.Rkey)
 		}
@@ -240,7 +240,7 @@ func (st *spaceStore) importRepo(ref space.Ref, records []space.VerifiedRecord) 
 			return err
 		}
 		var blobs []cid.Cid
-		for _, blob := range atdata.ExtractBlobs(r.Record) {
+		for _, blob := range lexdata.ExtractBlobs(r.Record) {
 			blobs = append(blobs, blob.Ref.CID())
 		}
 		if err := st.setRecordBlobs(recURI, blobs); err != nil {

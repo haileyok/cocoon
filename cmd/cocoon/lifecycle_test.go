@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
@@ -32,7 +32,7 @@ func TestCLILifecycle(t *testing.T) {
 	for _, mode := range []string{"sigterm", "sigint", "bind-failure"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
-			rotation, err := atcrypto.GeneratePrivateKeyK256()
+			rotation, err := atcrypto.GenerateK256()
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -5,8 +5,8 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/ipfs/go-cid"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // Ported from packages/space/tests/repo-commit.test.ts.
@@ -22,9 +22,9 @@ var testCtx = CommitCtx{
 	Rev:   "3kbcq3p7ad400",
 }
 
-func newK256(t *testing.T) *atcrypto.PrivateKeyK256 {
+func newK256(t *testing.T) *atcrypto.K256PrivateKey {
 	t.Helper()
-	k, err := atcrypto.GeneratePrivateKeyK256()
+	k, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,10 +33,7 @@ func newK256(t *testing.T) *atcrypto.PrivateKeyK256 {
 
 func didKeyOf(t *testing.T, k atcrypto.PrivateKey) string {
 	t.Helper()
-	pub, err := k.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := k.PublicKey()
 	return pub.DIDKey()
 }
 

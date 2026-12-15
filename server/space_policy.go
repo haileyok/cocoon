@@ -5,7 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/lexsyntax"
+	"github.com/jcalabro/atmos"
 )
 
 // Space policies, following the reference PDS's space-policy/policy.ts at
@@ -126,7 +127,7 @@ func buildPolicy(raw map[string]any, strict bool) (*spacePolicy, error) {
 				if !ok {
 					return nil, errInvalid("", "policy/allowedApps must be an array of URIs")
 				}
-				if _, err := syntax.ParseURI(s); err != nil {
+				if err := lexsyntax.ValidURI(s); err != nil {
 					return nil, errInvalid("", "policy/allowedApps must be an array of URIs, got: %s", s)
 				}
 				p.AllowedApps = append(p.AllowedApps, s)
@@ -170,7 +171,7 @@ func isDIDServiceRef(s string) bool {
 	if !ok || frag == "" || strings.ContainsAny(frag, "# \t\r\n") {
 		return false
 	}
-	_, err := syntax.ParseDID(did)
+	_, err := atmos.ParseDID(did)
 	return err == nil
 }
 

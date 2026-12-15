@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	carutil "github.com/ipld/go-car/util"
 )
 
@@ -26,10 +26,12 @@ func proofUnknownField(t *testing.T, raw, value []byte) []byte {
 	if len(raw) == 0 || raw[0] < 0xa0 || raw[0] >= 0xb7 {
 		t.Fatal("expected small definite-length map")
 	}
-	out := append([]byte(nil), raw...)
-	out[0]++
-	out = append(out, 0x61, 'z')
-	return append(out, value...)
+	// DAG-CBOR sorts keys by length first, so a one-letter key goes before
+	// a lexicon document's longer keys. (MST nodes have one-letter keys too;
+	// the tests using those expect a preflight rejection first.)
+	out := []byte{raw[0] + 1, 0x61, 'z'}
+	out = append(out, value...)
+	return append(out, raw[1:]...)
 }
 
 func TestLexiconProofCBORBounds(t *testing.T) {
@@ -96,7 +98,7 @@ func TestLexiconProofCBORNestingBoundary(t *testing.T) {
 				}
 				return raw
 			})
-			if len(proof) > atdata.MAX_CBOR_RECORD_SIZE {
+			if len(proof) > lexdata.MaxCBORRecordSize {
 				t.Fatal("fixture must fit below the existing record size limit")
 			}
 			ident := proofIdentity(pub)

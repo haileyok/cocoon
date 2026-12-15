@@ -9,9 +9,9 @@ import (
 
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/repo"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 )
 
 // TestReproRelayDeleteFuzz drives single-record deletes across a variety of
@@ -39,7 +39,7 @@ func TestReproRelayDeleteFuzz(t *testing.T) {
 
 			// spread records across collections with TID rkeys; varying the
 			// collection prefix varies MST heights and tree shapes
-			clk := syntax.NewTIDClock(0)
+			clk := atmos.NewTIDClock(0)
 			type keyRef struct {
 				collection string
 				rkey       string

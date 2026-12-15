@@ -6,13 +6,13 @@ import (
 	"os"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/jcalabro/atmos"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -35,7 +35,7 @@ func putLocalLexicon(t *testing.T, s *Server, acct *testAccount, nsid, title str
 		"defs": map[string]any{"main": map[string]any{"type": "permission-set", "title": title, "permissions": []any{}}},
 	}
 	mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "com.atproto.lexicon.schema", Rkey: strPtr(nsid), Record: &record})
-	raw, err := atdata.MarshalCBOR(record)
+	raw, err := lexdata.EncodeCBOR(record)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,14 +51,14 @@ func TestReadLocalLexiconCommittedAccounts(t *testing.T) {
 		wants[acct.Did] = putLocalLexicon(t, s, acct, "com.example.lexicon", acct.Handle)
 	}
 	for _, acct := range []*testAccount{alice, bob} {
-		got, hosted, err := s.readLocalLexicon(t.Context(), syntax.DID(acct.Did), "com.example.lexicon")
+		got, hosted, err := s.readLocalLexicon(t.Context(), atmos.DID(acct.Did), "com.example.lexicon")
 		if err != nil || !hosted || !bytes.Equal(wants[acct.Did], got) {
 			t.Fatalf("%s: hosted=%v err=%v record=%s", acct.Handle, hosted, err, got)
 		}
 	}
 	// Bob must not get Alice's declaration at a different rkey.
 	putLocalLexicon(t, s, alice, "com.example.alice", "Alice only")
-	if raw, hosted, err := s.readLocalLexicon(t.Context(), syntax.DID(bob.Did), "com.example.alice"); err == nil || !hosted || raw != nil {
+	if raw, hosted, err := s.readLocalLexicon(t.Context(), atmos.DID(bob.Did), "com.example.alice"); err == nil || !hosted || raw != nil {
 		t.Fatalf("cross-account lookup: hosted=%v err=%v record=%s", hosted, err, raw)
 	}
 	if raw, hosted, err := s.readLocalLexicon(t.Context(), "did:plc:abcdefghijklmnopqrstuvwx", "com.example.lexicon"); err != nil || hosted || raw != nil {
@@ -72,7 +72,7 @@ func TestReadLocalLexiconFailsClosed(t *testing.T) {
 			s, acct := localLexiconTestServer(t)
 			putLocalLexicon(t, s, acct, "com.example.lexicon", "Original")
 			ctx := t.Context()
-			nsid := syntax.NSID("com.example.lexicon")
+			nsid := atmos.NSID("com.example.lexicon")
 			var record models.Record
 			if err := s.db.Client().Where("did = ? AND nsid = ? AND rkey = ?", acct.Did, "com.atproto.lexicon.schema", nsid).First(&record).Error; err != nil {
 				t.Fatal(err)
@@ -109,7 +109,7 @@ func TestReadLocalLexiconFailsClosed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			raw, hosted, err := s.readLocalLexicon(ctx, syntax.DID(acct.Did), nsid)
+			raw, hosted, err := s.readLocalLexicon(ctx, atmos.DID(acct.Did), nsid)
 			if err == nil || raw != nil {
 				t.Fatalf("%s: hosted=%v err=%v record=%x", mode, hosted, err, raw)
 			}
@@ -200,7 +200,7 @@ func TestReadLocalLexiconPostgresConcurrentCommit(t *testing.T) {
 	local := &Server{db: db.NewDB(pg)}
 	assertReadable := func(stage string) {
 		t.Helper()
-		got, hosted, err := local.readLocalLexicon(t.Context(), syntax.DID(acct.Did), "com.example.lexicon")
+		got, hosted, err := local.readLocalLexicon(t.Context(), atmos.DID(acct.Did), "com.example.lexicon")
 		if err != nil || !hosted || !bytes.Equal(got, want) {
 			t.Errorf("%s: unchanged lexicon unavailable: hosted=%v err=%v record=%x", stage, hosted, err, got)
 		}

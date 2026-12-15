@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/jcalabro/atmos"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -291,7 +291,7 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 			defer plc.Close()
 			r := NewIndigoResolverWithPLCURL(plc.URL)
 			r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
-			r.SetLocalLexiconReader(func(_ context.Context, authority syntax.DID, nsid syntax.NSID) ([]byte, bool, error) {
+			r.SetLocalLexiconReader(func(_ context.Context, authority atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
 				if authority.String() != did || nsid != "com.example.lexicon" {
 					t.Fatalf("wrong local lookup before remote fallback: %s/%s", authority, nsid)
 				}
@@ -385,7 +385,7 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 					t.Fatalf("want deadline, got %v", err)
 				}
 			case "API error", "non-JSON error":
-				var apiErr *atclient.APIError
+				var apiErr *APIError
 				if !errors.As(err, &apiErr) {
 					t.Fatalf("want API error, got %v", err)
 				}

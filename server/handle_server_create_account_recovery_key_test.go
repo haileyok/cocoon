@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // plcClientOwnsRotationKey reports whether a did:key equals the PDS rotation
@@ -14,7 +14,7 @@ func (s *Server) plcClientOwnsRotationKey(t *testing.T, didKey string) bool {
 	t.Helper()
 	// CreateDidCredentials returns the client's own rotation key as the only
 	// entry when no recovery key is supplied.
-	k, err := atcrypto.GeneratePrivateKeyK256()
+	k, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatalf("generate signing key: %v", err)
 	}
@@ -53,14 +53,11 @@ func createAccountWithRecoveryKey(t *testing.T, s *Server, body map[string]any) 
 // operation's rotationKeys, before the PDS's own rotation key, so the key
 // holder outranks the PDS for identity recovery.
 func TestCreateAccountRecoveryKey(t *testing.T) {
-	recovery, err := atcrypto.GeneratePrivateKeyK256()
+	recovery, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatalf("generate recovery key: %v", err)
 	}
-	recoveryPub, err := recovery.PublicKey()
-	if err != nil {
-		t.Fatalf("derive recovery public key: %v", err)
-	}
+	recoveryPub := recovery.PublicKey()
 	recoveryDidKey := recoveryPub.DIDKey()
 
 	t.Run("recovery key first in genesis rotationKeys", func(t *testing.T) {

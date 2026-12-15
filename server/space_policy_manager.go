@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
+	"github.com/jcalabro/atmos"
 )
 
 // Space policy management and authorization, following the reference PDS's
@@ -408,7 +408,7 @@ func parsePolicyState(p *spacePolicy, entries []space.PolicyStateEntry) ([]membe
 	for _, e := range entries {
 		rkey, ok := strings.CutPrefix(e.Key, memberKeyPrefix)
 		did := recordKeyToDid(rkey)
-		if _, err := syntax.ParseDID(did); !ok || err != nil || !p.isMember() {
+		if _, err := atmos.ParseDID(did); !ok || err != nil || !p.isMember() {
 			return nil, errInvalid("InvalidSpaceMeta", "Unrecognized policy state: %s", e.Key)
 		}
 		if t, ok := e.Value["$type"]; ok && t != collMember {

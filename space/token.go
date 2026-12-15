@@ -10,8 +10,8 @@ import (
 	"math"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // TokenType is one of the three space JWT kinds.
@@ -128,9 +128,9 @@ type CreateTokenOpts struct {
 // JWTAlg is the JWT alg for a key: ES256 for P-256, ES256K for secp256k1.
 func JWTAlg(key any) (string, error) {
 	switch key.(type) {
-	case *atcrypto.PrivateKeyP256, atcrypto.PrivateKeyP256, *atcrypto.PublicKeyP256:
+	case *atcrypto.P256PrivateKey, atcrypto.P256PrivateKey, *atcrypto.P256PublicKey:
 		return "ES256", nil
-	case *atcrypto.PrivateKeyK256, atcrypto.PrivateKeyK256, *atcrypto.PublicKeyK256:
+	case *atcrypto.K256PrivateKey, atcrypto.K256PrivateKey, *atcrypto.K256PublicKey:
 		return "ES256K", nil
 	}
 	return "", fmt.Errorf("unsupported key type %T", key)
@@ -309,7 +309,7 @@ func ParseSpaceToken(typ TokenType, jwt string) (*ParsedToken, error) {
 		if p.Cnf == nil {
 			return nil, tokErr("BadJwtCnf", `missing token "cnf.kid"`)
 		}
-		if _, err := syntax.ParseDID(p.Cnf.Kid); err != nil {
+		if _, err := atmos.ParseDID(p.Cnf.Kid); err != nil {
 			return nil, tokErr("BadJwtCnf", `missing token "cnf.kid"`)
 		}
 	}

@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // These tests pin cocoon to the REFERENCE PDS behavior for PLC operations
@@ -102,7 +102,7 @@ func newPlcTestServer(t *testing.T) *plcTestServer {
 // bust the DID doc cache and emit identity events.
 func (s *Server) attachPlcClient(t *testing.T, p *plcTestServer) *plc.Client {
 	t.Helper()
-	rk, err := atcrypto.GeneratePrivateKeyK256()
+	rk, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatalf("generate rotation key: %v", err)
 	}
@@ -146,15 +146,15 @@ func mustRepoActor(t *testing.T, s *Server, did string) *models.RepoActor {
 // requiredCreds builds the credentials the submit handler derives itself.
 func (s *Server) requiredCreds(t *testing.T, acct *testAccount) *plc.DidCredentials {
 	t.Helper()
-	k, err := atcrypto.ParsePrivateBytesK256(acct.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatalf("parse signing key: %v", err)
 	}
-	kem, err := atcrypto.ParsePrivateBytesP256(acct.KemKey)
+	kem, err := atcrypto.ParsePrivateP256(acct.KemKey)
 	if err != nil {
 		t.Fatalf("parse kem key: %v", err)
 	}
-	kemPub, _ := kem.PublicKey()
+	kemPub := kem.PublicKey()
 	required, err := s.plcClient.CreateDidCredentials(k, kemPub.DIDKey(), "", acct.Handle)
 	if err != nil {
 		t.Fatalf("create did credentials: %v", err)

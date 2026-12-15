@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
@@ -30,7 +30,7 @@ func (s *Server) getAtprotoProxyEndpointFromRequest(e echo.Context) (string, str
 	if len(svcPts) != 2 || svcPts[1] == "" || strings.Contains(svc, " ") {
 		return "", "", "", fmt.Errorf("invalid service header")
 	}
-	if _, err := syntax.ParseDID(svcPts[0]); err != nil {
+	if _, err := atmos.ParseDID(svcPts[0]); err != nil {
 		return "", "", "", fmt.Errorf("invalid service header: %w", err)
 	}
 

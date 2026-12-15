@@ -16,15 +16,16 @@ import (
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/gttp"
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	atproto_identity "github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -87,7 +88,7 @@ func didDocHandle(doc *identity.DidDoc) string {
 		if !ok || raw == "" {
 			continue
 		}
-		parsed, err := syntax.ParseHandle(raw)
+		parsed, err := atmos.ParseHandle(raw)
 		if err != nil {
 			continue
 		}
@@ -119,7 +120,7 @@ func validPDSEndpointURL(raw string) bool {
 	if net.ParseIP(host) != nil || strings.EqualFold(host, "localhost") {
 		return true
 	}
-	_, err = syntax.ParseHandle(host)
+	_, err = atmos.ParseHandle(host)
 	return err == nil
 }
 
@@ -132,6 +133,7 @@ func validAtprotoDidDoc(doc *identity.DidDoc, did, wantHandle string) bool {
 		return false
 	}
 
+	// indigo identity structs take an indigo DID until the identity step.
 	parsedDID, err := syntax.ParseDID(did)
 	if err != nil {
 		return false
@@ -311,7 +313,7 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 				Prev:                &lastCid,
 			}
 
-			k, err := atcrypto.ParsePrivateBytesK256(repo.SigningKey)
+			k, err := atcrypto.ParsePrivateK256(repo.SigningKey)
 			if err != nil {
 				logger.Error("error parsing signing key", "error", err)
 				return helpers.ServerError(e, nil)
@@ -414,7 +416,7 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 				Did:    repo.Repo.Did,
 				Handle: to.StringPtr(req.Handle),
 				Seq:    time.Now().UnixMicro(), // TODO: no
-				Time:   time.Now().Format(util.ISO8601),
+				Time:   time.Now().Format(httpclient.ISO8601),
 			},
 		})
 	}

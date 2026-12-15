@@ -16,9 +16,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/provider"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4/middleware"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/prometheus/client_golang/prometheus"
@@ -300,7 +300,7 @@ func newServerFromArgs(t *testing.T, version string) *Server {
 	}
 	t.Chdir(dir)
 
-	rotationKey, err := atcrypto.GeneratePrivateKeyK256()
+	rotationKey, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -10,13 +10,13 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/plc"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -297,14 +297,11 @@ func (s *Server) publishAccountKemKey(ctx context.Context, repo *models.Repo) (s
 	if err != nil {
 		return "", err
 	}
-	signingKey, err := atcrypto.ParsePrivateBytesK256(repo.SigningKey)
+	signingKey, err := atcrypto.ParsePrivateK256(repo.SigningKey)
 	if err != nil {
 		return "", err
 	}
-	signingPub, err := signingKey.PublicKey()
-	if err != nil {
-		return "", err
-	}
+	signingPub := signingKey.PublicKey()
 
 	if strings.HasPrefix(repo.Did, "did:plc:") {
 		reason, err := s.publishPlcKemKey(ctx, repo.Did, kemDidKey, signingPub.DIDKey())
@@ -330,7 +327,7 @@ func (s *Server) publishAccountKemKey(ctx context.Context, repo *models.Repo) (s
 		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
 			Did:  repo.Did,
 			Seq:  time.Now().UnixMicro(), // TODO: no
-			Time: time.Now().Format(util.ISO8601),
+			Time: time.Now().Format(httpclient.ISO8601),
 		},
 	})
 	return "", nil
@@ -378,7 +375,7 @@ func (s *Server) publishPlcKemKey(ctx context.Context, did, kemDidKey, signingDi
 		Prev:                &lastCid,
 	}
 	// SignOp signs with the PDS rotation key; its key argument is unused.
-	if err := s.plcClient.SignOp((*atcrypto.PrivateKeyK256)(nil), &op); err != nil {
+	if err := s.plcClient.SignOp((*atcrypto.K256PrivateKey)(nil), &op); err != nil {
 		return "", err
 	}
 	return "", s.plcClient.SendOperation(ctx, did, &op)

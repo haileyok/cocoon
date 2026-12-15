@@ -6,11 +6,9 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/carstore"
 	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/ipfs/go-cid"
-	cbor "github.com/ipfs/go-ipld-cbor"
-	"github.com/ipld/go-car"
 )
 
 // buildSyncCar serializes a single-block CAR containing the signed commit at
@@ -20,14 +18,11 @@ func (s *Server) buildSyncCar(ctx context.Context, did string, root cid.Cid) ([]
 	bs := s.getBlockstore(did)
 
 	buf := new(bytes.Buffer)
-	hb, err := cbor.DumpObject(&car.CarHeader{
-		Roots:   []cid.Cid{root},
-		Version: 1,
-	})
+	hb, err := carutil.Header(root)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := carstore.LdWrite(buf, hb); err != nil {
+	if _, err := buf.Write(hb); err != nil {
 		return nil, err
 	}
 
@@ -35,7 +30,7 @@ func (s *Server) buildSyncCar(ctx context.Context, did string, root cid.Cid) ([]
 	if err != nil {
 		return nil, err
 	}
-	if _, err := carstore.LdWrite(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
+	if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
 		return nil, err
 	}
 

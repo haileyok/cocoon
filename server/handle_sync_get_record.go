@@ -3,12 +3,9 @@ package server
 import (
 	"bytes"
 
-	"github.com/bluesky-social/indigo/carstore"
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
-	cbor "github.com/ipfs/go-ipld-cbor"
-	"github.com/ipld/go-car"
 	"github.com/labstack/echo/v4"
 )
 
@@ -33,18 +30,19 @@ func (s *Server) handleSyncGetRecord(e echo.Context) error {
 
 	buf := new(bytes.Buffer)
 
-	hb, err := cbor.DumpObject(&car.CarHeader{
-		Roots:   []cid.Cid{root},
-		Version: 1,
-	})
+	hb, err := carutil.Header(root)
+	if err != nil {
+		logger.Error("error encoding car header", "error", err)
+		return helpers.ServerError(e, nil)
+	}
 
-	if _, err := carstore.LdWrite(buf, hb); err != nil {
+	if _, err := buf.Write(hb); err != nil {
 		logger.Error("error writing to car", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 
 	for _, blk := range blocks {
-		if _, err := carstore.LdWrite(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
+		if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
 			logger.Error("error writing to car", "error", err)
 			return helpers.ServerError(e, nil)
 		}

@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
@@ -65,9 +65,9 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 
 	req.Identifier = strings.ToLower(req.Identifier)
 	var idtype string
-	if _, err := syntax.ParseDID(req.Identifier); err == nil {
+	if _, err := atmos.ParseDID(req.Identifier); err == nil {
 		idtype = "did"
-	} else if _, err := syntax.ParseHandle(req.Identifier); err == nil {
+	} else if _, err := atmos.ParseHandle(req.Identifier); err == nil {
 		idtype = "handle"
 	} else {
 		idtype = "email"

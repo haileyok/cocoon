@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
 	"github.com/ipfs/go-cid"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -21,7 +21,7 @@ import (
 const spaceMaxWrites = 200
 
 func (s *Server) accountSigner(repo models.Repo) (atcrypto.PrivateKey, error) {
-	return atcrypto.ParsePrivateBytesK256(repo.SigningKey)
+	return atcrypto.ParsePrivateK256(repo.SigningKey)
 }
 
 // prepareSpaceWrite builds a create or update: it checks $type against the
@@ -34,7 +34,7 @@ func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey strin
 	if len(raw) == 0 || string(raw) == "null" {
 		return w, errInvalid("", "Input must have the property \"record\"")
 	}
-	rec, err := atdata.UnmarshalJSON(raw)
+	rec, err := lexdata.ParseJSON(raw)
 	if err != nil {
 		return w, errInvalid("InvalidRequest", "Invalid record: %v", err)
 	}
@@ -69,7 +69,7 @@ func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey strin
 		return w, errInvalid("InvalidRequest", "Record too large: %d bytes, max %d", len(sr.Bytes), space.MaxRecordSize)
 	}
 	w.Record = &sr
-	for _, b := range atdata.ExtractBlobs(rec) {
+	for _, b := range lexdata.ExtractBlobs(rec) {
 		w.Blobs = append(w.Blobs, b.Ref.CID())
 	}
 	w.Uri = ref.RecordURI(did, collection, w.Rkey)
@@ -447,7 +447,7 @@ func (s *Server) spaceReadAuth(e echo.Context) (*spaceReadParams, error) {
 }
 
 func decodeSpaceValue(b []byte) (map[string]any, error) {
-	return atdata.UnmarshalCBOR(b)
+	return lexdata.DecodeCBOR(b)
 }
 
 func (s *Server) handleSpaceGetRecord(e echo.Context) error {
@@ -523,7 +523,10 @@ func (s *Server) handleSpaceListRecords(e echo.Context) error {
 			if !excludeValues {
 				v, err := decodeSpaceValue(r.Value)
 				if err != nil {
-					return nil, err
+					// Stored by an older version and refused by the current
+					// reader: leave the record out instead of failing the page.
+					s.logger.Warn("skipping unreadable space record", "uri", r.Uri, "error", err)
+					continue
 				}
 				out["value"] = v
 			}
@@ -593,9 +596,12 @@ func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 			if !excludeValues && op.Value != nil {
 				v, err := decodeSpaceValue(op.Value)
 				if err != nil {
-					return nil, err
+					// Keep the op so the rev sequence stays whole; only its
+					// unreadable value (from an older version) is left out.
+					s.logger.Warn("omitting unreadable space oplog value", "space", p.ref.String(), "rev", op.Rev, "error", err)
+				} else {
+					m["value"] = v
 				}
-				m["value"] = v
 			}
 			out = append(out, m)
 		}

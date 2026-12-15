@@ -21,13 +21,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/space"
 	"github.com/ipfs/go-cid"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -161,8 +161,8 @@ type actor struct {
 	name   string
 	did    string
 	pds    *spacePDS
-	key    *atcrypto.PrivateKeyK256
-	kem    *atcrypto.PrivateKeyP256
+	key    *atcrypto.K256PrivateKey
+	kem    *atcrypto.P256PrivateKey
 	access string
 	// oauth, when set, makes the actor's requests over a DPoP OAuth session.
 	oauth *dpopSession
@@ -173,7 +173,7 @@ func (a *actor) auth() map[string]string {
 }
 
 func didDocFor(did string, key atcrypto.PrivateKey, endpoint string) *identity.DidDoc {
-	pub, _ := key.PublicKey()
+	pub := key.PublicKey()
 	doc := &identity.DidDoc{
 		Context: []string{"https://www.w3.org/ns/did/v1"},
 		Id:      did,
@@ -188,8 +188,8 @@ func didDocFor(did string, key atcrypto.PrivateKey, endpoint string) *identity.D
 }
 
 // withKemKey publishes an #atproto_kem key in a DID document.
-func withKemKey(doc *identity.DidDoc, kem *atcrypto.PrivateKeyP256) *identity.DidDoc {
-	pub, _ := kem.PublicKey()
+func withKemKey(doc *identity.DidDoc, kem *atcrypto.P256PrivateKey) *identity.DidDoc {
+	pub := kem.PublicKey()
 	doc.VerificationMethods = append(doc.VerificationMethods, identity.DidDocVerificationMethod{
 		Id: doc.Id + "#atproto_kem", Type: "Multikey", Controller: doc.Id, PublicKeyMultibase: pub.Multibase(),
 	})
@@ -200,11 +200,11 @@ func (p *spacePDS) createActor(name string) *actor {
 	t := p.net.t
 	t.Helper()
 	acct := p.s.createTestAccount(t, name+".test")
-	key, err := atcrypto.ParsePrivateBytesK256(acct.SigningKey)
+	key, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	kem, err := atcrypto.ParsePrivateBytesP256(acct.KemKey)
+	kem, err := atcrypto.ParsePrivateP256(acct.KemKey)
 	if err != nil {
 		t.Fatal(err)
 	}

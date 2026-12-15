@@ -6,15 +6,16 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
 	cbg "github.com/whyrusleeping/cbor-gen"
 )
 
-// checkProofCAR runs before car.NewCarReader/Next: neither their header CBOR
-// decoder nor CidFromReader bounds allocations by the available input bytes.
-// Inspect slices without allocating from any wire-supplied length.
+// checkProofCAR runs before the CAR reader. It was written for go-car, whose
+// header decoder and CidFromReader did not bound allocations by the input;
+// atmos does, and the check stays as a cheap bound that allocates nothing
+// from wire-supplied lengths.
 func checkProofCAR(proof []byte) error {
 	for section := 0; len(proof) > 0; section++ {
 		size, n := binary.Uvarint(proof)
@@ -61,7 +62,7 @@ func checkProofCAR(proof []byte) error {
 func checkProofCBOR(data []byte) error {
 	r := bytes.NewReader(data)
 	cr := cbg.NewCborReader(r)
-	var remaining [atdata.MAX_CBOR_NESTED_LEVELS + 1]uint64
+	var remaining [lexdata.MaxCBORNestedLevels + 1]uint64
 	remaining[0] = 1
 	depth := 0
 	for depth >= 0 {
@@ -92,7 +93,7 @@ func checkProofCBOR(data []byte) error {
 			}
 			continue
 		case cbg.MajArray, cbg.MajMap:
-			if size > atdata.MAX_CBOR_CONTAINER_LEN {
+			if size > lexdata.MaxCBORContainerLen {
 				return fmt.Errorf("CBOR container exceeds entry limit")
 			}
 			children = size
@@ -104,8 +105,8 @@ func checkProofCBOR(data []byte) error {
 		default:
 			return fmt.Errorf("unsupported CBOR major type")
 		}
-		if depth == atdata.MAX_CBOR_NESTED_LEVELS {
-			return fmt.Errorf("CBOR nesting exceeds %d levels", atdata.MAX_CBOR_NESTED_LEVELS)
+		if depth == lexdata.MaxCBORNestedLevels {
+			return fmt.Errorf("CBOR nesting exceeds %d levels", lexdata.MaxCBORNestedLevels)
 		}
 		// Every child requires at least one byte. Check before an allocating
 		// decoder can turn an impossible container length into a large slice.

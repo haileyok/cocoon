@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 func TestCreateAccountStaging(t *testing.T) {
@@ -20,14 +20,11 @@ func TestCreateAccountStaging(t *testing.T) {
 			s := newTestServer(t)
 			s.attachPlcClient(t, newPlcTestServer(t))
 
-			k, err := atcrypto.GeneratePrivateKeyK256()
+			k, err := atcrypto.GenerateK256()
 			if err != nil {
 				t.Fatalf("generate key: %v", err)
 			}
-			pub, err := k.PublicKey()
-			if err != nil {
-				t.Fatalf("derive public key: %v", err)
-			}
+			pub := k.PublicKey()
 
 			did := "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
 			const handle = "alice.pds.test"

@@ -6,11 +6,11 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -104,7 +104,7 @@ func (s *Server) handleSignPlcOperation(e echo.Context) error {
 		op.Services = *req.Services
 	}
 
-	k, err := atcrypto.ParsePrivateBytesK256(repo.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(repo.SigningKey)
 	if err != nil {
 		logger.Error("error parsing signing key", "error", err)
 		return helpers.ServerError(e, nil)

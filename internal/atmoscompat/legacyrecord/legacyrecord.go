@@ -1,4 +1,9 @@
-package server
+// Package legacyrecord is cocoon's record reader before Step 3 of the atmos
+// migration, kept as the baseline for differential tests and the inspector.
+// It decodes stored and imported record CBOR the way cocoon
+// serves it: indigo atdata first, then a lenient go-ipld-cbor fallback for
+// records earlier PDS versions wrote (for example with floats).
+package legacyrecord
 
 import (
 	"encoding/base64"
@@ -11,11 +16,11 @@ import (
 	cbor "github.com/ipfs/go-ipld-cbor"
 )
 
-// unmarshalRecordCBOR decodes an already-stored or imported DAG-CBOR record.
+// Unmarshal decodes an already-stored or imported DAG-CBOR record.
 // New writes still reject floats via atdata.UnmarshalJSON per the AT Protocol
 // data model, while existing repositories in the wild can carry finite IEEE 754
 // floats written by earlier PDS versions.
-func unmarshalRecordCBOR(b []byte) (map[string]any, error) {
+func Unmarshal(b []byte) (map[string]any, error) {
 	if out, err := atdata.UnmarshalCBOR(b); err == nil {
 		return out, nil
 	}

@@ -14,13 +14,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/go-playground/validator"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/sqlite"
@@ -117,19 +117,19 @@ func newTestServer(t *testing.T) *Server {
 func newTestValidator() *CustomValidator {
 	vdtor := validator.New()
 	vdtor.RegisterValidation("atproto-handle", func(fl validator.FieldLevel) bool {
-		_, err := syntax.ParseHandle(fl.Field().String())
+		_, err := atmos.ParseHandle(fl.Field().String())
 		return err == nil
 	})
 	vdtor.RegisterValidation("atproto-did", func(fl validator.FieldLevel) bool {
-		_, err := syntax.ParseDID(fl.Field().String())
+		_, err := atmos.ParseDID(fl.Field().String())
 		return err == nil
 	})
 	vdtor.RegisterValidation("atproto-rkey", func(fl validator.FieldLevel) bool {
-		_, err := syntax.ParseRecordKey(fl.Field().String())
+		_, err := atmos.ParseRecordKey(fl.Field().String())
 		return err == nil
 	})
 	vdtor.RegisterValidation("atproto-nsid", func(fl validator.FieldLevel) bool {
-		_, err := syntax.ParseNSID(fl.Field().String())
+		_, err := atmos.ParseNSID(fl.Field().String())
 		return err == nil
 	})
 	return &CustomValidator{validator: vdtor}
@@ -171,18 +171,18 @@ func (s *Server) createTestAccount(t *testing.T, handle string) *testAccount {
 	t.Helper()
 	ctx := context.Background()
 
-	k, err := atcrypto.GeneratePrivateKeyK256()
+	k, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatalf("generate k256 key: %v", err)
 	}
 
-	kem, err := atcrypto.GeneratePrivateKeyP256()
+	kem, err := atcrypto.GenerateP256()
 	if err != nil {
 		t.Fatalf("generate p256 key: %v", err)
 	}
 
 	did := "did:plc:" + strings.ToLower(helpers.RandomVarchar(24))
-	if _, err := syntax.ParseDID(did); err != nil {
+	if _, err := atmos.ParseDID(did); err != nil {
 		t.Fatalf("generated did did not parse: %v", err)
 	}
 

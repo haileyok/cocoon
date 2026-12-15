@@ -4,9 +4,10 @@ import (
 	"strconv"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
 
@@ -74,7 +75,7 @@ func (s *Server) handleListRecords(e echo.Context) error {
 	}
 
 	did := req.Repo
-	if _, err := syntax.ParseDID(did); err != nil {
+	if _, err := atmos.ParseDID(did); err != nil {
 		actor, err := s.getActorByHandle(ctx, req.Repo)
 		if err != nil {
 			return helpers.InputError(e, to.StringPtr("RepoNotFound"))
@@ -97,9 +98,13 @@ func (s *Server) handleListRecords(e echo.Context) error {
 
 	items := []ComAtprotoRepoListRecordsRecordItem{}
 	for _, r := range records {
-		val, err := unmarshalRecordCBOR(r.Value)
+		val, err := lexdata.DecodeStoredRecord(r.Value)
 		if err != nil {
-			return err
+			// Written by an older version and refused by the current reader
+			// (see storedBlobCids). Leave it out rather than fail the page;
+			// the cursor still advances past it.
+			logger.Warn("skipping unreadable stored record", "did", r.Did, "collection", r.Nsid, "rkey", r.Rkey, "error", err)
+			continue
 		}
 
 		items = append(items, ComAtprotoRepoListRecordsRecordItem{

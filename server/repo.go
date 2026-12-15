@@ -7,20 +7,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/carstore"
 	"github.com/bluesky-social/indigo/events"
 	lexutil "github.com/bluesky-social/indigo/lex/util"
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/recording_blockstore"
@@ -28,8 +28,8 @@ import (
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	blockstore "github.com/ipfs/go-ipfs-blockstore"
-	cbor "github.com/ipfs/go-ipld-cbor"
-	"github.com/ipld/go-car"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/multiformats/go-multihash"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -44,14 +44,14 @@ type cachedRepo struct {
 type RepoMan struct {
 	db    *db.DB
 	s     *Server
-	clock *syntax.TIDClock
+	clock *atmos.TIDClock
 
 	cacheMu sync.Mutex
 	cache   map[string]*cachedRepo
 }
 
 func NewRepoMan(s *Server) *RepoMan {
-	clock := syntax.NewTIDClock(0)
+	clock := atmos.NewTIDClock(0)
 
 	return &RepoMan{
 		s:     s,
@@ -127,7 +127,7 @@ type FirehoseOp struct {
 }
 
 func (mm *MarshalableMap) MarshalCBOR(w io.Writer) error {
-	data, err := atdata.MarshalCBOR(*mm)
+	data, err := lexdata.EncodeCBOR(*mm)
 	if err != nil {
 		return err
 	}
@@ -190,6 +190,34 @@ func readRepoCommit(ctx context.Context, bs blockstore.Blockstore, root cid.Cid)
 	return &commit, nil
 }
 
+// signCommit is indigo's Commit.Sign with an atmos key: it signs the
+// commit's unsigned CBOR and sets Sig.
+func signCommit(c *atp.Commit, key atcrypto.PrivateKey) error {
+	unsigned, err := c.UnsignedBytes()
+	if err != nil {
+		return err
+	}
+	sig, err := key.HashAndSign(unsigned)
+	if err != nil {
+		return err
+	}
+	c.Sig = sig
+	return nil
+}
+
+// verifyCommitSignature is indigo's Commit.VerifySignature with an atmos key
+// (strict, low-S only).
+func verifyCommitSignature(c *atp.Commit, pub atcrypto.PublicKey) error {
+	if c.Sig == nil {
+		return fmt.Errorf("commit is not signed")
+	}
+	unsigned, err := c.UnsignedBytes()
+	if err != nil {
+		return err
+	}
+	return pub.HashAndVerify(unsigned, c.Sig)
+}
+
 func commitRepo(ctx context.Context, bs blockstore.Blockstore, r *atp.Repo, signingKey []byte) (cid.Cid, string, error) {
 	if _, err := r.MST.WriteDiffBlocks(ctx, bs); err != nil {
 		return cid.Undef, "", fmt.Errorf("writing MST blocks: %w", err)
@@ -200,11 +228,11 @@ func commitRepo(ctx context.Context, bs blockstore.Blockstore, r *atp.Repo, sign
 		return cid.Undef, "", fmt.Errorf("creating commit: %w", err)
 	}
 
-	privkey, err := atcrypto.ParsePrivateBytesK256(signingKey)
+	privkey, err := atcrypto.ParsePrivateK256(signingKey)
 	if err != nil {
 		return cid.Undef, "", fmt.Errorf("parsing signing key: %w", err)
 	}
-	if err := commit.Sign(privkey); err != nil {
+	if err := signCommit(commit, privkey); err != nil {
 		return cid.Undef, "", fmt.Errorf("signing commit: %w", err)
 	}
 
@@ -450,7 +478,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
 
 			// validate the record key is actually valid
-			_, err := syntax.ParseRecordKey(*op.Rkey)
+			_, err := atmos.ParseRecordKey(*op.Rkey)
 			if err != nil {
 				return cid.Undef, err
 			}
@@ -462,7 +490,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				if err != nil {
 					return cid.Undef, err
 				}
-				out, err := atdata.UnmarshalJSON(b)
+				out, err := lexdata.ParseJSON(b)
 				if err != nil {
 					return cid.Undef, err
 				}
@@ -484,7 +512,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				}
 				ops = append(ops, atpOp)
 
-				d, err := atdata.MarshalCBOR(mm)
+				d, err := lexdata.EncodeCBOR(mm)
 				if err != nil {
 					return cid.Undef, err
 				}
@@ -536,7 +564,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				if err != nil {
 					return cid.Undef, err
 				}
-				out, err := atdata.UnmarshalJSON(b)
+				out, err := lexdata.ParseJSON(b)
 				if err != nil {
 					return cid.Undef, err
 				}
@@ -553,7 +581,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				}
 				ops = append(ops, atpOp)
 
-				d, err := atdata.MarshalCBOR(mm)
+				d, err := lexdata.EncodeCBOR(mm)
 				if err != nil {
 					return cid.Undef, err
 				}
@@ -605,11 +633,11 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	buf := new(bytes.Buffer)
 
 	// first write the car header to the buffer
-	hb, err := cbor.DumpObject(&car.CarHeader{
-		Roots:   []cid.Cid{newroot},
-		Version: 1,
-	})
-	if _, err := carstore.LdWrite(buf, hb); err != nil {
+	hb, err := carutil.Header(newroot)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := buf.Write(hb); err != nil {
 		return nil, err
 	}
 
@@ -645,7 +673,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			if err != nil {
 				return nil, err
 			}
-			if _, err := carstore.LdWrite(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
+			if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
 				return nil, err
 			}
 		} else if op.IsDelete() {
@@ -661,7 +689,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			if err != nil {
 				return nil, err
 			}
-			if _, err := carstore.LdWrite(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
+			if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
 				return nil, err
 			}
 		}
@@ -669,7 +697,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 
 	// write the writelog to the buffer
 	for _, blk := range bs.GetWriteLog() {
-		if _, err := carstore.LdWrite(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
+		if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
 			return nil, err
 		}
 	}
@@ -839,13 +867,13 @@ func getBlobCidsFromCbor(cbor []byte) ([]cid.Cid, error) {
 		return nil, nil
 	}
 
-	decoded, err := unmarshalRecordCBOR(cbor)
+	decoded, err := lexdata.DecodeStoredRecord(cbor)
 	if err != nil {
 		return nil, fmt.Errorf("error unmarshaling cbor: %w", err)
 	}
 
 	seen := make(map[cid.Cid]bool)
-	for _, blob := range atdata.ExtractBlobs(decoded) {
+	for _, blob := range lexdata.ExtractBlobs(decoded) {
 		c := cid.Cid(blob.Ref)
 		if !seen[c] {
 			cids = append(cids, c)
@@ -856,10 +884,39 @@ func getBlobCidsFromCbor(cbor []byte) ([]cid.Cid, error) {
 	return cids, nil
 }
 
+// storedBlobCids is getBlobCidsFromCbor for a value already in the records
+// table. A value the current reader refuses but that is well-formed CBOR was
+// written by an older version (a CIDv0 link from a client, an encoding the
+// old import fallback accepted). Its blob references are still found, with
+// lexdata.LegacyBlobRefs, so reference counts and the public blob index stay
+// exact and garbage collection never frees a blob it still names. Only a
+// value that is not CBOR at all is an error, as before.
+func storedBlobCids(record models.Record) ([]cid.Cid, error) {
+	cids, err := getBlobCidsFromCbor(record.Value)
+	if err == nil {
+		return cids, nil
+	}
+	legacy, lerr := lexdata.LegacyBlobRefs(record.Value)
+	if lerr != nil {
+		return nil, err
+	}
+	slog.Default().Warn("stored record is unreadable by the current reader; counting its blobs from a structural scan",
+		"did", record.Did, "collection", record.Nsid, "rkey", record.Rkey, "error", err)
+	seen := make(map[cid.Cid]bool, len(legacy))
+	cids = cids[:0]
+	for _, c := range legacy {
+		if !seen[c] {
+			seen[c] = true
+			cids = append(cids, c)
+		}
+	}
+	return cids, nil
+}
+
 func countBlobRefs(records []models.Record) (map[cid.Cid]int, error) {
 	refs := make(map[cid.Cid]int)
 	for _, record := range records {
-		cids, err := getBlobCidsFromCbor(record.Value)
+		cids, err := storedBlobCids(record)
 		if err != nil {
 			return nil, err
 		}
@@ -1005,7 +1062,7 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record,
 	var cids []cid.Cid
 	if record.Cid != "" {
 		var err error
-		cids, err = getBlobCidsFromCbor(record.Value)
+		cids, err = storedBlobCids(record)
 		if err != nil {
 			return nil, err
 		}
@@ -1049,7 +1106,8 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			if err := tx.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, entry.Nsid, entry.Rkey).Scan(&old).Error; err != nil {
 				return err
 			}
-			previous, err := getBlobCidsFromCbor(old.Value)
+			old.Did, old.Nsid, old.Rkey = did, entry.Nsid, entry.Rkey
+			previous, err := storedBlobCids(old)
 			if err != nil {
 				return err
 			}

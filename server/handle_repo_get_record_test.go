@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
@@ -15,7 +15,7 @@ import (
 
 func insertTestRecord(t *testing.T, s *Server, did, nsid, rkey string, value map[string]any) string {
 	t.Helper()
-	cbor, err := atdata.MarshalCBOR(value)
+	cbor, err := lexdata.EncodeCBOR(value)
 	if err != nil {
 		t.Fatalf("marshal cbor: %v", err)
 	}

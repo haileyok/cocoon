@@ -10,15 +10,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	indigocrypto "github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
 	carutil "github.com/ipld/go-car/util"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/mr-tron/base58"
 	"github.com/multiformats/go-multihash"
 )
@@ -35,18 +36,15 @@ func lexiconProofFixtureWithCBOR(t *testing.T, kind, mode string, mutate func(st
 	var key atcrypto.PrivateKey
 	var err error
 	if mode == "P256" || mode == "legacy P256" {
-		key, err = atcrypto.GeneratePrivateKeyP256()
+		key, err = atcrypto.GenerateP256()
 	} else {
-		key, err = atcrypto.GeneratePrivateKeyK256()
+		key, err = atcrypto.GenerateK256()
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := key.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	doc, err := atdata.UnmarshalJSON([]byte(fmt.Sprintf(`{"$type":"com.atproto.lexicon.schema","lexicon":1,"id":"com.example.lexicon","defs":{"main":{"type":%q,"title":"Example","key":"tid","collections":["com.example.record"],"permissions":[{"type":"permission","resource":"repo","collection":["com.example.record"],"action":["create"]},{"type":"permission","resource":"space","spaceType":"com.example.group","collection":["com.example.record"],"action":["create"]}]}}}`, kind)))
+	pub := key.PublicKey()
+	doc, err := lexdata.ParseJSON([]byte(fmt.Sprintf(`{"$type":"com.atproto.lexicon.schema","lexicon":1,"id":"com.example.lexicon","defs":{"main":{"type":%q,"title":"Example","key":"tid","collections":["com.example.record"],"permissions":[{"type":"permission","resource":"repo","collection":["com.example.record"],"action":["create"]},{"type":"permission","resource":"space","spaceType":"com.example.group","collection":["com.example.record"],"action":["create"]}]}}}`, kind)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +69,7 @@ func lexiconProofFixtureWithCBOR(t *testing.T, kind, mode string, mutate func(st
 			main["permissions"] = []any{map[string]any{"type": "not-permission", "resource": "repo"}}
 		}
 	}
-	record, err := atdata.MarshalCBOR(doc)
+	record, err := lexdata.EncodeCBOR(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,12 +140,16 @@ func lexiconProofFixtureWithCBOR(t *testing.T, kind, mode string, mutate func(st
 		commit.DID = "did:plc:zyxwvutsrqponmlkjihgfedc"
 	}
 	if mode == "forged signature" {
-		key, err = atcrypto.GeneratePrivateKeyK256()
+		key, err = atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := commit.Sign(key); err != nil {
+	unsigned, err := commit.UnsignedBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if commit.Sig, err = key.HashAndSign(unsigned); err != nil {
 		t.Fatal(err)
 	}
 	if mode == "tampered commit" {
@@ -218,19 +220,31 @@ func lexiconProofFixtureWithCBOR(t *testing.T, kind, mode string, mutate func(st
 // tested independently of proof validity and record-size limits.
 func lexiconProofAtSize(t *testing.T, proof []byte, size int) []byte {
 	t.Helper()
-	// At this size the CAR section length takes three bytes, the CID 36,
-	// and the CBOR byte-string header five.
-	padding := make([]byte, size-len(proof)-3-36)
-	padding[0] = 0x5a
-	binary.BigEndian.PutUint32(padding[1:5], uint32(len(padding)-5))
-	c, err := cid.NewPrefixV1(cid.DagCBOR, multihash.SHA2_256).Sum(padding)
-	if err != nil {
-		t.Fatal(err)
+	// Pad with extra blocks, each under the 1 MiB block limit. A section of
+	// total length n (16 KiB to 2 MiB) is a three-byte length, a 36-byte CID
+	// and a CBOR byte string with a five-byte header.
+	const chunk = 700_000
+	remaining := size - len(proof)
+	var sections []int
+	for remaining-chunk >= 20_000 {
+		sections = append(sections, chunk)
+		remaining -= chunk
 	}
+	sections = append(sections, remaining)
 	var out bytes.Buffer
 	out.Write(proof)
-	if err := carutil.LdWrite(&out, c.Bytes(), padding); err != nil {
-		t.Fatal(err)
+	for i, n := range sections {
+		padding := make([]byte, n-3-36)
+		padding[0] = 0x5a
+		binary.BigEndian.PutUint32(padding[1:5], uint32(len(padding)-5))
+		padding[len(padding)-1] = byte(i)
+		c, err := cid.NewPrefixV1(cid.DagCBOR, multihash.SHA2_256).Sum(padding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := carutil.LdWrite(&out, c.Bytes(), padding); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if out.Len() != size {
 		t.Fatalf("proof size = %d, want %d", out.Len(), size)
@@ -247,7 +261,7 @@ func TestVerifyLexiconProof(t *testing.T) {
 			"wrong path": "record not included", "wrong ID": "document type, version, or ID",
 			"wrong type": "document type, version, or ID", "missing type": "document type, version, or ID",
 			"wrong version": "document type, version, or ID", "wrong codec": "block CID",
-			"tampered record CID": "content integrity", "tampered MST CID": "content integrity",
+			"tampered record CID": "block CID mismatch", "tampered MST CID": "block CID mismatch",
 			"missing defs": "invalid lexicon defs", "invalid declaration": "",
 			"missing commit": "missing commit", "missing MST": "could not find",
 			"missing record": "record not included", "missing path node": "record not included",
@@ -260,7 +274,10 @@ func TestVerifyLexiconProof(t *testing.T) {
 					"atproto": {Type: "Multikey", PublicKeyMultibase: pub},
 				}}
 				if strings.HasPrefix(mode, "legacy") {
-					key, err := atcrypto.ParsePublicMultibase(pub)
+					// The legacy verification-method form needs uncompressed
+					// k256 bytes, which only indigo exposes; identity is still
+					// indigo's until Step 7.
+					key, err := indigocrypto.ParsePublicMultibase(pub)
 					if err != nil {
 						t.Fatal(err)
 					}

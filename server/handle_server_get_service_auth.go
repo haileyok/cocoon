@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
@@ -60,7 +60,7 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 	}
 
 	if req.Lxm != "" {
-		if _, err := syntax.ParseNSID(req.Lxm); err != nil {
+		if _, err := atmos.ParseNSID(req.Lxm); err != nil {
 			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "lxm must be a valid NSID"})
 		}
 		if isProtectedMethod(req.Lxm) {
@@ -159,7 +159,7 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 // Keep the original string for exact OAuth grant matching and the signed claim.
 func validServiceAuthAudience(aud string) bool {
 	did, fragment, hasFragment := strings.Cut(aud, "#")
-	if _, err := syntax.ParseDID(did); err != nil {
+	if _, err := atmos.ParseDID(did); err != nil {
 		return false
 	}
 	if !hasFragment {

@@ -12,11 +12,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
 
@@ -101,7 +101,7 @@ func parseDIDParam(name, v string) (string, error) {
 	if v == "" {
 		return "", errInvalid("", "Params must have the property %q", name)
 	}
-	if _, err := syntax.ParseDID(v); err != nil {
+	if _, err := atmos.ParseDID(v); err != nil {
 		return "", errInvalid("", "%s must be a valid did", name)
 	}
 	return v, nil
@@ -114,7 +114,7 @@ func parseNSIDParam(name, v string, required bool) (string, error) {
 		}
 		return "", nil
 	}
-	if _, err := syntax.ParseNSID(v); err != nil {
+	if _, err := atmos.ParseNSID(v); err != nil {
 		return "", errInvalid("", "%s must be a valid nsid", name)
 	}
 	return v, nil
@@ -127,7 +127,7 @@ func parseRkeyParam(name, v string, required bool) (string, error) {
 		}
 		return "", nil
 	}
-	if _, err := syntax.ParseRecordKey(v); err != nil {
+	if _, err := atmos.ParseRecordKey(v); err != nil {
 		return "", errInvalid("", "%s must be a valid record key", name)
 	}
 	return v, nil
@@ -137,7 +137,7 @@ func parseTIDParam(name, v string) (string, error) {
 	if v == "" {
 		return "", nil
 	}
-	if _, err := syntax.ParseTID(v); err != nil {
+	if _, err := atmos.ParseTID(v); err != nil {
 		return "", errInvalid("", "%s must be a valid tid", name)
 	}
 	return v, nil
@@ -177,13 +177,13 @@ var tidClock struct {
 func nextTID(prev string) string {
 	tidClock.Lock()
 	defer tidClock.Unlock()
-	t := syntax.NewTIDNow(0)
+	t := atmos.NewTIDNow(0)
 	for _, floor := range []string{prev, tidClock.last} {
 		if floor == "" {
 			continue
 		}
-		if f, err := syntax.ParseTID(floor); err == nil && t.String() <= floor {
-			t = syntax.NewTIDFromInteger(f.Integer() + 1)
+		if f, err := atmos.ParseTID(floor); err == nil && t.String() <= floor {
+			t = atmos.NewTIDFromInteger(f.Integer() + 1)
 		}
 	}
 	tidClock.last = t.String()

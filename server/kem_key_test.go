@@ -6,10 +6,10 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/space"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // #atproto_kem keys (the reference's createAccount.ts,
@@ -50,7 +50,7 @@ func TestKemKeyAtAccountCreation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := pub.(*atcrypto.PublicKeyP256); !ok {
+	if _, ok := pub.(*atcrypto.P256PublicKey); !ok {
 		t.Fatalf("kem key is not P-256: %s", kem)
 	}
 	if len(p.ops) != 1 || p.ops[0].VerificationMethods["atproto_kem"] != kem {
@@ -115,8 +115,8 @@ func TestSubmitPlcOpChecksKemKey(t *testing.T) {
 			Sig:                 "test-sig",
 		}
 	}
-	other, _ := atcrypto.GeneratePrivateKeyP256()
-	otherPub, _ := other.PublicKey()
+	other, _ := atcrypto.GenerateP256()
+	otherPub := other.PublicKey()
 	signing := required.VerificationMethods["atproto"]
 	ours := required.VerificationMethods["atproto_kem"]
 	expectRefused := func(name string, methods map[string]string, msg string) {

@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/ipfs/go-cid"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -23,11 +23,11 @@ const starContentType = "application/vnd.dasl.star"
 
 // accountKemKey is the account's #atproto_kem private key, nil for an account
 // that has none yet.
-func accountKemKey(repo models.Repo) (*atcrypto.PrivateKeyP256, error) {
+func accountKemKey(repo models.Repo) (*atcrypto.P256PrivateKey, error) {
 	if len(repo.KemKey) == 0 {
 		return nil, nil
 	}
-	return atcrypto.ParsePrivateBytesP256(repo.KemKey)
+	return atcrypto.ParsePrivateP256(repo.KemKey)
 }
 
 // spaceMacRequest reads the MAC a syncer requested with Accept-Signature, and
@@ -111,15 +111,12 @@ func setHeaders(e echo.Context, headers map[string]string) {
 }
 
 // newKemKey generates an account's dedicated #atproto_kem keypair.
-func newKemKey() (*atcrypto.PrivateKeyP256, string, error) {
-	k, err := atcrypto.GeneratePrivateKeyP256()
+func newKemKey() (*atcrypto.P256PrivateKey, string, error) {
+	k, err := atcrypto.GenerateP256()
 	if err != nil {
 		return nil, "", err
 	}
-	pub, err := k.PublicKey()
-	if err != nil {
-		return nil, "", err
-	}
+	pub := k.PublicKey()
 	return k, pub.DIDKey(), nil
 }
 
@@ -130,9 +127,6 @@ func accountKemDIDKey(repo models.Repo) (string, error) {
 	if err != nil || k == nil {
 		return "", err
 	}
-	pub, err := k.PublicKey()
-	if err != nil {
-		return "", err
-	}
+	pub := k.PublicKey()
 	return pub.DIDKey(), nil
 }

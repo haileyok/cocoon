@@ -9,16 +9,16 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/ipfs/go-cid"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
@@ -186,7 +186,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 
 	// TODO: unsupported domains
 
-	var k *atcrypto.PrivateKeyK256
+	var k *atcrypto.K256PrivateKey
 	var reservedKey *models.ReservedKey
 
 	if signupDid != "" {
@@ -197,7 +197,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 			return helpers.ServerError(e, nil)
 		}
 		if reservedKey != nil {
-			k, err = atcrypto.ParsePrivateBytesK256(reservedKey.PrivateKey)
+			k, err = atcrypto.ParsePrivateK256(reservedKey.PrivateKey)
 			if err != nil {
 				logger.Error("error parsing reserved key", "error", err)
 				return helpers.ServerError(e, nil)
@@ -206,7 +206,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	}
 
 	if k == nil {
-		k, err = atcrypto.GeneratePrivateKeyK256()
+		k, err = atcrypto.GenerateK256()
 		if err != nil {
 			logger.Error("error creating signing key", "endpoint", "com.atproto.server.createAccount", "error", err)
 			return helpers.ServerError(e, nil)
@@ -217,14 +217,14 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	// new DID publishes it in its genesis op. An account bringing its DID uses
 	// the key it reserved, if any, and the spaces migration publishes it once
 	// the account is activated.
-	var kemKey *atcrypto.PrivateKeyP256
+	var kemKey *atcrypto.P256PrivateKey
 	if signupDid != "" {
 		reserved, err := s.getReservedKemKey(ctx, signupDid)
 		if err != nil {
 			logger.Error("error looking up reserved kem key", "error", err)
 		}
 		if reserved != nil {
-			if kemKey, err = atcrypto.ParsePrivateBytesP256(reserved.PrivateKey); err != nil {
+			if kemKey, err = atcrypto.ParsePrivateP256(reserved.PrivateKey); err != nil {
 				logger.Error("error parsing reserved kem key", "error", err)
 				kemKey = nil
 			} else {
@@ -318,7 +318,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 				Did:    urepo.Did,
 				Handle: to.StringPtr(request.Handle),
 				Seq:    time.Now().UnixMicro(), // TODO: no
-				Time:   time.Now().Format(util.ISO8601),
+				Time:   time.Now().Format(httpclient.ISO8601),
 			},
 		})
 

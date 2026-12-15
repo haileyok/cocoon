@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 )
 
 // ResourceSpace is the permissioned-data (Spaces) scope resource.
@@ -59,7 +59,7 @@ func contains(list []string, v string) bool {
 }
 
 func isNSID(v string) bool {
-	_, err := syntax.ParseNSID(v)
+	_, err := atmos.ParseNSID(v)
 	return err == nil
 }
 
@@ -69,7 +69,7 @@ func validSpaceAuthority(v string) bool {
 	if v == "*" || v == "self" {
 		return true
 	}
-	_, err := syntax.ParseDID(v)
+	_, err := atmos.ParseDID(v)
 	return err == nil
 }
 
@@ -77,7 +77,7 @@ func validSpaceKey(v string) bool {
 	if v == "*" {
 		return true
 	}
-	_, err := syntax.ParseRecordKey(v)
+	_, err := atmos.ParseRecordKey(v)
 	return err == nil
 }
 

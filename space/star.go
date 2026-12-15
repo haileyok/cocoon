@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 )
 
 // STAR archives: a metadata header, then key/value pairs each preceded by a
@@ -58,7 +58,7 @@ func WriteStar(w io.Writer, meta map[string]any) (*StarWriter, error) {
 	if _, ok := meta["$type"].(string); !ok {
 		return nil, errors.New("star metadata must have a $type")
 	}
-	b, err := atdata.MarshalCBOR(meta)
+	b, err := lexdata.EncodeCBOR(meta)
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +117,7 @@ func ReadStar(r io.Reader, limits StarLimits) (*StarReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	meta, err := atdata.UnmarshalCBOR(metaBytes)
+	meta, err := lexdata.DecodeCBOR(metaBytes)
 	if err != nil {
 		return nil, starErr("invalid metadata: %v", err)
 	}
@@ -126,7 +126,7 @@ func ReadStar(r io.Reader, limits StarLimits) (*StarReader, error) {
 	}
 	// The decoder accepts some non-canonical forms, so check the metadata
 	// re-encodes to the same bytes.
-	if re, err := atdata.MarshalCBOR(meta); err != nil || !bytes.Equal(re, metaBytes) {
+	if re, err := lexdata.EncodeCBOR(meta); err != nil || !bytes.Equal(re, metaBytes) {
 		return nil, starErr("metadata is not canonical DRISL")
 	}
 	return &StarReader{Meta: meta, br: br, limits: limits}, nil

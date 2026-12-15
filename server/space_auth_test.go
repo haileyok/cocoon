@@ -41,9 +41,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // authSpaceTypeCollections are the collections com.example.group declares, the
@@ -98,12 +98,9 @@ func authJti(t *testing.T, token string) string {
 }
 
 // authKeyDid is a P-256 key's did:key.
-func authKeyDid(t *testing.T, key *atcrypto.PrivateKeyP256) string {
+func authKeyDid(t *testing.T, key *atcrypto.P256PrivateKey) string {
 	t.Helper()
-	pub, err := key.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := key.PublicKey()
 	return pub.DIDKey()
 }
 
@@ -584,11 +581,11 @@ func TestSpaceAuthDelegationTokens(t *testing.T) {
 	t.Run("refuses to bind the credential to a key that is not P-256", func(t *testing.T) {
 		sp := createSpace(t, r.alice, spaceOpts{members: []*actor{r.carol}})
 		token := delegationTokenFor(t, r.carol, sp)
-		k256, err := atcrypto.GeneratePrivateKeyK256()
+		k256, err := atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}
-		pub, _ := k256.PublicKey()
+		pub := k256.PublicKey()
 		res := r.pds1.post("com.atproto.space.authorizeSpaceSync", map[string]any{"space": sp, "credentialKey": pub.DIDKey(), "delegationToken": token}, nil)
 		authExpectMsg(t, res, 400, "InvalidRequest", "P-256")
 	})

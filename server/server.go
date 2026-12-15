@@ -22,11 +22,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
-	"github.com/bluesky-social/indigo/xrpc"
 	"github.com/domodwyer/mailyak/v3"
 	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/go-playground/validator"
@@ -34,6 +30,8 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/client"
@@ -43,6 +41,7 @@ import (
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo-contrib/echoprometheus"
 	echo_session "github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
@@ -394,7 +393,7 @@ func New(args *Args) (*Server, error) {
 		return nil, fmt.Errorf("cocoon contact email is required")
 	}
 
-	if _, err := syntax.ParseDID(args.Did); err != nil {
+	if _, err := atmos.ParseDID(args.Did); err != nil {
 		return nil, fmt.Errorf("error parsing cocoon did: %w", err)
 	}
 
@@ -446,25 +445,25 @@ func New(args *Args) (*Server, error) {
 
 	vdtor := validator.New()
 	vdtor.RegisterValidation("atproto-handle", func(fl validator.FieldLevel) bool {
-		if _, err := syntax.ParseHandle(fl.Field().String()); err != nil {
+		if _, err := atmos.ParseHandle(fl.Field().String()); err != nil {
 			return false
 		}
 		return true
 	})
 	vdtor.RegisterValidation("atproto-did", func(fl validator.FieldLevel) bool {
-		if _, err := syntax.ParseDID(fl.Field().String()); err != nil {
+		if _, err := atmos.ParseDID(fl.Field().String()); err != nil {
 			return false
 		}
 		return true
 	})
 	vdtor.RegisterValidation("atproto-rkey", func(fl validator.FieldLevel) bool {
-		if _, err := syntax.ParseRecordKey(fl.Field().String()); err != nil {
+		if _, err := atmos.ParseRecordKey(fl.Field().String()); err != nil {
 			return false
 		}
 		return true
 	})
 	vdtor.RegisterValidation("atproto-nsid", func(fl validator.FieldLevel) bool {
-		if _, err := syntax.ParseNSID(fl.Field().String()); err != nil {
+		if _, err := atmos.ParseNSID(fl.Field().String()); err != nil {
 			return false
 		}
 		return true
@@ -523,7 +522,7 @@ func New(args *Args) (*Server, error) {
 		return nil, err
 	}
 
-	h := util.RobustHTTPClient()
+	h := httpclient.Robust()
 
 	plcClient, err := plc.NewClient(&plc.ClientArgs{
 		H:           h,
@@ -1036,10 +1035,9 @@ func (s *Server) requestCrawl(ctx context.Context) error {
 	for _, relay := range s.config.Relays {
 		logger := logger.With("relay", relay)
 		logger.Info("requesting crawl from relay")
-		cli := xrpc.Client{Host: relay}
-		if err := atproto.SyncRequestCrawl(ctx, &cli, &atproto.SyncRequestCrawl_Input{
-			Hostname: s.config.Hostname,
-		}); err != nil {
+		if err := xrpcclient.Procedure(ctx, httpclient.Robust(), relay, "com.atproto.sync.requestCrawl", map[string]string{
+			"hostname": s.config.Hostname,
+		}, nil); err != nil {
 			logger.Error("error requesting crawl", "err", err)
 		} else {
 			logger.Info("crawl requested successfully")

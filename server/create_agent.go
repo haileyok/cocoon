@@ -7,14 +7,14 @@ import (
 	"time"
 
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -70,7 +70,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 	logger := s.logger.With("name", "CreateAgent")
 
 	handle := strings.ToLower(strings.TrimSpace(args.Handle))
-	if _, err := syntax.ParseHandle(handle); err != nil {
+	if _, err := atmos.ParseHandle(handle); err != nil {
 		return nil, fmt.Errorf("invalid handle: %w", err)
 	}
 
@@ -102,7 +102,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 		return nil, err
 	}
 
-	k, err := atcrypto.GeneratePrivateKeyK256()
+	k, err := atcrypto.GenerateK256()
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +156,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 			RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
 				Did:    did,
 				Handle: &handle,
-				Time:   time.Now().Format(util.ISO8601),
+				Time:   time.Now().Format(httpclient.ISO8601),
 			},
 		})
 		if root, err := cid.Cast(urepo.Root); err == nil {

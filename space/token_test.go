@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // Ported from packages/space/tests/credential.test.ts.
@@ -22,9 +22,9 @@ const (
 	tClientID  = "https://app.example.com/client-metadata.json"
 )
 
-func newP256(t *testing.T) *atcrypto.PrivateKeyP256 {
+func newP256(t *testing.T) *atcrypto.P256PrivateKey {
 	t.Helper()
-	k, err := atcrypto.GeneratePrivateKeyP256()
+	k, err := atcrypto.GenerateP256()
 	if err != nil {
 		t.Fatal(err)
 	}
