@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -975,6 +976,28 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 				`"serviceEndpoint":["https://a.example.com","https://b.example.com"]`,
 			},
 		},
+		{
+			name: "raw json array @context with standalone null reset",
+			raw: fmt.Sprintf(`{
+				"@context": ["https://www.w3.org/ns/did/v1", null],
+				"id": %q,
+				"alsoKnownAs": ["at://%s"],
+				"verificationMethod": [{
+					"id": "#atproto",
+					"type": "Multikey",
+					"controller": %q,
+					"publicKeyMultibase": %q
+				}],
+				"service": [{
+					"id": "#atproto_pds",
+					"type": "AtprotoPersonalDataServer",
+					"serviceEndpoint": "https://%s"
+				}]
+			}`, webDid, newHandle, webDid, validPub.Multibase(), testHostname),
+			wantRoundTrips: []string{
+				`"@context":["https://www.w3.org/ns/did/v1",null]`,
+			},
+		},
 	}
 
 	rawRejectCases := []struct {
@@ -1296,6 +1319,12 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	}
 }
 
+type genericTimeoutError struct{}
+
+func (genericTimeoutError) Error() string   { return "i/o timeout" }
+func (genericTimeoutError) Timeout() bool   { return true }
+func (genericTimeoutError) Temporary() bool { return true }
+
 func TestIsDidDocMisconfiguredError(t *testing.T) {
 	syntaxErr := json.Unmarshal([]byte("{"), &struct{}{})
 	var dst int
@@ -1310,6 +1339,7 @@ func TestIsDidDocMisconfiguredError(t *testing.T) {
 		{name: "wrapped DNS NXDOMAIN", err: fmt.Errorf("%w: resolve dead.example: %w", gttp.ErrBlockedByIPPolicy, &net.DNSError{Err: "no such host", IsNotFound: true}), want: true},
 		{name: "wrapped transient DNS SERVFAIL", err: fmt.Errorf("%w: resolve alice.example: %w", gttp.ErrBlockedByIPPolicy, &net.DNSError{Err: "server misbehaving"}), want: false},
 		{name: "wrapped DNS timeout", err: fmt.Errorf("%w: resolve alice.example: %w", gttp.ErrBlockedByIPPolicy, &net.DNSError{Err: "i/o timeout", IsTimeout: true}), want: false},
+		{name: "url.Error wrapping gttp multi-error with generic timeout", err: &url.Error{Op: "Get", URL: "https://alice.example.com/.well-known/did.json", Err: fmt.Errorf("%w: resolve alice.example.com: %w", gttp.ErrBlockedByIPPolicy, genericTimeoutError{})}, want: false},
 		{name: "wrapped context canceled", err: fmt.Errorf("%w: %w", gttp.ErrBlockedByIPPolicy, context.Canceled), want: false},
 		{name: "wrapped context deadline exceeded", err: fmt.Errorf("%w: %w", gttp.ErrBlockedByIPPolicy, context.DeadlineExceeded), want: false},
 		{name: "response too large", err: gttp.ErrResponseTooLarge, want: true},

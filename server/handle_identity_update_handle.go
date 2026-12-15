@@ -164,6 +164,24 @@ func validAtprotoDidDoc(doc *identity.DidDoc, did, wantHandle string) bool {
 	return false
 }
 
+// hasTimeoutError reports whether err wraps a timeout net.Error, unwrapping
+// *url.Error first so its own non-recursive Timeout() method does not shadow a
+// timeout buried inside a multi-error wrapper like gttp's.
+func hasTimeoutError(err error) bool {
+	for err != nil {
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) {
+			break
+		}
+		if urlErr.Timeout() {
+			return true
+		}
+		err = urlErr.Err
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // isDidDocMisconfiguredError distinguishes permanent DID-document problems
 // (4xx responses other than 408/429, malformed JSON, SSRF/redirect/size policy
 // rejections) from transient network, DNS, timeout, or upstream 5xx/rate-limit
@@ -191,8 +209,7 @@ func isDidDocMisconfiguredError(err error) bool {
 		if errors.As(err, &dnsErr) {
 			return dnsErr.IsNotFound
 		}
-		var netErr net.Error
-		if errors.As(err, &netErr) && netErr.Timeout() {
+		if hasTimeoutError(err) {
 			return false
 		}
 		return true
