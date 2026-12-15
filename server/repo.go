@@ -42,6 +42,10 @@ type openedRepo struct {
 	clock *atmos.TIDClock
 	// refs counts tree's leaves; nil until the first commit needs it.
 	refs repocore.LeafRefs
+	// lastWrote holds the blocks the last commit wrote. The next commit's
+	// diff reads the previous tree's changed nodes, and most of them are
+	// these, so it finds them here instead of in the database.
+	lastWrote map[cbor.CID][]byte
 }
 
 type cachedRepo struct {
@@ -540,9 +544,15 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 		} else {
 			r.refs.Apply(ops)
 		}
+		bs.ReadThrough(r.lastWrote)
 		removedCids, err = repocore.RemovedBlocks(bs, r.tree, r.refs, prevData, newData, rootcid, newroot, ops)
 		if err != nil {
 			return cbor.CID{}, err
+		}
+		wrote := bs.GetWriteLog()
+		r.lastWrote = make(map[cbor.CID][]byte, len(wrote))
+		for _, b := range wrote {
+			r.lastWrote[b.CID] = b.Data
 		}
 
 		return newroot, nil
