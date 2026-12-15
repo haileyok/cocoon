@@ -1,10 +1,17 @@
 package inspect
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
+	blocks "github.com/ipfs/go-block-format"
+	"github.com/ipfs/go-cid"
+	blockstore "github.com/ipfs/go-ipfs-blockstore"
 
 	acbor "github.com/jcalabro/atmos/cbor"
 	amst "github.com/jcalabro/atmos/mst"
@@ -13,6 +20,7 @@ import (
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 
+	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrepo"
 	"github.com/haileyok/cocoon/models"
 )
 
@@ -144,6 +152,9 @@ func TestRepoHeads(t *testing.T) {
 		KeyHeadMSTAtmosLoad:    {4, 1}, // broken
 		KeyHeadMSTDiffers:      {4, 0}, // broken fails in both
 		KeyHeadRecordsDiffer:   {3, 1}, // drift; broken is not compared
+		// broken: a missing node is not something the repair can fix.
+		KeyHeadRepairImpossible:    {4, 1},
+		KeyHeadRepairUntrimmedRoot: {4, 0},
 	}
 	for k, w := range want {
 		c := r.Categories[k]
@@ -151,4 +162,145 @@ func TestRepoHeads(t *testing.T) {
 			t.Errorf("%s: scanned %d flagged %d, want %d/%d (samples %q)", k, c.Scanned, c.Flagged, w.scanned, w.flagged, c.Samples)
 		}
 	}
+}
+
+// buildIndigoHeadRepo builds a head with indigo's MST, which writes trees
+// atmos refuses. build mutates the tree; leaves lists the keys it ends with.
+func buildIndigoHeadRepo(t *testing.T, did string, build func(tr *imst.Tree, put func(key string))) *headRepo {
+	t.Helper()
+	ctx := context.Background()
+	tr := imst.NewEmptyTree()
+	r := &headRepo{did: did, blocks: map[acbor.CID][]byte{}, records: map[string]acbor.CID{}}
+	build(&tr, func(key string) {
+		rec := []byte("record " + key)
+		c := acbor.ComputeCID(acbor.CodecRaw, rec)
+		r.blocks[c] = rec
+		r.records[key] = c
+		if _, err := tr.Insert([]byte(key), cid.MustParse(c.String())); err != nil {
+			t.Fatal(err)
+		}
+	})
+	bs := &captureStore{Blockstore: legacyrepo.NewStore(), got: map[cid.Cid][]byte{}}
+	root, err := tr.WriteDiffBlocks(ctx, bs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for c, b := range bs.got {
+		r.blocks[mustAtmos(t, c)] = b
+	}
+	r.commit = arepo.Commit{DID: did, Version: 3, Data: mustAtmos(t, *root), Rev: "3kaaaaaaaaa22", Sig: []byte{1, 2, 3}}
+	return r
+}
+
+// TestRepoHeadsRepairCategories counts heads the server would repair, one
+// category per problem, and leaves a canonical head out of all of them.
+func TestRepoHeadsRepairCategories(t *testing.T) {
+	var hi, lo string
+	for i := 0; hi == "" || lo == ""; i++ {
+		k := fmt.Sprintf("app.bsky.feed.post/k%04d", i)
+		switch h := imst.HeightForKey([]byte(k)); {
+		case h >= 1 && hi == "":
+			hi = k
+		case h == 0 && lo == "":
+			lo = k
+		}
+	}
+	good := buildHeadRepo(t, "did:plc:good", 300)
+
+	// indigo kept the emptied root's height: an entry-less root over lo.
+	untrimmed := buildIndigoHeadRepo(t, "did:plc:untrimmed", func(tr *imst.Tree, put func(string)) {
+		put(hi)
+		if _, err := tr.Remove([]byte(hi)); err != nil {
+			t.Fatal(err)
+		}
+		put(lo)
+	})
+	delete(untrimmed.records, hi)
+
+	bad := buildIndigoHeadRepo(t, "did:plc:badkey", func(tr *imst.Tree, put func(string)) {
+		put("bad coll/k1")
+		put("app.bsky.feed.post/k1")
+	})
+
+	// Shorten a root entry's prefix by a byte, as an old import stored.
+	prefix := buildHeadRepo(t, "did:plc:prefix", 300)
+	nd, err := imst.NodeDataFromCBOR(bytes.NewReader(prefix.blocks[prefix.commit.Data]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := false
+	var prev []byte
+	for i, e := range nd.Entries {
+		key := append(append([]byte(nil), prev[:e.PrefixLen]...), e.KeySuffix...)
+		if !edited && i > 0 && e.PrefixLen > 0 {
+			nd.Entries[i].PrefixLen--
+			nd.Entries[i].KeySuffix = key[e.PrefixLen-1:]
+			edited = true
+		}
+		prev = key
+	}
+	if !edited {
+		t.Fatal("fixture root has no entry to edit")
+	}
+	b, nc, err := nd.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix.commit.Data = mustAtmos(t, *nc)
+	prefix.blocks[prefix.commit.Data] = b
+
+	path := writeHeadFixture(t, good, untrimmed, bad, prefix)
+	db, err := Open(SQLite, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r, err := Run(context.Background(), db, SQLite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct{ scanned, flagged int }{
+		KeyHeadMSTAtmosLoad:           {4, 3}, // all but good
+		KeyHeadRepairUntrimmedRoot:    {4, 1},
+		KeyHeadRepairNonMaximalPrefix: {4, 1},
+		KeyHeadRepairInvalidKeys:      {4, 1},
+		KeyHeadRepairImpossible:       {4, 0},
+		KeyHeadRecordsDiffer:          {4, 0},
+	}
+	for k, w := range want {
+		c := r.Categories[k]
+		if c.Scanned != w.scanned || c.Flagged != w.flagged {
+			t.Errorf("%s: scanned %d flagged %d, want %d/%d (samples %q)", k, c.Scanned, c.Flagged, w.scanned, w.flagged, c.Samples)
+		}
+	}
+	for k, id := range map[string]string{
+		KeyHeadRepairUntrimmedRoot:    "did:plc:untrimmed",
+		KeyHeadRepairNonMaximalPrefix: "did:plc:prefix",
+		KeyHeadRepairInvalidKeys:      "did:plc:badkey",
+	} {
+		if s := r.Categories[k].Samples; len(s) != 1 || !strings.Contains(s[0], id) {
+			t.Errorf("%s: samples %q, want %s", k, s, id)
+		}
+	}
+}
+
+func mustAtmos(t *testing.T, c cid.Cid) acbor.CID {
+	t.Helper()
+	a, err := acbor.ParseCIDBytes(c.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// captureStore keeps every block put, under its full CID (the ipfs
+// blockstore lists keys by multihash only).
+type captureStore struct {
+	blockstore.Blockstore
+	got map[cid.Cid][]byte
+}
+
+func (s *captureStore) Put(ctx context.Context, b blocks.Block) error {
+	s.got[b.Cid()] = b.RawData()
+	return s.Blockstore.Put(ctx, b)
 }

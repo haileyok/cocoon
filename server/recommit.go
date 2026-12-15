@@ -167,6 +167,11 @@ func (s *Server) recommitRepo(ctx context.Context, repo models.Repo, head cbor.C
 	bs := s.getBlockstore(ctx, repo.Did)
 
 	r, err := openRepo(bs, head, repo.Did)
+	if needsRepair(err) {
+		// The repair writes a new commit with a fresh rev, which is what
+		// recommit is for; the caller emits #sync.
+		return s.repairRepoHead(ctx, repo)
+	}
 	if err != nil {
 		return cbor.CID{}, "", fmt.Errorf("open repo: %w", err)
 	}

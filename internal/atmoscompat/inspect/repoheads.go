@@ -8,6 +8,7 @@ import (
 
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
+	"github.com/haileyok/cocoon/internal/repocore"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	acbor "github.com/jcalabro/atmos/cbor"
@@ -33,6 +34,22 @@ const (
 	// Repos whose records table rows (collection/rkey and CID) differ from
 	// the MST leaves. Informational: the record index should mirror the tree.
 	KeyHeadRecordsDiffer = "repo-heads/records-table-differs"
+
+	// Heads cocoon repairs on the next write (or recommit), by the problem
+	// repocore.CheckTree finds. A head can be in several.
+	//
+	// An entry-less root over the real top node (indigo kept an emptied
+	// root's height). Repair keeps every leaf.
+	KeyHeadRepairUntrimmedRoot = "repo-heads/repair-untrimmed-root"
+	// A node compressing a key less than it shares with the previous key
+	// (old imports). Repair keeps every leaf.
+	KeyHeadRepairNonMaximalPrefix = "repo-heads/repair-non-maximal-prefix"
+	// Keys atmos refuses (eg "bad coll/k1"). Repair DROPS these records.
+	KeyHeadRepairInvalidKeys = "repo-heads/repair-invalid-keys"
+	// Heads atmos refuses that the repair cannot fix: misordered keys, a
+	// tree the lenient walk cannot read (a missing node), or a refusal
+	// CheckTree finds no reason for. Writes to these keep failing.
+	KeyHeadRepairImpossible = "repo-heads/repair-impossible"
 )
 
 type repoHead struct {
@@ -185,6 +202,8 @@ func (in *inspector) repoHead(h repoHead) error {
 		loadCat.flag("recomputed root differs from commit data", id)
 	}
 
+	in.repairCheck(astore, ac.Data, aleafErr, id)
+
 	leafCat.Scanned++
 	switch {
 	case ileafErr != nil && aleafErr != nil:
@@ -232,6 +251,41 @@ func (in *inspector) repoHead(h repoHead) error {
 		recCat.flag(reason, id)
 	}
 	return nil
+}
+
+// repairCheck counts the head in the categories of what the repair (server
+// repairRepoHead) would do with it. loadErr is atmos's strict load result.
+func (in *inspector) repairCheck(store amst.BlockStore, data acbor.CID, loadErr error, id string) {
+	untrimmed := in.cat(KeyHeadRepairUntrimmedRoot)
+	prefix := in.cat(KeyHeadRepairNonMaximalPrefix)
+	invalid := in.cat(KeyHeadRepairInvalidKeys)
+	impossible := in.cat(KeyHeadRepairImpossible)
+	untrimmed.Scanned++
+	prefix.Scanned++
+	invalid.Scanned++
+	impossible.Scanned++
+	tc, err := repocore.CheckTree(store, data)
+	if err != nil {
+		if loadErr != nil {
+			impossible.flag("unreadable: "+err.Error(), id)
+		}
+		return
+	}
+	if tc.UntrimmedRoot {
+		untrimmed.flag("", id)
+	}
+	if tc.NonMaximalPrefix {
+		prefix.flag("", id)
+	}
+	if len(tc.InvalidKeys) > 0 {
+		invalid.flag(fmt.Sprintf("%d keys, eg %q", len(tc.InvalidKeys), tc.InvalidKeys[0]), id)
+	}
+	switch {
+	case tc.Repairable() != nil:
+		impossible.flag("misordered keys", id)
+	case loadErr != nil && !tc.NeedsRepair():
+		impossible.flag("atmos refuses, no known problem: "+loadErr.Error(), id)
+	}
 }
 
 // commitFieldsDiffer compares the fields both libraries decoded and checks

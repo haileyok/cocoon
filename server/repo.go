@@ -205,6 +205,9 @@ func putRecordBlock(bs mst.BlockStore, rec *MarshalableMap) (cbor.CID, error) {
 	return c, nil
 }
 
+// errInvalidCollection marks a write whose collection is not an NSID.
+var errInvalidCollection = errors.New("invalid collection")
+
 // errAccountTakenDown marks a write refused because the account is taken down.
 type errAccountTakenDown struct{}
 
@@ -247,6 +250,30 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	}
 	if swapCommit != nil && !swapCommit.matches(swapKey(rootcid)) {
 		return nil, errInvalidSwap
+	}
+	// atmos refuses a key whose collection is not an NSID; reject the write
+	// before touching the tree. createRecord, putRecord and deleteRecord
+	// already validate it at the handler.
+	for _, op := range writes {
+		if _, err := atmos.ParseNSID(op.Collection); err != nil {
+			return nil, errInvalidCollection
+		}
+	}
+
+	// Open the repo, repairing a tree an older cocoon wrote that atmos
+	// refuses to load. The swap above matched the head being repaired.
+	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *openedRepo) (cbor.CID, error) { return rootcid, nil }); err != nil {
+		if !needsRepair(err) {
+			return nil, err
+		}
+		if rootcid, _, err = rm.s.repairAndAnnounce(ctx, urepo); err != nil {
+			return nil, fmt.Errorf("repairing repository: %w", err)
+		}
+		current, err := rm.s.getRepoActorByDid(ctx, urepo.Did)
+		if err != nil {
+			return nil, err
+		}
+		urepo = current.Repo
 	}
 
 	// Stage blocks in memory until the whole batch is ready to commit.

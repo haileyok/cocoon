@@ -132,6 +132,10 @@ var Keys = []string{
 	KeyHeadMSTAtmosLoad,
 	KeyHeadMSTDiffers,
 	KeyHeadRecordsDiffer,
+	KeyHeadRepairUntrimmedRoot,
+	KeyHeadRepairNonMaximalPrefix,
+	KeyHeadRepairInvalidKeys,
+	KeyHeadRepairImpossible,
 }
 
 // Run inspects the database. It opens one read-only transaction and only

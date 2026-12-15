@@ -18,6 +18,7 @@ import (
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/recording_blockstore"
+	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	blockstore "github.com/ipfs/go-ipfs-blockstore"
 	"github.com/jcalabro/atmos"
@@ -187,9 +188,9 @@ type step5Pair struct {
 	lrepo    *irepo.Repo
 	lroot    cid.Cid
 	n        *newRepo
-	// diverged is set once legacy wrote the untrimmed root that
-	// checkIndigoUntrimmedRoot pins; the pair cannot be compared further.
-	diverged bool
+	// repairs counts legacy untrimmed roots the new side opened, repaired
+	// and kept writing from (repairLegacyHead).
+	repairs int
 }
 
 func newStep5Pair(t *testing.T) *step5Pair {
@@ -254,7 +255,7 @@ func (p *step5Pair) batch(t *testing.T, writes []legacyrepo.Write) (*newResult, 
 	}
 	if toA(lres.Signed.Data) != nres.data {
 		p.checkIndigoUntrimmedRoot(t, lres, nres)
-		p.diverged = true
+		p.repairLegacyHead(t, lres, nres)
 		return nil, prevData, prevRev
 	}
 	if !bytes.Equal(unsigned, signer.signed) {
@@ -308,8 +309,10 @@ func (p *step5Pair) batch(t *testing.T, writes []legacyrepo.Write) (*newResult, 
 }
 
 // checkIndigoUntrimmedRoot pins the one MST difference the comparison
-// finds: when deletes lower the tree's height, indigo's Remove can leave
-// the old root in place as an entry-less node over the new top node. That
+// finds. indigo's Remove keeps a root's height when its last entry goes:
+// emptying a tree whose root was at height >= 1 leaves an entry-less root,
+// and a later insert of a lower key (in the same batch or, since RepoMan
+// kept the repo cached, a later one) hangs the new top node under it. That
 // tree is not canonical: building the same keys afresh, in indigo or atmos,
 // gives the trimmed root, which atmos's incremental tree computes. atmos
 // refuses to load an entry-less root with a child.
@@ -344,6 +347,85 @@ func (p *step5Pair) checkIndigoUntrimmedRoot(t *testing.T, lres *legacyrepo.Resu
 	if ar != nres.data || toA(*ir) != nres.data {
 		t.Fatalf("MST root: legacy %s, new %s, rebuilt atmos %s, rebuilt indigo %s", lres.Signed.Data, nres.data, ar, ir)
 	}
+}
+
+// repairLegacyHead continues a pair after legacy wrote an untrimmed root,
+// as production continues after the deploy: the legacy batch is persisted
+// on both sides (that is the head the old cocoon left in the database), the
+// new side fails to open it strictly, repairs it the way the server's
+// repairRepoHead does, and both sides carry on from the repaired commit.
+func (p *step5Pair) repairLegacyHead(t *testing.T, lres *legacyrepo.Result, nres *newResult) {
+	t.Helper()
+	if err := legacyrepo.Persist(p.ctx, p.ldb, lres); err != nil {
+		t.Fatal(err)
+	}
+	for c, b := range lres.WriteLog {
+		p.n.db[toA(c)] = b
+	}
+	for _, c := range lres.Removed {
+		delete(p.n.db, toA(c))
+	}
+	p.compareStores(t)
+
+	head := toA(lres.Signed.Data)
+	if err := amst.LoadTree(p.n.db, head).LoadAll(); !errors.Is(err, amst.ErrInvalidTree) {
+		t.Fatalf("atmos load of the legacy untrimmed head: %v, want ErrInvalidTree", err)
+	}
+	check, err := repocore.CheckTree(p.n.db, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !check.UntrimmedRoot || check.NonMaximalPrefix || len(check.InvalidKeys) > 0 || check.Repairable() != nil {
+		t.Fatalf("legacy head problems: %v", check.Problems())
+	}
+	keep, drop := check.Split()
+	if len(drop) != 0 {
+		t.Fatalf("repair would drop %d leaves", len(drop))
+	}
+	rbs := recording_blockstore.New(&stage{db: p.n.db, inserts: map[acbor.CID][]byte{}})
+	tree, err := repocore.RebuildTree(rbs, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev := repocore.ClockFor(lres.Signed.Rev).Next().String()
+	commit, data, err := repocore.CommitTree(rbs, tree, step5DID, rev, p.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The repair is the tree atmos built incrementally from the same writes.
+	if data != nres.data {
+		t.Fatalf("repaired tree %s, atmos's incremental tree %s", data, nres.data)
+	}
+	for _, b := range rbs.GetWriteLog() {
+		p.n.db[b.CID] = b.Data
+		blk, err := blocks.NewBlockWithCid(b.Data, toI(b.CID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.ldb.Put(p.ctx, blk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.n.commit = commit
+	p.lroot = toI(commit)
+	p.reopen(t)
+	if fmt.Sprint(treeLeafList(t, p.n.tree)) != fmt.Sprint(keep) {
+		t.Fatal("repaired tree does not hold the legacy leaves")
+	}
+	p.compareStores(t)
+	p.repairs++
+}
+
+func treeLeafList(t *testing.T, tree *amst.Tree) []repocore.Leaf {
+	t.Helper()
+	var out []repocore.Leaf
+	if err := tree.Walk(func(k string, v acbor.CID) error {
+		out = append(out, repocore.Leaf{Key: k, Value: v})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // compareStores requires both block stores to hold the same blocks: what
@@ -573,14 +655,32 @@ func dropBlocks(t *testing.T, car []byte, root acbor.CID, drop func(acbor.CID) b
 	return out.Bytes()
 }
 
-// Tests 1 and 2: random batches give the same MST root, commit bytes, ops
-// and removedCids as the legacy code, and every #commit verifies with
-// indigo and inverts to prevData with atmos. Phases grow the repo, then
-// delete most of it so nodes merge.
+// Tests 1 and 2: random batches, through the legacy code and the new
+// repocore composition of applyWrites, on one repository per run. Phases
+// grow the repo, then delete most of it so nodes merge. What is checked:
+//
+//   - every batch: both refuse it or neither; same MST root, unsigned
+//     commit bytes, commit CID, ops and removedCids; the new firehose CAR
+//     has every block the legacy one had, plus only op path nodes; and both
+//     block stores hold the same blocks afterwards;
+//   - when legacy writes an untrimmed root (the one pinned difference), the
+//     new side opens that head, repairs it and both keep writing from the
+//     repaired commit (repairLegacyHead);
+//   - commits with distinct op paths and at least one op: the #commit
+//     verifies with indigo and inverts to prevData with atmos, and the
+//     legacy CAR does too (parity);
+//   - commits writing one path twice: neither verifier accepts those, before
+//     or after Step 5, so instead the CAR is checked to carry every op's
+//     path through the new tree and its record;
+//   - commits whose writes were all no-ops are counted, not verified.
+//
+// Negative controls: dropping the path nodes from the CAR must break every
+// verified commit, and dropping only the ones the commit did not write must
+// break every commit that has such nodes.
 func TestStep5WritesMatchLegacy(t *testing.T) {
 	r := rand.New(rand.NewSource(5))
 	runs := trials(6, testing.Short())
-	var commits, legacyBad, untrimmed, dupBatches, emptyBatches, extraCommits, extraNodes, dropAllBad, dropExtraBad, withOps int
+	var commits, legacyBad, repairs, afterRepair, dupBatches, dupChecked, emptyBatches, extraCommits, extraNodes, dropAllBad, dropExtraBad, withOps int
 	for run := range runs {
 		p := newStep5Pair(t)
 		live := map[string][]byte{}
@@ -591,11 +691,6 @@ func TestStep5WritesMatchLegacy(t *testing.T) {
 			}
 			writes := step5Batch(r, live, bias)
 			res, prevData, since := p.batch(t, writes)
-			if p.diverged {
-				untrimmed++
-				p, live = newStep5Pair(t), map[string][]byte{}
-				continue
-			}
 			if res == nil {
 				continue
 			}
@@ -606,19 +701,23 @@ func TestStep5WritesMatchLegacy(t *testing.T) {
 					extra++
 				}
 			}
-			if extra > 0 {
-				extraCommits++
-				extraNodes += extra
-			}
 			rev, err := repocore.ReadCommit(p.n.db, res.commit)
 			if err != nil {
 				t.Fatal(err)
 			}
 			// A batch writing one path twice emits two ops on it, before
-			// and after Step 5; neither verifier accepts that, so only
-			// batches with distinct op paths are verified.
+			// and after Step 5; neither verifier accepts that. Check the
+			// CAR is complete for its ops instead.
 			if duplicateOpPaths(res.ops) {
 				dupBatches++
+				if err := carCoversOps(t, res.car, res); err != nil {
+					t.Fatalf("run %d batch %d: %v", run, i, err)
+				}
+				// Negative control: without the path nodes it does not.
+				if len(res.pathNodes) > 0 && carCoversOps(t, dropBlocks(t, res.car, res.commit, func(c acbor.CID) bool { return res.pathNodes[c] }), res) == nil {
+					t.Fatalf("run %d batch %d: CAR check passed without path nodes", run, i)
+				}
+				dupChecked++
 				continue
 			}
 			// So is a batch whose writes were all no-ops: its CAR has no
@@ -630,17 +729,22 @@ func TestStep5WritesMatchLegacy(t *testing.T) {
 			if err := verifyCommit(p.ctx, res, res.car, prevData, rev.Rev, since); err != nil {
 				t.Fatalf("run %d batch %d: %v (writes %v)", run, i, err, writes)
 			}
-			// Negative controls: without the path nodes the commit cannot
-			// be inverted.
+			if p.repairs > 0 {
+				afterRepair++
+			}
+			// The legacy CAR verified too: indigo rewrote every path node,
+			// so its CAR carried them.
 			if verifyCommit(p.ctx, res, res.legacyCAR, prevData, rev.Rev, since) != nil {
 				legacyBad++
 			}
-			{
-				withOps++
-				if verifyCommit(p.ctx, res, dropBlocks(t, res.car, res.commit, func(c acbor.CID) bool { return res.pathNodes[c] }), prevData, rev.Rev, since) != nil {
-					dropAllBad++
-				}
-				if extra > 0 && verifyCommit(p.ctx, res, dropBlocks(t, res.car, res.commit, func(c acbor.CID) bool { return res.pathNodes[c] && !res.written[c] }), prevData, rev.Rev, since) != nil {
+			withOps++
+			if verifyCommit(p.ctx, res, dropBlocks(t, res.car, res.commit, func(c acbor.CID) bool { return res.pathNodes[c] }), prevData, rev.Rev, since) != nil {
+				dropAllBad++
+			}
+			if extra > 0 {
+				extraCommits++
+				extraNodes += extra
+				if verifyCommit(p.ctx, res, dropBlocks(t, res.car, res.commit, func(c acbor.CID) bool { return res.pathNodes[c] && !res.written[c] }), prevData, rev.Rev, since) != nil {
 					dropExtraBad++
 				}
 			}
@@ -649,12 +753,52 @@ func TestStep5WritesMatchLegacy(t *testing.T) {
 			}
 			p.compareStores(t)
 		}
+		repairs += p.repairs
 	}
-	t.Logf("%d commits, %d legacy untrimmed roots (pinned) (not verified: %d writing one path twice, %d with no ops); %d carried path nodes the commit did not write (%d nodes); dropping every path node broke %d of %d commits with ops; dropping only the unwritten ones broke %d; the legacy CAR failed verification for %d",
-		commits, untrimmed, dupBatches, emptyBatches, extraCommits, extraNodes, dropAllBad, withOps, dropExtraBad, legacyBad)
-	if dropAllBad != withOps {
+	t.Logf("%d commits; %d legacy untrimmed roots repaired, %d verified commits after a repair; %d writing one path twice (CAR checked: %d), %d with no ops; %d verified commits with ops; %d carried path nodes the commit did not write (%d nodes); dropping every path node broke %d; dropping only the unwritten ones broke %d; the legacy CAR failed verification for %d",
+		commits, repairs, afterRepair, dupBatches, dupChecked, emptyBatches, withOps, extraCommits, extraNodes, dropAllBad, dropExtraBad, legacyBad)
+	switch {
+	case commits == 0 || withOps == 0:
+		t.Fatal("no commits verified")
+	case legacyBad != 0:
+		t.Fatalf("the legacy CAR failed verification for %d commits", legacyBad)
+	case dropAllBad != withOps:
 		t.Fatalf("negative control: dropping path nodes broke only %d of %d commits", dropAllBad, withOps)
+	case dropExtraBad != extraCommits:
+		t.Fatalf("negative control: dropping unwritten path nodes broke only %d of %d commits", dropExtraBad, extraCommits)
+	case dupChecked != dupBatches:
+		t.Fatalf("checked %d of %d duplicate-path batches", dupChecked, dupBatches)
 	}
+	// The fixed seed reaches the untrimmed root and keeps writing after
+	// the repair; if it stops doing so, the repair path is untested here.
+	if !testing.Short() && (repairs == 0 || afterRepair == 0) {
+		t.Fatalf("no legacy untrimmed root repaired (%d) or no commit after one (%d)", repairs, afterRepair)
+	}
+}
+
+// carCoversOps checks a #commit CAR alone holds the commit, the path
+// through the new tree to every op's key, and every created or updated
+// record: what a relay needs to read the commit's ops.
+func carCoversOps(t *testing.T, carBytes []byte, res *newResult) error {
+	t.Helper()
+	car := memDB(carBlocks(t, carBytes))
+	if _, ok := car[res.commit]; !ok {
+		return fmt.Errorf("CAR lacks the commit")
+	}
+	for _, op := range res.ops {
+		if !op.IsCreate() && !op.IsUpdate() && !op.IsDelete() {
+			continue
+		}
+		if _, _, err := repocore.PathNodes(car, res.data, op.Path); err != nil {
+			return fmt.Errorf("CAR lacks the path to %s: %w", op.Path, err)
+		}
+		if op.Value != nil {
+			if _, ok := car[*op.Value]; !ok {
+				return fmt.Errorf("CAR lacks the record of %s", op.Path)
+			}
+		}
+	}
+	return nil
 }
 
 func duplicateOpPaths(ops []*repocore.Op) bool {
@@ -755,7 +899,7 @@ func TestStep5RecordProofMatchesLegacy(t *testing.T) {
 	live := map[string][]byte{}
 	for range trials(60, testing.Short()) {
 		p.batch(t, step5Batch(r, live, 0.1))
-		if p.diverged {
+		if p.repairs > 0 {
 			t.Fatal("legacy wrote an untrimmed root; pick another seed")
 		}
 	}
@@ -846,7 +990,7 @@ func TestStep5GCMatchesLegacy(t *testing.T) {
 	copyAll()
 	for range trials(80, testing.Short()) {
 		p.batch(t, step5Batch(r, live, 0.15))
-		if p.diverged {
+		if p.repairs > 0 {
 			t.Fatal("legacy wrote an untrimmed root; pick another seed")
 		}
 		copyAll()
