@@ -507,7 +507,11 @@ func TestLexdataMutatedCBOR(t *testing.T) {
 		seeds = append(seeds, b)
 	}
 
-	var both, lexOnlyReject, mutated int
+	for _, f := range oldEncodings(t) {
+		seeds = append(seeds, f.raw)
+	}
+
+	var both, lexOnlyReject, mutated, scanBlobs int
 	for i := range trials(60000, testing.Short()) {
 		in := bytes.Clone(seeds[i%len(seeds)])
 		if i >= len(seeds) {
@@ -545,6 +549,27 @@ func TestLexdataMutatedCBOR(t *testing.T) {
 
 		cm, cerr := legacyrecord.Unmarshal(in)
 		sm, serr := lexdata.DecodeStoredRecord(in)
+		// Blob accounting for stored values: whenever the old reader read
+		// a value, the structural scan finds exactly its blobs.
+		lr, lerr := lexdata.LegacyBlobRefs(in)
+		if cerr == nil {
+			if lerr != nil {
+				t.Fatalf("LegacyBlobRefs fails on a value the old reader read: %x: %v", in, lerr)
+			}
+			var want, got []string
+			for _, b := range atdata.ExtractBlobs(cm) {
+				want = append(want, cid.Cid(b.Ref).String())
+			}
+			for _, c := range lr {
+				got = append(got, c.String())
+			}
+			if !sameMultiset(want, got) {
+				t.Fatalf("LegacyBlobRefs differs for %x\n old=%v\n new=%v", in, want, got)
+			}
+			if len(want) > 0 {
+				scanBlobs++
+			}
+		}
 		switch {
 		case cerr == nil && serr == nil:
 			if !reflect.DeepEqual(norm(cm), norm(sm)) {
@@ -563,8 +588,8 @@ func TestLexdataMutatedCBOR(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("%d inputs (%d mutated): both accept %d, lexdata-only refusal %d", trials(60000, testing.Short()), mutated, both, lexOnlyReject)
-	if both < 300 || lexOnlyReject == 0 {
+	t.Logf("%d inputs (%d mutated): both accept %d, lexdata-only refusal %d, scans with blobs %d", trials(60000, testing.Short()), mutated, both, lexOnlyReject, scanBlobs)
+	if both < 300 || lexOnlyReject == 0 || scanBlobs < 100 {
 		t.Fatalf("corpus too thin: both=%d lexOnlyReject=%d", both, lexOnlyReject)
 	}
 }
@@ -681,5 +706,83 @@ func TestRefusalExcuses(t *testing.T) {
 	b, _ := hex.DecodeString("a26524747970656178616601")
 	if rawCanonical(b) {
 		t.Fatal("unsorted keys judged canonical")
+	}
+}
+
+type oldEncoding struct {
+	name  string
+	raw   []byte
+	blobs []cid.Cid
+}
+
+// oldEncodings are values an older cocoon stored that the strict reader
+// refuses: CIDv0 links and blob refs (indigo accepted them from clients), a
+// legacy {cid, mimeType} blob kept as imported, and a float32 beside a blob
+// (accepted by the old import fallback).
+func oldEncodings(t *testing.T) []oldEncoding {
+	t.Helper()
+	v0, _ := cid.Decode("QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG")
+	img := rawCID([]byte("img"))
+	dump := func(m map[string]any) []byte {
+		b, err := ipldcbor.DumpObject(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	text := func(s string) string {
+		if len(s) >= 24 {
+			t.Fatal("short strings only")
+		}
+		return fmt.Sprintf("%02x", 0x60+len(s)) + hex.EncodeToString([]byte(s))
+	}
+	link := "d82a" + fmt.Sprintf("58%02x00", len(img.Bytes())+1) + hex.EncodeToString(img.Bytes())
+	f32, err := hex.DecodeString("a3" +
+		text("b") + "a4" + text("ref") + link + text("size") + "01" + text("$type") + text("blob") + text("mimeType") + text("a") +
+		text("f") + "fa3fc00000" +
+		text("$type") + text("x.y.z"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []oldEncoding{
+		{"cidv0-link-and-ref", dump(map[string]any{"$type": "x.y.z", "l": v0, "b": map[string]any{"$type": "blob", "ref": v0, "mimeType": "a", "size": 1}}), []cid.Cid{v0}},
+		{"legacy-blobs", dump(map[string]any{"$type": "x.y.z", "old": map[string]any{"cid": img.String(), "mimeType": "image/png"}, "n": []any{map[string]any{"cid": v0.String(), "mimeType": "b"}}}), []cid.Cid{img, v0}},
+		{"float32-beside-blob", f32, []cid.Cid{img}},
+	}
+}
+
+// TestLegacyBlobRefsOldEncodings pins the scan on each old encoding: the
+// strict reader refuses it, the old reader read it, and the scan finds the
+// same blobs the old code counted.
+func TestLegacyBlobRefsOldEncodings(t *testing.T) {
+	for _, f := range oldEncodings(t) {
+		t.Run(f.name, func(t *testing.T) {
+			old, err := legacyrecord.Unmarshal(f.raw)
+			if err != nil {
+				t.Fatalf("old reader refuses the fixture: %v", err)
+			}
+			if f.name != "legacy-blobs" {
+				if _, err := lexdata.DecodeStoredRecord(f.raw); err == nil {
+					t.Fatal("strict reader reads the fixture; it tests nothing")
+				}
+			}
+			var want, got, fixture []string
+			for _, b := range atdata.ExtractBlobs(old) {
+				want = append(want, cid.Cid(b.Ref).String())
+			}
+			refs, err := lexdata.LegacyBlobRefs(f.raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range refs {
+				got = append(got, c.String())
+			}
+			for _, c := range f.blobs {
+				fixture = append(fixture, c.String())
+			}
+			if !sameMultiset(want, got) || !sameMultiset(want, fixture) {
+				t.Fatalf("blobs: old code %v, scan %v, fixture %v", want, got, fixture)
+			}
+		})
 	}
 }

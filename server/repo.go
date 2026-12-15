@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -883,10 +884,39 @@ func getBlobCidsFromCbor(cbor []byte) ([]cid.Cid, error) {
 	return cids, nil
 }
 
+// storedBlobCids is getBlobCidsFromCbor for a value already in the records
+// table. A value the current reader refuses but that is well-formed CBOR was
+// written by an older version (a CIDv0 link from a client, an encoding the
+// old import fallback accepted). Its blob references are still found, with
+// lexdata.LegacyBlobRefs, so reference counts and the public blob index stay
+// exact and garbage collection never frees a blob it still names. Only a
+// value that is not CBOR at all is an error, as before.
+func storedBlobCids(record models.Record) ([]cid.Cid, error) {
+	cids, err := getBlobCidsFromCbor(record.Value)
+	if err == nil {
+		return cids, nil
+	}
+	legacy, lerr := lexdata.LegacyBlobRefs(record.Value)
+	if lerr != nil {
+		return nil, err
+	}
+	slog.Default().Warn("stored record is unreadable by the current reader; counting its blobs from a structural scan",
+		"did", record.Did, "collection", record.Nsid, "rkey", record.Rkey, "error", err)
+	seen := make(map[cid.Cid]bool, len(legacy))
+	cids = cids[:0]
+	for _, c := range legacy {
+		if !seen[c] {
+			seen[c] = true
+			cids = append(cids, c)
+		}
+	}
+	return cids, nil
+}
+
 func countBlobRefs(records []models.Record) (map[cid.Cid]int, error) {
 	refs := make(map[cid.Cid]int)
 	for _, record := range records {
-		cids, err := getBlobCidsFromCbor(record.Value)
+		cids, err := storedBlobCids(record)
 		if err != nil {
 			return nil, err
 		}
@@ -1032,7 +1062,7 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record,
 	var cids []cid.Cid
 	if record.Cid != "" {
 		var err error
-		cids, err = getBlobCidsFromCbor(record.Value)
+		cids, err = storedBlobCids(record)
 		if err != nil {
 			return nil, err
 		}
@@ -1076,7 +1106,8 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			if err := tx.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, entry.Nsid, entry.Rkey).Scan(&old).Error; err != nil {
 				return err
 			}
-			previous, err := getBlobCidsFromCbor(old.Value)
+			old.Did, old.Nsid, old.Rkey = did, entry.Nsid, entry.Rkey
+			previous, err := storedBlobCids(old)
 			if err != nil {
 				return err
 			}

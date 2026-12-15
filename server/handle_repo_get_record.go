@@ -52,6 +52,7 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 
 	val, err := lexdata.DecodeStoredRecord(record.Value)
 	if err != nil {
+		s.logger.Warn("stored record is unreadable", "did", record.Did, "collection", record.Nsid, "rkey", record.Rkey, "error", err)
 		return helpers.ServerError(e, nil)
 	}
 

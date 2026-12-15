@@ -55,7 +55,7 @@ func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 	resp.RepoBlocks = blockCtResp.Ct
 
 	var records []models.Record
-	if err := s.db.Raw(ctx, "SELECT value FROM records WHERE did = ?", nil, urepo.Repo.Did).Scan(&records).Error; err != nil {
+	if err := s.db.Raw(ctx, "SELECT did, nsid, rkey, value FROM records WHERE did = ?", nil, urepo.Repo.Did).Scan(&records).Error; err != nil {
 		logger.Error("error getting records", "error", err)
 		return helpers.ServerError(e, nil)
 	}

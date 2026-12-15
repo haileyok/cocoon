@@ -523,7 +523,10 @@ func (s *Server) handleSpaceListRecords(e echo.Context) error {
 			if !excludeValues {
 				v, err := decodeSpaceValue(r.Value)
 				if err != nil {
-					return nil, err
+					// Stored by an older version and refused by the current
+					// reader: leave the record out instead of failing the page.
+					s.logger.Warn("skipping unreadable space record", "uri", r.Uri, "error", err)
+					continue
 				}
 				out["value"] = v
 			}
@@ -593,9 +596,12 @@ func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 			if !excludeValues && op.Value != nil {
 				v, err := decodeSpaceValue(op.Value)
 				if err != nil {
-					return nil, err
+					// Keep the op so the rev sequence stays whole; only its
+					// unreadable value (from an older version) is left out.
+					s.logger.Warn("omitting unreadable space oplog value", "space", p.ref.String(), "rev", op.Rev, "error", err)
+				} else {
+					m["value"] = v
 				}
-				m["value"] = v
 			}
 			out = append(out, m)
 		}

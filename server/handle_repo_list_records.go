@@ -100,7 +100,11 @@ func (s *Server) handleListRecords(e echo.Context) error {
 	for _, r := range records {
 		val, err := lexdata.DecodeStoredRecord(r.Value)
 		if err != nil {
-			return err
+			// Written by an older version and refused by the current reader
+			// (see storedBlobCids). Leave it out rather than fail the page;
+			// the cursor still advances past it.
+			logger.Warn("skipping unreadable stored record", "did", r.Did, "collection", r.Nsid, "rkey", r.Rkey, "error", err)
+			continue
 		}
 
 		items = append(items, ComAtprotoRepoListRecordsRecordItem{
