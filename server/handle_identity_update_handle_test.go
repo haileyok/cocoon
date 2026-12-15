@@ -879,8 +879,9 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 	legacyP256Multibase := "z" + base58.Encode(p256Pub.(*atcrypto.PublicKeyP256).UncompressedBytes())
 
 	rawAcceptCases := []struct {
-		name string
-		raw  string
+		name           string
+		raw            string
+		wantRoundTrips []string
 	}{
 		{
 			name: "raw json string @context, object-valued unrelated serviceEndpoint, and legacy k256 key",
@@ -907,6 +908,10 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 					}
 				]
 			}`, webDid, newHandle, webDid, webDid, legacyK256Multibase, testHostname),
+			wantRoundTrips: []string{
+				`"@context":"https://www.w3.org/ns/did/v1"`,
+				`"serviceEndpoint":{"origins":["https://alice.example.com"]}`,
+			},
 		},
 		{
 			name: "raw json array @context with inline object and legacy p256 key",
@@ -926,6 +931,9 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 					"serviceEndpoint": "https://%s"
 				}]
 			}`, webDid, newHandle, webDid, legacyP256Multibase, webDid, testHostname),
+			wantRoundTrips: []string{
+				`"@context":["https://www.w3.org/ns/did/v1",{"@vocab":"https://example.com/vocab#"}]`,
+			},
 		},
 	}
 
@@ -956,6 +964,20 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			actor, err := s.getActorByHandle(context.Background(), newHandle)
 			if err != nil || actor.Did != webDid {
 				t.Fatalf("DB handle not updated: %v %v", actor, err)
+			}
+			// Verify describeRepo round-trips inline JSON-LD contexts and
+			// structured serviceEndpoint values without discarding them.
+			descCtx, descRec := newRequestContext(http.MethodGet, "/xrpc/com.atproto.repo.describeRepo?repo="+webDid, "", nil)
+			if err := s.handleDescribeRepo(descCtx); err != nil {
+				t.Fatal(err)
+			}
+			if descRec.Code != http.StatusOK {
+				t.Fatalf("describeRepo got %d %s, want 200", descRec.Code, descRec.Body.String())
+			}
+			for _, want := range tc.wantRoundTrips {
+				if !strings.Contains(descRec.Body.String(), want) {
+					t.Fatalf("describeRepo body = %s, want substring %s", descRec.Body.String(), want)
+				}
 			}
 			select {
 			case evt := <-evts:
@@ -1109,23 +1131,31 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	_ = cache.PutDoc(alice.Did, &identity.DidDoc{Id: alice.Did})
 	_ = cache.PutDoc(bob.Did, &identity.DidDoc{Id: bob.Did})
 
+	// Both accounts can still submit PLC operations when racing concurrently
+	// under separate per-DID locks. The database UNIQUE index enforces
+	// exclusive local ownership and returns HandleNotAvailable to the loser,
+	// whose cached DID doc is busted; the losing account may need to reassert
+	// its previous handle on PLC.
+	aliceRepo := mustRepoActor(t, s, alice.Did)
+	bobRepo := mustRepoActor(t, s, bob.Did)
+
 	type outcome struct {
 		did  string
 		code int
 		body string
 	}
 	results := make(chan outcome, 2)
-	run := func(acct *testAccount) {
+	run := func(repo *models.RepoActor) {
 		e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"`+target+`"}`, nil)
-		e.Set("repo", mustRepoActor(t, s, acct.Did))
+		e.Set("repo", repo)
 		if err := s.handleIdentityUpdateHandle(e); err != nil {
-			t.Errorf("unexpected handler error for %s: %v", acct.Did, err)
+			t.Errorf("unexpected handler error for %s: %v", repo.Repo.Did, err)
 		}
-		results <- outcome{did: acct.Did, code: rec.Code, body: rec.Body.String()}
+		results <- outcome{did: repo.Repo.Did, code: rec.Code, body: rec.Body.String()}
 	}
 
-	go run(alice)
-	go run(bob)
+	go run(aliceRepo)
+	go run(bobRepo)
 
 	r1, r2 := <-results, <-results
 	var winner, loser outcome

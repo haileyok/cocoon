@@ -306,6 +306,10 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 			}
 		}
 		if other, lookupErr := s.getActorByHandle(dbCtx, req.Handle); lookupErr == nil && other.Did != repo.Repo.Did {
+			// Two DIDs racing for the same handle take separate per-DID locks,
+			// so the loser may have already posted a PLC op before hitting the
+			// unique index; its doc cache is busted above and it may need to
+			// reassert its previous handle.
 			return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
 		}
 		logger.Error("error updating handle in db", "error", res.Error)
