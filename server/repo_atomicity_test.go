@@ -164,7 +164,7 @@ func TestRepoWriteAtomicity(t *testing.T) {
 				if err := s.db.Client().Where("did = ? AND nsid = ? AND rkey = ?", account.Did, "app.bsky.feed.post", key).First(&stored).Error; err != nil {
 					t.Fatal(err)
 				}
-				block, err := s.getBlockstore(account.Did).Get(context.Background(), leaves["app.bsky.feed.post/"+key])
+				block, err := s.testBlockstore(account.Did).Get(context.Background(), leaves["app.bsky.feed.post/"+key])
 				if err != nil {
 					t.Fatal(err)
 				}

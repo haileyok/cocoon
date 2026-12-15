@@ -8,14 +8,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/ipfscompat"
+	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/recording_blockstore"
+	"github.com/jcalabro/atmos/cbor"
+	amst "github.com/jcalabro/atmos/mst"
+
 	"github.com/bluesky-social/indigo/api/atproto"
-	atp "github.com/bluesky-social/indigo/atproto/repo"
-	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
 	atcrypto "github.com/jcalabro/atmos/crypto"
-	"github.com/multiformats/go-multihash"
 )
 
 // walkMstLeaves opens the repo at its current head and collects every leaf
@@ -30,18 +33,11 @@ func walkMstLeaves(t *testing.T, s *Server, did string) map[string]cid.Cid {
 	if err != nil {
 		t.Fatalf("cast root: %v", err)
 	}
-	r, err := openRepo(context.Background(), s.getBlockstore(did), root, did)
+	r, err := s.openTestRepo(t, did, root)
 	if err != nil {
 		t.Fatalf("openRepo: %v", err)
 	}
-	leaves := map[string]cid.Cid{}
-	if err := r.MST.Walk(func(key []byte, val cid.Cid) error {
-		leaves[string(key)] = val
-		return nil
-	}); err != nil {
-		t.Fatalf("walk mst: %v", err)
-	}
-	return leaves
+	return treeLeaves(t, r)
 }
 
 // currentRoot returns the repo's current head commit CID.
@@ -62,26 +58,17 @@ func currentRoot(t *testing.T, s *Server, did string) cid.Cid {
 // every MST node block in the tree (not record blocks).
 func collectTreeStructuralCids(t *testing.T, s *Server, did string, root cid.Cid) map[cid.Cid]struct{} {
 	t.Helper()
-	r, err := openRepo(context.Background(), s.getBlockstore(did), root, did)
+	bs := s.getBlockstore(context.Background(), did)
+	commit, err := readRepoCommit(bs, toAtmos(t, root))
 	if err != nil {
-		t.Fatalf("openRepo: %v", err)
+		t.Fatalf("read commit: %v", err)
 	}
 	out := map[cid.Cid]struct{}{}
-	var walk func(n *mst.Node)
-	walk = func(n *mst.Node) {
-		if n == nil {
-			return
-		}
-		if n.CID != nil {
-			out[*n.CID] = struct{}{}
-		}
-		for _, e := range n.Entries {
-			if e.Child != nil {
-				walk(e.Child)
-			}
-		}
+	if err := repocore.WalkNodes(bs, commit.Data, func(c cbor.CID) {
+		out[ipfscompat.ToIPFS(c)] = struct{}{}
+	}, func(string, cbor.CID) {}); err != nil {
+		t.Fatalf("walk mst: %v", err)
 	}
-	walk(r.MST.Root)
 	return out
 }
 
@@ -109,7 +96,7 @@ func blockExists(t *testing.T, s *Server, did string, c cid.Cid) bool {
 // in-memory inserts map is empty and the DB is consulted directly).
 func blockstoreHas(t *testing.T, s *Server, did string, c cid.Cid) bool {
 	t.Helper()
-	bs := s.getBlockstore(did)
+	bs := s.testBlockstore(did)
 	_, err := bs.Get(context.Background(), c)
 	return err == nil
 }
@@ -294,7 +281,7 @@ func TestApplyWritesRemovesSupersededCommitBlocks(t *testing.T) {
 	acct := s.createTestAccount(t, "alice.pds.test")
 	genesisRoot, _ := s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
 
-	if !blockExists(t, s, acct.Did, genesisRoot) {
+	if !blockExists(t, s, acct.Did, ipfscompat.ToIPFS(genesisRoot)) {
 		t.Fatal("genesis commit block missing before write")
 	}
 
@@ -305,7 +292,7 @@ func TestApplyWritesRemovesSupersededCommitBlocks(t *testing.T) {
 		Record:     rmPostRecord("hello"),
 	})
 
-	if blockExists(t, s, acct.Did, genesisRoot) {
+	if blockExists(t, s, acct.Did, ipfscompat.ToIPFS(genesisRoot)) {
 		t.Fatal("previous commit block still present after new commit")
 	}
 
@@ -314,7 +301,7 @@ func TestApplyWritesRemovesSupersededCommitBlocks(t *testing.T) {
 	if !blockstoreHas(t, s, acct.Did, root) {
 		t.Fatal("current commit block missing")
 	}
-	if _, err := openRepo(context.Background(), s.getBlockstore(acct.Did), root, acct.Did); err != nil {
+	if _, err := s.openTestRepo(t, acct.Did, root); err != nil {
 		t.Fatalf("repo no longer opens from current root: %v", err)
 	}
 }
@@ -403,7 +390,7 @@ func TestApplyWritesFirehoseAfterRemovals(t *testing.T) {
 
 	// parse the event CAR and check every block it advertises can be read back
 	// from the blockstore
-	bs := s.getBlockstore(acct.Did)
+	bs := s.testBlockstore(acct.Did)
 	cr, err := car.NewCarReader(bytes.NewReader(evt.Blocks))
 	if err != nil {
 		t.Fatalf("parse event car: %v", err)
@@ -547,82 +534,97 @@ func TestApplyWritesBatchUpdateThenDeleteCleansBlock(t *testing.T) {
 	}
 }
 
-// TestComputeRemovedCids unit-tests the diff helper directly.
-func TestComputeRemovedCids(t *testing.T) {
-	// mkcid builds a valid CIDv1 (dag-cbor, sha2-256) from arbitrary bytes.
-	mkcid := func(s string) cid.Cid {
-		pref := cid.NewPrefixV1(cid.DagCBOR, multihash.SHA2_256)
-		c, err := pref.Sum([]byte(s))
-		if err != nil {
-			t.Fatalf("sum: %v", err)
-		}
-		return c
-	}
+// TestRemovedBlocks unit-tests repocore.RemovedBlocks directly.
+func TestRemovedBlocks(t *testing.T) {
+	// leaf returns the record CID a tree assigns to the given key.
+	leaf := func(key string) cbor.CID { return cbor.ComputeCID(cbor.CodecDagCBOR, []byte("leaf-"+key)) }
+	prevCommit := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("prev-commit"))
+	newCommit := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("new-commit"))
 
-	// leaf returns the leaf CID a build() tree assigned to the given key.
-	leaf := func(key string) cid.Cid { return mkcid("leaf-" + key) }
-
-	build := func(keys ...string) *mst.Node {
-		tree := mst.NewEmptyTree()
+	// commit stores a tree holding keys and returns its root.
+	base := amst.NewMemBlockStore()
+	commit := func(keys ...string) cbor.CID {
+		tree := amst.NewTree(base)
 		for _, k := range keys {
-			if _, err := tree.Insert([]byte(k), leaf(k)); err != nil {
-				t.Fatalf("insert: %v", err)
+			if err := tree.Insert(k, leaf(k)); err != nil {
+				t.Fatal(err)
 			}
 		}
-		if _, err := tree.RootCID(); err != nil {
-			t.Fatalf("root: %v", err)
+		root, err := tree.WriteBlocks(base)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return tree.Root
+		return root
 	}
-
-	newRoot := mkcid("new-root")
-	prevRoot := mkcid("prev-root")
-	newBlock := mkcid("new-block")
-
-	t.Run("identical trees remove nothing", func(t *testing.T) {
-		n := build("app.bsky.feed.post/aaa")
-		removed := computeRemovedCids(n, n, nil, nil, newRoot)
-		if len(removed) != 0 {
-			t.Fatalf("expected no removals, got %v", removed)
+	// apply applies edits (nil removes) to the tree at prev, as applyWrites
+	// does, and returns the set RemovedBlocks reports.
+	apply := func(prev cbor.CID, edits map[string]*cbor.CID, extra ...[]byte) (map[cbor.CID]bool, cbor.CID) {
+		rbs := recording_blockstore.New(base)
+		tree := amst.LoadTree(rbs, prev)
+		var ops []*repocore.Op
+		for k, v := range edits {
+			op, err := repocore.ApplyOp(tree, k, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ops = append(ops, op)
 		}
-	})
-
-	t.Run("superseded node and prev commit removed", func(t *testing.T) {
-		prev := build("app.bsky.feed.post/aaa", "app.bsky.feed.post/bbb")
-		curr := build("app.bsky.feed.post/aaa", "app.bsky.feed.post/ccc")
-		removed := computeRemovedCids(prev, curr, []cid.Cid{prevRoot}, nil, newRoot)
-		set := map[cid.Cid]bool{}
+		for _, b := range extra {
+			if err := rbs.PutBlock(cbor.ComputeCID(cbor.CodecDagCBOR, b), b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		data, err := tree.WriteBlocks(rbs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		removed, err := repocore.RemovedBlocks(rbs, tree, prev, data, prevCommit, newCommit, ops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set := map[cbor.CID]bool{}
 		for _, c := range removed {
 			set[c] = true
 		}
-		if !set[prevRoot] {
-			t.Fatalf("prev commit not removed: %v", removed)
+		return set, data
+	}
+	aaa, bbb, ccc := "app.bsky.feed.post/aaa", "app.bsky.feed.post/bbb", "app.bsky.feed.post/ccc"
+
+	t.Run("unchanged tree removes only the previous commit", func(t *testing.T) {
+		prev := commit(aaa)
+		removed, _ := apply(prev, nil)
+		if len(removed) != 1 || !removed[prevCommit] {
+			t.Fatalf("expected only the previous commit removed, got %v", removed)
 		}
-		if !set[leaf("app.bsky.feed.post/bbb")] {
-			t.Fatalf("bbb record block not removed: %v", removed)
+	})
+
+	t.Run("superseded node, record and prev commit removed", func(t *testing.T) {
+		prev := commit(aaa, bbb)
+		c := leaf(ccc)
+		removed, data := apply(prev, map[string]*cbor.CID{bbb: nil, ccc: &c})
+		if !removed[prevCommit] || !removed[prev] || !removed[leaf(bbb)] {
+			t.Fatalf("expected previous commit, root and bbb removed, got %v", removed)
 		}
-		// aaa's leaf (index 0) must be kept in both trees
-		if set[leaf("app.bsky.feed.post/aaa")] {
-			t.Fatalf("live leaf removed: %v", removed)
+		if removed[leaf(aaa)] || removed[data] || removed[newCommit] {
+			t.Fatalf("live block removed: %v", removed)
 		}
 	})
 
 	t.Run("unlinked new block removed", func(t *testing.T) {
-		n := build("app.bsky.feed.post/aaa")
-		removed := computeRemovedCids(n, n, nil, []cid.Cid{newBlock}, newRoot)
-		if len(removed) != 1 || removed[0] != newBlock {
-			t.Fatalf("expected only the unlinked new block removed, got %v", removed)
+		prev := commit(aaa)
+		stray := []byte("stray")
+		removed, _ := apply(prev, nil, stray)
+		if !removed[cbor.ComputeCID(cbor.CodecDagCBOR, stray)] {
+			t.Fatalf("expected the unlinked new block removed, got %v", removed)
 		}
 	})
 
-	t.Run("new root always kept", func(t *testing.T) {
-		prev := build("app.bsky.feed.post/aaa")
-		curr := build("app.bsky.feed.post/aaa")
-		removed := computeRemovedCids(prev, curr, []cid.Cid{newRoot}, []cid.Cid{newRoot}, newRoot)
-		for _, c := range removed {
-			if c == newRoot {
-				t.Fatalf("new root removed: %v", removed)
-			}
+	t.Run("record moved to another key is kept", func(t *testing.T) {
+		prev := commit(aaa, bbb)
+		moved := leaf(bbb)
+		removed, _ := apply(prev, map[string]*cbor.CID{bbb: nil, ccc: &moved})
+		if removed[moved] {
+			t.Fatalf("record still linked under another key removed: %v", removed)
 		}
 	})
 }
@@ -665,40 +667,35 @@ func TestApplyWritesRepoStillVerifies(t *testing.T) {
 	})
 
 	root := currentRoot(t, s, acct.Did)
-	bs := s.getBlockstore(acct.Did)
+	bs := s.testBlockstore(acct.Did)
 
-	r, err := openRepo(ctx, bs, root, acct.Did)
+	// Opening loads and checks every node (atmos rejects non-canonical
+	// trees on load).
+	r, err := s.openTestRepo(t, acct.Did, root)
 	if err != nil {
 		t.Fatalf("open repo from current root: %v", err)
 	}
 
-	// MST structural verification
-	if err := r.MST.Verify(); err != nil {
-		t.Fatalf("mst verify: %v", err)
-	}
-
 	// commit signature verification
-	blk, err := bs.Get(ctx, root)
+	commit, err := readRepoCommit(bs, toAtmos(t, root))
 	if err != nil {
-		t.Fatalf("get commit block: %v", err)
+		t.Fatalf("read commit: %v", err)
 	}
-	var commit atp.Commit
-	if err := commit.UnmarshalCBOR(bytes.NewReader(blk.RawData())); err != nil {
-		t.Fatalf("unmarshal commit: %v", err)
+	if err := repocore.VerifyStructure(commit); err != nil {
+		t.Fatalf("commit structure: %v", err)
 	}
 	priv, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatalf("parse private key: %v", err)
 	}
-	pub := priv.PublicKey()
-	if err := verifyCommitSignature(&commit, pub); err != nil {
+	if err := commit.VerifySignature(priv.PublicKey()); err != nil {
 		t.Fatalf("commit signature verification failed: %v", err)
 	}
-	mstRoot, err := r.MST.RootCID()
+	mstRoot, err := r.tree.RootCID()
 	if err != nil {
 		t.Fatalf("mst root: %v", err)
 	}
-	if commit.Data != *mstRoot {
+	if commit.Data != mstRoot {
 		t.Fatalf("commit data root %s does not match MST root %s", commit.Data, mstRoot)
 	}
 

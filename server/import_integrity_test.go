@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/ipfscompat"
+	"github.com/jcalabro/atmos/cbor"
+
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -36,7 +39,7 @@ func importFixture(t *testing.T, did string, paths []string, records ...Marshala
 		if len(records) > 0 {
 			rec = records[i]
 		}
-		c, err := putRecordBlock(ctx, bs, &rec)
+		c, err := indigoPutRecordBlock(ctx, bs, &rec)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -48,7 +51,7 @@ func importFixture(t *testing.T, did string, paths []string, records ...Marshala
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, _, err := commitRepo(ctx, bs, r, key.Bytes())
+	root, _, err := indigoCommitRepo(ctx, bs, r, key.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +101,7 @@ func TestImportRevisionOrdering(t *testing.T) {
 		_, all, r := importFixture(t, account.Did, []string{"app.bsky.feed.post/one"}, record)
 		clock := syntax.ClockFromTID(syntax.NewTIDFromTime(time.Now().Add(offset), 7))
 		r.Clock = &clock
-		root, sourceRev, err := commitRepo(context.Background(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
+		root, sourceRev, err := indigoCommitRepo(context.Background(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -146,7 +149,7 @@ func TestImportRevisionOrdering(t *testing.T) {
 		t.Run(seed.String(), func(t *testing.T) {
 			clock := syntax.ClockFromTID(syntax.TID(seed))
 			r.Clock = &clock
-			root, _, err := commitRepo(t.Context(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
+			root, _, err := indigoCommitRepo(t.Context(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -166,18 +169,17 @@ func TestImportRevisionOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, err := cid.Cast(destination.Root)
+	head, err := cbor.ParseCIDBytes(destination.Root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bs := s.getBlockstore(account.Did)
-	live, err := openRepo(t.Context(), bs, head, account.Did)
+	bs := s.getBlockstore(t.Context(), account.Did)
+	live, err := openRepo(bs, head, account.Did)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyClock := syntax.ClockFromTID(syntax.NewTIDFromTime(time.Now().Add(24*time.Hour), 7))
-	live.Clock = &legacyClock
-	head, legacyRev, err := commitRepo(t.Context(), bs, live, account.SigningKey)
+	live.clock = atmos.ClockFromTID(atmos.NewTIDFromTime(time.Now().Add(24*time.Hour), 7))
+	head, legacyRev, err := commitRepo(bs, live, account.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,28 +475,24 @@ func TestImportReplacesRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		newRoot, err := cid.Cast(repo.Root)
+		newRoot, err := cbor.ParseCIDBytes(repo.Root)
 		if err != nil {
 			t.Fatal(err)
 		}
-		loaded, err := openRepo(context.Background(), s.getBlockstore(account.Did), newRoot, account.Did)
+		bs := s.getBlockstore(context.Background(), account.Did)
+		loaded, err := openRepo(bs, newRoot, account.Did)
 		if err != nil {
 			t.Fatal(err)
 		}
-		block, err := loaded.RecordStore.Get(context.Background(), newRoot)
+		commit, err := readRepoCommit(bs, newRoot)
 		if err != nil {
-			t.Fatal(err)
-		}
-		var commit atp.Commit
-		if err := commit.UnmarshalCBOR(bytes.NewReader(block.RawData())); err != nil {
 			t.Fatal(err)
 		}
 		key, err := atcrypto.ParsePrivateK256(account.SigningKey)
 		if err != nil {
 			t.Fatal(err)
 		}
-		pub := key.PublicKey()
-		if err := verifyCommitSignature(&commit, pub); err != nil {
+		if err := commit.VerifySignature(key.PublicKey()); err != nil {
 			t.Fatal(err)
 		}
 		if commit.Rev != repo.Rev || commit.DID != account.Did {
@@ -504,16 +502,16 @@ func TestImportReplacesRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if expectedData == nil || commit.Data != *expectedData {
+		if expectedData == nil || ipfscompat.ToIPFS(commit.Data) != *expectedData {
 			t.Fatal("import changed the source tree")
 		}
 		for _, record := range records {
-			c, err := loaded.MST.Get([]byte(record.Nsid + "/" + record.Rkey))
+			c, err := loaded.tree.Get(record.Nsid + "/" + record.Rkey)
 			if err != nil || c == nil || c.String() != record.Cid {
 				t.Fatal("record index differs from committed tree")
 			}
-			block, err := loaded.RecordStore.Get(context.Background(), *c)
-			if err != nil || !bytes.Equal(block.RawData(), record.Value) {
+			block, err := bs.GetBlock(*c)
+			if err != nil || !bytes.Equal(block, record.Value) {
 				t.Fatal("record bytes differ from blockstore")
 			}
 		}

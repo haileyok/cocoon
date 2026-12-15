@@ -61,13 +61,15 @@ func parseRepoSwap(raw json.RawMessage, nullable bool) (*repoSwap, error) {
 type ComAtprotoRepoApplyWritesInput struct {
 	Repo       string                          `json:"repo" validate:"required,atproto-did"`
 	Validate   *bool                           `json:"validate,omitempty"`
-	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes"`
+	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes" validate:"dive"`
 	SwapCommit json.RawMessage                 `json:"swapCommit,omitempty"`
 }
 
 type ComAtprotoRepoApplyWritesItem struct {
-	Type       string          `json:"$type"`
-	Collection string          `json:"collection"`
+	Type string `json:"$type"`
+	// Checked by RepoMan.applyWrites: an NSID for creates and updates, any
+	// valid MST key for deletes (older cocoon stored other collections).
+	Collection string          `json:"collection" validate:"required"`
 	Rkey       string          `json:"rkey"`
 	Value      *MarshalableMap `json:"value,omitempty"`
 }
@@ -134,6 +136,9 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		var downErr errAccountTakenDown
 		if errors.As(err, &downErr) {
 			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
+		}
+		if errors.Is(err, errInvalidCollection) {
+			return helpers.InputError(e, nil)
 		}
 		if errors.Is(err, errInvalidSwap) {
 			return e.JSON(400, map[string]string{"error": "InvalidSwap"})

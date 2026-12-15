@@ -64,7 +64,7 @@ func importRawCAR(t *testing.T, did string, rawRecords map[string][]byte) []byte
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, _, err := commitRepo(ctx, bs, r, key.Bytes())
+	root, _, err := indigoCommitRepo(ctx, bs, r, key.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}

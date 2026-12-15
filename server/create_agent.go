@@ -6,13 +6,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jcalabro/atmos/cbor"
+
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
-	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"golang.org/x/crypto/bcrypt"
@@ -159,7 +160,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 				Time:   time.Now().Format(httpclient.ISO8601),
 			},
 		})
-		if root, err := cid.Cast(urepo.Root); err == nil {
+		if root, err := cbor.ParseCIDBytes(urepo.Root); err == nil {
 			if err := s.emitRepoSync(ctx, did, urepo.Rev, root); err != nil {
 				logger.Error("error emitting repo sync event", "error", err)
 			}

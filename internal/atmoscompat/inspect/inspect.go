@@ -127,6 +127,16 @@ var Keys = []string{
 	KeyEventNonEmptyBlobs,
 	KeyEventEmptyBlocks,
 	KeyEventRoundTrip,
+	KeyHeadCommitDiffers,
+	KeyHeadCommitStructure,
+	KeyHeadMSTAtmosLoad,
+	KeyHeadMSTDiffers,
+	KeyHeadRecordsDiffer,
+	KeyHeadRepairUntrimmedRoot,
+	KeyHeadRepairNonMaximalPrefix,
+	KeyHeadRepairInvalidKeys,
+	KeyHeadRepairImpossible,
+	KeyHeadNonNSIDCollections,
 }
 
 // Run inspects the database. It opens one read-only transaction and only
@@ -162,6 +172,7 @@ func Run(ctx context.Context, db *sql.DB, dialect Dialect) (*Report, error) {
 		in.recordValues("records", "did || '/' || nsid || '/' || rkey", legacyrecord.Unmarshal, lexdata.DecodeStoredRecord),
 		in.recordValues("space_records", "uri", atdata.UnmarshalCBOR, lexdata.DecodeCBOR),
 		in.events,
+		in.repoHeads,
 	}
 	for _, step := range steps {
 		if err := step(); err != nil {

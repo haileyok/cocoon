@@ -6,13 +6,13 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/jcalabro/atmos/cbor"
+
 	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
 	"gorm.io/gorm"
 )
@@ -104,7 +104,7 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 	// Active currently covers deactivation; takedowns must also stay private.
 	res.Inactive = !urepo.Active() || urepo.TakenDown()
 
-	head, err := cid.Cast(urepo.Repo.Root)
+	head, err := cbor.ParseCIDBytes(urepo.Repo.Root)
 	if err != nil {
 		res.Err = fmt.Errorf("stored root is not a valid cid: %w", err)
 		return res
@@ -163,27 +163,33 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 // recommitRepo re-signs a repo's current MST under a fresh TID rev, persists the
 // new head, and returns it. The block store and signing key are unchanged; only
 // the commit (and therefore the rev and head CID) is new.
-func (s *Server) recommitRepo(ctx context.Context, repo models.Repo, head cid.Cid) (cid.Cid, string, error) {
-	bs := s.getBlockstore(repo.Did)
+func (s *Server) recommitRepo(ctx context.Context, repo models.Repo, head cbor.CID) (cbor.CID, string, error) {
+	bs := s.getBlockstore(ctx, repo.Did)
 
-	r, err := openRepo(ctx, bs, head, repo.Did)
+	r, err := openRepo(bs, head, repo.Did)
+	if needsRepair(err) {
+		// The repair writes a new commit with a fresh rev, which is what
+		// recommit is for; the caller emits #sync. Offline: a repair that
+		// drops records is left to the running PDS (errRepairNeedsServer).
+		return s.repairRepoHead(ctx, repo, repairOpts{offline: true})
+	}
 	if err != nil {
-		return cid.Undef, "", fmt.Errorf("open repo: %w", err)
+		return cbor.CID{}, "", fmt.Errorf("open repo: %w", err)
 	}
 	// Reset the clock so the next rev is minted from the current wall clock,
 	// independent of the (invalid) stored rev.
-	r.Clock = syntax.NewTIDClock(0)
+	r.clock = atmos.NewTIDClock(0)
 
-	newHead, newRev, err := commitRepo(ctx, bs, r, repo.SigningKey)
+	newHead, newRev, err := commitRepo(bs, r, repo.SigningKey)
 	if err != nil {
-		return cid.Undef, "", fmt.Errorf("commit repo: %w", err)
+		return cbor.CID{}, "", fmt.Errorf("commit repo: %w", err)
 	}
 	if !isValidRev(newRev) {
-		return cid.Undef, "", fmt.Errorf("minted rev %q is not a valid TID", newRev)
+		return cbor.CID{}, "", fmt.Errorf("minted rev %q is not a valid TID", newRev)
 	}
 
 	if err := s.UpdateRepo(ctx, repo.Did, newHead, newRev); err != nil {
-		return cid.Undef, "", fmt.Errorf("update repo head: %w", err)
+		return cbor.CID{}, "", fmt.Errorf("update repo head: %w", err)
 	}
 
 	return newHead, newRev, nil

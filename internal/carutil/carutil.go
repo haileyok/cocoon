@@ -1,5 +1,4 @@
-// Package carutil reads and writes CAR v1 files with atmos. Blocks come back
-// as go-block-format blocks while cocoon's blockstores still take them.
+// Package carutil reads and writes CAR v1 files with atmos.
 package carutil
 
 import (
@@ -8,8 +7,6 @@ import (
 	"errors"
 	"io"
 
-	"github.com/haileyok/cocoon/internal/ipfscompat"
-	blocks "github.com/ipfs/go-block-format"
 	"github.com/jcalabro/atmos/car"
 	"github.com/jcalabro/atmos/cbor"
 )
@@ -61,11 +58,17 @@ func NewReader(r io.Reader) (*Reader, error) {
 	return &Reader{r: cr, Roots: cr.Header().Roots}, nil
 }
 
+// Block is one CAR section: a CID and its data.
+type Block struct {
+	CID  cbor.CID
+	Data []byte
+}
+
 // Next returns the next block, or io.EOF after the last one.
-func (r *Reader) Next() (blocks.Block, error) {
+func (r *Reader) Next() (Block, error) {
 	b, err := r.r.Next()
 	if err != nil {
-		return nil, err
+		return Block{}, err
 	}
-	return blocks.NewBlockWithCid(b.Data, ipfscompat.ToIPFS(b.CID))
+	return Block{CID: b.CID, Data: b.Data}, nil
 }

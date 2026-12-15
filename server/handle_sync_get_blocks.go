@@ -9,9 +9,7 @@ import (
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/ipfscompat"
-	blocks "github.com/ipfs/go-block-format"
-	ipld "github.com/ipfs/go-ipld-format"
+	"github.com/jcalabro/atmos/mst"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -73,12 +71,14 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 
 	// Fetch every block before answering, so a missing one is a 400 rather
 	// than a truncated CAR. Memory is bounded by the dedupe and the cap above.
-	bs := s.getBlockstore(urepo.Repo.Did)
-	found := make([]blocks.Block, 0, len(cids))
+	bs := s.getBlockstore(ctx, urepo.Repo.Did)
+	found := make([][]byte, 0, len(cids))
+	foundCids := make([]cidutil.Key, 0, len(cids))
 	var missing []string
 	for _, c := range cids {
-		b, err := bs.Get(ctx, ipfscompat.KeyToIPFS(c))
-		if ipld.IsNotFound(err) {
+		// Look rows up by their exact CID bytes, as before.
+		b, err := bs.GetRaw(c.Bytes())
+		if errors.Is(err, mst.ErrBlockNotFound) {
 			missing = append(missing, c.String())
 			continue
 		}
@@ -87,6 +87,7 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 			return helpers.ServerError(e, nil)
 		}
 		found = append(found, b)
+		foundCids = append(foundCids, c)
 	}
 	if len(missing) > 0 {
 		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Could not find cids: " + strings.Join(missing, ",")})
@@ -105,8 +106,8 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 	if _, err := res.Write(hb); err != nil {
 		return nil // client went away
 	}
-	for _, b := range found {
-		if err := carutil.WriteBlock(res, b.Cid().Bytes(), b.RawData()); err != nil {
+	for i, b := range found {
+		if err := carutil.WriteBlock(res, foundCids[i].Bytes(), b); err != nil {
 			return nil
 		}
 	}

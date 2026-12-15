@@ -141,7 +141,7 @@ func TestRunRepoGcMigration(t *testing.T) {
 
 	// the repo must still open and its leaves must still be reachable
 	root := currentRoot(t, s, did)
-	if _, err := openRepo(context.Background(), s.getBlockstore(did), root, did); err != nil {
+	if _, err := s.openTestRepo(t, did, root); err != nil {
 		t.Fatalf("repo no longer opens after gc: %v", err)
 	}
 	if got := len(walkMstLeaves(t, s, did)); got != 3 {

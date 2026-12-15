@@ -250,6 +250,10 @@ func TestRunCountsEveryCategory(t *testing.T) {
 		KeyEventEmptyBlocks:   1,
 		// garbage commit; NULL type.
 		KeyEventRoundTrip: 2,
+		// did:plc:abc's root is a record block (no version: only indigo
+		// decodes it); did:plc:old's CIDv0 root has no block. did:plc:new
+		// has no root yet and is skipped.
+		KeyHeadCommitDiffers: 2,
 	}
 	for _, k := range Keys {
 		got := r.Categories[k].Flagged

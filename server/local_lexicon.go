@@ -6,11 +6,12 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/jcalabro/atmos/cbor"
+
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
-	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
 	"gorm.io/gorm"
 )
@@ -44,27 +45,30 @@ func (s *Server) readLocalLexicon(ctx context.Context, did atmos.DID, nsid atmos
 		if err := tx.First(ctx, &indexed, "did = ? AND nsid = ? AND rkey = ?", did.String(), "com.atproto.lexicon.schema", nsid.String()).Error; err != nil {
 			return fmt.Errorf("local lexicon record: %w", err)
 		}
-		root, err := cid.Cast(account.Root)
+		root, err := cbor.ParseCIDBytes(account.Root)
 		if err != nil {
 			return fmt.Errorf("local lexicon repo root: %w", err)
 		}
-		bs := sqlite_blockstore.NewReadOnly(did.String(), tx)
-		repository, err := openRepo(ctx, bs, root, did.String())
+		bs := sqlite_blockstore.NewReadOnly(ctx, did.String(), tx)
+		commit, err := readRepoCommit(bs, root)
 		if err != nil {
 			return err
 		}
-		raw, recordCID, err := repository.GetRecordBytes(ctx, "com.atproto.lexicon.schema", syntax.RecordKey(nsid))
+		_, recordCID, err := repocore.PathNodes(bs, commit.Data, "com.atproto.lexicon.schema/"+nsid.String())
+		if err != nil {
+			return err
+		}
+		if recordCID == nil {
+			return fmt.Errorf("local lexicon record not found in repo")
+		}
+		raw, err := bs.GetBlock(*recordCID)
 		if err != nil {
 			return err
 		}
 		if recordCID.String() != indexed.Cid {
 			return fmt.Errorf("local lexicon index does not match committed record")
 		}
-		actual, err := recordCID.Prefix().Sum(raw)
-		if err != nil {
-			return err
-		}
-		if !actual.Equals(*recordCID) {
+		if actual := cbor.ComputeCID(recordCID.Codec(), raw); !actual.Equal(*recordCID) {
 			return fmt.Errorf("local lexicon record does not match committed CID")
 		}
 		record = raw

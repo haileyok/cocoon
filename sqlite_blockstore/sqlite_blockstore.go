@@ -1,179 +1,121 @@
+// Package sqlite_blockstore stores a repo's blocks in the blocks table. It
+// implements atmos's mst.BlockStore; rows keep the layout they always had
+// (did, cid bytes, rev, value).
 package sqlite_blockstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
-	blocks "github.com/ipfs/go-block-format"
-	"github.com/ipfs/go-cid"
-	ipld "github.com/ipfs/go-ipld-format"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
+	"github.com/jcalabro/atmos/mst"
 	"gorm.io/gorm/clause"
 )
 
 type SqliteBlockstore struct {
+	ctx      context.Context
 	db       *db.DB
 	did      string
 	readonly bool
-	inserts  map[cid.Cid]blocks.Block
+	inserts  map[cbor.CID][]byte
 }
 
-func New(did string, db *db.DB) *SqliteBlockstore {
-	return &SqliteBlockstore{
-		did:      did,
-		db:       db,
-		readonly: false,
-		inserts:  map[cid.Cid]blocks.Block{},
+// New returns a store that writes each block to the database as it is put.
+// ctx is used for every query the store makes.
+func New(ctx context.Context, did string, db *db.DB) *SqliteBlockstore {
+	return &SqliteBlockstore{ctx: ctx, did: did, db: db, inserts: map[cbor.CID][]byte{}}
+}
+
+// NewReadOnly returns a store that keeps put blocks in memory only.
+func NewReadOnly(ctx context.Context, did string, db *db.DB) *SqliteBlockstore {
+	return &SqliteBlockstore{ctx: ctx, did: did, db: db, readonly: true, inserts: map[cbor.CID][]byte{}}
+}
+
+// GetBlock returns a block put to this store or stored for the repo. A
+// missing block is an error wrapping mst.ErrBlockNotFound.
+func (bs *SqliteBlockstore) GetBlock(c cbor.CID) ([]byte, error) {
+	if b, ok := bs.inserts[c]; ok {
+		return b, nil
 	}
-}
-
-func NewReadOnly(did string, db *db.DB) *SqliteBlockstore {
-	return &SqliteBlockstore{
-		did:      did,
-		db:       db,
-		readonly: true,
-		inserts:  map[cid.Cid]blocks.Block{},
+	b, err := bs.GetRaw(c.Bytes())
+	if err != nil && errors.Is(err, mst.ErrBlockNotFound) {
+		return nil, fmt.Errorf("%w: %s", mst.ErrBlockNotFound, c)
 	}
+	return b, err
 }
 
-func (bs *SqliteBlockstore) Get(ctx context.Context, cid cid.Cid) (blocks.Block, error) {
+// GetRaw returns the stored row whose cid column equals raw byte for byte.
+// It serves CIDs atmos cannot represent (CIDv0, other hashes), which a
+// stored row may still carry. A missing row wraps mst.ErrBlockNotFound.
+func (bs *SqliteBlockstore) GetRaw(raw []byte) ([]byte, error) {
 	var block models.Block
-
-	maybeBlock, ok := bs.inserts[cid]
-	if ok {
-		return maybeBlock, nil
-	}
-
-	result := bs.db.Raw(ctx, "SELECT * FROM blocks WHERE did = ? AND cid = ?", nil, bs.did, cid.Bytes()).Scan(&block)
+	result := bs.db.Raw(bs.ctx, "SELECT * FROM blocks WHERE did = ? AND cid = ?", nil, bs.did, raw).Scan(&block)
 	if result.Error != nil {
 		return nil, result.Error
 	}
-
-	// GORM's Scan does not error when no rows match; use the row count as the
-	// existence signal (not payload length: a stored zero-length block is a
-	// hit) so callers (eg partial MST loads) see proper not-found semantics.
 	if result.RowsAffected == 0 {
-		return nil, ipld.ErrNotFound{
-			Cid: cid,
-		}
+		return nil, mst.ErrBlockNotFound
 	}
-
-	b, err := blocks.NewBlockWithCid(block.Value, cid)
-	if err != nil {
-		return nil, err
-	}
-
-	return b, nil
+	return block.Value, nil
 }
 
-func (bs *SqliteBlockstore) Put(ctx context.Context, block blocks.Block) error {
-	bs.inserts[block.Cid()] = block
-
+// PutBlock stores a block, and writes it to the database unless the store
+// is read-only.
+func (bs *SqliteBlockstore) PutBlock(c cbor.CID, data []byte) error {
+	bs.inserts[c] = data
 	if bs.readonly {
 		return nil
 	}
-
 	b := models.Block{
 		Did:   bs.did,
-		Cid:   block.Cid().Bytes(),
+		Cid:   c.Bytes(),
 		Rev:   atmos.NewTIDNow(0).String(), // TODO: WARN, this is bad. don't do this
-		Value: block.RawData(),
+		Value: data,
 	}
-
-	if err := bs.db.Create(ctx, &b, []clause.Expression{clause.OnConflict{
+	return bs.db.Create(bs.ctx, &b, []clause.Expression{clause.OnConflict{
 		Columns:   []clause.Column{{Name: "did"}, {Name: "cid"}},
 		UpdateAll: true,
-	}}).Error; err != nil {
-		return err
-	}
-
-	return nil
+	}}).Error
 }
 
-func (bs *SqliteBlockstore) DeleteBlock(ctx context.Context, c cid.Cid) error {
-	return bs.DeleteMany(ctx, []cid.Cid{c})
-}
-
-// DeleteMany removes the given blocks from the underlying storage. Blocks
-// that are not present are ignored (delete is idempotent), matching the
-// reference PDS behavior for removedCids.
-func (bs *SqliteBlockstore) DeleteMany(ctx context.Context, cids []cid.Cid) error {
+// DeleteMany removes blocks from the database in one transaction.
+func (bs *SqliteBlockstore) DeleteMany(ctx context.Context, cids []cbor.CID) error {
 	if len(cids) == 0 {
 		return nil
 	}
+	raw := make([][]byte, len(cids))
+	for i, c := range cids {
+		raw[i] = c.Bytes()
+	}
+	if err := bs.DeleteRaw(ctx, raw); err != nil {
+		return err
+	}
+	for _, c := range cids {
+		delete(bs.inserts, c)
+	}
+	return nil
+}
 
+// DeleteRaw removes the rows whose cid column equals one of raw, byte for
+// byte, in one transaction. It can delete rows atmos cannot parse (CIDv0).
+func (bs *SqliteBlockstore) DeleteRaw(ctx context.Context, raw [][]byte) error {
+	if len(raw) == 0 {
+		return nil
+	}
 	if bs.readonly {
 		return fmt.Errorf("cannot delete from readonly blockstore")
 	}
-
 	did := bs.did
-	if err := bs.db.Transaction(ctx, func(tx *db.DB) error {
-		for _, c := range cids {
-			if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Error; err != nil {
+	return bs.db.Transaction(ctx, func(tx *db.DB) error {
+		for _, c := range raw {
+			if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid = ?", nil, did, c).Error; err != nil {
 				return err
 			}
 		}
 		return nil
-	}); err != nil {
-		return err
-	}
-
-	for _, c := range cids {
-		delete(bs.inserts, c)
-	}
-
-	return nil
-}
-
-func (bs *SqliteBlockstore) Has(context.Context, cid.Cid) (bool, error) {
-	panic("not implemented")
-}
-
-func (bs *SqliteBlockstore) GetSize(context.Context, cid.Cid) (int, error) {
-	panic("not implemented")
-}
-
-func (bs *SqliteBlockstore) PutMany(ctx context.Context, blocks []blocks.Block) error {
-	tx := bs.db.Begin(ctx)
-
-	for _, block := range blocks {
-		bs.inserts[block.Cid()] = block
-
-		if bs.readonly {
-			continue
-		}
-
-		b := models.Block{
-			Did:   bs.did,
-			Cid:   block.Cid().Bytes(),
-			Rev:   atmos.NewTIDNow(0).String(), // TODO: WARN, this is bad. don't do this
-			Value: block.RawData(),
-		}
-
-		if err := tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "did"}, {Name: "cid"}},
-			UpdateAll: true,
-		}).Create(&b).Error; err != nil {
-			tx.Rollback()
-			return err
-		}
-	}
-
-	if bs.readonly {
-		return nil
-	}
-
-	tx.Commit()
-
-	return nil
-}
-
-func (bs *SqliteBlockstore) AllKeysChan(ctx context.Context) (<-chan cid.Cid, error) {
-	return nil, fmt.Errorf("iteration not allowed on sqlite blockstore")
-}
-
-func (bs *SqliteBlockstore) HashOnRead(enabled bool) {
-	panic("not implemented")
+	})
 }
