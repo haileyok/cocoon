@@ -9,16 +9,15 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
-	atp "github.com/bluesky-social/indigo/atproto/repo"
-	"github.com/bluesky-social/indigo/atproto/repo/mst"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
+	"github.com/jcalabro/atmos/mst"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
@@ -360,24 +359,22 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 
 // initializeGenesisRepo commits an empty MST for did and records it as the
 // repo's current head.
-func (s *Server) initializeGenesisRepo(ctx context.Context, did string, signingKey []byte) (cid.Cid, string, error) {
-	bs := s.getBlockstore(did)
+func (s *Server) initializeGenesisRepo(ctx context.Context, did string, signingKey []byte) (cbor.CID, string, error) {
+	bs := s.getBlockstore(ctx, did)
 
-	clk := syntax.NewTIDClock(0)
-	r := &atp.Repo{
-		DID:         syntax.DID(did),
-		Clock:       clk,
-		MST:         mst.NewEmptyTree(),
-		RecordStore: bs,
+	r := &openedRepo{
+		did:   did,
+		tree:  mst.NewTree(bs),
+		clock: atmos.NewTIDClock(0),
 	}
 
-	root, rev, err := commitRepo(ctx, bs, r, signingKey)
+	root, rev, err := commitRepo(bs, r, signingKey)
 	if err != nil {
-		return cid.Undef, "", fmt.Errorf("commit genesis repo: %w", err)
+		return cbor.CID{}, "", fmt.Errorf("commit genesis repo: %w", err)
 	}
 
 	if err := s.UpdateRepo(ctx, did, root, rev); err != nil {
-		return cid.Undef, "", fmt.Errorf("update repo after genesis commit: %w", err)
+		return cbor.CID{}, "", fmt.Errorf("update repo after genesis commit: %w", err)
 	}
 
 	return root, rev, nil

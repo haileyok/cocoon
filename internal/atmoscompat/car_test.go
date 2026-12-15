@@ -148,7 +148,7 @@ func readNew(in []byte) (readResult, error) {
 		if err != nil {
 			return readResult{}, err
 		}
-		res.blocks = append(res.blocks, carBlock{b.Cid(), b.RawData()})
+		res.blocks = append(res.blocks, carBlock{ipfscompat.ToIPFS(b.CID), b.Data})
 	}
 }
 

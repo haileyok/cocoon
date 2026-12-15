@@ -4,13 +4,14 @@ import (
 	"context"
 	"time"
 
+	"github.com/jcalabro/atmos/cbor"
+
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 )
 
@@ -72,7 +73,7 @@ func (s *Server) handleServerActivateAccount(e echo.Context) error {
 	// Announce the repo's current head so relays learn the active account's
 	// authoritative state (Sync v1.1 #sync event).
 	if len(urepo.Repo.Root) > 0 {
-		root, err := cid.Cast(urepo.Repo.Root)
+		root, err := cbor.ParseCIDBytes(urepo.Repo.Root)
 		if err != nil {
 			logger.Error("error casting repo root for sync event", "error", err)
 		} else if err := s.emitRepoSync(context.TODO(), urepo.Repo.Did, urepo.Repo.Rev, root); err != nil {

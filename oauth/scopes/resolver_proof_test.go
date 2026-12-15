@@ -254,18 +254,21 @@ func lexiconProofAtSize(t *testing.T, proof []byte, size int) []byte {
 
 func TestVerifyLexiconProof(t *testing.T) {
 	for _, kind := range []string{"permission-set", "space"} {
+		// atmos reports three rejections in its own words: it refuses a v3
+		// commit without a sig while decoding, a negative prefix length is not
+		// a uint to its node decoder, and a missing node is "block not found".
 		for mode, wantErr := range map[string]string{
 			"valid": "", "P256": "", "legacy P256": "", "legacy K256": "", "partial": "",
 			"forged signature": "commit signature", "tampered commit": "commit signature",
-			"unsigned commit": "empty commit signature", "wrong DID": "commit DID",
+			"unsigned commit": "missing required 'sig'", "wrong DID": "commit DID",
 			"wrong path": "record not included", "wrong ID": "document type, version, or ID",
 			"wrong type": "document type, version, or ID", "missing type": "document type, version, or ID",
 			"wrong version": "document type, version, or ID", "wrong codec": "block CID",
 			"tampered record CID": "block CID mismatch", "tampered MST CID": "block CID mismatch",
 			"missing defs": "invalid lexicon defs", "invalid declaration": "",
-			"missing commit": "missing commit", "missing MST": "could not find",
+			"missing commit": "missing commit", "missing MST": "block not found",
 			"missing record": "record not included", "missing path node": "record not included",
-			"multiple roots": "exactly one", "bad prefix": "prefix length", "negative prefix": "prefix length",
+			"multiple roots": "exactly one", "bad prefix": "prefix length", "negative prefix": "expected uint",
 			"missing key": "signing key", "missing permissions": "", "truncated": "",
 		} {
 			t.Run(kind+"/"+mode, func(t *testing.T) {

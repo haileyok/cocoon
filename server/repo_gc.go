@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	"gorm.io/gorm"
 )
 
@@ -81,7 +83,7 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 		return res
 	}
 
-	head, err := cid.Cast(urepo.Repo.Root)
+	head, err := cbor.ParseCIDBytes(urepo.Repo.Root)
 	if err != nil {
 		res.Err = fmt.Errorf("stored root is not a valid cid: %w", err)
 		return res
@@ -89,14 +91,20 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 	res.Head = head.String()
 
 	// Collect every block CID reachable from the head commit: the commit
-	// block itself, all MST node blocks, and all record blocks.
-	live := map[cid.Cid]struct{}{head: {}}
-	r, err := openRepo(ctx, s.getBlockstore(did), head, did)
+	// block itself, all MST node blocks, and all record blocks. Keys compare
+	// rows by their exact bytes, as go-cid did.
+	bs := s.getBlockstore(ctx, did)
+	live := map[cidutil.Key]struct{}{cidutil.KeyOf(head): {}}
+	commit, err := readRepoCommit(bs, head)
 	if err != nil {
 		res.Err = fmt.Errorf("open repo at head: %w", err)
 		return res
 	}
-	collectTreeBlocks(r.MST.Root, live, live) // nodes and leaves into one set
+	add := func(c cbor.CID) { live[cidutil.KeyOf(c)] = struct{}{} }
+	if err := repocore.WalkNodes(bs, commit.Data, add, func(_ string, c cbor.CID) { add(c) }); err != nil {
+		res.Err = fmt.Errorf("open repo at head: %w", err)
+		return res
+	}
 
 	res.LiveBlocks = int64(len(live))
 
@@ -109,18 +117,18 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 		res.Err = fmt.Errorf("load blocks: %w", err)
 		return res
 	}
-	var dead []cid.Cid
+	var dead [][]byte
 	for _, row := range rows {
-		c, err := cid.Cast(row.Cid)
+		c, err := cidutil.CastKey(row.Cid)
 		if err != nil {
 			// A row whose cid column cannot even be parsed signals real
 			// corruption; fail this repo's pass rather than guessing at a
-			// deletion key (cid.Undef would not match the stored bytes).
+			// deletion key.
 			res.Err = fmt.Errorf("unparseable block cid row for did %s: %w", did, err)
 			return res
 		}
 		if _, ok := live[c]; !ok {
-			dead = append(dead, c)
+			dead = append(dead, row.Cid)
 		}
 	}
 	res.TotalBlocks = int64(len(rows))
@@ -131,14 +139,7 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 	}
 
 	if len(dead) > 0 {
-		dm, ok := s.getBlockstore(did).(interface {
-			DeleteMany(context.Context, []cid.Cid) error
-		})
-		if !ok {
-			res.Err = fmt.Errorf("blockstore does not support deleting blocks")
-			return res
-		}
-		if err := dm.DeleteMany(ctx, dead); err != nil {
+		if err := bs.DeleteRaw(ctx, dead); err != nil {
 			res.Err = fmt.Errorf("delete garbage blocks: %w", err)
 			return res
 		}

@@ -10,15 +10,13 @@ import (
 
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/lexicon"
-	"github.com/bluesky-social/indigo/atproto/repo"
-	"github.com/bluesky-social/indigo/atproto/repo/mst"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/carutil"
-	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/lexdata"
-	"github.com/ipfs/go-cid"
+	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/jcalabro/atmos"
-	"github.com/multiformats/go-multihash"
+	"github.com/jcalabro/atmos/cbor"
+	acrypto "github.com/jcalabro/atmos/crypto"
+	"github.com/jcalabro/atmos/mst"
 )
 
 // verifyLexiconProof accepts only a signed commit and its MST inclusion proof.
@@ -48,7 +46,7 @@ func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Ident
 	if len(cr.Roots) != 1 {
 		return nil, fmt.Errorf("lexicon proof must have exactly one CAR root")
 	}
-	bs := repo.NewTinyBlockstore()
+	bs := mst.NewMemBlockStore()
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -62,43 +60,46 @@ func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Ident
 		}
 		// Restrict hashes as well as codecs: weak/identity hashes must not
 		// turn content addressing into an attacker-controlled assertion.
-		p := block.Cid().Prefix()
-		if p.Version != 1 || p.Codec != cid.DagCBOR || p.MhType != multihash.SHA2_256 || p.MhLength != 32 {
-			return nil, fmt.Errorf("invalid repository block CID: %s", block.Cid())
+		// (atmos CIDs are always v1 SHA-256; only the codec varies.)
+		if block.CID.Codec() != cbor.CodecDagCBOR {
+			return nil, fmt.Errorf("invalid repository block CID: %s", block.CID)
 		}
-		if err := bs.Put(ctx, block); err != nil {
+		if err := bs.PutBlock(block.CID, block.Data); err != nil {
 			return nil, err
 		}
 	}
-	block, err := bs.Get(ctx, ipfscompat.ToIPFS(cr.Roots[0]))
+	commit, err := repocore.ReadCommit(bs, cr.Roots[0])
 	if err != nil {
 		return nil, fmt.Errorf("missing commit: %w", err)
 	}
-	var commit repo.Commit
-	if err := commit.UnmarshalCBOR(bytes.NewReader(block.RawData())); err != nil {
-		return nil, err
-	}
-	if err := commit.VerifyStructure(); err != nil {
+	if err := repocore.VerifyStructure(commit); err != nil {
 		return nil, err
 	}
 	if commit.DID != ident.DID.String() {
 		return nil, fmt.Errorf("commit DID does not match lexicon authority")
 	}
-	if err := commit.VerifySignature(key); err != nil {
+	akey, err := acrypto.ParsePublicDIDKey(key.DIDKey())
+	if err != nil {
+		return nil, fmt.Errorf("lexicon authority signing key: %w", err)
+	}
+	if err := commit.VerifySignature(akey); err != nil {
 		return nil, fmt.Errorf("commit signature: %w", err)
 	}
 	if err := checkProofTree(ctx, bs, commit.Data); err != nil {
 		return nil, err
 	}
-	tree, err := mst.LoadTreeFromStore(ctx, bs, commit.Data)
+	// A proof holds only the nodes on the record's path; atmos loads and
+	// checks nodes as Get reaches them.
+	tree := mst.LoadTree(bs, commit.Data)
+	path := "com.atproto.lexicon.schema/" + nsid.String()
+	recordCID, err := tree.Get(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("record not included in proof: %w", err)
 	}
-	if err := tree.Verify(); err != nil {
-		return nil, err
+	if recordCID == nil {
+		return nil, fmt.Errorf("record not included in proof: record not found")
 	}
-	r := repo.Repo{MST: *tree, RecordStore: bs}
-	record, _, err := r.GetRecordBytes(ctx, "com.atproto.lexicon.schema", syntax.RecordKey(nsid))
+	record, err := bs.GetBlock(*recordCID)
 	if err != nil {
 		return nil, fmt.Errorf("record not included in proof: %w", err)
 	}
@@ -124,17 +125,17 @@ func parseLexiconRecord(record []byte, nsid atmos.NSID) (json.RawMessage, error)
 	return json.Marshal(doc)
 }
 
-// Indigo's MST loader assumes prefix lengths are safe to slice and recursively
-// loads supplied child blocks. Preflight those assumptions without recursion
-// before giving it network data. Absent siblings are valid in a partial proof;
-// GetRecordBytes will still require every node on the requested record's path.
-func checkProofTree(ctx context.Context, bs *repo.TinyBlockstore, root cid.Cid) error {
+// Preflight the supplied nodes without recursion before loading the tree:
+// bounded depth, no shared or cyclic nodes, sane prefix lengths. Absent
+// siblings are valid in a partial proof; Get still requires every node on
+// the requested record's path.
+func checkProofTree(ctx context.Context, bs *mst.MemBlockStore, root cbor.CID) error {
 	type pending struct {
-		cid   cid.Cid
+		cid   cbor.CID
 		depth int
 	}
 	queue := []pending{{root, 0}}
-	seen := map[cid.Cid]bool{}
+	seen := map[cbor.CID]bool{}
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -147,28 +148,28 @@ func checkProofTree(ctx context.Context, bs *repo.TinyBlockstore, root cid.Cid) 
 			return fmt.Errorf("invalid MST depth or repeated node")
 		}
 		seen[next.cid] = true
-		block, err := bs.Get(ctx, next.cid)
+		data, err := bs.GetBlock(next.cid)
 		if err != nil {
 			continue
 		}
-		nd, err := mst.NodeDataFromCBOR(bytes.NewReader(block.RawData()))
+		nd, err := mst.DecodeNodeData(data)
 		if err != nil {
 			return err
 		}
-		if nd.Left != nil {
-			queue = append(queue, pending{*nd.Left, next.depth + 1})
+		if nd.Left.HasVal() {
+			queue = append(queue, pending{nd.Left.Val(), next.depth + 1})
 		}
-		keyLen := int64(0)
+		keyLen := 0
 		for _, e := range nd.Entries {
 			if e.PrefixLen < 0 || e.PrefixLen > keyLen {
 				return fmt.Errorf("invalid MST key prefix length")
 			}
-			keyLen = e.PrefixLen + int64(len(e.KeySuffix))
+			keyLen = e.PrefixLen + len(e.KeySuffix)
 			if keyLen > 1024 {
 				return fmt.Errorf("invalid MST key length")
 			}
-			if e.Right != nil {
-				queue = append(queue, pending{*e.Right, next.depth + 1})
+			if e.Right.HasVal() {
+				queue = append(queue, pending{e.Right.Val(), next.depth + 1})
 			}
 		}
 	}

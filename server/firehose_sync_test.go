@@ -11,16 +11,17 @@ import (
 
 	"github.com/bluesky-social/indigo/api/atproto"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
-	"github.com/bluesky-social/indigo/atproto/repo/mst"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/ipfscompat"
+	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
-	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
-	"github.com/multiformats/go-multihash"
+	amst "github.com/jcalabro/atmos/mst"
 )
 
 // Events share the repository database, as in production.
@@ -41,17 +42,11 @@ func (s *Server) newTestEvtman(t *testing.T) *events.EventManager {
 }
 
 // seedGenesisRepo commits an empty repo for did and records it as the head.
-func (s *Server) seedGenesisRepo(t *testing.T, did string, signingKey []byte) (cid.Cid, string) {
+func (s *Server) seedGenesisRepo(t *testing.T, did string, signingKey []byte) (cbor.CID, string) {
 	t.Helper()
-	bs := s.getBlockstore(did)
-	clk := syntax.NewTIDClock(0)
-	r := &atp.Repo{
-		DID:         syntax.DID(did),
-		Clock:       clk,
-		MST:         mst.NewEmptyTree(),
-		RecordStore: bs,
-	}
-	root, rev, err := commitRepo(context.Background(), bs, r, signingKey)
+	bs := s.getBlockstore(context.Background(), did)
+	r := &openedRepo{did: did, tree: amst.NewTree(bs), clock: atmos.NewTIDClock(0)}
+	root, rev, err := commitRepo(bs, r, signingKey)
 	if err != nil {
 		t.Fatalf("commit genesis: %v", err)
 	}
@@ -110,7 +105,7 @@ func TestApplyWritesEmitsPrevData(t *testing.T) {
 	// capture the expected prevData before the write: the previous commit's
 	// MST root. (The previous commit block itself is deleted once superseded,
 	// matching the reference PDS, so it cannot be read back afterwards.)
-	previous, err := readRepoCommit(ctx, s.getBlockstore(acct.Did), root)
+	previous, err := readRepoCommit(s.getBlockstore(ctx, acct.Did), root)
 	if err != nil {
 		t.Fatalf("readRepoCommit: %v", err)
 	}
@@ -137,7 +132,7 @@ func TestApplyWritesEmitsPrevData(t *testing.T) {
 		if evt.RepoCommit.PrevData == nil {
 			t.Fatal("RepoCommit.PrevData is nil; want the previous commit's MST root")
 		}
-		if got := cid.Cid(*evt.RepoCommit.PrevData); got != wantPrev {
+		if got := ipfscompat.KeyToIPFS(cidutil.KeyOf(wantPrev)); cid.Cid(*evt.RepoCommit.PrevData) != got {
 			t.Fatalf("prevData = %s, want %s", got, wantPrev)
 		}
 	case <-time.After(3 * time.Second):
@@ -152,13 +147,9 @@ func TestCommitSinceUsesPreviousCommit(t *testing.T) {
 			s.evtman = s.newTestEvtman(t)
 			s.repoman = NewRepoMan(s)
 			root, rev := s.seedGenesisRepo(t, account.Did, account.SigningKey)
-			bs := s.getBlockstore(account.Did)
-			block, err := bs.Get(t.Context(), root)
+			bs := s.getBlockstore(t.Context(), account.Did)
+			previous, err := readRepoCommit(bs, root)
 			if err != nil {
-				t.Fatal(err)
-			}
-			var previous atp.Commit
-			if err := previous.UnmarshalCBOR(bytes.NewReader(block.RawData())); err != nil {
 				t.Fatal(err)
 			}
 			wantSince := previous.Rev
@@ -175,22 +166,15 @@ func TestCommitSinceUsesPreviousCommit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := signCommit(&previous, key); err != nil {
+				if err := previous.Sign(key); err != nil {
 					t.Fatal(err)
 				}
-				var buf bytes.Buffer
-				if err := previous.MarshalCBOR(&buf); err != nil {
-					t.Fatal(err)
-				}
-				root, err = cid.NewPrefixV1(cid.DagCBOR, multihash.SHA2_256).Sum(buf.Bytes())
+				var b []byte
+				root, b, err = repocore.EncodeCommit(previous)
 				if err != nil {
 					t.Fatal(err)
 				}
-				blk, err := blocks.NewBlockWithCid(buf.Bytes(), root)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := bs.Put(t.Context(), blk); err != nil {
+				if err := bs.PutBlock(root, b); err != nil {
 					t.Fatal(err)
 				}
 				rev, wantSince = badRev, ""
@@ -203,6 +187,7 @@ func TestCommitSinceUsesPreviousCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, cursor := seedEvents(t, s, 1)
+			wantPrevData := ipfscompat.ToIPFS(previous.Data)
 			for _, text := range []string{"recovered", "next edit"} {
 				w := httptest.NewRecorder()
 				s.echo.ServeHTTP(w, repoSwapRequest(t, account.Did, session.AccessToken, "putRecord", map[string]any{
@@ -231,7 +216,7 @@ func TestCommitSinceUsesPreviousCommit(t *testing.T) {
 					}
 					t.Fatalf("since = %q, want previous commit revision %q (empty means null)", got, wantSince)
 				}
-				if event.PrevData == nil || cid.Cid(*event.PrevData) != previous.Data {
+				if event.PrevData == nil || cid.Cid(*event.PrevData) != wantPrevData {
 					t.Fatal("previous tree root changed")
 				}
 				if _, err := atp.VerifyCommitMessage(t.Context(), &event); err != nil {
@@ -241,7 +226,7 @@ func TestCommitSinceUsesPreviousCommit(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				previous, wantSince = *commit, event.Rev
+				wantPrevData, wantSince = commit.Data, event.Rev
 			}
 		})
 	}

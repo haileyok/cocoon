@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/haileyok/cocoon/internal/ipfscompat"
+
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multibase"
 )
@@ -27,7 +29,8 @@ func cidErrorName(t *testing.T, body []byte) string {
 func TestGetBlocksCIDParams(t *testing.T) {
 	s := newTestServer(t)
 	acct := s.createTestAccount(t, "blocks.pds.test")
-	root, _ := s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+	aroot, _ := s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+	root := ipfscompat.ToIPFS(aroot)
 	z, err := root.StringOfBase(multibase.Base58BTC)
 	if err != nil {
 		t.Fatal(err)

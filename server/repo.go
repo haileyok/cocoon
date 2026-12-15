@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,9 +12,6 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
-	atp "github.com/bluesky-social/indigo/atproto/repo"
-	"github.com/bluesky-social/indigo/atproto/repo/mst"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
 	lexutil "github.com/bluesky-social/indigo/lex/util"
 	"github.com/haileyok/cocoon/internal/carutil"
@@ -23,24 +19,33 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
-	blocks "github.com/ipfs/go-block-format"
-	"github.com/ipfs/go-cid"
-	blockstore "github.com/ipfs/go-ipfs-blockstore"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
-	"github.com/multiformats/go-multihash"
+	"github.com/jcalabro/atmos/mst"
+	arepo "github.com/jcalabro/atmos/repo"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
+// openedRepo is a repo loaded at one commit: its tree, fully in memory, and
+// the clock its next commit's rev is minted from.
+type openedRepo struct {
+	did   string
+	tree  *mst.Tree
+	data  cbor.CID // the tree root the loaded commit names
+	clock *atmos.TIDClock
+}
+
 type cachedRepo struct {
 	mu   sync.Mutex
-	repo *atp.Repo
-	root cid.Cid
+	repo *openedRepo
+	root cbor.CID
 }
 
 type RepoMan struct {
@@ -63,7 +68,7 @@ func NewRepoMan(s *Server) *RepoMan {
 	}
 }
 
-func (rm *RepoMan) withRepo(ctx context.Context, did string, rootCid cid.Cid, fn func(r *atp.Repo) (newRoot cid.Cid, err error)) error {
+func (rm *RepoMan) withRepo(ctx context.Context, did string, rootCid cbor.CID, fn func(r *openedRepo) (newRoot cbor.CID, err error)) error {
 	rm.cacheMu.Lock()
 	cr, ok := rm.cache[did]
 	if !ok {
@@ -76,8 +81,8 @@ func (rm *RepoMan) withRepo(ctx context.Context, did string, rootCid cid.Cid, fn
 	defer cr.mu.Unlock()
 
 	if cr.repo == nil || cr.root != rootCid {
-		bs := rm.s.getBlockstore(did)
-		r, err := openRepo(ctx, bs, rootCid, did)
+		bs := rm.s.getBlockstore(ctx, did)
+		r, err := openRepo(bs, rootCid, did)
 		if err != nil {
 			return err
 		}
@@ -89,7 +94,7 @@ func (rm *RepoMan) withRepo(ctx context.Context, did string, rootCid cid.Cid, fn
 	if err != nil {
 		// invalidate on error since the tree may be partially mutated
 		cr.repo = nil
-		cr.root = cid.Undef
+		cr.root = cbor.CID{}
 		return err
 	}
 
@@ -122,12 +127,6 @@ var errInvalidSwap = errors.New("InvalidSwap")
 
 type MarshalableMap map[string]any
 
-type FirehoseOp struct {
-	Cid    cid.Cid
-	Path   string
-	Action string
-}
-
 func (mm *MarshalableMap) MarshalCBOR(w io.Writer) error {
 	data, err := lexdata.EncodeCBOR(*mm)
 	if err != nil {
@@ -152,220 +151,170 @@ type RepoCommit struct {
 	Rev string `json:"rev"`
 }
 
-func openRepo(ctx context.Context, bs atp.RepoBlockSource, rootCid cid.Cid, did string) (*atp.Repo, error) {
-	commitBlock, err := bs.Get(ctx, rootCid)
+// openRepo loads the repo at commit rootCid, with every tree node read and
+// checked up front.
+func openRepo(bs mst.BlockStore, rootCid cbor.CID, did string) (*openedRepo, error) {
+	commit, err := repocore.ReadCommit(bs, rootCid)
 	if err != nil {
-		return nil, fmt.Errorf("reading commit block: %w", err)
+		return nil, err
 	}
 
-	var commit atp.Commit
-	if err := commit.UnmarshalCBOR(bytes.NewReader(commitBlock.RawData())); err != nil {
-		return nil, fmt.Errorf("parsing commit block: %w", err)
-	}
-
-	tree, err := mst.LoadTreeFromStore(ctx, bs, commit.Data)
-	if err != nil {
+	tree := mst.LoadTree(bs, commit.Data)
+	if err := tree.LoadAll(); err != nil {
 		return nil, fmt.Errorf("loading MST: %w", err)
 	}
 
-	clk := syntax.ClockFromTID(syntax.TID(commit.Rev))
-	return &atp.Repo{
-		DID:         syntax.DID(did),
-		Clock:       &clk,
-		MST:         *tree,
-		RecordStore: bs,
+	return &openedRepo{
+		did:   did,
+		tree:  tree,
+		data:  commit.Data,
+		clock: repocore.ClockFor(commit.Rev),
 	}, nil
 }
 
 // readRepoCommit reads the previous commit for the firehose's since and prevData.
-func readRepoCommit(ctx context.Context, bs blockstore.Blockstore, root cid.Cid) (*atp.Commit, error) {
-	commitBlock, err := bs.Get(ctx, root)
-	if err != nil {
-		return nil, fmt.Errorf("reading commit block: %w", err)
-	}
-
-	var commit atp.Commit
-	if err := commit.UnmarshalCBOR(bytes.NewReader(commitBlock.RawData())); err != nil {
-		return nil, fmt.Errorf("parsing commit block: %w", err)
-	}
-
-	return &commit, nil
+func readRepoCommit(bs mst.BlockStore, root cbor.CID) (*arepo.Commit, error) {
+	return repocore.ReadCommit(bs, root)
 }
 
-// signCommit is indigo's Commit.Sign with an atmos key: it signs the
-// commit's unsigned CBOR and sets Sig.
-func signCommit(c *atp.Commit, key atcrypto.PrivateKey) error {
-	unsigned, err := c.UnsignedBytes()
+// commitRepo writes the tree's changed nodes and a new signed commit to bs,
+// and returns the commit's CID and rev.
+func commitRepo(bs mst.BlockStore, r *openedRepo, signingKey []byte) (cbor.CID, string, error) {
+	data, err := r.tree.WriteBlocks(bs)
 	if err != nil {
-		return err
-	}
-	sig, err := key.HashAndSign(unsigned)
-	if err != nil {
-		return err
-	}
-	c.Sig = sig
-	return nil
-}
-
-// verifyCommitSignature is indigo's Commit.VerifySignature with an atmos key
-// (strict, low-S only).
-func verifyCommitSignature(c *atp.Commit, pub atcrypto.PublicKey) error {
-	if c.Sig == nil {
-		return fmt.Errorf("commit is not signed")
-	}
-	unsigned, err := c.UnsignedBytes()
-	if err != nil {
-		return err
-	}
-	return pub.HashAndVerify(unsigned, c.Sig)
-}
-
-func commitRepo(ctx context.Context, bs blockstore.Blockstore, r *atp.Repo, signingKey []byte) (cid.Cid, string, error) {
-	if _, err := r.MST.WriteDiffBlocks(ctx, bs); err != nil {
-		return cid.Undef, "", fmt.Errorf("writing MST blocks: %w", err)
+		return cbor.CID{}, "", fmt.Errorf("writing MST blocks: %w", err)
 	}
 
-	commit, err := r.Commit()
-	if err != nil {
-		return cid.Undef, "", fmt.Errorf("creating commit: %w", err)
+	commit := &arepo.Commit{
+		DID:     r.did,
+		Version: repocore.Version,
+		Data:    data,
+		Rev:     r.clock.Next().String(),
 	}
 
 	privkey, err := atcrypto.ParsePrivateK256(signingKey)
 	if err != nil {
-		return cid.Undef, "", fmt.Errorf("parsing signing key: %w", err)
+		return cbor.CID{}, "", fmt.Errorf("parsing signing key: %w", err)
 	}
-	if err := signCommit(commit, privkey); err != nil {
-		return cid.Undef, "", fmt.Errorf("signing commit: %w", err)
-	}
-
-	buf := new(bytes.Buffer)
-	if err := commit.MarshalCBOR(buf); err != nil {
-		return cid.Undef, "", fmt.Errorf("marshaling commit: %w", err)
+	if err := commit.Sign(privkey); err != nil {
+		return cbor.CID{}, "", fmt.Errorf("signing commit: %w", err)
 	}
 
-	pref := cid.NewPrefixV1(cid.DagCBOR, multihash.SHA2_256)
-	commitCid, err := pref.Sum(buf.Bytes())
+	commitCid, b, err := repocore.EncodeCommit(commit)
 	if err != nil {
-		return cid.Undef, "", fmt.Errorf("computing commit CID: %w", err)
+		return cbor.CID{}, "", fmt.Errorf("marshaling commit: %w", err)
+	}
+	if err := bs.PutBlock(commitCid, b); err != nil {
+		return cbor.CID{}, "", fmt.Errorf("writing commit block: %w", err)
 	}
 
-	blk, err := blocks.NewBlockWithCid(buf.Bytes(), commitCid)
-	if err != nil {
-		return cid.Undef, "", fmt.Errorf("creating commit block: %w", err)
-	}
-	if err := bs.Put(ctx, blk); err != nil {
-		return cid.Undef, "", fmt.Errorf("writing commit block: %w", err)
-	}
-
+	r.data = data
 	return commitCid, commit.Rev, nil
 }
 
-func putRecordBlock(ctx context.Context, bs blockstore.Blockstore, rec *MarshalableMap) (cid.Cid, error) {
-	buf := new(bytes.Buffer)
-	if err := rec.MarshalCBOR(buf); err != nil {
-		return cid.Undef, err
-	}
-
-	pref := cid.NewPrefixV1(cid.DagCBOR, multihash.SHA2_256)
-	c, err := pref.Sum(buf.Bytes())
+func putRecordBlock(bs mst.BlockStore, rec *MarshalableMap) (cbor.CID, error) {
+	b, err := lexdata.EncodeCBOR(*rec)
 	if err != nil {
-		return cid.Undef, err
+		return cbor.CID{}, err
 	}
-
-	blk, err := blocks.NewBlockWithCid(buf.Bytes(), c)
-	if err != nil {
-		return cid.Undef, err
+	c := cbor.ComputeCID(cbor.CodecDagCBOR, b)
+	if err := bs.PutBlock(c, b); err != nil {
+		return cbor.CID{}, err
 	}
-	if err := bs.Put(ctx, blk); err != nil {
-		return cid.Undef, err
-	}
-
 	return c, nil
 }
 
-// collectTreeBlocks gathers the CIDs of all MST node blocks reachable from a
-// tree root, plus the CIDs of all leaf (record) values.
-func collectTreeBlocks(n *mst.Node, nodes map[cid.Cid]struct{}, leaves map[cid.Cid]struct{}) {
-	if n == nil {
-		return
-	}
-	if n.CID != nil {
-		nodes[*n.CID] = struct{}{}
-	}
-	for _, e := range n.Entries {
-		if e.Child != nil {
-			collectTreeBlocks(e.Child, nodes, leaves)
-		}
-		if e.IsValue() && e.Value != nil {
-			leaves[*e.Value] = struct{}{}
-		}
-	}
-}
-
-// computeRemovedCids returns the set of block CIDs that should be deleted
-// from storage after a commit that moved the MST from prev to curr:
+// removedBlocks returns the blocks a commit supersedes, to delete from
+// storage once it is persisted:
 //
-//   - MST node blocks reachable from prev but not from curr
-//   - record blocks linked from prev but not from curr (updates/deletes)
-//   - the previous commit block(s)
-//   - blocks written by this commit (newBlocks) that ended up unlinked, eg a
-//     record created and then deleted within the same batch
+//   - MST node blocks reachable before and not now;
+//   - record blocks linked before and not now (updates and deletes);
+//   - the previous commit block;
+//   - blocks this commit wrote that ended up unlinked, eg a record created
+//     and then deleted in the same batch.
 //
-// newRoot (the new commit block) is always kept.
-//
-// This mirrors the reference PDS DataDiff removedCids computation, including
-// its add/remove cancel-out for same-batch churn.
-func computeRemovedCids(prev *mst.Node, curr *mst.Node, prevCommitCids []cid.Cid, newBlocks []cid.Cid, newRoot cid.Cid) []cid.Cid {
-	prevNodes := map[cid.Cid]struct{}{}
-	prevLeaves := map[cid.Cid]struct{}{}
-	collectTreeBlocks(prev, prevNodes, prevLeaves)
-
-	currNodes := map[cid.Cid]struct{}{}
-	currLeaves := map[cid.Cid]struct{}{}
-	collectTreeBlocks(curr, currNodes, currLeaves)
-
-	linked := func(c cid.Cid) bool {
-		if c == newRoot {
-			return true
-		}
-		if _, ok := currNodes[c]; ok {
-			return true
-		}
-		if _, ok := currLeaves[c]; ok {
-			return true
-		}
-		return false
+// The new commit block is always kept. This mirrors the reference PDS
+// DataDiff removedCids, including its cancel-out for same-batch churn.
+func removedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree, prevData, newData, prevCommit, newCommit cbor.CID, opPaths []string) ([]cbor.CID, error) {
+	diff, err := repocore.DiffTrees(bs, prevData, newData, bs.Wrote)
+	if err != nil {
+		return nil, err
 	}
 
-	removed := map[cid.Cid]struct{}{}
-	for c := range prevNodes {
-		if !linked(c) {
-			removed[c] = struct{}{}
+	// A record CID is linked if any key in the new tree holds it. The keys
+	// this commit touched answer most lookups; the whole tree is walked only
+	// for a CID they do not hold.
+	near := map[cbor.CID]bool{}
+	for _, p := range opPaths {
+		v, err := tree.Get(p)
+		if err != nil {
+			return nil, err
+		}
+		if v != nil {
+			near[*v] = true
 		}
 	}
-	for c := range prevLeaves {
-		if !linked(c) {
-			removed[c] = struct{}{}
+	var all map[cbor.CID]bool
+	leafLinked := func(c cbor.CID) (bool, error) {
+		if near[c] {
+			return true, nil
+		}
+		if all == nil {
+			all = map[cbor.CID]bool{}
+			if err := tree.Walk(func(_ string, v cbor.CID) error {
+				all[v] = true
+				return nil
+			}); err != nil {
+				return false, err
+			}
+		}
+		return all[c], nil
+	}
+	linked := func(c cbor.CID) (bool, error) {
+		if c == newCommit || diff.NewNodes[c] {
+			return true, nil
+		}
+		return leafLinked(c)
+	}
+
+	removed := map[cbor.CID]bool{}
+	consider := func(c cbor.CID) error {
+		if removed[c] {
+			return nil
+		}
+		ok, err := linked(c)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			removed[c] = true
+		}
+		return nil
+	}
+	for _, c := range diff.RemovedNodes {
+		if err := consider(c); err != nil {
+			return nil, err
 		}
 	}
-	for _, c := range prevCommitCids {
-		if !linked(c) {
-			removed[c] = struct{}{}
+	for _, c := range diff.RemovedLeaves {
+		if err := consider(c); err != nil {
+			return nil, err
 		}
 	}
-	// blocks written this commit that are not linked from the new root are
-	// garbage (eg create+delete of the same rkey in one batch)
-	for _, c := range newBlocks {
-		if !linked(c) {
-			removed[c] = struct{}{}
+	if err := consider(prevCommit); err != nil {
+		return nil, err
+	}
+	for _, b := range bs.GetWriteLog() {
+		if err := consider(b.CID); err != nil {
+			return nil, err
 		}
 	}
 
-	out := make([]cid.Cid, 0, len(removed))
+	out := make([]cbor.CID, 0, len(removed))
 	for c := range removed {
 		out = append(out, c)
 	}
-	return out
+	return out, nil
 }
 
 // errAccountTakenDown marks a write refused because the account is taken down.
@@ -381,6 +330,16 @@ func (s *Server) lockRepoWrite(did string) func() {
 	return mu.Unlock
 }
 
+// treeGet is indigo's Tree.Get: an empty or over-long key is an error.
+func treeGet(t *mst.Tree, path string) (*cbor.CID, error) {
+	if len(path) == 0 || len(path) > 1024 {
+		return nil, repocore.ErrInvalidKey
+	}
+	return t.Get(path)
+}
+
+func lexLink(c cbor.CID) lexutil.LexLink { return lexutil.LexLink(ipfscompat.ToIPFS(c)) }
+
 func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
 	unlock := rm.s.lockRepoWrite(urepo.Did)
 	defer unlock()
@@ -394,7 +353,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 		return nil, errAccountTakenDown{}
 	}
 	urepo = current.Repo
-	rootcid, err := cid.Cast(urepo.Root)
+	rootcid, err := cbor.ParseCIDBytes(urepo.Root)
 	if err != nil {
 		return nil, err
 	}
@@ -403,29 +362,30 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	}
 
 	// Stage blocks in memory until the whole batch is ready to commit.
-	dbs := sqlite_blockstore.NewReadOnly(urepo.Did, rm.db)
+	dbs := sqlite_blockstore.NewReadOnly(ctx, urepo.Did, rm.db)
 	bs := recording_blockstore.New(dbs)
 
 	// Use the signed commit for both previous-state fields, as the reference PDS
 	// does. Legacy database revisions can be malformed or stale.
-	previous, err := readRepoCommit(ctx, dbs, rootcid)
+	previous, err := readRepoCommit(dbs, rootcid)
 	if err != nil {
 		return nil, err
 	}
-	prevDataLink := lexutil.LexLink(previous.Data)
+	prevDataLink := lexLink(previous.Data)
 	var since *string
 	if isValidRev(previous.Rev) {
 		since = &previous.Rev
 	}
 
 	var results []ApplyWriteResult
-	var ops []*atp.Operation
+	var ops []*repocore.Op
 	var entries []models.Record
-	var newroot cid.Cid
+	var newroot cbor.CID
+	var newData cbor.CID
 	var rev string
-	var removedCids []cid.Cid
+	var removedCids []cbor.CID
 
-	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *atp.Repo) (cid.Cid, error) {
+	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *openedRepo) (cbor.CID, error) {
 		// Authorize the entire batch under the write lock before persisting blocks.
 		// Earlier operations in the batch affect whether a later write creates or updates.
 		present := make(map[string]bool)
@@ -433,16 +393,16 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			op := &writes[i]
 			if op.Rkey == nil {
 				if op.Type != OpTypeCreate {
-					return cid.Undef, fmt.Errorf("invalid rkey")
+					return cbor.CID{}, fmt.Errorf("invalid rkey")
 				}
 				op.Rkey = to.StringPtr(rm.clock.Next().String())
 			}
 			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
 			exists, seen := present[path]
 			if !seen {
-				existing, err := r.MST.Get([]byte(path))
+				existing, err := treeGet(r.tree, path)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 				exists = existing != nil
 			}
@@ -456,37 +416,38 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			}
 			if authorize != nil {
 				if err := authorize(op.Collection, action); err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 			}
 			if op.SwapRecord != nil {
-				existing, err := r.MST.Get([]byte(path))
+				existing, err := treeGet(r.tree, path)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 				var current *cidutil.Key
 				if existing != nil {
 					current = swapKey(*existing)
 				}
 				if !op.SwapRecord.matches(current) {
-					return cid.Undef, errInvalidSwap
+					return cbor.CID{}, errInvalidSwap
 				}
 			}
 			present[path] = op.Type != OpTypeDelete
 		}
 
-		// Snapshot the pre-write tree so we can compute which blocks this
-		// commit supersedes (removedCids) after mutating.
-		prevTree := r.MST.Copy()
+		// The tree before this batch, to find the blocks the commit supersedes.
+		prevData := r.data
 
 		entries = make([]models.Record, 0, len(writes))
+		var opPaths []string
 		for _, op := range writes {
 			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
+			opPaths = append(opPaths, path)
 
 			// validate the record key is actually valid
 			_, err := atmos.ParseRecordKey(*op.Rkey)
 			if err != nil {
-				return cid.Undef, err
+				return cbor.CID{}, err
 			}
 
 			switch op.Type {
@@ -494,11 +455,11 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				// HACK: this fixes some type conversions, mainly around integers
 				b, err := json.Marshal(*op.Record)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 				out, err := lexdata.ParseJSON(b)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 				mm := MarshalableMap(out)
 
@@ -507,20 +468,20 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 					mm["$type"] = op.Collection
 				}
 
-				nc, err := putRecordBlock(ctx, bs, &mm)
+				nc, err := putRecordBlock(bs, &mm)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 
-				atpOp, err := atp.ApplyOp(&r.MST, path, &nc)
+				atpOp, err := repocore.ApplyOp(r.tree, path, &nc)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 				ops = append(ops, atpOp)
 
 				d, err := lexdata.EncodeCBOR(mm)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 
 				entries = append(entries, models.Record{
@@ -542,7 +503,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				// try to find the old record in the database
 				var old models.Record
 				if err := rm.db.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, urepo.Did, op.Collection, op.Rkey).Scan(&old).Error; err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 
 				// TODO: this is really confusing, and looking at it i have no idea why i did this. below when we are doing deletes, we
@@ -555,9 +516,9 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 					Value: old.Value,
 				})
 
-				atpOp, err := atp.ApplyOp(&r.MST, path, nil)
+				atpOp, err := repocore.ApplyOp(r.tree, path, nil)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 				ops = append(ops, atpOp)
 
@@ -568,28 +529,28 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				// HACK: same hack as above for type fixes
 				b, err := json.Marshal(*op.Record)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 				out, err := lexdata.ParseJSON(b)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 				mm := MarshalableMap(out)
 
-				nc, err := putRecordBlock(ctx, bs, &mm)
+				nc, err := putRecordBlock(bs, &mm)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 
-				atpOp, err := atp.ApplyOp(&r.MST, path, &nc)
+				atpOp, err := repocore.ApplyOp(r.tree, path, &nc)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 				ops = append(ops, atpOp)
 
 				d, err := lexdata.EncodeCBOR(mm)
 				if err != nil {
-					return cid.Undef, err
+					return cbor.CID{}, err
 				}
 
 				entries = append(entries, models.Record{
@@ -612,23 +573,19 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 
 		// commit and get the new root
 		var commitErr error
-		newroot, rev, commitErr = commitRepo(ctx, bs, r, urepo.SigningKey)
+		newroot, rev, commitErr = commitRepo(bs, r, urepo.SigningKey)
 		if commitErr != nil {
-			return cid.Undef, commitErr
+			return cbor.CID{}, commitErr
 		}
 		if isValidRev(urepo.Rev) && rev <= urepo.Rev {
-			return cid.Undef, fmt.Errorf("repository revision cannot advance beyond %s", urepo.Rev)
+			return cbor.CID{}, fmt.Errorf("repository revision cannot advance beyond %s", urepo.Rev)
 		}
+		newData = r.data
 
-		// Compute the blocks superseded by this commit, mirroring the
-		// reference PDS: every MST node CID that was reachable before and is
-		// not reachable now, every record CID that is no longer linked, the
-		// previous commit block, and same-batch garbage (eg create+delete).
-		var newBlocks []cid.Cid
-		for _, blk := range bs.GetWriteLog() {
-			newBlocks = append(newBlocks, blk.Cid())
+		removedCids, err = removedBlocks(bs, r.tree, prevData, newData, rootcid, newroot, opPaths)
+		if err != nil {
+			return cbor.CID{}, err
 		}
-		removedCids = computeRemovedCids(prevTree.Root, r.MST.Root, []cid.Cid{rootcid}, newBlocks, newroot)
 
 		return newroot, nil
 	}); err != nil {
@@ -636,18 +593,8 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	}
 
 	// create a buffer for dumping our new cbor into
-	buf := new(bytes.Buffer)
-
-	// first write the car header to the buffer
-	newrootCID, err := ipfscompat.FromIPFS(newroot)
+	buf, err := commitCAR(bs, dbs, newroot, newData, ops)
 	if err != nil {
-		return nil, err
-	}
-	hb, err := carutil.Header(newrootCID)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := buf.Write(hb); err != nil {
 		return nil, err
 	}
 
@@ -660,7 +607,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				kind = "update"
 			}
 
-			ll := lexutil.LexLink(*op.Value)
+			ll := lexLink(*op.Value)
 			repoOp := &atproto.SyncSubscribeRepos_RepoOp{
 				Action: kind,
 				Path:   op.Path,
@@ -673,52 +620,29 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			// without it. A create has no previous value, so the field stays
 			// unset.
 			if op.IsUpdate() {
-				prev := lexutil.LexLink(*op.Prev)
+				prev := lexLink(*op.Prev)
 				repoOp.Prev = &prev
 			}
 
 			repoOps = append(repoOps, repoOp)
-
-			blk, err := dbs.Get(ctx, *op.Value)
-			if err != nil {
-				return nil, err
-			}
-			if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
-				return nil, err
-			}
 		} else if op.IsDelete() {
-			ll := lexutil.LexLink(*op.Prev)
+			ll := lexLink(*op.Prev)
 			repoOps = append(repoOps, &atproto.SyncSubscribeRepos_RepoOp{
 				Action: "delete",
 				Path:   op.Path,
 				Cid:    nil,
 				Prev:   &ll,
 			})
-
-			blk, err := dbs.Get(ctx, *op.Prev)
-			if err != nil {
-				return nil, err
-			}
-			if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// write the writelog to the buffer
-	for _, blk := range bs.GetWriteLog() {
-		if err := carutil.WriteBlock(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
-			return nil, err
 		}
 	}
 
 	event := &events.XRPCStreamEvent{
 		RepoCommit: &atproto.SyncSubscribeRepos_Commit{
 			Repo:     urepo.Did,
-			Blocks:   buf.Bytes(),
+			Blocks:   buf,
 			Rev:      rev,
 			Since:    since,
-			Commit:   lexutil.LexLink(newroot),
+			Commit:   lexLink(newroot),
 			PrevData: &prevDataLink,
 			Time:     time.Now().Format(time.RFC3339Nano),
 			Ops:      repoOps,
@@ -727,9 +651,9 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	}
 	var s3Deletes []cidutil.Key
 	write := func(tx *db.DB) error {
-		persisted := sqlite_blockstore.New(urepo.Did, tx)
+		persisted := sqlite_blockstore.New(ctx, urepo.Did, tx)
 		for _, block := range bs.GetWriteLog() {
-			if err := persisted.Put(ctx, block); err != nil {
+			if err := persisted.PutBlock(block.CID, block.Data); err != nil {
 				return err
 			}
 		}
@@ -773,101 +697,127 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	return results, nil
 }
 
-func (rm *RepoMan) getRecordProof(ctx context.Context, urepo models.Repo, collection, rkey string) (cid.Cid, []blocks.Block, error) {
-	commitCid, err := cid.Cast(urepo.Root)
+// commitCAR is the firehose #commit's blocks: the new commit, the record
+// each create or update wrote and each delete removed, every block the
+// commit wrote, and every node on the path to each changed key in the new
+// tree. Those nodes are what a consumer needs to invert the commit; indigo
+// wrote them because it marked them dirty, atmos writes only nodes whose
+// content changed.
+func commitCAR(bs *recording_blockstore.RecordingBlockstore, dbs mst.BlockStore, newroot, newData cbor.CID, ops []*repocore.Op) ([]byte, error) {
+	var buf []byte
+	hb, err := carutil.Header(newroot)
 	if err != nil {
-		return cid.Undef, nil, err
+		return nil, err
 	}
-
-	dbs := rm.s.getBlockstore(urepo.Did)
-
-	var proofBlocks []blocks.Block
-	var recordCid *cid.Cid
-
-	if err := rm.withRepo(ctx, urepo.Did, commitCid, func(r *atp.Repo) (cid.Cid, error) {
-		path := collection + "/" + rkey
-
-		// walk the cached in-memory tree to find the record and collect MST node CIDs on the path
-		nodeCIDs := collectPathNodeCIDs(r.MST.Root, []byte(path))
-
-		rc, getErr := r.MST.Get([]byte(path))
-		if getErr != nil {
-			return cid.Undef, getErr
+	out := bytesWriter{&buf}
+	out.write(hb)
+	written := map[cbor.CID]bool{}
+	put := func(c cbor.CID) error {
+		if written[c] {
+			return nil
 		}
-		if rc == nil {
-			return cid.Undef, fmt.Errorf("record not found: %s", path)
-		}
-		recordCid = rc
-
-		// read the commit block
-		commitBlk, err := dbs.Get(ctx, commitCid)
+		data, err := dbs.GetBlock(c)
 		if err != nil {
-			return cid.Undef, fmt.Errorf("reading commit block for proof: %w", err)
+			return err
 		}
-		proofBlocks = append(proofBlocks, commitBlk)
-
-		// read the MST nodes on the path
-		for _, nc := range nodeCIDs {
-			blk, err := dbs.Get(ctx, nc)
-			if err != nil {
-				return cid.Undef, fmt.Errorf("reading MST node for proof: %w", err)
+		written[c] = true
+		return carutil.WriteBlock(out, c.Bytes(), data)
+	}
+	for _, op := range ops {
+		switch {
+		case op.IsCreate() || op.IsUpdate():
+			if err := put(*op.Value); err != nil {
+				return nil, err
 			}
-			proofBlocks = append(proofBlocks, blk)
+		case op.IsDelete():
+			if err := put(*op.Prev); err != nil {
+				return nil, err
+			}
 		}
-
-		// read the record block
-		recordBlk, err := dbs.Get(ctx, *recordCid)
-		if err != nil {
-			return cid.Undef, fmt.Errorf("reading record block for proof: %w", err)
-		}
-		proofBlocks = append(proofBlocks, recordBlk)
-
-		// read-only, return same root
-		return commitCid, nil
-	}); err != nil {
-		return cid.Undef, nil, err
 	}
-
-	return commitCid, proofBlocks, nil
-}
-
-func collectPathNodeCIDs(n *mst.Node, key []byte) []cid.Cid {
-	if n == nil {
-		return nil
-	}
-
-	var cids []cid.Cid
-	if n.CID != nil {
-		cids = append(cids, *n.CID)
-	}
-
-	height := mst.HeightForKey(key)
-	if height >= n.Height {
-		// key is at or above this level, no need to descend
-		return cids
-	}
-
-	// find the child node that covers this key
-	childIdx := -1
-	for i, e := range n.Entries {
-		if e.IsChild() {
-			childIdx = i
+	for _, blk := range bs.GetWriteLog() {
+		if written[blk.CID] {
 			continue
 		}
-		if e.IsValue() {
-			if bytes.Compare(key, e.Key) <= 0 {
-				break
-			}
-			childIdx = -1
+		written[blk.CID] = true
+		if err := carutil.WriteBlock(out, blk.CID.Bytes(), blk.Data); err != nil {
+			return nil, err
 		}
 	}
+	for _, op := range ops {
+		if !op.IsCreate() && !op.IsUpdate() && !op.IsDelete() {
+			continue
+		}
+		path, _, err := repocore.PathNodes(dbs, newData, op.Path)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range path {
+			if err := put(c); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return buf, nil
+}
 
-	if childIdx >= 0 && n.Entries[childIdx].Child != nil {
-		cids = append(cids, collectPathNodeCIDs(n.Entries[childIdx].Child, key)...)
+type bytesWriter struct{ b *[]byte }
+
+func (w bytesWriter) Write(p []byte) (int, error) {
+	*w.b = append(*w.b, p...)
+	return len(p), nil
+}
+
+func (w bytesWriter) write(p []byte) { *w.b = append(*w.b, p...) }
+
+// getRecordProof returns the head commit and the blocks proving collection/
+// rkey under it: the commit, the MST nodes on the key's path and the record.
+func (rm *RepoMan) getRecordProof(ctx context.Context, urepo models.Repo, collection, rkey string) (cbor.CID, []carutil.Block, error) {
+	commitCid, err := cbor.ParseCIDBytes(urepo.Root)
+	if err != nil {
+		return cbor.CID{}, nil, err
 	}
 
-	return cids
+	dbs := rm.s.getBlockstore(ctx, urepo.Did)
+	path := collection + "/" + rkey
+
+	commitData, err := dbs.GetBlock(commitCid)
+	if err != nil {
+		return cbor.CID{}, nil, fmt.Errorf("reading commit block for proof: %w", err)
+	}
+	commit, err := repocore.DecodeCommit(commitData)
+	if err != nil {
+		return cbor.CID{}, nil, fmt.Errorf("parsing commit block: %w", err)
+	}
+	if !validKeyLength(path) {
+		return cbor.CID{}, nil, repocore.ErrInvalidKey
+	}
+	nodes, recordCid, err := repocore.PathNodes(dbs, commit.Data, path)
+	if err != nil {
+		return cbor.CID{}, nil, err
+	}
+	if recordCid == nil {
+		return cbor.CID{}, nil, fmt.Errorf("record not found: %s", path)
+	}
+
+	proof := []carutil.Block{{CID: commitCid, Data: commitData}}
+	for _, nc := range nodes {
+		b, err := dbs.GetBlock(nc)
+		if err != nil {
+			return cbor.CID{}, nil, fmt.Errorf("reading MST node for proof: %w", err)
+		}
+		proof = append(proof, carutil.Block{CID: nc, Data: b})
+	}
+	recordBlk, err := dbs.GetBlock(*recordCid)
+	if err != nil {
+		return cbor.CID{}, nil, fmt.Errorf("reading record block for proof: %w", err)
+	}
+	proof = append(proof, carutil.Block{CID: *recordCid, Data: recordBlk})
+
+	return commitCid, proof, nil
 }
+
+func validKeyLength(key string) bool { return len(key) > 0 && len(key) <= 1024 }
 
 // Each record contributes at most one reference to a given blob.
 func getBlobCidsFromCbor(raw []byte) ([]cidutil.Key, error) {
@@ -1191,14 +1141,8 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 	return blobs, s3Deletes, err
 }
 
-// swapKey is the key of a CID read from the indigo repo, for comparing with
-// a swap.
-func swapKey(c cid.Cid) *cidutil.Key {
-	k, err := cidutil.CastKey(c.Bytes())
-	if err != nil {
-		// go-cid produced it, so it is well-formed; no swap can name a
-		// malformed CID, so compare as one no swap matches.
-		k = cidutil.Key{}
-	}
+// swapKey is the key of a CID read from the repo, for comparing with a swap.
+func swapKey(c cbor.CID) *cidutil.Key {
+	k := cidutil.KeyOf(c)
 	return &k
 }

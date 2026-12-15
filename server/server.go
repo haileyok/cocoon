@@ -40,8 +40,8 @@ import (
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/plc"
-	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 	"github.com/labstack/echo-contrib/echoprometheus"
 	echo_session "github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
@@ -1192,7 +1192,7 @@ func (s *Server) backupRoutine(ctx context.Context) {
 	}
 }
 
-func (s *Server) UpdateRepo(ctx context.Context, did string, root cid.Cid, rev string) error {
+func (s *Server) UpdateRepo(ctx context.Context, did string, root cbor.CID, rev string) error {
 	if err := s.db.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, root.Bytes(), rev, did).Error; err != nil {
 		return err
 	}
