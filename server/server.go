@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -72,6 +73,9 @@ type S3Config struct {
 }
 
 type Server struct {
+	// jtiSweptAt is when useSpaceTokenOnce last deleted expired jtis (unix s).
+	jtiSweptAt atomic.Int64
+
 	// agentLimits counts agents each principal created in the last hour.
 	agentLimits agentLimiter
 	// loginLimits counts password sign-in attempts per identifier and IP.
