@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -221,6 +222,15 @@ func isDidDocMisconfiguredError(err error) bool {
 		errors.Is(err, gttp.ErrSchemeDowngrade)
 }
 
+// lockHandleUpdate serializes handle updates for one account. It is separate
+// from the account write lock because a handle update waits on the network.
+func (s *Server) lockHandleUpdate(did string) func() {
+	value, _ := s.handleUpdateLocks.LoadOrStore(did, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 	logger := s.logger.With("name", "handleIdentityUpdateHandle")
 
@@ -246,11 +256,12 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 	}
 	req.Handle = handle
 
-	// Serialize handle updates with other mutations for this DID (such as
-	// concurrent updates or account deletion) and reload the current row so
-	// PLC, DB, cache eviction, and event publication stay consistent.
-	unlock := s.lockRepoWrite(repo.Repo.Did)
-	defer unlock()
+	// One handle update per account at a time, so PLC, DB, cache eviction and
+	// event publication stay consistent. This lock spans the PLC and DID
+	// document requests. The account write lock is taken only for the database
+	// update below, so the account's other writes don't wait on the network.
+	unlockHandle := s.lockHandleUpdate(repo.Repo.Did)
+	defer unlockHandle()
 
 	current, err := s.getRepoActorByDid(ctx, repo.Repo.Did)
 	if err != nil {
@@ -337,7 +348,26 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 		dbCtx = context.WithoutCancel(ctx)
 	}
 
-	res := s.db.Exec(dbCtx, "UPDATE actors SET handle = ? WHERE did = ?", nil, req.Handle, repo.Repo.Did)
+	// A takedown or deletion can land while the requests above are in flight.
+	// Deletion leaves no row to update, which is reported below.
+	var takenDown bool
+	res := func() *gorm.DB {
+		unlock := s.lockRepoWrite(repo.Repo.Did)
+		defer unlock()
+		if latest, err := s.getRepoActorByDid(dbCtx, repo.Repo.Did); err == nil && latest.Repo.TakenDown() {
+			takenDown = true
+			return nil
+		}
+		return s.db.Exec(dbCtx, "UPDATE actors SET handle = ? WHERE did = ?", nil, req.Handle, repo.Repo.Did)
+	}()
+	if takenDown {
+		if plcUpdated && s.passport != nil {
+			if err := s.passport.BustDoc(context.TODO(), repo.Repo.Did); err != nil {
+				logger.Warn("error busting did doc after takedown", "error", err)
+			}
+		}
+		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
+	}
 	if res.Error != nil {
 		if plcUpdated && s.passport != nil {
 			if err := s.passport.BustDoc(context.TODO(), repo.Repo.Did); err != nil {

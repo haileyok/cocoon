@@ -1194,6 +1194,109 @@ func TestUpdateHandleRechecksTakedownAndSessionVersionUnderLock(t *testing.T) {
 	})
 }
 
+// A handle update waits on the PLC directory. The account's other writes must
+// not wait behind it, a second handle update for the account must, and a
+// takedown that lands meanwhile must leave the handle unchanged.
+func TestUpdateHandleHoldsOnlyTheHandleLockAcrossPLC(t *testing.T) {
+	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
+	p := newPlcTestServer(t)
+	alice := s.createTestAccount(t, "alice."+testHostname)
+	p.log = identity.DidAuditLog{{
+		Did: alice.Did,
+		Cid: "bafyprev",
+		Operation: identity.DidLogEntry{
+			Type:        "plc_operation",
+			AlsoKnownAs: []string{"at://" + alice.Handle},
+		},
+	}}
+	sending, release := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	var first sync.Once
+	rk, err := atcrypto.GeneratePrivateKeyK256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.plcClient, err = plc.NewClient(&plc.ClientArgs{
+		H: &http.Client{Transport: handleUpdateRoundTripper(func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				first.Do(func() { close(sending) })
+				<-release
+			}
+			return p.srv.Client().Transport.RoundTrip(r)
+		})},
+		Service:     p.srv.URL,
+		PdsHostname: testHostname,
+		RotationKey: rk.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	update := func(handle string) chan *httptest.ResponseRecorder {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		repo := mustRepoActor(t, s, alice.Did)
+		go func() {
+			e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"`+handle+`"}`, nil)
+			e.Set("repo", repo)
+			if err := s.handleIdentityUpdateHandle(e); err != nil {
+				t.Error(err)
+			}
+			done <- rec
+		}()
+		return done
+	}
+
+	firstUpdate := update("alice2." + testHostname)
+	select {
+	case <-sending:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handle update never reached the PLC directory")
+	}
+
+	// The account write lock is free while the PLC request is in flight.
+	locked := make(chan func(), 1)
+	go func() { locked <- s.lockRepoWrite(alice.Did) }()
+	select {
+	case unlock := <-locked:
+		unlock()
+	case <-time.After(2 * time.Second):
+		t.Fatal("account write lock is held across the PLC request")
+	}
+
+	// A second handle update for the same account waits for the first.
+	secondUpdate := update("alice3." + testHostname)
+	select {
+	case rec := <-secondUpdate:
+		t.Fatalf("second handle update did not wait: %d %s", rec.Code, rec.Body.String())
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// The takedown takes the write lock, so it also proves that lock is free.
+	ref := "moderation-ref"
+	if err := s.setRepoTakedown(context.Background(), alice.Did, true, &ref); err != nil {
+		t.Fatal(err)
+	}
+	finish()
+	for name, done := range map[string]chan *httptest.ResponseRecorder{"first": firstUpdate, "second": secondUpdate} {
+		select {
+		case rec := <-done:
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "AccountTakedown") {
+				t.Fatalf("%s update: got %d %s, want 400 AccountTakedown", name, rec.Code, rec.Body.String())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s update did not finish", name)
+		}
+	}
+	if got := mustRepoActor(t, s, alice.Did).Handle; got != alice.Handle {
+		t.Fatalf("handle = %q after takedown, want it unchanged (%q)", got, alice.Handle)
+	}
+	if len(p.ops) != 1 {
+		t.Fatalf("PLC ops = %d, want only the first update's", len(p.ops))
+	}
+}
+
 func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) {
 	s := newTestServer(t)
 	sqlDB, err := s.db.Client().DB()
