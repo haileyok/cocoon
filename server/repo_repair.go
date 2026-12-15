@@ -5,6 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/bluesky-social/indigo/api/atproto"
+	"github.com/bluesky-social/indigo/events"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
@@ -18,6 +22,21 @@ import (
 
 // errRepairConflict means the repo head moved while a repair was prepared.
 var errRepairConflict = errors.New("repository changed during repair")
+
+// errRepairNeedsServer refuses, offline, a repair that would drop records:
+// releasing their blobs may need S3 deletes, which only the running PDS
+// queues. The running PDS repairs the head on the next write.
+var errRepairNeedsServer = errors.New("repair drops records with invalid keys; it runs on the next write to the running PDS")
+
+// repairOpts says how a repair is run.
+type repairOpts struct {
+	// announce emits #sync for the new head, in the same transaction as the
+	// head move when the server has an event persister.
+	announce bool
+	// offline is the recommit migration: no S3 delete queue, so a repair
+	// that would drop records is refused (errRepairNeedsServer).
+	offline bool
+}
 
 // repairRepoHead replaces a stored tree atmos refuses to load with the
 // canonical tree of the same records, in a new commit. cocoon before atmos
@@ -33,9 +52,12 @@ var errRepairConflict = errors.New("repository changed during repair")
 // No block is deleted: the old nodes, the old commit and dropped records'
 // blocks are left for the repo GC migration, so nothing still reachable can
 // be freed here. The caller holds the repo write lock, or runs with the PDS
-// stopped (the recommit migration), and announces the new head with a
-// #sync event.
-func (s *Server) repairRepoHead(ctx context.Context, repo models.Repo) (cbor.CID, string, error) {
+// stopped (the recommit migration).
+//
+// With opts.announce, the #sync for the new head is persisted in the same
+// transaction as the head move (persistWith), as applyWrites does for
+// #commit: if the event cannot be stored, the head does not move.
+func (s *Server) repairRepoHead(ctx context.Context, repo models.Repo, opts repairOpts) (cbor.CID, string, error) {
 	logger := s.logger.With("name", "repairRepoHead", "did", repo.Did)
 	head, err := cbor.ParseCIDBytes(repo.Root)
 	if err != nil {
@@ -58,6 +80,10 @@ func (s *Server) repairRepoHead(ctx context.Context, repo models.Repo) (cbor.CID
 		return cbor.CID{}, "", err
 	}
 	keep, drop := check.Split()
+	if len(drop) > 0 && opts.offline {
+		logger.Warn("not repairing offline: the repair drops records", "problems", strings.Join(check.Problems(), ", "), "dropped", len(drop))
+		return cbor.CID{}, "", errRepairNeedsServer
+	}
 
 	bs := recording_blockstore.New(dbs)
 	tree, err := repocore.RebuildTree(bs, keep)
@@ -99,7 +125,7 @@ func (s *Server) repairRepoHead(ctx context.Context, repo models.Repo) (cbor.CID
 	}
 
 	var s3Deletes []cidutil.Key
-	err = s.db.Transaction(ctx, func(tx *db.DB) error {
+	write := func(tx *db.DB) error {
 		persisted := sqlite_blockstore.New(ctx, repo.Did, tx)
 		for _, b := range bs.GetWriteLog() {
 			if err := persisted.PutBlock(b.CID, b.Data); err != nil {
@@ -120,9 +146,34 @@ func (s *Server) repairRepoHead(ctx context.Context, repo models.Repo) (cbor.CID
 			return errRepairConflict
 		}
 		return syncPublicBlobIndexRev(ctx, tx, repo.Did)
-	})
+	}
+	announced := false
+	switch {
+	case opts.announce && s.evtpersister != nil:
+		commitBlock, berr := bs.GetBlock(newHead)
+		if berr != nil {
+			return cbor.CID{}, "", berr
+		}
+		car, cerr := syncCar(newHead, commitBlock)
+		if cerr != nil {
+			return cbor.CID{}, "", cerr
+		}
+		evt := &events.XRPCStreamEvent{RepoSync: &atproto.SyncSubscribeRepos_Sync{
+			Did: repo.Did, Rev: rev, Blocks: car, Time: time.Now().Format(time.RFC3339Nano),
+		}}
+		err = s.evtpersister.persistWith(ctx, evt, write)
+		announced = err == nil
+	default:
+		err = s.db.Transaction(ctx, write)
+	}
 	if err != nil {
 		return cbor.CID{}, "", err
+	}
+	if opts.announce && !announced && s.evtman != nil {
+		// No persister (not the running PDS): announce after the fact.
+		if err := s.emitRepoSync(ctx, repo.Did, rev, newHead); err != nil {
+			return cbor.CID{}, "", fmt.Errorf("emit #sync after repair: %w", err)
+		}
 	}
 	s.queueS3Deletes(repo.Did, s3Deletes)
 	logger.Warn("repaired repository tree atmos could not load",
@@ -155,20 +206,11 @@ func verifyRepairedTree(store mst.BlockStore, data cbor.CID, want []repocore.Lea
 	return nil
 }
 
-// repairAndAnnounce repairs did's head and emits #sync for the new head if
-// the account is visible, so relays take the new tree without inverting a
-// commit against the old one.
+// repairAndAnnounce repairs did's head for a write, announcing the new
+// head with #sync if the account is visible, so relays take the new tree
+// without inverting a commit against the old one.
 func (s *Server) repairAndAnnounce(ctx context.Context, repo models.Repo) (cbor.CID, string, error) {
-	head, rev, err := s.repairRepoHead(ctx, repo)
-	if err != nil {
-		return cbor.CID{}, "", err
-	}
-	if repo.Active() && !repo.TakenDown() && s.evtman != nil {
-		if err := s.emitRepoSync(ctx, repo.Did, rev, head); err != nil {
-			return cbor.CID{}, "", fmt.Errorf("emit #sync after repair: %w", err)
-		}
-	}
-	return head, rev, nil
+	return s.repairRepoHead(ctx, repo, repairOpts{announce: repo.Active() && !repo.TakenDown()})
 }
 
 // needsRepair reports whether err is atmos refusing a stored tree's shape

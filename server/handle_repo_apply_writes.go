@@ -66,8 +66,10 @@ type ComAtprotoRepoApplyWritesInput struct {
 }
 
 type ComAtprotoRepoApplyWritesItem struct {
-	Type       string          `json:"$type"`
-	Collection string          `json:"collection" validate:"required,atproto-nsid"`
+	Type string `json:"$type"`
+	// Checked by RepoMan.applyWrites: an NSID for creates and updates, any
+	// valid MST key for deletes (older cocoon stored other collections).
+	Collection string          `json:"collection" validate:"required"`
 	Rkey       string          `json:"rkey"`
 	Value      *MarshalableMap `json:"value,omitempty"`
 }

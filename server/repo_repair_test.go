@@ -189,6 +189,66 @@ func (l *legacyCocoon) recommitData(data cid.Cid) {
 	l.setHead(cc, c.Rev)
 }
 
+// editNode applies edit to the first node (depth first from the head's
+// root) it changes, re-encodes the node's ancestors and commits the result.
+func (l *legacyCocoon) editNode(edit func(nd *imst.NodeData) bool) {
+	t := l.t
+	t.Helper()
+	ctx := context.Background()
+	blk, err := l.db.Get(ctx, l.head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c atp.Commit
+	if err := c.UnmarshalCBOR(bytes.NewReader(blk.RawData())); err != nil {
+		t.Fatal(err)
+	}
+	var visit func(c cid.Cid) (cid.Cid, bool)
+	visit = func(c cid.Cid) (cid.Cid, bool) {
+		blk, err := l.db.Get(ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nd, err := imst.NodeDataFromCBOR(bytes.NewReader(blk.RawData()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := edit(nd)
+		if !changed && nd.Left != nil {
+			if nc, ok := visit(*nd.Left); ok {
+				nd.Left, changed = &nc, true
+			}
+		}
+		for i := range nd.Entries {
+			if changed {
+				break
+			}
+			if r := nd.Entries[i].Right; r != nil {
+				if nc, ok := visit(*r); ok {
+					nd.Entries[i].Right, changed = &nc, true
+				}
+			}
+		}
+		if !changed {
+			return c, false
+		}
+		b, nc, err := nd.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		nb, _ := blocks.NewBlockWithCid(b, *nc)
+		if err := l.db.Put(ctx, nb); err != nil {
+			t.Fatal(err)
+		}
+		return *nc, true
+	}
+	nc, ok := visit(c.Data)
+	if !ok {
+		t.Fatal("no node to edit")
+	}
+	l.recommitData(nc)
+}
+
 // headCheck runs the lenient check on the stored head's tree.
 func headCheck(t *testing.T, s *Server, did string) (*repocore.TreeCheck, *models.Repo) {
 	t.Helper()
@@ -422,63 +482,21 @@ func TestRepairNonMaximalPrefix(t *testing.T) {
 	}
 	l.apply(ws...)
 
-	// Shorten one entry's prefix by a byte, re-encode its ancestors and
-	// commit the result, as an import of such a CAR stored it.
-	ctx := context.Background()
-	var visit func(c cid.Cid) (cid.Cid, bool)
-	visit = func(c cid.Cid) (cid.Cid, bool) {
-		blk, err := l.db.Get(ctx, c)
-		if err != nil {
-			t.Fatal(err)
-		}
-		nd, err := imst.NodeDataFromCBOR(bytes.NewReader(blk.RawData()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		changed := false
+	// Shorten one entry's prefix by a byte, as an import of such a CAR
+	// stored it.
+	l.editNode(func(nd *imst.NodeData) bool {
 		var prev []byte
 		for i, e := range nd.Entries {
 			key := append(append([]byte(nil), prev[:e.PrefixLen]...), e.KeySuffix...)
-			if !changed && i > 0 && e.PrefixLen > 0 {
+			if i > 0 && e.PrefixLen > 0 {
 				nd.Entries[i].PrefixLen--
 				nd.Entries[i].KeySuffix = key[e.PrefixLen-1:]
-				changed = true
+				return true
 			}
 			prev = key
 		}
-		if !changed && nd.Left != nil {
-			if nc, ok := visit(*nd.Left); ok {
-				nd.Left, changed = &nc, true
-			}
-		}
-		for i := range nd.Entries {
-			if changed {
-				break
-			}
-			if r := nd.Entries[i].Right; r != nil {
-				if nc, ok := visit(*r); ok {
-					nd.Entries[i].Right, changed = &nc, true
-				}
-			}
-		}
-		if !changed {
-			return c, false
-		}
-		b, nc, err := nd.Bytes()
-		if err != nil {
-			t.Fatal(err)
-		}
-		nb, _ := blocks.NewBlockWithCid(b, *nc)
-		if err := l.db.Put(ctx, nb); err != nil {
-			t.Fatal(err)
-		}
-		return *nc, true
-	}
-	nc, ok := visit(*l.r.MST.Root.CID)
-	if !ok {
-		t.Fatal("no node to edit")
-	}
-	l.recommitData(nc)
+		return false
+	})
 
 	check, _ := headCheck(t, s, acct.Did)
 	if !check.NonMaximalPrefix || check.UntrimmedRoot || len(check.InvalidKeys) > 0 || len(check.Leaves) != 12 {
@@ -575,7 +593,7 @@ func TestRepairLeavesBlocks(t *testing.T) {
 
 	before := blockRows(t, s, acct.Did)
 	_, repo := headCheck(t, s, acct.Did)
-	head, rev, err := s.repairRepoHead(context.Background(), *repo)
+	head, rev, err := s.repairRepoHead(context.Background(), *repo, repairOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -597,14 +615,14 @@ func TestRepairLeavesBlocks(t *testing.T) {
 	}
 
 	// Negative control: a healthy head is refused, not rewritten.
-	if _, _, err := s.repairRepoHead(context.Background(), *repo2); err == nil {
+	if _, _, err := s.repairRepoHead(context.Background(), *repo2, repairOpts{}); err == nil {
 		t.Fatal("repaired a head that needs no repair")
 	}
 	if got := blockRows(t, s, acct.Did); len(got) != len(after) {
 		t.Fatal("refused repair wrote blocks")
 	}
 	// A stale head (moved since read) loses the compare-and-swap.
-	if _, _, err := s.repairRepoHead(context.Background(), *repo); !errors.Is(err, errRepairConflict) {
+	if _, _, err := s.repairRepoHead(context.Background(), *repo, repairOpts{}); !errors.Is(err, errRepairConflict) {
 		t.Fatalf("repair of a superseded head: %v, want errRepairConflict", err)
 	}
 }
@@ -695,4 +713,307 @@ func TestApplyWritesRejectsInvalidCollection(t *testing.T) {
 	}
 	// Control: a valid collection passes both.
 	mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("k1"), Record: rmPostRecord("a")})
+}
+
+// repairState is everything a refused or rolled-back repair must leave as it
+// was: the head, the rev, the records rows, the block rows and the events.
+func repairState(t *testing.T, s *Server, did string) string {
+	t.Helper()
+	var repo models.Repo
+	if err := s.db.Client().Where("did = ?", did).First(&repo).Error; err != nil {
+		t.Fatal(err)
+	}
+	var rows []models.Record
+	if err := s.db.Client().Where("did = ?", did).Order("nsid, rkey").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	var recs []string
+	for _, r := range rows {
+		recs = append(recs, r.Nsid+"/"+r.Rkey+"="+r.Cid)
+	}
+	var events int64
+	_ = s.db.Client().Raw("SELECT COUNT(*) FROM event_records WHERE did = ?", did).Scan(&events).Error
+	return fmt.Sprintf("root %x rev %s records %v blocks %d events %d", repo.Root, repo.Rev, recs, len(blockRows(t, s, did)), events)
+}
+
+// noEvent checks nothing was broadcast.
+func noEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent) {
+	t.Helper()
+	select {
+	case evt := <-evts:
+		t.Fatalf("unexpected event %+v", evt)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// untrimmedFixture writes an untrimmed root with the legacy code: hi is
+// created and deleted, then n lower keys are created.
+func untrimmedFixture(t *testing.T, s *Server, acct *testAccount, minHeight, n int) *legacyCocoon {
+	t.Helper()
+	var hi string
+	var lows []string
+	for i := 0; hi == "" || len(lows) < n; i++ {
+		rk := fmt.Sprintf("k%04d", i)
+		h := imst.HeightForKey([]byte("app.bsky.feed.post/" + rk))
+		switch {
+		case h >= minHeight && hi == "":
+			hi = rk
+		case h < minHeight && len(lows) < n:
+			lows = append(lows, rk)
+		}
+	}
+	l := newLegacyCocoon(t, s, acct)
+	l.apply(legacyWrite{path: "app.bsky.feed.post/" + hi, record: post("hi")})
+	l.apply(legacyWrite{path: "app.bsky.feed.post/" + hi})
+	var ws []legacyWrite
+	for _, rk := range lows {
+		ws = append(ws, legacyWrite{path: "app.bsky.feed.post/" + rk, record: post(rk)})
+	}
+	l.apply(ws...)
+	check, _ := headCheck(t, s, acct.Did)
+	if !check.UntrimmedRoot || len(check.Leaves) != n {
+		t.Fatalf("fixture: problems %v, %d leaves", check.Problems(), len(check.Leaves))
+	}
+	return l
+}
+
+// TestRepairSyncIsAtomic: the #sync is stored in the transaction that moves
+// the head. If the event cannot be stored, nothing changes.
+func TestRepairSyncIsAtomic(t *testing.T) {
+	s, acct := newRepairServer(t)
+	l := untrimmedFixture(t, s, acct, 1, 1)
+	ctx := context.Background()
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+
+	before := repairState(t, s, acct.Did)
+	if err := s.db.Client().Exec("ALTER TABLE event_records RENAME TO event_records_gone").Error; err != nil {
+		t.Fatal(err)
+	}
+	urepo, _ := s.getRepoActorByDid(ctx, acct.Did)
+	if _, err := s.repoman.applyWrites(ctx, urepo.Repo, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("zafter"), Record: rmPostRecord("x")}}, nil, nil); err == nil {
+		t.Fatal("write succeeded with the event store gone")
+	}
+	if err := s.db.Client().Exec("ALTER TABLE event_records_gone RENAME TO event_records").Error; err != nil {
+		t.Fatal(err)
+	}
+	if after := repairState(t, s, acct.Did); after != before {
+		t.Fatalf("a repair whose #sync failed changed the repo:\nbefore %s\nafter  %s", before, after)
+	}
+	noEvent(t, evts)
+	if check, _ := headCheck(t, s, acct.Did); !check.UntrimmedRoot {
+		t.Fatal("head was repaired without its #sync")
+	}
+
+	// Control: with the event store back, the same write repairs, and the
+	// #sync row is stored.
+	writeAfterRepair(t, s, acct.Did, leafMap(func() []repocore.Leaf { c, _ := headCheckAt(t, s, acct.Did, l.head); return c.Leaves }()))
+	if types := eventTypesFor(t, s, acct.Did); len(types) != 3 || types[0] != "sync" || types[1] != "commit" {
+		t.Fatalf("stored events %v, want sync, commit, commit", types)
+	}
+
+	// A repair that loses the head race stores no #sync either.
+	s2, acct2 := newRepairServer(t)
+	untrimmedFixture(t, s2, acct2, 1, 1)
+	_, stale := headCheck(t, s2, acct2.Did)
+	if _, _, err := s2.repairRepoHead(ctx, *stale, repairOpts{announce: true}); err != nil {
+		t.Fatal(err)
+	}
+	before = repairState(t, s2, acct2.Did)
+	if _, _, err := s2.repairRepoHead(ctx, *stale, repairOpts{announce: true}); !errors.Is(err, errRepairConflict) {
+		t.Fatalf("stale repair: %v", err)
+	}
+	if after := repairState(t, s2, acct2.Did); after != before {
+		t.Fatalf("a conflicting repair changed the repo:\nbefore %s\nafter  %s", before, after)
+	}
+}
+
+// headCheckAt runs the lenient check on the tree of the commit head.
+func headCheckAt(t *testing.T, s *Server, did string, head cid.Cid) (*repocore.TreeCheck, error) {
+	t.Helper()
+	bs := s.getBlockstore(context.Background(), did)
+	commit, err := readRepoCommit(bs, toAtmos(t, head))
+	if err != nil {
+		return nil, err
+	}
+	return repocore.CheckTree(bs, commit.Data)
+}
+
+// TestRepairRefusesMissingNode: an untrimmed root whose tree lost a node is
+// not repaired; repairing would silently drop the missing node's records.
+func TestRepairRefusesMissingNode(t *testing.T) {
+	s, acct := newRepairServer(t)
+	untrimmedFixture(t, s, acct, 2, 40)
+	check, _ := headCheck(t, s, acct.Did)
+	if len(check.Nodes) < 3 {
+		t.Fatalf("fixture has %d nodes", len(check.Nodes))
+	}
+	lost := check.Nodes[len(check.Nodes)-1]
+	if err := s.db.Client().Exec("DELETE FROM blocks WHERE did = ? AND cid = ?", acct.Did, lost.Bytes()).Error; err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	evts, cancel, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	before := repairState(t, s, acct.Did)
+	urepo, _ := s.getRepoActorByDid(ctx, acct.Did)
+	if _, err := s.repoman.applyWrites(ctx, urepo.Repo, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("zafter"), Record: rmPostRecord("x")}}, nil, nil); err == nil {
+		t.Fatal("write on a tree with a missing node succeeded")
+	}
+	if after := repairState(t, s, acct.Did); after != before {
+		t.Fatalf("refused repair changed the repo:\nbefore %s\nafter  %s", before, after)
+	}
+	noEvent(t, evts)
+}
+
+// TestRepairRefusesMisorderedTree: keys out of order make the tree's
+// content ambiguous, so the repair refuses it (ErrUnrepairable).
+func TestRepairRefusesMisorderedTree(t *testing.T) {
+	s, acct := newRepairServer(t)
+	l := newLegacyCocoon(t, s, acct)
+	var ws []legacyWrite
+	for i := range 12 {
+		ws = append(ws, legacyWrite{path: fmt.Sprintf("app.bsky.feed.post/p%02d", i), record: post(fmt.Sprint(i))})
+	}
+	l.apply(ws...)
+	// Swap the first two keys of a node, re-encoding prefixes so the node
+	// itself is well formed.
+	l.editNode(func(nd *imst.NodeData) bool {
+		if len(nd.Entries) < 2 {
+			return false
+		}
+		var keys [][]byte
+		var prev []byte
+		for _, e := range nd.Entries {
+			k := append(append([]byte(nil), prev[:e.PrefixLen]...), e.KeySuffix...)
+			keys, prev = append(keys, k), k
+		}
+		keys[0], keys[1] = keys[1], keys[0]
+		prev = nil
+		for i := range nd.Entries {
+			p := 0
+			for p < len(prev) && p < len(keys[i]) && prev[p] == keys[i][p] {
+				p++
+			}
+			nd.Entries[i].PrefixLen, nd.Entries[i].KeySuffix = int64(p), keys[i][p:]
+			prev = keys[i]
+		}
+		return true
+	})
+	check, _ := headCheck(t, s, acct.Did)
+	if !check.Misordered {
+		t.Fatalf("fixture not misordered: %v", check.Problems())
+	}
+	ctx := context.Background()
+	before := repairState(t, s, acct.Did)
+	urepo, _ := s.getRepoActorByDid(ctx, acct.Did)
+	_, err := s.repoman.applyWrites(ctx, urepo.Repo, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("zafter"), Record: rmPostRecord("x")}}, nil, nil)
+	if !errors.Is(err, repocore.ErrUnrepairable) {
+		t.Fatalf("write on a misordered tree: %v, want ErrUnrepairable", err)
+	}
+	if after := repairState(t, s, acct.Did); after != before {
+		t.Fatalf("refused repair changed the repo:\nbefore %s\nafter  %s", before, after)
+	}
+}
+
+// TestRecommitLeavesDropsToServer: the offline recommit migration has no
+// S3 delete queue, so it refuses a repair that drops records (their blobs
+// could be orphaned in S3); the running PDS repairs on the next write.
+func TestRecommitLeavesDropsToServer(t *testing.T) {
+	s, acct := newRepairServer(t)
+	l := newLegacyCocoon(t, s, acct)
+	l.apply(legacyWrite{path: "bad coll/k1", record: post("bad")}, legacyWrite{path: "app.bsky.feed.post/k1", record: post("good")})
+	ctx := context.Background()
+	if err := s.db.Exec(ctx, "UPDATE repos SET rev = ? WHERE did = ?", nil, badRev, acct.Did).Error; err != nil {
+		t.Fatal(err)
+	}
+	before := repairState(t, s, acct.Did)
+	results, err := RunRecommitMigration(ctx, s.db.Client(), RecommitOptions{Dids: []string{acct.Did}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 1 || !errors.Is(results[0].Err, errRepairNeedsServer) {
+		t.Fatalf("recommit: %+v, want errRepairNeedsServer", results)
+	}
+	if after := repairState(t, s, acct.Did); after != before {
+		t.Fatalf("refused offline repair changed the repo:\nbefore %s\nafter  %s", before, after)
+	}
+	// The running server repairs it on the next write, with a valid rev.
+	mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("k2"), Record: rmPostRecord("x")})
+	check, repo := headCheck(t, s, acct.Did)
+	if check.NeedsRepair() || !isValidRev(repo.Rev) || len(check.Leaves) != 2 {
+		t.Fatalf("after write: problems %v rev %s leaves %v", check.Problems(), repo.Rev, check.Leaves)
+	}
+}
+
+// TestDeleteLegacyNonNSIDCollection: older cocoon accepted collections that
+// are valid MST key parts but not NSIDs. atmos loads those trees (no
+// repair), and the records stay deletable; they cannot be created again.
+func TestDeleteLegacyNonNSIDCollection(t *testing.T) {
+	s, acct := newRepairServer(t)
+	l := newLegacyCocoon(t, s, acct)
+	l.apply(
+		legacyWrite{path: "foo/k1", record: post("a")},
+		legacyWrite{path: "a_b/k1", record: post("b")},
+		legacyWrite{path: "app.bsky/k1", record: post("c")},
+		legacyWrite{path: "app.bsky.feed.post/k1", record: post("d")},
+	)
+	if check, _ := headCheck(t, s, acct.Did); check.NeedsRepair() {
+		t.Fatalf("fixture needs repair: %v", check.Problems())
+	}
+	call := func(body string) (int, string) {
+		c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.applyWrites", body, nil)
+		c.Set("repo", mustRepoActor(t, s, acct.Did))
+		c.Set("credentialKind", credentialLegacyAccess)
+		if err := s.handleApplyWrites(c); err != nil {
+			c.Error(err)
+		}
+		return rec.Code, rec.Body.String()
+	}
+	del := func(coll, rkey string) string {
+		return fmt.Sprintf(`{"repo":%q,"writes":[{"$type":"com.atproto.repo.applyWrites#delete","collection":%q,"rkey":%q}]}`, acct.Did, coll, rkey)
+	}
+	if code, body := call(del("foo", "k1")); code != 200 {
+		t.Fatalf("delete foo/k1: %d %s", code, body)
+	}
+	if code, body := call(del("a_b", "k1")); code != 200 {
+		t.Fatalf("delete a_b/k1: %d %s", code, body)
+	}
+	mustApply(t, s, acct.Did, Op{Type: OpTypeDelete, Collection: "app.bsky", Rkey: strPtr("k1")})
+	r, err := s.openTestRepo(t, acct.Did, currentRoot(t, s, acct.Did))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(sortedKeys(func() map[string]cbor.CID {
+		m := map[string]cbor.CID{}
+		for k, v := range treeLeaves(t, r) {
+			m[k] = toAtmos(t, v)
+		}
+		return m
+	}())); got != "[app.bsky.feed.post/k1]" {
+		t.Fatalf("leaves after deletes: %s", got)
+	}
+	var n int64
+	s.db.Client().Model(&models.Record{}).Where("did = ?", acct.Did).Count(&n)
+	if n != 1 {
+		t.Fatalf("%d records rows after deletes, want 1", n)
+	}
+
+	// Creating in such a collection is refused with a 400.
+	create := fmt.Sprintf(`{"repo":%q,"writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"foo","rkey":"k2","value":{"$type":"foo"}}]}`, acct.Did)
+	if code, body := call(create); code != 400 || !strings.Contains(body, "InvalidRequest") {
+		t.Fatalf("create foo/k2: %d %s", code, body)
+	}
+	// A delete whose key is not a valid MST key is a 400, not a 500.
+	for _, bad := range [][2]string{{"bad coll", "k1"}, {"foo", "a b"}, {"foo", ""}} {
+		if code, body := call(del(bad[0], bad[1])); code != 400 || !strings.Contains(body, "InvalidRequest") {
+			t.Fatalf("delete %q/%q: %d %s", bad[0], bad[1], code, body)
+		}
+	}
 }

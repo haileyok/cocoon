@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strings"
 
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/haileyok/cocoon/internal/repocore"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 	acbor "github.com/jcalabro/atmos/cbor"
 	amst "github.com/jcalabro/atmos/mst"
 	arepo "github.com/jcalabro/atmos/repo"
@@ -50,6 +52,10 @@ const (
 	// tree the lenient walk cannot read (a missing node), or a refusal
 	// CheckTree finds no reason for. Writes to these keep failing.
 	KeyHeadRepairImpossible = "repo-heads/repair-impossible"
+	// Informational: heads with valid MST keys whose collection is not an
+	// NSID (eg "foo/k1"), which older cocoon accepted. atmos loads them and
+	// they are not repaired; they can be deleted but not created again.
+	KeyHeadNonNSIDCollections = "repo-heads/non-nsid-collections"
 )
 
 type repoHead struct {
@@ -270,6 +276,18 @@ func (in *inspector) repairCheck(store amst.BlockStore, data acbor.CID, loadErr 
 			impossible.flag("unreadable: "+err.Error(), id)
 		}
 		return
+	}
+	nonNSID := in.cat(KeyHeadNonNSIDCollections)
+	nonNSID.Scanned++
+	var odd []string
+	for _, l := range tc.Leaves {
+		coll, _, _ := strings.Cut(l.Key, "/")
+		if _, err := atmos.ParseNSID(coll); err != nil && amst.IsValidMstKey(l.Key) {
+			odd = append(odd, l.Key)
+		}
+	}
+	if len(odd) > 0 {
+		nonNSID.flag(fmt.Sprintf("%d keys, eg %q", len(odd), odd[0]), id)
 	}
 	if tc.UntrimmedRoot {
 		untrimmed.flag("", id)

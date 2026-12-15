@@ -169,8 +169,9 @@ func (s *Server) recommitRepo(ctx context.Context, repo models.Repo, head cbor.C
 	r, err := openRepo(bs, head, repo.Did)
 	if needsRepair(err) {
 		// The repair writes a new commit with a fresh rev, which is what
-		// recommit is for; the caller emits #sync.
-		return s.repairRepoHead(ctx, repo)
+		// recommit is for; the caller emits #sync. Offline: a repair that
+		// drops records is left to the running PDS (errRepairNeedsServer).
+		return s.repairRepoHead(ctx, repo, repairOpts{offline: true})
 	}
 	if err != nil {
 		return cbor.CID{}, "", fmt.Errorf("open repo: %w", err)

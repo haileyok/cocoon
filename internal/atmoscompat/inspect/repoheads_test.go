@@ -221,6 +221,12 @@ func TestRepoHeadsRepairCategories(t *testing.T) {
 		put("bad coll/k1")
 		put("app.bsky.feed.post/k1")
 	})
+	// Valid MST keys, collections that are not NSIDs: loads, no repair.
+	oddColl := buildIndigoHeadRepo(t, "did:plc:oddcoll", func(tr *imst.Tree, put func(string)) {
+		put("foo/k1")
+		put("a_b/k1")
+		put("app.bsky.feed.post/k1")
+	})
 
 	// Shorten a root entry's prefix by a byte, as an old import stored.
 	prefix := buildHeadRepo(t, "did:plc:prefix", 300)
@@ -249,7 +255,7 @@ func TestRepoHeadsRepairCategories(t *testing.T) {
 	prefix.commit.Data = mustAtmos(t, *nc)
 	prefix.blocks[prefix.commit.Data] = b
 
-	path := writeHeadFixture(t, good, untrimmed, bad, prefix)
+	path := writeHeadFixture(t, good, untrimmed, bad, prefix, oddColl)
 	db, err := Open(SQLite, path)
 	if err != nil {
 		t.Fatal(err)
@@ -260,12 +266,14 @@ func TestRepoHeadsRepairCategories(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]struct{ scanned, flagged int }{
-		KeyHeadMSTAtmosLoad:           {4, 3}, // all but good
-		KeyHeadRepairUntrimmedRoot:    {4, 1},
-		KeyHeadRepairNonMaximalPrefix: {4, 1},
-		KeyHeadRepairInvalidKeys:      {4, 1},
-		KeyHeadRepairImpossible:       {4, 0},
-		KeyHeadRecordsDiffer:          {4, 0},
+		KeyHeadMSTAtmosLoad:           {5, 3}, // all but good and oddcoll
+		KeyHeadRepairUntrimmedRoot:    {5, 1},
+		KeyHeadRepairNonMaximalPrefix: {5, 1},
+		KeyHeadRepairInvalidKeys:      {5, 1},
+		KeyHeadRepairImpossible:       {5, 0},
+		KeyHeadRecordsDiffer:          {5, 0},
+		// badkey's "bad coll" is not a valid MST key: counted as invalid.
+		KeyHeadNonNSIDCollections: {5, 1},
 	}
 	for k, w := range want {
 		c := r.Categories[k]
@@ -277,6 +285,7 @@ func TestRepoHeadsRepairCategories(t *testing.T) {
 		KeyHeadRepairUntrimmedRoot:    "did:plc:untrimmed",
 		KeyHeadRepairNonMaximalPrefix: "did:plc:prefix",
 		KeyHeadRepairInvalidKeys:      "did:plc:badkey",
+		KeyHeadNonNSIDCollections:     "did:plc:oddcoll",
 	} {
 		if s := r.Categories[k].Samples; len(s) != 1 || !strings.Contains(s[0], id) {
 			t.Errorf("%s: samples %q, want %s", k, s, id)

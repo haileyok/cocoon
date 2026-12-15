@@ -12,11 +12,19 @@ import (
 )
 
 // buildSyncCar serializes a single-block CAR containing the signed commit at
-// root. The CAR header lists the commit CID as its first root, as required by
-// the com.atproto.sync.subscribeRepos #sync event.
+// root, read from did's store.
 func (s *Server) buildSyncCar(ctx context.Context, did string, root cbor.CID) ([]byte, error) {
-	bs := s.getBlockstore(ctx, did)
+	blk, err := s.getBlockstore(ctx, did).GetBlock(root)
+	if err != nil {
+		return nil, err
+	}
+	return syncCar(root, blk)
+}
 
+// syncCar is the single-block CAR of the signed commit at root. The CAR
+// header lists the commit CID as its first root, as required by the
+// com.atproto.sync.subscribeRepos #sync event.
+func syncCar(root cbor.CID, commit []byte) ([]byte, error) {
 	buf := new(bytes.Buffer)
 	hb, err := carutil.Header(root)
 	if err != nil {
@@ -25,15 +33,9 @@ func (s *Server) buildSyncCar(ctx context.Context, did string, root cbor.CID) ([
 	if _, err := buf.Write(hb); err != nil {
 		return nil, err
 	}
-
-	blk, err := bs.GetBlock(root)
-	if err != nil {
+	if err := carutil.WriteBlock(buf, root.Bytes(), commit); err != nil {
 		return nil, err
 	}
-	if err := carutil.WriteBlock(buf, root.Bytes(), blk); err != nil {
-		return nil, err
-	}
-
 	return buf.Bytes(), nil
 }
 
