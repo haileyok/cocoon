@@ -7,8 +7,8 @@ import (
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
@@ -57,7 +57,7 @@ func (s *Server) handleServerActivateAccount(e echo.Context) error {
 			Did:    urepo.Repo.Did,
 			Status: nil,
 			Seq:    time.Now().UnixMicro(), // TODO: bad puppy
-			Time:   time.Now().Format(util.ISO8601),
+			Time:   time.Now().Format(httpclient.ISO8601),
 		},
 	})
 
@@ -65,7 +65,7 @@ func (s *Server) handleServerActivateAccount(e echo.Context) error {
 		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
 			Did:    urepo.Repo.Did,
 			Handle: to.StringPtr(urepo.Handle),
-			Time:   time.Now().Format(util.ISO8601),
+			Time:   time.Now().Format(httpclient.ISO8601),
 		},
 	})
 

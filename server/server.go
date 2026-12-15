@@ -22,10 +22,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
-	"github.com/bluesky-social/indigo/xrpc"
 	"github.com/domodwyer/mailyak/v3"
 	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/go-playground/validator"
@@ -33,6 +30,8 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/client"
@@ -521,7 +520,7 @@ func New(args *Args) (*Server, error) {
 		return nil, err
 	}
 
-	h := util.RobustHTTPClient()
+	h := httpclient.Robust()
 
 	plcClient, err := plc.NewClient(&plc.ClientArgs{
 		H:           h,
@@ -1034,10 +1033,9 @@ func (s *Server) requestCrawl(ctx context.Context) error {
 	for _, relay := range s.config.Relays {
 		logger := logger.With("relay", relay)
 		logger.Info("requesting crawl from relay")
-		cli := xrpc.Client{Host: relay}
-		if err := atproto.SyncRequestCrawl(ctx, &cli, &atproto.SyncRequestCrawl_Input{
-			Hostname: s.config.Hostname,
-		}); err != nil {
+		if err := xrpcclient.Procedure(ctx, httpclient.Robust(), relay, "com.atproto.sync.requestCrawl", map[string]string{
+			"hostname": s.config.Hostname,
+		}, nil); err != nil {
 			logger.Error("error requesting crawl", "err", err)
 		} else {
 			logger.Info("crawl requested successfully")

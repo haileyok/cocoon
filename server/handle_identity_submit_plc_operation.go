@@ -8,8 +8,8 @@ import (
 
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	atcrypto "github.com/jcalabro/atmos/crypto"
@@ -99,7 +99,7 @@ func (s *Server) handleSubmitPlcOperation(e echo.Context) error {
 		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
 			Did:  repo.Repo.Did,
 			Seq:  time.Now().UnixMicro(), // TODO: no
-			Time: time.Now().Format(util.ISO8601),
+			Time: time.Now().Format(httpclient.ISO8601),
 		},
 	})
 

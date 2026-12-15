@@ -5,11 +5,10 @@ import (
 	"net/url"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/api/bsky"
-	"github.com/bluesky-social/indigo/xrpc"
+	"github.com/haileyok/cocoon/internal/feedgen"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexsyntax"
+	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/labstack/echo/v4"
 )
 
@@ -32,30 +31,23 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 		}
 	}
 
-	appViewClient := xrpc.Client{
-		Host:   appViewEndpoint,
-		Client: s.proxyHTTPClient,
+	httpClient := s.proxyHTTPClient
+	if httpClient == nil {
+		httpClient = defaultProxyHTTPClient
 	}
-	if appViewClient.Client == nil {
-		appViewClient.Client = defaultProxyHTTPClient
+	feedGeneratorDid, err := feedgen.Lookup(e.Request().Context(), httpClient, appViewEndpoint,
+		feedUri.Authority().String(), feedUri.Collection().String(), feedUri.RecordKey().String())
+	var xrpcErr *xrpcclient.Error
+	if errors.As(err, &xrpcErr) && xrpcErr.StatusCode >= 400 && xrpcErr.StatusCode < 500 {
+		return helpers.InputError(e, to.StringPtr("could not find feed generator record"))
 	}
-	feedRecord, err := atproto.RepoGetRecord(e.Request().Context(), &appViewClient, "", feedUri.Collection().String(), feedUri.Authority().String(), feedUri.RecordKey().String())
+	if errors.Is(err, feedgen.ErrNotFeedGenerator) {
+		return helpers.InputError(e, to.StringPtr("feed uri does not point to a feed generator"))
+	}
 	if err != nil {
-		var xrpcErr *xrpc.Error
-		if errors.As(err, &xrpcErr) && xrpcErr.StatusCode >= 400 && xrpcErr.StatusCode < 500 {
-			return helpers.InputError(e, to.StringPtr("could not find feed generator record"))
-		}
 		e.Logger().Error("could not get feed generator record", "error", err)
 		return helpers.ServerError(e, nil)
 	}
-	if feedRecord == nil || feedRecord.Value == nil {
-		return helpers.ServerError(e, nil)
-	}
-	generator, ok := feedRecord.Value.Val.(*bsky.FeedGenerator)
-	if !ok || generator == nil {
-		return helpers.InputError(e, to.StringPtr("feed uri does not point to a feed generator"))
-	}
-	feedGeneratorDid := generator.Did
 
 	e.Set("proxyTokenLxm", "app.bsky.feed.getFeedSkeleton")
 	e.Set("proxyTokenAud", feedGeneratorDid)

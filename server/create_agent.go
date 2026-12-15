@@ -8,8 +8,8 @@ import (
 
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/ipfs/go-cid"
@@ -156,7 +156,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 			RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
 				Did:    did,
 				Handle: &handle,
-				Time:   time.Now().Format(util.ISO8601),
+				Time:   time.Now().Format(httpclient.ISO8601),
 			},
 		})
 		if root, err := cid.Cast(urepo.Root); err == nil {

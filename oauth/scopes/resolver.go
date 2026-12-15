@@ -7,12 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/lexicon"
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -201,13 +201,15 @@ func (r *IndigoResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (jso
 	if ident == nil || ident.DID != did {
 		return nil, fmt.Errorf("lexicon authority identity does not match %s", did)
 	}
-	client := atclient.NewAPIClient(ident.PDSEndpoint())
-	client.Client = r.httpClient
-	req := atclient.NewAPIRequest(http.MethodGet, "com.atproto.sync.getRecord", nil)
-	req.QueryParams.Set("collection", "com.atproto.lexicon.schema")
-	req.QueryParams.Set("did", did.String())
-	req.QueryParams.Set("rkey", nsid.String())
-	resp, err := client.Do(ctx, req)
+	req, err := lexiconRecordRequest(ctx, ident.PDSEndpoint(), did.String(), nsid.String())
+	if err != nil {
+		return nil, err
+	}
+	hc := r.httpClient
+	if hc == nil {
+		hc = http.DefaultClient // atclient's fallback
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -219,11 +221,14 @@ func (r *IndigoResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (jso
 		return nil, fmt.Errorf("reading lexicon response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var failure atclient.ErrorBody
-		if err := json.Unmarshal(body, &failure); err != nil {
-			return nil, &atclient.APIError{StatusCode: resp.StatusCode}
+		var failure struct {
+			Name    string `json:"error"`
+			Message string `json:"message,omitempty"`
 		}
-		return nil, failure.APIError(resp.StatusCode)
+		if err := json.Unmarshal(body, &failure); err != nil {
+			return nil, &APIError{StatusCode: resp.StatusCode}
+		}
+		return nil, &APIError{StatusCode: resp.StatusCode, Name: failure.Name, Message: failure.Message}
 	}
 	record, err := verifyLexiconProof(ctx, body, ident, nsid)
 	if err != nil {
@@ -250,4 +255,53 @@ func (r *IndigoResolver) store(nsid string, ps *lexicon.SchemaPermissionSet, err
 	r.mu.Lock()
 	r.cache[nsid] = cacheEntry{ps: ps, err: err, expires: time.Now().Add(ttl)}
 	r.mu.Unlock()
+}
+
+// lexiconRecordRequest builds the com.atproto.sync.getRecord request for a
+// lexicon schema record, the way indigo's atclient built it: the PDS
+// endpoint's scheme and host with the XRPC path, any path or query on the
+// endpoint replaced.
+func lexiconRecordRequest(ctx context.Context, endpoint, did, nsid string) (*http.Request, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("empty hostname in host URL")
+	}
+	if u.Scheme == "" {
+		return nil, fmt.Errorf("empty scheme in host URL")
+	}
+	u.Path = "/xrpc/com.atproto.sync.getRecord"
+	u.RawQuery = url.Values{
+		"collection": {"com.atproto.lexicon.schema"},
+		"did":        {did},
+		"rkey":       {nsid},
+	}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "indigo-sdk")
+	return req, nil
+}
+
+// APIError is a non-2xx XRPC response from a lexicon authority's PDS. Its
+// message matches indigo's atclient.APIError.
+type APIError struct {
+	StatusCode int
+	Name       string
+	Message    string
+}
+
+func (ae *APIError) Error() string {
+	if ae.StatusCode > 0 {
+		if ae.Name != "" && ae.Message != "" {
+			return fmt.Sprintf("API request failed (HTTP %d): %s: %s", ae.StatusCode, ae.Name, ae.Message)
+		} else if ae.Name != "" {
+			return fmt.Sprintf("API request failed (HTTP %d): %s", ae.StatusCode, ae.Name)
+		}
+		return fmt.Sprintf("API request failed (HTTP %d)", ae.StatusCode)
+	}
+	return "API request failed"
 }

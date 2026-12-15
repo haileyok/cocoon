@@ -10,9 +10,9 @@ import (
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
@@ -262,7 +262,7 @@ func (s *Server) emitAccountStatus(ctx context.Context, did string) error {
 			Did:    did,
 			Status: repo.Status(),
 			Seq:    time.Now().UnixMicro(),
-			Time:   time.Now().Format(util.ISO8601),
+			Time:   time.Now().Format(httpclient.ISO8601),
 		},
 	})
 	return nil

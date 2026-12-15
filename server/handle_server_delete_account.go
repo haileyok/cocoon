@@ -7,8 +7,8 @@ import (
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
@@ -194,7 +194,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 			Did:    req.Did,
 			Status: to.StringPtr("deleted"),
 			Seq:    time.Now().UnixMicro(),
-			Time:   time.Now().Format(util.ISO8601),
+			Time:   time.Now().Format(httpclient.ISO8601),
 		},
 	})
 

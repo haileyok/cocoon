@@ -9,8 +9,8 @@ import (
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
@@ -140,7 +140,7 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 		return res
 	}
 
-	now := time.Now().Format(util.ISO8601)
+	now := time.Now().Format(httpclient.ISO8601)
 	handle := urepo.Actor.Handle
 	s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
 		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{

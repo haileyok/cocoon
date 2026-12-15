@@ -13,8 +13,8 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
@@ -38,7 +38,7 @@ func NewClient(args *ClientArgs) (*Client, error) {
 	}
 
 	if args.H == nil {
-		args.H = util.RobustHTTPClient()
+		args.H = httpclient.Robust()
 	}
 
 	rk, err := atcrypto.ParsePrivateK256([]byte(args.RotationKey))

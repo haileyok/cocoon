@@ -13,8 +13,8 @@ import (
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/ipfs/go-cid"
@@ -318,7 +318,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 				Did:    urepo.Did,
 				Handle: to.StringPtr(request.Handle),
 				Seq:    time.Now().UnixMicro(), // TODO: no
-				Time:   time.Now().Format(util.ISO8601),
+				Time:   time.Now().Format(httpclient.ISO8601),
 			},
 		})
 

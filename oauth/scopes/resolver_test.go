@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/atclient"
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
@@ -386,7 +385,7 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 					t.Fatalf("want deadline, got %v", err)
 				}
 			case "API error", "non-JSON error":
-				var apiErr *atclient.APIError
+				var apiErr *APIError
 				if !errors.As(err, &apiErr) {
 					t.Fatalf("want API error, got %v", err)
 				}
