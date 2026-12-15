@@ -2,12 +2,14 @@ package server
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"errors"
+	"io"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -48,16 +50,32 @@ func (s *Server) handleSyncGetRepo(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	var blocks []models.Block
-	if err := s.db.Raw(ctx, "SELECT * FROM blocks WHERE did = ? ORDER BY rev ASC", nil, urepo.Repo.Did).Scan(&blocks).Error; err != nil {
+	if err := s.writeRepoBlocks(ctx, buf, urepo.Repo.Did); err != nil {
+		logger.Error("error reading repo blocks", "error", err)
 		return err
 	}
 
-	for _, block := range blocks {
-		if err := carutil.WriteBlock(buf, block.Cid, block.Value); err != nil {
+	return e.Stream(200, "application/vnd.ipld.car", bytes.NewReader(buf.Bytes()))
+}
+
+// writeRepoBlocks appends every stored block of did to w as CAR block
+// sections, oldest rev first. It reads rows directly rather than through
+// gorm structs: for a large repo, decoding hundreds of thousands of rows into
+// models.Block dominated getRepo's time.
+func (s *Server) writeRepoBlocks(ctx context.Context, w io.Writer, did string) error {
+	rows, err := s.db.Raw(ctx, "SELECT cid, value FROM blocks WHERE did = ? ORDER BY rev ASC", nil, did).Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var cid, value sql.RawBytes
+	for rows.Next() {
+		if err := rows.Scan(&cid, &value); err != nil {
+			return err
+		}
+		if err := carutil.WriteBlock(w, cid, value); err != nil {
 			return err
 		}
 	}
-
-	return e.Stream(200, "application/vnd.ipld.car", bytes.NewReader(buf.Bytes()))
+	return rows.Err()
 }
