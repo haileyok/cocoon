@@ -13,10 +13,8 @@ import (
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/bluesky-social/indigo/atproto/lexicon"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexschema"
 	"github.com/jcalabro/atmos"
 )
 
@@ -24,7 +22,7 @@ import (
 // lexicon. ResolvePermissionSet returns the parsed permission-set when the NSID
 // resolves to a valid permission-set record, or an error otherwise.
 type PermissionSetResolver interface {
-	ResolvePermissionSet(ctx context.Context, nsid string) (*lexicon.SchemaPermissionSet, error)
+	ResolvePermissionSet(ctx context.Context, nsid string) (*lexschema.SchemaPermissionSet, error)
 }
 
 // LocalLexiconReader reads committed CBOR from a trusted local actor store.
@@ -32,22 +30,18 @@ type PermissionSetResolver interface {
 // Missing/unavailable local records and database failures must return errors.
 type LocalLexiconReader func(context.Context, atmos.DID, atmos.NSID) (record []byte, hosted bool, err error)
 
-// directory is the subset of indigo's identity.Directory used here.
-type directory = identity.Directory
-
 type cacheEntry struct {
-	ps      *lexicon.SchemaPermissionSet
+	ps      *lexschema.SchemaPermissionSet
 	err     error
 	expires time.Time
 }
 
-// IndigoResolver resolves permission sets using indigo's lexicon resolution
-// (DNS TXT `_lexicon.<authority>` -> DID -> `com.atproto.lexicon.schema`
-// record), with a small in-memory TTL cache for both positive and negative
-// results.
-type IndigoResolver struct {
+// LexiconResolver resolves permission sets through lexicon resolution (DNS
+// TXT `_lexicon.<authority>` -> DID -> `com.atproto.lexicon.schema` record),
+// with a small in-memory TTL cache for both positive and negative results.
+type LexiconResolver struct {
 	dir         directory
-	dns         identity.BaseDirectory
+	dns         nsidResolver
 	httpClient  *http.Client
 	localReader LocalLexiconReader
 
@@ -61,33 +55,38 @@ type IndigoResolver struct {
 
 // SetLocalLexiconReader installs the local actor-store hook during startup,
 // before the resolver is first used. DNS still determines the NSID authority.
-func (r *IndigoResolver) SetLocalLexiconReader(reader LocalLexiconReader) {
+func (r *LexiconResolver) SetLocalLexiconReader(reader LocalLexiconReader) {
 	r.localReader = reader
 }
 
-// NewIndigoResolver builds a resolver with guarded identity and record fetching.
-func NewIndigoResolver() *IndigoResolver {
-	return NewIndigoResolverWithPLCURL("")
+// NewLexiconResolver builds a resolver with guarded identity and record fetching.
+func NewLexiconResolver() *LexiconResolver {
+	return NewLexiconResolverWithPLCURL("")
 }
 
-// NewIndigoResolverWithPLCURL builds a resolver backed by indigo's default
-// identity directory configuration, but resolving did:plc identities against
-// plcURL. An empty plcURL uses indigo's default PLC directory. An explicitly
-// configured directory is trusted for direct DID-document fetches only.
-func NewIndigoResolverWithPLCURL(plcURL string) *IndigoResolver {
-	dir := identity.DefaultDirectory().(*identity.CacheDirectory)
-	base := dir.Inner.(*identity.BaseDirectory)
+// NewLexiconResolverWithPLCURL builds a resolver whose authority directory
+// resolves did:plc identities against plcURL. An empty plcURL uses
+// DefaultPLCURL. An explicitly configured directory is trusted for direct
+// DID-document fetches only.
+func NewLexiconResolverWithPLCURL(plcURL string) *LexiconResolver {
+	base := &baseDirectory{
+		PLCURL:     DefaultPLCURL,
+		HTTPClient: *newLexiconHTTPClient(plcURL, gttp.WithNoRedirects()),
+		UserAgent:  "cocoon",
+	}
 	if plcURL != "" {
 		base.PLCURL = strings.TrimRight(plcURL, "/")
 	}
-	base.HTTPClient = *newLexiconHTTPClient(plcURL, gttp.WithNoRedirects())
-	return NewIndigoResolverWithDirectory(dir)
+	// indigo's default cache sizes. Its 24-hour hit lifetime applied only to
+	// identities whose handle verified; this directory does not verify
+	// handles, so every hit gets indigo's 5-minute unverified lifetime.
+	return NewLexiconResolverWithDirectory(newCacheDirectory(base, 250_000, 5*time.Minute, 2*time.Minute))
 }
 
-// NewIndigoResolverWithDirectory uses a caller-controlled identity directory.
+// NewLexiconResolverWithDirectory uses a caller-controlled identity directory.
 // Record fetching remains guarded even when the directory is supplied.
-func NewIndigoResolverWithDirectory(dir directory) *IndigoResolver {
-	return &IndigoResolver{
+func NewLexiconResolverWithDirectory(dir directory) *LexiconResolver {
+	return &LexiconResolver{
 		dir:        dir,
 		httpClient: newLexiconHTTPClient(""),
 		posTTL:     time.Hour,
@@ -137,7 +136,7 @@ func (t *lexiconTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return t.public.RoundTrip(req)
 }
 
-func (r *IndigoResolver) ResolvePermissionSet(ctx context.Context, nsidStr string) (*lexicon.SchemaPermissionSet, error) {
+func (r *LexiconResolver) ResolvePermissionSet(ctx context.Context, nsidStr string) (*lexschema.SchemaPermissionSet, error) {
 	if cached, ok := r.lookup(nsidStr); ok {
 		return cached.ps, cached.err
 	}
@@ -147,7 +146,7 @@ func (r *IndigoResolver) ResolvePermissionSet(ctx context.Context, nsidStr strin
 	return ps, err
 }
 
-func (r *IndigoResolver) resolve(ctx context.Context, nsidStr string) (*lexicon.SchemaPermissionSet, error) {
+func (r *LexiconResolver) resolve(ctx context.Context, nsidStr string) (*lexschema.SchemaPermissionSet, error) {
 	nsid, err := atmos.ParseNSID(nsidStr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)
@@ -157,7 +156,7 @@ func (r *IndigoResolver) resolve(ctx context.Context, nsidStr string) (*lexicon.
 	if err != nil {
 		return nil, fmt.Errorf("could not resolve permission set %q: %w", nsidStr, err)
 	}
-	var sf lexicon.SchemaFile
+	var sf lexschema.SchemaFile
 	if err := json.Unmarshal(record, &sf); err != nil {
 		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
 	}
@@ -166,24 +165,23 @@ func (r *IndigoResolver) resolve(ctx context.Context, nsidStr string) (*lexicon.
 	if !ok {
 		return nil, fmt.Errorf("lexicon %q has no main definition", nsidStr)
 	}
-	ps, ok := main.Inner.(lexicon.SchemaPermissionSet)
+	ps, ok := main.Inner.(lexschema.SchemaPermissionSet)
 	if !ok {
 		return nil, fmt.Errorf("lexicon %q main definition is not a permission-set", nsidStr)
 	}
 	return &ps, nil
 }
 
-// fetchLexicon keeps the HTTP client under the resolver's control; Indigo's
-// ResolveLexiconData/SchemaFile helpers construct an http.DefaultClient caller.
-func (r *IndigoResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (json.RawMessage, error) {
+// fetchLexicon keeps the HTTP client under the resolver's control.
+func (r *LexiconResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	did, err := r.dns.ResolveNSID(ctx, syntax.NSID(nsid))
+	did, err := r.dns.ResolveNSID(ctx, nsid)
 	if err != nil {
 		return nil, err
 	}
 	if r.localReader != nil {
-		record, hosted, err := r.localReader(ctx, atmos.DID(did), nsid)
+		record, hosted, err := r.localReader(ctx, did, nsid)
 		if err != nil {
 			return nil, fmt.Errorf("local lexicon: %w", err)
 		}
@@ -198,7 +196,7 @@ func (r *IndigoResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (jso
 	if err != nil {
 		return nil, err
 	}
-	if ident == nil || ident.DID != did {
+	if ident == nil || ident.DID != did.String() {
 		return nil, fmt.Errorf("lexicon authority identity does not match %s", did)
 	}
 	req, err := lexiconRecordRequest(ctx, ident.PDSEndpoint(), did.String(), nsid.String())
@@ -237,7 +235,7 @@ func (r *IndigoResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (jso
 	return record, nil
 }
 
-func (r *IndigoResolver) lookup(nsid string) (cacheEntry, bool) {
+func (r *LexiconResolver) lookup(nsid string) (cacheEntry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry, ok := r.cache[nsid]
@@ -247,7 +245,7 @@ func (r *IndigoResolver) lookup(nsid string) (cacheEntry, bool) {
 	return entry, true
 }
 
-func (r *IndigoResolver) store(nsid string, ps *lexicon.SchemaPermissionSet, err error) {
+func (r *LexiconResolver) store(nsid string, ps *lexschema.SchemaPermissionSet, err error) {
 	ttl := r.posTTL
 	if err != nil {
 		ttl = r.negTTL

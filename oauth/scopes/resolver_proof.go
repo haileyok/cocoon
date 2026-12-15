@@ -8,10 +8,10 @@ import (
 	"io"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/bluesky-social/indigo/atproto/lexicon"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/lexschema"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
@@ -22,12 +22,12 @@ import (
 // verifyLexiconProof accepts only a signed commit and its MST inclusion proof.
 // CAR reads verify each block's hash before it enters the in-memory store; no
 // record or tree links are fetched separately, and unsigned JSON is never used.
-func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Identity, nsid atmos.NSID) (json.RawMessage, error) {
+func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.AtprotoIdentity, nsid atmos.NSID) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// Base58 decoding has quadratic cost. Bound the text before Indigo
-	// decodes it; 128 bytes accommodates both compressed Multikeys and
+	// Base58 decoding has quadratic cost. Bound the text before it is
+	// decoded; 128 bytes accommodates both compressed Multikeys and
 	// legacy uncompressed P-256/K-256 keys (65 bytes before base58).
 	if len(ident.Keys["atproto"].PublicKeyMultibase) > 128 {
 		return nil, fmt.Errorf("lexicon authority signing key exceeds 128 bytes")
@@ -75,7 +75,7 @@ func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Ident
 	if err := repocore.VerifyStructure(commit); err != nil {
 		return nil, err
 	}
-	if commit.DID != ident.DID.String() {
+	if commit.DID != ident.DID {
 		return nil, fmt.Errorf("commit DID does not match lexicon authority")
 	}
 	akey, err := acrypto.ParsePublicDIDKey(key.DIDKey())
@@ -177,7 +177,8 @@ func checkProofTree(ctx context.Context, bs *mst.MemBlockStore, root cbor.CID) e
 }
 
 // This validates the document envelope and the declarations this resolver
-// consumes, not the entire Lexicon language. Indigo does not model Spaces.
+// consumes, not the entire Lexicon language. lexschema (indigo's
+// schema types) does not model Spaces.
 // Keep those declarations on our local parser rather than silently dropping
 // them or claiming that SchemaFile.CheckSchema validates them.
 func checkResolvedLexicon(doc map[string]any, nsid atmos.NSID) error {
@@ -215,11 +216,11 @@ func checkResolvedLexicon(doc map[string]any, nsid atmos.NSID) error {
 		if err != nil {
 			return err
 		}
-		var ps lexicon.SchemaPermissionSet
+		var ps lexschema.SchemaPermissionSet
 		if err := json.Unmarshal(data, &ps); err != nil {
 			return err
 		}
-		// Validate metadata with Indigo, leaving resource interpretation to
+		// Validate metadata with lexschema, leaving resource interpretation to
 		// existing scope parsers (including the local space extension).
 		ps.Permissions = nil
 		if err := ps.CheckSchema(); err != nil {

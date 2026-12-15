@@ -15,8 +15,6 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/gttp"
-	atproto_identity "github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
@@ -128,34 +126,23 @@ func validPDSEndpointURL(raw string) bool {
 // validAtprotoDidDoc checks that a live non-PLC DID document identifies did,
 // declares wantHandle as its primary handle, and includes a parseable #atproto
 // signing key controlled by did (supporting Multikey and legacy ATProto key
-// types via indigo) plus a valid #atproto_pds service endpoint.
+// types) plus a valid #atproto_pds service endpoint.
 func validAtprotoDidDoc(doc *identity.DidDoc, did, wantHandle string) bool {
 	if doc == nil || doc.Id != did || didDocHandle(doc) != wantHandle {
 		return false
 	}
 
-	// indigo identity structs take an indigo DID until the identity step.
-	parsedDID, err := syntax.ParseDID(did)
-	if err != nil {
+	if _, err := atmos.ParseDID(did); err != nil {
 		return false
 	}
-	methods := make([]atproto_identity.DocVerificationMethod, 0, len(doc.VerificationMethods))
+	methods := make([]identity.DidDocVerificationMethod, 0, len(doc.VerificationMethods))
 	for _, method := range doc.VerificationMethods {
 		if method.Id != "#atproto" && method.Id != did+"#atproto" {
 			continue
 		}
-		methods = append(methods, atproto_identity.DocVerificationMethod{
-			ID:                 method.Id,
-			Type:               method.Type,
-			Controller:         method.Controller,
-			PublicKeyMultibase: method.PublicKeyMultibase,
-		})
+		methods = append(methods, method)
 	}
-	parsedID := atproto_identity.ParseIdentity(&atproto_identity.DIDDocument{
-		DID:                parsedDID,
-		VerificationMethod: methods,
-	})
-	if _, err := parsedID.PublicKey(); err != nil {
+	if _, err := identity.AtprotoSigningKey(did, methods); err != nil {
 		return false
 	}
 

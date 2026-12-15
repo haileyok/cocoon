@@ -16,12 +16,13 @@ import (
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/mr-tron/base58"
+	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
 
 func TestUpdateHandleRefusesATakenHandle(t *testing.T) {
@@ -427,7 +428,7 @@ func TestUpdateHandleRawPLCAuditTombstoneAndLegacyCreate(t *testing.T) {
 		t.Cleanup(srv.Close)
 
 		s := newTestServer(t)
-		rk, err := atcrypto.GeneratePrivateKeyK256()
+		rk, err := atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -543,14 +544,11 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		newHandle = "new.example.com"
 	)
 
-	validKey, err := atcrypto.GeneratePrivateKeyK256()
+	validKey, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
-	validPub, err := validKey.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	validPub := validKey.PublicKey()
 	validMethods := []identity.DidDocVerificationMethod{{
 		Id:                 webDid + "#atproto",
 		Type:               "Multikey",
@@ -568,7 +566,7 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		s := newTestServer(t)
 		s.evtman = s.newTestEvtman(t)
 
-		k, err := atcrypto.GeneratePrivateKeyK256()
+		k, err := atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -900,16 +898,17 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		}
 	})
 
-	legacyK256Multibase := "z" + base58.Encode(validPub.(*atcrypto.PublicKeyK256).UncompressedBytes())
-	p256Priv, err := atcrypto.GeneratePrivateKeyP256()
+	validPoint, err := secp256k1secec.NewPublicKey(validPub.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p256Pub, err := p256Priv.PublicKey()
+	legacyK256Multibase := "z" + base58.Encode(validPoint.Point().UncompressedBytes())
+	p256Priv, err := atcrypto.GenerateP256()
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyP256Multibase := "z" + base58.Encode(p256Pub.(*atcrypto.PublicKeyP256).UncompressedBytes())
+	p256Pub := p256Priv.PublicKey().(*atcrypto.P256PublicKey)
+	legacyP256Multibase := "z" + base58.Encode(p256Pub.UncompressedBytes())
 
 	rawAcceptCases := []struct {
 		name           string
@@ -1214,7 +1213,7 @@ func TestUpdateHandleHoldsOnlyTheHandleLockAcrossPLC(t *testing.T) {
 	finish := sync.OnceFunc(func() { close(release) })
 	defer finish()
 	var first sync.Once
-	rk, err := atcrypto.GeneratePrivateKeyK256()
+	rk, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1350,7 +1349,7 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	}))
 	t.Cleanup(plcSrv.Close)
 
-	rk, err := atcrypto.GeneratePrivateKeyK256()
+	rk, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1512,7 +1511,7 @@ func TestUpdateHandlePostPLCCancellationAndMissingRow(t *testing.T) {
 			}
 		})}
 
-		rk, err := atcrypto.GeneratePrivateKeyK256()
+		rk, err := atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1568,7 +1567,7 @@ func TestUpdateHandlePostPLCCancellationAndMissingRow(t *testing.T) {
 		}))
 		t.Cleanup(plcSrv.Close)
 
-		rk, err := atcrypto.GeneratePrivateKeyK256()
+		rk, err := atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}
