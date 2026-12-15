@@ -164,7 +164,7 @@ func validAtprotoDidDoc(doc *identity.DidDoc, did, wantHandle string) bool {
 }
 
 // isDidDocMisconfiguredError distinguishes permanent DID-document problems
-// (4xx responses other than 408/429, malformed JSON, SSRF/redirect/size policy
+// (permanent 4xx responses, malformed JSON, SSRF/redirect/size policy
 // rejections) from transient network, DNS, timeout, or upstream 5xx/rate-limit
 // fetch failures.
 func isDidDocMisconfiguredError(err error) bool {
