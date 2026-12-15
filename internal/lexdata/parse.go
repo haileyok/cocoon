@@ -182,7 +182,7 @@ func parseLink(obj map[string]any) (CIDLink, error) {
 	c, err := cidutil.Parse(v)
 	if err != nil {
 		if cidutil.IsUnsupported(err) {
-			return zero, unsupportedCID(v)
+			return zero, unsupportedCID(err)
 		}
 		return zero, fmt.Errorf("invalid $link CID: %w", err)
 	}
@@ -246,7 +246,7 @@ func parseLegacyBlob(obj map[string]any) (Blob, error) {
 	c, err := parseAnyCID(obj["cid"])
 	if err != nil {
 		if cidutil.IsUnsupported(err) {
-			return zero, unsupportedCID(obj["cid"])
+			return zero, unsupportedCID(err)
 		}
 		return zero, fmt.Errorf("invalid CID: %w", err)
 	}
@@ -256,8 +256,13 @@ func parseLegacyBlob(obj map[string]any) (Blob, error) {
 // unsupportedCID refuses a well-formed link DAG-CBOR in atproto cannot carry
 // (and atmos cannot encode): anything but CIDv1, SHA-256, dag-cbor or raw.
 // atdata accepted them and wrote them into records.
-func unsupportedCID(v any) error {
-	return fmt.Errorf("unsupported CID in record: %v", v)
+// The message names the CID in go-cid's canonical text, as before.
+func unsupportedCID(err error) error {
+	var u *cidutil.UnsupportedError
+	if errors.As(err, &u) {
+		return fmt.Errorf("unsupported CID in record: %s", u.String())
+	}
+	return fmt.Errorf("unsupported CID in record: %w", err)
 }
 
 // parseAnyCID takes what go-cid's cid.Parse took: a string, raw CID bytes or
