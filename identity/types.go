@@ -39,11 +39,16 @@ type DidLog []DidLogEntry
 type DidLogEntry struct {
 	Sig                 string                      `json:"sig"`
 	Prev                *string                     `json:"prev"`
-	Type                string                      `json:"string"`
+	Type                string                      `json:"type"`
 	Services            map[string]OperationService `json:"services"`
 	AlsoKnownAs         []string                    `json:"alsoKnownAs"`
 	RotationKeys        []string                    `json:"rotationKeys"`
 	VerificationMethods map[string]string           `json:"verificationMethods"`
+	// Legacy "create" genesis op fields, normalized into the fields above by plc.Client.GetLastOp.
+	SigningKey  string `json:"signingKey,omitempty"`
+	RecoveryKey string `json:"recoveryKey,omitempty"`
+	Handle      string `json:"handle,omitempty"`
+	Service     string `json:"service,omitempty"`
 }
 
 type DidAuditEntry struct {

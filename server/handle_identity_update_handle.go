@@ -2,12 +2,15 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/bluesky-social/gttp"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/atproto/syntax"
@@ -26,32 +29,38 @@ type ComAtprotoIdentityUpdateHandleRequest struct {
 }
 
 // updateHandleAlsoKnownAs places at://<newHandle> first in alsoKnownAs (where
-// submitPlcOperation and ATProto consumers expect the primary handle), removes
-// the previous handle entry and any duplicate of the new one, and preserves
-// all other aliases in order.
+// submitPlcOperation and ATProto consumers expect the primary handle), replaces
+// the single primary handle slot (preferring oldHandle, then an already-present
+// newHandle, then the first at:// entry), deduplicates newHandle, and preserves
+// all other aliases (including unrelated secondary at:// entries) in order.
 func updateHandleAlsoKnownAs(existing []string, oldHandle, newHandle string) []string {
 	newEntry := "at://" + newHandle
 	oldEntry := ""
 	if oldHandle != "" {
 		oldEntry = "at://" + oldHandle
 	}
-	hasOld := oldEntry != "" && slices.ContainsFunc(existing, func(aka string) bool {
-		return strings.EqualFold(aka, oldEntry)
-	})
+
+	replaceIdx := -1
+	if oldEntry != "" {
+		replaceIdx = slices.IndexFunc(existing, func(aka string) bool {
+			return strings.EqualFold(aka, oldEntry)
+		})
+	}
+	if replaceIdx < 0 {
+		replaceIdx = slices.IndexFunc(existing, func(aka string) bool {
+			return strings.EqualFold(aka, newEntry)
+		})
+	}
+	if replaceIdx < 0 {
+		replaceIdx = slices.IndexFunc(existing, func(aka string) bool {
+			return strings.HasPrefix(aka, "at://")
+		})
+	}
 
 	updated := make([]string, 0, len(existing)+1)
 	updated = append(updated, newEntry)
-	replacedFirstAt := false
-	for _, aka := range existing {
-		if strings.EqualFold(aka, newEntry) {
-			continue
-		}
-		if hasOld {
-			if strings.EqualFold(aka, oldEntry) {
-				continue
-			}
-		} else if !replacedFirstAt && strings.HasPrefix(aka, "at://") {
-			replacedFirstAt = true
+	for i, aka := range existing {
+		if i == replaceIdx || strings.EqualFold(aka, newEntry) {
 			continue
 		}
 		updated = append(updated, aka)
@@ -59,24 +68,76 @@ func updateHandleAlsoKnownAs(existing []string, oldHandle, newHandle string) []s
 	return updated
 }
 
-// didDocHandle extracts and normalizes the primary at:// handle from a DID
-// document's alsoKnownAs list.
+// didDocHandle extracts and normalizes the first syntactically valid at://
+// handle from a DID document's alsoKnownAs list, matching the ATProto DID spec
+// and indigo's Identity.DeclaredHandle.
 func didDocHandle(doc *identity.DidDoc) string {
 	if doc == nil {
 		return ""
 	}
 	for _, aka := range doc.AlsoKnownAs {
 		raw, ok := strings.CutPrefix(aka, "at://")
-		if !ok {
+		if !ok || raw == "" {
 			continue
 		}
 		parsed, err := syntax.ParseHandle(raw)
 		if err != nil {
-			return ""
+			continue
 		}
 		return parsed.Normalize().String()
 	}
 	return ""
+}
+
+// validAtprotoDidDoc checks that a live non-PLC DID document identifies did,
+// declares wantHandle as its primary handle, and includes a parseable #atproto
+// signing key and valid #atproto_pds service endpoint (matching the reference
+// PDS's resolveAtprotoData check).
+func validAtprotoDidDoc(doc *identity.DidDoc, did, wantHandle string) bool {
+	if doc == nil || doc.Id != did || didDocHandle(doc) != wantHandle {
+		return false
+	}
+
+	hasSigningKey := false
+	for _, method := range doc.VerificationMethods {
+		if method.Id != "#atproto" && method.Id != did+"#atproto" {
+			continue
+		}
+		_, err := atcrypto.ParsePublicMultibase(method.PublicKeyMultibase)
+		hasSigningKey = err == nil
+		break
+	}
+	if !hasSigningKey {
+		return false
+	}
+
+	for _, svc := range doc.Service {
+		if svc.Id != "#atproto_pds" && svc.Id != did+"#atproto_pds" {
+			continue
+		}
+		if svc.Type != "AtprotoPersonalDataServer" {
+			return false
+		}
+		u, err := url.Parse(svc.ServiceEndpoint)
+		return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	}
+	return false
+}
+
+// isDidDocMisconfiguredError distinguishes permanent DID-document problems
+// (4xx responses, malformed JSON, SSRF/size rejections) from transient network
+// or upstream 5xx fetch failures.
+func isDidDocMisconfiguredError(err error) bool {
+	var statusErr *identity.FetchStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode >= 400 && statusErr.StatusCode < 500
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+		return true
+	}
+	return errors.Is(err, gttp.ErrBlockedByIPPolicy) || errors.Is(err, gttp.ErrResponseTooLarge)
 }
 
 func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
@@ -104,6 +165,22 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 	}
 	req.Handle = handle
 
+	// Serialize handle updates with other mutations for this DID (such as
+	// concurrent updates or account deletion) and reload the current row so
+	// PLC, DB, cache eviction, and event publication stay consistent.
+	unlock := s.lockRepoWrite(repo.Repo.Did)
+	defer unlock()
+
+	current, err := s.getRepoActorByDid(ctx, repo.Repo.Did)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Account not found"})
+		}
+		logger.Error("error reloading account for handle update", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+	repo = current
+
 	actor, err := s.getActorByHandle(ctx, req.Handle)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		logger.Error("error looking up handle in db", "error", err)
@@ -113,6 +190,7 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
 	}
 
+	plcUpdated := false
 	if strings.HasPrefix(repo.Repo.Did, "did:plc:") {
 		lastOp, lastCid, err := s.plcClient.GetLastOp(ctx, repo.Repo.Did)
 		if err != nil {
@@ -150,20 +228,48 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 				logger.Error("error sending plc operation", "error", err)
 				return helpers.ServerError(e, nil)
 			}
+			plcUpdated = true
 		}
 	} else {
-		doc, err := s.passport.FetchDoc(ctx, repo.Repo.Did)
+		doc, err := s.passport.FetchDocLive(ctx, repo.Repo.Did)
 		if err != nil {
-			logger.Warn("error fetching did doc for handle update", "did", repo.Repo.Did, "error", err)
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "DID is not properly configured for handle"})
+			if isDidDocMisconfiguredError(err) {
+				logger.Warn("did doc misconfigured for handle update", "did", repo.Repo.Did, "error", err)
+				return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "DID is not properly configured for handle"})
+			}
+			logger.Error("error fetching did doc for handle update", "did", repo.Repo.Did, "error", err)
+			return helpers.ServerError(e, nil)
 		}
-		if doc.Id != repo.Repo.Did || didDocHandle(doc) != req.Handle {
+		if !validAtprotoDidDoc(doc, repo.Repo.Did, req.Handle) {
 			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "DID is not properly configured for handle"})
 		}
 	}
 
-	if err := s.db.Exec(ctx, "UPDATE actors SET handle = ? WHERE did = ?", nil, req.Handle, repo.Repo.Did).Error; err != nil {
-		logger.Error("error updating handle in db", "error", err)
+	dbCtx := ctx
+	if plcUpdated {
+		dbCtx = context.WithoutCancel(ctx)
+	}
+
+	res := s.db.Exec(dbCtx, "UPDATE actors SET handle = ? WHERE did = ?", nil, req.Handle, repo.Repo.Did)
+	if res.Error != nil {
+		if plcUpdated && s.passport != nil {
+			if err := s.passport.BustDoc(context.TODO(), repo.Repo.Did); err != nil {
+				logger.Warn("error busting did doc after db failure", "error", err)
+			}
+		}
+		if other, lookupErr := s.getActorByHandle(dbCtx, req.Handle); lookupErr == nil && other.Did != repo.Repo.Did {
+			return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
+		}
+		logger.Error("error updating handle in db", "error", res.Error)
+		return helpers.ServerError(e, nil)
+	}
+	if res.RowsAffected != 1 {
+		if plcUpdated && s.passport != nil {
+			if err := s.passport.BustDoc(context.TODO(), repo.Repo.Did); err != nil {
+				logger.Warn("error busting did doc after unexpected row count", "error", err)
+			}
+		}
+		logger.Error("unexpected rows affected updating handle", "did", repo.Repo.Did, "rows", res.RowsAffected)
 		return helpers.ServerError(e, nil)
 	}
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/plc"
 )
 
 func TestUpdateHandleRefusesATakenHandle(t *testing.T) {
@@ -84,6 +86,13 @@ func TestUpdateHandleAlsoKnownAs(t *testing.T) {
 			oldHandle: "alice.pds.test",
 			newHandle: "alice2.pds.test",
 			want:      []string{"at://alice2.pds.test", "https://alice.example.com"},
+		},
+		{
+			name:      "retry preserves secondary at:// alias when PLC already updated",
+			existing:  []string{"at://alice2.pds.test", "at://extra.example.com", "https://alice.example.com"},
+			oldHandle: "alice.pds.test",
+			newHandle: "alice2.pds.test",
+			want:      []string{"at://alice2.pds.test", "at://extra.example.com", "https://alice.example.com"},
 		},
 		{
 			name:      "promotes secondary matching handle without duplicating",
@@ -239,11 +248,7 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 		t.Fatalf("DB handle not updated: %v %v", actor, err)
 	}
 
-	// Retry when PLC already has the target alsoKnownAs (e.g. previous DB update failed):
-	// should not send a redundant or duplicate PLC operation.
-	if err := s.db.Exec(context.Background(), "UPDATE actors SET handle = ? WHERE did = ?", nil, alice.Handle, alice.Did).Error; err != nil {
-		t.Fatal(err)
-	}
+	// Same-handle update replays RepoIdentity without sending a redundant PLC op.
 	p.log[0].Operation.AlsoKnownAs = wantAka
 	p.ops = nil
 
@@ -257,15 +262,226 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 		t.Fatal(err)
 	}
 	if rec.Code != http.StatusOK {
+		t.Fatalf("same-handle replay got %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if len(p.ops) != 0 {
+		t.Fatalf("same-handle replay sent %d PLC ops, want 0", len(p.ops))
+	}
+	select {
+	case evt := <-evts:
+		if evt.RepoIdentity.Did != alice.Did || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != newHandle {
+			t.Fatalf("unexpected replay identity event: %+v", evt.RepoIdentity)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for replayed RepoIdentity event")
+	}
+
+	// Retry after a real SQL failure when PLC already has the target handle AND
+	// a secondary at:// alias: first attempt fails SQL with no event emitted and
+	// busts DID doc cache; retry recovers with 0 PLC POSTs and preserves the alias.
+	retryHandle := "alice3." + testHostname
+	p.log[0].Operation.AlsoKnownAs = []string{"at://" + newHandle, "at://extra.example.com", extraAlias}
+	p.ops = nil
+	if err := cache.PutDoc(alice.Did, &identity.DidDoc{Id: alice.Did}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Exec(context.Background(), `CREATE TRIGGER fail_actor_update BEFORE UPDATE ON actors BEGIN SELECT RAISE(ABORT, 'injected sql failure'); END`, nil).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	repo, err = s.getRepoActorByDid(context.Background(), alice.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, rec = newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"`+retryHandle+`"}`, nil)
+	e.Set("repo", repo)
+	if err := s.handleIdentityUpdateHandle(e); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("SQL failure got %d %s, want 500", rec.Code, rec.Body.String())
+	}
+	if len(p.ops) != 1 {
+		t.Fatalf("expected 1 PLC op before SQL failure, got %d", len(p.ops))
+	}
+	wantRetryAka := []string{"at://" + retryHandle, "at://extra.example.com", extraAlias}
+	if !reflect.DeepEqual(p.ops[0].AlsoKnownAs, wantRetryAka) {
+		t.Fatalf("PLC alsoKnownAs = %v, want %v", p.ops[0].AlsoKnownAs, wantRetryAka)
+	}
+	if _, ok := cache.GetDoc(alice.Did); ok {
+		t.Fatalf("expected DID doc cache to be busted after PLC succeeded and SQL failed")
+	}
+	select {
+	case evt := <-evts:
+		t.Fatalf("unexpected RepoIdentity event emitted on SQL failure: %+v", evt.RepoIdentity)
+	default:
+	}
+
+	// Drop trigger, advance PLC log to reflect the accepted op, and retry: 0 PLC POSTs.
+	if err := s.db.Exec(context.Background(), `DROP TRIGGER fail_actor_update`, nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	p.log[0].Operation.AlsoKnownAs = wantRetryAka
+	p.ops = nil
+
+	repo, err = s.getRepoActorByDid(context.Background(), alice.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, rec = newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"`+retryHandle+`"}`, nil)
+	e.Set("repo", repo)
+	if err := s.handleIdentityUpdateHandle(e); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK {
 		t.Fatalf("retry got %d %s, want 200", rec.Code, rec.Body.String())
 	}
 	if len(p.ops) != 0 {
-		t.Fatalf("expected 0 PLC ops when PLC already matches, got %d", len(p.ops))
+		t.Fatalf("expected 0 PLC ops on retry with secondary at:// alias, got %d", len(p.ops))
 	}
-	actor, err = s.getActorByHandle(context.Background(), newHandle)
+	actor, err = s.getActorByHandle(context.Background(), retryHandle)
 	if err != nil || actor.Did != alice.Did {
 		t.Fatalf("DB handle not updated on retry: %v %v", actor, err)
 	}
+	select {
+	case evt := <-evts:
+		if evt.RepoIdentity.Did != alice.Did || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != retryHandle {
+			t.Fatalf("unexpected retry identity event: %+v", evt.RepoIdentity)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for retry RepoIdentity event")
+	}
+
+	// PLC rejection on SendOperation returns 500 without touching DB, cache, or firehose.
+	rejectedHandle := "alice4." + testHostname
+	p.status = http.StatusBadRequest
+	p.ops = nil
+	if err := cache.PutDid(retryHandle, alice.Did); err != nil {
+		t.Fatal(err)
+	}
+	repo, err = s.getRepoActorByDid(context.Background(), alice.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, rec = newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"`+rejectedHandle+`"}`, nil)
+	e.Set("repo", repo)
+	if err := s.handleIdentityUpdateHandle(e); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("PLC rejection got %d %s, want 500", rec.Code, rec.Body.String())
+	}
+	if actor, err := s.getActorByHandle(context.Background(), retryHandle); err != nil || actor.Did != alice.Did {
+		t.Fatalf("DB handle changed on PLC rejection: %v %v", actor, err)
+	}
+	if _, ok := cache.GetDid(retryHandle); !ok {
+		t.Fatalf("handle cache should not be evicted on PLC rejection")
+	}
+	select {
+	case evt := <-evts:
+		t.Fatalf("unexpected RepoIdentity event emitted on PLC rejection: %+v", evt.RepoIdentity)
+	default:
+	}
+}
+
+func TestUpdateHandleRawPLCAuditTombstoneAndLegacyCreate(t *testing.T) {
+	newRawPLCServer := func(t *testing.T, rawAuditJSON string) (*Server, *[]plc.Operation) {
+		t.Helper()
+		var ops []plc.Operation
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/log/audit") {
+				w.Header().Set("content-type", "application/json")
+				io.WriteString(w, rawAuditJSON)
+				return
+			}
+			if r.Method == http.MethodPost {
+				var op plc.Operation
+				if err := json.NewDecoder(r.Body).Decode(&op); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				ops = append(ops, op)
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		s := newTestServer(t)
+		rk, err := atcrypto.GeneratePrivateKeyK256()
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := plc.NewClient(&plc.ClientArgs{
+			H:           srv.Client(),
+			Service:     srv.URL,
+			PdsHostname: testHostname,
+			RotationKey: rk.Bytes(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.plcClient = client
+		s.evtman = s.newTestEvtman(t)
+		s.passport = identity.NewPassport(srv.Client(), identity.NewMemCache(10), identity.WithPlcURL(srv.URL))
+		return s, &ops
+	}
+
+	t.Run("rejects raw plc_tombstone audit entry", func(t *testing.T) {
+		raw := `[{"did":"did:plc:tomb","cid":"bafyreitomb","nullified":false,"operation":{"type":"plc_tombstone","prev":"bafyreigen","sig":"abc"}}]`
+		s, ops := newRawPLCServer(t, raw)
+		acct := s.createTestAccount(t, "alice."+testHostname)
+		repo, err := s.getRepoActorByDid(context.Background(), acct.Did)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"alice2.`+testHostname+`"}`, nil)
+		e.Set("repo", repo)
+		if err := s.handleIdentityUpdateHandle(e); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "tombstoned") {
+			t.Fatalf("got %d %s, want 400 tombstoned", rec.Code, rec.Body.String())
+		}
+		if len(*ops) != 0 {
+			t.Fatalf("expected 0 PLC ops for tombstoned DID, got %d", len(*ops))
+		}
+	})
+
+	t.Run("normalizes raw legacy create genesis op", func(t *testing.T) {
+		raw := `[{"did":"did:plc:legacy","cid":"bafyreigen","nullified":false,"operation":{"type":"create","signingKey":"did:key:zSig","recoveryKey":"did:key:zRec","handle":"alice.` + testHostname + `","service":"` + testHostname + `","prev":null,"sig":"abc"}}]`
+		s, ops := newRawPLCServer(t, raw)
+		acct := s.createTestAccount(t, "alice."+testHostname)
+		repo, err := s.getRepoActorByDid(context.Background(), acct.Did)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"alice2.`+testHostname+`"}`, nil)
+		e.Set("repo", repo)
+		if err := s.handleIdentityUpdateHandle(e); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		if len(*ops) != 1 {
+			t.Fatalf("expected 1 PLC op, got %d", len(*ops))
+		}
+		op := (*ops)[0]
+		if !reflect.DeepEqual(op.AlsoKnownAs, []string{"at://alice2." + testHostname}) {
+			t.Fatalf("AlsoKnownAs = %v", op.AlsoKnownAs)
+		}
+		if op.VerificationMethods["atproto"] != "did:key:zSig" {
+			t.Fatalf("VerificationMethods = %v", op.VerificationMethods)
+		}
+		if !reflect.DeepEqual(op.RotationKeys, []string{"did:key:zRec", "did:key:zSig"}) {
+			t.Fatalf("RotationKeys = %v", op.RotationKeys)
+		}
+		if got := op.Services["atproto_pds"]; got.Type != "AtprotoPersonalDataServer" || got.Endpoint != "https://"+testHostname {
+			t.Fatalf("atproto_pds service = %+v", got)
+		}
+	})
 }
 
 type handleUpdateRoundTripper func(*http.Request) (*http.Response, error)
@@ -278,6 +494,26 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		oldHandle = "alice.example.com"
 		newHandle = "new.example.com"
 	)
+
+	validKey, err := atcrypto.GeneratePrivateKeyK256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	validPub, err := validKey.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	validMethods := []identity.DidDocVerificationMethod{{
+		Id:                 webDid + "#atproto",
+		Type:               "Multikey",
+		Controller:         webDid,
+		PublicKeyMultibase: validPub.Multibase(),
+	}}
+	validServices := []identity.DidDocService{{
+		Id:              "#atproto_pds",
+		Type:            "AtprotoPersonalDataServer",
+		ServiceEndpoint: "https://" + testHostname,
+	}}
 
 	newDidWebServer := func(t *testing.T, status int, doc *identity.DidDoc) (*Server, *identity.MemCache, <-chan *events.XRPCStreamEvent) {
 		t.Helper()
@@ -358,53 +594,119 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 	rejectCases := []struct {
 		name       string
 		status     int
+		wantCode   int
+		wantSubstr string
 		doc        *identity.DidDoc
-		seedCached bool
 	}{
 		{
-			name:   "did doc claims different handle",
-			status: http.StatusOK,
-			doc:    &identity.DidDoc{Id: webDid, AlsoKnownAs: []string{"at://other.example.com"}},
-		},
-		{
-			name:   "did doc has no at:// alias",
-			status: http.StatusOK,
-			doc:    &identity.DidDoc{Id: webDid, AlsoKnownAs: []string{"https://alice.example.com"}},
-		},
-		{
-			name:   "did doc first at:// alias is invalid",
-			status: http.StatusOK,
-			doc:    &identity.DidDoc{Id: webDid, AlsoKnownAs: []string{"at://not a handle", "at://" + newHandle}},
-		},
-		{
-			name:   "did doc has mismatched id",
-			status: http.StatusOK,
-			doc:    &identity.DidDoc{Id: "did:web:evil.example.com", AlsoKnownAs: []string{"at://" + newHandle}},
-		},
-		{
-			name:   "did doc fetch returns 404",
-			status: http.StatusNotFound,
-		},
-		{
-			name:       "stale cached did doc does not bypass live check",
+			name:       "did doc first valid handle mismatches",
 			status:     http.StatusOK,
-			doc:        &identity.DidDoc{Id: webDid, AlsoKnownAs: []string{"at://" + oldHandle}},
-			seedCached: true,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:                  webDid,
+				AlsoKnownAs:         []string{"at://other.example.com", "at://" + newHandle},
+				VerificationMethods: validMethods,
+				Service:             validServices,
+			},
+		},
+		{
+			name:       "did doc has no at:// alias",
+			status:     http.StatusOK,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:                  webDid,
+				AlsoKnownAs:         []string{"https://alice.example.com"},
+				VerificationMethods: validMethods,
+				Service:             validServices,
+			},
+		},
+		{
+			name:       "did doc has mismatched id",
+			status:     http.StatusOK,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:                  "did:web:evil.example.com",
+				AlsoKnownAs:         []string{"at://" + newHandle},
+				VerificationMethods: validMethods,
+				Service:             validServices,
+			},
+		},
+		{
+			name:       "did doc missing signing key",
+			status:     http.StatusOK,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:          webDid,
+				AlsoKnownAs: []string{"at://" + newHandle},
+				Service:     validServices,
+			},
+		},
+		{
+			name:       "did doc unparseable signing key",
+			status:     http.StatusOK,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:          webDid,
+				AlsoKnownAs: []string{"at://" + newHandle},
+				VerificationMethods: []identity.DidDocVerificationMethod{{
+					Id:                 "#atproto",
+					Type:               "Multikey",
+					Controller:         webDid,
+					PublicKeyMultibase: "not-a-multikey",
+				}},
+				Service: validServices,
+			},
+		},
+		{
+			name:       "did doc missing pds service",
+			status:     http.StatusOK,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+			doc: &identity.DidDoc{
+				Id:                  webDid,
+				AlsoKnownAs:         []string{"at://" + newHandle},
+				VerificationMethods: validMethods,
+			},
+		},
+		{
+			name:       "did doc fetch returns 404",
+			status:     http.StatusNotFound,
+			wantCode:   http.StatusBadRequest,
+			wantSubstr: "DID is not properly configured for handle",
+		},
+		{
+			name:       "transient 503 returns 500 instead of 400",
+			status:     http.StatusServiceUnavailable,
+			wantCode:   http.StatusInternalServerError,
+			wantSubstr: "Internal server error",
 		},
 	}
 
 	for _, tc := range rejectCases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, cache, evts := newDidWebServer(t, tc.status, tc.doc)
-			if tc.seedCached {
-				if err := cache.PutDoc(webDid, &identity.DidDoc{Id: webDid, AlsoKnownAs: []string{"at://" + newHandle}}); err != nil {
-					t.Fatal(err)
-				}
+			prevCached := &identity.DidDoc{
+				Id:                  webDid,
+				AlsoKnownAs:         []string{"at://" + oldHandle},
+				VerificationMethods: validMethods,
+				Service:             validServices,
+			}
+			if err := cache.PutDoc(webDid, prevCached); err != nil {
+				t.Fatal(err)
 			}
 
 			code, body := callUpdate(t, s, newHandle)
-			if code != http.StatusBadRequest || !strings.Contains(body, "DID is not properly configured for handle") {
-				t.Fatalf("got %d %s, want 400 DID is not properly configured for handle", code, body)
+			if code != tc.wantCode || !strings.Contains(body, tc.wantSubstr) {
+				t.Fatalf("got %d %s, want %d containing %q", code, body, tc.wantCode, tc.wantSubstr)
+			}
+			// Rejected live checks must not overwrite or pollute the cached DID document.
+			if gotCached, ok := cache.GetDoc(webDid); !ok || !reflect.DeepEqual(gotCached, prevCached) {
+				t.Fatalf("cached DID doc was modified on rejection: %+v (ok=%v)", gotCached, ok)
 			}
 			actor, err := s.getActorByHandle(context.Background(), oldHandle)
 			if err != nil || actor.Did != webDid {
@@ -418,12 +720,22 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		})
 	}
 
-	t.Run("accepts matching did:web document and busts old handle", func(t *testing.T) {
+	t.Run("accepts matching did:web document skipping malformed at:// alias", func(t *testing.T) {
 		doc := &identity.DidDoc{
-			Id:          webDid,
-			AlsoKnownAs: []string{"https://alice.example.com", "at://New.Example.Com"},
+			Id:                  webDid,
+			AlsoKnownAs:         []string{"https://alice.example.com", "at://not a handle", "at://New.Example.Com"},
+			VerificationMethods: validMethods,
+			Service:             validServices,
 		}
 		s, cache, evts := newDidWebServer(t, http.StatusOK, doc)
+		if err := cache.PutDoc(webDid, &identity.DidDoc{
+			Id:                  webDid,
+			AlsoKnownAs:         []string{"at://" + oldHandle},
+			VerificationMethods: validMethods,
+			Service:             validServices,
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if err := cache.PutDid(oldHandle, webDid); err != nil {
 			t.Fatal(err)
 		}
@@ -435,6 +747,9 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		actor, err := s.getActorByHandle(context.Background(), newHandle)
 		if err != nil || actor.Did != webDid {
 			t.Fatalf("DB handle not updated: %v %v", actor, err)
+		}
+		if _, ok := cache.GetDoc(webDid); ok {
+			t.Fatalf("expected DID doc %q to be evicted from doc cache", webDid)
 		}
 		if _, ok := cache.GetDid(oldHandle); ok {
 			t.Fatalf("expected old handle %q to be evicted from handle cache", oldHandle)

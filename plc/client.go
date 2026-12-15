@@ -241,7 +241,45 @@ func (c *Client) GetLastOp(ctx context.Context, did string) (*identity.DidLogEnt
 	}
 
 	latest := log[len(log)-1]
-	return &latest.Operation, latest.Cid, nil
+	op := normalizeDidLogEntry(latest.Operation)
+	return &op, latest.Cid, nil
+}
+
+// normalizeDidLogEntry converts deprecated legacy "create" genesis operations
+// into the current plc_operation field layout so update callers see a uniform
+// structure.
+func normalizeDidLogEntry(op identity.DidLogEntry) identity.DidLogEntry {
+	if op.Type != "create" {
+		return op
+	}
+	endpoint := op.Service
+	if endpoint != "" && !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+		endpoint = "https://" + endpoint
+	}
+	handle := op.Handle
+	if handle != "" && !strings.HasPrefix(handle, "at://") {
+		handle = "at://" + handle
+	}
+	var aka []string
+	if handle != "" {
+		aka = []string{handle}
+	}
+	return identity.DidLogEntry{
+		Sig:  op.Sig,
+		Prev: op.Prev,
+		Type: "plc_operation",
+		VerificationMethods: map[string]string{
+			"atproto": op.SigningKey,
+		},
+		RotationKeys: []string{op.RecoveryKey, op.SigningKey},
+		AlsoKnownAs:  aka,
+		Services: map[string]identity.OperationService{
+			"atproto_pds": {
+				Type:     "AtprotoPersonalDataServer",
+				Endpoint: endpoint,
+			},
+		},
+	}
 }
 
 // StatusError is a PLC response with an unexpected status code.
