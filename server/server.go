@@ -806,6 +806,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return errors.Join(append(errs, ctx.Err())...)
 	}
+	if err := dropUnusedRecordIndexes(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
+	}
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
 	}
@@ -816,6 +819,30 @@ func (s *Server) Migrate(ctx context.Context) error {
 		errs = append(errs, fmt.Errorf("space table migration failed; spaces will not work: %w", err))
 	}
 	return errors.Join(errs...)
+}
+
+// unusedRecordIndexes are indexes older versions created on records. No query
+// filters or sorts records by created_at, and the primary key (did, nsid,
+// rkey) already serves lookups by (did, nsid), so each one only made every
+// record write update one more B-tree.
+var unusedRecordIndexes = []string{
+	"idx_records_created_at",
+	"idx_record_did_created_at",
+	"idx_record_did_nsid",
+}
+
+// dropUnusedRecordIndexes drops unusedRecordIndexes where they exist.
+func dropUnusedRecordIndexes(gdb *gorm.DB) error {
+	m := gdb.Migrator()
+	for _, name := range unusedRecordIndexes {
+		if !m.HasIndex(&models.Record{}, name) {
+			continue
+		}
+		if err := m.DropIndex(&models.Record{}, name); err != nil {
+			return fmt.Errorf("dropping %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // parseListenAddr resolves addr into the network and address for net.Listen.

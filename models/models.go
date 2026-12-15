@@ -179,9 +179,9 @@ type RefreshToken struct {
 }
 
 type Record struct {
-	Did       string `gorm:"primaryKey:idx_record_did_created_at;index:idx_record_did_nsid"`
-	CreatedAt string `gorm:"index;index:idx_record_did_created_at,sort:desc"`
-	Nsid      string `gorm:"primaryKey;index:idx_record_did_nsid"`
+	Did       string `gorm:"primaryKey"`
+	CreatedAt string
+	Nsid      string `gorm:"primaryKey"`
 	Rkey      string `gorm:"primaryKey"`
 	Cid       string
 	Value     []byte
