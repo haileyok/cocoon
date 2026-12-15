@@ -17,6 +17,7 @@ import (
 	acomatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/atmos/api/lextypes"
 	"github.com/jcalabro/gt"
+	"github.com/multiformats/go-multihash"
 
 	"github.com/haileyok/cocoon/internal/firehose"
 )
@@ -34,6 +35,20 @@ type eventPair struct {
 	// blocksDiffer pins the one accepted difference: atmos always writes
 	// `blocks`, indigo omits it when empty.
 	blocksDiffer bool
+	// replayAs, when set, is the indigo event the new code reproduces
+	// instead of indigo: blob links atmos cannot represent (legacy CIDv0
+	// refs, CIDv1 with another codec) that older cocoon stored in the
+	// deprecated #commit `blobs` list are dropped on replay, as the write
+	// path omits them. Relays ignore `blobs`.
+	replayAs *events.XRPCStreamEvent
+}
+
+// want is the indigo event the new code must match.
+func (p eventPair) want() *events.XRPCStreamEvent {
+	if p.replayAs != nil {
+		return p.replayAs
+	}
+	return p.indigo
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -86,6 +101,35 @@ func eventPairs() []eventPair {
 	commit("commit-no-prevdata", ptr("3l3qo2vutsw2a"), false, car, false, false, false)
 	commit("commit-flags", nil, false, car, false, true, true)
 	commit("commit-empty-blocks", nil, true, nil, false, false, false)
+
+	// Legacy blob refs atmos cannot represent: stored by the old code, dropped
+	// on replay.
+	{
+		h := mustMH([]byte("legacy blob"))
+		v0, pb := cid.NewCidV0(h), cid.NewCidV1(cid.DagProtobuf, h)
+		mk := func(blobs ...cid.Cid) *comatproto.SyncSubscribeRepos_Commit {
+			ic := &comatproto.SyncSubscribeRepos_Commit{
+				Repo: "did:plc:abc", Rev: "3l3qo2vutsw2b", Seq: 1235, Time: "2026-12-15T00:00:00.000Z",
+				Commit: il(c1), Blocks: car, Since: ptr("3l3qo2vutsw2a"), PrevData: ptr(il(c2)),
+				Ops:   []*comatproto.SyncSubscribeRepos_RepoOp{{Action: "delete", Path: "app.bsky.feed.post/3l3qo2vutsw2e", Prev: ptr(il(c4))}},
+				Blobs: []lexutil.LexLink{},
+			}
+			for _, b := range blobs {
+				ic.Blobs = append(ic.Blobs, il(b))
+			}
+			return ic
+		}
+		ac := &acomatproto.SyncSubscribeRepos_Commit{
+			Repo: "did:plc:abc", Rev: "3l3qo2vutsw2b", Seq: 1235, Time: "2026-12-15T00:00:00.000Z",
+			Commit: al(c1), Blocks: car, Since: gt.Some("3l3qo2vutsw2a"), PrevData: gt.Some(al(c2)),
+			Ops:   []acomatproto.SyncSubscribeRepos_RepoOp{{Action: "delete", Path: "app.bsky.feed.post/3l3qo2vutsw2e", Prev: gt.Some(al(c4))}},
+			Blobs: []lextypes.LexCIDLink{al(blob)},
+		}
+		out = append(out, eventPair{name: "commit-legacy-blobs",
+			indigo:   &events.XRPCStreamEvent{RepoCommit: mk(v0, blob, pb)},
+			atmos:    &firehose.Event{RepoCommit: ac},
+			replayAs: &events.XRPCStreamEvent{RepoCommit: mk(blob)}})
+	}
 
 	out = append(out,
 		eventPair{name: "sync",
@@ -150,7 +194,10 @@ func decodeIndigo(t *testing.T, frame []byte) *events.XRPCStreamEvent {
 func TestFirehoseFrameParity(t *testing.T) {
 	for _, p := range eventPairs() {
 		t.Run(p.name, func(t *testing.T) {
-			want := indigoFrame(t, p.indigo)
+			want := indigoFrame(t, p.want())
+			if p.replayAs != nil && bytes.Equal(want, indigoFrame(t, p.indigo)) {
+				t.Fatal("replayAs matches indigo; drop the excuse")
+			}
 			got, err := p.atmos.AppendFrame(nil)
 			if err != nil {
 				t.Fatal(err)
@@ -254,10 +301,11 @@ func TestFirehoseStoredBytesParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("old code cannot read new %s row: %v", typ, err)
 			}
-			if again := indigoStored(t, back); !bytes.Equal(again, old) {
-				t.Fatalf("old code reads a different event\n old=%x\n via new=%x", old, again)
+			wantStored := indigoStored(t, p.want())
+			if again := indigoStored(t, back); !bytes.Equal(again, wantStored) {
+				t.Fatalf("old code reads a different event\n old=%x\n via new=%x", wantStored, again)
 			}
-			if !p.blocksDiffer && !bytes.Equal(data, old) {
+			if !p.blocksDiffer && !bytes.Equal(data, wantStored) {
 				t.Fatalf("stored bytes differ\n old=%x\n new=%x", old, data)
 			}
 
@@ -271,7 +319,7 @@ func TestFirehoseStoredBytesParity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := indigoFrame(t, p.indigo)
+			want := indigoFrame(t, p.want())
 			if p.blocksDiffer {
 				frame = indigoFrame(t, decodeIndigo(t, frame))
 			}
@@ -689,4 +737,13 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 			}
 		})
 	})
+}
+
+// mustMH is the sha2-256 multihash of b.
+func mustMH(b []byte) multihash.Multihash {
+	h, err := multihash.Sum(b, multihash.SHA2_256, -1)
+	if err != nil {
+		panic(err)
+	}
+	return h
 }

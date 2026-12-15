@@ -14,13 +14,16 @@ import (
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/bluesky-social/indigo/events/schedulers/sequential"
+	lexutil "github.com/bluesky-social/indigo/lex/util"
 	"github.com/gorilla/websocket"
+	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
 	acrypto "github.com/jcalabro/atmos/crypto"
 	aidentity "github.com/jcalabro/atmos/identity"
 	"github.com/jcalabro/atmos/streaming"
 	async "github.com/jcalabro/atmos/sync"
 	"github.com/jcalabro/gt"
+	"github.com/multiformats/go-multihash"
 
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
@@ -186,22 +189,25 @@ func TestFirehoseStoredRowsCompat(t *testing.T) {
 		t.Fatalf("found %d commit rows, want 5", commits)
 	}
 
-	// Rows as the old code stored them replay as indigo's frames.
-	legacy := make([]*events.XRPCStreamEvent, 0, len(rows))
-	for _, row := range rows {
-		old, _ := oldDeserializeEvent(row.Type, row.Data)
-		legacy = append(legacy, old)
-	}
+	// Rows the old code wrote replay as indigo's frames. Re-encode each event
+	// with the old (cbor-gen) encoder and store those bytes in a fresh
+	// event table, so the replay below decodes old-encoder output.
+	s2 := newSubscribeTestServer(t)
 	byFrame := map[int64][]byte{}
-	for _, e := range legacy {
-		var buf bytes.Buffer
-		if err := e.Serialize(&buf); err != nil {
+	for _, row := range rows {
+		old, err := oldDeserializeEvent(row.Type, row.Data)
+		if err != nil {
 			t.Fatal(err)
 		}
-		byFrame[e.Sequence()] = buf.Bytes()
+		insertOldRow(t, s2, row.Type, row.Did, old)
+		var buf bytes.Buffer
+		if err := old.Serialize(&buf); err != nil {
+			t.Fatal(err)
+		}
+		byFrame[old.Sequence()] = buf.Bytes()
 	}
 	n := 0
-	if err := s.evtpersister.Playback(ctx, 0, func(e *firehose.Event) error {
+	if err := s2.evtpersister.Playback(ctx, 0, func(e *firehose.Event) error {
 		frame, err := e.AppendFrame(nil)
 		if err != nil {
 			return err
@@ -216,6 +222,109 @@ func TestFirehoseStoredRowsCompat(t *testing.T) {
 	}
 	if n != len(rows) {
 		t.Fatalf("replayed %d of %d rows", n, len(rows))
+	}
+}
+
+// insertOldRow stores evt in event_records exactly as the pre-Step-6
+// persister did: the cbor-gen body, at the event's own seq. It advances the
+// persister's seq past it so later events follow.
+func insertOldRow(t *testing.T, s *Server, typ, did string, evt *events.XRPCStreamEvent) {
+	t.Helper()
+	p := s.evtpersister
+	p.Lk.Lock()
+	defer p.Lk.Unlock()
+	rec := &models.EventRecord{Seq: evt.Sequence(), CreatedAt: time.Now(), Did: did, Type: typ, Data: oldSerializeEvent(t, evt)}
+	if err := s.db.Client().Create(rec).Error; err != nil {
+		t.Fatal(err)
+	}
+	if rec.Seq > p.Seq {
+		p.Seq = rec.Seq
+	}
+}
+
+// A #commit row the old code stored with blob links atmos cannot represent
+// (a legacy CIDv0 ref and a CIDv1 dag-pb ref) replays without them, and the
+// subscriber keeps receiving everything after it: replay is not aborted and
+// the connection is not dropped. Indigo replayed these rows; the only
+// difference is the missing deprecated blobs entries.
+func TestFirehoseReplaysLegacyBlobLinks(t *testing.T) {
+	s := newSubscribeTestServer(t)
+	acct := s.createTestAccount(t, "alice.pds.test")
+	s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+	firehoseWrites(t, s, acct.Did) // a real commit to borrow
+	var rows []models.EventRecord
+	if err := s.db.Client().Where("type = ?", "commit").Order("seq desc").Limit(1).Find(&rows).Error; err != nil || len(rows) != 1 {
+		t.Fatalf("find commit row: %v", err)
+	}
+	legacy, err := oldDeserializeEvent("commit", rows[0].Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := multihash.Sum([]byte("legacy blob"), multihash.SHA2_256, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum([]byte("kept blob"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.RepoCommit.Blobs = []lexutil.LexLink{
+		lexutil.LexLink(cid.NewCidV0(h)), lexutil.LexLink(raw), lexutil.LexLink(cid.NewCidV1(cid.DagProtobuf, h)),
+	}
+
+	_, before := seedEvents(t, s, 2)
+	legacy.RepoCommit.Seq = before + 1
+	insertOldRow(t, s, "commit", acct.Did, legacy)
+	_, after := seedEvents(t, s, 2)
+	if after != before+3 {
+		t.Fatalf("seq after legacy row = %d, want %d", after, before+3)
+	}
+
+	cursor := before - 2 // replay the two events before the legacy row too
+	conn := dialSubscribeRepos(t, startSubscribeReposServer(t, s), &cursor)
+	defer conn.Close()
+	for seq := before - 1; seq <= after; seq++ {
+		f := readWSFrame(t, conn)
+		if f.header.Op != events.EvtKindMessage {
+			t.Fatalf("seq %d: got op %d (error frame), want a message", seq, f.header.Op)
+		}
+		if seq != before+1 {
+			if f.header.MsgType != "#account" {
+				t.Fatalf("seq %d: got %q, want #account", seq, f.header.MsgType)
+			}
+			continue
+		}
+		if f.header.MsgType != "#commit" {
+			t.Fatalf("legacy row: got %q, want #commit", f.header.MsgType)
+		}
+		var got atproto.SyncSubscribeRepos_Commit
+		if err := got.UnmarshalCBOR(bytes.NewReader(f.body)); err != nil {
+			t.Fatal(err)
+		}
+		if got.Seq != before+1 || len(got.Blobs) != 1 || cid.Cid(got.Blobs[0]) != raw {
+			t.Fatalf("legacy commit replayed seq=%d blobs=%v, want seq %d with only %s", got.Seq, got.Blobs, before+1, raw)
+		}
+		want := *legacy.RepoCommit
+		want.Blobs = []lexutil.LexLink{lexutil.LexLink(raw)}
+		var wb, gb bytes.Buffer
+		if err := want.MarshalCBOR(&wb); err != nil {
+			t.Fatal(err)
+		}
+		if err := got.MarshalCBOR(&gb); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(wb.Bytes(), gb.Bytes()) {
+			t.Fatal("legacy commit changed beyond its unrepresentable blobs")
+		}
+		if _, err := atp.VerifyCommitMessage(context.Background(), &got); err != nil {
+			t.Fatalf("legacy commit no longer verifies: %v", err)
+		}
+	}
+	// Still connected and live.
+	emitAccountEvent(s)
+	if f := readWSFrame(t, conn); f.header.MsgType != "#account" {
+		t.Fatalf("after replay: got %q, want a live #account", f.header.MsgType)
 	}
 }
 

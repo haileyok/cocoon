@@ -8,7 +8,9 @@
 package firehose
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
 
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/atmos/cbor"
@@ -196,7 +198,20 @@ func UnmarshalStored(typ string, data []byte) (*Event, error) {
 	case TypeCommit:
 		evt := &comatproto.SyncSubscribeRepos_Commit{}
 		if err := evt.UnmarshalCBOR(data); err != nil {
-			return nil, err
+			// Older cocoon wrote blob refs atmos cannot represent (a CIDv0,
+			// or a CIDv1 with another codec) into the deprecated `blobs`
+			// list. Replay such a row without those entries, as the write
+			// path now omits them; every other field stays strict.
+			cleaned, dropped, serr := dropUnrepresentableBlobs(data)
+			if serr != nil || dropped == 0 {
+				return nil, err
+			}
+			evt = &comatproto.SyncSubscribeRepos_Commit{}
+			if err2 := evt.UnmarshalCBOR(cleaned); err2 != nil {
+				return nil, err
+			}
+			slog.Warn("replaying stored #commit without blob links atmos cannot represent",
+				"repo", evt.Repo, "rev", evt.Rev, "seq", evt.Seq, "dropped", dropped)
 		}
 		return &Event{RepoCommit: evt}, nil
 	case TypeSync:
@@ -220,4 +235,61 @@ func UnmarshalStored(typ string, data []byte) (*Event, error) {
 	default:
 		return nil, fmt.Errorf("unknown event type: %s", typ)
 	}
+}
+
+// dropUnrepresentableBlobs rewrites a stored #commit body, removing from its
+// top-level `blobs` array every CID link atmos cannot parse. It returns the
+// rewritten body and how many links it removed. It changes nothing else; a
+// malformed body is an error.
+func dropUnrepresentableBlobs(data []byte) ([]byte, int, error) {
+	n, pos, err := cbor.ReadMapHeader(data, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	for range n {
+		ks, ke, p, err := cbor.ReadTextKey(data, pos)
+		if err != nil {
+			return nil, 0, err
+		}
+		pos = p
+		if string(data[ks:ke]) != "blobs" {
+			// Blob links are the only tolerated field; anything else
+			// atmos cannot skip still fails the row.
+			if pos, err = cbor.SkipValue(data, pos); err != nil {
+				return nil, 0, err
+			}
+			continue
+		}
+		arrStart := pos
+		count, p, err := cbor.ReadArrayHeader(data, pos)
+		if err != nil {
+			return nil, 0, err
+		}
+		pos = p
+		var kept [][]byte
+		dropped := 0
+		for range count {
+			if len(data)-pos < 2 || data[pos] != 0xd8 || data[pos+1] != 0x2a {
+				return nil, 0, fmt.Errorf("blobs entry is not a CID link")
+			}
+			raw, end, err := cbor.ReadBytesNoCopy(data, pos+2)
+			if err != nil {
+				return nil, 0, err
+			}
+			if len(raw) == 0 || raw[0] != 0 {
+				return nil, 0, fmt.Errorf("blobs entry has no CID multibase prefix")
+			}
+			if _, err := cbor.ParseCIDBytes(raw[1:]); err == nil {
+				kept = append(kept, data[pos:end])
+			} else {
+				dropped++
+			}
+			pos = end
+		}
+		out := append([]byte(nil), data[:arrStart]...)
+		out = cbor.AppendArrayHeader(out, uint64(len(kept)))
+		out = append(out, bytes.Join(kept, nil)...)
+		return append(out, data[pos:]...), dropped, nil
+	}
+	return data, 0, nil
 }
