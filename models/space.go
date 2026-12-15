@@ -38,9 +38,11 @@ type MemberspaceMember struct {
 // SpaceRecord is a record in this account's repo for a space. Uri is globally
 // unique since it names the author.
 type SpaceRecord struct {
-	Uri        string `gorm:"primaryKey"`
-	Did        string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:1;index:idx_space_record_rev,priority:1"`
-	Space      string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:2;index:idx_space_record_rev,priority:2"`
+	// idx_space_record_uri serves listRecords, which pages a member's
+	// records in a space by uri: without it every page sorted all of them.
+	Uri        string `gorm:"primaryKey;index:idx_space_record_uri,priority:3"`
+	Did        string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:1;index:idx_space_record_rev,priority:1;index:idx_space_record_uri,priority:1"`
+	Space      string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:2;index:idx_space_record_rev,priority:2;index:idx_space_record_uri,priority:2"`
 	Collection string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:3"`
 	Rkey       string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:4"`
 	Cid        string `gorm:"not null"`
