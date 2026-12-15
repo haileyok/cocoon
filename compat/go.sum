@@ -311,8 +311,8 @@ github.com/jackpal/go-nat-pmp v1.0.2 h1:KzKSgb7qkJvOUTqYl9/Hg/me3pWgBmERKrTGD7Bd
 github.com/jackpal/go-nat-pmp v1.0.2/go.mod h1:QPH045xvCAeXUZOxsnwmrtiCoxIr9eob+4orBN1SBKc=
 github.com/jbenet/goprocess v0.1.4 h1:DRGOFReOMqqDNXwW70QkacFW0YN9QnwLV0Vqk+3oU0o=
 github.com/jbenet/goprocess v0.1.4/go.mod h1:5yspPrukOVuOLORacaBi858NqyClJPQxYZlqdZVfqY4=
-github.com/jcalabro/atmos v0.9.2 h1:mXA3Sg/vhliqO1xpHN91hbZdDRJ+uL9XJvCk8Hj0a5I=
-github.com/jcalabro/atmos v0.9.2/go.mod h1:CpNJyEBPTxWYhYH2ytb6G+50QdXtc/FLTAX1eRrUB5s=
+github.com/jcalabro/atmos v0.9.3 h1:s17wUjszjgvTn8rBN9sWL0WTS3j0wQI+DkmV1yEDpvE=
+github.com/jcalabro/atmos v0.9.3/go.mod h1:CpNJyEBPTxWYhYH2ytb6G+50QdXtc/FLTAX1eRrUB5s=
 github.com/jcalabro/gt v0.0.12 h1:9BPGSkFWihlA/iHRdQdiwDTuQoIK5X77SMgpKTfY8VA=
 github.com/jcalabro/gt v0.0.12/go.mod h1:iBnF7jE8LG8mW0zjXVYTuXoT+L9UfwP7RNgMrmuuOTs=
 github.com/jinzhu/inflection v1.0.0 h1:K317FqzuhWc8YvSVlFMCCUb36O/S9MCKRDI7QkRKD/E=

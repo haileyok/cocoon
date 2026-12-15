@@ -34,7 +34,7 @@ require (
 	github.com/ipfs/go-ipld-format v0.6.3
 	github.com/ipld/go-car v0.6.3
 	github.com/jackc/pgx/v5 v5.9.2
-	github.com/jcalabro/atmos v0.9.2
+	github.com/jcalabro/atmos v0.9.3
 	github.com/jcalabro/gt v0.0.12
 	github.com/joho/godotenv v1.5.1
 	github.com/labstack/echo-contrib v0.50.1
