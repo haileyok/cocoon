@@ -50,7 +50,8 @@ jobs:
         # go-ipfs/ipld/cbor-gen stack; the differential tests that need them
         # live in the compat module.
         run: |
-          if go list -deps ./... | grep -E 'indigo|ipfs|ipld|cbor-gen|go-cid|multiformats/go-multihash'; then
+          deps=$(go list -deps ./...)
+          if printf '%s\n' "$deps" | grep -E 'indigo|ipfs|ipld|cbor-gen|go-cid|multiformats/go-multihash|polydawn/refmt|whyrusleeping/'; then
             echo "forbidden dependency linked into the cocoon module" >&2
             exit 1
           fi
