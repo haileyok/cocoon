@@ -577,7 +577,7 @@ func TestRemovedBlocks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		removed, err := repocore.RemovedBlocks(rbs, tree, prev, data, prevCommit, newCommit, ops)
+		removed, err := repocore.RemovedBlocks(rbs, tree, nil, prev, data, prevCommit, newCommit, ops)
 		if err != nil {
 			t.Fatal(err)
 		}

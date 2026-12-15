@@ -50,9 +50,13 @@ func CommitTree(store mst.BlockStore, tree *mst.Tree, did, rev string, key crypt
 //     and then deleted in the same batch.
 //
 // bs is the store the commit was written through, tree its tree after the
-// ops. The new commit block is always kept. This mirrors the reference PDS
+// ops. refs, when not nil, must count the leaves of that tree (the caller
+// keeps it current with LeafRefs.Apply); it answers "is this CID still a
+// record of the repo" without walking the tree. With refs nil the whole
+// tree is walked on the first CID the touched keys do not account for.
+// The new commit block is always kept. This mirrors the reference PDS
 // DataDiff removedCids, including its cancel-out for same-batch churn.
-func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree, prevData, newData, prevCommit, newCommit cbor.CID, ops []*Op) ([]cbor.CID, error) {
+func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree, refs LeafRefs, prevData, newData, prevCommit, newCommit cbor.CID, ops []*Op) ([]cbor.CID, error) {
 	diff, err := DiffTrees(bs, prevData, newData, bs.Wrote)
 	if err != nil {
 		return nil, err
@@ -75,6 +79,9 @@ func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree,
 	linked := func(c cbor.CID) (bool, error) {
 		if c == newCommit || diff.NewNodes[c] || near[c] {
 			return true, nil
+		}
+		if refs != nil {
+			return refs[c] > 0, nil
 		}
 		if all == nil {
 			all = map[cbor.CID]bool{}
@@ -123,6 +130,41 @@ func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree,
 		}
 	}
 	return out, nil
+}
+
+// LeafRefs counts, for each record CID, how many keys of a tree hold it.
+// It lets RemovedBlocks decide whether a superseded record block is still
+// linked from elsewhere in the repo without walking the whole tree, which
+// on every write cost time proportional to the repo's size.
+type LeafRefs map[cbor.CID]int32
+
+// BuildLeafRefs counts the leaves of tree.
+func BuildLeafRefs(tree *mst.Tree) (LeafRefs, error) {
+	refs := LeafRefs{}
+	if err := tree.Walk(func(_ string, v cbor.CID) error {
+		refs[v]++
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return refs, nil
+}
+
+// Apply updates refs for ops, in the order ApplyOp produced them against
+// the tree refs counted. Each op's Prev left its key and its Value took it.
+func (refs LeafRefs) Apply(ops []*Op) {
+	for _, op := range ops {
+		if op.Prev != nil {
+			if n := refs[*op.Prev] - 1; n > 0 {
+				refs[*op.Prev] = n
+			} else {
+				delete(refs, *op.Prev)
+			}
+		}
+		if op.Value != nil {
+			refs[*op.Value]++
+		}
+	}
 }
 
 // CommitCAR is the firehose #commit's blocks: the new commit, the record
