@@ -7,10 +7,10 @@ import (
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -115,7 +115,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		}
 	}
 
-	var s3Deletes []cid.Cid
+	var s3Deletes []cidutil.Key
 	if s.s3Config != nil && s.s3Config.BlobstoreEnabled {
 		var stored [][]byte
 		if err := tx.Raw("SELECT DISTINCT cid FROM blobs WHERE did = ? AND storage = 's3'", req.Did).Scan(&stored).Error; err != nil {
@@ -123,7 +123,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 			return helpers.ServerError(e, nil)
 		}
 		for _, raw := range stored {
-			c, err := cid.Cast(raw)
+			c, err := cidutil.CastKey(raw)
 			if err != nil {
 				logger.Warn("skipping invalid S3 blob CID", "err", err)
 				continue

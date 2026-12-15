@@ -9,7 +9,7 @@ import (
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
@@ -481,7 +481,7 @@ func (s *Server) handleSpaceGetRecord(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		c, err := cid.Decode(rec.Cid)
+		c, err := cbor.ParseCIDString(rec.Cid)
 		if err != nil {
 			return nil, err
 		}

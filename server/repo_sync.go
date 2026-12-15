@@ -8,6 +8,7 @@ import (
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/ipfs/go-cid"
 )
 
@@ -18,7 +19,11 @@ func (s *Server) buildSyncCar(ctx context.Context, did string, root cid.Cid) ([]
 	bs := s.getBlockstore(did)
 
 	buf := new(bytes.Buffer)
-	hb, err := carutil.Header(root)
+	rootCID, err := ipfscompat.FromIPFS(root)
+	if err != nil {
+		return nil, err
+	}
+	hb, err := carutil.Header(rootCID)
 	if err != nil {
 		return nil, err
 	}

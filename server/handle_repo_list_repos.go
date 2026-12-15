@@ -2,7 +2,6 @@ package server
 
 import (
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 )
 
@@ -30,7 +29,7 @@ func (s *Server) handleListRepos(e echo.Context) error {
 
 	items := make([]ComAtprotoSyncListReposRepoItem, 0, len(repos))
 	for _, r := range repos {
-		c, err := cid.Cast(r.Root)
+		c, err := repoRootCID(r.Root)
 		if err != nil {
 			return err
 		}

@@ -10,12 +10,12 @@ import (
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	"github.com/labstack/echo/v4"
-	"github.com/multiformats/go-multihash"
 )
 
 const (
@@ -94,12 +94,11 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		logger.Error("error rewinding upload", "error", err)
 		return helpers.ServerError(e, nil)
 	}
-	digest, err := multihash.Encode(hash.Sum(nil), multihash.SHA2_256)
+	c, err := cidutil.FromSHA256(cbor.CodecRaw, hash.Sum(nil))
 	if err != nil {
 		logger.Error("error encoding blob digest", "error", err)
 		return helpers.ServerError(e, nil)
 	}
-	c := cid.NewCidV1(cid.Raw, digest)
 
 	unlock := s.lockRepoWrite(urepo.Repo.Did)
 	defer unlock()
@@ -130,11 +129,11 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 			return helpers.ServerError(e, nil)
 		}
 		// A queued delete of this key would remove the new upload.
-		if s.s3Pending.has(blob.Did, c) {
+		if s.s3Pending.has(blob.Did, cidutil.KeyOf(c)) {
 			e.Response().Header().Set("Retry-After", "1")
 			return e.JSON(http.StatusServiceUnavailable, map[string]string{"error": "BlobPendingDeletion", "message": "This file is being removed from storage. Try again shortly."})
 		}
-		key := s3BlobKey(blob.Did, c)
+		key := s3BlobKey(blob.Did, cidutil.KeyOf(c))
 		// Do not delete on failure: a lost PUT/COMMIT acknowledgment or a
 		// concurrent publisher may leave a successful upload using this key.
 		if _, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key), Body: file}, s3PutObjectOptions); err != nil {

@@ -32,7 +32,7 @@ func TestRepoSwapPreconditions(t *testing.T) {
 			if field == "swapRecord" && endpoint == "applyWrites" {
 				continue
 			}
-			for _, mode := range []string{"omitted", "matching", "other-encoding", "stale", "null", "empty", "malformed", "wrong-type", "missing-matching", "missing-null", "unchanged-stale"} {
+			for _, mode := range []string{"omitted", "matching", "other-encoding", "stale", "null", "empty", "malformed", "wrong-type", "cidv0", "other-codec", "missing-matching", "missing-null", "unchanged-stale"} {
 				if field == "swapCommit" && (mode == "missing-matching" || mode == "missing-null" || mode == "unchanged-stale") {
 					continue
 				}
@@ -107,6 +107,12 @@ func TestRepoSwapPreconditions(t *testing.T) {
 						body[field], wantError = "not-a-cid", "InvalidRequest"
 					case "wrong-type":
 						body[field], wantError = 7, "InvalidRequest"
+					case "cidv0":
+						// Well-formed, but a CID atmos cannot represent:
+						// go-cid parsed it and it matched nothing.
+						body[field], wantError = cid.NewCidV0(matching.Hash()).String(), "InvalidSwap"
+					case "other-codec":
+						body[field], wantError = cid.NewCidV1(cid.DagProtobuf, matching.Hash()).String(), "InvalidSwap"
 					}
 					before := importState(t, s, account.Did)
 					w := httptest.NewRecorder()

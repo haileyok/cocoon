@@ -32,7 +32,7 @@ func norm(v any) any {
 	case atdata.CIDLink:
 		return "link:" + cid.Cid(x).String()
 	case lexdata.CIDLink:
-		return "link:" + cid.Cid(x).String()
+		return "link:" + x.String()
 	case atdata.Bytes:
 		return "bytes:" + hex.EncodeToString(x)
 	case lexdata.Bytes:
@@ -40,7 +40,7 @@ func norm(v any) any {
 	case atdata.Blob:
 		return fmt.Sprintf("blob:%s:%s:%d", cid.Cid(x.Ref), x.MimeType, x.Size)
 	case lexdata.Blob:
-		return fmt.Sprintf("blob:%s:%s:%d", cid.Cid(x.Ref), x.MimeType, x.Size)
+		return fmt.Sprintf("blob:%s:%s:%d", x.Ref.String(), x.MimeType, x.Size)
 	case []any:
 		out := make([]any, len(x))
 		for i, e := range x {
@@ -560,10 +560,10 @@ func TestLexdataMutatedCBOR(t *testing.T) {
 			}
 			var want, got []string
 			for _, b := range atdata.ExtractBlobs(cm) {
-				want = append(want, cid.Cid(b.Ref).String())
+				want = append(want, cid.Cid(b.Ref).String()+"/"+hex.EncodeToString(cid.Cid(b.Ref).Bytes()))
 			}
 			for _, c := range lr {
-				got = append(got, c.String())
+				got = append(got, c.String()+"/"+hex.EncodeToString(c.Bytes()))
 			}
 			if !sameMultiset(want, got) {
 				t.Fatalf("LegacyBlobRefs differs for %x\n old=%v\n new=%v", in, want, got)
@@ -790,17 +790,17 @@ func TestLegacyBlobRefsOldEncodings(t *testing.T) {
 			}
 			var want, got, fixture []string
 			for _, b := range atdata.ExtractBlobs(old) {
-				want = append(want, cid.Cid(b.Ref).String())
+				want = append(want, cid.Cid(b.Ref).String()+"/"+hex.EncodeToString(cid.Cid(b.Ref).Bytes()))
 			}
 			refs, err := lexdata.LegacyBlobRefs(f.raw)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for _, c := range refs {
-				got = append(got, c.String())
+				got = append(got, c.String()+"/"+hex.EncodeToString(c.Bytes()))
 			}
 			for _, c := range f.blobs {
-				fixture = append(fixture, c.String())
+				fixture = append(fixture, c.String()+"/"+hex.EncodeToString(c.Bytes()))
 			}
 			if !sameMultiset(want, got) || !sameMultiset(want, fixture) {
 				t.Fatalf("blobs: old code %v, scan %v, fixture %v", want, got, fixture)
@@ -905,10 +905,10 @@ func TestLegacyBlobRefsRandom(t *testing.T) {
 		}
 		var want, got []string
 		for _, b := range atdata.ExtractBlobs(old) {
-			want = append(want, cid.Cid(b.Ref).String())
+			want = append(want, cid.Cid(b.Ref).String()+"/"+hex.EncodeToString(cid.Cid(b.Ref).Bytes()))
 		}
 		for _, c := range refs {
-			got = append(got, c.String())
+			got = append(got, c.String()+"/"+hex.EncodeToString(c.Bytes()))
 		}
 		if !sameMultiset(want, got) {
 			t.Fatalf("scan differs for %x\n old=%v\n new=%v", in, want, got)

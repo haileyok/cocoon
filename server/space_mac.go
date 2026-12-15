@@ -6,7 +6,7 @@ import (
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
@@ -97,7 +97,7 @@ func setCommitMac(e echo.Context, mac *space.CreateMacParams, c space.Commit) {
 
 // setRecordMac sets the MAC response headers for a record, when a MAC was
 // requested.
-func setRecordMac(e echo.Context, mac *space.CreateMacParams, uri string, c cid.Cid) {
+func setRecordMac(e echo.Context, mac *space.CreateMacParams, uri string, c cbor.CID) {
 	if mac == nil {
 		return
 	}

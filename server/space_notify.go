@@ -15,8 +15,8 @@ import (
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
-	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -561,7 +561,7 @@ func (s *Server) handleSpaceGetRepo(e echo.Context) error {
 	}
 	recs := make([]space.SerializedRecord, 0, len(rows))
 	for _, r := range rows {
-		c, err := cid.Decode(r.Cid)
+		c, err := cbor.ParseCIDString(r.Cid)
 		if err != nil {
 			return writeSpaceResult(e, nil, err)
 		}

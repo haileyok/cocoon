@@ -7,7 +7,7 @@ import (
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	"gorm.io/gorm/clause"
 )
 
@@ -172,7 +172,7 @@ func (st *spaceStore) clearRecords(uri string, keep []string) (*spaceCommit, err
 	}
 	repo := space.NewRepoCommit()
 	for _, r := range kept {
-		c, err := cid.Decode(r.Cid)
+		c, err := cbor.ParseCIDString(r.Cid)
 		if err != nil {
 			return nil, err
 		}
@@ -228,7 +228,7 @@ func (st *spaceStore) importRepo(ref space.Ref, records []space.VerifiedRecord) 
 		// canonical DRISL in the archive would no longer match its cid, nor
 		// the commit data.
 		b, err := lexdata.EncodeCBOR(r.Record)
-		if err != nil || !space.CidForCBOR(b).Equals(r.Cid) {
+		if err != nil || space.CidForCBOR(b) != r.Cid {
 			return errInvalid("InvalidRepoFile", "Invalid STAR: record is not canonical DRISL at %s/%s", r.Collection, r.Rkey)
 		}
 		recURI := ref.RecordURI(st.did, r.Collection, r.Rkey)
@@ -239,7 +239,7 @@ func (st *spaceStore) importRepo(ref space.Ref, records []space.VerifiedRecord) 
 		if err := st.db.Create(&row).Error; err != nil {
 			return err
 		}
-		var blobs []cid.Cid
+		var blobs []cbor.CID
 		for _, blob := range lexdata.ExtractBlobs(r.Record) {
 			blobs = append(blobs, blob.Ref.CID())
 		}

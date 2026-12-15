@@ -7,8 +7,8 @@ import (
 	"math"
 	"reflect"
 
-	"github.com/ipfs/go-cid"
-	"github.com/multiformats/go-multihash"
+	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 var (
@@ -88,7 +88,7 @@ func (p floatPolicy) atom(atom any) (any, error) {
 			return nil, fmt.Errorf("string too long: %d", len(v))
 		}
 		return v, nil
-	case cid.Cid:
+	case cbor.CID:
 		return CIDLink(v), nil
 	case []byte:
 		return Bytes(v), nil
@@ -179,15 +179,12 @@ func parseLink(obj map[string]any) (CIDLink, error) {
 	if !ok {
 		return zero, fmt.Errorf("$link field missing or not a string")
 	}
-	c, err := cid.Parse(v)
+	c, err := cidutil.Parse(v)
 	if err != nil {
+		if cidutil.IsUnsupported(err) {
+			return zero, unsupportedCID(v)
+		}
 		return zero, fmt.Errorf("invalid $link CID: %w", err)
-	}
-	if !c.Defined() {
-		return zero, fmt.Errorf("undefined (null) CID in $link")
-	}
-	if err := supportedCID(c); err != nil {
-		return zero, err
 	}
 	return CIDLink(c), nil
 }
@@ -232,7 +229,7 @@ func (p floatPolicy) blob(obj map[string]any) (Blob, error) {
 			return zero, err
 		}
 		ref = cl
-	case cid.Cid:
+	case cbor.CID:
 		ref = CIDLink(v)
 	default:
 		return zero, fmt.Errorf("blob 'ref' unexpected type")
@@ -246,23 +243,37 @@ func parseLegacyBlob(obj map[string]any) (Blob, error) {
 	if !ok {
 		return zero, fmt.Errorf("blob 'mimeType' missing or not a string")
 	}
-	c, err := cid.Parse(obj["cid"])
+	c, err := parseAnyCID(obj["cid"])
 	if err != nil {
+		if cidutil.IsUnsupported(err) {
+			return zero, unsupportedCID(obj["cid"])
+		}
 		return zero, fmt.Errorf("invalid CID: %w", err)
-	}
-	if err := supportedCID(c); err != nil {
-		return zero, err
 	}
 	return Blob{Size: -1, MimeType: mimeType, Ref: CIDLink(c)}, nil
 }
 
-// supportedCID refuses links DAG-CBOR in atproto cannot carry (and atmos
-// cannot encode): anything but CIDv1, SHA-256, dag-cbor or raw. atdata
-// accepted them and wrote them into records.
-func supportedCID(c cid.Cid) error {
-	p := c.Prefix()
-	if p.Version != 1 || p.MhType != multihash.SHA2_256 || p.MhLength != 32 || (p.Codec != cid.DagCBOR && p.Codec != cid.Raw) {
-		return fmt.Errorf("unsupported CID in record: %s", c)
+// unsupportedCID refuses a well-formed link DAG-CBOR in atproto cannot carry
+// (and atmos cannot encode): anything but CIDv1, SHA-256, dag-cbor or raw.
+// atdata accepted them and wrote them into records.
+func unsupportedCID(v any) error {
+	return fmt.Errorf("unsupported CID in record: %v", v)
+}
+
+// parseAnyCID takes what go-cid's cid.Parse took: a string, raw CID bytes or
+// an already-decoded link.
+func parseAnyCID(v any) (cbor.CID, error) {
+	switch x := v.(type) {
+	case string:
+		return cidutil.Parse(x)
+	case []byte:
+		return cidutil.Cast(x)
+	case cbor.CID:
+		if !x.Defined() {
+			return cbor.CID{}, errUndefinedLink
+		}
+		return x, nil
+	default:
+		return cbor.CID{}, fmt.Errorf("can't parse %+v as Cid", v)
 	}
-	return nil
 }

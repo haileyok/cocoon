@@ -15,6 +15,8 @@ import (
 	"github.com/multiformats/go-multihash"
 
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/ipfscompat"
+	acbor "github.com/jcalabro/atmos/cbor"
 )
 
 type carBlock struct {
@@ -43,7 +45,14 @@ func oldCAR(t *testing.T, roots []cid.Cid, blks []carBlock) []byte {
 
 func newCAR(t *testing.T, roots []cid.Cid, blks []carBlock) []byte {
 	t.Helper()
-	hb, err := carutil.Header(roots...)
+	ar := make([]acbor.CID, len(roots))
+	for i, r := range roots {
+		var err error
+		if ar[i], err = ipfscompat.FromIPFS(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hb, err := carutil.Header(ar...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +139,7 @@ func readNew(in []byte) (readResult, error) {
 	if err != nil {
 		return readResult{}, err
 	}
-	res := readResult{roots: cr.Roots}
+	res := readResult{roots: ipfscompat.ToIPFSAll(cr.Roots)}
 	for {
 		b, err := cr.Next()
 		if errors.Is(err, io.EOF) {

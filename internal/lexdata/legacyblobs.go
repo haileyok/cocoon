@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/ipfs/go-cid"
+	"github.com/haileyok/cocoon/internal/cidutil"
 )
 
 // LegacyBlobRefs finds the blob references in a stored record that the
@@ -19,8 +19,11 @@ import (
 // It reports what indigo atdata.ExtractBlobs reported for the old reader's
 // output: {$type: blob} objects with exactly four fields and a link ref, and
 // legacy {cid, mimeType} objects, but not inside $link or $bytes objects.
-// Input that is not well-formed CBOR is an error.
-func LegacyBlobRefs(b []byte) ([]cid.Cid, error) {
+// Input that is not well-formed CBOR is an error, as is a ref that is not a
+// well-formed CID. A well-formed CID atmos cannot represent (a CIDv0, another
+// codec or hash) comes back as a cidutil.Key like any other, so the record's
+// blobs are counted exactly as the old reader counted them.
+func LegacyBlobRefs(b []byte) ([]cidutil.Key, error) {
 	if len(b) > MaxCBORRecordSize {
 		return nil, fmt.Errorf("exceeded max CBOR record size: %d", len(b))
 	}
@@ -35,7 +38,7 @@ func LegacyBlobRefs(b []byte) ([]cid.Cid, error) {
 		return nil, errors.New("top-level datum was not an object")
 	}
 	// Trailing bytes are ignored: the old go-ipld-cbor reader ignored them.
-	var out []cid.Cid
+	var out []cidutil.Key
 	if err := legacyBlobs(v, &out); err != nil {
 		return nil, err
 	}
@@ -49,7 +52,7 @@ type scalar struct{}
 // rawLink is a tag-42 link, kept as bytes so any CID version parses.
 type rawLink []byte
 
-func legacyBlobs(v any, out *[]cid.Cid) error {
+func legacyBlobs(v any, out *[]cidutil.Key) error {
 	switch x := v.(type) {
 	case []any:
 		for _, e := range x {
@@ -80,7 +83,7 @@ func legacyBlobs(v any, out *[]cid.Cid) error {
 				if !ok || len(ref) != 1 {
 					return errors.New("blob 'ref' is not a link")
 				}
-				c, err := cid.Parse(s)
+				c, err := cidutil.ParseKey(s)
 				if err != nil {
 					return err
 				}
@@ -95,15 +98,15 @@ func legacyBlobs(v any, out *[]cid.Cid) error {
 				if raw, ok := x["cid"]; ok {
 					// The old reader passed this value to cid.Parse, which
 					// takes a string, a link or raw CID bytes.
-					var c cid.Cid
+					var c cidutil.Key
 					var err error
 					switch v := raw.(type) {
 					case string:
-						c, err = cid.Parse(v)
+						c, err = cidutil.ParseKey(v)
 					case rawLink:
 						c, err = castLink(v)
 					case []byte:
-						c, err = cid.Cast(v)
+						c, err = cidutil.CastKey(v)
 					default:
 						err = errors.New("legacy blob 'cid' unexpected type")
 					}
@@ -127,11 +130,11 @@ func legacyBlobs(v any, out *[]cid.Cid) error {
 	return nil
 }
 
-func castLink(b rawLink) (cid.Cid, error) {
+func castLink(b rawLink) (cidutil.Key, error) {
 	if len(b) == 0 || b[0] != 0 {
-		return cid.Undef, errors.New("link without the 0x00 multibase prefix")
+		return cidutil.Key{}, errors.New("link without the 0x00 multibase prefix")
 	}
-	return cid.Cast(b[1:])
+	return cidutil.CastKey(b[1:])
 }
 
 // walker is a permissive CBOR reader over a byte slice: every length is

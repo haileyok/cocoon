@@ -8,7 +8,7 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	"github.com/labstack/echo/v4"
 )
 
@@ -45,7 +45,7 @@ func (s *Server) handleListMissingBlobs(e echo.Context) error {
 	}
 
 	type blobRef struct {
-		cid       cid.Cid
+		cid       cbor.CID
 		recordUri string
 	}
 	var allBlobRefs []blobRef
@@ -54,7 +54,7 @@ func (s *Server) handleListMissingBlobs(e echo.Context) error {
 		blobs := getBlobsFromRecord(rec.Value)
 		recordUri := fmt.Sprintf("at://%s/%s/%s", urepo.Repo.Did, rec.Nsid, rec.Rkey)
 		for _, b := range blobs {
-			allBlobRefs = append(allBlobRefs, blobRef{cid: cid.Cid(b.Ref), recordUri: recordUri})
+			allBlobRefs = append(allBlobRefs, blobRef{cid: b.Ref.CID(), recordUri: recordUri})
 		}
 	}
 	sort.SliceStable(allBlobRefs, func(i, j int) bool {

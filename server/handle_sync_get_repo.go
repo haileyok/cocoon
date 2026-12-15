@@ -8,7 +8,6 @@ import (
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -31,7 +30,7 @@ func (s *Server) handleSyncGetRepo(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	rc, err := cid.Cast(urepo.Root)
+	rc, err := repoRootCID(urepo.Root)
 	if err != nil {
 		return err
 	}

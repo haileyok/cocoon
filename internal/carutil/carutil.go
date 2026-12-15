@@ -1,33 +1,29 @@
-// Package carutil reads and writes CAR v1 files with atmos while the rest of
-// cocoon still uses go-cid and go-block-format.
+// Package carutil reads and writes CAR v1 files with atmos. Blocks come back
+// as go-block-format blocks while cocoon's blockstores still take them.
 package carutil
 
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
+	"errors"
 	"io"
 
+	"github.com/haileyok/cocoon/internal/ipfscompat"
 	blocks "github.com/ipfs/go-block-format"
-	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos/car"
 	"github.com/jcalabro/atmos/cbor"
 )
 
 // Header returns a framed CAR v1 header, varint(len) || DAG-CBOR
-// {roots, version: 1}, encoded by atmos. Roots must be CIDv1 SHA-256
-// dag-cbor or raw.
-func Header(roots ...cid.Cid) ([]byte, error) {
-	ar := make([]cbor.CID, len(roots))
-	for i, r := range roots {
-		c, err := cbor.ParseCIDBytes(r.Bytes())
-		if err != nil {
-			return nil, fmt.Errorf("car root %s: %w", r, err)
+// {roots, version: 1}, encoded by atmos.
+func Header(roots ...cbor.CID) ([]byte, error) {
+	for _, r := range roots {
+		if !r.Defined() {
+			return nil, errors.New("car root is undefined")
 		}
-		ar[i] = c
 	}
 	var buf bytes.Buffer
-	if _, err := car.NewWriter(&buf, ar); err != nil {
+	if _, err := car.NewWriter(&buf, roots); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -54,7 +50,7 @@ func WriteBlock(w io.Writer, cidBytes, data []byte) error {
 // dag-cbor/raw CIDs are accepted.
 type Reader struct {
 	r     *car.Reader
-	Roots []cid.Cid
+	Roots []cbor.CID
 }
 
 func NewReader(r io.Reader) (*Reader, error) {
@@ -62,14 +58,7 @@ func NewReader(r io.Reader) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := cr.Header()
-	roots := make([]cid.Cid, len(h.Roots))
-	for i, c := range h.Roots {
-		if roots[i], err = cid.Cast(c.Bytes()); err != nil {
-			return nil, err
-		}
-	}
-	return &Reader{r: cr, Roots: roots}, nil
+	return &Reader{r: cr, Roots: cr.Header().Roots}, nil
 }
 
 // Next returns the next block, or io.EOF after the last one.
@@ -78,9 +67,5 @@ func (r *Reader) Next() (blocks.Block, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := cid.Cast(b.CID.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	return blocks.NewBlockWithCid(b.Data, c)
+	return blocks.NewBlockWithCid(b.Data, ipfscompat.ToIPFS(b.CID))
 }

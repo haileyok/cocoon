@@ -5,6 +5,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
@@ -30,7 +31,12 @@ func (s *Server) handleSyncGetRecord(e echo.Context) error {
 
 	buf := new(bytes.Buffer)
 
-	hb, err := carutil.Header(root)
+	rootCID, err := ipfscompat.FromIPFS(root)
+	if err != nil {
+		logger.Error("error converting proof root", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+	hb, err := carutil.Header(rootCID)
 	if err != nil {
 		logger.Error("error encoding car header", "error", err)
 		return helpers.ServerError(e, nil)

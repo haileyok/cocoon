@@ -5,21 +5,29 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // Ported from packages/space/tests/repo-commit.test.ts.
 
 var (
-	cidA = cid.MustParse("bafyreidefdycgbfy3oglcb6ism3eqhyp5llsrpzxjsuac2gsy4mtrtx244")
-	cidB = cid.MustParse("bafyreidpw4cbv6gr4ukh33z23pvvrpr3wi4gnpmi4doamlsl3sa4rgri2a")
+	cidA = mustCID("bafyreidefdycgbfy3oglcb6ism3eqhyp5llsrpzxjsuac2gsy4mtrtx244")
+	cidB = mustCID("bafyreidpw4cbv6gr4ukh33z23pvvrpr3wi4gnpmi4doamlsl3sa4rgri2a")
 )
 
 var testCtx = CommitCtx{
 	Space: "at:space/did:example:space/app.bsky.group/test",
 	Repo:  "did:example:alice",
 	Rev:   "3kbcq3p7ad400",
+}
+
+func mustCID(s string) cbor.CID {
+	c, err := cbor.ParseCIDString(s)
+	if err != nil {
+		panic(err)
+	}
+	return c
 }
 
 func newK256(t *testing.T) *atcrypto.K256PrivateKey {
@@ -166,7 +174,7 @@ func TestCommitVectors(t *testing.T) {
 	for i, v := range loadVectors(t).Commits {
 		var recs []RecordRef
 		for _, r := range v.Records {
-			recs = append(recs, RecordRef{r.Collection, r.Rkey, cid.MustParse(r.Cid)})
+			recs = append(recs, RecordRef{r.Collection, r.Rkey, mustCID(r.Cid)})
 		}
 		repo := RepoCommitFromRecords(recs)
 		c := repo.ToCommit(v.Ctx)

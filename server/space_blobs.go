@@ -7,8 +7,8 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 )
 
@@ -18,7 +18,7 @@ import (
 // references it.
 
 // readBlobBytes reads an account's blob from its storage.
-func (s *Server) readBlobBytes(ctx context.Context, did string, c cid.Cid) ([]byte, bool, error) {
+func (s *Server) readBlobBytes(ctx context.Context, did string, c cidutil.Key) ([]byte, bool, error) {
 	var blobs []models.Blob
 	if err := s.db.Raw(ctx, "SELECT * FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&blobs).Error; err != nil {
 		return nil, false, err
@@ -90,7 +90,7 @@ func (st *spaceStore) gcBlobs(cids []string) error {
 		return nil
 	}
 	for _, cs := range cids {
-		c, err := cid.Decode(cs)
+		c, err := cidutil.DecodeKey(cs)
 		if err != nil {
 			continue
 		}
@@ -145,7 +145,7 @@ func (s *Server) handleSpaceGetBlob(e echo.Context) error {
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
-	c, err := cid.Decode(e.QueryParam("cid"))
+	c, err := cidutil.DecodeKey(e.QueryParam("cid"))
 	if err != nil {
 		return writeSpaceResult(e, nil, errInvalid("", "cid must be a valid cid"))
 	}

@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 // Space repos authenticate commits and records with a MAC rather than a
@@ -164,7 +164,7 @@ func CreateCommitMacHeaders(c Commit, p CreateMacParams) map[string]string {
 // by lowercase header name. The header holds the record's uri and cid, e.g.
 //
 //	uri="at://...", cid="bafyrei..."
-func CreateRecordMacHeaders(uri string, c cid.Cid, p CreateMacParams) map[string]string {
+func CreateRecordMacHeaders(uri string, c cbor.CID, p CreateMacParams) map[string]string {
 	header := serializeSFDictionary([]sfDictEntry{
 		{"uri", sfItem{Value: uri}},
 		{"cid", sfItem{Value: c.String()}},
@@ -211,12 +211,18 @@ func VerifyCommitMac(c Commit, p VerifyMacParams) error {
 
 // VerifyRecordMac verifies a response's MAC, and that the Atproto-Space-Record
 // header it covers names uri and c.
-func VerifyRecordMac(uri string, c cid.Cid, p VerifyMacParams) error {
+func VerifyRecordMac(uri string, c cbor.CID, p VerifyMacParams) error {
+	return verifyRecordMac(uri, c.String(), p)
+}
+
+// verifyRecordMac takes the cid in text form, so a CID atmos cannot represent
+// is still checked against the MAC.
+func verifyRecordMac(uri, cidStr string, p VerifyMacParams) error {
 	fields, err := verifyMac(RecordMacProfile, p)
 	if err != nil {
 		return err
 	}
-	if bareItem(fields, "uri") != uri || bareItem(fields, "cid") != c.String() {
+	if bareItem(fields, "uri") != uri || bareItem(fields, "cid") != cidStr {
 		return macErr("record does not match its MAC")
 	}
 	return nil

@@ -5,7 +5,6 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -32,7 +31,7 @@ func (s *Server) handleSyncGetLatestCommit(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	c, err := cid.Cast(urepo.Root)
+	c, err := repoRootCID(urepo.Root)
 	if err != nil {
 		return err
 	}

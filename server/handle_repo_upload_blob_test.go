@@ -18,10 +18,9 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
-	"github.com/multiformats/go-multihash"
 	"gorm.io/gorm"
 )
 
@@ -143,7 +142,7 @@ func TestUploadBlobBoundsAndAtomicity(t *testing.T) {
 					t.Errorf("failed upload retained %d blobs and %d parts", len(blobs), len(parts))
 				}
 			} else {
-				wantCID, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum(payload)
+				wantCID, err := rawCID(payload)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -196,7 +195,7 @@ func TestUploadBlobS3Publication(t *testing.T) {
 				t.Fatal(err)
 			}
 			payload := bytes.Repeat([]byte("s3 payload"), 8193)
-			wantCID, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum(payload)
+			wantCID, err := rawCID(payload)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -225,7 +224,7 @@ func TestUploadBlobS3Publication(t *testing.T) {
 				mu.Lock()
 				defer mu.Unlock()
 				requests++
-				if r.URL.Path != "/uploads/"+s3BlobKey(acct.Did, wantCID) {
+				if r.URL.Path != "/uploads/"+s3BlobKey(acct.Did, cidutil.KeyOf(wantCID)) {
 					t.Errorf("unexpected S3 path: %s", r.URL.Path)
 					w.WriteHeader(400)
 					return

@@ -53,7 +53,7 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 	}
 
 	optype := OpTypeCreate
-	if swapRecord != nil && swapRecord.Defined() {
+	if swapRecord != nil && swapRecord.defined() {
 		optype = OpTypeUpdate
 	}
 
