@@ -429,6 +429,7 @@ func New(args *Args) (*Server, error) {
 	e.Use(browserSecurityHeaders)
 	e.Use(echo_session.Middleware(store))
 	e.Use(echoprometheus.NewMiddleware("cocoon"))
+	e.Use(clientClosedRequest)
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
 		AllowOrigins:     []string{"*"},
 		AllowHeaders:     []string{"*"},
