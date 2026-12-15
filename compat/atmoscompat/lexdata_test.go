@@ -22,7 +22,7 @@ import (
 	acbor "github.com/jcalabro/atmos/cbor"
 	"github.com/multiformats/go-multihash"
 
-	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrecord"
+	"github.com/haileyok/cocoon/compat/atmoscompat/legacyrecord"
 	"github.com/haileyok/cocoon/internal/lexdata"
 )
 

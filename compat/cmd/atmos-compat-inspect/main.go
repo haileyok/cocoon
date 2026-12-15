@@ -1,11 +1,12 @@
 // Command atmos-compat-inspect reports, read-only, which data in a cocoon
 // database the jcalabro/atmos libraries would handle differently from indigo.
-// It is a migration aid and is removed with internal/atmoscompat.
+// It is a migration aid. It lives in the compat module (compat/go.mod), which
+// keeps indigo out of the cocoon binary's dependencies.
 //
 // Run it against a copy of the database, never the live one:
 //
 //	sqlite3 /data/cocoon.db ".backup /tmp/cocoon-copy.db"
-//	go run ./cmd/atmos-compat-inspect -db-type sqlite -db /tmp/cocoon-copy.db
+//	cd compat && go run ./cmd/atmos-compat-inspect -db-type sqlite -db /tmp/cocoon-copy.db
 package main
 
 import (
@@ -17,7 +18,7 @@ import (
 	"os"
 	"sort"
 
-	"github.com/haileyok/cocoon/internal/atmoscompat/inspect"
+	"github.com/haileyok/cocoon/compat/atmoscompat/inspect"
 )
 
 func main() {

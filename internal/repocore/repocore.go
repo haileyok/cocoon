@@ -11,7 +11,7 @@
 //   - the commit pipeline (CommitTree, RemovedBlocks, CommitCAR), record
 //     proofs (ProofBlocks), the GC live set (Reachable) and import checks
 //     (ReadImport), kept apart from the server so the differential tests in
-//     internal/atmoscompat can run them against the pre-atmos code.
+//     compat/atmoscompat can run them against the pre-atmos code.
 package repocore
 
 import (

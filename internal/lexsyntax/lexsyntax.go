@@ -3,7 +3,7 @@
 // before: "uri" and "language", and the "cid" string check, which atmos
 // has no syntax-only form of. It keeps indigo's rules exactly, so that
 // moving off indigo does not change which space policies and space types
-// cocoon accepts. internal/atmoscompat checks it against indigo.
+// cocoon accepts. compat/atmoscompat checks it against indigo.
 package lexsyntax
 
 import (

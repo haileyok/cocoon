@@ -6,8 +6,6 @@ import (
 	"math"
 	"reflect"
 
-	"github.com/haileyok/cocoon/internal/ipfscompat"
-	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos/cbor"
 )
 
@@ -92,7 +90,7 @@ func fromAtmos(v any) (any, error) {
 }
 
 // EncodeCBOR writes a data-model object as DAG-CBOR. It takes what the parse
-// functions return (CIDLink, Bytes, Blob) as well as go-cid values, plain
+// functions return (CIDLink, Bytes, Blob) as well as atmos CIDs, plain
 // []byte and Go ints. Like indigo atdata.MarshalCBOR it does not re-validate
 // the data model.
 func EncodeCBOR(obj map[string]any) ([]byte, error) {
@@ -108,14 +106,6 @@ func toAtmosCID(c cbor.CID) (cbor.CID, error) {
 		return cbor.CID{}, errUndefinedLink
 	}
 	return c, nil
-}
-
-// fromIPFS takes a go-cid value an older caller may still put in a map.
-func fromIPFS(c cid.Cid) (cbor.CID, error) {
-	if !c.Defined() {
-		return cbor.CID{}, errUndefinedLink
-	}
-	return ipfscompat.FromIPFS(c)
 }
 
 func toAtmos(v any) (any, error) {
@@ -136,10 +126,6 @@ func toAtmos(v any) (any, error) {
 		return toAtmosCID(x)
 	case *cbor.CID:
 		return toAtmosCID(*x)
-	case cid.Cid:
-		return fromIPFS(x)
-	case *cid.Cid:
-		return fromIPFS(*x)
 	case CIDLink:
 		return toAtmosCID(cbor.CID(x))
 	case Blob:

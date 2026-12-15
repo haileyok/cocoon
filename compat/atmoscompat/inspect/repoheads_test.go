@@ -20,7 +20,7 @@ import (
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 
-	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrepo"
+	"github.com/haileyok/cocoon/compat/atmoscompat/legacyrepo"
 	"github.com/haileyok/cocoon/models"
 )
 

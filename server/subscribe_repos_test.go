@@ -184,7 +184,43 @@ func readWSFrame(t *testing.T, c *websocket.Conn) wsFrame {
 	if err != nil {
 		t.Fatalf("read message: %v", err)
 	}
+	return splitWSFrame(t, data)
+}
 
+// readWSFrameWhileEmitting reads one frame from a cursorless consumer, emitting
+// account events until it arrives. A cursorless consumer gets no playback, so
+// an event emitted before the handler registers its subscription is never
+// delivered; a single emit after the dial races that registration.
+func readWSFrameWhileEmitting(t *testing.T, s *Server, c *websocket.Conn) wsFrame {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	type result struct {
+		data []byte
+		err  error
+	}
+	read := make(chan result, 1)
+	go func() {
+		_, data, err := c.ReadMessage()
+		read <- result{data, err}
+	}()
+
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		emitAccountEvent(s)
+		select {
+		case r := <-read:
+			if r.err != nil {
+				t.Fatalf("read message: %v", r.err)
+			}
+			return splitWSFrame(t, r.data)
+		case <-tick.C:
+		}
+	}
+}
+
+func splitWSFrame(t *testing.T, data []byte) wsFrame {
+	t.Helper()
 	r := bytes.NewReader(data)
 	var header events.EventHeader
 	if err := header.UnmarshalCBOR(r); err != nil {
@@ -774,9 +810,7 @@ func TestSubscribeReposNoCursorIsSilent(t *testing.T) {
 	c := dialSubscribeRepos(t, url, nil)
 	defer c.Close()
 
-	emitAccountEvent(s)
-
-	f := readWSFrame(t, c)
+	f := readWSFrameWhileEmitting(t, s, c)
 	if f.header.Op == events.EvtKindErrorFrame {
 		t.Fatalf("cursorless consumer was refused: %+v", f.decodeError(t))
 	}

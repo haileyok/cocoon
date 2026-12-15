@@ -16,8 +16,8 @@ import (
 	"strings"
 
 	"github.com/jcalabro/atmos/cbor"
+	b58 "github.com/mr-tron/base58/base58"
 	mbase "github.com/multiformats/go-multibase"
-	mh "github.com/multiformats/go-multihash"
 	"github.com/multiformats/go-varint"
 )
 
@@ -35,7 +35,7 @@ type UnsupportedError struct {
 // base32 lower for CIDv1.
 func (e *UnsupportedError) String() string {
 	if e.Version == 0 {
-		return mh.Multihash(e.Raw).B58String()
+		return b58.Encode(e.Raw)
 	}
 	s, err := mbase.Encode(mbase.Base32, e.Raw)
 	if err != nil {
@@ -60,18 +60,18 @@ func Decode(s string) (cbor.CID, error) {
 		return cbor.CID{}, errors.New("cid too short")
 	}
 	if len(s) == 46 && s[:2] == "Qm" {
-		h, err := mh.FromB58String(s)
+		h, err := mhFromB58String(s)
 		if err != nil {
 			return cbor.CID{}, fmt.Errorf("invalid cid: %w", err)
 		}
-		dec, err := mh.Decode(h)
+		dec, err := mhDecode(h)
 		if err != nil {
 			return cbor.CID{}, fmt.Errorf("invalid cid: %w", err)
 		}
-		if dec.Code != mh.SHA2_256 || dec.Length != 32 {
+		if dec.Code != sha2_256 || dec.Length != 32 {
 			return cbor.CID{}, fmt.Errorf("invalid cid: invalid hash for cidv0 %d-%d", dec.Code, dec.Length)
 		}
-		return cbor.CID{}, &UnsupportedError{Version: 0, Codec: 0x70, HashCode: dec.Code, HashLen: dec.Length, Raw: []byte(h)}
+		return cbor.CID{}, &UnsupportedError{Version: 0, Codec: 0x70, HashCode: dec.Code, HashLen: dec.Length, Raw: h}
 	}
 	if s[0] == 'b' {
 		// The canonical form: skip the multibase round trip.
@@ -103,17 +103,17 @@ func Cast(data []byte) (cbor.CID, error) {
 		}
 	}
 	// CIDv0: a bare sha2-256 multihash.
-	if len(data) > 2 && data[0] == mh.SHA2_256 && data[1] == 32 {
+	if len(data) > 2 && data[0] == sha2_256 && data[1] == 32 {
 		if len(data) < 34 {
 			return cbor.CID{}, errors.New("invalid cid: not enough bytes for cid v0")
 		}
-		if _, err := mh.Cast(data[:34]); err != nil {
+		if _, err := mhDecode(data[:34]); err != nil {
 			return cbor.CID{}, fmt.Errorf("invalid cid: %w", err)
 		}
 		if len(data) != 34 {
 			return cbor.CID{}, errors.New("invalid cid: trailing bytes in data buffer passed to cid Cast")
 		}
-		return cbor.CID{}, &UnsupportedError{Version: 0, Codec: 0x70, HashCode: mh.SHA2_256, HashLen: 32, Raw: append([]byte(nil), data...)}
+		return cbor.CID{}, &UnsupportedError{Version: 0, Codec: 0x70, HashCode: sha2_256, HashLen: 32, Raw: append([]byte(nil), data...)}
 	}
 	vers, n, err := varint.FromUvarint(data)
 	if err != nil {
@@ -126,7 +126,7 @@ func Cast(data []byte) (cbor.CID, error) {
 	if err != nil {
 		return cbor.CID{}, fmt.Errorf("invalid cid: %w", err)
 	}
-	mhn, h, err := mh.MHFromBytes(data[n+cn:])
+	mhn, h, err := mhFromBytes(data[n+cn:])
 	if err != nil {
 		return cbor.CID{}, fmt.Errorf("invalid cid: %w", err)
 	}
@@ -134,7 +134,7 @@ func Cast(data []byte) (cbor.CID, error) {
 		return cbor.CID{}, errors.New("invalid cid: trailing bytes in data buffer passed to cid Cast")
 	}
 	u := &UnsupportedError{Version: 1, Codec: codec, Raw: append([]byte(nil), data...)}
-	if dec, err := mh.Decode(h); err == nil {
+	if dec, err := mhDecode(h); err == nil {
 		u.HashCode, u.HashLen = dec.Code, dec.Length
 	}
 	// Well-formed. atmos takes it only in its exact 36-byte form, which the
@@ -153,6 +153,6 @@ func FromSHA256(codec uint64, sum []byte) (cbor.CID, error) {
 		return cbor.CID{}, fmt.Errorf("unsupported codec 0x%x", codec)
 	}
 	b := make([]byte, 0, 36)
-	b = append(b, 0x01, byte(codec), mh.SHA2_256, 32)
+	b = append(b, 0x01, byte(codec), sha2_256, 32)
 	return cbor.ParseCIDBytes(append(b, sum...))
 }

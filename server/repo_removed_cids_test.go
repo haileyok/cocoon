@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/firehose"
-	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/jcalabro/atmos/cbor"
@@ -65,7 +64,7 @@ func collectTreeStructuralCids(t *testing.T, s *Server, did string, root cid.Cid
 	}
 	out := map[cid.Cid]struct{}{}
 	if err := repocore.WalkNodes(bs, commit.Data, func(c cbor.CID) {
-		out[ipfscompat.ToIPFS(c)] = struct{}{}
+		out[ipfscompatToIPFS(c)] = struct{}{}
 	}, func(string, cbor.CID) {}); err != nil {
 		t.Fatalf("walk mst: %v", err)
 	}
@@ -281,7 +280,7 @@ func TestApplyWritesRemovesSupersededCommitBlocks(t *testing.T) {
 	acct := s.createTestAccount(t, "alice.pds.test")
 	genesisRoot, _ := s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
 
-	if !blockExists(t, s, acct.Did, ipfscompat.ToIPFS(genesisRoot)) {
+	if !blockExists(t, s, acct.Did, ipfscompatToIPFS(genesisRoot)) {
 		t.Fatal("genesis commit block missing before write")
 	}
 
@@ -292,7 +291,7 @@ func TestApplyWritesRemovesSupersededCommitBlocks(t *testing.T) {
 		Record:     rmPostRecord("hello"),
 	})
 
-	if blockExists(t, s, acct.Did, ipfscompat.ToIPFS(genesisRoot)) {
+	if blockExists(t, s, acct.Did, ipfscompatToIPFS(genesisRoot)) {
 		t.Fatal("previous commit block still present after new commit")
 	}
 

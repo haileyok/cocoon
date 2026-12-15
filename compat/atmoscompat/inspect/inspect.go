@@ -1,8 +1,8 @@
 // Package inspect reports, without writing anything, which data in a cocoon
 // database the jcalabro/atmos libraries would treat differently from indigo.
 //
-// It exists for the indigo to atmos migration and is deleted with the rest of
-// internal/atmoscompat once indigo is gone. Every query is a SELECT, run inside
+// It exists for the indigo to atmos migration and lives in the separate
+// compat module so the cocoon binary does not link indigo. Every query is a SELECT, run inside
 // one read-only transaction on a connection opened read-only (see Open).
 package inspect
 
@@ -27,7 +27,7 @@ import (
 	acar "github.com/jcalabro/atmos/car"
 	acbor "github.com/jcalabro/atmos/cbor"
 
-	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrecord"
+	"github.com/haileyok/cocoon/compat/atmoscompat/legacyrecord"
 	"github.com/haileyok/cocoon/internal/lexdata"
 )
 

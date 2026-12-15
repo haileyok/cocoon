@@ -5,7 +5,6 @@ import (
 
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/lexdata"
-	cbg "github.com/whyrusleeping/cbor-gen"
 )
 
 type DidCredentials struct {
@@ -32,7 +31,8 @@ type OperationService struct {
 
 func (po *Operation) MarshalCBOR() ([]byte, error) {
 	if po == nil {
-		return cbg.CborNull, nil
+		// DAG-CBOR null, the bytes cbor-gen's CborNull held.
+		return []byte{0xf6}, nil
 	}
 
 	b, err := json.Marshal(po)

@@ -35,9 +35,30 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+          cache-dependency-path: |
+            go.sum
+            compat/go.sum
 
       - name: Vet
         run: go vet ./...
 
       - name: Test
+        run: go test -race ./...
+
+      - name: Check binary dependencies
+        # The cocoon module's non-test packages must not link indigo or the
+        # go-ipfs/ipld/cbor-gen stack; the differential tests that need them
+        # live in the compat module.
+        run: |
+          if go list -deps ./... | grep -E 'indigo|ipfs|ipld|cbor-gen|go-cid|multiformats/go-multihash'; then
+            echo "forbidden dependency linked into the cocoon module" >&2
+            exit 1
+          fi
+
+      - name: Vet compat module
+        working-directory: compat
+        run: go vet ./...
+
+      - name: Test compat module
+        working-directory: compat
         run: go test -race ./...
