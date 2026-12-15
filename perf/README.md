@@ -1,0 +1,91 @@
+# cocoon perf harness
+
+Runs cocoon locally against synthetic data so it can be profiled (for example
+with microscope) under repeatable load. Nothing here is linked into the
+cocoon binary.
+
+- `run-cocoon.sh`: builds and runs cocoon with sqlite, blobs in the database
+  (no S3), no relays, and `plcstub` as its PLC directory.
+- `plcstub/`: an in-memory, unauthenticated PLC directory. It persists operations to
+  `state/plc-ops.jsonl` so snapshots keep DIDs resolvable.
+- `seed/`: creates accounts, records, blobs and spaces, and writes `state/seed.json`.
+- `loadgen/`: the workloads.
+- `baseline.sh`: runs each workload once from a fresh snapshot restore.
+
+## Quick start
+
+```bash
+cd ~/worktrees/cocoon/perf
+perf/run-cocoon.sh build
+perf/run-cocoon.sh start            # pidfile: /tmp/cocoon-perf/cocoon.pid
+/tmp/cocoon-perf/bin/seed           # ~3 min: 200 accounts (200-1500 records each),
+                                    # repos of 50k and 200k records, 20 spaces
+perf/run-cocoon.sh save base        # snapshot (stops cocoon); ~0.7 GB
+```
+
+Each profiling run starts from the snapshot:
+
+```bash
+perf/run-cocoon.sh restore base && perf/run-cocoon.sh start
+/tmp/cocoon-perf/bin/loadgen -workload writes -duration 90s &   # writes | sync-reads | firehose | spaces | mixed
+sleep 10   # let it warm up
+sudo -n ~/personal/microscope/target/release/microscope record --attach $(cat /tmp/cocoon-perf/cocoon.pid) \
+  --preset dev --off-cpu on --duration 45s -o writes.usprof
+wait       # loadgen prints its summary and writes /tmp/cocoon-perf/results/<workload>-<time>.json
+```
+
+Go's pprof is also served at `http://127.0.0.1:2584/debug/pprof/` (the
+metrics listener), which is handy for a quick cross-check.
+
+## Workloads
+
+All of them use `-duration` (default 90s, so a 45s recording fits) and
+`-concurrency` (request workers, default 32).
+
+| workload | what it does |
+| --- | --- |
+| `writes` | `createRecord` 40%, `applyWrites` of 1-10 creates/updates/deletes 25%, `putRecord` 15%, `deleteRecord` 20%. 10% of writes go to 3 hot repos, so writes to one repo contend (`-hot-frac`). 2% go to the 50k and 200k repos (`-big-frac`). |
+| `sync-reads` | Unauthenticated: `sync.getRecord`, `repo.getRecord`, paged `listRecords`, `getBlocks`, `getLatestCommit`, `describeRepo`, `getBlob`, and `getRepo`, 10% of which are of the 50k and 200k repos. |
+| `firehose` | `-consumers` subscribeRepos clients (default 32). Half replay from cursor 1 (`-replay-frac`). `-writers` goroutines (default 8) create records, optionally capped by `-write-rate`. Reports events/s, live delivery lag (receive time minus the commit's `time`), and how long replayers take to catch up. `-verify` makes consumers verify commits against the stub PLC, as a relay would. |
+| `spaces` | Mirrors pikachu's traffic: `space.listRecords` is about 60% (own repo with a session, other members' repos with a space credential), then `getDelegationToken`, `putRecord`, `authorizeSpaceSync`, `getRecord`, `listRepoOps` and `getLatestCommit`. The last three ask for a MAC, as a syncer does. |
+| `mixed` | 30% writes, 40% sync reads and 30% spaces, with 2 live firehose consumers. |
+
+Each run prints per-operation count, rate, p50/p90/p99/max latency, MB/s and
+errors, plus any firehose stats.
+
+## Settings that matter
+
+- **CPU share:** `CPUS=0-3 perf/run-cocoon.sh start` pins cocoon with
+  taskset. Go then sets GOMAXPROCS to 4. Production pikachu has 32 cores but
+  shares them with other containers.
+- **Disk:** `/tmp` on penguin is tmpfs, so sqlite fsyncs cost nothing. For
+  write profiles closer to production, put the state on NVMe:
+  `PERF_DIR=/data/cocoon-perf perf/run-cocoon.sh ...`, and pass
+  `-seed /data/cocoon-perf/state/seed.json` to loadgen (or export
+  `PERF_DIR`). The pidfiles and logs stay in `/tmp/cocoon-perf` either way.
+- **Logging:** the default `LOG_LEVEL=info` matches production. gorm prints
+  `SLOW SQL >= 200ms` lines into `/tmp/cocoon-perf/cocoon.log`, which is a
+  useful signal in its own right.
+
+## Network isolation
+
+cocoon listens on 127.0.0.1 and talks only to `plcstub`. It has no relays and
+no S3. The space notifications it sends to itself are delivered in process.
+During runs `ss -tnp` shows cocoon and the load generator connected only to
+127.0.0.1.
+
+One exception: cocoon resolves handles with real DNS. `createAccount`
+checks that a new handle doesn't already resolve, and `describeRepo` checks
+the handle on every call. Those `_atproto.<name>.perf.test` TXT lookups go to
+the system resolver and come back NXDOMAIN. They are DNS queries only; no
+connection follows.
+
+## Known noise
+
+- `error validating request ... 'Did' failed on the 'atproto-did' tag` on
+  every `createAccount` without a DID. This is a pre-existing cocoon bug: the
+  request carries on regardless.
+- `error requesting crawls: a crawl request has already been made` each
+  time a firehose consumer connects. It is pre-existing; subscribeRepos
+  triggers a crawl request.
+- A few `context canceled` 500s right when a run ends.
