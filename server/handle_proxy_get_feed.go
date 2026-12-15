@@ -39,7 +39,8 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 	if appViewClient.Client == nil {
 		appViewClient.Client = defaultProxyHTTPClient
 	}
-	feedRecord, err := atproto.RepoGetRecord(e.Request().Context(), &appViewClient, "", feedUri.Collection().String(), feedUri.Authority().String(), feedUri.RecordKey().String())
+	ctx := s.proxyMetricsContext(e.Request().Context(), audience, appViewEndpoint)
+	feedRecord, err := atproto.RepoGetRecord(ctx, &appViewClient, "", feedUri.Collection().String(), feedUri.Authority().String(), feedUri.RecordKey().String())
 	if err != nil {
 		var xrpcErr *xrpc.Error
 		if errors.As(err, &xrpcErr) && xrpcErr.StatusCode >= 400 && xrpcErr.StatusCode < 500 {

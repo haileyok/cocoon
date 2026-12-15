@@ -25,7 +25,6 @@ import (
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/bluesky-social/indigo/xrpc"
 	"github.com/domodwyer/mailyak/v3"
 	cache "github.com/go-pkgz/expirable-cache/v3"
@@ -34,7 +33,9 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/internal/yubicloud"
+	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
@@ -523,7 +524,7 @@ func New(args *Args) (*Server, error) {
 		return nil, err
 	}
 
-	h := util.RobustHTTPClient()
+	h := outbound.NewRobustClient(outbound.ServicePLC, outbound.TrustHosts(plcURL))
 
 	plcClient, err := plc.NewClient(&plc.ClientArgs{
 		H:           h,
@@ -555,7 +556,8 @@ func New(args *Args) (*Server, error) {
 		return nil, err
 	}
 
-	oauthCli := helpers.NewSafeFetchClient()
+	// OAuth client IDs are URLs chosen by the client, so no host is trusted.
+	oauthCli := outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceOAuthClientMetadata)
 
 	var nonceSecret []byte
 	maybeSecret, err := os.ReadFile("nonce.secret")
@@ -969,7 +971,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	go s.oauthTokenCleanupRoutine(ctx)
 
 	go func() {
-		if err := s.requestCrawl(ctx); err != nil {
+		if err := s.requestCrawl(ctx, crawlTriggerStartup); err != nil {
 			logger.Error("error requesting crawls", "err", err)
 		}
 	}()
@@ -1022,7 +1024,16 @@ func (s *Server) Serve(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) requestCrawl(ctx context.Context) error {
+// What caused a requestCrawl round, for cocoon_relay_request_crawl_triggers_total.
+const (
+	crawlTriggerStartup              = "startup"
+	crawlTriggerSubscriberDisconnect = "subscriber_disconnect"
+
+	crawlOutcomeRequested = "requested"
+	crawlOutcomeThrottled = "throttled"
+)
+
+func (s *Server) requestCrawl(ctx context.Context, trigger string) error {
 	logger := s.logger.With("component", "request-crawl")
 	s.requestCrawlMu.Lock()
 	defer s.requestCrawlMu.Unlock()
@@ -1030,16 +1041,22 @@ func (s *Server) requestCrawl(ctx context.Context) error {
 	logger.Info("requesting crawl with configured relays")
 
 	if time.Since(s.lastRequestCrawl) <= 1*time.Minute {
+		metrics.RelayRequestCrawlTriggers.WithLabelValues(trigger, crawlOutcomeThrottled).Inc()
 		return fmt.Errorf("a crawl request has already been made within the last minute")
 	}
+	metrics.RelayRequestCrawlTriggers.WithLabelValues(trigger, crawlOutcomeRequested).Inc()
 
 	for _, relay := range s.config.Relays {
 		logger := logger.With("relay", relay)
 		logger.Info("requesting crawl from relay")
-		cli := xrpc.Client{Host: relay}
-		if err := atproto.SyncRequestCrawl(ctx, &cli, &atproto.SyncRequestCrawl_Input{
+		// A fresh client per relay, as xrpc.Client builds when Client is
+		// nil, but counting every retry attempt.
+		cli := xrpc.Client{Host: relay, Client: outbound.NewRobustClient(outbound.ServiceRelay, outbound.TrustHosts(s.config.Relays...))}
+		err := atproto.SyncRequestCrawl(ctx, &cli, &atproto.SyncRequestCrawl_Input{
 			Hostname: s.config.Hostname,
-		}); err != nil {
+		})
+		metrics.RelayRequestCrawls.WithLabelValues(outbound.HostLabel(relay), requestCrawlResult(err)).Inc()
+		if err != nil {
 			logger.Error("error requesting crawl", "err", err)
 		} else {
 			logger.Info("crawl requested successfully")
@@ -1049,6 +1066,26 @@ func (s *Server) requestCrawl(ctx context.Context) error {
 	s.lastRequestCrawl = time.Now()
 
 	return nil
+}
+
+// requestCrawlResult is the result label for one relay's requestCrawl, after
+// retries: success, a status class (or 429), retries_exhausted, or the
+// outbound error kind of the last attempt.
+func requestCrawlResult(err error) string {
+	if err == nil {
+		return "success"
+	}
+	var xrpcErr *xrpc.Error
+	if errors.As(err, &xrpcErr) && xrpcErr.StatusCode != 0 {
+		return outbound.StatusResult(xrpcErr.StatusCode)
+	}
+	kind := outbound.ErrorResult(err)
+	if kind == outbound.ResultOther && strings.Contains(err.Error(), "giving up after") {
+		// retryablehttp discards the last response once it has retried a
+		// 5xx to exhaustion, leaving only this message.
+		return "retries_exhausted"
+	}
+	return kind
 }
 
 // Keep the snapshot seekable for S3 retries. A slow backup can span multiple

@@ -424,7 +424,7 @@ forward:
 		}
 		retryCtx, retryCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer retryCancel()
-		if err := s.requestCrawl(retryCtx); err != nil {
+		if err := s.requestCrawl(retryCtx, crawlTriggerSubscriberDisconnect); err != nil {
 			logger.Error("error requesting crawls", "err", err)
 		}
 	}()

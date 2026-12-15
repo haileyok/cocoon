@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/gttp"
+	"github.com/haileyok/cocoon/internal/outbound"
 )
 
 const (
@@ -120,7 +121,39 @@ func newProxyHTTPClient(opts ...gttp.Option) *http.Client {
 		}
 		return nil
 	}
+	// Each redirect hop is a separate RoundTrip and so a separate sample.
+	client.Transport = outbound.NewTransport(client.Transport, outbound.ServiceAppViewProxy)
 	return client
+}
+
+// proxyMetricLabels picks the outbound metric labels for a proxied request to
+// svc ("did#service_id"). The service ID gives the service label. Its
+// endpoint host may only be used as the host label when the DID is the one
+// configured as the fallback proxy: otherwise the DID came from the client's
+// atproto-proxy header, and anyone can publish a DID document naming any
+// host.
+func proxyMetricLabels(fallbackProxy, svc string) (service string, trustHost bool) {
+	did, id, _ := strings.Cut(svc, "#")
+	switch id {
+	case "bsky_appview":
+		service = outbound.ServiceAppViewProxy
+	case "bsky_chat":
+		service = outbound.ServiceChatProxy
+	default:
+		service = outbound.ServiceOtherProxy
+	}
+	fallbackDid, _, _ := strings.Cut(fallbackProxy, "#")
+	return service, fallbackDid != "" && did == fallbackDid
+}
+
+// proxyMetricsContext labels the outbound requests made with ctx to svc's
+// endpoint.
+func (s *Server) proxyMetricsContext(ctx context.Context, svc, endpoint string) context.Context {
+	service, trustHost := proxyMetricLabels(s.config.FallbackProxy, svc)
+	if !trustHost {
+		return outbound.WithLabels(ctx, service)
+	}
+	return outbound.WithLabels(ctx, service, endpoint)
 }
 
 func newProxyDialer() *net.Dialer {
