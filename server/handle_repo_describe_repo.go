@@ -42,15 +42,9 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	dochandle := ""
-	for _, aka := range diddoc.AlsoKnownAs {
-		if strings.HasPrefix(aka, "at://") {
-			dochandle = strings.TrimPrefix(aka, "at://")
-			break
-		}
-	}
+	dochandle := didDocHandle(diddoc)
 
-	if repo.Handle != dochandle {
+	if !strings.EqualFold(repo.Handle, dochandle) {
 		handleIsCorrect = false
 	}
 

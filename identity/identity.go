@@ -190,6 +190,17 @@ func DidToDocUrl(plcURL, did string) (string, error) {
 	}
 }
 
+// FetchStatusError reports a non-200 HTTP response when fetching a DID document.
+type FetchStatusError struct {
+	StatusCode int
+	Did        string
+	URL        string
+}
+
+func (e *FetchStatusError) Error() string {
+	return fmt.Sprintf("unable to find did doc at url. did: %s. url: %s", e.Did, e.URL)
+}
+
 func FetchDidDoc(ctx context.Context, cli *http.Client, plcURL, did string) (*DidDoc, error) {
 	if cli == nil {
 		cli = util.RobustHTTPClient()
@@ -213,7 +224,7 @@ func FetchDidDoc(ctx context.Context, cli *http.Client, plcURL, did string) (*Di
 
 	if resp.StatusCode != 200 {
 		io.Copy(io.Discard, resp.Body)
-		return nil, fmt.Errorf("unable to find did doc at url. did: %s. url: %s", did, ustr)
+		return nil, &FetchStatusError{StatusCode: resp.StatusCode, Did: did, URL: ustr}
 	}
 
 	body, err := io.ReadAll(resp.Body)

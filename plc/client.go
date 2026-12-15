@@ -240,8 +240,51 @@ func (c *Client) GetLastOp(ctx context.Context, did string) (*identity.DidLogEnt
 		return nil, "", fmt.Errorf("no operations in plc log")
 	}
 
-	latest := log[len(log)-1]
-	return &latest.Operation, latest.Cid, nil
+	for i := len(log) - 1; i >= 0; i-- {
+		if log[i].Nullified {
+			continue
+		}
+		op := normalizeDidLogEntry(log[i].Operation)
+		return &op, log[i].Cid, nil
+	}
+	return nil, "", fmt.Errorf("no active operations in plc log")
+}
+
+// normalizeDidLogEntry converts deprecated legacy "create" genesis operations
+// into the current plc_operation field layout so update callers see a uniform
+// structure.
+func normalizeDidLogEntry(op identity.DidLogEntry) identity.DidLogEntry {
+	if op.Type != "create" {
+		return op
+	}
+	endpoint := op.Service
+	if endpoint != "" && !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
+		endpoint = "https://" + endpoint
+	}
+	handle := op.Handle
+	if handle != "" && !strings.HasPrefix(handle, "at://") {
+		handle = "at://" + handle
+	}
+	var aka []string
+	if handle != "" {
+		aka = []string{handle}
+	}
+	return identity.DidLogEntry{
+		Sig:  op.Sig,
+		Prev: op.Prev,
+		Type: "plc_operation",
+		VerificationMethods: map[string]string{
+			"atproto": op.SigningKey,
+		},
+		RotationKeys: []string{op.RecoveryKey, op.SigningKey},
+		AlsoKnownAs:  aka,
+		Services: map[string]identity.OperationService{
+			"atproto_pds": {
+				Type:     "AtprotoPersonalDataServer",
+				Endpoint: endpoint,
+			},
+		},
+	}
 }
 
 // StatusError is a PLC response with an unexpected status code.

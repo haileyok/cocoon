@@ -84,6 +84,15 @@ func NewPassport(h *http.Client, bc BackingCache, opts ...PassportOption) *Passp
 	return p
 }
 
+// FetchDocLive fetches a DID document directly without reading or writing the cache.
+func (p *Passport) FetchDocLive(ctx context.Context, did string) (*DidDoc, error) {
+	h := p.h
+	if strings.HasPrefix(did, "did:plc:") {
+		h = p.plcHTTP
+	}
+	return FetchDidDoc(ctx, h, p.plcURL, did)
+}
+
 func (p *Passport) FetchDoc(ctx context.Context, did string) (*DidDoc, error) {
 	skipCache, _ := ctx.Value("skip-cache").(bool)
 
@@ -97,11 +106,7 @@ func (p *Passport) FetchDoc(ctx context.Context, did string) (*DidDoc, error) {
 		}
 	}
 
-	h := p.h
-	if strings.HasPrefix(did, "did:plc:") {
-		h = p.plcHTTP
-	}
-	doc, err := FetchDidDoc(ctx, h, p.plcURL, did)
+	doc, err := p.FetchDocLive(ctx, did)
 	if err != nil {
 		return nil, err
 	}

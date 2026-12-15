@@ -106,7 +106,9 @@ type Server struct {
 	yubiCloud *yubicloud.Client
 
 	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
-	relayStreams   relayStreams
+	// handleUpdateLocks: DID -> *sync.Mutex; one handle update per account.
+	handleUpdateLocks sync.Map
+	relayStreams      relayStreams
 
 	// spaceJobs tracks notification fan-out and post-commit S3 cleanup.
 	spaceJobs spaceJobs
