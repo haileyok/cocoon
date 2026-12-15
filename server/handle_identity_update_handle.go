@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/gttp"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	atproto_identity "github.com/bluesky-social/indigo/atproto/identity"
@@ -165,24 +164,6 @@ func validAtprotoDidDoc(doc *identity.DidDoc, did, wantHandle string) bool {
 	return false
 }
 
-// hasTimeoutError reports whether err wraps a timeout net.Error, unwrapping
-// *url.Error first so its own non-recursive Timeout() method does not shadow a
-// timeout buried inside a multi-error wrapper like gttp's.
-func hasTimeoutError(err error) bool {
-	for err != nil {
-		var urlErr *url.Error
-		if !errors.As(err, &urlErr) {
-			break
-		}
-		if urlErr.Timeout() {
-			return true
-		}
-		err = urlErr.Err
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
-}
-
 // isDidDocMisconfiguredError distinguishes permanent DID-document problems
 // (4xx responses other than 408/429, malformed JSON, SSRF/redirect/size policy
 // rejections) from transient network, DNS, timeout, or upstream 5xx/rate-limit
@@ -199,27 +180,7 @@ func isDidDocMisconfiguredError(err error) bool {
 	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
 		return true
 	}
-	if errors.Is(err, gttp.ErrBlockedByIPPolicy) {
-		// gttp wraps all DNS lookup errors in ErrBlockedByIPPolicy. Keep
-		// cancellations, timeouts, and non-NXDOMAIN DNS failures as 500s so
-		// transient resolver outages stay retryable.
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return false
-		}
-		var dnsErr *net.DNSError
-		if errors.As(err, &dnsErr) {
-			return dnsErr.IsNotFound
-		}
-		if hasTimeoutError(err) {
-			return false
-		}
-		return true
-	}
-	return errors.Is(err, gttp.ErrResponseTooLarge) ||
-		errors.Is(err, gttp.ErrDecompressionBomb) ||
-		errors.Is(err, gttp.ErrRedirectLoop) ||
-		errors.Is(err, gttp.ErrTooManyRedirects) ||
-		errors.Is(err, gttp.ErrSchemeDowngrade)
+	return identity.IsPermanentFetchPolicyError(err)
 }
 
 // lockHandleUpdate serializes handle updates for one account. It is separate

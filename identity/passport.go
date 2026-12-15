@@ -2,7 +2,6 @@ package identity
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -119,14 +118,11 @@ func (p *Passport) FetchDoc(ctx context.Context, did string) (*DidDoc, error) {
 }
 
 func (p *Passport) ResolveHandle(ctx context.Context, handle string) (string, error) {
-	parsed, err := syntax.ParseHandle(handle)
+	normalized, err := normalizeResolvableHandle(handle)
 	if err != nil {
 		return "", err
 	}
-	if !parsed.AllowedTLD() {
-		return "", fmt.Errorf("handle TLD is invalid or disallowed")
-	}
-	handle = parsed.Normalize().String()
+	handle = normalized
 
 	skipCache, _ := ctx.Value("skip-cache").(bool)
 
