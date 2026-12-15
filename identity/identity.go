@@ -56,6 +56,18 @@ func hasTimeoutError(err error) bool {
 	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
+// IsPermanentClientHTTPStatus reports whether status is a definitive 4xx
+// client/misconfiguration response, excluding retryable 4xx statuses
+// (408 Request Timeout, 421 Misdirected Request, 425 Too Early, 429 Too Many
+// Requests).
+func IsPermanentClientHTTPStatus(status int) bool {
+	return status >= http.StatusBadRequest && status < http.StatusInternalServerError &&
+		status != http.StatusRequestTimeout &&
+		status != http.StatusMisdirectedRequest &&
+		status != http.StatusTooEarly &&
+		status != http.StatusTooManyRequests
+}
+
 // IsPermanentFetchPolicyError reports whether err is a definitive safe-fetch
 // policy rejection (blocked IP range, DNS NXDOMAIN, oversized response,
 // decompression bomb, redirect loop, too many redirects, or scheme downgrade)
@@ -157,9 +169,7 @@ func ResolveHandleFromWellKnown(ctx context.Context, cli *http.Client, handle st
 	defer resp.Body.Close()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxWellKnownHandleBodyBytes))
-		if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError &&
-			resp.StatusCode != http.StatusRequestTimeout && resp.StatusCode != http.StatusTooManyRequests {
+		if IsPermanentClientHTTPStatus(resp.StatusCode) {
 			return "", fmt.Errorf("%w: handle could not be resolved via web: invalid status code %d", ErrHandleNotFound, resp.StatusCode)
 		}
 		return "", fmt.Errorf("%w: handle could not be resolved via web: invalid status code %d", ErrHandleResolutionFailed, resp.StatusCode)
@@ -211,7 +221,7 @@ func resolveHandle(ctx context.Context, cli *http.Client, lookupTXT txtLookupFun
 		return maybeDidFromTxt, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", fmt.Errorf("%w: handle could not be resolved: %w", ErrHandleResolutionFailed, ctxErr)
+		return "", fmt.Errorf("%w: txt: %v: %w", ErrHandleResolutionFailed, txtErr, ctxErr)
 	}
 
 	maybeDidFromWeb, webErr := ResolveHandleFromWellKnown(ctx, cli, normalized)
@@ -219,13 +229,13 @@ func resolveHandle(ctx context.Context, cli *http.Client, lookupTXT txtLookupFun
 		return maybeDidFromWeb, nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", fmt.Errorf("%w: handle could not be resolved: %w", ErrHandleResolutionFailed, ctxErr)
+		return "", fmt.Errorf("%w: txt: %v; well-known: %v: %w", ErrHandleResolutionFailed, txtErr, webErr, ctxErr)
 	}
 
 	// Only report not-found when both methods answered definitively without a
-	// DID. If either lookup could not complete, keep the error retryable while
-	// carrying both causes for operator logs.
-	if errors.Is(txtErr, ErrHandleResolutionFailed) || errors.Is(webErr, ErrHandleResolutionFailed) {
+	// DID. Fail closed to retryable resolution-failed if either lookup returned
+	// anything else, while carrying both causes for operator logs.
+	if !errors.Is(txtErr, ErrHandleNotFound) || !errors.Is(webErr, ErrHandleNotFound) {
 		return "", fmt.Errorf("%w: txt: %v; well-known: %v", ErrHandleResolutionFailed, txtErr, webErr)
 	}
 	return "", fmt.Errorf("%w: txt: %v; well-known: %v", ErrHandleNotFound, txtErr, webErr)

@@ -253,6 +253,24 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 			wantSub:  "Internal server error",
 		},
 		{
+			name:   "transient HTTP 421 misdirected request returns 500",
+			handle: "nobody.custom.com",
+			webRT: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusMisdirectedRequest, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			},
+			wantCode: http.StatusInternalServerError,
+			wantSub:  "Internal server error",
+		},
+		{
+			name:   "transient HTTP 425 too early returns 500",
+			handle: "nobody.custom.com",
+			webRT: func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusTooEarly, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			},
+			wantCode: http.StatusInternalServerError,
+			wantSub:  "Internal server error",
+		},
+		{
 			name:   "transient HTTP 503 returns 500",
 			handle: "nobody.custom.com",
 			webRT: func(r *http.Request) (*http.Response, error) {
@@ -284,9 +302,15 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			webRT := tc.webRT
+			if webRT == nil {
+				webRT = func(r *http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("unexpected HTTP request to %s", r.URL)
+				}
+			}
 			s := handleDomainsServer(t)
 			s.passport = identity.NewPassport(
-				&http.Client{Transport: tc.webRT},
+				&http.Client{Transport: webRT},
 				identity.NewMemCache(10),
 				identity.WithTXTLookup(func(ctx context.Context, name string) ([]string, error) {
 					return tc.txtRecs, tc.txtErr

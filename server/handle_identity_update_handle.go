@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -171,9 +170,7 @@ func validAtprotoDidDoc(doc *identity.DidDoc, did, wantHandle string) bool {
 func isDidDocMisconfiguredError(err error) bool {
 	var statusErr *identity.FetchStatusError
 	if errors.As(err, &statusErr) {
-		return statusErr.StatusCode >= 400 && statusErr.StatusCode < 500 &&
-			statusErr.StatusCode != http.StatusRequestTimeout &&
-			statusErr.StatusCode != http.StatusTooManyRequests
+		return identity.IsPermanentClientHTTPStatus(statusErr.StatusCode)
 	}
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
