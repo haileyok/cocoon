@@ -30,7 +30,7 @@ import (
 )
 
 // legacyDB is the old blocks table seen through go-ipfs-blockstore, so the
-// frozen legacy code (internal/atmoscompat/legacyrepo) writes the database
+// frozen legacy code (compat/atmoscompat/legacyrepo, copied here as legacyrepo_baseline_test.go) writes the database
 // the server reads. Methods the legacy code does not call are left nil.
 type legacyDB struct {
 	blockstore.Blockstore

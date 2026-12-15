@@ -1,3 +1,5 @@
+// Portions copied or ported from indigo (MIT); see third_party/indigo/LICENSE.
+
 // Package firehose is cocoon's com.atproto.sync.subscribeRepos event stream:
 // the event union, its wire frames, its stored form, and the broadcaster that
 // fans events out to connected relays.
