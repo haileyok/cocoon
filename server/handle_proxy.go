@@ -90,7 +90,8 @@ func (s *Server) handleProxy(e echo.Context) error {
 	// The inbound context is carried over so a client that disconnects cancels
 	// the upstream call, rather than leaving it to run until the connection is
 	// eventually torn down.
-	req, err := http.NewRequestWithContext(e.Request().Context(), e.Request().Method, requrl.String(), body)
+	ctx := s.proxyMetricsContext(e.Request().Context(), audience, endpoint)
+	req, err := http.NewRequestWithContext(ctx, e.Request().Method, requrl.String(), body)
 	if err != nil {
 		return err
 	}

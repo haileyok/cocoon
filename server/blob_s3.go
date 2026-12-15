@@ -28,6 +28,7 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/ipfs/go-cid"
 	"gorm.io/gorm"
 )
@@ -65,6 +66,9 @@ func (s *Server) s3Client(ctx context.Context) (*s3.Client, error) {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = http.DefaultClient
 	}
+	// The SDK retries above its HTTP client, so every attempt is counted.
+	// Every S3 host is derived from configuration (endpoint, region, bucket).
+	cfg.HTTPClient = outbound.WrapDoer(cfg.HTTPClient, outbound.ServiceS3, outbound.TrustAllHosts())
 	if cfg.RetryMaxAttempts == 0 {
 		// Match SDK v1's default budget (1 initial attempt + 3 retries).
 		cfg.RetryMaxAttempts = 4

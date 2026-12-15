@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/space"
 	"github.com/lestrrat-go/jwx/v2/jwa"
 	"github.com/lestrrat-go/jwx/v2/jwk"
@@ -97,7 +98,7 @@ func verifyAttestationJWT(token string, set jwk.Set, parsed *space.ParsedToken) 
 func (s *Server) fetchJSON(ctx context.Context, u string, dst any) error {
 	cli := s.spaceFetchHTTP
 	if cli == nil {
-		cli = helpers.NewSafeFetchClient()
+		cli = outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceSpaceClientMetadata)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {

@@ -14,6 +14,7 @@ import (
 
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
@@ -334,7 +335,7 @@ func trimDIDFragment(s string) string {
 func (s *Server) spaceClient() *http.Client {
 	s.spaceHTTPOnce.Do(func() {
 		if s.spaceHTTP == nil {
-			s.spaceHTTP = helpers.NewSafeFetchClient()
+			s.spaceHTTP = outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceSpace)
 		}
 	})
 	return s.spaceHTTP

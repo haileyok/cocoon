@@ -12,6 +12,7 @@ import (
 	"github.com/bluesky-social/gttp"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/outbound"
 )
 
 type BackingCache interface {
@@ -57,28 +58,32 @@ func WithTXTLookup(fn func(ctx context.Context, name string) ([]string, error)) 
 
 // NewPassport uses restricted web fetching and a separate client for the
 // configured PLC directory. An explicit client overrides both defaults.
+//
+// The default clients are counted in cocoon's outbound metrics: the PLC
+// client as "plc", with the configured directory as a trusted host, and the
+// web client as "identity", whose did:web and handle hosts are anyone's
+// choice and so always labeled "other".
 func NewPassport(h *http.Client, bc BackingCache, opts ...PassportOption) *Passport {
-	plcHTTP := h
-	if h == nil {
-		h = helpers.NewSafeFetchClient()
-		plcHTTP = gttp.New(
-			gttp.WithNoRedirects(),
-			gttp.WithNoProxy(),
-			gttp.WithMaxResponseBodyBytes(helpers.SafeFetchClientMaxBodyBytes),
-			gttp.WithTimeout(10*time.Second),
-			gttp.WithNoRetries(),
-		)
-	}
-
 	p := &Passport{
 		h:         h,
-		plcHTTP:   plcHTTP,
+		plcHTTP:   h,
 		lookupTXT: net.DefaultResolver.LookupTXT,
 		bc:        bc,
 		plcURL:    DefaultPlcURL,
 	}
 	for _, opt := range opts {
 		opt(p)
+	}
+
+	if h == nil {
+		p.h = outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceIdentity)
+		p.plcHTTP = outbound.WrapClient(gttp.New(
+			gttp.WithNoRedirects(),
+			gttp.WithNoProxy(),
+			gttp.WithMaxResponseBodyBytes(helpers.SafeFetchClientMaxBodyBytes),
+			gttp.WithTimeout(10*time.Second),
+			gttp.WithNoRetries(),
+		), outbound.ServicePLC, outbound.TrustHosts(p.plcURL))
 	}
 
 	return p
