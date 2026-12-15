@@ -19,7 +19,9 @@ import (
 	"github.com/bluesky-social/indigo/events"
 	lexutil "github.com/bluesky-social/indigo/lex/util"
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
@@ -112,7 +114,7 @@ type Op struct {
 	Collection string          `json:"collection"`
 	Rkey       *string         `json:"rkey,omitempty"`
 	Validate   *bool           `json:"validate,omitempty"`
-	SwapRecord *cid.Cid        `json:"-"` // nil: unchecked; undefined CID: must not exist
+	SwapRecord *repoSwap       `json:"-"` // nil: unchecked
 	Record     *MarshalableMap `json:"record,omitempty"`
 }
 
@@ -379,7 +381,7 @@ func (s *Server) lockRepoWrite(did string) func() {
 	return mu.Unlock
 }
 
-func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *cid.Cid, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
+func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
 	unlock := rm.s.lockRepoWrite(urepo.Did)
 	defer unlock()
 	// A taken-down account cannot write, and writes within this process are
@@ -396,7 +398,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	if err != nil {
 		return nil, err
 	}
-	if swapCommit != nil && !swapCommit.Equals(rootcid) {
+	if swapCommit != nil && !swapCommit.matches(swapKey(rootcid)) {
 		return nil, errInvalidSwap
 	}
 
@@ -462,7 +464,11 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				if err != nil {
 					return cid.Undef, err
 				}
-				if (existing == nil && op.SwapRecord.Defined()) || (existing != nil && !op.SwapRecord.Equals(*existing)) {
+				var current *cidutil.Key
+				if existing != nil {
+					current = swapKey(*existing)
+				}
+				if !op.SwapRecord.matches(current) {
 					return cid.Undef, errInvalidSwap
 				}
 			}
@@ -633,7 +639,11 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	buf := new(bytes.Buffer)
 
 	// first write the car header to the buffer
-	hb, err := carutil.Header(newroot)
+	newrootCID, err := ipfscompat.FromIPFS(newroot)
+	if err != nil {
+		return nil, err
+	}
+	hb, err := carutil.Header(newrootCID)
 	if err != nil {
 		return nil, err
 	}
@@ -715,7 +725,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			TooBig:   false,
 		},
 	}
-	var s3Deletes []cid.Cid
+	var s3Deletes []cidutil.Key
 	write := func(tx *db.DB) error {
 		persisted := sqlite_blockstore.New(urepo.Did, tx)
 		for _, block := range bs.GetWriteLog() {
@@ -860,21 +870,21 @@ func collectPathNodeCIDs(n *mst.Node, key []byte) []cid.Cid {
 }
 
 // Each record contributes at most one reference to a given blob.
-func getBlobCidsFromCbor(cbor []byte) ([]cid.Cid, error) {
-	var cids []cid.Cid
+func getBlobCidsFromCbor(raw []byte) ([]cidutil.Key, error) {
+	var cids []cidutil.Key
 
-	if len(cbor) == 0 {
+	if len(raw) == 0 {
 		return nil, nil
 	}
 
-	decoded, err := lexdata.DecodeStoredRecord(cbor)
+	decoded, err := lexdata.DecodeStoredRecord(raw)
 	if err != nil {
 		return nil, fmt.Errorf("error unmarshaling cbor: %w", err)
 	}
 
-	seen := make(map[cid.Cid]bool)
+	seen := make(map[cidutil.Key]bool)
 	for _, blob := range lexdata.ExtractBlobs(decoded) {
-		c := cid.Cid(blob.Ref)
+		c := cidutil.KeyOf(blob.Ref.CID())
 		if !seen[c] {
 			cids = append(cids, c)
 			seen[c] = true
@@ -890,8 +900,9 @@ func getBlobCidsFromCbor(cbor []byte) ([]cid.Cid, error) {
 // old import fallback accepted). Its blob references are still found, with
 // lexdata.LegacyBlobRefs, so reference counts and the public blob index stay
 // exact and garbage collection never frees a blob it still names. Only a
-// value that is not CBOR at all is an error, as before.
-func storedBlobCids(record models.Record) ([]cid.Cid, error) {
+// value that is not CBOR at all is an error, as before. Refs are
+// cidutil.Keys, so a CIDv0 ref such a record holds is still counted.
+func storedBlobCids(record models.Record) ([]cidutil.Key, error) {
 	cids, err := getBlobCidsFromCbor(record.Value)
 	if err == nil {
 		return cids, nil
@@ -902,7 +913,7 @@ func storedBlobCids(record models.Record) ([]cid.Cid, error) {
 	}
 	slog.Default().Warn("stored record is unreadable by the current reader; counting its blobs from a structural scan",
 		"did", record.Did, "collection", record.Nsid, "rkey", record.Rkey, "error", err)
-	seen := make(map[cid.Cid]bool, len(legacy))
+	seen := make(map[cidutil.Key]bool, len(legacy))
 	cids = cids[:0]
 	for _, c := range legacy {
 		if !seen[c] {
@@ -913,8 +924,8 @@ func storedBlobCids(record models.Record) ([]cid.Cid, error) {
 	return cids, nil
 }
 
-func countBlobRefs(records []models.Record) (map[cid.Cid]int, error) {
-	refs := make(map[cid.Cid]int)
+func countBlobRefs(records []models.Record) (map[cidutil.Key]int, error) {
+	refs := make(map[cidutil.Key]int)
 	for _, record := range records {
 		cids, err := storedBlobCids(record)
 		if err != nil {
@@ -1058,8 +1069,8 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 	}
 }
 
-func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record, rev string) ([]cid.Cid, error) {
-	var cids []cid.Cid
+func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record, rev string) ([]cidutil.Key, error) {
+	var cids []cidutil.Key
 	if record.Cid != "" {
 		var err error
 		cids, err = storedBlobCids(record)
@@ -1082,9 +1093,9 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record,
 	return cids, nil
 }
 
-func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries []models.Record) ([]lexutil.LexLink, []cid.Cid, error) {
+func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries []models.Record) ([]lexutil.LexLink, []cidutil.Key, error) {
 	var blobs []lexutil.LexLink
-	var s3Deletes []cid.Cid
+	var s3Deletes []cidutil.Key
 	err := database.Transaction(ctx, func(tx *db.DB) error {
 		if tx.Client().Dialector.Name() == "sqlite" {
 			// Reserve write intent before reading a WAL snapshot; no rows change.
@@ -1096,8 +1107,8 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 		if err != nil {
 			return err
 		}
-		deltas := make(map[cid.Cid]int)
-		keep := make(map[cid.Cid]bool)
+		deltas := make(map[cidutil.Key]int)
+		keep := make(map[cidutil.Key]bool)
 		for _, entry := range entries {
 			if entry.Did != did {
 				return fmt.Errorf("record DID does not match repository")
@@ -1123,7 +1134,7 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 					return err
 				}
 				for _, c := range previous {
-					blobs = append(blobs, lexutil.LexLink(c))
+					blobs = append(blobs, lexutil.LexLink(ipfscompat.KeyToIPFS(c)))
 				}
 				continue
 			}
@@ -1135,7 +1146,7 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			for _, c := range current {
 				deltas[c]++
 				keep[c] = true
-				blobs = append(blobs, lexutil.LexLink(c))
+				blobs = append(blobs, lexutil.LexLink(ipfscompat.KeyToIPFS(c)))
 			}
 		}
 		// Apply the batch's net change before removing any unused payloads.
@@ -1178,4 +1189,16 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 		return nil
 	})
 	return blobs, s3Deletes, err
+}
+
+// swapKey is the key of a CID read from the indigo repo, for comparing with
+// a swap.
+func swapKey(c cid.Cid) *cidutil.Key {
+	k, err := cidutil.CastKey(c.Bytes())
+	if err != nil {
+		// go-cid produced it, so it is well-formed; no swap can name a
+		// malformed CID, so compare as one no swap matches.
+		k = cidutil.Key{}
+	}
+	return &k
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
@@ -69,7 +70,7 @@ func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Ident
 			return nil, err
 		}
 	}
-	block, err := bs.Get(ctx, cr.Roots[0])
+	block, err := bs.Get(ctx, ipfscompat.ToIPFS(cr.Roots[0]))
 	if err != nil {
 		return nil, fmt.Errorf("missing commit: %w", err)
 	}

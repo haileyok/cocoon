@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 
+	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos/cbor"
 )
@@ -60,17 +61,11 @@ func decode(b []byte, p floatPolicy) (map[string]any, error) {
 	return p.topLevel(m)
 }
 
-// fromAtmos turns atmos values into the generic shape the parse rules take:
-// atmos CIDs become go-cid values. Depth is bounded by atmos (cbor.MaxDepth,
+// fromAtmos copies atmos values into the generic shape the parse rules take.
+// Depth is bounded by atmos (cbor.MaxDepth,
 // 128); atdata had no bound of its own.
 func fromAtmos(v any) (any, error) {
 	switch x := v.(type) {
-	case cbor.CID:
-		c, err := cid.Cast(x.Bytes())
-		if err != nil {
-			return nil, err
-		}
-		return c, nil
 	case []any:
 		out := make([]any, len(x))
 		for i, e := range x {
@@ -108,11 +103,19 @@ func EncodeCBOR(obj map[string]any) ([]byte, error) {
 	return cbor.Marshal(v)
 }
 
-func toAtmosCID(c cid.Cid) (cbor.CID, error) {
+func toAtmosCID(c cbor.CID) (cbor.CID, error) {
 	if !c.Defined() {
 		return cbor.CID{}, errUndefinedLink
 	}
-	return cbor.ParseCIDBytes(c.Bytes())
+	return c, nil
+}
+
+// fromIPFS takes a go-cid value an older caller may still put in a map.
+func fromIPFS(c cid.Cid) (cbor.CID, error) {
+	if !c.Defined() {
+		return cbor.CID{}, errUndefinedLink
+	}
+	return ipfscompat.FromIPFS(c)
 }
 
 func toAtmos(v any) (any, error) {
@@ -129,14 +132,18 @@ func toAtmos(v any) (any, error) {
 		return x, nil
 	case Bytes:
 		return []byte(x), nil
-	case cid.Cid:
+	case cbor.CID:
 		return toAtmosCID(x)
-	case *cid.Cid:
+	case *cbor.CID:
 		return toAtmosCID(*x)
+	case cid.Cid:
+		return fromIPFS(x)
+	case *cid.Cid:
+		return fromIPFS(*x)
 	case CIDLink:
-		return toAtmosCID(cid.Cid(x))
+		return toAtmosCID(cbor.CID(x))
 	case Blob:
-		ref, err := toAtmosCID(cid.Cid(x.Ref))
+		ref, err := toAtmosCID(cbor.CID(x.Ref))
 		if err != nil {
 			return nil, err
 		}

@@ -26,7 +26,7 @@ import (
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/space"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
@@ -531,9 +531,9 @@ func expectSetHashMatchesStore(t *testing.T, a *actor, spaceURI string) {
 	}
 }
 
-func mustCid(t *testing.T, s string) cid.Cid {
+func mustCid(t *testing.T, s string) cbor.CID {
 	t.Helper()
-	c, err := cid.Decode(s)
+	c, err := cbor.ParseCIDString(s)
 	if err != nil {
 		t.Fatal(err)
 	}

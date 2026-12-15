@@ -10,6 +10,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"net/http"
 	"sort"
 	"testing"
@@ -43,7 +44,7 @@ func spaceBlobsGet(t *testing.T, c *spaceCredential, p *spacePDS, sp, repo, blob
 
 func spaceBlobsExists(t *testing.T, a *actor, blobCid string) bool {
 	t.Helper()
-	_, found, err := a.pds.s.readBlobBytes(context.Background(), a.did, mustCid(t, blobCid))
+	_, found, err := a.pds.s.readBlobBytes(context.Background(), a.did, cidutil.KeyOf(mustCid(t, blobCid)))
 	if err != nil {
 		t.Fatal(err)
 	}

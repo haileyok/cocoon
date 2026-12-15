@@ -7,10 +7,10 @@ import (
 	"io"
 	"strings"
 
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/lexdata"
-	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
-	"github.com/multiformats/go-multihash"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 // Space repos serialized as STAR archives with the atproto-space-repo
@@ -34,24 +34,18 @@ func verr(format string, args ...any) error {
 	return &RepoVerificationError{Message: fmt.Sprintf(format, args...)}
 }
 
-var cborPrefix = cid.NewPrefixV1(cid.DagCBOR, multihash.SHA2_256)
-
 // CidForCBOR is the CID of DRISL-encoded bytes.
-func CidForCBOR(b []byte) cid.Cid { return cidForCBOR(b) }
+func CidForCBOR(b []byte) cbor.CID { return cidForCBOR(b) }
 
-func cidForCBOR(b []byte) cid.Cid {
-	c, err := cborPrefix.Sum(b)
-	if err != nil {
-		panic(err)
-	}
-	return c
+func cidForCBOR(b []byte) cbor.CID {
+	return cbor.ComputeCID(cbor.CodecDagCBOR, b)
 }
 
 // SerializedRecord is a record's DRISL encoding.
 type SerializedRecord struct {
 	Collection string
 	Rkey       string
-	Cid        cid.Cid
+	Cid        cbor.CID
 	Bytes      []byte
 }
 
@@ -140,7 +134,7 @@ type VerifyRepoParams = VerifyCommitParams
 type VerifiedRecord struct {
 	Collection string
 	Rkey       string
-	Cid        cid.Cid
+	Cid        cbor.CID
 	Record     map[string]any
 }
 
@@ -278,8 +272,17 @@ func VerifyRecord(uri, cidStr string, value map[string]any, p VerifyRecordParams
 	if uri != p.URI {
 		return verr("record is not the one requested: %s", uri)
 	}
-	c, err := cid.Decode(cidStr)
-	if err != nil {
+	c, err := cidutil.Decode(cidStr)
+	var unsupported *cidutil.UnsupportedError
+	switch {
+	case errors.As(err, &unsupported):
+		// A well-formed CID no DRISL value can have: check the MAC as before,
+		// then refuse the value.
+		if err := verifyRecordMac(uri, unsupported.String(), p.VerifyMacParams); err != nil {
+			return err
+		}
+		return verr("record value does not match its cid")
+	case err != nil:
 		return verr("invalid record cid: %s", cidStr)
 	}
 	if err := VerifyRecordMac(uri, c, p.VerifyMacParams); err != nil {
@@ -289,7 +292,7 @@ func VerifyRecord(uri, cidStr string, value map[string]any, p VerifyRecordParams
 	if err != nil {
 		return verr("record value does not match its cid")
 	}
-	if !cidForCBOR(b).Equals(c) {
+	if cidForCBOR(b) != c {
 		return verr("record value does not match its cid")
 	}
 	return nil

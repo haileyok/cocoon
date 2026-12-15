@@ -7,9 +7,10 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/ipfscompat"
 	blocks "github.com/ipfs/go-block-format"
-	"github.com/ipfs/go-cid"
 	ipld "github.com/ipfs/go-ipld-format"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
@@ -38,10 +39,10 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 
 	// Duplicates are dropped, as the reference PDS's block map does, so a
 	// request can't ask for one large block over and over.
-	seen := make(map[cid.Cid]struct{}, len(req.Cids))
-	var cids []cid.Cid
+	seen := make(map[cidutil.Key]struct{}, len(req.Cids))
+	var cids []cidutil.Key
 	for _, cs := range req.Cids {
-		c, err := cid.Decode(cs)
+		c, err := cidutil.DecodeKey(cs)
 		if err != nil {
 			return helpers.InputError(e, to.StringPtr("InvalidRequest"))
 		}
@@ -64,7 +65,7 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	rc, err := cid.Cast(urepo.Root)
+	rc, err := repoRootCID(urepo.Root)
 	if err != nil {
 		logger.Error("error parsing repo root", "error", err)
 		return helpers.ServerError(e, nil)
@@ -76,13 +77,13 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 	found := make([]blocks.Block, 0, len(cids))
 	var missing []string
 	for _, c := range cids {
-		b, err := bs.Get(ctx, c)
+		b, err := bs.Get(ctx, ipfscompat.KeyToIPFS(c))
 		if ipld.IsNotFound(err) {
 			missing = append(missing, c.String())
 			continue
 		}
 		if err != nil {
-			logger.Error("error reading block", "cid", c, "error", err)
+			logger.Error("error reading block", "cid", c.String(), "error", err)
 			return helpers.ServerError(e, nil)
 		}
 		found = append(found, b)

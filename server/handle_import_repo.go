@@ -17,6 +17,7 @@ import (
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
@@ -187,7 +188,8 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*atp.Repo, []
 		}
 		imported = append(imported, block)
 	}
-	root, err := bs.Get(ctx, cs.Roots[0])
+	rootCid := ipfscompat.ToIPFS(cs.Roots[0])
+	root, err := bs.Get(ctx, rootCid)
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
@@ -201,7 +203,7 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*atp.Repo, []
 	if commit.DID != did {
 		return nil, nil, nil, "", fmt.Errorf("commit DID does not match account")
 	}
-	r, err := openRepo(ctx, bs, cs.Roots[0], did)
+	r, err := openRepo(ctx, bs, rootCid, did)
 	if err != nil {
 		return nil, nil, nil, "", err
 	}

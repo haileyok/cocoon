@@ -5,9 +5,10 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -18,7 +19,7 @@ import (
 type spaceStore struct {
 	db        *gorm.DB
 	did       string
-	s3Deletes []cid.Cid
+	s3Deletes []cidutil.Key
 }
 
 func (s *Server) spaceStore(tx *gorm.DB, did string) *spaceStore {
@@ -161,12 +162,12 @@ func (st *spaceStore) getRecord(uri string) (*models.SpaceRecord, error) {
 	return &row, err
 }
 
-func (st *spaceStore) getRecordCid(uri string) (*cid.Cid, error) {
+func (st *spaceStore) getRecordCid(uri string) (*cbor.CID, error) {
 	rec, err := st.getRecord(uri)
 	if err != nil || rec == nil {
 		return nil, err
 	}
-	c, err := cid.Decode(rec.Cid)
+	c, err := cbor.ParseCIDString(rec.Cid)
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +278,7 @@ type spaceWrite struct {
 	Uri        string
 	Record     *space.SerializedRecord
 	Status     string // validationStatus, empty when not validated
-	Blobs      []cid.Cid
+	Blobs      []cbor.CID
 }
 
 type spaceCommit struct {
@@ -330,7 +331,7 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 			}
 			dropped = append(dropped, old...)
 		}
-		var cur *cid.Cid
+		var cur *cbor.CID
 		switch w.Action {
 		case "delete":
 			if prev == nil {
@@ -414,7 +415,7 @@ func (st *spaceStore) ensureRepo(ref space.Ref) error {
 }
 
 // setRecordBlobs replaces the blobs a space record references.
-func (st *spaceStore) setRecordBlobs(recordURI string, blobs []cid.Cid) error {
+func (st *spaceStore) setRecordBlobs(recordURI string, blobs []cbor.CID) error {
 	if err := st.db.Where("record_uri = ?", recordURI).Delete(&models.SpaceRecordBlob{}).Error; err != nil {
 		return err
 	}

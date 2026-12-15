@@ -6,13 +6,38 @@ import (
 	"fmt"
 	"github.com/Azure/go-autorest/autorest/to"
 
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 )
 
-func parseRepoSwap(raw json.RawMessage, nullable bool) (*cid.Cid, error) {
+// repoSwap is a swapRecord or swapCommit value. A nil *repoSwap means
+// unchecked.
+type repoSwap struct {
+	// key is the CID as parsed. It may be one atmos cannot represent (a
+	// CIDv0, another codec or hash); it then simply matches nothing cocoon
+	// stores, as with go-cid.
+	key cidutil.Key
+	// absent: a null swapRecord, the record must not exist.
+	absent bool
+}
+
+// matches reports whether the swap holds for the current value, nil when
+// there is none. It is go-cid's comparison: (current == nil && !defined) or
+// equal bytes.
+func (s *repoSwap) matches(current *cidutil.Key) bool {
+	if s.absent {
+		return current == nil
+	}
+	return current != nil && !current.IsZero() && *current == s.key
+}
+
+// defined reports whether the swap names a CID, as go-cid's Defined did:
+// true for every non-null swap.
+func (s *repoSwap) defined() bool { return !s.absent }
+
+func parseRepoSwap(raw json.RawMessage, nullable bool) (*repoSwap, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -24,14 +49,13 @@ func parseRepoSwap(raw json.RawMessage, nullable bool) (*cid.Cid, error) {
 		if !nullable {
 			return nil, fmt.Errorf("swap CID cannot be null")
 		}
-		absent := cid.Undef
-		return &absent, nil
+		return &repoSwap{absent: true}, nil
 	}
-	parsed, err := cid.Decode(*value)
+	key, err := cidutil.DecodeKey(*value)
 	if err != nil {
 		return nil, err
 	}
-	return &parsed, nil
+	return &repoSwap{key: key}, nil
 }
 
 type ComAtprotoRepoApplyWritesInput struct {

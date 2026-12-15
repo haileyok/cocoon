@@ -1,12 +1,12 @@
 package server
 
 import (
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/lexsyntax"
 )
 
 type ComAtprotoRepoGetRecordResponse struct {
@@ -27,11 +27,10 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	cidquery := ""
 
 	if cidstr != "" {
-		c, err := syntax.ParseCID(cidstr)
-		if err != nil {
+		if err := lexsyntax.ValidCID(cidstr); err != nil {
 			return err
 		}
-		params = append(params, c.String())
+		params = append(params, cidstr)
 		cidquery = " AND cid = ?"
 	}
 

@@ -61,6 +61,9 @@ var parsers = []parser{
 	{"uri", "uri", wrap(syntax.ParseURI), lexsyntaxParser(lexsyntax.ValidURI)},
 	{"language", "language", wrap(syntax.ParseLanguage), lexsyntaxParser(lexsyntax.ValidLanguage)},
 	{"atidentifier", "atidentifier", wrap(syntax.ParseAtIdentifier), wrap(atmos.ParseATIdentifier)},
+	// The Lexicon "cid" string check getRecord applies to its cid param;
+	// atmos has no syntax-only form, so cocoon mirrors indigo's.
+	{"cid", "cid", wrap(syntax.ParseCID), lexsyntaxParser(lexsyntax.ValidCID)},
 }
 
 func lexsyntaxParser(valid func(string) error) func(string) (string, bool) {

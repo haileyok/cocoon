@@ -253,7 +253,7 @@ func TestRepoStar(t *testing.T) {
 	})
 	t.Run("round-trips through verification, chunked arbitrarily", func(t *testing.T) {
 		v, err := VerifyRepoStarFull(iotest.OneByteReader(bytes.NewReader(archive)), repoParams(t, commit))
-		if err != nil || len(v.Records) != 3 || v.Records[1].Record["text"] != "one" || !v.Records[1].Cid.Equals(recs[1].Cid) {
+		if err != nil || len(v.Records) != 3 || v.Records[1].Record["text"] != "one" || !v.Records[1].Cid.Equal(recs[1].Cid) {
 			t.Fatalf("%v %+v", err, v)
 		}
 	})
@@ -444,7 +444,7 @@ func TestReferenceExport(t *testing.T) {
 			t.Fatalf("record %d", i)
 		}
 		s, err := SerializeRecord(r.Collection, r.Rkey, r.Record)
-		if err != nil || !s.Cid.Equals(r.Cid) {
+		if err != nil || !s.Cid.Equal(r.Cid) {
 			t.Fatalf("record %d does not re-encode: %v", i, err)
 		}
 		recs = append(recs, s)

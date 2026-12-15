@@ -19,7 +19,7 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/ipfs/go-datastore"
 	blockstore "github.com/ipfs/go-ipfs-blockstore"
-	cbor "github.com/ipfs/go-ipld-cbor"
+	ipldcbor "github.com/ipfs/go-ipld-cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/multiformats/go-multihash"
 )
@@ -105,12 +105,12 @@ func TestLegacyFloatRecordLifecycle(t *testing.T) {
 	// blob (for listMissingBlobs) and an uploaded blob (for ref-count tracking),
 	// plus a normal record referencing another uploaded blob so we can exercise
 	// full-repo blob recounting when another record is deleted.
-	missingBlobCID, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum([]byte("missing float blob"))
+	missingBlobCID, err := rawCID([]byte("missing float blob"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	const floatUploadedPayload = "uploaded float blob"
-	floatUploadedBlobCID, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum([]byte(floatUploadedPayload))
+	floatUploadedBlobCID, err := rawCID([]byte(floatUploadedPayload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,7 +403,7 @@ func TestLegacyFloatRecordLifecycle(t *testing.T) {
 		{"-Inf", math.Inf(-1)},
 	} {
 		t.Run("import_rejects_"+tc.name, func(t *testing.T) {
-			raw, err := cbor.DumpObject(map[string]any{
+			raw, err := ipldcbor.DumpObject(map[string]any{
 				"$type": "blue.skymap.geo.feature",
 				"val":   tc.val,
 			})
@@ -432,7 +432,7 @@ func TestDecodeStoredRecord(t *testing.T) {
 	linkCID := cid.MustParse("bafkreigh2akiscaildc5fyk3eg6s6yxu2o2geslabjmxxmjmwkw2lxqg2e")
 
 	t.Run("preserves_finite_floats_and_atproto_types", func(t *testing.T) {
-		raw, err := cbor.DumpObject(map[string]any{
+		raw, err := ipldcbor.DumpObject(map[string]any{
 			"$type":      "com.example.geo",
 			"lat":        35.628153107702865,
 			"wholeFloat": 123.0,
@@ -478,7 +478,7 @@ func TestDecodeStoredRecord(t *testing.T) {
 		if got["hugeFloat"] != 1e30 {
 			t.Fatalf("hugeFloat = %#v", got["hugeFloat"])
 		}
-		if got["link"] != lexdata.CIDLink(linkCID) {
+		if got["link"] != lexdata.CIDLink(mustCid(t, linkCID.String())) {
 			t.Fatalf("link = %#v", got["link"])
 		}
 		if !bytes.Equal(got["raw"].(lexdata.Bytes), []byte("hello")) {
@@ -508,7 +508,7 @@ func TestDecodeStoredRecord(t *testing.T) {
 	t.Run("rejects_invalid_records", func(t *testing.T) {
 		mustDump := func(v any) []byte {
 			t.Helper()
-			b, err := cbor.DumpObject(v)
+			b, err := ipldcbor.DumpObject(v)
 			if err != nil {
 				t.Fatal(err)
 			}

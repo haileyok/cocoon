@@ -14,23 +14,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 	"github.com/mattn/go-sqlite3"
-	"github.com/multiformats/go-multihash"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
-func blobRecord(t *testing.T, payload string) (cid.Cid, MarshalableMap) {
+func blobRecord(t *testing.T, payload string) (cbor.CID, MarshalableMap) {
 	t.Helper()
-	c, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum([]byte(payload))
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := cbor.ComputeCID(cbor.CodecRaw, []byte(payload))
 	blob := lexdata.Blob{Ref: lexdata.CIDLink(c), MimeType: "text/plain", Size: int64(len(payload))}
 	return c, MarshalableMap{"$type": "app.bsky.feed.post", "embed": map[string]any{
 		"images": []any{map[string]any{"image": blob}, map[string]any{"image": blob}},
@@ -50,7 +48,7 @@ func uploadTestBlob(t *testing.T, s *Server, account *testAccount, payload strin
 	}
 }
 
-func assertBlobRefs(t *testing.T, s *Server, did string, c cid.Cid, want int) {
+func assertBlobRefs(t *testing.T, s *Server, did string, c cbor.CID, want int) {
 	t.Helper()
 	var blobs []models.Blob
 	if err := s.db.Client().Where("did = ? AND cid = ?", did, c.Bytes()).Find(&blobs).Error; err != nil {
@@ -66,7 +64,7 @@ func assertBlobRefs(t *testing.T, s *Server, did string, c cid.Cid, want int) {
 	}
 }
 
-func assertListedBlobs(t *testing.T, s *Server, did string, cids ...cid.Cid) {
+func assertListedBlobs(t *testing.T, s *Server, did string, cids ...cbor.CID) {
 	t.Helper()
 	e, w := newRequestContext("GET", "/xrpc/com.atproto.sync.listBlobs?did="+did, "", nil)
 	if err := s.handleSyncListBlobs(e); err != nil || w.Code != 200 {
@@ -86,7 +84,7 @@ func assertListedBlobs(t *testing.T, s *Server, did string, cids ...cid.Cid) {
 	}
 }
 
-func assertBlobsSince(t *testing.T, s *Server, did, since string, cids ...cid.Cid) {
+func assertBlobsSince(t *testing.T, s *Server, did, since string, cids ...cbor.CID) {
 	t.Helper()
 	want := make([]string, 0, len(cids))
 	for _, c := range cids {
@@ -324,13 +322,13 @@ func TestBlobReferenceExtraction(t *testing.T) {
 	c, rec := blobRecord(t, "nested blob")
 	otherCID, other := blobRecord(t, "another blob")
 	rec["other"] = map[string]any(other)
-	rec["ordinaryLink"] = lexdata.CIDLink(cid.MustParse("bafkreigh2akiscaildc5fyk3eg6s6yxu2o2geslabjmxxmjmwkw2lxqg2e"))
+	rec["ordinaryLink"] = lexdata.CIDLink(mustCid(t, "bafkreigh2akiscaildc5fyk3eg6s6yxu2o2geslabjmxxmjmwkw2lxqg2e"))
 	raw, err := lexdata.EncodeCBOR(rec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got, err := getBlobCidsFromCbor(raw)
-	if err != nil || len(got) != 2 || !((got[0] == c && got[1] == otherCID) || (got[0] == otherCID && got[1] == c)) {
+	if err != nil || len(got) != 2 || !((got[0] == cidutil.KeyOf(c) && got[1] == cidutil.KeyOf(otherCID)) || (got[0] == cidutil.KeyOf(otherCID) && got[1] == cidutil.KeyOf(c))) {
 		t.Fatalf("blob refs = %v, %v; want one reference per record", got, err)
 	}
 }
@@ -621,3 +619,6 @@ func TestPublicBlobIndexRebuildsAfterRollback(t *testing.T) {
 		t.Fatalf("rebuild left index at rev %q, repo at %q", indexRev, repoRev)
 	}
 }
+
+// rawCID is the CID of a raw blob payload.
+func rawCID(b []byte) (cbor.CID, error) { return cbor.ComputeCID(cbor.CodecRaw, b), nil }

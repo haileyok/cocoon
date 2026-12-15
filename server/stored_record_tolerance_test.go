@@ -10,8 +10,6 @@ import (
 	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
-	"github.com/multiformats/go-multihash"
 )
 
 // TestUnreadableStoredRecordTolerated: a record the previous version stored
@@ -28,7 +26,7 @@ func TestUnreadableStoredRecordTolerated(t *testing.T) {
 	s.seedGenesisRepo(t, account.Did, account.SigningKey)
 
 	const payload = "blob held by the unreadable record"
-	blobCID, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum([]byte(payload))
+	blobCID, err := rawCID([]byte(payload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,4 +152,73 @@ func TestUnreadableStoredRecordTolerated(t *testing.T) {
 		t.Fatal(err)
 	}
 	post(s.handleDeleteRecord, "/xrpc/com.atproto.repo.deleteRecord", map[string]any{"repo": account.Did, "collection": coll, "rkey": "3lrixycsskm2a"})
+}
+
+// TestCIDv0BlobRefStillCounted: a record an older cocoon stored with a CIDv0
+// blob ref (atdata accepted one from a client) keeps its reference counted,
+// with the same text as before, and can still be deleted. atmos cannot
+// represent a CIDv0, so blob accounting carries it as a cidutil.Key.
+func TestCIDv0BlobRefStillCounted(t *testing.T) {
+	s := newTestServer(t)
+	s.repoman = NewRepoMan(s)
+	s.evtman = s.newTestEvtman(t)
+	account := s.createTestAccount(t, "v0.pds.test")
+	attachStatusDID(t, s, account, account.Did, "valid")
+	s.seedGenesisRepo(t, account.Did, account.SigningKey)
+
+	const coll, rkey = "x.y.record", "3lrixycsskm2a"
+	plain, err := lexdata.EncodeCBOR(map[string]any{"$type": coll, "title": "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, msg := callImportRepo(t, s, account, bytes.NewReader(importRawCAR(t, account.Did, map[string][]byte{coll + "/" + rkey: plain}))); code != 200 {
+		t.Fatalf("import: %d %s", code, msg)
+	}
+
+	const v0 = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"
+	old, err := atdata.UnmarshalJSON([]byte(`{"$type":"x.y.record","title":"a","img":{"$type":"blob","ref":{"$link":"` + v0 + `"},"mimeType":"text/plain","size":3}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBytes, err := atdata.MarshalCBOR(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Client().Model(&models.Record{}).Where("did = ? AND nsid = ? AND rkey = ?", account.Did, coll, rkey).
+		Update("value", oldBytes).Error; err != nil {
+		t.Fatal(err)
+	}
+	refs, err := storedBlobCids(models.Record{Did: account.Did, Nsid: coll, Rkey: rkey, Value: oldBytes})
+	if err != nil || len(refs) != 1 || refs[0].String() != v0 {
+		t.Fatalf("refs = %v, %v; want [%s]", refs, err, v0)
+	}
+
+	// Rebuilding the public blob index counts it under the same text.
+	if err := s.db.Client().Where("did = ?", account.Did).Delete(&models.PublicBlobIndex{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.preparePublicBlobIndex(t.Context(), account.Did); err != nil {
+		t.Fatalf("rebuilding public blob index: %v", err)
+	}
+	countRefs := func() int64 {
+		var n int64
+		if err := s.db.Client().Model(&models.PublicBlobRef{}).Where("did = ? AND blob_cid = ?", account.Did, v0).Count(&n).Error; err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := countRefs(); n != 1 {
+		t.Fatalf("public blob refs for %s = %d, want 1", v0, n)
+	}
+
+	b, _ := json.Marshal(map[string]any{"repo": account.Did, "collection": coll, "rkey": rkey})
+	e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.deleteRecord", string(b), nil)
+	e.Set("repo", mustRepoActor(t, s, account.Did))
+	e.Set("credentialKind", credentialLegacyAccess)
+	if err := s.handleDeleteRecord(e); err != nil || rec.Code != 200 {
+		t.Fatalf("deleteRecord: %d %s %v", rec.Code, rec.Body.String(), err)
+	}
+	if n := countRefs(); n != 0 {
+		t.Fatalf("public blob refs for %s after delete = %d, want 0", v0, n)
+	}
 }

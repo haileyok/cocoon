@@ -6,9 +6,9 @@ import (
 	"io"
 
 	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 )
 
@@ -26,7 +26,9 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	c, err := cid.Parse(cstr)
+	// A key, so a well-formed CID cocoon can't store (a CIDv0, say) is looked
+	// up and not found, as before.
+	c, err := cidutil.ParseKey(cstr)
 	if err != nil {
 		return helpers.InputError(e, nil)
 	}

@@ -7,7 +7,6 @@ import (
 
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
@@ -36,7 +35,7 @@ func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 		RepoRev:   urepo.Rev,
 	}
 
-	rootcid, err := cid.Cast(urepo.Root)
+	rootcid, err := repoRootCID(urepo.Root)
 	if err != nil {
 		logger.Error("error casting cid", "error", err)
 		return helpers.ServerError(e, nil)

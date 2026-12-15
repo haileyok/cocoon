@@ -22,7 +22,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 // Limits, as in indigo atdata.
@@ -37,15 +37,15 @@ const (
 )
 
 // CIDLink is a CID link value. It renders to JSON as {"$link": "<cid>"}.
-type CIDLink cid.Cid
+type CIDLink cbor.CID
 
-// CID returns the link as a go-cid.
-func (ll CIDLink) CID() cid.Cid { return cid.Cid(ll) }
+// CID returns the link as an atmos CID.
+func (ll CIDLink) CID() cbor.CID { return cbor.CID(ll) }
 
-func (ll CIDLink) String() string { return cid.Cid(ll).String() }
+func (ll CIDLink) String() string { return cbor.CID(ll).String() }
 
 // IsDefined reports whether the link holds a CID.
-func (ll CIDLink) IsDefined() bool { return cid.Cid(ll).Defined() }
+func (ll CIDLink) IsDefined() bool { return cbor.CID(ll).Defined() }
 
 func (ll CIDLink) MarshalJSON() ([]byte, error) {
 	if !ll.IsDefined() {
