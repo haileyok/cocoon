@@ -17,6 +17,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/carstore"
+	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
@@ -549,7 +550,7 @@ func TestImportStaleHeadAndCancellation(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				want = 500
+				want = helpers.StatusClientClosedRequest
 			}
 			before := importState(t, s, account.Did)
 			c, w := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", nil)

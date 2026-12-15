@@ -18,6 +18,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
@@ -182,7 +183,7 @@ func TestUploadBlobS3Publication(t *testing.T) {
 		{name: "failed put after storing object", failPut: true, want: 500},
 		{name: "failed database insert", failDB: true, want: 500},
 		{name: "failed repeat preserves prior object", failDB: true, prior: true, want: 500},
-		{name: "canceled after storing object", cancel: true, want: 500},
+		{name: "canceled after storing object", cancel: true, want: helpers.StatusClientClosedRequest},
 		{name: "commit acknowledgment lost", uncertainCommit: true, want: 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
