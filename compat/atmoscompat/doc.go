@@ -5,6 +5,8 @@
 //
 // The package has no non-test code besides this file. Its subpackages are
 // the inspect tool and the frozen pre-migration baselines the tests compare
-// against (legacyrecord, legacyrepo). All of it is deleted once indigo is no
-// longer a dependency.
+// against (legacyrecord, legacyrepo). It is its own Go module
+// (github.com/haileyok/cocoon/compat) so that indigo, go-cid and cbor-gen stay
+// out of the cocoon module's non-test dependencies; it uses the cocoon module
+// through a replace directive.
 package atmoscompat

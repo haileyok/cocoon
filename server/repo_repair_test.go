@@ -13,9 +13,7 @@ import (
 
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
-	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrepo"
 	"github.com/haileyok/cocoon/internal/firehose"
-	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
@@ -32,7 +30,7 @@ import (
 )
 
 // legacyDB is the old blocks table seen through go-ipfs-blockstore, so the
-// frozen legacy code (internal/atmoscompat/legacyrepo) writes the database
+// frozen legacy code (compat/atmoscompat/legacyrepo, copied here as legacyrepo_baseline_test.go) writes the database
 // the server reads. Methods the legacy code does not call are left nil.
 type legacyDB struct {
 	blockstore.Blockstore
@@ -59,7 +57,7 @@ func (b legacyDB) Has(ctx context.Context, c cid.Cid) (bool, error) {
 }
 
 func (b legacyDB) Put(_ context.Context, blk blocks.Block) error {
-	c, err := ipfscompat.FromIPFS(blk.Cid())
+	c, err := ipfscompatFromIPFS(blk.Cid())
 	if err != nil {
 		return err
 	}
@@ -89,11 +87,11 @@ func newLegacyCocoon(t *testing.T, s *Server, acct *testAccount) *legacyCocoon {
 	t.Helper()
 	ctx := context.Background()
 	l := &legacyCocoon{t: t, s: s, did: acct.Did, key: acct.SigningKey, db: legacyDB{bs: s.getBlockstore(ctx, acct.Did)}}
-	head, commit, err := legacyrepo.Genesis(ctx, l.db, acct.Did, acct.SigningKey)
+	head, commit, err := lrepoGenesis(ctx, l.db, acct.Did, acct.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.r, err = legacyrepo.OpenRepo(ctx, l.db, head, acct.Did); err != nil {
+	if l.r, err = lrepoOpenRepo(ctx, l.db, head, acct.Did); err != nil {
 		t.Fatal(err)
 	}
 	l.setHead(head, commit.Rev)
@@ -119,12 +117,12 @@ type legacyWrite struct {
 func (l *legacyCocoon) apply(writes ...legacyWrite) {
 	l.t.Helper()
 	ctx := context.Background()
-	var lw []legacyrepo.Write
+	var lw []lrepoWrite
 	var entries []models.Record
 	for _, w := range writes {
 		nsid, rkey, _ := strings.Cut(w.path, "/")
 		if w.record == nil {
-			lw = append(lw, legacyrepo.Write{Path: w.path})
+			lw = append(lw, lrepoWrite{Path: w.path})
 			var old models.Record
 			if err := l.s.db.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, l.did, nsid, rkey).Scan(&old).Error; err != nil {
 				l.t.Fatal(err)
@@ -136,14 +134,14 @@ func (l *legacyCocoon) apply(writes ...legacyWrite) {
 		if err != nil {
 			l.t.Fatal(err)
 		}
-		lw = append(lw, legacyrepo.Write{Path: w.path, Record: b})
+		lw = append(lw, lrepoWrite{Path: w.path, Record: b})
 		entries = append(entries, models.Record{Did: l.did, CreatedAt: time.Now().Format(time.RFC3339Nano), Nsid: nsid, Rkey: rkey, Cid: cbor.ComputeCID(cbor.CodecDagCBOR, b).String(), Value: b})
 	}
-	res, err := legacyrepo.Apply(ctx, l.db, l.r, l.head, lw, l.key)
+	res, err := lrepoApply(ctx, l.db, l.r, l.head, lw, l.key)
 	if err != nil {
 		l.t.Fatalf("legacy apply: %v", err)
 	}
-	if err := legacyrepo.Persist(ctx, l.db, res); err != nil {
+	if err := lrepoPersist(ctx, l.db, res); err != nil {
 		l.t.Fatal(err)
 	}
 	if _, _, err := indexRecords(ctx, l.s.db, l.did, res.Signed.Rev, entries); err != nil {
@@ -387,7 +385,7 @@ func writeAfterRepair(t *testing.T, s *Server, did string, want map[string]cbor.
 	if !commit.RepoCommit.Since.HasVal() || commit.RepoCommit.Since.Val() != rc.Rev {
 		t.Fatalf("#commit since = %v, want the repaired rev %s", commit.RepoCommit.Since, rc.Rev)
 	}
-	if !commit.RepoCommit.PrevData.HasVal() || cid.MustParse(commit.RepoCommit.PrevData.Val().Link) != ipfscompat.ToIPFS(rc.Data) {
+	if !commit.RepoCommit.PrevData.HasVal() || cid.MustParse(commit.RepoCommit.PrevData.Val().Link) != ipfscompatToIPFS(rc.Data) {
 		t.Fatalf("#commit prevData = %v, want the repaired tree %s", commit.RepoCommit.PrevData, rc.Data)
 	}
 	if _, err := atp.VerifyCommitMessage(ctx, toIndigoCommit(t, commit.RepoCommit)); err != nil {
@@ -406,7 +404,7 @@ func writeAfterRepair(t *testing.T, s *Server, did string, want map[string]cbor.
 		t.Fatalf("after write: %d leaves, want %d", len(final), len(want)+1)
 	}
 	for k, v := range want {
-		if final[k] != ipfscompat.ToIPFS(v) {
+		if final[k] != ipfscompatToIPFS(v) {
 			t.Fatalf("after write: leaf %s = %s, want %s", k, final[k], v)
 		}
 	}
@@ -575,7 +573,7 @@ func TestRepairDropsInvalidKeys(t *testing.T) {
 	}
 	// The dropped records' blocks are left for GC, not deleted by the repair.
 	for _, l := range drop {
-		if !before[string(l.Value.Bytes())] || !blockExists(t, s, acct.Did, ipfscompat.ToIPFS(l.Value)) {
+		if !before[string(l.Value.Bytes())] || !blockExists(t, s, acct.Did, ipfscompatToIPFS(l.Value)) {
 			t.Fatalf("dropped record block %s was deleted", l.Value)
 		}
 	}

@@ -12,7 +12,6 @@ import (
 	"github.com/bluesky-social/indigo/api/atproto"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/haileyok/cocoon/internal/firehose"
-	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
@@ -184,7 +183,7 @@ func TestCommitSinceUsesPreviousCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, cursor := seedEvents(t, s, 1)
-			wantPrevData := ipfscompat.ToIPFS(previous.Data)
+			wantPrevData := ipfscompatToIPFS(previous.Data)
 			for _, text := range []string{"recovered", "next edit"} {
 				w := httptest.NewRecorder()
 				s.echo.ServeHTTP(w, repoSwapRequest(t, account.Did, session.AccessToken, "putRecord", map[string]any{

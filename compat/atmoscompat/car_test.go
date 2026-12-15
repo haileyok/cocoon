@@ -14,8 +14,8 @@ import (
 	"github.com/ipld/go-car"
 	"github.com/multiformats/go-multihash"
 
+	"github.com/haileyok/cocoon/compat/ipfscompat"
 	"github.com/haileyok/cocoon/internal/carutil"
-	"github.com/haileyok/cocoon/internal/ipfscompat"
 	acbor "github.com/jcalabro/atmos/cbor"
 )
 

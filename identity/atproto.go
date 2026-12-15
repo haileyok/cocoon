@@ -28,7 +28,7 @@ import (
 //   - Multikey plus the legacy EcdsaSecp256r1VerificationKey2019 and
 //     EcdsaSecp256k1VerificationKey2019 key types are accepted.
 //
-// internal/atmoscompat/identity_test.go checks these against indigo.
+// compat/atmoscompat/identity_test.go checks these against indigo.
 
 // ErrKeyNotDeclared means the document declares no key for the fragment.
 var ErrKeyNotDeclared = errors.New("DID document did not declare a relevant public key")

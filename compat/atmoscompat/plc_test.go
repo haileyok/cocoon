@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	cbg "github.com/whyrusleeping/cbor-gen"
 	"math/rand/v2"
 	"strings"
 	"testing"
@@ -111,6 +112,17 @@ func TestPLCOperationCBORParity(t *testing.T) {
 		if r.IntN(2) == 0 {
 			op.Sig = pick()
 		}
+		// Legacy and tombstone shapes leave maps and lists unset, which JSON
+		// writes as null.
+		if r.IntN(4) == 0 {
+			op.VerificationMethods = nil
+		}
+		if r.IntN(4) == 0 {
+			op.Services = nil
+		}
+		if r.IntN(4) == 0 {
+			op.RotationKeys, op.AlsoKnownAs = nil, nil
+		}
 		got, err := op.MarshalCBOR()
 		if err != nil {
 			t.Fatal(err)
@@ -133,7 +145,8 @@ func TestPLCOperationCBORParity(t *testing.T) {
 		}
 	}
 	var nilOp *plc.Operation
-	if b, err := nilOp.MarshalCBOR(); err != nil || !bytes.Equal(b, []byte{0xf6}) {
+	// A nil operation is DAG-CBOR null, as cbor-gen's CborNull was.
+	if b, err := nilOp.MarshalCBOR(); err != nil || !bytes.Equal(b, cbg.CborNull) {
 		t.Fatalf("nil op: %x %v", b, err)
 	}
 }

@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/jcalabro/atmos/cbor"
 
 	atp "github.com/bluesky-social/indigo/atproto/repo"
@@ -502,7 +501,7 @@ func TestImportReplacesRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if expectedData == nil || ipfscompat.ToIPFS(commit.Data) != *expectedData {
+		if expectedData == nil || ipfscompatToIPFS(commit.Data) != *expectedData {
 			t.Fatal("import changed the source tree")
 		}
 		for _, record := range records {

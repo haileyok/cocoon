@@ -11,7 +11,7 @@ import (
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 
-	"github.com/haileyok/cocoon/internal/atmoscompat/inspect"
+	"github.com/haileyok/cocoon/compat/atmoscompat/inspect"
 	"github.com/haileyok/cocoon/models"
 )
 

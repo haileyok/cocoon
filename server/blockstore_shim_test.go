@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
@@ -31,7 +30,7 @@ func (b ipfsBlockstore) Get(_ context.Context, c cid.Cid) (blocks.Block, error) 
 }
 
 func (b ipfsBlockstore) Put(_ context.Context, blk blocks.Block) error {
-	c, err := ipfscompat.FromIPFS(blk.Cid())
+	c, err := ipfscompatFromIPFS(blk.Cid())
 	if err != nil {
 		return err
 	}
@@ -40,7 +39,7 @@ func (b ipfsBlockstore) Put(_ context.Context, blk blocks.Block) error {
 
 func toAtmos(t testing.TB, c cid.Cid) cbor.CID {
 	t.Helper()
-	a, err := ipfscompat.FromIPFS(c)
+	a, err := ipfscompatFromIPFS(c)
 	if err != nil {
 		t.Fatalf("convert %s: %v", c, err)
 	}
@@ -58,7 +57,7 @@ func treeLeaves(t testing.TB, r *openedRepo) map[string]cid.Cid {
 	t.Helper()
 	leaves := map[string]cid.Cid{}
 	if err := r.tree.Walk(func(key string, val cbor.CID) error {
-		leaves[key] = ipfscompat.ToIPFS(val)
+		leaves[key] = ipfscompatToIPFS(val)
 		return nil
 	}); err != nil {
 		t.Fatalf("walk mst: %v", err)

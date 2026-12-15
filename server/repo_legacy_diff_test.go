@@ -10,9 +10,7 @@ import (
 
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
-	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrepo"
 	"github.com/haileyok/cocoon/internal/firehose"
-	"github.com/haileyok/cocoon/internal/ipfscompat"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
 	blockstore "github.com/ipfs/go-ipfs-blockstore"
@@ -24,7 +22,7 @@ import (
 type ipfsAsAtmos struct{ bs blockstore.Blockstore }
 
 func (s ipfsAsAtmos) GetBlock(c cbor.CID) ([]byte, error) {
-	blk, err := s.bs.Get(context.Background(), ipfscompat.ToIPFS(c))
+	blk, err := s.bs.Get(context.Background(), ipfscompatToIPFS(c))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", amst.ErrBlockNotFound, err)
 	}
@@ -55,12 +53,12 @@ func TestApplyWritesMatchesLegacy(t *testing.T) {
 	}
 	defer cancel()
 
-	ldb := legacyrepo.NewStore()
-	lhead, _, err := legacyrepo.Genesis(ctx, ldb, acct.Did, acct.SigningKey)
+	ldb := lrepoNewStore()
+	lhead, _, err := lrepoGenesis(ctx, ldb, acct.Did, acct.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lrepo, err := legacyrepo.OpenRepo(ctx, ldb, lhead, acct.Did)
+	lrepo, err := lrepoOpenRepo(ctx, ldb, lhead, acct.Did)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +81,7 @@ func TestApplyWritesMatchesLegacy(t *testing.T) {
 			deleteBias = 0.8 // empty the repo now and then
 		}
 		var ops []Op
-		var lw []legacyrepo.Write
+		var lw []lrepoWrite
 		used := map[string]bool{}
 		// Now and then empty the repo, alone or with creates in the same
 		// batch: the two ways indigo left an untrimmed root.
@@ -101,7 +99,7 @@ func TestApplyWritesMatchesLegacy(t *testing.T) {
 			for _, rk := range all {
 				used[rk] = true
 				ops = append(ops, Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr(rk)})
-				lw = append(lw, legacyrepo.Write{Path: "app.bsky.feed.post/" + rk})
+				lw = append(lw, lrepoWrite{Path: "app.bsky.feed.post/" + rk})
 				delete(live, rk)
 			}
 		}
@@ -114,7 +112,7 @@ func TestApplyWritesMatchesLegacy(t *testing.T) {
 			path := "app.bsky.feed.post/" + rk
 			if live[rk] && (r.Float64() < deleteBias) {
 				ops = append(ops, Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr(rk)})
-				lw = append(lw, legacyrepo.Write{Path: path})
+				lw = append(lw, lrepoWrite{Path: path})
 				delete(live, rk)
 				continue
 			}
@@ -128,15 +126,15 @@ func TestApplyWritesMatchesLegacy(t *testing.T) {
 				typ = OpTypeUpdate
 			}
 			ops = append(ops, Op{Type: typ, Collection: "app.bsky.feed.post", Rkey: strPtr(rk), Record: rec})
-			lw = append(lw, legacyrepo.Write{Path: path, Record: b})
+			lw = append(lw, lrepoWrite{Path: path, Record: b})
 			live[rk] = true
 		}
 
-		lres, err := legacyrepo.Apply(ctx, ldb, lrepo, lhead, lw, acct.SigningKey)
+		lres, err := lrepoApply(ctx, ldb, lrepo, lhead, lw, acct.SigningKey)
 		if err != nil {
 			t.Fatalf("batch %d legacy: %v", i, err)
 		}
-		if err := legacyrepo.Persist(ctx, ldb, lres); err != nil {
+		if err := lrepoPersist(ctx, ldb, lres); err != nil {
 			t.Fatal(err)
 		}
 		lhead = lres.Commit

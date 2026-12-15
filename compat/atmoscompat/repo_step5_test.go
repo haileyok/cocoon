@@ -14,7 +14,7 @@ import (
 	irepo "github.com/bluesky-social/indigo/atproto/repo"
 	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
 	lexutil "github.com/bluesky-social/indigo/lex/util"
-	"github.com/haileyok/cocoon/internal/atmoscompat/legacyrepo"
+	"github.com/haileyok/cocoon/compat/atmoscompat/legacyrepo"
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/recording_blockstore"

@@ -3,7 +3,9 @@ package atmoscompat
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -16,8 +18,8 @@ import (
 	mbase "github.com/multiformats/go-multibase"
 	mh "github.com/multiformats/go-multihash"
 
+	"github.com/haileyok/cocoon/compat/ipfscompat"
 	"github.com/haileyok/cocoon/internal/cidutil"
-	"github.com/haileyok/cocoon/internal/ipfscompat"
 )
 
 // atmosRepresentable is the excuse for a CID go-cid accepts and atmos does
@@ -98,6 +100,17 @@ func cidCorpus(t *testing.T, perSeed int) (strs []string, raws [][]byte) {
 		seeds = append(seeds, cid.NewCidV1(cid.DagCBOR, short))
 		_ = i
 	}
+	// Multihash length edges: digest lengths around 2^31 (go-multihash's
+	// "digest too long" bound) and an over-long varint.
+	for _, l := range []uint64{1<<31 - 2, 1<<31 - 1, 1 << 31, 1<<31 + 1, 1 << 40} {
+		h := binary.AppendUvarint([]byte{0x12}, l)
+		addB(append([]byte{0x01, 0x71}, append(h, make([]byte, 32)...)...))
+		if l < 1<<31 {
+			addB(append(h, make([]byte, 32)...))
+		}
+	}
+	addB(append([]byte{0x01, 0x71, 0x12}, bytes.Repeat([]byte{0xff}, 10)...))
+	addB(append([]byte{0x01, 0x71}, bytes.Repeat([]byte{0x80}, 9)...))
 	for _, s := range strs[:fixtures] {
 		if c, err := cid.Decode(s); err == nil {
 			seeds = append(seeds, c)
@@ -168,6 +181,11 @@ func checkCID(in string, g cid.Cid, gerr error, c acbor.CID, cerr error, k cidut
 		if cerr == nil || cidutil.IsUnsupported(cerr) || kerr == nil {
 			return "go-cid rejects, cocoon accepts: " + quote(in)
 		}
+		// cidutil copies go-cid's and go-multihash's parse errors; only the
+		// number of "invalid cid: " prefixes differs.
+		if coreCIDError(cerr) != coreCIDError(gerr) || coreCIDError(kerr) != coreCIDError(gerr) {
+			return "error text differs: " + quote(in) + ": " + cerr.Error() + " vs " + gerr.Error()
+		}
 		return ""
 	case kerr != nil:
 		return "go-cid accepts, cocoon key rejects: " + quote(in) + ": " + kerr.Error()
@@ -188,8 +206,20 @@ func checkCID(in string, g cid.Cid, gerr error, c acbor.CID, cerr error, k cidut
 		if atmosRepresentable(g) || !bytes.Equal(u.Raw, g.Bytes()) || u.String() != g.String() {
 			return "unexcused refusal: " + quote(in)
 		}
+		p := g.Prefix()
+		if u.Version != p.Version || u.Codec != p.Codec || u.HashCode != p.MhType || u.HashLen != p.MhLength {
+			return fmt.Sprintf("unsupported error fields differ: %s: %+v vs %+v", quote(in), *u, p)
+		}
 		return ""
 	}
+}
+
+func coreCIDError(err error) string {
+	s := err.Error()
+	for strings.HasPrefix(s, "invalid cid: ") {
+		s = strings.TrimPrefix(s, "invalid cid: ")
+	}
+	return s
 }
 
 // TestCIDParseParity requires cidutil to accept exactly what go-cid accepted
