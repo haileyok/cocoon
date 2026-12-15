@@ -240,9 +240,14 @@ func (c *Client) GetLastOp(ctx context.Context, did string) (*identity.DidLogEnt
 		return nil, "", fmt.Errorf("no operations in plc log")
 	}
 
-	latest := log[len(log)-1]
-	op := normalizeDidLogEntry(latest.Operation)
-	return &op, latest.Cid, nil
+	for i := len(log) - 1; i >= 0; i-- {
+		if log[i].Nullified {
+			continue
+		}
+		op := normalizeDidLogEntry(log[i].Operation)
+		return &op, log[i].Cid, nil
+	}
+	return nil, "", fmt.Errorf("no active operations in plc log")
 }
 
 // normalizeDidLogEntry converts deprecated legacy "create" genesis operations

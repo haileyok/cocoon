@@ -53,11 +53,28 @@ func (d *DidDoc) UnmarshalJSON(data []byte) error {
 			ctx = make([]string, 0, len(items))
 			hasNonString := false
 			for _, item := range items {
-				var s string
-				if err := json.Unmarshal(item, &s); err == nil {
+				itemTrimmed := bytes.TrimSpace(item)
+				if len(itemTrimmed) == 0 {
+					continue
+				}
+				switch itemTrimmed[0] {
+				case '"':
+					var s string
+					if err := json.Unmarshal(itemTrimmed, &s); err != nil {
+						return err
+					}
 					ctx = append(ctx, s)
-				} else {
+				case '{':
 					hasNonString = true
+				case 'n':
+					if !bytes.Equal(itemTrimmed, []byte("null")) {
+						var s string
+						return json.Unmarshal(itemTrimmed, &s)
+					}
+					hasNonString = true
+				default:
+					var s string
+					return json.Unmarshal(itemTrimmed, &s)
 				}
 			}
 			if hasNonString {

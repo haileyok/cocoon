@@ -165,8 +165,9 @@ func validAtprotoDidDoc(doc *identity.DidDoc, did, wantHandle string) bool {
 }
 
 // isDidDocMisconfiguredError distinguishes permanent DID-document problems
-// (4xx responses other than 408/429, malformed JSON, SSRF/size rejections) from
-// transient network or upstream 5xx/rate-limit fetch failures.
+// (4xx responses other than 408/429, malformed JSON, SSRF/redirect/size policy
+// rejections) from transient network, DNS, timeout, or upstream 5xx/rate-limit
+// fetch failures.
 func isDidDocMisconfiguredError(err error) bool {
 	var statusErr *identity.FetchStatusError
 	if errors.As(err, &statusErr) {
@@ -179,7 +180,28 @@ func isDidDocMisconfiguredError(err error) bool {
 	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
 		return true
 	}
-	return errors.Is(err, gttp.ErrBlockedByIPPolicy) || errors.Is(err, gttp.ErrResponseTooLarge)
+	if errors.Is(err, gttp.ErrBlockedByIPPolicy) {
+		// gttp wraps all DNS lookup errors in ErrBlockedByIPPolicy. Keep
+		// cancellations, timeouts, and non-NXDOMAIN DNS failures as 500s so
+		// transient resolver outages stay retryable.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			return dnsErr.IsNotFound
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return false
+		}
+		return true
+	}
+	return errors.Is(err, gttp.ErrResponseTooLarge) ||
+		errors.Is(err, gttp.ErrDecompressionBomb) ||
+		errors.Is(err, gttp.ErrRedirectLoop) ||
+		errors.Is(err, gttp.ErrTooManyRedirects) ||
+		errors.Is(err, gttp.ErrSchemeDowngrade)
 }
 
 func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
@@ -221,7 +243,7 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 		logger.Error("error reloading account for handle update", "error", err)
 		return helpers.ServerError(e, nil)
 	}
-	if current.TakedownRef != nil {
+	if current.Repo.TakenDown() {
 		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
 	}
 	if current.SessionVersion != repo.SessionVersion {

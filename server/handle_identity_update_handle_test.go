@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bluesky-social/gttp"
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
@@ -497,6 +499,36 @@ func TestUpdateHandleRawPLCAuditTombstoneAndLegacyCreate(t *testing.T) {
 			t.Fatalf("atproto_pds service = %+v", got)
 		}
 	})
+
+	t.Run("skips trailing nullified audit entry", func(t *testing.T) {
+		raw := `[
+			{"did":"did:plc:active","cid":"bafyactive","nullified":false,"operation":{"type":"plc_operation","alsoKnownAs":["at://alice.` + testHostname + `","https://alice.example.com"],"rotationKeys":["did:key:zRec"],"verificationMethods":{"atproto":"did:key:zSig"},"services":{"atproto_pds":{"type":"AtprotoPersonalDataServer","endpoint":"https://` + testHostname + `"}},"prev":null,"sig":"abc"}},
+			{"did":"did:plc:active","cid":"bafynullified","nullified":true,"operation":{"type":"plc_tombstone","prev":"bafyactive","sig":"def"}}
+		]`
+		s, ops := newRawPLCServer(t, raw)
+		acct := s.createTestAccount(t, "alice."+testHostname)
+		repo, err := s.getRepoActorByDid(context.Background(), acct.Did)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"alice2.`+testHostname+`"}`, nil)
+		e.Set("repo", repo)
+		if err := s.handleIdentityUpdateHandle(e); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		if len(*ops) != 1 {
+			t.Fatalf("expected 1 PLC op, got %d", len(*ops))
+		}
+		if (*ops)[0].Prev == nil || *(*ops)[0].Prev != "bafyactive" {
+			t.Fatalf("Prev = %v, want bafyactive", (*ops)[0].Prev)
+		}
+		if !reflect.DeepEqual((*ops)[0].AlsoKnownAs, []string{"at://alice2." + testHostname, "https://alice.example.com"}) {
+			t.Fatalf("AlsoKnownAs = %v", (*ops)[0].AlsoKnownAs)
+		}
+	})
 }
 
 type handleUpdateRoundTripper func(*http.Request) (*http.Response, error)
@@ -914,9 +946,9 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			},
 		},
 		{
-			name: "raw json array @context with inline object and legacy p256 key",
+			name: "raw json array @context with inline object, null reset, array unrelated serviceEndpoint, and legacy p256 key",
 			raw: fmt.Sprintf(`{
-				"@context": ["https://www.w3.org/ns/did/v1", {"@vocab": "https://example.com/vocab#"}],
+				"@context": ["https://www.w3.org/ns/did/v1", null, {"@vocab": "https://example.com/vocab#"}],
 				"id": %q,
 				"alsoKnownAs": ["at://%s"],
 				"verificationMethod": [{
@@ -925,16 +957,96 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 					"controller": %q,
 					"publicKeyMultibase": %q
 				}],
+				"service": [
+					{
+						"id": "#linked-list",
+						"type": "LinkedDomains",
+						"serviceEndpoint": ["https://a.example.com", "https://b.example.com"]
+					},
+					{
+						"id": "%s#atproto_pds",
+						"type": "AtprotoPersonalDataServer",
+						"serviceEndpoint": "https://%s"
+					}
+				]
+			}`, webDid, newHandle, webDid, legacyP256Multibase, webDid, testHostname),
+			wantRoundTrips: []string{
+				`"@context":["https://www.w3.org/ns/did/v1",null,{"@vocab":"https://example.com/vocab#"}]`,
+				`"serviceEndpoint":["https://a.example.com","https://b.example.com"]`,
+			},
+		},
+	}
+
+	rawRejectCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "raw json @context array with invalid numeric entry",
+			raw: fmt.Sprintf(`{
+				"@context": ["https://www.w3.org/ns/did/v1", 123],
+				"id": %q,
+				"alsoKnownAs": ["at://%s"],
+				"verificationMethod": [{
+					"id": "#atproto",
+					"type": "Multikey",
+					"controller": %q,
+					"publicKeyMultibase": %q
+				}],
 				"service": [{
-					"id": "%s#atproto_pds",
+					"id": "#atproto_pds",
 					"type": "AtprotoPersonalDataServer",
 					"serviceEndpoint": "https://%s"
 				}]
-			}`, webDid, newHandle, webDid, legacyP256Multibase, webDid, testHostname),
-			wantRoundTrips: []string{
-				`"@context":["https://www.w3.org/ns/did/v1",{"@vocab":"https://example.com/vocab#"}]`,
-			},
+			}`, webDid, newHandle, webDid, validPub.Multibase(), testHostname),
 		},
+		{
+			name: "raw json object-valued serviceEndpoint on #atproto_pds itself",
+			raw: fmt.Sprintf(`{
+				"@context": "https://www.w3.org/ns/did/v1",
+				"id": %q,
+				"alsoKnownAs": ["at://%s"],
+				"verificationMethod": [{
+					"id": "#atproto",
+					"type": "Multikey",
+					"controller": %q,
+					"publicKeyMultibase": %q
+				}],
+				"service": [{
+					"id": "#atproto_pds",
+					"type": "AtprotoPersonalDataServer",
+					"serviceEndpoint": {"uri": "https://%s"}
+				}]
+			}`, webDid, newHandle, webDid, validPub.Multibase(), testHostname),
+		},
+		{
+			name: "raw json malformed body",
+			raw:  `{"id": "did:web:alice.example.com",`,
+		},
+	}
+
+	for _, tc := range rawRejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := newDidWebServer(t, http.StatusOK, nil)
+			cli := &http.Client{Transport: handleUpdateRoundTripper(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(tc.raw)),
+					Header:     make(http.Header),
+				}, nil
+			})}
+			s.passport = identity.NewPassport(cli, identity.NewMemCache(10), identity.WithTXTLookup(func(ctx context.Context, name string) ([]string, error) {
+				if name == "_atproto."+newHandle+"." {
+					return []string{"did=" + webDid}, nil
+				}
+				return nil, nil
+			}))
+
+			code, body := callUpdate(t, s, newHandle)
+			if code != http.StatusBadRequest || !strings.Contains(body, "DID is not properly configured for handle") {
+				t.Fatalf("got %d %s, want 400 DID is not properly configured for handle", code, body)
+			}
+		})
 	}
 
 	for _, tc := range rawAcceptCases {
@@ -1182,4 +1294,177 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	if _, ok := cache.GetDoc(bob.Did); ok {
 		t.Fatalf("expected bob cached DID doc to be evicted")
 	}
+}
+
+func TestIsDidDocMisconfiguredError(t *testing.T) {
+	syntaxErr := json.Unmarshal([]byte("{"), &struct{}{})
+	var dst int
+	typeErr := json.Unmarshal([]byte(`"not-an-int"`), &dst)
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "blocked IP policy", err: fmt.Errorf("%w: 127.0.0.1", gttp.ErrBlockedByIPPolicy), want: true},
+		{name: "wrapped DNS NXDOMAIN", err: fmt.Errorf("%w: resolve dead.example: %w", gttp.ErrBlockedByIPPolicy, &net.DNSError{Err: "no such host", IsNotFound: true}), want: true},
+		{name: "wrapped transient DNS SERVFAIL", err: fmt.Errorf("%w: resolve alice.example: %w", gttp.ErrBlockedByIPPolicy, &net.DNSError{Err: "server misbehaving"}), want: false},
+		{name: "wrapped DNS timeout", err: fmt.Errorf("%w: resolve alice.example: %w", gttp.ErrBlockedByIPPolicy, &net.DNSError{Err: "i/o timeout", IsTimeout: true}), want: false},
+		{name: "wrapped context canceled", err: fmt.Errorf("%w: %w", gttp.ErrBlockedByIPPolicy, context.Canceled), want: false},
+		{name: "wrapped context deadline exceeded", err: fmt.Errorf("%w: %w", gttp.ErrBlockedByIPPolicy, context.DeadlineExceeded), want: false},
+		{name: "response too large", err: gttp.ErrResponseTooLarge, want: true},
+		{name: "decompression bomb", err: gttp.ErrDecompressionBomb, want: true},
+		{name: "redirect loop", err: gttp.ErrRedirectLoop, want: true},
+		{name: "too many redirects", err: gttp.ErrTooManyRedirects, want: true},
+		{name: "scheme downgrade", err: gttp.ErrSchemeDowngrade, want: true},
+		{name: "HTTP 404", err: &identity.FetchStatusError{StatusCode: http.StatusNotFound}, want: true},
+		{name: "HTTP 408 timeout", err: &identity.FetchStatusError{StatusCode: http.StatusRequestTimeout}, want: false},
+		{name: "HTTP 429 rate limit", err: &identity.FetchStatusError{StatusCode: http.StatusTooManyRequests}, want: false},
+		{name: "HTTP 503", err: &identity.FetchStatusError{StatusCode: http.StatusServiceUnavailable}, want: false},
+		{name: "JSON syntax error", err: syntaxErr, want: true},
+		{name: "JSON type error", err: typeErr, want: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isDidDocMisconfiguredError(tc.err); got != tc.want {
+				t.Fatalf("isDidDocMisconfiguredError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpdateHandlePostPLCCancellationAndMissingRow(t *testing.T) {
+	t.Run("commits local DB update even if client cancels right after PLC accepts", func(t *testing.T) {
+		s := newTestServer(t)
+		alice := s.createTestAccount(t, "alice."+testHostname)
+		newHandle := "alice2." + testHostname
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		plcClient := &http.Client{Transport: handleUpdateRoundTripper(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/log/audit"):
+				body, err := json.Marshal(identity.DidAuditLog{{
+					Did: alice.Did,
+					Cid: "bafyprev",
+					Operation: identity.DidLogEntry{
+						Type:        "plc_operation",
+						AlsoKnownAs: []string{"at://" + alice.Handle},
+					},
+				}})
+				if err != nil {
+					return nil, err
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(string(body))),
+					Header:     make(http.Header),
+				}, nil
+			case r.Method == http.MethodPost:
+				// Simulate the client disconnecting right after PLC accepts the op.
+				cancel()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader("")),
+					Header:     make(http.Header),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Body:       io.NopCloser(strings.NewReader("")),
+					Header:     make(http.Header),
+				}, nil
+			}
+		})}
+
+		rk, err := atcrypto.GeneratePrivateKeyK256()
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := plc.NewClient(&plc.ClientArgs{
+			H:           plcClient,
+			Service:     "http://plc.test",
+			PdsHostname: testHostname,
+			RotationKey: rk.Bytes(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.plcClient = client
+
+		e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"`+newHandle+`"}`, nil)
+		e.SetRequest(e.Request().WithContext(reqCtx))
+		e.Set("repo", mustRepoActor(t, s, alice.Did))
+		if err := s.handleIdentityUpdateHandle(e); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got %d %s, want 200", rec.Code, rec.Body.String())
+		}
+		actor, err := s.getActorByHandle(context.Background(), newHandle)
+		if err != nil || actor.Did != alice.Did {
+			t.Fatalf("expected DB handle %q to commit despite late cancel: %+v %v", newHandle, actor, err)
+		}
+	})
+
+	t.Run("busts cached DID doc when RowsAffected is not 1 after PLC commit", func(t *testing.T) {
+		s := newTestServer(t)
+		alice := s.createTestAccount(t, "alice."+testHostname)
+		newHandle := "alice2." + testHostname
+
+		plcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/log/audit"):
+				_ = json.NewEncoder(w).Encode(identity.DidAuditLog{{
+					Did: alice.Did,
+					Cid: "bafyprev",
+					Operation: identity.DidLogEntry{
+						Type:        "plc_operation",
+						AlsoKnownAs: []string{"at://" + alice.Handle},
+					},
+				}})
+			case r.Method == http.MethodPost:
+				// Remove the actor row out-of-band after PLC commits so UPDATE affects 0 rows.
+				_ = s.db.Exec(context.Background(), "DELETE FROM actors WHERE did = ?", nil, alice.Did).Error
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(plcSrv.Close)
+
+		rk, err := atcrypto.GeneratePrivateKeyK256()
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := plc.NewClient(&plc.ClientArgs{
+			H:           plcSrv.Client(),
+			Service:     plcSrv.URL,
+			PdsHostname: testHostname,
+			RotationKey: rk.Bytes(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.plcClient = client
+		cache := identity.NewMemCache(10)
+		s.passport = identity.NewPassport(plcSrv.Client(), cache, identity.WithPlcURL(plcSrv.URL))
+		if err := cache.PutDoc(alice.Did, &identity.DidDoc{Id: alice.Did}); err != nil {
+			t.Fatal(err)
+		}
+
+		e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", `{"handle":"`+newHandle+`"}`, nil)
+		e.Set("repo", mustRepoActor(t, s, alice.Did))
+		if err := s.handleIdentityUpdateHandle(e); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("got %d %s, want 500", rec.Code, rec.Body.String())
+		}
+		if _, ok := cache.GetDoc(alice.Did); ok {
+			t.Fatalf("expected cached DID doc to be evicted when RowsAffected != 1 after PLC commit")
+		}
+	})
 }
