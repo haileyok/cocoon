@@ -776,12 +776,12 @@ func newDb(cmd *cli.Context) (*gorm.DB, error) {
 		if databaseURL == "" {
 			return nil, fmt.Errorf("COCOON_DATABASE_URL or DATABASE_URL must be set when using postgres")
 		}
-		return gorm.Open(postgres.Open(databaseURL), &gorm.Config{})
+		return gorm.Open(postgres.Open(databaseURL), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
 	default:
 		dbName := cmd.String("db-name")
 		if dbName == "" {
 			dbName = "cocoon.db"
 		}
-		return gorm.Open(sqlite.Open(dbName), &gorm.Config{})
+		return gorm.Open(sqlite.Open(dbName), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
 	}
 }
