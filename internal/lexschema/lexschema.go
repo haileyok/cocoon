@@ -1,3 +1,5 @@
+// Portions copied or ported from indigo (MIT); see third_party/indigo/LICENSE.
+
 // Package lexschema decodes Lexicon schema documents into typed definitions.
 //
 // The types and JSON decoding are copied from indigo's atproto/lexicon

@@ -184,7 +184,45 @@ func readWSFrame(t *testing.T, c *websocket.Conn) wsFrame {
 	if err != nil {
 		t.Fatalf("read message: %v", err)
 	}
+	return decodeWSFrame(t, data)
+}
 
+// readWSFrameEmitting reads one frame while emitting account events until it
+// arrives. A consumer that live-tails (no cursor, or a cursor nothing is
+// replayed after) only sees events broadcast after the handler registers its
+// subscription, so a single event emitted right after the dial can be lost.
+func readWSFrameEmitting(t *testing.T, s *Server, c *websocket.Conn) wsFrame {
+	t.Helper()
+	if err := c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	type result struct {
+		data []byte
+		err  error
+	}
+	read := make(chan result, 1)
+	go func() {
+		_, data, err := c.ReadMessage()
+		read <- result{data, err}
+	}()
+
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		emitAccountEvent(s)
+		select {
+		case res := <-read:
+			if res.err != nil {
+				t.Fatalf("read message: %v", res.err)
+			}
+			return decodeWSFrame(t, res.data)
+		case <-tick.C:
+		}
+	}
+}
+
+func decodeWSFrame(t *testing.T, data []byte) wsFrame {
+	t.Helper()
 	r := bytes.NewReader(data)
 	var header events.EventHeader
 	if err := header.UnmarshalCBOR(r); err != nil {
@@ -774,9 +812,7 @@ func TestSubscribeReposNoCursorIsSilent(t *testing.T) {
 	c := dialSubscribeRepos(t, url, nil)
 	defer c.Close()
 
-	emitAccountEvent(s)
-
-	f := readWSFrame(t, c)
+	f := readWSFrameEmitting(t, s, c)
 	if f.header.Op == events.EvtKindErrorFrame {
 		t.Fatalf("cursorless consumer was refused: %+v", f.decodeError(t))
 	}
@@ -799,9 +835,7 @@ func TestSubscribeReposEmptyStoreServesNoCursorNotice(t *testing.T) {
 	c := dialSubscribeRepos(t, url, &cursor)
 	defer c.Close()
 
-	emitAccountEvent(s)
-
-	f := readWSFrame(t, c)
+	f := readWSFrameEmitting(t, s, c)
 	if f.header.Op == events.EvtKindErrorFrame {
 		t.Fatalf("first-ever consumer was refused on an empty store: %+v", f.decodeError(t))
 	}

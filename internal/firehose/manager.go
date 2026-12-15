@@ -1,3 +1,5 @@
+// Portions copied or ported from indigo (MIT); see third_party/indigo/LICENSE.
+
 package firehose
 
 import (

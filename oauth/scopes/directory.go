@@ -1,3 +1,5 @@
+// Portions copied or ported from indigo (MIT); see third_party/indigo/LICENSE.
+
 package scopes
 
 import (
@@ -21,7 +23,7 @@ import (
 // used: _lexicon DNS TXT resolution, did:plc and did:web document fetches,
 // and indigo's document parsing (identity.ParseAtprotoIdentity). Which
 // authorities resolve, and to which key and PDS, is unchanged;
-// internal/atmoscompat/lexicon_directory_test.go checks it against indigo.
+// directory_parity_test.go checks it against indigo.
 //
 // One difference: indigo bi-directionally verified the declared handle of
 // every authority it looked up. Only the handle's validity could fail a

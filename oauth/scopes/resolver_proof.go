@@ -15,7 +15,6 @@ import (
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
-	acrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/jcalabro/atmos/mst"
 )
 
@@ -78,11 +77,7 @@ func verifyLexiconProof(ctx context.Context, proof []byte, ident *identity.Atpro
 	if commit.DID != ident.DID {
 		return nil, fmt.Errorf("commit DID does not match lexicon authority")
 	}
-	akey, err := acrypto.ParsePublicDIDKey(key.DIDKey())
-	if err != nil {
-		return nil, fmt.Errorf("lexicon authority signing key: %w", err)
-	}
-	if err := commit.VerifySignature(akey); err != nil {
+	if err := commit.VerifySignature(key); err != nil {
 		return nil, fmt.Errorf("commit signature: %w", err)
 	}
 	if err := checkProofTree(ctx, bs, commit.Data); err != nil {
