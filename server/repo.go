@@ -40,6 +40,8 @@ type openedRepo struct {
 	tree  *mst.Tree
 	data  cbor.CID // the tree root the loaded commit names
 	clock *atmos.TIDClock
+	// refs counts tree's leaves; nil until the first commit needs it.
+	refs repocore.LeafRefs
 }
 
 type cachedRepo struct {
@@ -531,7 +533,14 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 		}
 		newData = r.data
 
-		removedCids, err = repocore.RemovedBlocks(bs, r.tree, prevData, newData, rootcid, newroot, ops)
+		if r.refs == nil {
+			if r.refs, err = repocore.BuildLeafRefs(r.tree); err != nil {
+				return cbor.CID{}, err
+			}
+		} else {
+			r.refs.Apply(ops)
+		}
+		removedCids, err = repocore.RemovedBlocks(bs, r.tree, r.refs, prevData, newData, rootcid, newroot, ops)
 		if err != nil {
 			return cbor.CID{}, err
 		}
@@ -597,10 +606,8 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	var s3Deletes []cidutil.Key
 	write := func(tx *db.DB) error {
 		persisted := sqlite_blockstore.New(ctx, urepo.Did, tx)
-		for _, block := range bs.GetWriteLog() {
-			if err := persisted.PutBlock(block.CID, block.Data); err != nil {
-				return err
-			}
+		if err := persisted.PutMany(bs.GetWriteLog()); err != nil {
+			return err
 		}
 		var err error
 		event.RepoCommit.Blobs, s3Deletes, err = indexRecords(ctx, tx, urepo.Did, rev, entries)

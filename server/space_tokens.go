@@ -200,13 +200,23 @@ func (s *Server) verifyDelegationToken(ctx context.Context, jwt string) (*delega
 	return d, err
 }
 
+// jtiSweepIntervalSec is how often useSpaceTokenOnce deletes expired jtis.
+const jtiSweepIntervalSec = 30
+
 // useSpaceTokenOnce records a single-use token's jti until it expires,
 // reporting false if it was already used.
 func (s *Server) useSpaceTokenOnce(ctx context.Context, kind, iss, jti string, exp int64) (bool, error) {
 	db := s.db.Client().WithContext(ctx)
 	now := time.Now().Unix()
-	if err := db.Where("expires_at < ?", now-space.ClockSkewSec).Delete(&models.SpaceUsedJti{}).Error; err != nil {
-		return false, err
+	// Sweep expired jtis at most every jtiSweepInterval. Each sweep is a
+	// write transaction; run on every token use, it queued behind and
+	// blocked other writers. Keeping an expired row a little longer changes
+	// nothing: callers reject an expired token before they get here.
+	if last := s.jtiSweptAt.Load(); now-last >= jtiSweepIntervalSec && s.jtiSweptAt.CompareAndSwap(last, now) {
+		if err := db.Where("expires_at < ?", now-space.ClockSkewSec).Delete(&models.SpaceUsedJti{}).Error; err != nil {
+			s.jtiSweptAt.Store(last)
+			return false, err
+		}
 	}
 	res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.SpaceUsedJti{Namespace: kind + ":" + iss, Jti: jti, ExpiresAt: exp})
 	if res.Error != nil {
