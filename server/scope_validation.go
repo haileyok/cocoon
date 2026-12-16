@@ -38,16 +38,22 @@ func (s *Server) validateRequestedScopes(ctx context.Context, scope string) erro
 			if s.scopeResolver == nil {
 				continue
 			}
-			if _, err := s.scopeResolver.ResolvePermissionSet(ctx, sc.Nsid); err != nil {
+			ps, err := s.scopeResolver.ResolvePermissionSet(ctx, sc.Nsid)
+			if err == nil && ps == nil {
+				err = errors.New("empty permission set")
+			}
+			if err != nil {
 				return fmt.Errorf("include scope %q could not be resolved: %w", sc.Raw, err)
 			}
 			if sr, ok := s.scopeResolver.(scopes.SpacePermissionSetResolver); ok {
-				// A failure here is not this check's to report: the set itself
-				// resolved above, and issuance resolves it again.
-				if perms, err := sr.ResolveSpacePermissions(ctx, sc.Nsid); err == nil {
-					for _, p := range perms {
-						spaceTypes[p.Type] = true
-					}
+				// Issuance fails on this too, after the code is consumed;
+				// fail here instead, before the user is sent to consent.
+				perms, err := sr.ResolveSpacePermissions(ctx, sc.Nsid)
+				if err != nil {
+					return fmt.Errorf("include scope %q space permissions could not be resolved: %w", sc.Raw, err)
+				}
+				for _, p := range perms {
+					spaceTypes[p.Type] = true
 				}
 			}
 		}

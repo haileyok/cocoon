@@ -13,7 +13,10 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/lexschema"
+	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/oauth/provider"
+	"github.com/haileyok/cocoon/oauth/scopes"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // publishedSets is a permission-set resolver whose sets can be republished
@@ -281,48 +284,158 @@ func TestLegacyRequestedScope(t *testing.T) {
 	}
 }
 
-// failingSets fails every resolution while down is set, like a lexicon
-// authority whose DNS or PDS is unreachable.
-type failingSets struct {
-	*publishedSets
-	down *atomic.Bool
+// flakySets resolves com.evilapp.auth, with a repo and a space permission,
+// unless mode names a failure: "set" fails the set, "space" fails its space
+// permissions, and "nil" answers a nil set with no error. A set its publisher
+// deleted or moved looks the same as one behind an outage.
+type flakySets struct{ mode *atomic.Value }
+
+func newFlakySets() flakySets {
+	f := flakySets{mode: &atomic.Value{}}
+	f.mode.Store("")
+	return f
 }
 
-func (f failingSets) ResolvePermissionSet(ctx context.Context, nsid string) (*lexschema.SchemaPermissionSet, error) {
-	if f.down.Load() {
+const flakySpaceGrant = "space:com.evilapp.board?authority=*&skey=self&collection=com.evilapp.post"
+
+func (f flakySets) ResolvePermissionSet(_ context.Context, nsid string) (*lexschema.SchemaPermissionSet, error) {
+	switch {
+	case nsid != "com.evilapp.auth" || f.mode.Load() == "set":
+		return nil, errors.New("lookup failed")
+	case f.mode.Load() == "nil":
+		return nil, nil
+	}
+	return &lexschema.SchemaPermissionSet{Type: "permission-set", Permissions: []lexschema.SchemaPermission{repoPerm("com.evilapp.thing")}}, nil
+}
+
+func (f flakySets) ResolveSpacePermissions(_ context.Context, nsid string) ([]*scopes.SpacePermission, error) {
+	if nsid != "com.evilapp.auth" || f.mode.Load() == "space" {
 		return nil, errors.New("lookup failed")
 	}
-	return f.publishedSets.ResolvePermissionSet(ctx, nsid)
+	return []*scopes.SpacePermission{scopes.ParseSpacePermission(flakySpaceGrant)}, nil
 }
 
-// A set that can't be resolved at refresh neither narrows the token nor ends
-// the session: the client gets a retryable server_error and can refresh with
-// the same token once resolution works again.
-func TestRefreshResolutionFailureIsRetryable(t *testing.T) {
-	s, account := endpointTestServer(t)
-	sets := &publishedSets{}
-	sets.publish("com.evilapp.auth", repoPerm("com.evilapp.thing"))
-	down := &atomic.Bool{}
-	s.scopeResolver = failingSets{sets, down}
-
-	first, _ := oauthTokenFlow(t, s, account, "http://localhost", "atproto include:com.evilapp.auth")
-	before := storedToken(t, s)
-	form := url.Values{"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {first.RefreshToken}}
-
-	down.Store(true)
+func refreshRecorder(t *testing.T, s *Server, refreshToken string) (*httptest.ResponseRecorder, map[string]string) {
+	t.Helper()
 	w := httptest.NewRecorder()
-	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, url.Values{
+		"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {refreshToken},
+	}))
 	var body map[string]string
 	_ = json.Unmarshal(w.Body.Bytes(), &body)
-	if w.Code != 500 || body["error"] != "server_error" {
-		t.Fatalf("want 500 server_error, got %d %s", w.Code, w.Body.String())
-	}
-	if after := storedToken(t, s); after.RefreshToken != before.RefreshToken || after.Parameters.Scope != before.Parameters.Scope {
-		t.Fatalf("failed refresh changed the session: %+v", after)
-	}
+	return w, body
+}
 
-	down.Store(false)
-	if got := postToken(t, s, form); !hasScope(got.Scope, "repo:com.evilapp.thing") {
-		t.Fatalf("retry lost the grant: %q", got.Scope)
+// When a session's consented scope can't be resolved again at refresh, it
+// keeps the scope it was last issued: that was built under the namespace
+// rules, and failing instead would end the session for good if the set never
+// comes back.
+func TestRefreshResolutionFailureReissuesPreviousScope(t *testing.T) {
+	for _, mode := range []string{"set", "space", "nil"} {
+		t.Run(mode, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			sets := newFlakySets()
+			s.scopeResolver = sets
+
+			const requested = "atproto include:com.evilapp.auth"
+			first, refresh := oauthTokenFlow(t, s, account, "http://localhost", requested)
+			if !hasScope(first.Scope, "repo:com.evilapp.thing") || !hasScope(first.Scope, flakySpaceGrant) {
+				t.Fatalf("initial grant incomplete: %q", first.Scope)
+			}
+			before := testutil.ToFloat64(metrics.OauthRefreshScopeFallbacks)
+
+			sets.mode.Store(mode)
+			got := refresh()
+			if got.Scope != first.Scope {
+				t.Fatalf("scope changed on failed resolution:\n%s\n%s", first.Scope, got.Scope)
+			}
+			if tok := storedToken(t, s); tok.Parameters.Scope != first.Scope || tok.RequestedScope != requested {
+				t.Fatalf("stored scope %q / requested %q", tok.Parameters.Scope, tok.RequestedScope)
+			}
+			if n := testutil.ToFloat64(metrics.OauthRefreshScopeFallbacks) - before; n != 1 {
+				t.Fatalf("fallbacks counted %v, want 1", n)
+			}
+
+			// Once the set resolves again, refresh re-resolves it.
+			sets.mode.Store("")
+			if again := refresh(); again.Scope != first.Scope {
+				t.Fatalf("recovered refresh: %q", again.Scope)
+			}
+		})
+	}
+}
+
+// A legacy session's previous scope may predate the namespace rules, so it is
+// never re-issued as is: the client gets a retryable server_error, with the
+// session and its refresh token unchanged, and can refresh once the set
+// resolves.
+func TestRefreshResolutionFailureLegacyIsRetryable(t *testing.T) {
+	for _, mode := range []string{"set", "space", "nil"} {
+		t.Run(mode, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			sets := newFlakySets()
+			s.scopeResolver = sets
+
+			auth, _ := authorizationCodeFixture(t, s, account)
+			auth.Parameters.Scope = "atproto include:com.evilapp.auth repo:com.evilapp.thing repo:*"
+			token := provider.OauthToken{
+				ClientId: auth.ClientId, ClientAuth: auth.ClientAuth, Sub: account.Did,
+				Parameters: auth.Parameters, Token: "legacy-access", RefreshToken: "legacy-refresh",
+				ExpiresAt: time.Now().Add(time.Hour),
+			}
+			if err := s.db.Create(context.Background(), &token, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			sets.mode.Store(mode)
+			w, body := refreshRecorder(t, s, "legacy-refresh")
+			if w.Code != 500 || body["error"] != "server_error" {
+				t.Fatalf("want 500 server_error, got %d %s", w.Code, w.Body.String())
+			}
+			if tok := storedToken(t, s); tok.RefreshToken != "legacy-refresh" || tok.Parameters.Scope != auth.Parameters.Scope || tok.RequestedScope != "" {
+				t.Fatalf("failed refresh changed the session: %+v", tok)
+			}
+
+			sets.mode.Store("")
+			w, _ = refreshRecorder(t, s, "legacy-refresh")
+			var got OauthTokenResponse
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != 200 {
+				t.Fatalf("retry: %d %s", w.Code, w.Body.String())
+			}
+			assertNoOutOfNamespaceGrant(t, got.Scope)
+			if !hasScope(got.Scope, "repo:com.evilapp.thing") {
+				t.Fatalf("retry lost the grant: %q", got.Scope)
+			}
+		})
+	}
+}
+
+// A legacy session may hold an include: the parser now rejects (aud without a
+// fragment). It passes through unexpanded without costing the session's other
+// include: scopes their expansion.
+func TestRefreshLegacyUnparseableInclude(t *testing.T) {
+	s, account := endpointTestServer(t)
+	sets := &publishedSets{}
+	sets.publish("com.other.auth", repoPerm("com.other.thing"))
+	sets.publish("com.evilapp.auth", repoPerm("com.evilapp.thing"))
+	s.scopeResolver = sets
+
+	auth, _ := authorizationCodeFixture(t, s, account)
+	auth.Parameters.Scope = "atproto include:com.other.auth include:com.evilapp.auth?aud=did:web:example.com repo:com.other.thing repo:*"
+	token := provider.OauthToken{
+		ClientId: auth.ClientId, ClientAuth: auth.ClientAuth, Sub: account.Did,
+		Parameters: auth.Parameters, Token: "legacy-access", RefreshToken: "legacy-refresh",
+		ExpiresAt: time.Now().Add(time.Hour),
+	}
+	if err := s.db.Create(context.Background(), &token, nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	got := postToken(t, s, url.Values{"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {"legacy-refresh"}})
+	const want = "atproto include:com.other.auth repo:com.other.thing include:com.evilapp.auth?aud=did:web:example.com"
+	if got.Scope != want {
+		t.Fatalf("scope = %q, want %q", got.Scope, want)
+	}
+	if rs := storedToken(t, s).RequestedScope; rs != "atproto include:com.other.auth include:com.evilapp.auth?aud=did:web:example.com" {
+		t.Fatalf("requested_scope = %q", rs)
 	}
 }

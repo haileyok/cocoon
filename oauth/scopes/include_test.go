@@ -102,14 +102,17 @@ func TestIncludedScopes(t *testing.T) {
 // PAR rejects any other.
 func TestParseIncludeAud(t *testing.T) {
 	for raw, ok := range map[string]bool{
-		"include:com.example.calendar.auth":                               true,
-		"include:com.example.calendar.auth?aud=did:web:example.com%23svc": true,
-		"include:com.example.calendar.auth?aud=did:web:example.com#svc":   true,
-		"include:com.example.calendar.auth?aud=did:web:example.com":       false,
-		"include:com.example.calendar.auth?aud=did:web:example.com%23":    false,
-		"include:com.example.calendar.auth?aud=":                          false,
-		"include:com.example.calendar.auth?aud=*":                         false,
-		"include:com.example.calendar.auth?aud=https://example.com%23svc": false,
+		"include:com.example.calendar.auth":                                                         true,
+		"include:com.example.calendar.auth?aud=did:web:example.com%23svc":                           true,
+		"include:com.example.calendar.auth?aud=did:web:example.com#svc":                             true,
+		"include:com.example.calendar.auth?aud=did:web:example.com":                                 false,
+		"include:com.example.calendar.auth?aud=did:web:example.com%23":                              false,
+		"include:com.example.calendar.auth?aud=did:web:example.com%23a&aud=did:web:example.com%23a": false,
+		"include:com.example.calendar.auth?foo=bar":                                                 false,
+		"include:com.example.calendar.auth?aud=did:web:example.com%23a&foo=bar":                     false,
+		"include:com.example.calendar.auth?aud=":                                                    false,
+		"include:com.example.calendar.auth?aud=*":                                                   false,
+		"include:com.example.calendar.auth?aud=https://example.com%23svc":                           false,
 	} {
 		if _, err := Parse(raw); (err == nil) != ok {
 			t.Errorf("Parse(%q) error = %v, want ok=%v", raw, err, ok)

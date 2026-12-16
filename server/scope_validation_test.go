@@ -119,3 +119,24 @@ func TestParRejectsIncludeAudWithoutFragment(t *testing.T) {
 		t.Fatalf("expected 201 for a service aud, got %d (%v)", code, body)
 	}
 }
+
+// PAR fails on whatever would fail issuance, so the user isn't sent through
+// consent to a code exchange that can't succeed.
+func TestParRejectsUnresolvableIncludeSpacePermissions(t *testing.T) {
+	for _, mode := range []string{"space", "nil"} {
+		s := newTestServer(t)
+		attachOauthProvider(t, s)
+		sets := newFlakySets()
+		sets.mode.Store(mode)
+		s.scopeResolver = sets
+		if code, body := postPar(t, s, "atproto include:com.evilapp.auth"); code != 400 || body["error"] != "invalid_scope" {
+			t.Errorf("%s: expected 400 invalid_scope, got %d (%v)", mode, code, body)
+		}
+	}
+	s := newTestServer(t)
+	attachOauthProvider(t, s)
+	s.scopeResolver = newFlakySets()
+	if code, body := postPar(t, s, "atproto include:com.evilapp.auth"); code != 201 {
+		t.Fatalf("resolvable set rejected: %d (%v)", code, body)
+	}
+}
