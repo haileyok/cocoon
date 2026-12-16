@@ -1,13 +1,17 @@
 package server
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/identity"
 	"github.com/labstack/echo/v4"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -94,13 +98,18 @@ func waitHandlersGone(t *testing.T) {
 }
 
 // TestHTTPMetricsBoundedAcrossClients sends requests with client-chosen Host
-// headers, methods and unrouted paths and asserts the request metrics do not
-// gain a series for each.
+// headers, methods, unrouted paths, wildcard-route paths and route parameters,
+// and asserts the request metrics do not gain a series for each.
 func TestHTTPMetricsBoundedAcrossClients(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	e := echo.New()
 	e.Use(newHTTPMetricsMiddleware("pds.example.com", reg))
-	e.GET("/xrpc/_health", func(c echo.Context) error { return c.NoContent(http.StatusOK) })
+	ok := func(c echo.Context) error { return c.NoContent(http.StatusOK) }
+	e.GET("/xrpc/_health", ok)
+	// Shaped like the proxy's catch-all and a parameterized route: the url
+	// label must be the route template, never the matched path.
+	e.Any("/xrpc/*", ok)
+	e.GET("/u/:handle", ok)
 
 	families := []string{
 		"cocoon_requests_total",
@@ -122,7 +131,10 @@ func TestHTTPMetricsBoundedAcrossClients(t *testing.T) {
 		do(http.MethodGet, "PDS.example.com:443", "/xrpc/_health")
 		do(http.MethodGet, "elsewhere.test", "/xrpc/_health")
 		do(http.MethodGet, "pds.example.com", "/nope")
-		do("PROPFIND", "pds.example.com", "/xrpc/_health")
+		do("PROPFIND", "pds.example.com", "/xrpc/_health") // e.Any routes it
+		do("BREW", "pds.example.com", "/xrpc/_health")     // a 405
+		do(http.MethodGet, "pds.example.com", "/xrpc/com.example.warm")
+		do(http.MethodGet, "pds.example.com", "/u/warm")
 	}
 	warm()
 	before, _ := seriesCount(t, reg, marker, families...)
@@ -133,15 +145,17 @@ func TestHTTPMetricsBoundedAcrossClients(t *testing.T) {
 		do(http.MethodGet, probe+".example.net", "/xrpc/_health")
 		do(http.MethodGet, "pds.example.com", "/"+probe)
 		do(strings.ToUpper(strings.ReplaceAll(probe, "-", "")), "pds.example.com", "/xrpc/_health")
+		do(http.MethodGet, "pds.example.com", "/xrpc/com.example."+probe)
+		do(http.MethodGet, "pds.example.com", "/u/"+probe)
 	}
 	warm()
 
 	after, leaked := seriesCount(t, reg, marker, families...)
 	if leaked {
-		t.Errorf("a client-chosen host, path or method appears as a label value")
+		t.Errorf("a client-chosen host, path, method or route parameter appears as a label value")
 	}
 	if after != before {
-		t.Errorf("series after %d probes each of host, path and method = %d, want %d (unchanged)", clients, after, before)
+		t.Errorf("series after %d probes each of host, path, method, NSID and route parameter = %d, want %d (unchanged)", clients, after, before)
 	}
 }
 
@@ -159,5 +173,129 @@ func TestHTTPMetricsHostLabel(t *testing.T) {
 	}
 	if got := httpMetricsHost("", ""); got != otherLabel {
 		t.Errorf("httpMetricsHost with no hostname = %q, want %q", got, otherLabel)
+	}
+}
+
+func TestHTTPMetricsStatus(t *testing.T) {
+	for _, tc := range []struct{ in, want int }{
+		{200, 200}, {404, 404}, {418, 418}, {503, 503},
+		{299, 200}, {599, 500}, {777, 700}, {999, 900}, {0, 0}, {1000, 0},
+	} {
+		if got := httpMetricsStatus(tc.in); got != tc.want {
+			t.Errorf("httpMetricsStatus(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+// codeLabels returns every value of the code label on cocoon_requests_total.
+func codeLabels(t *testing.T, g prometheus.Gatherer) map[string]bool {
+	t.Helper()
+	mfs, err := g.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	codes := map[string]bool{}
+	for _, mf := range mfs {
+		if mf.GetName() != "cocoon_requests_total" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "code" {
+					codes[lp.GetValue()] = true
+				}
+			}
+		}
+	}
+	return codes
+}
+
+// TestHTTPMetricsProxiedStatusBounded proxies requests through the real
+// service proxy to an upstream that answers with unnamed status codes. The
+// proxy passes those codes on to the client, but the code label must collapse
+// them to their class.
+func TestHTTPMetricsProxiedStatusBounded(t *testing.T) {
+	var status atomic.Int64
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(int(status.Load()))
+		_, _ = io.WriteString(w, "{}")
+	}))
+	t.Cleanup(upstream.Close)
+
+	s := newTestServer(t)
+	s.proxyHTTPClient = proxyTestHTTPClient(t, upstream)
+	account := s.createTestAccount(t, "status-metrics.pds.test")
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDoc("did:web:appview.test", &identity.DidDoc{
+		Id: "did:web:appview.test", Service: []identity.DidDocService{{Id: "#view", ServiceEndpoint: "https://203.0.113.10"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.passport = identity.NewPassport(upstream.Client(), cache)
+	s.config.FallbackProxy = "did:web:appview.test#view"
+	reg := prometheus.NewRegistry()
+	s.echo = echo.New()
+	s.echo.Validator = newTestValidator()
+	s.echo.Use(newHTTPMetricsMiddleware(s.config.Hostname, reg))
+	s.addRoutes()
+
+	repo, err := s.getRepoActorByDid(context.Background(), account.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := s.createSession(context.Background(), &repo.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := func(code int) {
+		t.Helper()
+		status.Store(int64(code))
+		req := httptest.NewRequest(http.MethodGet, "/xrpc/app.bsky.feed.getTimeline", nil)
+		req.Header.Set("Authorization", "Bearer "+session.AccessToken)
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, req)
+		if w.Code != code {
+			t.Fatalf("proxied status = %d, want %d (upstream not reached?); body %s", w.Code, code, w.Body.String())
+		}
+	}
+
+	proxy(http.StatusOK)
+	proxy(799) // the 7xx class
+	before := codeLabels(t, reg)
+	for _, code := range []int{777, 701, 742, 750, 798} {
+		proxy(code)
+	}
+	after := codeLabels(t, reg)
+	if len(after) != len(before) {
+		t.Errorf("code label values after unnamed upstream statuses = %v, want %v", after, before)
+	}
+	if after["777"] {
+		t.Errorf("upstream status 777 became its own code label")
+	}
+}
+
+// TestNewUsesBoundedHTTPMetrics checks the middleware New installs, not just
+// newHTTPMetricsMiddleware: probe Host headers sent to a server built by New
+// must not show up as label values.
+func TestNewUsesBoundedHTTPMetrics(t *testing.T) {
+	s := newServerFromArgs(t, "dev")
+	// newServerFromArgs gives New a fresh default registry for this test.
+	g, ok := prometheus.DefaultRegisterer.(prometheus.Gatherer)
+	if !ok {
+		t.Fatalf("default registerer %T is not a gatherer", prometheus.DefaultRegisterer)
+	}
+	const marker = "cardinality-probe-"
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/xrpc/_health", nil)
+		req.Host = fmt.Sprintf("%s%d.example.net", marker, i)
+		s.echo.ServeHTTP(httptest.NewRecorder(), req)
+	}
+	n, leaked := seriesCount(t, g, marker, "cocoon_requests_total")
+	if n == 0 {
+		t.Fatalf("New registered no cocoon_requests_total series; harness broken")
+	}
+	if leaked {
+		t.Errorf("a probe Host header appears as a label value on cocoon_requests_total")
 	}
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -27,6 +28,10 @@ var httpMetricsMethods = map[string]struct{}{
 // (two of them histograms) that are never deleted, so anyone could grow
 // memory and /metrics without limit with unauthenticated requests.
 //
+// The code label is bounded too: the service proxy passes on whatever status
+// the upstream sent, and the client picks the upstream with atproto-proxy, so
+// it could otherwise mint about 900 codes. See httpMetricsStatus.
+//
 // The metric names are unchanged (cocoon_requests_total and so on). reg is
 // where they are registered; nil means prometheus.DefaultRegisterer.
 func newHTTPMetricsMiddleware(hostname string, reg prometheus.Registerer) echo.MiddlewareFunc {
@@ -37,6 +42,7 @@ func newHTTPMetricsMiddleware(hostname string, reg prometheus.Registerer) echo.M
 		// Requests that match no route share the url label "" instead of
 		// each getting their own path.
 		DoNotUseRequestPathFor404: true,
+		StatusCodeResolver:        httpMetricsStatusResolver,
 		LabelFuncs: map[string]echoprometheus.LabelValueFunc{
 			"host": func(c echo.Context, _ error) string {
 				return httpMetricsHost(hostname, c.Request().Host)
@@ -58,6 +64,35 @@ func httpMetricsHost(hostname, host string) string {
 		return hostname
 	}
 	return otherLabel
+}
+
+// httpMetricsStatusResolver is echoprometheus's default status resolver,
+// followed by httpMetricsStatus.
+func httpMetricsStatusResolver(c echo.Context, err error) int {
+	status := c.Response().Status
+	if err != nil {
+		var httpError *echo.HTTPError
+		if errors.As(err, &httpError) {
+			status = httpError.Code
+		}
+		if status == 0 || status == http.StatusOK {
+			status = http.StatusInternalServerError
+		}
+	}
+	return httpMetricsStatus(status)
+}
+
+// httpMetricsStatus keeps every status code Go knows a name for and collapses
+// any other to its class: 777 becomes 700, 599 becomes 500. That allows at
+// most ten unnamed values.
+func httpMetricsStatus(code int) int {
+	if http.StatusText(code) != "" {
+		return code
+	}
+	if code < 0 || code > 999 {
+		return 0
+	}
+	return code / 100 * 100
 }
 
 func httpMetricsMethod(m string) string {
