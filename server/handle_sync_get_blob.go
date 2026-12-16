@@ -98,7 +98,15 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	e.Response().Header().Set(echo.HeaderContentDisposition, "attachment; filename="+c.String())
+	// The reference's getBlob security headers: no content sniffing, a
+	// download rather than a rendered page, and a sandbox with nothing
+	// allowed in case a browser renders it anyway, so an uploaded HTML or SVG
+	// file can't run script on this origin. Cocoon keeps no trustworthy
+	// mime type per blob, so the type stays application/octet-stream.
+	h := e.Response().Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set(echo.HeaderContentDisposition, fmt.Sprintf("attachment; filename=%q", c.String()))
+	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
 
 	return e.Stream(200, "application/octet-stream", buf)
 }

@@ -80,6 +80,19 @@ func TestGetBlobRequiresPublicReferenceAndMetadata(t *testing.T) {
 				}
 			} else if w.Code != 200 || w.Body.String() != payload {
 				t.Fatalf("blob bytes: %d %s", w.Code, w.Body.String())
+			} else {
+				// The reference getBlob's security headers keep a blob
+				// from being sniffed, rendered or run on this origin.
+				for k, v := range map[string]string{
+					"X-Content-Type-Options":  "nosniff",
+					"Content-Security-Policy": "default-src 'none'; sandbox",
+					"Content-Disposition":     `attachment; filename="` + c.String() + `"`,
+					"Content-Type":            "application/octet-stream",
+				} {
+					if got := w.Header().Get(k); got != v {
+						t.Fatalf("%s = %q, want %q", k, got, v)
+					}
+				}
 			}
 
 			// Leave the public reference and stored payload intact.
