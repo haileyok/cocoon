@@ -122,15 +122,24 @@ func (ot OpType) String() string {
 }
 
 type Op struct {
-	Type       OpType          `json:"$type"`
-	Collection string          `json:"collection"`
-	Rkey       *string         `json:"rkey,omitempty"`
-	Validate   *bool           `json:"validate,omitempty"`
-	SwapRecord *repoSwap       `json:"-"` // nil: unchecked
-	Record     *MarshalableMap `json:"record,omitempty"`
+	Type       OpType    `json:"$type"`
+	Collection string    `json:"collection"`
+	Rkey       *string   `json:"rkey,omitempty"`
+	Validate   *bool     `json:"validate,omitempty"`
+	SwapRecord *repoSwap `json:"-"` // nil: unchecked
+	// Upsert makes a create or update write the key whether or not it
+	// holds a record (putRecord). Without it a create of a key that holds
+	// a record, or an update of one that holds none, is refused.
+	Upsert bool            `json:"-"`
+	Record *MarshalableMap `json:"record,omitempty"`
 }
 
 var errInvalidSwap = errors.New("InvalidSwap")
+
+// errInvalidWrite marks a create of a key that holds a record, or an
+// update of a key that holds none. The reference PDS refuses both (its MST
+// add and update throw), as a 500; cocoon answers 400 InvalidRequest.
+var errInvalidWrite = errors.New("invalid write")
 
 type MarshalableMap map[string]any
 
@@ -378,14 +387,13 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 				}
 				exists = existing != nil
 			}
-			action := actionForOpType(op.Type)
-			if op.Type == OpTypeCreate || op.Type == OpTypeUpdate {
-				action = "create"
+			if op.Upsert && (op.Type == OpTypeCreate || op.Type == OpTypeUpdate) {
+				op.Type = OpTypeCreate
 				if exists {
-					action = "update"
 					op.Type = OpTypeUpdate
 				}
 			}
+			action := actionForOpType(op.Type)
 			if authorize != nil {
 				if err := authorize(op.Collection, action); err != nil {
 					return cbor.CID{}, err
@@ -403,6 +411,12 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 				if !op.SwapRecord.matches(current) {
 					return cbor.CID{}, errInvalidSwap
 				}
+			}
+			switch {
+			case op.Type == OpTypeCreate && exists:
+				return cbor.CID{}, fmt.Errorf("%w: a record already exists at %s", errInvalidWrite, path)
+			case op.Type == OpTypeUpdate && !exists:
+				return cbor.CID{}, fmt.Errorf("%w: no record to update at %s", errInvalidWrite, path)
 			}
 			present[path] = op.Type != OpTypeDelete
 		}

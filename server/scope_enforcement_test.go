@@ -219,6 +219,36 @@ func TestRepoWriteActualAction(t *testing.T) {
 				setProxyTestOAuth(t, s, r, account.Did, "atproto repo:app.bsky.feed.post?action="+tc.action)
 				w := httptest.NewRecorder()
 				s.echo.ServeHTTP(w, r)
+				// Only putRecord upserts. createRecord and applyWrites
+				// authorize the op as sent; a create of an existing key, or
+				// an update of a missing one, is refused as invalid.
+				refusal := ""
+				if endpoint != "putRecord" {
+					switch tc.name {
+					case "create cannot replace":
+						refusal = "InvalidRequest"
+					case "update existing":
+						tc.allowed = false
+					case "update hint cannot create":
+						refusal = "InvalidRequest"
+						if endpoint == "createRecord" {
+							refusal = "InvalidSwap"
+						}
+					}
+				}
+				if refusal != "" {
+					var got struct{ Error string }
+					if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+						t.Fatal(err)
+					}
+					if w.Code != 400 || got.Error != refusal {
+						t.Fatalf("got %d %s, want 400 %s", w.Code, w.Body.String(), refusal)
+					}
+					if !reflect.DeepEqual(before, importState(t, s, account.Did)) {
+						t.Fatal("refused write changed repository or blob state")
+					}
+					return
+				}
 				if !tc.allowed {
 					assertInsufficientScope(t, w.Code, w.Body.Bytes())
 					if !reflect.DeepEqual(before, importState(t, s, account.Did)) {
@@ -248,16 +278,17 @@ func TestRepoWriteBatchAuthorization(t *testing.T) {
 		name, scope string
 		first       OpType
 		firstKey    string
+		second      OpType
 		secondKey   string
 		allowed     bool
 	}{
-		{"late overwrite", "repo:app.bsky.feed.post?action=create", OpTypeCreate, "new", "existing", false},
-		{"same key twice", "repo:app.bsky.feed.post?action=create", OpTypeCreate, "new", "new", false},
-		{"delete then recreate denied", "repo:app.bsky.feed.post?action=delete&action=update", OpTypeDelete, "existing", "existing", false},
-		{"delete then recreate allowed", "repo:app.bsky.feed.post?action=delete&action=create", OpTypeDelete, "existing", "existing", true},
-		{"create and update allowed", "repo:app.bsky.feed.post?action=create&action=update", OpTypeCreate, "new", "new", true},
-		{"generic", "transition:generic", OpTypeCreate, "new", "existing", true},
-		{"legacy", "", OpTypeCreate, "new", "existing", true},
+		{"late overwrite", "repo:app.bsky.feed.post?action=create", OpTypeCreate, "new", OpTypeUpdate, "existing", false},
+		{"same key twice", "repo:app.bsky.feed.post?action=create", OpTypeCreate, "new", OpTypeUpdate, "new", false},
+		{"delete then recreate denied", "repo:app.bsky.feed.post?action=delete&action=update", OpTypeDelete, "existing", OpTypeCreate, "existing", false},
+		{"delete then recreate allowed", "repo:app.bsky.feed.post?action=delete&action=create", OpTypeDelete, "existing", OpTypeCreate, "existing", true},
+		{"create and update allowed", "repo:app.bsky.feed.post?action=create&action=update", OpTypeCreate, "new", OpTypeUpdate, "new", true},
+		{"generic", "transition:generic", OpTypeCreate, "new", OpTypeUpdate, "existing", true},
+		{"legacy", "", OpTypeCreate, "new", OpTypeUpdate, "existing", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, account := endpointTestServer(t)
@@ -273,7 +304,7 @@ func TestRepoWriteBatchAuthorization(t *testing.T) {
 			before := importState(t, s, account.Did)
 			body := ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
 				{Type: tc.first.String(), Collection: "app.bsky.feed.post", Rkey: tc.firstKey, Value: rmPostRecord("first")},
-				{Type: OpTypeCreate.String(), Collection: "app.bsky.feed.post", Rkey: tc.secondKey, Value: rmPostRecord("second")},
+				{Type: tc.second.String(), Collection: "app.bsky.feed.post", Rkey: tc.secondKey, Value: rmPostRecord("second")},
 			}}
 			payload, err := json.Marshal(body)
 			if err != nil {

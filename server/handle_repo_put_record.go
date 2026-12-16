@@ -70,6 +70,7 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 			Validate:   req.Validate,
 			Record:     &req.Record,
 			SwapRecord: swapRecord,
+			Upsert:     true,
 		},
 	}, swapCommit, s.repoWriteAuthorization(e))
 	if err != nil {

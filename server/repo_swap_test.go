@@ -101,6 +101,12 @@ func TestRepoSwapPreconditions(t *testing.T) {
 								wantError = ""
 							}
 						}
+					case "omitted":
+						// createRecord without a swapRecord is a create, and
+						// the key holds a record.
+						if endpoint == "createRecord" && field == "swapRecord" {
+							wantError = "InvalidRequest"
+						}
 					case "empty":
 						body[field], wantError = "", "InvalidRequest"
 					case "malformed":

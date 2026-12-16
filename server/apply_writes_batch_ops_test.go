@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -335,4 +336,113 @@ func TestApplyWritesUnchangedUpdateStillCommits(t *testing.T) {
 		t.Fatalf("event rev %s ops %+v, want rev %s and no ops", evt.Rev, evt.Ops, results[0].Commit.Rev)
 	}
 	verifyCommitEvent(t, acct, evt)
+}
+
+// Only putRecord upserts. A create on a key that holds a record, and an
+// update of a key that holds none, are refused, as the reference PDS
+// refuses them (its MST add and update throw), with nothing written. The
+// reference answers 500; cocoon answers 400 InvalidRequest. Earlier writes
+// in the batch count: a create after a delete of the key, and an update
+// after a create of it, are allowed.
+func TestCreateExistingAndUpdateMissingRefused(t *testing.T) {
+	coll := "app.bsky.feed.post"
+	cases := []struct {
+		name, endpoint string
+		body           map[string]any
+		wantErr        bool
+		want           []string // applyWrites result types
+	}{
+		{name: "createRecord-existing", endpoint: "createRecord", wantErr: true,
+			body: map[string]any{"collection": coll, "rkey": "existing", "record": postRecord("new")}},
+		{name: "applyWrites-create-existing", endpoint: "applyWrites", wantErr: true,
+			body: map[string]any{"writes": []any{map[string]any{"$type": OpTypeCreate, "collection": coll, "rkey": "existing", "value": postRecord("new")}}}},
+		{name: "applyWrites-update-missing", endpoint: "applyWrites", wantErr: true,
+			body: map[string]any{"writes": []any{map[string]any{"$type": OpTypeUpdate, "collection": coll, "rkey": "absent", "value": postRecord("new")}}}},
+		{name: "applyWrites-create-twice", endpoint: "applyWrites", wantErr: true,
+			body: map[string]any{"writes": []any{
+				map[string]any{"$type": OpTypeCreate, "collection": coll, "rkey": "fresh", "value": postRecord("a")},
+				map[string]any{"$type": OpTypeCreate, "collection": coll, "rkey": "fresh", "value": postRecord("b")},
+			}}},
+		{name: "applyWrites-later-write-refused", endpoint: "applyWrites", wantErr: true,
+			body: map[string]any{"writes": []any{
+				map[string]any{"$type": OpTypeCreate, "collection": coll, "rkey": "fresh", "value": postRecord("a")},
+				map[string]any{"$type": OpTypeUpdate, "collection": coll, "rkey": "absent", "value": postRecord("b")},
+			}}},
+		{name: "applyWrites-delete-then-create", endpoint: "applyWrites",
+			want: []string{"com.atproto.repo.applyWrites#deleteResult", "com.atproto.repo.applyWrites#createResult"},
+			body: map[string]any{"writes": []any{
+				map[string]any{"$type": OpTypeDelete, "collection": coll, "rkey": "existing"},
+				map[string]any{"$type": OpTypeCreate, "collection": coll, "rkey": "existing", "value": postRecord("new")},
+			}}},
+		{name: "applyWrites-create-then-update", endpoint: "applyWrites",
+			want: []string{"com.atproto.repo.applyWrites#createResult", "com.atproto.repo.applyWrites#updateResult"},
+			body: map[string]any{"writes": []any{
+				map[string]any{"$type": OpTypeCreate, "collection": coll, "rkey": "fresh", "value": postRecord("a")},
+				map[string]any{"$type": OpTypeUpdate, "collection": coll, "rkey": "fresh", "value": postRecord("b")},
+			}}},
+		{name: "putRecord-existing", endpoint: "putRecord",
+			body: map[string]any{"collection": coll, "rkey": "existing", "record": postRecord("new")}},
+		{name: "putRecord-missing", endpoint: "putRecord",
+			body: map[string]any{"collection": coll, "rkey": "absent", "record": postRecord("new")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			s.repoman = NewRepoMan(s)
+			manager, persister := s.newTestEvtmanPersister(t)
+			s.evtman = manager
+			s.seedGenesisRepo(t, account.Did, account.SigningKey)
+			original := rmPostRecord("original")
+			mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: coll, Rkey: strPtr("existing"), Record: original})
+			session, err := s.createSession(context.Background(), &mustRepoActor(t, s, account.Did).Repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := mustRepoActor(t, s, account.Did).Repo
+			_, seqBefore, _, err := persister.EventSeqRange(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			w := httptest.NewRecorder()
+			s.echo.ServeHTTP(w, repoSwapRequest(t, account.Did, session.AccessToken, tc.endpoint, tc.body))
+			after := mustRepoActor(t, s, account.Did).Repo
+			_, seqAfter, _, err := persister.EventSeqRange(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantErr {
+				var got struct{ Error, Message string }
+				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				if w.Code != http.StatusBadRequest || got.Error != "InvalidRequest" || got.Message == "" {
+					t.Fatalf("got %d %s, want 400 InvalidRequest with a message", w.Code, w.Body.String())
+				}
+				if !bytes.Equal(before.Root, after.Root) || before.Rev != after.Rev || seqAfter != seqBefore {
+					t.Fatal("refused write changed the repository or published an event")
+				}
+				if got := walkMstLeaves(t, s, account.Did)[coll+"/existing"].String(); got != recordCID(t, original) {
+					t.Fatalf("existing record is %s, want the original %s", got, recordCID(t, original))
+				}
+				return
+			}
+			if w.Code != http.StatusOK || after.Rev == before.Rev {
+				t.Fatalf("got %d %s, want a committed write", w.Code, w.Body.String())
+			}
+			if tc.want != nil {
+				var out ComAtprotoRepoApplyWritesOutput
+				if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+					t.Fatal(err)
+				}
+				var types []string
+				for _, r := range out.Results {
+					types = append(types, derefString(r.Type))
+				}
+				if len(types) != len(tc.want) || strings.Join(types, ",") != strings.Join(tc.want, ",") {
+					t.Fatalf("result types %v, want %v", types, tc.want)
+				}
+			}
+		})
+	}
 }
