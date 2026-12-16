@@ -82,6 +82,8 @@ type Server struct {
 	agentLimits agentLimiter
 	// loginLimits counts password sign-in attempts per identifier and IP.
 	loginLimits loginLimiter
+	// deleteAccountLimits counts deleteAccount calls per client IP.
+	deleteAccountLimits windowLimiter
 
 	http          *http.Client
 	httpd         *http.Server
