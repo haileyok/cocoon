@@ -175,6 +175,7 @@ func TestUploadBlobS3Publication(t *testing.T) {
 	for _, tc := range []struct {
 		name                                     string
 		oversize, failPut, failDB, prior, cancel bool
+		priorObject                              bool
 		uncertainCommit                          bool
 		want                                     int
 	}{
@@ -182,7 +183,12 @@ func TestUploadBlobS3Publication(t *testing.T) {
 		{name: "oversized", oversize: true, want: 400},
 		{name: "failed put after storing object", failPut: true, want: 500},
 		{name: "failed database insert", failDB: true, want: 500},
-		{name: "failed repeat preserves prior object", failDB: true, prior: true, want: 500},
+		// A repeated upload reuses the stored object: no PUT, no new row
+		// (the insert trigger would fail one).
+		{name: "repeat reuses prior object", failDB: true, prior: true, want: 200},
+		// An object already under the key with no row (an earlier upload
+		// whose commit was lost) survives a failed insert.
+		{name: "failed insert preserves prior object", failDB: true, priorObject: true, want: 500},
 		{name: "canceled after storing object", cancel: true, want: helpers.StatusClientClosedRequest},
 		{name: "commit acknowledgment lost", uncertainCommit: true, want: 500},
 	} {
@@ -209,8 +215,10 @@ func TestUploadBlobS3Publication(t *testing.T) {
 			var mu sync.Mutex
 			var stored []byte
 			requests := 0
-			if tc.prior {
+			if tc.prior || tc.priorObject {
 				stored = bytes.Clone(payload)
+			}
+			if tc.prior {
 				blob := models.Blob{Did: acct.Did, Cid: wantCID.Bytes(), Storage: "s3"}
 				if err := s.db.Client().Create(&blob).Error; err != nil {
 					t.Fatal(err)
@@ -293,6 +301,9 @@ func TestUploadBlobS3Publication(t *testing.T) {
 				} else if !bytes.Equal(stored, payload) {
 					t.Fatal("failed publication removed the possibly committed S3 object")
 				}
+			}
+			if tc.prior && requests != 0 {
+				t.Fatalf("repeated upload reached S3: %d requests", requests)
 			}
 			if tc.oversize && requests != 0 {
 				t.Fatalf("oversized upload reached S3: %d requests", requests)

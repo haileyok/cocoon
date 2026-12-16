@@ -66,8 +66,16 @@ func TestGetBlobRequiresPublicReferenceAndMetadata(t *testing.T) {
 			s.seedGenesisRepo(t, account.Did, account.SigningKey)
 			s.seedGenesisRepo(t, other.Did, other.SigningKey)
 			// Neither another account's reference nor this account's other file counts.
-			_, unrelated := blobRecord(t, "other file")
-			mustApply(t, s, other.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("foreign"), Record: &record})
+			unrelatedCID, unrelated := blobRecord(t, "other file")
+			// The other account cannot write a reference to a blob it never
+			// uploaded; an import can.
+			root, blocks, _ := importFixture(t, other.Did, []string{"app.bsky.feed.post/foreign"}, record)
+			if code, msg := callImportRepo(t, s, other, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
+				t.Fatalf("import: %d %s", code, msg)
+			}
+			if err := s.db.Client().Create(&models.Blob{Did: account.Did, Cid: unrelatedCID.Bytes(), Storage: "sqlite"}).Error; err != nil {
+				t.Fatal(err)
+			}
 			mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("other"), Record: &unrelated})
 			wantMissing(account.Did)
 			wantMissing(other.Did)

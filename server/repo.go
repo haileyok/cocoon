@@ -713,13 +713,14 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		},
 	}
 	var s3Deletes []cidutil.Key
+	var carriedMissing []carriedOverMissing
 	write := func(tx *db.DB) error {
 		persisted := sqlite_blockstore.New(ctx, urepo.Did, tx)
 		if err := persisted.PutMany(bs.GetWriteLog()); err != nil {
 			return err
 		}
 		var err error
-		event.RepoCommit.Blobs, s3Deletes, err = indexRecords(ctx, tx, urepo.Did, rev, entries)
+		event.RepoCommit.Blobs, s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, rev, entries)
 		if err != nil {
 			return err
 		}
@@ -740,6 +741,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		return nil, err
 	}
 	rm.s.queueS3Deletes(urepo.Did, s3Deletes)
+	reportCarriedOverMissing(carriedMissing)
 
 	for _, result := range results {
 		if result.Type != nil {
@@ -996,9 +998,10 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record,
 	return cids, nil
 }
 
-func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries []models.Record) ([]lextypes.LexCIDLink, []cidutil.Key, error) {
+func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries []models.Record) ([]lextypes.LexCIDLink, []cidutil.Key, []carriedOverMissing, error) {
 	var blobs []lextypes.LexCIDLink
 	var s3Deletes []cidutil.Key
+	var missing []carriedOverMissing
 	err := database.Transaction(ctx, func(tx *db.DB) error {
 		if tx.Client().Dialector.Name() == "sqlite" {
 			// Reserve write intent before reading a WAL snapshot; no rows change.
@@ -1012,6 +1015,10 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 		}
 		deltas := make(map[cidutil.Key]int)
 		keep := make(map[cidutil.Key]bool)
+		// The committed version's refs, from a path's first write in the
+		// batch: a later write's previous version may be one this batch wrote.
+		committed := make(map[string][]cidutil.Key)
+		missing = nil
 		for _, entry := range entries {
 			if entry.Did != did {
 				return fmt.Errorf("record DID does not match repository")
@@ -1027,6 +1034,17 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			}
 			for _, c := range previous {
 				deltas[c]--
+			}
+			path := entry.Nsid + "/" + entry.Rkey
+			if _, seen := committed[path]; !seen {
+				committed[path] = previous
+			}
+			if entry.Cid != "" {
+				m, err := verifyRecordBlobs(ctx, tx, entry, committed[path])
+				if err != nil {
+					return err
+				}
+				missing = append(missing, m...)
 			}
 			current, err := replacePublicBlobRefs(ctx, tx, entry, rev)
 			if err != nil {
@@ -1055,6 +1073,9 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 					blobs = append(blobs, l)
 				}
 			}
+		}
+		if err := tetherBlobs(ctx, tx, did, keep); err != nil {
+			return err
 		}
 		// Apply the batch's net change before removing any unused payloads.
 		for c, delta := range deltas {
@@ -1095,7 +1116,10 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 		}
 		return nil
 	})
-	return blobs, s3Deletes, err
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return blobs, s3Deletes, missing, nil
 }
 
 // swapKey is the key of a CID read from the repo, for comparing with a swap.

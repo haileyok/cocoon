@@ -136,6 +136,10 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 
 	results, err := s.repoman.applyWrites(ctx, repo.Repo, ops, swapCommit, s.repoWriteAuthorization(e))
 	if err != nil {
+		var blobErr blobRefError
+		if errors.As(err, &blobErr) {
+			return e.JSON(400, map[string]string{"error": blobErr.name, "message": blobErr.msg})
+		}
 		var scopeErr repoScopeError
 		if errors.As(err, &scopeErr) {
 			return helpers.InsufficientScopeError(e, scopeErr.Error())

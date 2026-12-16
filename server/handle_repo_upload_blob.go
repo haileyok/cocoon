@@ -1,11 +1,13 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -90,6 +92,11 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		logger.Error("error reading blob", "error", err)
 		return helpers.ServerError(e, nil)
 	}
+	mime, err = sniffBlobMime(file, mime)
+	if err != nil {
+		logger.Error("error sniffing blob type", "error", err)
+		return helpers.ServerError(e, nil)
+	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		logger.Error("error rewinding upload", "error", err)
 		return helpers.ServerError(e, nil)
@@ -120,7 +127,24 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		logger.Error("error reading blob references", "error", err)
 		return helpers.ServerError(e, nil)
 	}
-	blob := models.Blob{Did: urepo.Repo.Did, Cid: c.Bytes(), RefCount: int(refs), CreatedAt: s.repoman.clock.Next().String(), Storage: "sqlite"}
+	var spaceRefs int64
+	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM space_record_blobs WHERE did = ? AND blob_cid = ?", nil, urepo.Repo.Did, c.String()).Scan(&spaceRefs).Error; err != nil {
+		logger.Error("error reading space blob references", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+	// As in the reference PDS, an upload whose records are already indexed
+	// (after an import) is permanent at once; any other waits for the first
+	// record write to confirm its type and size.
+	untethered := refs == 0 && spaceRefs == 0
+	stored, storedMime, err := s.reuseStoredBlob(ctx, urepo.Repo.Did, c, mime, read, untethered)
+	if err != nil {
+		logger.Error("error reading stored blob", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+	if stored {
+		return e.JSON(200, uploadBlobResponse(c, storedMime, read))
+	}
+	blob := models.Blob{Did: urepo.Repo.Did, Cid: c.Bytes(), RefCount: int(refs), CreatedAt: s.repoman.clock.Next().String(), Storage: "sqlite", MimeType: &mime, Size: &read, Untethered: untethered}
 	s3Upload := s.s3Config != nil && s.s3Config.BlobstoreEnabled
 	if s3Upload {
 		blob.Storage = "s3"
@@ -168,11 +192,73 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
+	return e.JSON(200, uploadBlobResponse(c, mime, read))
+}
+
+func uploadBlobResponse(c cbor.CID, mime string, size int64) ComAtprotoRepoUploadBlobResponse {
 	resp := ComAtprotoRepoUploadBlobResponse{}
 	resp.Blob.Type = "blob"
 	resp.Blob.Ref.Link = c.String()
 	resp.Blob.MimeType = mime
-	resp.Blob.Size = int(read)
+	resp.Blob.Size = int(size)
+	return resp
+}
 
-	return e.JSON(200, resp)
+// sniffBlobMime returns the type the content's signature names, else the
+// type the client declared, as the reference PDS does with file-type.
+// net/http's text and unknown verdicts are guesses, not signatures, so they
+// defer to the client.
+func sniffBlobMime(file io.ReaderAt, declared string) (string, error) {
+	head := make([]byte, 512)
+	n, err := file.ReadAt(head, 0)
+	if err != nil && err != io.EOF {
+		return "", err
+	}
+	sniffed, _, _ := strings.Cut(http.DetectContentType(head[:n]), ";")
+	if sniffed == "application/octet-stream" || strings.HasPrefix(sniffed, "text/") {
+		return declared, nil
+	}
+	return sniffed, nil
+}
+
+// reuseStoredBlob reports whether the account already stores these bytes,
+// so a repeated upload adds no copy, and the type to answer with. The
+// caller holds the repository write lock, which garbage collection also
+// takes. As in the reference PDS, the first recorded type stands: the
+// response repeats it, so the client declares what will be checked. Two
+// exceptions: a row from before metadata was kept takes this upload's, and
+// an untethered row recorded only as application/octet-stream takes a more
+// specific type, so a first upload without one does not fix it for good.
+// An upload whose records are already indexed makes the row permanent.
+func (s *Server) reuseStoredBlob(ctx context.Context, did string, c cbor.CID, mime string, size int64, untethered bool) (bool, string, error) {
+	var n int64
+	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&n).Error; err != nil {
+		return false, "", err
+	}
+	if n == 0 {
+		return false, "", nil
+	}
+	if err := s.db.Exec(ctx, "UPDATE blobs SET mime_type = ?, size = ?, untethered = ? WHERE did = ? AND cid = ? AND (mime_type IS NULL OR size IS NULL)", nil, mime, size, untethered, did, c.Bytes()).Error; err != nil {
+		return false, "", err
+	}
+	if mime != "application/octet-stream" {
+		if err := s.db.Exec(ctx, "UPDATE blobs SET mime_type = ? WHERE did = ? AND cid = ? AND untethered AND mime_type = ?", nil, mime, did, c.Bytes(), "application/octet-stream").Error; err != nil {
+			return false, "", err
+		}
+	}
+	if !untethered {
+		if err := s.db.Exec(ctx, "UPDATE blobs SET untethered = ? WHERE did = ? AND cid = ?", nil, false, did, c.Bytes()).Error; err != nil {
+			return false, "", err
+		}
+	}
+	var rows []struct{ MimeType *string }
+	if err := s.db.Raw(ctx, "SELECT mime_type FROM blobs WHERE did = ? AND cid = ? ORDER BY id", nil, did, c.Bytes()).Scan(&rows).Error; err != nil {
+		return false, "", err
+	}
+	for _, row := range rows {
+		if row.MimeType != nil {
+			return true, *row.MimeType, nil
+		}
+	}
+	return true, mime, nil
 }

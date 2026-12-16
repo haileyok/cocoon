@@ -127,6 +127,7 @@ func TestImportRevisionOrdering(t *testing.T) {
 	}
 	// A regular edit must keep advancing the imported future-dated clock.
 	blob, record := blobRecord(t, "ordinary edit")
+	uploadTestBlob(t, s, account, "ordinary edit")
 	mustApply(t, s, account.Did, Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: &record})
 	_, current := publicBlobIndexRev(t, s, account.Did)
 	if current <= previous {
@@ -220,6 +221,9 @@ func TestStoredRevisionCompatibility(t *testing.T) {
 				// revision; the signed root remains valid and behind this value.
 				if err := s.db.Exec(t.Context(), "UPDATE repos SET rev = ? WHERE did = ?", nil, stored, account.Did).Error; err != nil {
 					t.Fatal(err)
+				}
+				if operation == "write" {
+					uploadTestBlob(t, s, account, "recovered reference")
 				}
 				before := importState(t, s, account.Did)
 				blob, record := blobRecord(t, "recovered reference")
