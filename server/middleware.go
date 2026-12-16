@@ -97,6 +97,12 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 		// service auth tokens
 		lxm, hasLxm := claims["lxm"]
 		if hasLxm {
+			// As in the reference's service-auth verifier (xrpc-server
+			// verifyJwt): a service token is none of these.
+			if typ, _ := token.Header["typ"].(string); isRefusedServiceTokenTyp(typ) {
+				return legacyAuthRequired(e, "BadJwtType", fmt.Sprintf("Invalid jwt type %q", typ))
+			}
+
 			// Compare against the method actually routed to, not the raw URL:
 			// its query string could otherwise supply the "method".
 			method, ok := xrpcMethod(e)
@@ -116,6 +122,15 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 				return helpers.InputError(e, nil)
 			}
 
+			// Expiry is a claim check too: settle it before touching the db.
+			exp, ok := claims["exp"].(float64)
+			if !ok {
+				return legacyAuthRequired(e, "BadJwt", "poorly formatted jwt")
+			}
+			if exp < float64(time.Now().UTC().Unix()) {
+				return helpers.ExpiredTokenError(e)
+			}
+
 			maybeDid, ok := claims["iss"].(string)
 			if !ok {
 				logger.Error("no iss in service auth token", "error", err)
@@ -123,8 +138,12 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			}
 			did = maybeDid
 
+			// iss is unverified until the signature check below, so an
+			// unknown one is an authentication failure, not a server error.
 			maybeRepo, err := s.getRepoActorByDid(ctx, did)
-			if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return legacyAuthRequired(e, "BadJwtIss", "jwt iss is not an account on this PDS")
+			} else if err != nil {
 				logger.Error("error fetching repo", "error", err)
 				return helpers.ServerError(e, nil)
 			}
@@ -147,24 +166,25 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 				return helpers.InvalidTokenError(e)
 			}
 		} else {
+			// A bad signature is the caller's failure, never a server error.
+			// The reference answers a service token's with 401 BadJwtSignature
+			// and a session token's with InvalidToken.
+			badSignature := func() error {
+				if hasLxm {
+					return legacyAuthRequired(e, "BadJwtSignature", "jwt signature does not match jwt issuer")
+				}
+				return helpers.InvalidTokenError(e)
+			}
+
+			// ParseUnverified has already split the token into three parts.
 			kpts := strings.Split(tokenstr, ".")
 			signingInput := kpts[0] + "." + kpts[1]
 			hash := sha256.Sum256([]byte(signingInput))
-			sigBytes, err := base64.RawURLEncoding.DecodeString(kpts[2])
+			rr, ss, err := parseES256KSignature(kpts[2])
 			if err != nil {
-				logger.Error("error decoding signature bytes", "error", err)
-				return helpers.ServerError(e, nil)
+				logger.Info("bad ES256K signature encoding", "error", err)
+				return badSignature()
 			}
-
-			if len(sigBytes) != 64 {
-				logger.Error("incorrect sigbytes length", "length", len(sigBytes))
-				return helpers.ServerError(e, nil)
-			}
-
-			rBytes := sigBytes[:32]
-			sBytes := sigBytes[32:]
-			rr, _ := secp256k1.NewScalarFromBytes((*[32]byte)(rBytes))
-			ss, _ := secp256k1.NewScalarFromBytes((*[32]byte)(sBytes))
 
 			if repo == nil {
 				sub, ok := claims["sub"].(string)
@@ -173,7 +193,9 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 					return helpers.InvalidTokenError(e)
 				}
 				maybeRepo, err := s.getRepoActorByDid(ctx, sub)
-				if err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return helpers.InvalidTokenError(e)
+				} else if err != nil {
 					s.logger.Error("error fetching repo for ES256K verification", "error", err)
 					return helpers.ServerError(e, nil)
 				}
@@ -193,10 +215,9 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 				return helpers.ServerError(e, nil)
 			}
 
-			verified := pubKey.VerifyRaw(hash[:], rr, ss)
-			if !verified {
-				logger.Error("error verifying", "error", err)
-				return helpers.ServerError(e, nil)
+			if !pubKey.VerifyRaw(hash[:], rr, ss) {
+				logger.Info("ES256K signature does not verify", "did", did)
+				return badSignature()
 			}
 		}
 
@@ -410,4 +431,46 @@ func takendownSessionAllowed(e echo.Context) bool {
 		return ok && (method == "com.atproto.moderation.createReport" || strings.HasPrefix(method, "tools.ozone.inbox."))
 	}
 	return false
+}
+
+// legacyAuthRequired answers 401 with an XRPC error name, as the reference's
+// AuthRequiredError does.
+func legacyAuthRequired(e echo.Context, name, message string) error {
+	return e.JSON(401, map[string]string{"error": name, "message": message})
+}
+
+// isRefusedServiceTokenTyp reports the JWT types the reference refuses on a
+// service token (xrpc-server auth.ts verifyJwt): OAuth access tokens, the
+// @atproto packages' refresh tokens, and DPoP proofs.
+func isRefusedServiceTokenTyp(typ string) bool {
+	switch typ {
+	case "at+jwt", "refresh+jwt", "dpop+jwt":
+		return true
+	}
+	return false
+}
+
+// parseES256KSignature decodes a compact (r || s) ES256K JWT signature. r and s
+// must be canonical, in [1, n): reducing an out-of-range value mod n, as
+// NewScalarFromBytes does, would let a second encoding of the same signature
+// verify. High-S is still accepted, as the reference verifies service tokens
+// with allowMalleableSig.
+func parseES256KSignature(seg string) (r, s *secp256k1.Scalar, err error) {
+	sig, err := base64.RawURLEncoding.DecodeString(seg)
+	if err != nil {
+		return nil, nil, fmt.Errorf("decoding signature: %w", err)
+	}
+	if len(sig) != 64 {
+		return nil, nil, fmt.Errorf("signature is %d bytes, want 64", len(sig))
+	}
+	if r, err = secp256k1.NewScalarFromCanonicalBytes((*[32]byte)(sig[:32])); err != nil {
+		return nil, nil, fmt.Errorf("signature r: %w", err)
+	}
+	if s, err = secp256k1.NewScalarFromCanonicalBytes((*[32]byte)(sig[32:])); err != nil {
+		return nil, nil, fmt.Errorf("signature s: %w", err)
+	}
+	if r.IsZero() != 0 || s.IsZero() != 0 {
+		return nil, nil, errors.New("signature r or s is zero")
+	}
+	return r, s, nil
 }
