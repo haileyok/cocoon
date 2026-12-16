@@ -14,9 +14,11 @@ import (
 )
 
 // TestLeafRefsMatchTreeWalk applies random batches to one tree, keeping
-// LeafRefs current with Apply as the server does, and checks after every
-// batch that:
+// LeafRefs current with Apply of the batch's NetOps as the server does, and
+// checks after every batch that:
 //
+//   - NetOps lists each touched key once, from its value before the batch
+//     to its value after, against a map model of the repo;
 //   - the counts equal a fresh BuildLeafRefs of the tree;
 //   - RemovedBlocks with the counts returns exactly what it returns when it
 //     walks the tree;
@@ -58,23 +60,53 @@ func TestLeafRefsMatchTreeWalk(t *testing.T) {
 			counter := &countingStore{BlockStore: base}
 			var lastWrote map[cbor.CID][]byte
 			var readsPlain, readsCached int
+			model := map[string]cbor.CID{}
+			sawRepeat := false
 
 			for batch := 1; batch <= 150; batch++ {
 				rbs := recording_blockstore.New(counter)
 				tree = mst.LoadTree(rbs, data)
 				var ops []*Op
+				prevModel := maps.Clone(model)
+				var touched []string
 				for range 1 + rng.IntN(8) {
 					k := keys[rng.IntN(len(keys))]
 					var v *cbor.CID
 					if rng.IntN(3) > 0 {
 						c := pool[rng.IntN(len(pool))]
 						v = &c
+						model[k] = c
+					} else {
+						delete(model, k)
 					}
 					op, err := ApplyOp(tree, k, v)
 					if err != nil {
 						t.Fatal(err)
 					}
 					ops = append(ops, op)
+					if slices.Contains(touched, k) {
+						sawRepeat = true
+					} else {
+						touched = append(touched, k)
+					}
+				}
+				ops = NetOps(ops)
+				if len(ops) != len(touched) {
+					t.Fatalf("batch %d: NetOps has %d ops for %d keys", batch, len(ops), len(touched))
+				}
+				for i, op := range ops {
+					if op.Path != touched[i] {
+						t.Fatalf("batch %d: NetOps op %d is %s, want %s", batch, i, op.Path, touched[i])
+					}
+					for _, side := range []struct {
+						got *cbor.CID
+						m   map[string]cbor.CID
+					}{{op.Prev, prevModel}, {op.Value, model}} {
+						want, ok := side.m[op.Path]
+						if (side.got != nil) != ok || (ok && *side.got != want) {
+							t.Fatalf("batch %d: NetOps %s prev %v value %v, model before %v after %v", batch, op.Path, op.Prev, op.Value, prevModel[op.Path], model[op.Path])
+						}
+					}
 				}
 				newData, err := tree.WriteBlocks(rbs)
 				if err != nil {
@@ -140,8 +172,8 @@ func TestLeafRefsMatchTreeWalk(t *testing.T) {
 			if readsCached >= readsPlain {
 				t.Fatalf("reading through the last writes read %d blocks from the store, without it %d", readsCached, readsPlain)
 			}
-			if !sawShared || !sawRemovedLeaf {
-				t.Fatalf("generator too weak: shared leaves %v, removed leaves %v", sawShared, sawRemovedLeaf)
+			if !sawShared || !sawRemovedLeaf || !sawRepeat {
+				t.Fatalf("generator too weak: shared leaves %v, removed leaves %v, repeated keys %v", sawShared, sawRemovedLeaf, sawRepeat)
 			}
 		})
 	}

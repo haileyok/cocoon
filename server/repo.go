@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -279,6 +280,19 @@ func blobLink(k cidutil.Key) (lextypes.LexCIDLink, bool) {
 }
 
 func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
+	return rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, false)
+}
+
+// applyWritesSkipNoop is applyWrites for putRecord and deleteRecord: when
+// the writes change nothing (a record put with its current content, a
+// delete of an absent record), it commits nothing, emits no event and
+// returns results without a commit, as the reference PDS does for those
+// endpoints. applyWrites itself, like the reference's, always commits.
+func (rm *RepoMan) applyWritesSkipNoop(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
+	return rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, true)
+}
+
+func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error, skipNoop bool) ([]ApplyWriteResult, error) {
 	unlock := rm.s.lockRepoWrite(urepo.Did)
 	defer unlock()
 	// A taken-down account cannot write, and writes within this process are
@@ -341,6 +355,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	var newData cbor.CID
 	var rev string
 	var removedCids []cbor.CID
+	noop := false
 
 	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *openedRepo) (cbor.CID, error) {
 		// Authorize the entire batch under the write lock before persisting blocks.
@@ -526,6 +541,17 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			}
 		}
 
+		if skipNoop && !slices.ContainsFunc(ops, func(op *repocore.Op) bool {
+			return op.IsCreate() || op.IsUpdate() || op.IsDelete()
+		}) {
+			// The tree is untouched: no-op writes do not modify it.
+			noop = true
+			return rootcid, nil
+		}
+		// One op per path, from its value in the previous commit to its
+		// value in this one.
+		ops = repocore.NetOps(ops)
+
 		// commit and get the new root
 		var commitErr error
 		newroot, rev, commitErr = commitRepo(bs, r, urepo.SigningKey)
@@ -559,9 +585,15 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	}); err != nil {
 		return nil, err
 	}
+	if noop {
+		for i := range results {
+			results[i].Type = to.StringPtr(*results[i].Type + "Result")
+		}
+		return results, nil
+	}
 
 	// create a buffer for dumping our new cbor into
-	buf, err := repocore.CommitCAR(bs, newroot, newData, ops)
+	buf, err := repocore.CommitCAR(bs, newroot, newData, ops, removedCids)
 	if err != nil {
 		return nil, err
 	}

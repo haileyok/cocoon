@@ -114,6 +114,7 @@ type newResult struct {
 	car          []byte
 	writeLog     []carutil.Block
 	pathNodes    map[acbor.CID]bool // nodes the CAR carries only as op path nodes
+	changedPath  map[acbor.CID]bool // the path nodes of ops that changed a key
 	written      map[acbor.CID]bool
 	legacyCAR    []byte // the legacy firehose CAR for the same commit
 }
@@ -137,6 +138,7 @@ func (r *newRepo) apply(writes []legacyrepo.Write, rev string, signer acrypto.Pr
 		}
 		ops = append(ops, op)
 	}
+	ops = repocore.NetOps(ops)
 	commit, data, err := repocore.CommitTree(rbs, r.tree, step5DID, rev, signer)
 	if err != nil {
 		return nil, err
@@ -145,25 +147,26 @@ func (r *newRepo) apply(writes []legacyrepo.Write, rev string, signer acrypto.Pr
 	if err != nil {
 		return nil, err
 	}
-	car, err := repocore.CommitCAR(rbs, commit, data, ops)
+	car, err := repocore.CommitCAR(rbs, commit, data, ops, removed)
 	if err != nil {
 		return nil, err
 	}
 	res := &newResult{commit: commit, data: data, ops: ops, removed: removed, car: car,
-		writeLog: rbs.GetWriteLog(), pathNodes: map[acbor.CID]bool{}, written: map[acbor.CID]bool{}}
+		writeLog: rbs.GetWriteLog(), pathNodes: map[acbor.CID]bool{}, changedPath: map[acbor.CID]bool{}, written: map[acbor.CID]bool{}}
 	for _, b := range res.writeLog {
 		res.written[b.CID] = true
 	}
 	for _, op := range ops {
-		if !op.IsCreate() && !op.IsUpdate() && !op.IsDelete() {
-			continue
-		}
 		path, _, err := repocore.PathNodes(rbs, data, op.Path)
 		if err != nil {
 			return nil, err
 		}
+		changed := op.IsCreate() || op.IsUpdate() || op.IsDelete()
 		for _, c := range path {
 			res.pathNodes[c] = true
+			if changed {
+				res.changedPath[c] = true
+			}
 		}
 	}
 	return res, nil
@@ -264,16 +267,41 @@ func (p *step5Pair) batch(t *testing.T, writes []legacyrepo.Write) (*newResult, 
 	if toA(lres.Commit) != nres.commit {
 		t.Fatalf("commit CID: legacy %s, new %s", lres.Commit, nres.commit)
 	}
-	if got, want := opsString(nres.ops), legacyOpsString(lres.Ops); got != want {
+	// Legacy listed every write's op; the new side lists one per path, its
+	// net change across the batch.
+	if got, want := opsString(nres.ops), opsString(repocore.NetOps(legacyOps(lres.Ops))); got != want {
 		t.Fatalf("ops differ:\nlegacy %s\nnew    %s", want, got)
 	}
 	if got, want := cidSet(nres.removed), legacyCidSet(lres.Removed); !slices.Equal(got, want) {
 		t.Fatalf("removedCids differ:\nlegacy %v\nnew    %v", want, got)
 	}
-	// Every block the legacy CAR carried is in the new one; the new one may
-	// add path nodes.
+	// Every block the legacy CAR carried is in the new one, except records
+	// only legacy's per-write ops named (legacy carried the record of every
+	// create and update and the prev of every delete, the new CAR those of
+	// the net ops) and blocks the commit superseded (legacy carried every
+	// block it wrote). The new one may add path nodes, and the record a net
+	// delete removed.
 	car := carBlocks(t, nres.car)
+	opRecords := func(ops []*repocore.Op) map[acbor.CID]bool {
+		recs := map[acbor.CID]bool{}
+		for _, op := range ops {
+			switch {
+			case op.IsCreate() || op.IsUpdate():
+				recs[*op.Value] = true
+			case op.IsDelete():
+				recs[*op.Prev] = true
+			}
+		}
+		return recs
+	}
+	legacyRecs, newRecs := opRecords(legacyOps(lres.Ops)), opRecords(nres.ops)
 	for c, b := range lres.CARBlocks {
+		if (legacyRecs[toA(c)] && !newRecs[toA(c)]) || (slices.Contains(nres.removed, toA(c)) && !newRecs[toA(c)]) {
+			if _, ok := car[toA(c)]; ok && !nres.written[toA(c)] {
+				t.Fatalf("new firehose CAR carries %s, a record no net op names", c)
+			}
+			continue
+		}
 		if nb, ok := car[toA(c)]; !ok || !bytes.Equal(nb, b) {
 			t.Fatalf("new firehose CAR lacks legacy block %s", c)
 		}
@@ -284,7 +312,7 @@ func (p *step5Pair) batch(t *testing.T, writes []legacyrepo.Write) (*newResult, 
 		if nd, err := amst.DecodeNodeData(car[c]); err == nil && c == nres.data && len(nd.Entries) == 0 && !nd.Left.HasVal() {
 			continue
 		}
-		if _, ok := lres.CARBlocks[toI(c)]; !ok && !nres.pathNodes[c] {
+		if _, ok := lres.CARBlocks[toI(c)]; !ok && !nres.pathNodes[c] && !newRecs[c] {
 			t.Fatalf("new firehose CAR adds %s, which is not an op path node", c)
 		}
 	}
@@ -469,7 +497,11 @@ func opsString(ops []*repocore.Op) string {
 }
 
 func legacyOpsString(ops []*irepo.Operation) string {
-	var b bytes.Buffer
+	return opsString(legacyOps(ops))
+}
+
+func legacyOps(ops []*irepo.Operation) []*repocore.Op {
+	out := make([]*repocore.Op, 0, len(ops))
 	for _, op := range ops {
 		var v, pr *acbor.CID
 		if op.Value != nil {
@@ -480,9 +512,9 @@ func legacyOpsString(ops []*irepo.Operation) string {
 			c := toA(*op.Prev)
 			pr = &c
 		}
-		fmt.Fprintf(&b, "%s:%s:%s:%v%v%v;", op.Path, optCID(v), optCID(pr), op.IsCreate(), op.IsUpdate(), op.IsDelete())
+		out = append(out, &repocore.Op{Path: op.Path, Value: v, Prev: pr})
 	}
-	return b.String()
+	return out
 }
 
 func optCID(c *acbor.CID) string {
@@ -666,21 +698,22 @@ func dropBlocks(t *testing.T, car []byte, root acbor.CID, drop func(acbor.CID) b
 //   - when legacy writes an untrimmed root (the one pinned difference), the
 //     new side opens that head, repairs it and both keep writing from the
 //     repaired commit (repairLegacyHead);
-//   - commits with distinct op paths and at least one op: the #commit
-//     verifies with indigo and inverts to prevData with atmos, and the
-//     legacy CAR does too (parity);
-//   - commits writing one path twice: neither verifier accepts those, before
-//     or after Step 5, so instead the CAR is checked to carry every op's
-//     path through the new tree and its record;
-//   - commits whose writes were all no-ops are counted, not verified.
+//   - every commit: the #commit verifies with indigo and inverts to
+//     prevData with atmos;
+//   - commits writing distinct paths with at least one change: the legacy
+//     CAR verifies too (parity);
+//   - commits writing one path twice, or changing nothing, are counted:
+//     legacy listed a path twice (which neither verifier accepts) or sent a
+//     CAR without the tree's root, so they have no parity.
 //
 // Negative controls: dropping the path nodes from the CAR must break every
-// verified commit, and dropping only the ones the commit did not write must
-// break every commit that has such nodes.
+// verified commit, and dropping only the ones the commit did not write, on
+// the paths of ops that changed a key, must break every commit that has
+// such nodes.
 func TestStep5WritesMatchLegacy(t *testing.T) {
 	r := rand.New(rand.NewSource(5))
 	runs := trials(6, testing.Short())
-	var commits, legacyBad, repairs, afterRepair, dupBatches, dupChecked, emptyBatches, extraCommits, extraNodes, dropAllBad, dropExtraBad, withOps int
+	var commits, legacyBad, repairs, afterRepair, dupBatches, emptyBatches, extraCommits, extraNodes, dropAllBad, dropExtraBad, withOps int
 	for run := range runs {
 		p := newStep5Pair(t)
 		live := map[string][]byte{}
@@ -696,7 +729,7 @@ func TestStep5WritesMatchLegacy(t *testing.T) {
 			}
 			commits++
 			var extra int
-			for c := range res.pathNodes {
+			for c := range res.changedPath {
 				if !res.written[c] {
 					extra++
 				}
@@ -705,37 +738,23 @@ func TestStep5WritesMatchLegacy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// A batch writing one path twice emits two ops on it, before
-			// and after Step 5; neither verifier accepts that. Check the
-			// CAR is complete for its ops instead.
-			if duplicateOpPaths(res.ops) {
-				dupBatches++
-				if err := carCoversOps(t, res.car, res); err != nil {
-					t.Fatalf("run %d batch %d: %v", run, i, err)
-				}
-				// Negative control: without the path nodes it does not.
-				if len(res.pathNodes) > 0 && carCoversOps(t, dropBlocks(t, res.car, res.commit, func(c acbor.CID) bool { return res.pathNodes[c] }), res) == nil {
-					t.Fatalf("run %d batch %d: CAR check passed without path nodes", run, i)
-				}
-				dupChecked++
-				continue
-			}
-			// So is a batch whose writes were all no-ops: its CAR has no
-			// tree nodes, as before.
-			if len(res.pathNodes) == 0 {
-				emptyBatches++
-				continue
-			}
 			if err := verifyCommit(p.ctx, res, res.car, prevData, rev.Rev, since); err != nil {
 				t.Fatalf("run %d batch %d: %v (writes %v)", run, i, err, writes)
 			}
 			if p.repairs > 0 {
 				afterRepair++
 			}
-			// The legacy CAR verified too: indigo rewrote every path node,
-			// so its CAR carried them.
-			if verifyCommit(p.ctx, res, res.legacyCAR, prevData, rev.Rev, since) != nil {
-				legacyBad++
+			switch {
+			case writesPathTwice(writes):
+				dupBatches++
+			case !slices.ContainsFunc(res.ops, func(op *repocore.Op) bool { return op.IsCreate() || op.IsUpdate() || op.IsDelete() }):
+				emptyBatches++
+			default:
+				// The legacy CAR verified too: indigo rewrote every path
+				// node, so its CAR carried them.
+				if verifyCommit(p.ctx, res, res.legacyCAR, prevData, rev.Rev, since) != nil {
+					legacyBad++
+				}
 			}
 			withOps++
 			if verifyCommit(p.ctx, res, dropBlocks(t, res.car, res.commit, func(c acbor.CID) bool { return res.pathNodes[c] }), prevData, rev.Rev, since) != nil {
@@ -744,7 +763,7 @@ func TestStep5WritesMatchLegacy(t *testing.T) {
 			if extra > 0 {
 				extraCommits++
 				extraNodes += extra
-				if verifyCommit(p.ctx, res, dropBlocks(t, res.car, res.commit, func(c acbor.CID) bool { return res.pathNodes[c] && !res.written[c] }), prevData, rev.Rev, since) != nil {
+				if verifyCommit(p.ctx, res, dropBlocks(t, res.car, res.commit, func(c acbor.CID) bool { return res.changedPath[c] && !res.written[c] }), prevData, rev.Rev, since) != nil {
 					dropExtraBad++
 				}
 			}
@@ -755,8 +774,8 @@ func TestStep5WritesMatchLegacy(t *testing.T) {
 		}
 		repairs += p.repairs
 	}
-	t.Logf("%d commits; %d legacy untrimmed roots repaired, %d verified commits after a repair; %d writing one path twice (CAR checked: %d), %d with no ops; %d verified commits with ops; %d carried path nodes the commit did not write (%d nodes); dropping every path node broke %d; dropping only the unwritten ones broke %d; the legacy CAR failed verification for %d",
-		commits, repairs, afterRepair, dupBatches, dupChecked, emptyBatches, withOps, extraCommits, extraNodes, dropAllBad, dropExtraBad, legacyBad)
+	t.Logf("%d commits; %d legacy untrimmed roots repaired, %d verified commits after a repair; %d writing one path twice, %d with no ops; %d verified commits; %d carried path nodes the commit did not write (%d nodes); dropping every path node broke %d; dropping only the unwritten ones broke %d; the legacy CAR failed verification for %d",
+		commits, repairs, afterRepair, dupBatches, emptyBatches, withOps, extraCommits, extraNodes, dropAllBad, dropExtraBad, legacyBad)
 	switch {
 	case commits == 0 || withOps == 0:
 		t.Fatal("no commits verified")
@@ -766,8 +785,8 @@ func TestStep5WritesMatchLegacy(t *testing.T) {
 		t.Fatalf("negative control: dropping path nodes broke only %d of %d commits", dropAllBad, withOps)
 	case dropExtraBad != extraCommits:
 		t.Fatalf("negative control: dropping unwritten path nodes broke only %d of %d commits", dropExtraBad, extraCommits)
-	case dupChecked != dupBatches:
-		t.Fatalf("checked %d of %d duplicate-path batches", dupChecked, dupBatches)
+	case dupBatches == 0 || emptyBatches == 0:
+		t.Fatalf("generator too weak: %d batches writing one path twice, %d changing nothing", dupBatches, emptyBatches)
 	}
 	// The fixed seed reaches the untrimmed root and keeps writing after
 	// the repair; if it stops doing so, the repair path is untested here.
@@ -776,41 +795,13 @@ func TestStep5WritesMatchLegacy(t *testing.T) {
 	}
 }
 
-// carCoversOps checks a #commit CAR alone holds the commit, the path
-// through the new tree to every op's key, and every created or updated
-// record: what a relay needs to read the commit's ops.
-func carCoversOps(t *testing.T, carBytes []byte, res *newResult) error {
-	t.Helper()
-	car := memDB(carBlocks(t, carBytes))
-	if _, ok := car[res.commit]; !ok {
-		return fmt.Errorf("CAR lacks the commit")
-	}
-	for _, op := range res.ops {
-		if !op.IsCreate() && !op.IsUpdate() && !op.IsDelete() {
-			continue
-		}
-		if _, _, err := repocore.PathNodes(car, res.data, op.Path); err != nil {
-			return fmt.Errorf("CAR lacks the path to %s: %w", op.Path, err)
-		}
-		if op.Value != nil {
-			if _, ok := car[*op.Value]; !ok {
-				return fmt.Errorf("CAR lacks the record of %s", op.Path)
-			}
-		}
-	}
-	return nil
-}
-
-func duplicateOpPaths(ops []*repocore.Op) bool {
+func writesPathTwice(writes []legacyrepo.Write) bool {
 	seen := map[string]bool{}
-	for _, op := range ops {
-		if !op.IsCreate() && !op.IsUpdate() && !op.IsDelete() {
-			continue
-		}
-		if seen[op.Path] {
+	for _, w := range writes {
+		if seen[w.Path] {
 			return true
 		}
-		seen[op.Path] = true
+		seen[w.Path] = true
 	}
 	return false
 }

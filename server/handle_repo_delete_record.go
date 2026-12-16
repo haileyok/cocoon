@@ -54,7 +54,7 @@ func (s *Server) handleDeleteRecord(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	results, err := s.repoman.applyWrites(ctx, repo.Repo, []Op{
+	results, err := s.repoman.applyWritesSkipNoop(ctx, repo.Repo, []Op{
 		{
 			Type:       OpTypeDelete,
 			Collection: req.Collection,

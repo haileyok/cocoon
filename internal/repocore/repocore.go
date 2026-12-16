@@ -59,6 +59,29 @@ func (op *Op) IsUpdate() bool {
 
 func (op *Op) IsDelete() bool { return op.Value == nil && op.Prev != nil }
 
+// NetOps reduces ops, in the order ApplyOp produced them, to one op per
+// path: the value before the first op on the path and the value after the
+// last, in order of first appearance. A #commit may list a path only once
+// (atmos's and indigo's verifiers reject a repeated path), and its prev
+// must be the value in the previous commit. A path whose value did not
+// change keeps an op that is none of create, update or delete: it is not
+// listed (indigo's verifier rejects an update whose cid is its prev), but
+// the commit still carries its proof.
+func NetOps(ops []*Op) []*Op {
+	at := make(map[string]int, len(ops))
+	out := make([]*Op, 0, len(ops))
+	for _, op := range ops {
+		if i, ok := at[op.Path]; ok {
+			out[i].Value = op.Value
+			continue
+		}
+		at[op.Path] = len(out)
+		n := *op
+		out = append(out, &n)
+	}
+	return out
+}
+
 // ApplyOp is indigo's repo.ApplyOp on an atmos tree: it inserts val at path,
 // or removes path when val is nil, and returns the operation with the value
 // it replaced. Writing the value already present, or removing an absent key,
