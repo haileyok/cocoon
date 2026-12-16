@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -857,6 +858,67 @@ func TestOauthCodeExchangeFailedCheckConsumesAfterDisconnect(t *testing.T) {
 	}
 	if n := countAuthRequests(t, s); n != 0 {
 		t.Fatalf("a failed check left the code usable after the client went away (%d left): %d %s", n, w.Code, w.Body.String())
+	}
+}
+
+// A code whose account is gone is consumed with invalid_grant, as in the
+// reference. A lookup that fails for any other reason (an outage, or the
+// client going away) answers 500 and keeps the code for a retry.
+func TestOauthCodeExchangeAccountLookup(t *testing.T) {
+	for _, outcome := range []string{"account deleted", "lookup error", "client disconnect"} {
+		t.Run(outcome, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			exchange := seedExchangeCodes(t, s, account, nil, "lookup-code")
+			reqCtx, disconnect := context.WithCancel(t.Context())
+			defer disconnect()
+			var failed atomic.Bool
+			switch outcome {
+			case "account deleted":
+				if err := s.db.Exec(t.Context(), "DELETE FROM repos WHERE did = ?", nil, account.Did).Error; err != nil {
+					t.Fatal(err)
+				}
+			case "lookup error", "client disconnect":
+				// Fail the first account lookup only.
+				if err := s.db.Client().Callback().Row().Before("gorm:row").Register("fail-account-lookup", func(tx *gorm.DB) {
+					if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos") || !failed.CompareAndSwap(false, true) {
+						return
+					}
+					if outcome == "lookup error" {
+						_ = tx.AddError(errors.New("injected account lookup failure"))
+					} else {
+						disconnect()
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w := httptest.NewRecorder()
+			s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, exchange("lookup-code", "")).WithContext(reqCtx))
+			if outcome == "account deleted" {
+				assertInvalidGrant(t, w)
+				if !strings.Contains(w.Body.String(), "Account no longer exists") {
+					t.Fatalf("deleted account: %s", w.Body.String())
+				}
+				if n := countAuthRequests(t, s); n != 0 {
+					t.Fatalf("a code for a deleted account was kept (%d left)", n)
+				}
+				return
+			}
+			if !failed.Load() {
+				t.Fatalf("the account lookup was never reached: %d %s", w.Code, w.Body.String())
+			}
+			if w.Code/100 != 5 && w.Code != 499 {
+				t.Fatalf("%s: %d %s, want a server error", outcome, w.Code, w.Body.String())
+			}
+			if n := countAuthRequests(t, s); n != 1 {
+				t.Fatalf("%s burned the code: %d %s", outcome, w.Code, w.Body.String())
+			}
+			w = httptest.NewRecorder()
+			s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, exchange("lookup-code", "")))
+			if w.Code != 200 {
+				t.Fatalf("retry after %s: %d %s, want 200", outcome, w.Code, w.Body.String())
+			}
+		})
 	}
 }
 

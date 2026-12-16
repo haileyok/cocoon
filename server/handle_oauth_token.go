@@ -171,8 +171,14 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		}
 
 		repo, err := s.getRepoActorByDid(ctx, *authReq.Sub)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return invalidCode("Account no longer exists")
+		}
 		if err != nil {
-			return rejectCode(func() error { return helpers.InputError(e, to.StringPtr("unable to find actor")) })
+			// A failed lookup (an outage, or the client going away) is not
+			// a failed check on the code, so the code is kept for a retry.
+			logger.Error("error finding account for authorization code", "error", err)
+			return helpers.ServerError(e, nil)
 		}
 		if authReq.SessionVersion != repo.SessionVersion {
 			return invalidCode("Session revoked")
