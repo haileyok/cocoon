@@ -295,7 +295,7 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := func(nsid string, body any) *httptest.ResponseRecorder {
+	send := func(nsid string, body any) *httptest.ResponseRecorder {
 		t.Helper()
 		data, err := json.Marshal(body)
 		if err != nil {
@@ -306,10 +306,31 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 		r.Header.Set("Authorization", "Bearer "+session.AccessToken)
 		w := httptest.NewRecorder()
 		s.echo.ServeHTTP(w, r)
+		return w
+	}
+	request := func(nsid string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		w := send(nsid, body)
 		if w.Code != 200 {
 			t.Fatalf("%s: %d %s", nsid, w.Code, w.Body.String())
 		}
 		return w
+	}
+	// A client cannot write to a deactivated repo, as in the reference PDS.
+	refused := func(nsid string, body any) {
+		t.Helper()
+		if w := send(nsid, body); w.Code != 401 || !bytes.Contains(w.Body.Bytes(), []byte(`"AccountDeactivated"`)) {
+			t.Fatalf("%s on a deactivated account: %d %s", nsid, w.Code, w.Body.String())
+		}
+	}
+	// cocoon's own writers still stage writes in an inactive repo.
+	stage := func(ops ...Op) []ApplyWriteResult {
+		t.Helper()
+		results, err := s.repoman.applyWrites(context.Background(), mustRepoActor(t, s, account.Did).Repo, ops, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return results
 	}
 	readEvents := func() []*firehose.Event {
 		t.Helper()
@@ -323,17 +344,20 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 		return got
 	}
 	write := ComAtprotoRepoPutRecordInput{Repo: account.Did, Collection: "app.bsky.feed.post", Rkey: "kept", Record: postRecord("draft")}
-	request("repo.createRecord", write)
-	write.Record = postRecord("staged")
-	w := request("repo.putRecord", write)
-	var saved ApplyWriteResult
-	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil {
-		t.Fatal(err)
-	}
-	request("repo.applyWrites", ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
+	before := mustRepoActor(t, s, account.Did)
+	refused("repo.createRecord", write)
+	refused("repo.putRecord", write)
+	refused("repo.applyWrites", ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
 		{Type: OpTypeCreate.String(), Collection: write.Collection, Rkey: "removed", Value: rmPostRecord("temporary")},
 	}})
-	request("repo.deleteRecord", ComAtprotoRepoDeleteRecordInput{Repo: account.Did, Collection: write.Collection, Rkey: "removed"})
+	refused("repo.deleteRecord", ComAtprotoRepoDeleteRecordInput{Repo: account.Did, Collection: write.Collection, Rkey: "removed"})
+	if after := mustRepoActor(t, s, account.Did); !bytes.Equal(after.Root, before.Root) || after.Rev != before.Rev {
+		t.Fatal("a refused write changed the repo")
+	}
+	stage(Op{Type: OpTypeCreate, Collection: write.Collection, Rkey: strPtr("kept"), Record: rmPostRecord("draft")})
+	saved := stage(Op{Type: OpTypeUpdate, Collection: write.Collection, Rkey: strPtr("kept"), Record: rmPostRecord("staged")})[0]
+	stage(Op{Type: OpTypeCreate, Collection: write.Collection, Rkey: strPtr("removed"), Record: rmPostRecord("temporary")})
+	stage(Op{Type: OpTypeDelete, Collection: write.Collection, Rkey: strPtr("removed")})
 	staged := mustRepoActor(t, s, account.Did)
 	leaves := walkMstLeaves(t, s, account.Did)
 	if staged.Active() || saved.Cid == nil || len(leaves) != 1 || leaves[write.Collection+"/kept"].String() != *saved.Cid {
@@ -366,7 +390,7 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 	}
 	request("server.deactivateAccount", map[string]any{})
 	write.Record = postRecord("private again")
-	request("repo.putRecord", write)
+	refused("repo.putRecord", write)
 	got = readEvents()
 	if len(got) != 5 || got[4].RepoAccount == nil || got[4].RepoAccount.Active {
 		t.Fatal("writes after deactivation published an event")

@@ -41,6 +41,10 @@ func (s *Server) handleDeleteRecord(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
+	if refused, err := refuseInactiveRepoWrite(e, &repo.Repo); refused {
+		return err
+	}
+
 	if !s.hasRepoScope(e, req.Collection, "delete") {
 		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=delete", req.Collection))
 	}

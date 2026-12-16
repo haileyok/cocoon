@@ -43,6 +43,10 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
+	if refused, err := refuseInactiveRepoWrite(e, &repo.Repo); refused {
+		return err
+	}
+
 	swapCommit, err := parseRepoSwap(req.SwapCommit, false)
 	if err != nil {
 		return helpers.InputError(e, nil)
