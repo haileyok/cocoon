@@ -132,31 +132,42 @@ func TestClientAssertionClaims(t *testing.T) {
 }
 
 // TestClientAssertionReplay verifies that an accepted client assertion cannot
-// be used again (oauth-provider.ts authenticateClient: replayManager.uniqueAuth).
+// be used again (oauth-provider.ts authenticateClient: replayManager.uniqueAuth),
+// at PAR or at the token endpoint.
 func TestClientAssertionReplay(t *testing.T) {
 	s := newTestServer(t)
 	attachOauthProvider(t, s)
 	c := newConfidentialClient(t)
 	opts := &provider.AuthenticateClientOptions{AllowMissingDpopProof: true}
+	use := func(cc *confidentialClient, assertion string, consume func(string, *provider.ClientAuth) error) error {
+		client, auth, err := s.oauthProvider.AuthenticateClient(t.Context(), cc.credentials(assertion), nil, opts)
+		if err != nil {
+			return err
+		}
+		return consume(client.Metadata.ClientID, auth)
+	}
+	par, token := s.oauthProvider.ConsumeParAssertion, s.oauthProvider.ConsumeTokenAssertion
 
 	assertion := c.assertion(t, nil)
-	if _, _, err := s.oauthProvider.AuthenticateClient(t.Context(), c.credentials(assertion), nil, opts); err != nil {
+	if err := use(c, assertion, par); err != nil {
 		t.Fatalf("first use rejected: %v", err)
 	}
-	if _, _, err := s.oauthProvider.AuthenticateClient(t.Context(), c.credentials(assertion), nil, opts); err == nil || !strings.Contains(err.Error(), "jti reused") {
-		t.Fatalf("replayed client assertion: err = %v, want jti reused", err)
+	for name, consume := range map[string]func(string, *provider.ClientAuth) error{"par": par, "token": token} {
+		if err := use(c, assertion, consume); err == nil || !strings.Contains(err.Error(), "jti reused") {
+			t.Fatalf("replayed client assertion at %s: err = %v, want jti reused", name, err)
+		}
 	}
 	// A fresh assertion from the same client is still accepted.
-	if _, _, err := s.oauthProvider.AuthenticateClient(t.Context(), c.credentials(c.assertion(t, nil)), nil, opts); err != nil {
+	if err := use(c, c.assertion(t, nil), token); err != nil {
 		t.Fatalf("fresh assertion rejected: %v", err)
 	}
 	// The jti is scoped to the client: another client may use the same value.
 	other := newConfidentialClient(t)
 	jti := "shared-jti"
-	if _, _, err := s.oauthProvider.AuthenticateClient(t.Context(), c.credentials(c.assertion(t, func(m jwt.MapClaims) { m["jti"] = jti })), nil, opts); err != nil {
+	if err := use(c, c.assertion(t, func(m jwt.MapClaims) { m["jti"] = jti }), par); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.oauthProvider.AuthenticateClient(t.Context(), other.credentials(other.assertion(t, func(m jwt.MapClaims) { m["jti"] = jti })), nil, opts); err != nil {
+	if err := use(other, other.assertion(t, func(m jwt.MapClaims) { m["jti"] = jti }), par); err != nil {
 		t.Fatalf("another client's jti collided: %v", err)
 	}
 }
@@ -193,10 +204,11 @@ func TestClientAssertionReplayAtPar(t *testing.T) {
 	// Each push carries a fresh DPoP proof, so only the assertion repeats.
 	rec := push()
 	var body struct {
-		Error string `json:"error"`
+		Error       string `json:"error"`
+		Description string `json:"error_description"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &body)
-	if rec.Code != 400 || !strings.Contains(body.Error, "jti reused") {
+	if rec.Code != 400 || body.Error != "invalid_grant" || !strings.Contains(body.Description, "jti reused") {
 		t.Fatalf("replayed push: %d %s, want 400 for a reused jti", rec.Code, rec.Body.String())
 	}
 	if n := countAuthRequests(t, s); n != 1 {

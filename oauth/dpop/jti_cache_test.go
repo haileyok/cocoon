@@ -15,15 +15,19 @@ func (c *fakeClock) now() time.Time          { return c.t }
 func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
 func newTestReplayCache(max int) (*ReplayCache, *fakeClock) {
+	return newTestReplayCachePools(ReplayLimits{Max: max, MaxPerNamespace: max})
+}
+
+func newTestReplayCachePools(pools ...ReplayLimits) (*ReplayCache, *fakeClock) {
 	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
-	c := NewReplayCache(max)
+	c := NewReplayCache(pools...)
 	c.now = clock.now
 	return c, clock
 }
 
 func mustUnique(t *testing.T, c *ReplayCache, key string, ttl time.Duration) bool {
 	t.Helper()
-	unique, err := c.Unique(key, ttl)
+	unique, err := c.Unique(0, "", key, ttl)
 	if err != nil {
 		t.Fatalf("Unique(%q): %v", key, err)
 	}
@@ -53,7 +57,7 @@ func TestReplayCacheNeverForgetsALiveEntry(t *testing.T) {
 	}
 	full := 0
 	for i := 0; i < 2*max; i++ {
-		if _, err := c.Unique(fmt.Sprintf("flood-%d", i), time.Minute); errors.Is(err, ErrReplayCacheFull) {
+		if _, err := c.Unique(0, "", fmt.Sprintf("flood-%d", i), time.Minute); errors.Is(err, ErrReplayCacheFull) {
 			full++
 		} else if err != nil {
 			t.Fatal(err)
@@ -62,11 +66,11 @@ func TestReplayCacheNeverForgetsALiveEntry(t *testing.T) {
 	if full == 0 {
 		t.Fatal("cache accepted more live entries than its cap")
 	}
-	if c.Len() > max {
-		t.Fatalf("cache holds %d entries, cap %d", c.Len(), max)
+	if c.Len(0) > max {
+		t.Fatalf("cache holds %d entries, cap %d", c.Len(0), max)
 	}
 	clock.advance(59 * time.Second)
-	if unique, _ := c.Unique("victim", time.Minute); unique {
+	if unique, _ := c.Unique(0, "", "victim", time.Minute); unique {
 		t.Fatal("flooding the cache let a live key be used again")
 	}
 }
@@ -89,7 +93,7 @@ func TestReplayCacheExpiresEntries(t *testing.T) {
 	}
 	clock.advance(replayBucketWidth)
 	mustUnique(t, c, "new", 10*time.Second)
-	if n := c.Len(); n != 2 {
+	if n := c.Len(0); n != 2 {
 		t.Fatalf("expired entries not dropped: %d entries remain, want 2", n)
 	}
 	if n := len(c.buckets); n > 2 {
@@ -103,7 +107,7 @@ func TestReplayCacheFullDropsExpiredFirst(t *testing.T) {
 	for _, k := range []string{"a", "b", "c"} {
 		mustUnique(t, c, k, 5*time.Second)
 	}
-	if _, err := c.Unique("d", 5*time.Second); !errors.Is(err, ErrReplayCacheFull) {
+	if _, err := c.Unique(0, "", "d", 5*time.Second); !errors.Is(err, ErrReplayCacheFull) {
 		t.Fatalf("full cache: err = %v, want ErrReplayCacheFull", err)
 	}
 	clock.advance(5*time.Second + replayBucketWidth)
@@ -123,7 +127,7 @@ func TestReplayCacheFullRefusalDoesNoScan(t *testing.T) {
 		}
 		start := time.Now()
 		for i := 0; i < 2000; i++ {
-			if _, err := c.Unique(fmt.Sprintf("refused-%d", i), time.Minute); !errors.Is(err, ErrReplayCacheFull) {
+			if _, err := c.Unique(0, "", fmt.Sprintf("refused-%d", i), time.Minute); !errors.Is(err, ErrReplayCacheFull) {
 				t.Fatalf("err = %v, want ErrReplayCacheFull", err)
 			}
 		}
@@ -162,4 +166,46 @@ func TestReplayCacheReturnsMemory(t *testing.T) {
 		t.Fatalf("after expiry the cache still holds %d of the %d bytes the flood added", kept, grown)
 	}
 	runtime.KeepAlive(c)
+}
+
+// One namespace (a client or an account) can only fill its own share of a
+// pool; others keep working, and its share frees up as its entries expire.
+func TestReplayCacheNamespaceQuota(t *testing.T) {
+	c, clock := newTestReplayCachePools(ReplayLimits{Max: 100, MaxPerNamespace: 3})
+	for i := 0; i < 3; i++ {
+		if ok, err := c.Unique(0, "alice", fmt.Sprintf("a-%d", i), time.Minute); !ok || err != nil {
+			t.Fatalf("alice %d: %v %v", i, ok, err)
+		}
+	}
+	if _, err := c.Unique(0, "alice", "a-over", time.Minute); !errors.Is(err, ErrReplayCacheFull) {
+		t.Fatalf("alice over quota: err = %v, want ErrReplayCacheFull", err)
+	}
+	if ok, err := c.Unique(0, "bob", "b-0", time.Minute); !ok || err != nil {
+		t.Fatalf("bob blocked by alice's quota: %v %v", ok, err)
+	}
+	clock.advance(time.Minute + replayBucketWidth)
+	if ok, err := c.Unique(0, "alice", "a-later", time.Minute); !ok || err != nil {
+		t.Fatalf("alice after expiry: %v %v", ok, err)
+	}
+	if n := len(c.namespaces); n != 1 {
+		t.Fatalf("%d namespaces tracked after expiry, want 1", n)
+	}
+}
+
+// Pools have their own capacity, but an identifier is single-use across the
+// whole cache.
+func TestReplayCachePoolsShareKeysNotCapacity(t *testing.T) {
+	c, _ := newTestReplayCachePools(ReplayLimits{Max: 1, MaxPerNamespace: 1}, ReplayLimits{Max: 10, MaxPerNamespace: 10})
+	if ok, err := c.Unique(0, "", "first", time.Minute); !ok || err != nil {
+		t.Fatalf("pool 0: %v %v", ok, err)
+	}
+	if _, err := c.Unique(0, "", "second", time.Minute); !errors.Is(err, ErrReplayCacheFull) {
+		t.Fatalf("pool 0 over cap: err = %v", err)
+	}
+	if ok, err := c.Unique(1, "", "second", time.Minute); !ok || err != nil {
+		t.Fatalf("pool 1 blocked by a full pool 0: %v %v", ok, err)
+	}
+	if ok, err := c.Unique(1, "", "first", time.Minute); ok || err != nil {
+		t.Fatalf("a key used in pool 0 was accepted in pool 1: %v %v", ok, err)
+	}
 }

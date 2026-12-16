@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,13 @@ type limitWindow struct {
 // take records one event for key unless the key has reached limit in its
 // current window, in which case it reports false.
 func (l *windowLimiter) take(key string, window time.Duration, limit int, now time.Time) bool {
+	return l.takeCapped(key, window, limit, 0, now)
+}
+
+// takeCapped is take with at most maxKeys keys tracked (0 for no cap). At
+// the cap a key not already tracked is refused (fail closed) until finished
+// windows are dropped by the periodic sweep; tracked keys are unaffected.
+func (l *windowLimiter) takeCapped(key string, window time.Duration, limit, maxKeys int, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.windows == nil {
@@ -49,6 +57,9 @@ func (l *windowLimiter) take(key string, window time.Duration, limit int, now ti
 		l.lastSweep = now
 	}
 	w := l.windows[key]
+	if w == nil && maxKeys > 0 && len(l.windows) >= maxKeys {
+		return false
+	}
 	if w == nil || now.Sub(w.start) >= window {
 		w = &limitWindow{start: now}
 		l.windows[key] = w
@@ -68,7 +79,7 @@ type loginLimiter struct {
 // allow records one password attempt for identifier from the request's
 // client IP, and reports whether it is within the limits.
 func (l *loginLimiter) allow(e echo.Context, identifier string) bool {
-	key := strings.ToLower(strings.TrimSpace(identifier)) + "-" + e.RealIP()
+	key := strings.ToLower(strings.TrimSpace(identifier)) + "-" + clientAddressKey(e.RealIP())
 	now := time.Now()
 	ok := true
 	for i, lim := range loginLimits {
@@ -92,6 +103,14 @@ func rateLimitExceeded(e echo.Context) error {
 // client assertion replay caches.
 const oauthLimitWindow = time.Minute
 
+// oauthLimiterMaxKeys caps the addresses the OAuth limiter tracks (about
+// 100 bytes each). At the cap, new addresses are refused (fail closed) until
+// the next sweep, at most oauthLimitWindow later. Filling it takes requests
+// from 100k distinct addresses or IPv6 /64s within one window; failing open
+// instead would let such a botnet bypass the limits and fill the replay
+// caches, refusing everyone for longer.
+const oauthLimiterMaxKeys = 100_000
+
 var oauthEndpointLimits = map[string]int{
 	"par":    30,
 	"token":  60,
@@ -106,11 +125,31 @@ func (s *Server) oauthRateLimit(endpoint string) echo.MiddlewareFunc {
 	}
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(e echo.Context) error {
-			if !s.oauthLimits.take(endpoint+"-"+e.RealIP(), oauthLimitWindow, limit, time.Now()) {
+			if !s.oauthLimits.takeCapped(endpoint+"-"+clientAddressKey(e.RealIP()), oauthLimitWindow, limit, oauthLimiterMaxKeys, time.Now()) {
 				e.Response().Header().Set("Retry-After", "60")
 				return rateLimitExceeded(e)
 			}
 			return next(e)
 		}
 	}
+}
+
+// clientAddressKey is the rate-limit key for a client address: an IPv4
+// address as is, an IPv6 address by its /64, since a single host or site is
+// usually given a whole /64 and could otherwise rotate through it freely.
+// An unparseable value is used as is.
+func clientAddressKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String()
+	}
+	prefix, err := addr.WithZone("").Prefix(64)
+	if err != nil {
+		return ip
+	}
+	return prefix.String()
 }

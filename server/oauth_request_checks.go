@@ -30,9 +30,10 @@ func checkAtprotoAuthorizationRequest(req provider.ParRequest) (string, string) 
 	return "", ""
 }
 
-// replayCacheRetryAfter is the Retry-After given when a replay cache is full:
-// entries expire in buckets of a few seconds, so room appears soon.
-const replayCacheRetryAfter = "30"
+// replayCacheRetryAfter is the Retry-After given when a replay cache is full.
+// Entries live about four minutes (DpopReplayTTL), so room appears within
+// that; two minutes is a reasonable first retry.
+const replayCacheRetryAfter = "120"
 
 // replayCacheFull answers a request refused because a replay cache is full:
 // a temporary, server-side condition, not a client error.
@@ -44,22 +45,50 @@ func replayCacheFull(e echo.Context) error {
 	})
 }
 
-// consumeOauthDpopProof records the jti of a DPoP proof that passed
-// CheckProof at an OAuth endpoint. On failure it writes the response and
-// returns handled; a nil proof is nothing to record.
-func (s *Server) consumeOauthDpopProof(e echo.Context, proof *dpop.Proof) (handled bool, err error) {
-	if proof == nil {
-		return false, nil
-	}
-	switch err := s.oauthProvider.DpopManager.ConsumeOauthProof(proof); {
+// replayRecordError answers a request whose DPoP proof or client assertion
+// could not be recorded. It returns nil if err is nil.
+func replayRecordError(e echo.Context, err error) error {
+	switch {
 	case err == nil:
-		return false, nil
+		return nil
 	case errors.Is(err, dpop.ErrReplayCacheFull):
-		return true, replayCacheFull(e)
+		return replayCacheFull(e)
+	case errors.Is(err, dpop.ErrProofReplayed):
+		return e.JSON(400, map[string]string{"error": "invalid_dpop_proof", "error_description": err.Error()})
 	default:
-		return true, e.JSON(400, map[string]string{
-			"error":             "invalid_dpop_proof",
-			"error_description": err.Error(),
-		})
+		// As the reference: a reused client assertion jti is invalid_grant.
+		return e.JSON(400, map[string]string{"error": "invalid_grant", "error_description": err.Error()})
 	}
+}
+
+// recordParCredentials records the DPoP proof and client assertion of a
+// pushed authorization request that passed every check, against the
+// client's share of the PAR pools. It returns a non-nil response error if
+// the request must be refused.
+func (s *Server) recordParCredentials(e echo.Context, proof *dpop.Proof, clientID string, auth *provider.ClientAuth) (handled bool, err error) {
+	if proof != nil {
+		if err := s.oauthProvider.DpopManager.ConsumeParProof(proof, clientID); err != nil {
+			return true, replayRecordError(e, err)
+		}
+	}
+	if err := s.oauthProvider.ConsumeParAssertion(clientID, auth); err != nil {
+		return true, replayRecordError(e, err)
+	}
+	return false, nil
+}
+
+// recordTokenCredentials records the DPoP proof (against the account's
+// share) and client assertion (against the client's share) of a token
+// request whose code or refresh token has been validated, before anything
+// is issued.
+func (s *Server) recordTokenCredentials(e echo.Context, proof *dpop.Proof, sub, clientID string, auth *provider.ClientAuth) (handled bool, err error) {
+	if proof != nil {
+		if err := s.oauthProvider.DpopManager.ConsumeTokenProof(proof, sub); err != nil {
+			return true, replayRecordError(e, err)
+		}
+	}
+	if err := s.oauthProvider.ConsumeTokenAssertion(clientID, auth); err != nil {
+		return true, replayRecordError(e, err)
+	}
+	return false, nil
 }

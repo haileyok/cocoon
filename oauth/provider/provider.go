@@ -13,7 +13,9 @@ type Provider struct {
 	hostname string
 
 	// clientAuthReplay holds the jti of every accepted private_key_jwt
-	// client assertion until the assertion could no longer be accepted.
+	// client assertion until the assertion could no longer be accepted. A
+	// jti is single-use across PAR and token, but each has its own pool, so
+	// a flood of assertions at PAR cannot refuse refreshes.
 	clientAuthReplay *dpop.ReplayCache
 }
 
@@ -21,21 +23,32 @@ type Args struct {
 	Hostname          string
 	ClientManagerArgs client.ManagerArgs
 	DpopManagerArgs   dpop.ManagerArgs
-	// ClientAssertionCacheSize caps the client assertion replay cache;
-	// 0 means constants.ReplayCacheMaxEntries.
-	ClientAssertionCacheSize int
+	// Client assertion replay limits for PAR and token requests; a zero
+	// value means the default from constants.
+	ParAssertionLimits   dpop.ReplayLimits
+	TokenAssertionLimits dpop.ReplayLimits
 }
 
+// Pools of clientAuthReplay.
+const (
+	parAssertionPool = iota
+	tokenAssertionPool
+)
+
 func NewProvider(args Args) *Provider {
-	if args.ClientAssertionCacheSize == 0 {
-		args.ClientAssertionCacheSize = constants.ReplayCacheMaxEntries
+	def := dpop.ReplayLimits{Max: constants.ClientAssertionReplayMax, MaxPerNamespace: constants.ClientAssertionReplayPerClient}
+	if args.ParAssertionLimits == (dpop.ReplayLimits{}) {
+		args.ParAssertionLimits = def
+	}
+	if args.TokenAssertionLimits == (dpop.ReplayLimits{}) {
+		args.TokenAssertionLimits = def
 	}
 	return &Provider{
 		ClientManager: client.NewManager(args.ClientManagerArgs),
 		DpopManager:   dpop.NewManager(args.DpopManagerArgs),
 		hostname:      args.Hostname,
 
-		clientAuthReplay: dpop.NewReplayCache(args.ClientAssertionCacheSize),
+		clientAuthReplay: dpop.NewReplayCache(args.ParAssertionLimits, args.TokenAssertionLimits),
 	}
 }
 

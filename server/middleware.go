@@ -376,8 +376,9 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 
 		// Record the proof only now that it is bound to a live token, so
 		// requests without a valid token cannot fill the cache, but before
-		// the request proceeds.
-		if err := s.oauthProvider.DpopManager.ConsumeResourceProof(proof); err != nil {
+		// the request proceeds. It counts against the account's share, so
+		// one account cannot fill the cache for everyone.
+		if err := s.oauthProvider.DpopManager.ConsumeResourceProof(proof, oauthToken.Sub); err != nil {
 			if errors.Is(err, dpop.ErrReplayCacheFull) {
 				return replayCacheFull(e)
 			}

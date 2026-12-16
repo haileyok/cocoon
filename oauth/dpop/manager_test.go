@@ -155,7 +155,7 @@ func TestCheckProofReplayWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first use: %v", err)
 	}
-	if err := dm.ConsumeOauthProof(proof); err != nil {
+	if err := dm.ConsumeParProof(proof, "client"); err != nil {
 		t.Fatalf("first use: %v", err)
 	}
 
@@ -165,7 +165,7 @@ func TestCheckProofReplayWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("proof should still pass its iat check at the boundary: %v", err)
 	}
-	if err := dm.ConsumeOauthProof(proof); !errors.Is(err, ErrProofReplayed) {
+	if err := dm.ConsumeParProof(proof, "client"); !errors.Is(err, ErrProofReplayed) {
 		t.Fatalf("replay at the boundary: err = %v, want ErrProofReplayed", err)
 	}
 
@@ -174,11 +174,17 @@ func TestCheckProofReplayWindow(t *testing.T) {
 	if _, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil); err == nil || !strings.Contains(err.Error(), "too old") {
 		t.Fatalf("after the window: err = %v, want too old", err)
 	}
+
+	// And the caches follow the manager's clock: once the entry's TTL has
+	// passed, the jti is forgotten.
+	clock.advance(time.Second)
+	if err := dm.ConsumeParProof(proof, "client"); err != nil {
+		t.Fatalf("jti still held after its TTL on the manager's clock: %v", err)
+	}
 }
 
 // CheckProof validates without recording, so a request that fails a later
-// check does not use up a cache entry; the caller records the jti, in the
-// cache for its kind of request.
+// check does not use up a cache entry; the caller records the jti.
 func TestCheckProofDoesNotRecord(t *testing.T) {
 	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
 	h := newTestProofSigner(t).header(t, dm, time.Now())
@@ -187,43 +193,48 @@ func TestCheckProofDoesNotRecord(t *testing.T) {
 			t.Fatalf("check %d: %v", i, err)
 		}
 	}
-	if n := dm.oauthJTIs.Len() + dm.resourceJTIs.Len(); n != 0 {
+	if n := dm.oauthJTIs.Len(parProofPool) + dm.oauthJTIs.Len(tokenProofPool) + dm.resourceJTIs.Len(0); n != 0 {
 		t.Fatalf("CheckProof recorded %d jtis", n)
 	}
 	proof, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := dm.ConsumeOauthProof(proof); err != nil {
+	if err := dm.ConsumeParProof(proof, "client"); err != nil {
 		t.Fatal(err)
 	}
-	if err := dm.ConsumeOauthProof(proof); !errors.Is(err, ErrProofReplayed) {
-		t.Fatalf("second OAuth use: err = %v, want ErrProofReplayed", err)
+	if err := dm.ConsumeParProof(proof, "client"); !errors.Is(err, ErrProofReplayed) {
+		t.Fatalf("second PAR use: err = %v, want ErrProofReplayed", err)
 	}
-	// The resource cache is separate: filling one cannot exhaust the other.
-	if dm.resourceJTIs.Len() != 0 {
-		t.Fatal("an OAuth endpoint proof was recorded in the resource cache")
+	// Single-use across PAR and token.
+	if err := dm.ConsumeTokenProof(proof, "did:plc:a"); !errors.Is(err, ErrProofReplayed) {
+		t.Fatalf("PAR proof reused at token: err = %v, want ErrProofReplayed", err)
 	}
 }
 
+// A full PAR pool refuses neither token requests nor resource requests.
 func TestProofCachesAreSeparate(t *testing.T) {
-	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com", JTICacheSize: 1})
+	one := ReplayLimits{Max: 1, MaxPerNamespace: 1}
+	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com", ParProofLimits: one, TokenProofLimits: one, ResourceProofLimits: one})
 	s := newTestProofSigner(t)
-	p1, err := dm.CheckProof(http.MethodPost, "/oauth/par", s.header(t, dm, time.Now()), nil)
-	if err != nil {
+	proofs := make([]*Proof, 4)
+	for i := range proofs {
+		p, err := dm.CheckProof(http.MethodPost, "/oauth/par", s.header(t, dm, time.Now()), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proofs[i] = p
+	}
+	if err := dm.ConsumeParProof(proofs[0], "client"); err != nil {
 		t.Fatal(err)
 	}
-	if err := dm.ConsumeOauthProof(p1); err != nil {
-		t.Fatal(err)
+	if err := dm.ConsumeParProof(proofs[1], "client"); !errors.Is(err, ErrReplayCacheFull) {
+		t.Fatalf("full PAR pool: err = %v, want ErrReplayCacheFull", err)
 	}
-	p2, err := dm.CheckProof(http.MethodPost, "/oauth/par", s.header(t, dm, time.Now()), nil)
-	if err != nil {
-		t.Fatal(err)
+	if err := dm.ConsumeTokenProof(proofs[2], "did:plc:a"); err != nil {
+		t.Fatalf("a full PAR pool blocked token requests: %v", err)
 	}
-	if err := dm.ConsumeOauthProof(p2); !errors.Is(err, ErrReplayCacheFull) {
-		t.Fatalf("full OAuth cache: err = %v, want ErrReplayCacheFull", err)
-	}
-	if err := dm.ConsumeResourceProof(p2); err != nil {
-		t.Fatalf("a full OAuth cache blocked resource requests: %v", err)
+	if err := dm.ConsumeResourceProof(proofs[3], "did:plc:a"); err != nil {
+		t.Fatalf("a full PAR pool blocked resource requests: %v", err)
 	}
 }

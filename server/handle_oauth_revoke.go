@@ -40,14 +40,10 @@ func (s *Server) handleOauthRevoke(e echo.Context) error {
 		logger.Warn("ignoring dpop proof error during revocation", "error", err)
 		proof = nil
 	}
-	// As with a bad proof, a replayed one (or a full cache) is ignored rather
-	// than failing the revocation.
-	if proof != nil {
-		if err := s.oauthProvider.DpopManager.ConsumeOauthProof(proof); err != nil {
-			logger.Warn("ignoring dpop proof during revocation", "error", err)
-			proof = nil
-		}
-	}
+	// The proof's jti is deliberately not recorded: the proof is optional
+	// here and replaying one grants nothing (an unauthenticated revocation
+	// already deletes the token), so recording would only let failed
+	// requests use up replay cache capacity.
 
 	client, _, authErr := s.oauthProvider.AuthenticateClient(ctx, req.AuthenticateClientRequestBase, proof, &provider.AuthenticateClientOptions{
 		AllowMissingDpopProof: true,

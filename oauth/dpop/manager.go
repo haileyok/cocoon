@@ -22,10 +22,12 @@ import (
 
 type Manager struct {
 	nonce *Nonce
-	// Proof jtis are recorded by the caller, once the request is otherwise
-	// valid, in one of two caches: OAuth endpoints (PAR, token, revoke) and
-	// resource requests. A proof is bound to its htu, so the two never see
-	// the same proof legitimately, and a flood of one cannot fill the other.
+	// Proof jtis are recorded by the caller once the request is otherwise
+	// valid. OAuth endpoint proofs go in oauthJTIs, with separate capacity
+	// for PAR and token requests so a PAR flood cannot refuse refreshes;
+	// resource request proofs go in resourceJTIs. The two caches never see
+	// the same proof legitimately: a resource proof must carry "ath" and an
+	// OAuth endpoint proof must not.
 	oauthJTIs    *ReplayCache
 	resourceJTIs *ReplayCache
 	logger       *slog.Logger
@@ -33,27 +35,38 @@ type Manager struct {
 	now          func() time.Time
 }
 
+// Pools of oauthJTIs.
+const (
+	parProofPool = iota
+	tokenProofPool
+)
+
 type ManagerArgs struct {
 	NonceSecret           []byte
 	NonceRotationInterval time.Duration
 	OnNonceSecretCreated  func([]byte)
-	// JTICacheSize caps each of the two proof jti caches.
-	JTICacheSize int
-	Logger       *slog.Logger
-	Hostname     string
+	// Replay cache limits; a zero value means the default from constants.
+	ParProofLimits      ReplayLimits
+	TokenProofLimits    ReplayLimits
+	ResourceProofLimits ReplayLimits
+	Logger              *slog.Logger
+	Hostname            string
 }
 
 var (
 	ErrUseDpopNonce = errors.New("use_dpop_nonce")
 )
 
+func orReplayLimits(l ReplayLimits, max, perNamespace int) ReplayLimits {
+	if l == (ReplayLimits{}) {
+		return ReplayLimits{Max: max, MaxPerNamespace: perNamespace}
+	}
+	return l
+}
+
 func NewManager(args ManagerArgs) *Manager {
 	if args.Logger == nil {
 		args.Logger = slog.Default()
-	}
-
-	if args.JTICacheSize == 0 {
-		args.JTICacheSize = constants.ReplayCacheMaxEntries
 	}
 
 	if args.NonceSecret == nil {
@@ -66,11 +79,16 @@ func NewManager(args ManagerArgs) *Manager {
 			Secret:           args.NonceSecret,
 			OnSecretCreated:  args.OnNonceSecretCreated,
 		}),
-		oauthJTIs:    NewReplayCache(args.JTICacheSize),
-		resourceJTIs: NewReplayCache(args.JTICacheSize),
-		logger:       args.Logger,
-		hostname:     args.Hostname,
-		now:          time.Now,
+		oauthJTIs: NewReplayCache(
+			orReplayLimits(args.ParProofLimits, constants.ParProofReplayMax, constants.ParProofReplayPerClient),
+			orReplayLimits(args.TokenProofLimits, constants.TokenProofReplayMax, constants.TokenProofReplayPerAccount),
+		),
+		resourceJTIs: NewReplayCache(
+			orReplayLimits(args.ResourceProofLimits, constants.ResourceProofReplayMax, constants.ResourceProofReplayPerAccount),
+		),
+		logger:   args.Logger,
+		hostname: args.Hostname,
+		now:      time.Now,
 	}
 	// The caches read the manager's clock, so tests can move both at once.
 	clock := func() time.Time { return dm.now() }
@@ -82,22 +100,32 @@ func NewManager(args ManagerArgs) *Manager {
 // ErrProofReplayed is returned when a DPoP proof's jti was already used.
 var ErrProofReplayed = errors.New("dpop proof replay detected")
 
-// ConsumeOauthProof records the jti of a proof accepted at an OAuth endpoint
-// (PAR, token, revoke). Call it once the request has passed its checks, so
-// rejected requests do not fill the cache. It returns ErrProofReplayed for a
-// reused jti and ErrReplayCacheFull when the cache is full.
-func (dm *Manager) ConsumeOauthProof(p *Proof) error {
-	return consumeProof(dm.oauthJTIs, p)
+// ConsumeParProof records the jti of a proof accepted at PAR, against
+// clientID's share. Call it once the request has passed client
+// authentication and its checks, so rejected requests do not fill the cache.
+// It returns ErrProofReplayed for a reused jti and ErrReplayCacheFull when
+// the PAR pool or the client's share is full.
+func (dm *Manager) ConsumeParProof(p *Proof, clientID string) error {
+	return consumeProof(dm.oauthJTIs, parProofPool, clientID, p)
 }
 
-// ConsumeResourceProof is ConsumeOauthProof for resource requests, recorded
-// once the access token has been found and bound to the proof's key.
-func (dm *Manager) ConsumeResourceProof(p *Proof) error {
-	return consumeProof(dm.resourceJTIs, p)
+// ConsumeTokenProof records the jti of a proof accepted at the token
+// endpoint, against the account's (sub's) share. Call it once the code or
+// refresh token has been validated, before issuing. A jti used at PAR is
+// refused here too.
+func (dm *Manager) ConsumeTokenProof(p *Proof, sub string) error {
+	return consumeProof(dm.oauthJTIs, tokenProofPool, sub, p)
 }
 
-func consumeProof(c *ReplayCache, p *Proof) error {
-	unique, err := c.Unique(p.JTI, constants.DpopReplayTTL)
+// ConsumeResourceProof records the jti of a resource request's proof, against
+// the account's (sub's) share, once the access token has been found and
+// bound to the proof's key.
+func (dm *Manager) ConsumeResourceProof(p *Proof, sub string) error {
+	return consumeProof(dm.resourceJTIs, 0, sub, p)
+}
+
+func consumeProof(c *ReplayCache, pool int, namespace string, p *Proof) error {
+	unique, err := c.Unique(pool, namespace, p.JTI, constants.DpopReplayTTL)
 	if err != nil {
 		return err
 	}
@@ -108,7 +136,7 @@ func consumeProof(c *ReplayCache, p *Proof) error {
 }
 
 // CheckProof validates the request's DPoP proof, if any. It does not record
-// the proof's jti: the caller must call ConsumeOauthProof or
+// the proof's jti: the caller must call ConsumeParProof, ConsumeTokenProof or
 // ConsumeResourceProof once the request is otherwise valid, and before acting
 // on it.
 func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, accessToken *string) (*Proof, error) {

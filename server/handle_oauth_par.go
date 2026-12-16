@@ -65,9 +65,6 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		logger.Error("error getting dpop proof", "error", err)
 		return helpers.InputError(e, nil)
 	}
-	if handled, err := s.consumeOauthDpopProof(e, dpopProof); handled {
-		return err
-	}
 
 	client, clientAuth, err := s.oauthProvider.AuthenticateClient(e.Request().Context(), parRequest.AuthenticateClientRequestBase, dpopProof, &provider.AuthenticateClientOptions{
 		// rfc9449
@@ -75,9 +72,6 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		AllowMissingDpopProof: true,
 	})
 	if err != nil {
-		if errors.Is(err, dpop.ErrReplayCacheFull) {
-			return replayCacheFull(e)
-		}
 		logger.Error("error authenticating client", "client_id", parRequest.ClientID, "error", err)
 		return helpers.InputError(e, to.StringPtr(err.Error()))
 	}
@@ -129,6 +123,13 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 			logger.Error(msg)
 			return helpers.InputError(e, &msg)
 		}
+	}
+
+	// Record the proof and assertion only now that the client is
+	// authenticated and the request valid, so failed requests cannot fill
+	// the replay caches.
+	if handled, err := s.recordParCredentials(e, dpopProof, client.Metadata.ClientID, clientAuth); handled {
+		return err
 	}
 
 	eat := time.Now().Add(constants.ParExpiresIn)

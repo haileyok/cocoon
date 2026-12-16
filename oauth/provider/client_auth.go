@@ -70,19 +70,47 @@ func (p *Provider) AuthenticateClient(ctx context.Context, req AuthenticateClien
 			return nil, nil, errors.New("the DPoP proof must be signed with a different key than the client assertion")
 		}
 
-		// RFC 7523 §3 item 7: remember each assertion's jti for as long as the
-		// assertion could be accepted, so a captured assertion cannot be
-		// replayed within its lifetime.
-		unique, err := p.clientAuthReplay.Unique(clientAssertionReplayKey(client.Metadata.ClientID, clientAuth.Jti), clientAssertionReplayTTL(clientAuth.Exp, time.Now()))
-		if err != nil {
-			return nil, nil, fmt.Errorf("client assertion refused: %w", err)
-		}
-		if !unique {
-			return nil, nil, errors.New("private_key_jwt jti reused")
-		}
 	}
 
+	// The assertion's jti is not recorded here: the caller records it with
+	// ConsumeParAssertion or ConsumeTokenAssertion once the request is
+	// otherwise valid, so failed requests do not fill the replay cache.
 	return client, clientAuth, nil
+}
+
+// ErrClientAssertionReplayed is returned when a client assertion's jti was
+// already used.
+var ErrClientAssertionReplayed = errors.New("private_key_jwt jti reused")
+
+// ConsumeParAssertion records the jti of a private_key_jwt assertion accepted
+// at PAR (RFC 7523 §3 item 7), so a captured assertion cannot be replayed
+// while it could still be accepted. Call it once the request has passed its
+// checks. Public clients have nothing to record. It returns
+// ErrClientAssertionReplayed for a reused jti and dpop.ErrReplayCacheFull
+// when the PAR pool or the client's share is full.
+func (p *Provider) ConsumeParAssertion(clientID string, auth *ClientAuth) error {
+	return p.consumeAssertion(parAssertionPool, clientID, auth)
+}
+
+// ConsumeTokenAssertion is ConsumeParAssertion for the token endpoint, called
+// once the code or refresh token has been validated. A jti used at PAR is
+// refused here too.
+func (p *Provider) ConsumeTokenAssertion(clientID string, auth *ClientAuth) error {
+	return p.consumeAssertion(tokenAssertionPool, clientID, auth)
+}
+
+func (p *Provider) consumeAssertion(pool int, clientID string, auth *ClientAuth) error {
+	if auth == nil || auth.Method != "private_key_jwt" {
+		return nil
+	}
+	unique, err := p.clientAuthReplay.Unique(pool, clientID, clientAssertionReplayKey(clientID, auth.Jti), clientAssertionReplayTTL(auth.Exp, time.Now()))
+	if err != nil {
+		return fmt.Errorf("client assertion refused: %w", err)
+	}
+	if !unique {
+		return ErrClientAssertionReplayed
+	}
+	return nil
 }
 
 // clientAssertionReplayKey scopes a jti to its client. The length prefix keeps
