@@ -1,6 +1,8 @@
 package server
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,6 +73,57 @@ func TestSpaceNotifyRateLimits(t *testing.T) {
 		// The endpoints keep separate budgets, as the reference's route limits do.
 		if !r.pds1.s.notifyRevokedLimits.allow(bob.did, time.Now()) {
 			t.Fatal("notifyRepoUpdate volume spent the notifyCredentialsRevoked budget")
+		}
+	})
+}
+
+// verifyServiceAuth accepts any #fragment on iss, so a raw-iss key let one
+// signer mint a fresh budget per fragment. Fragment and case variants of one
+// DID must share its budget, and its single limiter entry.
+func TestSpaceNotifyRateLimitKeysOnBareDID(t *testing.T) {
+	t.Run("fragment variants of a real signer are refused once its budget is spent", func(t *testing.T) {
+		r := newSyncNet(t)
+		alice, bob := r.alice, r.bob
+		sp := createSpace(t, alice, spaceOpts{members: []*actor{bob}})
+		limiter := &r.pds2.s.notifyRevokedLimits
+		fillSpaceNotifyWindow(limiter, 0, alice.did, spaceNotifyLimits[0].limit)
+
+		for _, frag := range []string{"#r1", "#r2", "#atproto"} {
+			tok, err := mintServiceAuth(alice.key, alice.did+frag, bob.did, "com.atproto.space.notifyCredentialsRevoked", time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := r.pds2.post("com.atproto.space.notifyCredentialsRevoked",
+				map[string]any{"space": sp, "credentials": []string{"jti"}},
+				map[string]string{"Authorization": "Bearer " + tok})
+			expectErr(t, res, 429, "RateLimitExceeded")
+		}
+	})
+
+	t.Run("variants share one entry", func(t *testing.T) {
+		var l spaceNotifyLimiter
+		now := time.Now()
+		base := "did:web:Example.COM"
+		for i := range spaceNotifyLimits[0].limit {
+			iss := base
+			switch i % 3 {
+			case 1:
+				iss = fmt.Sprintf("%s#r%d", base, i)
+			case 2:
+				iss = strings.ToLower(base)
+			}
+			if !l.allow(iss, now) {
+				t.Fatalf("refused request %d (%s) within the budget", i, iss)
+			}
+		}
+		if l.allow("did:web:example.com#another", now) {
+			t.Fatal("a fragment variant got past a spent budget")
+		}
+		if n := len(l.windows[0].windows); n != 1 {
+			t.Fatalf("limiter holds %d entries for one DID, want 1", n)
+		}
+		if !l.allow("did:web:other.example", now) {
+			t.Fatal("a different DID was refused")
 		}
 	})
 }

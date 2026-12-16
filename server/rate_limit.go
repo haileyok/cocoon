@@ -101,13 +101,23 @@ type spaceNotifyLimiter struct {
 // allow records one notification from iss and reports whether it is within
 // the limits.
 func (l *spaceNotifyLimiter) allow(iss string, now time.Time) bool {
+	key := spaceNotifyKey(iss)
 	ok := true
 	for i, lim := range spaceNotifyLimits {
-		if !l.windows[i].take(iss, lim.window, lim.limit, now) {
+		if !l.windows[i].take(key, lim.window, lim.limit, now) {
 			ok = false
 		}
 	}
 	return ok
+}
+
+// spaceNotifyKey is the budget an issuer draws on: its bare DID, lowercased.
+// verifyServiceAuth accepts any #fragment on iss, and a did:web host is
+// case-insensitive, so keying on the raw iss would give one signer a fresh
+// budget, and a new map entry, per variant.
+func spaceNotifyKey(iss string) string {
+	did, _, _ := strings.Cut(iss, "#")
+	return strings.ToLower(did)
 }
 
 func errRateLimited() *xrpcError {
