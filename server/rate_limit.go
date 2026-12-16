@@ -80,6 +80,19 @@ func (l *loginLimiter) allow(e echo.Context, identifier string) bool {
 	return ok
 }
 
+// deleteAccount is limited per client IP as in the reference PDS: 50 calls
+// every five minutes.
+const (
+	deleteAccountWindow = 5 * time.Minute
+	deleteAccountLimit  = 50
+)
+
+// allowDeleteAccount records one deleteAccount call from the request's client
+// IP and reports whether it is within the limit.
+func (s *Server) allowDeleteAccount(e echo.Context) bool {
+	return s.deleteAccountLimits.take(e.RealIP(), deleteAccountWindow, deleteAccountLimit, time.Now())
+}
+
 func rateLimitExceeded(e echo.Context) error {
 	return e.JSON(429, map[string]string{"error": "RateLimitExceeded", "message": "Rate Limit Exceeded"})
 }

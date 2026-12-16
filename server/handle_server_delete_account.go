@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
@@ -25,6 +26,12 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleServerDeleteAccount")
 
+	// Unauthenticated and password-checking, so limited per client IP as in
+	// the reference PDS.
+	if !s.allowDeleteAccount(e) {
+		return rateLimitExceeded(e)
+	}
+
 	var req ComAtprotoServerDeleteAccountRequest
 	if err := e.Bind(&req); err != nil {
 		logger.Error("error binding", "error", err)
@@ -36,18 +43,14 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	// This endpoint is unauthenticated. Do not retain a repository mutex for
-	// arbitrary nonexistent DIDs; the lookup under the lock is authoritative.
-	if _, err := s.getRepoActorByDid(ctx, req.Did); err != nil {
-		logger.Error("error getting repo", "error", err)
-		return echo.NewHTTPError(400, "account not found")
+	// This checks the account's password, so it shares createSession's
+	// per-identifier limit: guessing here must not get around it.
+	if !s.loginLimits.allow(e, req.Did) {
+		return rateLimitExceeded(e)
 	}
 
-	// Deletion must serialize with lazy index backfill and blob publication,
-	// not just ordinary repository writes. Keep the lock through COMMIT.
-	unlock := s.lockRepoWrite(req.Did)
-	defer unlock()
-
+	// Verify the password and token before taking the repository lock, so a
+	// guess (and its bcrypt) never holds up the account's own writes.
 	urepo, err := s.getRepoActorByDid(ctx, req.Did)
 	if err != nil {
 		logger.Error("error getting repo", "error", err)
@@ -59,28 +62,35 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return echo.NewHTTPError(401, "Invalid did or password")
 	}
 
-	if urepo.Repo.AccountDeleteCode == nil || urepo.Repo.AccountDeleteCodeExpiresAt == nil {
-		logger.Error("no deletion token found for account")
-		return echo.NewHTTPError(400, map[string]interface{}{
-			"error":   "InvalidToken",
-			"message": "Token is invalid",
-		})
+	if err := checkAccountDeleteToken(&urepo.Repo, req.Token); err != nil {
+		logger.Error("invalid deletion token", "error", err)
+		return err
 	}
 
-	if *urepo.Repo.AccountDeleteCode != req.Token {
-		logger.Error("deletion token mismatch")
-		return echo.NewHTTPError(400, map[string]interface{}{
-			"error":   "InvalidToken",
-			"message": "Token is invalid",
-		})
-	}
+	// Deletion must serialize with lazy index backfill and blob publication,
+	// not just ordinary repository writes. Keep the lock through COMMIT.
+	unlock := s.lockRepoWrite(req.Did)
+	defer unlock()
 
-	if time.Now().UTC().After(*urepo.Repo.AccountDeleteCodeExpiresAt) {
-		logger.Error("deletion token expired")
-		return echo.NewHTTPError(400, map[string]interface{}{
-			"error":   "ExpiredToken",
-			"message": "Token is expired",
-		})
+	// The password or token may have changed while unlocked; re-check them
+	// against the row as it is now, without a second bcrypt.
+	latest, err := s.getRepoActorByDid(ctx, req.Did)
+	if err != nil {
+		logger.Error("error getting repo", "error", err)
+		return echo.NewHTTPError(400, "account not found")
+	}
+	if latest.Repo.Password != urepo.Repo.Password {
+		logger.Error("password changed during deletion")
+		return echo.NewHTTPError(401, "Invalid did or password")
+	}
+	if err := checkAccountDeleteToken(&latest.Repo, req.Token); err != nil {
+		logger.Error("invalid deletion token", "error", err)
+		return err
+	}
+	// As in the reference PDS, a taken-down account can't be deleted by its
+	// owner. Takedowns take the repository lock, so this check is current.
+	if latest.Repo.TakenDown() {
+		return errAccountTakedown()
 	}
 
 	tx := s.db.Begin(ctx)
@@ -176,9 +186,37 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	if err := tx.Exec("DELETE FROM repos WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting repo", "error", err)
+	// Takedowns take the repository lock, so the check above holds; the
+	// takedown condition here is defence in depth. Password resets and new
+	// deletion codes do not take the lock, so the DELETE also matches only
+	// the password hash and code checked above. If any of these changed, the
+	// deletion rolls back and the caller is told which.
+	res := tx.Exec("DELETE FROM repos WHERE did = ? AND takedown_ref IS NULL AND password = ? AND account_delete_code = ?",
+		req.Did, latest.Repo.Password, *latest.Repo.AccountDeleteCode)
+	if res.Error != nil {
+		logger.Error("error deleting repo", "error", res.Error)
 		return helpers.ServerError(e, nil)
+	}
+	if res.RowsAffected != 1 {
+		var now models.Repo
+		if err := tx.Raw("SELECT * FROM repos WHERE did = ?", req.Did).Scan(&now).Error; err != nil {
+			logger.Error("error re-reading repo after failed delete", "error", err)
+			return helpers.ServerError(e, nil)
+		}
+		switch {
+		case now.Did == "":
+			logger.Error("account removed during deletion")
+			return echo.NewHTTPError(400, "account not found")
+		case now.TakenDown():
+			logger.Error("account taken down during deletion")
+			return errAccountTakedown()
+		case now.Password != latest.Repo.Password:
+			logger.Error("password changed during deletion")
+			return echo.NewHTTPError(401, "Invalid did or password")
+		default:
+			logger.Error("deletion token changed during deletion")
+			return checkAccountDeleteTokenOrInvalid(&now, req.Token)
+		}
 	}
 
 	status = "ok"
@@ -204,4 +242,44 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		s.deleteS3Blobs(context.WithoutCancel(ctx), req.Did, s3Deletes)
 	}
 	return e.NoContent(200)
+}
+
+// checkAccountDeleteToken reports the reference PDS's error if token is not
+// the account's current, unexpired deletion code.
+func checkAccountDeleteToken(repo *models.Repo, token string) error {
+	if repo.AccountDeleteCode == nil || repo.AccountDeleteCodeExpiresAt == nil ||
+		subtle.ConstantTimeCompare([]byte(*repo.AccountDeleteCode), []byte(token)) != 1 {
+		return echo.NewHTTPError(400, map[string]interface{}{
+			"error":   "InvalidToken",
+			"message": "Token is invalid",
+		})
+	}
+	if time.Now().UTC().After(*repo.AccountDeleteCodeExpiresAt) {
+		return echo.NewHTTPError(400, map[string]interface{}{
+			"error":   "ExpiredToken",
+			"message": "Token is expired",
+		})
+	}
+	return nil
+}
+
+// errAccountTakedown is the reference PDS's refusal to delete a taken-down
+// account (AuthRequiredError, AccountTakedown).
+func errAccountTakedown() error {
+	return echo.NewHTTPError(401, map[string]interface{}{
+		"error":   "AccountTakedown",
+		"message": "Account has been taken down",
+	})
+}
+
+// checkAccountDeleteTokenOrInvalid is checkAccountDeleteToken for a token
+// already known not to be the one checked: it always reports an error.
+func checkAccountDeleteTokenOrInvalid(repo *models.Repo, token string) error {
+	if err := checkAccountDeleteToken(repo, token); err != nil {
+		return err
+	}
+	return echo.NewHTTPError(400, map[string]interface{}{
+		"error":   "InvalidToken",
+		"message": "Token is invalid",
+	})
 }

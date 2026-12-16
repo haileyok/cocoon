@@ -85,6 +85,8 @@ type Server struct {
 	// serviceAuthRefresh bounds forced DID refetches after a failed
 	// service-auth signature.
 	serviceAuthRefresh refreshLimiter
+	// deleteAccountLimits counts deleteAccount calls per client IP.
+	deleteAccountLimits windowLimiter
 
 	http          *http.Client
 	httpd         *http.Server
