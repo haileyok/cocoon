@@ -1,7 +1,10 @@
 package server
 
 import (
+	"context"
 	"fmt"
+
+	"github.com/haileyok/cocoon/internal/firehose"
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
@@ -14,7 +17,7 @@ func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
 	if err := deleteAccountGrants(tx, did); err != nil {
 		return err
 	}
-	if err := deleteAccountSpaces(tx, did); err != nil {
+	if err := s.deleteAccountSpaces(tx, did); err != nil {
 		return err
 	}
 	if s.evtpersister != nil {
@@ -37,9 +40,36 @@ func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
 // account's: the persister resumes from MAX(seq) on startup (or from the
 // clock if the table is empty), so if the process died, or persisting
 // failed, before the deletion event was written, removing it would reuse
-// seqs relays have already seen.
+// seqs relays have already seen. sequenceAccountDeletion removes it once
+// the deletion event is stored.
 func deleteAccountEvents(tx *gorm.DB, did string) error {
 	return execAll(tx, did, "DELETE FROM event_records WHERE did = ? AND seq < (SELECT MAX(seq) FROM event_records)")
+}
+
+// sequenceAccountDeletion emits evt, the #account deleted event, then
+// removes the account's remaining older events, as the reference's
+// sequencer.sequenceAccountDeletion does. Call it after the deletion
+// transaction commits, with the repo write lock still held.
+//
+// deleteAccountEvents had to leave the table's newest row, which may be this
+// account's latest commit (on a quiet PDS, a user who posts and then deletes
+// their account), so this second pass removes it once the deletion event is
+// the newest row. It runs only if that event was persisted: on failure its
+// seq is not a stored row's.
+func (s *Server) sequenceAccountDeletion(ctx context.Context, did string, evt *firehose.Event) {
+	if s.evtpersister == nil {
+		// Not the running PDS: nothing stored to prune.
+		s.evtman.AddEvent(ctx, evt)
+		return
+	}
+	// Persist broadcasts as AddEvent does, and reports failure.
+	if err := s.evtpersister.Persist(ctx, evt); err != nil {
+		s.logger.Error("error persisting account deletion event", "did", did, "error", err)
+		return
+	}
+	if err := s.db.Client().WithContext(ctx).Exec("DELETE FROM event_records WHERE did = ? AND seq < ?", did, evt.RepoAccount.Seq).Error; err != nil {
+		s.logger.Error("error pruning deleted account's events", "did", did, "error", err)
+	}
 }
 
 // deleteAccountGrants removes the account's OAuth state. Grants are checked
@@ -71,32 +101,48 @@ func execAll(tx *gorm.DB, did string, stmts ...string) error {
 // space_writers.writer_did) belong to those accounts, as in the reference.
 // revoked_space_credentials and space_used_jtis are global in the reference
 // too and stay.
-func deleteAccountSpaces(tx *gorm.DB, did string) error {
-	for _, model := range []any{
-		&models.Space{}, &models.SpacePolicy{}, &models.MemberspaceMember{},
-		&models.SpaceRecord{}, &models.SpaceRecordBlob{}, &models.SpaceRepo{},
-		&models.SpaceRecordOplog{}, &models.SpaceWriter{},
-		&models.SpaceNotifyRegistration{}, &models.SpacesMigration{},
+//
+// A table the space migration failed to create is skipped with a warning
+// rather than failing every deletion: the migration is not fatal at startup.
+// It is checked up front, not by catching the error, because on Postgres a
+// failed statement aborts the whole transaction.
+func (s *Server) deleteAccountSpaces(tx *gorm.DB, did string) error {
+	prefix := space.SpaceURIPrefix + did + "/"
+	for _, d := range []struct {
+		model any
+		query string
+		args  []any
+	}{
+		{&models.Space{}, "did = ?", []any{did}},
+		{&models.SpacePolicy{}, "did = ?", []any{did}},
+		{&models.MemberspaceMember{}, "did = ?", []any{did}},
+		{&models.SpaceRecord{}, "did = ?", []any{did}},
+		{&models.SpaceRecordBlob{}, "did = ?", []any{did}},
+		{&models.SpaceRepo{}, "did = ?", []any{did}},
+		{&models.SpaceRecordOplog{}, "did = ?", []any{did}},
+		{&models.SpaceWriter{}, "did = ?", []any{did}},
+		{&models.SpaceNotifyRegistration{}, "did = ?", []any{did}},
+		{&models.SpacesMigration{}, "did = ?", []any{did}},
 		// Keys reserved for migrating in, kept with the space tables; the
 		// handler deletes reserved_keys likewise.
-		&models.ReservedKemKey{},
+		{&models.ReservedKemKey{}, "did = ?", []any{did}},
+		// This account's pending notifications as a writer, and pending
+		// notices to the syncers of the spaces it governs. The retry
+		// workers would drop them once the account is gone, but would send
+		// them again if the DID were recreated first.
+		{&models.SpaceNotificationRetry{}, "repo = ?", []any{did}},
+		// An exact, case-sensitive prefix comparison. LIKE would need
+		// escaping (a DID may contain % and _) and is case-insensitive on
+		// SQLite.
+		{&models.SpaceSyncerNotificationRetry{}, "substr(space, 1, length(?)) = ?", []any{prefix, prefix}},
 	} {
-		if err := tx.Where("did = ?", did).Delete(model).Error; err != nil {
-			return fmt.Errorf("delete %T: %w", model, err)
+		if !tx.Migrator().HasTable(d.model) {
+			s.logger.Warn("space table missing; not deleting the account's rows from it", "model", fmt.Sprintf("%T", d.model), "did", did)
+			continue
 		}
-	}
-	// This account's pending notifications as a writer, and pending notices
-	// to the syncers of the spaces it governs. The retry worker would drop
-	// them once the account is gone, but would send them again if the DID
-	// were recreated first.
-	if err := tx.Where("repo = ?", did).Delete(&models.SpaceNotificationRetry{}).Error; err != nil {
-		return fmt.Errorf("delete space notification retries: %w", err)
-	}
-	// An exact, case-sensitive prefix comparison. LIKE would need escaping
-	// (a DID may contain % and _) and is case-insensitive on SQLite.
-	prefix := space.SpaceURIPrefix + did + "/"
-	if err := tx.Where("substr(space, 1, length(?)) = ?", prefix, prefix).Delete(&models.SpaceSyncerNotificationRetry{}).Error; err != nil {
-		return fmt.Errorf("delete space syncer notification retries: %w", err)
+		if err := tx.Where(d.query, d.args...).Delete(d.model).Error; err != nil {
+			return fmt.Errorf("delete %T: %w", d.model, err)
+		}
 	}
 	return nil
 }

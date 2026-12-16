@@ -193,7 +193,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	s.evtman.AddEvent(context.TODO(), &firehose.Event{
+	s.sequenceAccountDeletion(context.WithoutCancel(ctx), req.Did, &firehose.Event{
 		RepoAccount: &comatproto.SyncSubscribeRepos_Account{
 			Active: false,
 			DID:    req.Did,

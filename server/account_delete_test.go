@@ -223,7 +223,7 @@ func TestDeleteAccountRemovesSpaceData(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := db.Transaction(func(tx *gorm.DB) error { return deleteAccountSpaces(tx, wild) }); err != nil {
+	if err := db.Transaction(func(tx *gorm.DB) error { return s.deleteAccountSpaces(tx, wild) }); err != nil {
 		t.Fatal(err)
 	}
 	for authority, want := range map[string]int64{wild: 0, "did:web:aXbYYc.example": 1} {
@@ -341,5 +341,80 @@ func TestDeleteAccountKeepsNewestEvent(t *testing.T) {
 	}
 	if restarted.Seq != before[1] {
 		t.Fatalf("restarted persister resumes at %d, want %d", restarted.Seq, before[1])
+	}
+}
+
+// TestDeleteAccountLastWriterEventsPruned: on a quiet PDS a user posts and
+// then deletes their account, so their commit is the newest event when the
+// deletion transaction runs and survives its prune. Once the #account
+// deleted event is stored, replay must carry only that event. If storing it
+// fails, the commit must stay as the high-water mark.
+func TestDeleteAccountLastWriterEventsPruned(t *testing.T) {
+	for _, persistFails := range []bool{false, true} {
+		t.Run(map[bool]string{false: "persisted", true: "persist-fails"}[persistFails], func(t *testing.T) {
+			ctx := context.Background()
+			s, did := newApplyWritesServer(t)
+			urepo, err := s.getRepoActorByDid(ctx, did)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := postRecord("last words")
+			if _, err := s.repoman.applyWrites(ctx, urepo.Repo, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Record: &rec}}, nil, nil); err != nil {
+				t.Fatalf("applyWrites: %v", err)
+			}
+			if persistFails {
+				if err := s.db.Client().Exec(`CREATE TRIGGER fail_event BEFORE INSERT ON event_records BEGIN SELECT RAISE(ABORT, 'test failure'); END`).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			deleteTestAccount(t, s, &testAccount{Did: did, Password: "correct-horse-battery-staple"}, http.StatusOK)
+
+			var types []string
+			if err := s.evtpersister.Playback(ctx, 0, func(e *firehose.Event) error {
+				typ, d, _, err := e.MarshalStored()
+				if err != nil {
+					return err
+				}
+				if d == did {
+					types = append(types, typ)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			want := "[account]"
+			if persistFails {
+				want = "[commit]"
+			}
+			if got := fmt.Sprint(types); got != want {
+				t.Fatalf("replay for the deleted account = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// TestDeleteAccountMissingSpaceTable: the space migration is not fatal at
+// startup and can leave a table uncreated (memberspace_members is skipped
+// while a legacy conversion fails). deleteAccount must still succeed, and
+// still clear the space tables that do exist.
+func TestDeleteAccountMissingSpaceTable(t *testing.T) {
+	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
+	a := s.createTestAccount(t, "gone.test")
+	if err := s.db.Client().Create(&models.Space{Did: a.Did, Uri: "at:space/" + a.Did + "/com.example.space/self", Authority: a.Did, Type: "com.example.space", CreatedAt: "now"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Client().Migrator().DropTable(&models.MemberspaceMember{}); err != nil {
+		t.Fatal(err)
+	}
+
+	deleteTestAccount(t, s, a, http.StatusOK)
+
+	if n := countWhere(t, s, "spaces", "did = ?", a.Did); n != 0 {
+		t.Fatalf("spaces: %d rows of the deleted account remain", n)
+	}
+	if n := countWhere(t, s, "repos", "did = ?", a.Did); n != 0 {
+		t.Fatal("account not deleted")
 	}
 }
