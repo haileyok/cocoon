@@ -21,19 +21,26 @@ import (
 )
 
 type Manager struct {
-	nonce    *Nonce
-	jtiCache *ReplayCache
-	logger   *slog.Logger
-	hostname string
+	nonce *Nonce
+	// Proof jtis are recorded by the caller, once the request is otherwise
+	// valid, in one of two caches: OAuth endpoints (PAR, token, revoke) and
+	// resource requests. A proof is bound to its htu, so the two never see
+	// the same proof legitimately, and a flood of one cannot fill the other.
+	oauthJTIs    *ReplayCache
+	resourceJTIs *ReplayCache
+	logger       *slog.Logger
+	hostname     string
+	now          func() time.Time
 }
 
 type ManagerArgs struct {
 	NonceSecret           []byte
 	NonceRotationInterval time.Duration
 	OnNonceSecretCreated  func([]byte)
-	JTICacheSize          int
-	Logger                *slog.Logger
-	Hostname              string
+	// JTICacheSize caps each of the two proof jti caches.
+	JTICacheSize int
+	Logger       *slog.Logger
+	Hostname     string
 }
 
 var (
@@ -53,18 +60,57 @@ func NewManager(args ManagerArgs) *Manager {
 		args.Logger.Warn("nonce secret passed to dpop manager was nil. existing sessions may break. consider saving and restoring your nonce.")
 	}
 
-	return &Manager{
+	dm := &Manager{
 		nonce: NewNonce(NonceArgs{
 			RotationInterval: args.NonceRotationInterval,
 			Secret:           args.NonceSecret,
 			OnSecretCreated:  args.OnNonceSecretCreated,
 		}),
-		jtiCache: NewReplayCache(args.JTICacheSize),
-		logger:   args.Logger,
-		hostname: args.Hostname,
+		oauthJTIs:    NewReplayCache(args.JTICacheSize),
+		resourceJTIs: NewReplayCache(args.JTICacheSize),
+		logger:       args.Logger,
+		hostname:     args.Hostname,
+		now:          time.Now,
 	}
+	// The caches read the manager's clock, so tests can move both at once.
+	clock := func() time.Time { return dm.now() }
+	dm.oauthJTIs.now = clock
+	dm.resourceJTIs.now = clock
+	return dm
 }
 
+// ErrProofReplayed is returned when a DPoP proof's jti was already used.
+var ErrProofReplayed = errors.New("dpop proof replay detected")
+
+// ConsumeOauthProof records the jti of a proof accepted at an OAuth endpoint
+// (PAR, token, revoke). Call it once the request has passed its checks, so
+// rejected requests do not fill the cache. It returns ErrProofReplayed for a
+// reused jti and ErrReplayCacheFull when the cache is full.
+func (dm *Manager) ConsumeOauthProof(p *Proof) error {
+	return consumeProof(dm.oauthJTIs, p)
+}
+
+// ConsumeResourceProof is ConsumeOauthProof for resource requests, recorded
+// once the access token has been found and bound to the proof's key.
+func (dm *Manager) ConsumeResourceProof(p *Proof) error {
+	return consumeProof(dm.resourceJTIs, p)
+}
+
+func consumeProof(c *ReplayCache, p *Proof) error {
+	unique, err := c.Unique(p.JTI, constants.DpopReplayTTL)
+	if err != nil {
+		return err
+	}
+	if !unique {
+		return ErrProofReplayed
+	}
+	return nil
+}
+
+// CheckProof validates the request's DPoP proof, if any. It does not record
+// the proof's jti: the caller must call ConsumeOauthProof or
+// ConsumeResourceProof once the request is otherwise valid, and before acting
+// on it.
 func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, accessToken *string) (*Proof, error) {
 	if reqMethod == "" {
 		return nil, errors.New("HTTP method is required")
@@ -158,7 +204,7 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 	}
 
 	iatTime := time.Unix(int64(iat), 0)
-	now := time.Now()
+	now := dm.now()
 
 	if now.Sub(iatTime) > constants.DpopNonceMaxAge+constants.DpopCheckTolerance {
 		return nil, errors.New("dpop proof too old")
@@ -181,14 +227,6 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 	jti, _ := claims["jti"].(string)
 	if jti == "" {
 		return nil, errors.New(`invalid dpop proof jwt: "jti" is missing`)
-	}
-
-	unique, err := dm.jtiCache.Unique(jti, constants.DpopReplayTTL)
-	if err != nil {
-		return nil, fmt.Errorf("dpop proof refused: %w", err)
-	}
-	if !unique {
-		return nil, errors.New("dpop proof replay detected")
 	}
 
 	htm, _ := claims["htm"].(string)

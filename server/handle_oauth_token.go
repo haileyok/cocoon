@@ -67,11 +67,17 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		logger.Error("error getting dpop proof", "error", err)
 		return helpers.InputError(e, nil)
 	}
+	if handled, err := s.consumeOauthDpopProof(e, proof); handled {
+		return err
+	}
 
 	client, clientAuth, err := s.oauthProvider.AuthenticateClient(e.Request().Context(), req.AuthenticateClientRequestBase, proof, &provider.AuthenticateClientOptions{
 		AllowMissingDpopProof: true,
 	})
 	if err != nil {
+		if errors.Is(err, dpop.ErrReplayCacheFull) {
+			return replayCacheFull(e)
+		}
 		logger.Error("error authenticating client", "client_id", req.ClientID, "error", err)
 		return helpers.InputError(e, to.StringPtr(err.Error()))
 	}

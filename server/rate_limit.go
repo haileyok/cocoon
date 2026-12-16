@@ -83,3 +83,34 @@ func (l *loginLimiter) allow(e echo.Context, identifier string) bool {
 func rateLimitExceeded(e echo.Context) error {
 	return e.JSON(429, map[string]string{"error": "RateLimitExceeded", "message": "Rate Limit Exceeded"})
 }
+
+// OAuth endpoint limits, per client IP per oauthLimitWindow. A sign-in takes
+// one or two pushed requests and token calls (a use_dpop_nonce retry doubles
+// each), and a session refreshes about once per access-token lifetime, so
+// real clients use a small fraction of these even several to an address.
+// They bound how fast one address can add entries to the OAuth DPoP and
+// client assertion replay caches.
+const oauthLimitWindow = time.Minute
+
+var oauthEndpointLimits = map[string]int{
+	"par":    30,
+	"token":  60,
+	"revoke": 30,
+}
+
+// oauthRateLimit limits requests to an OAuth endpoint per client IP.
+func (s *Server) oauthRateLimit(endpoint string) echo.MiddlewareFunc {
+	limit, ok := oauthEndpointLimits[endpoint]
+	if !ok {
+		panic("no OAuth rate limit for " + endpoint)
+	}
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(e echo.Context) error {
+			if !s.oauthLimits.take(endpoint+"-"+e.RealIP(), oauthLimitWindow, limit, time.Now()) {
+				e.Response().Header().Set("Retry-After", "60")
+				return rateLimitExceeded(e)
+			}
+			return next(e)
+		}
+	}
+}

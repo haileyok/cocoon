@@ -374,6 +374,21 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			return helpers.InvalidTokenError(e)
 		}
 
+		// Record the proof only now that it is bound to a live token, so
+		// requests without a valid token cannot fill the cache, but before
+		// the request proceeds.
+		if err := s.oauthProvider.DpopManager.ConsumeResourceProof(proof); err != nil {
+			if errors.Is(err, dpop.ErrReplayCacheFull) {
+				return replayCacheFull(e)
+			}
+			e.Response().Header().Set("WWW-Authenticate", `DPoP error="invalid_dpop_proof", error_description="DPoP proof replayed"`)
+			e.Response().Header().Add("access-control-expose-headers", "WWW-Authenticate")
+			return e.JSON(401, map[string]string{
+				"error":             "invalid_dpop_proof",
+				"error_description": "DPoP proof replayed",
+			})
+		}
+
 		e.Set("repo", repo)
 		e.Set("did", repo.Repo.Did)
 		e.Set("token", accessToken)

@@ -21,15 +21,21 @@ type Args struct {
 	Hostname          string
 	ClientManagerArgs client.ManagerArgs
 	DpopManagerArgs   dpop.ManagerArgs
+	// ClientAssertionCacheSize caps the client assertion replay cache;
+	// 0 means constants.ReplayCacheMaxEntries.
+	ClientAssertionCacheSize int
 }
 
 func NewProvider(args Args) *Provider {
+	if args.ClientAssertionCacheSize == 0 {
+		args.ClientAssertionCacheSize = constants.ReplayCacheMaxEntries
+	}
 	return &Provider{
 		ClientManager: client.NewManager(args.ClientManagerArgs),
 		DpopManager:   dpop.NewManager(args.DpopManagerArgs),
 		hostname:      args.Hostname,
 
-		clientAuthReplay: dpop.NewReplayCache(constants.ReplayCacheMaxEntries),
+		clientAuthReplay: dpop.NewReplayCache(args.ClientAssertionCacheSize),
 	}
 }
 

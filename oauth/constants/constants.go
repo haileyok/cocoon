@@ -11,15 +11,18 @@ const (
 	NonceMaxRotationInterval = DpopNonceMaxAge / 3
 	NonceMinRotationInterval = 1 * time.Second
 
-	// ReplayCacheMaxEntries caps each replay cache (DPoP proof jtis, client
-	// assertion jtis). Live entries are never evicted; at the cap new
-	// credentials are refused. An entry is a 32-byte digest and an expiry.
-	ReplayCacheMaxEntries = 2_000_000
+	// ReplayCacheMaxEntries caps each replay cache: DPoP proof jtis at the
+	// OAuth endpoints, DPoP proof jtis on resource requests, and client
+	// assertion jtis. Live entries are never evicted; at the cap new
+	// credentials are refused (503). Sized for a home server: about 25 MiB
+	// per full cache, and well above what real traffic holds (see the PR).
+	ReplayCacheMaxEntries = 250_000
 
 	// DpopReplayTTL is how long a DPoP proof's jti is remembered: a proof is
 	// accepted while its iat is at most DpopNonceMaxAge+DpopCheckTolerance
-	// old, and iat may be up to DpopCheckTolerance in the future.
-	DpopReplayTTL = DpopNonceMaxAge + 2*DpopCheckTolerance
+	// old, and iat may be up to DpopCheckTolerance in the future. The extra
+	// second covers the boundary, as for client assertions.
+	DpopReplayTTL = DpopNonceMaxAge + 2*DpopCheckTolerance + time.Second
 
 	ClientAssertionTypeJwtBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 	ParExpiresIn                 = 5 * time.Minute

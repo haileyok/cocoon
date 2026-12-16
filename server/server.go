@@ -82,6 +82,8 @@ type Server struct {
 	agentLimits agentLimiter
 	// loginLimits counts password sign-in attempts per identifier and IP.
 	loginLimits loginLimiter
+	// oauthLimits counts requests to the OAuth endpoints per endpoint and IP.
+	oauthLimits windowLimiter
 
 	http          *http.Client
 	httpd         *http.Server
@@ -721,9 +723,9 @@ func (s *Server) addRoutes() {
 	s.echo.POST("/oauth/authorize", s.handleOauthAuthorizePost)
 
 	// oauth authorization
-	s.echo.POST("/oauth/par", s.handleOauthPar, s.oauthProvider.BaseMiddleware)
-	s.echo.POST("/oauth/token", s.handleOauthToken, s.oauthProvider.BaseMiddleware)
-	s.echo.POST("/oauth/revoke", s.handleOauthRevoke, s.oauthProvider.BaseMiddleware)
+	s.echo.POST("/oauth/par", s.handleOauthPar, s.oauthRateLimit("par"), s.oauthProvider.BaseMiddleware)
+	s.echo.POST("/oauth/token", s.handleOauthToken, s.oauthRateLimit("token"), s.oauthProvider.BaseMiddleware)
+	s.echo.POST("/oauth/revoke", s.handleOauthRevoke, s.oauthRateLimit("revoke"), s.oauthProvider.BaseMiddleware)
 
 	// authed
 	s.echo.GET("/xrpc/com.atproto.server.getSession", s.handleGetSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)

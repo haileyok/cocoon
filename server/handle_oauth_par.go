@@ -65,6 +65,9 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		logger.Error("error getting dpop proof", "error", err)
 		return helpers.InputError(e, nil)
 	}
+	if handled, err := s.consumeOauthDpopProof(e, dpopProof); handled {
+		return err
+	}
 
 	client, clientAuth, err := s.oauthProvider.AuthenticateClient(e.Request().Context(), parRequest.AuthenticateClientRequestBase, dpopProof, &provider.AuthenticateClientOptions{
 		// rfc9449
@@ -72,6 +75,9 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		AllowMissingDpopProof: true,
 	})
 	if err != nil {
+		if errors.Is(err, dpop.ErrReplayCacheFull) {
+			return replayCacheFull(e)
+		}
 		logger.Error("error authenticating client", "client_id", parRequest.ClientID, "error", err)
 		return helpers.InputError(e, to.StringPtr(err.Error()))
 	}

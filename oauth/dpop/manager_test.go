@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -95,9 +96,13 @@ func TestCheckProofClockSkew(t *testing.T) {
 	}
 }
 
-// A DPoP proof's jti must be remembered for as long as CheckProof would accept
-// the proof: until its iat is DpopNonceMaxAge+DpopCheckTolerance old.
-func TestCheckProofReplayWindow(t *testing.T) {
+type testProofSigner struct {
+	priv   *ecdsa.PrivateKey
+	pubMap map[string]any
+}
+
+func newTestProofSigner(t *testing.T) *testProofSigner {
+	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -114,30 +119,111 @@ func TestCheckProofReplayWindow(t *testing.T) {
 	if err := json.Unmarshal(pubJSON, &pubMap); err != nil {
 		t.Fatal(err)
 	}
-	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
-	clock := &fakeClock{t: time.Now()}
-	dm.jtiCache.now = clock.now
+	return &testProofSigner{priv: priv, pubMap: pubMap}
+}
 
-	// The proof is issued at the latest iat CheckProof tolerates, so it stays
-	// acceptable for the longest possible time.
+func (s *testProofSigner) header(t *testing.T, dm *Manager, iat time.Time) http.Header {
+	t.Helper()
 	tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
 		"jti": uuid.NewString(), "htm": http.MethodPost, "htu": "https://pds.example.com/oauth/par",
-		"iat": time.Now().Add(constants.DpopCheckTolerance - time.Second).Unix(), "nonce": dm.NextNonce(),
+		"iat": iat.Unix(), "nonce": dm.NextNonce(),
 	})
 	tok.Header["typ"] = "dpop+jwt"
-	tok.Header["jwk"] = pubMap
-	proof, err := tok.SignedString(priv)
+	tok.Header["jwk"] = s.pubMap
+	proof, err := tok.SignedString(s.priv)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := http.Header{}
 	h.Set("DPoP", proof)
-	if _, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil); err != nil {
+	return h
+}
+
+// A DPoP proof's jti must be remembered for as long as CheckProof would accept
+// the proof: until its iat is DpopNonceMaxAge+DpopCheckTolerance old, where
+// iat may be DpopCheckTolerance in the future. Checked at the exact boundary.
+func TestCheckProofReplayWindow(t *testing.T) {
+	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	t0 := time.Unix(time.Now().Unix(), 0)
+	clock := &fakeClock{t: t0}
+	dm.now = clock.now
+
+	// Issued at the latest iat CheckProof tolerates, so it stays acceptable
+	// for the longest possible time.
+	h := newTestProofSigner(t).header(t, dm, t0.Add(constants.DpopCheckTolerance))
+	proof, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil)
+	if err != nil {
 		t.Fatalf("first use: %v", err)
 	}
-	// Just before the proof stops being acceptable on iat grounds.
-	clock.advance(constants.DpopNonceMaxAge + 2*constants.DpopCheckTolerance - 2*time.Second)
-	if _, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil); err == nil || !strings.Contains(err.Error(), "replay") {
-		t.Fatalf("replay within the acceptance window: err = %v, want replay", err)
+	if err := dm.ConsumeOauthProof(proof); err != nil {
+		t.Fatalf("first use: %v", err)
+	}
+
+	// The last instant the proof is acceptable on iat grounds.
+	clock.advance(constants.DpopNonceMaxAge + 2*constants.DpopCheckTolerance)
+	proof, err = dm.CheckProof(http.MethodPost, "/oauth/par", h, nil)
+	if err != nil {
+		t.Fatalf("proof should still pass its iat check at the boundary: %v", err)
+	}
+	if err := dm.ConsumeOauthProof(proof); !errors.Is(err, ErrProofReplayed) {
+		t.Fatalf("replay at the boundary: err = %v, want ErrProofReplayed", err)
+	}
+
+	// One second later CheckProof itself refuses it.
+	clock.advance(time.Second)
+	if _, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil); err == nil || !strings.Contains(err.Error(), "too old") {
+		t.Fatalf("after the window: err = %v, want too old", err)
+	}
+}
+
+// CheckProof validates without recording, so a request that fails a later
+// check does not use up a cache entry; the caller records the jti, in the
+// cache for its kind of request.
+func TestCheckProofDoesNotRecord(t *testing.T) {
+	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	h := newTestProofSigner(t).header(t, dm, time.Now())
+	for i := 0; i < 2; i++ {
+		if _, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil); err != nil {
+			t.Fatalf("check %d: %v", i, err)
+		}
+	}
+	if n := dm.oauthJTIs.Len() + dm.resourceJTIs.Len(); n != 0 {
+		t.Fatalf("CheckProof recorded %d jtis", n)
+	}
+	proof, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dm.ConsumeOauthProof(proof); err != nil {
+		t.Fatal(err)
+	}
+	if err := dm.ConsumeOauthProof(proof); !errors.Is(err, ErrProofReplayed) {
+		t.Fatalf("second OAuth use: err = %v, want ErrProofReplayed", err)
+	}
+	// The resource cache is separate: filling one cannot exhaust the other.
+	if dm.resourceJTIs.Len() != 0 {
+		t.Fatal("an OAuth endpoint proof was recorded in the resource cache")
+	}
+}
+
+func TestProofCachesAreSeparate(t *testing.T) {
+	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com", JTICacheSize: 1})
+	s := newTestProofSigner(t)
+	p1, err := dm.CheckProof(http.MethodPost, "/oauth/par", s.header(t, dm, time.Now()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dm.ConsumeOauthProof(p1); err != nil {
+		t.Fatal(err)
+	}
+	p2, err := dm.CheckProof(http.MethodPost, "/oauth/par", s.header(t, dm, time.Now()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dm.ConsumeOauthProof(p2); !errors.Is(err, ErrReplayCacheFull) {
+		t.Fatalf("full OAuth cache: err = %v, want ErrReplayCacheFull", err)
+	}
+	if err := dm.ConsumeResourceProof(p2); err != nil {
+		t.Fatalf("a full OAuth cache blocked resource requests: %v", err)
 	}
 }

@@ -3,6 +3,7 @@ package dpop
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -70,28 +71,34 @@ func TestReplayCacheNeverForgetsALiveEntry(t *testing.T) {
 	}
 }
 
-// Expired entries are swept as Unique is called, which is all production
-// does: a key can be reused after its TTL and the cache does not grow.
+// A key is reusable exactly when its TTL has passed. Expired buckets are
+// dropped as Unique is called, which is all production does, so the cache
+// does not grow.
 func TestReplayCacheExpiresEntries(t *testing.T) {
 	c, clock := newTestReplayCache(1000)
 	for i := 0; i < 100; i++ {
 		mustUnique(t, c, fmt.Sprintf("old-%d", i), 10*time.Second)
 	}
-	clock.advance(9 * time.Second)
+	clock.advance(10*time.Second - time.Nanosecond)
 	if mustUnique(t, c, "old-0", 10*time.Second) {
 		t.Fatal("key reusable before its TTL")
 	}
-	clock.advance(replaySweepInterval)
+	clock.advance(time.Nanosecond)
 	if !mustUnique(t, c, "old-1", 10*time.Second) {
-		t.Fatal("key still refused after its TTL")
+		t.Fatal("key still refused once its TTL passed")
 	}
-	if n := c.Len(); n != 1 {
-		t.Fatalf("expired entries not swept: %d entries remain, want 1", n)
+	clock.advance(replayBucketWidth)
+	mustUnique(t, c, "new", 10*time.Second)
+	if n := c.Len(); n != 2 {
+		t.Fatalf("expired entries not dropped: %d entries remain, want 2", n)
+	}
+	if n := len(c.buckets); n > 2 {
+		t.Fatalf("expired buckets not dropped: %d remain", n)
 	}
 }
 
-// At the cap, expired entries make room before anything is refused.
-func TestReplayCacheFullSweepsExpiredFirst(t *testing.T) {
+// At the cap, expired buckets make room before anything is refused.
+func TestReplayCacheFullDropsExpiredFirst(t *testing.T) {
 	c, clock := newTestReplayCache(3)
 	for _, k := range []string{"a", "b", "c"} {
 		mustUnique(t, c, k, 5*time.Second)
@@ -99,8 +106,60 @@ func TestReplayCacheFullSweepsExpiredFirst(t *testing.T) {
 	if _, err := c.Unique("d", 5*time.Second); !errors.Is(err, ErrReplayCacheFull) {
 		t.Fatalf("full cache: err = %v, want ErrReplayCacheFull", err)
 	}
-	clock.advance(6 * time.Second) // expired, but before the periodic sweep is due
+	clock.advance(5*time.Second + replayBucketWidth)
 	if !mustUnique(t, c, "d", 5*time.Second) {
 		t.Fatal("expired entries did not make room")
 	}
+}
+
+// A full cache must refuse in time independent of how many entries it holds:
+// a refusal that scans every entry under the lock would throttle all DPoP
+// traffic once the cache fills.
+func TestReplayCacheFullRefusalDoesNoScan(t *testing.T) {
+	refusals := func(max int) time.Duration {
+		c, _ := newTestReplayCache(max)
+		for i := 0; i < max; i++ {
+			mustUnique(t, c, fmt.Sprintf("fill-%d", i), time.Minute)
+		}
+		start := time.Now()
+		for i := 0; i < 2000; i++ {
+			if _, err := c.Unique(fmt.Sprintf("refused-%d", i), time.Minute); !errors.Is(err, ErrReplayCacheFull) {
+				t.Fatalf("err = %v, want ErrReplayCacheFull", err)
+			}
+		}
+		return time.Since(start)
+	}
+	small, large := refusals(1_000), refusals(200_000)
+	// A scan makes the large cache's refusals about 200 times slower; allow
+	// a wide margin for noise.
+	if large > 20*small+10*time.Millisecond {
+		t.Fatalf("2000 refusals took %v at 200k entries vs %v at 1k: refusal cost grows with size", large, small)
+	}
+}
+
+// Expired buckets give their memory back: a flood does not leave the cache
+// holding its peak size.
+func TestReplayCacheReturnsMemory(t *testing.T) {
+	heap := func() uint64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	c, clock := newTestReplayCache(1_000_000)
+	base := heap()
+	for i := 0; i < 200_000; i++ {
+		mustUnique(t, c, fmt.Sprintf("flood-%d", i), time.Minute)
+	}
+	peak := heap()
+	clock.advance(time.Minute + replayBucketWidth)
+	mustUnique(t, c, "after", time.Minute)
+	after := heap()
+	if peak <= base {
+		t.Fatalf("flood did not grow the heap (%d -> %d)", base, peak)
+	}
+	if grown, kept := peak-base, int64(after)-int64(base); kept > int64(grown/4) {
+		t.Fatalf("after expiry the cache still holds %d of the %d bytes the flood added", kept, grown)
+	}
+	runtime.KeepAlive(c)
 }

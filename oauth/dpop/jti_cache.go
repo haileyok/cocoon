@@ -8,34 +8,43 @@ import (
 )
 
 // ErrReplayCacheFull is returned when a replay cache holds its maximum number
-// of live entries. The credential is refused rather than an entry forgotten.
+// of entries. The credential is refused rather than a live entry forgotten.
 var ErrReplayCacheFull = errors.New("replay cache is full")
+
+// replayBucketWidth is the span of expiry times one bucket holds. A bucket is
+// dropped whole once every expiry in it has passed.
+const replayBucketWidth = 10 * time.Second
+
+type replayDigest = [sha256.Size]byte
 
 // ReplayCache remembers single-use identifiers (DPoP proof and client
 // assertion jtis) for as long as the credential carrying them could still be
 // accepted.
 //
 // A live entry is never evicted: an LRU would let anyone who can mint valid
-// credentials (any DPoP key, any self-hosted confidential client) flush a
-// victim's jti and replay a captured credential. Expired entries are swept
-// periodically. Memory is bounded by the rate of accepted credentials times
-// their acceptance window, plus a hard cap on entries; at the cap new
-// identifiers are refused (fail closed). Keys are stored as SHA-256 digests,
-// so an entry's size does not depend on the length of the jti.
+// credentials flush a victim's jti and replay a captured credential. At
+// maxEntries new identifiers are refused instead (fail closed).
+//
+// Entries are grouped into buckets by expiry time, replayBucketWidth wide,
+// each its own map. Expiry drops whole buckets, so it costs O(buckets), not
+// O(entries), and the memory of an expired bucket is returned rather than
+// kept by a map that never shrinks. With TTLs of a few minutes there are a
+// few dozen buckets at most, so Unique, including a refusal when full, does
+// a bounded amount of work regardless of how many entries are held. Each
+// entry keeps its exact expiry, so a key is reusable exactly when its TTL
+// has passed, even while its bucket remains. Keys are stored as SHA-256
+// digests, so an entry's size does not depend on the length of the jti.
 type ReplayCache struct {
 	mu         sync.Mutex
-	entries    map[[sha256.Size]byte]int64 // digest -> expiry (unix nanoseconds)
+	buckets    map[int64]map[replayDigest]int64 // expiry/width -> digest -> expiry (unix ns)
+	count      int                              // entries across all buckets
 	maxEntries int
-	nextSweep  time.Time
 	now        func() time.Time
 }
 
-// replaySweepInterval is how often Unique sweeps expired entries.
-const replaySweepInterval = 30 * time.Second
-
 func NewReplayCache(maxEntries int) *ReplayCache {
 	return &ReplayCache{
-		entries:    make(map[[sha256.Size]byte]int64),
+		buckets:    make(map[int64]map[replayDigest]int64),
 		maxEntries: maxEntries,
 		now:        time.Now,
 	}
@@ -43,7 +52,7 @@ func NewReplayCache(maxEntries int) *ReplayCache {
 
 // Unique records key until ttl has elapsed and reports whether it was unused.
 // It returns ErrReplayCacheFull, and records nothing, when the cache is at
-// capacity with live entries.
+// capacity.
 func (r *ReplayCache) Unique(key string, ttl time.Duration) (bool, error) {
 	if ttl < time.Second {
 		ttl = time.Second
@@ -53,39 +62,52 @@ func (r *ReplayCache) Unique(key string, ttl time.Duration) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	now := r.now()
-	if !now.Before(r.nextSweep) {
-		r.sweep(now)
-	}
+	now := r.now().UnixNano()
+	r.dropExpiredBuckets(now)
 
-	if exp, ok := r.entries[digest]; ok && now.UnixNano() < exp {
-		return false, nil
-	}
-
-	if len(r.entries) >= r.maxEntries {
-		r.sweep(now)
-		if len(r.entries) >= r.maxEntries {
-			return false, ErrReplayCacheFull
+	for _, b := range r.buckets {
+		if exp, ok := b[digest]; ok {
+			if now < exp {
+				return false, nil
+			}
+			// Expired, though its bucket is not yet due: forget it here so
+			// it is not counted twice once re-recorded.
+			delete(b, digest)
+			r.count--
 		}
 	}
 
-	r.entries[digest] = now.Add(ttl).UnixNano()
+	if r.count >= r.maxEntries {
+		return false, ErrReplayCacheFull
+	}
+
+	exp := now + int64(ttl)
+	idx := exp / int64(replayBucketWidth)
+	b := r.buckets[idx]
+	if b == nil {
+		b = make(map[replayDigest]int64)
+		r.buckets[idx] = b
+	}
+	b[digest] = exp
+	r.count++
 	return true, nil
 }
 
-// Len returns the number of entries held, expired or not.
+// Len returns the number of entries held.
 func (r *ReplayCache) Len() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.entries)
+	return r.count
 }
 
-func (r *ReplayCache) sweep(now time.Time) {
-	n := now.UnixNano()
-	for k, exp := range r.entries {
-		if n >= exp {
-			delete(r.entries, k)
+// dropExpiredBuckets drops every bucket whose expiry span has ended. Bucket
+// idx holds expiries below (idx+1)*width.
+func (r *ReplayCache) dropExpiredBuckets(now int64) {
+	cur := now / int64(replayBucketWidth)
+	for idx, b := range r.buckets {
+		if idx < cur {
+			r.count -= len(b)
+			delete(r.buckets, idx)
 		}
 	}
-	r.nextSweep = now.Add(replaySweepInterval)
 }
