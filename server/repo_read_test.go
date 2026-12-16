@@ -131,6 +131,13 @@ func TestInactiveRepoReads(t *testing.T) {
 			"repo.listRecords?repo=" + account.Handle + "&collection=app.bsky.feed.post",
 			"repo.listRecords?repo=" + account.Handle + "&collection=app.bsky.feed.post&did=" + other.Did,
 			"repo.describeRepo?repo=" + account.Did,
+			// repo is an at-identifier: a handle, in any case, names the
+			// same account, for the inactive check as for the read.
+			"repo.getRecord?repo=" + account.Handle + "&collection=app.bsky.feed.post&rkey=one",
+			"repo.getRecord?repo=" + strings.ToUpper(account.Handle) + "&collection=app.bsky.feed.post&rkey=one",
+			"repo.listRecords?repo=" + strings.ToUpper(account.Handle) + "&collection=app.bsky.feed.post",
+			"repo.describeRepo?repo=" + account.Handle,
+			"repo.describeRepo?repo=" + strings.ToUpper(account.Handle),
 		} {
 			for _, auth := range []string{"anonymous", "owner", "other", "refresh", "invalid", "admin"} {
 				t.Run(endpoint+"/"+auth+map[bool]string{true: "/inactive", false: "/active"}[inactive], func(t *testing.T) {

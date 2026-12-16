@@ -31,16 +31,19 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 		syncRead := strings.HasPrefix(e.Request().URL.Path, "/xrpc/com.atproto.sync.")
 		did := e.QueryParam("did")
 		if !syncRead {
-			did = e.QueryParam("repo")
-			if did != "" && !strings.HasPrefix(did, "did:") {
-				actor, err := s.getActorByHandle(ctx, did)
+			// Resolve a handle exactly as the handlers do, so whatever
+			// account a handler serves is the one checked here.
+			if repo := e.QueryParam("repo"); repo != "" {
+				resolved, err := s.resolveRepoIdent(ctx, repo)
 				if errors.Is(err, gorm.ErrRecordNotFound) {
 					return next(e)
 				}
 				if err != nil {
 					return helpers.ServerError(e, nil)
 				}
-				did = actor.Did
+				did = resolved
+			} else {
+				did = ""
 			}
 		}
 		if did == "" {

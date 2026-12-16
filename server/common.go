@@ -20,6 +20,27 @@ func (s *Server) getActorByHandle(ctx context.Context, handle string) (*models.A
 	return &actor, nil
 }
 
+// resolveRepoIdent maps a `repo` parameter (an at-identifier: a DID or a
+// handle) to the DID it names here. A DID is returned unchanged, whether or
+// not this PDS hosts it; a handle is matched case-insensitively, as the
+// reference PDS's getAccount does, and is gorm.ErrRecordNotFound if no local
+// account holds it.
+func (s *Server) resolveRepoIdent(ctx context.Context, ident string) (string, error) {
+	if strings.HasPrefix(ident, "did:") {
+		return ident, nil
+	}
+	// getActorByHandle drops a zero-valued condition, so an empty handle
+	// would match any actor.
+	if ident == "" {
+		return "", gorm.ErrRecordNotFound
+	}
+	actor, err := s.getActorByHandle(ctx, strings.ToLower(ident))
+	if err != nil {
+		return "", err
+	}
+	return actor.Did, nil
+}
+
 // accountExists reports whether the DID has a repo or an actor row here.
 func (s *Server) accountExists(ctx context.Context, did string) (bool, error) {
 	var n int64

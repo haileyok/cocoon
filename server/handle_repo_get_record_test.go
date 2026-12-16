@@ -105,3 +105,36 @@ func TestHandleRepoGetRecordNotFound(t *testing.T) {
 		t.Fatalf("message = %q, want it to contain %q; body=%s", msg, "Could not locate record: "+wantURI, rec.Body.String())
 	}
 }
+
+// TestRepoReadsResolveHandles checks that getRecord and describeRepo take a
+// handle in repo, as the lexicon's at-identifier allows and the reference's
+// getDidForActor and assertRepoAvailability resolve, and that a handle no
+// account holds (or no repo at all) names nobody.
+func TestRepoReadsResolveHandles(t *testing.T) {
+	s, acct := endpointTestServer(t)
+	other := s.createTestAccount(t, "other.pds.test")
+	const nsid = "app.bsky.feed.post"
+	insertTestRecord(t, s, other.Did, nsid, "one", map[string]any{"$type": nsid, "text": "other's"})
+	cidStr := insertTestRecord(t, s, acct.Did, nsid, "one", map[string]any{"$type": nsid, "text": "hello"})
+
+	for _, repo := range []string{acct.Did, acct.Handle, strings.ToUpper(acct.Handle)} {
+		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.getRecord?repo="+repo+"&collection="+nsid+"&rkey=one", "", nil)
+		var got ComAtprotoRepoGetRecordResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Uri != "at://"+acct.Did+"/"+nsid+"/one" || got.Cid != cidStr {
+			t.Fatalf("getRecord repo=%s: %d %s", repo, w.Code, w.Body.String())
+		}
+	}
+	for _, repo := range []string{"nobody.pds.test", ""} {
+		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.getRecord?repo="+repo+"&collection="+nsid+"&rkey=one", "", nil)
+		if w.Code != 400 || errorName(w) != "RecordNotFound" {
+			t.Fatalf("getRecord repo=%q: %d %s", repo, w.Code, w.Body.String())
+		}
+	}
+
+	for _, repo := range []string{"nobody.pds.test", ""} {
+		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.describeRepo?repo="+repo, "", nil)
+		if w.Code != 400 || errorName(w) != "RepoNotFound" {
+			t.Fatalf("describeRepo repo=%q: %d %s", repo, w.Code, w.Body.String())
+		}
+	}
+}

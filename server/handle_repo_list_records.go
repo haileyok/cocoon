@@ -1,14 +1,15 @@
 package server
 
 import (
+	"errors"
 	"strconv"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
-	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 type ComAtprotoRepoListRecordsRequest struct {
@@ -74,13 +75,12 @@ func (s *Server) handleListRecords(e echo.Context) error {
 		dir = ">"
 	}
 
-	did := req.Repo
-	if _, err := atmos.ParseDID(did); err != nil {
-		actor, err := s.getActorByHandle(ctx, req.Repo)
-		if err != nil {
+	did, err := s.resolveRepoIdent(ctx, req.Repo)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return helpers.InputError(e, to.StringPtr("RepoNotFound"))
 		}
-		did = actor.Did
+		return helpers.ServerError(e, nil)
 	}
 
 	params := []any{did, req.Collection}
