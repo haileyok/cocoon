@@ -66,12 +66,12 @@ func (p *DbPersister) SetEventBroadcaster(brc func(*firehose.Event)) {
 }
 
 func (p *DbPersister) Persist(ctx context.Context, e *firehose.Event) error {
-	return p.persistWith(ctx, e, func(*db.DB) error { return nil })
+	return p.persistWith(ctx, func(*db.DB) error { return nil }, e)
 }
 
 // Take the sequence lock before database write locks, and retain it through
 // commit and broadcast so other event writers cannot publish out of order.
-func (p *DbPersister) persistWith(ctx context.Context, e *firehose.Event, write func(*db.DB) error) error {
+func (p *DbPersister) persistWith(ctx context.Context, write func(*db.DB) error, events ...*firehose.Event) error {
 	p.Lk.Lock()
 	defer p.Lk.Unlock()
 
@@ -79,15 +79,22 @@ func (p *DbPersister) persistWith(ctx context.Context, e *firehose.Event, write 
 		if err := write(tx); err != nil {
 			return err
 		}
-		return p.insertEvent(ctx, tx, e)
+		for _, e := range events {
+			if err := p.insertEvent(ctx, tx, e); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
-	if p.Broadcast != nil {
-		p.Broadcast(e)
-	}
-	if p.AfterPersist != nil {
-		p.AfterPersist()
+	for _, e := range events {
+		if p.Broadcast != nil {
+			p.Broadcast(e)
+		}
+		if p.AfterPersist != nil {
+			p.AfterPersist()
+		}
 	}
 	return nil
 }

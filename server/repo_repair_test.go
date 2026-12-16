@@ -3,9 +3,11 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -576,6 +578,92 @@ func TestRepairDropsInvalidKeys(t *testing.T) {
 		if !before[string(l.Value.Bytes())] || !blockExists(t, s, acct.Did, ipfscompatToIPFS(l.Value)) {
 			t.Fatalf("dropped record block %s was deleted", l.Value)
 		}
+	}
+}
+
+// A rejected edit must not commit a repair, even if it fails after #sync
+// has been inserted. Check the payload and its references as well as the head.
+func TestRepairRequiresCommittedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		want string
+	}{
+		{"stale record", 400, "InvalidSwap"},
+		{"create permission only", 403, "insufficient_scope"},
+		{"no change", 200, ""},
+		{"commit event fails", 500, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, acct := newRepairServer(t)
+			blob, rec := blobRecord(t, "legacy media")
+			uploadTestBlob(t, s, acct, "legacy media")
+			l := newLegacyCocoon(t, s, acct)
+			l.apply(legacyWrite{path: "bad coll/x", record: rec}, legacyWrite{path: "app.bsky.feed.post/k1", record: post("old")})
+			assertBlobRefs(t, s, acct.Did, blob, 1)
+			before := importState(t, s, acct.Did)
+			broadcasts := 0
+			s.evtpersister.SetEventBroadcaster(func(*firehose.Event) { broadcasts++ })
+
+			req := map[string]any{"repo": acct.Did, "collection": "app.bsky.feed.post", "rkey": "k1", "record": post("new")}
+			switch tc.name {
+			case "stale record":
+				req["swapRecord"] = l.head.String()
+			case "no change":
+				req["record"] = post("old")
+			case "commit event fails":
+				if err := s.db.Client().Exec(`CREATE TRIGGER fail_commit BEFORE INSERT ON event_records
+					WHEN NEW.type = 'commit' BEGIN SELECT RAISE(ABORT, 'commit failed'); END`).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			body, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.putRecord", string(body), nil)
+			c.Set("repo", mustRepoActor(t, s, acct.Did))
+			c.Set("credentialKind", credentialLegacyAccess)
+			if tc.name == "create permission only" {
+				c.Set("credentialKind", credentialOAuth)
+				c.Set("scopes", []string{"repo:app.bsky.feed.post?action=create"})
+			}
+			callHandler(t, s.handlePutRecord, c)
+			if w.Code != tc.code || !strings.Contains(w.Body.String(), tc.want) {
+				t.Fatalf("putRecord: got %d %s, want %d %s", w.Code, w.Body.String(), tc.code, tc.want)
+			}
+			if events := eventTypesFor(t, s, acct.Did); len(events) != 0 || broadcasts != 0 {
+				t.Errorf("stored %v, broadcast %d events without a write", events, broadcasts)
+			}
+			if !reflect.DeepEqual(before, importState(t, s, acct.Did)) {
+				t.Fatal("uncommitted edit changed the repository or its blobs")
+			}
+		})
+	}
+}
+
+// The first write can use a file whose only previous reference the repair drops.
+func TestRepairKeepsBlobUsedByWrite(t *testing.T) {
+	s, acct := newRepairServer(t)
+	blob, rec := blobRecord(t, "legacy media")
+	uploadTestBlob(t, s, acct, "legacy media")
+	l := newLegacyCocoon(t, s, acct)
+	l.apply(legacyWrite{path: "bad coll/x", record: rec})
+	var sent []*firehose.Event
+	s.evtpersister.SetEventBroadcaster(func(e *firehose.Event) {
+		if types := eventTypesFor(t, s, acct.Did); fmt.Sprint(types) != "[sync commit]" {
+			t.Errorf("broadcast before both events were stored: %v", types)
+		}
+		sent = append(sent, e)
+	})
+	mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("k1"), Record: &rec})
+	assertBlobRefs(t, s, acct.Did, blob, 1)
+	assertListedBlobs(t, s, acct.Did, blob)
+	if len(sent) != 2 || sent[0].RepoSync == nil || sent[1].RepoCommit == nil {
+		t.Fatal("expected #sync followed by #commit")
+	}
+	if links := sent[1].RepoCommit.Blobs; len(links) != 1 || links[0].Link != blob.String() {
+		t.Fatalf("#commit should list the write's blob once, got %v", links)
 	}
 }
 
