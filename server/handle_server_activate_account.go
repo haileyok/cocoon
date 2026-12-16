@@ -75,9 +75,20 @@ func (s *Server) handleServerActivateAccount(e echo.Context) error {
 		logger.Error("error unparking spaces migration", "error", err)
 	}
 
-	// Announce the stored status rather than assuming active.
+	// Announce the stored status rather than assuming active. Should reading
+	// it back fail, announce active anyway: under the lock the account was
+	// not taken down and is no longer deactivated, and relays must not get
+	// the #identity and #sync below without an #account event.
 	if err := s.emitAccountStatus(ctx, urepo.Repo.Did); err != nil {
-		logger.Error("error announcing account status", "error", err)
+		logger.Error("error announcing account status, announcing active", "error", err)
+		s.evtman.AddEvent(context.TODO(), &firehose.Event{
+			RepoAccount: &comatproto.SyncSubscribeRepos_Account{
+				Active: true,
+				DID:    urepo.Repo.Did,
+				Seq:    time.Now().UnixMicro(),
+				Time:   httpclient.FormatISO8601(time.Now()),
+			},
+		})
 	}
 
 	s.evtman.AddEvent(ctx, &firehose.Event{
