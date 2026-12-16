@@ -161,3 +161,33 @@ func TestPruneExpiredIsIndexedAndBatched(t *testing.T) {
 		t.Fatalf("retained seqs = %v, want only the newest %d", seqs, p.Seq)
 	}
 }
+
+// The prune batch must walk the created_at index and stop at the cutoff.
+// Ordering the batch by seq made SQLite walk the primary key and filter every
+// retained row instead, so the hourly no-op batch scanned the whole table.
+func TestPruneBatchUsesCreatedAtIndex(t *testing.T) {
+	s := newTestServer(t)
+	gdb := s.db.Client()
+	if _, err := NewDbPersister(gdb, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	var plan []struct {
+		ID      int
+		Parent  int
+		Notused int
+		Detail  string
+	}
+	if err := gdb.Raw("EXPLAIN QUERY PLAN "+pruneBatchSQL, time.Now(), pruneBatchSize).Scan(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	var details []string
+	for _, row := range plan {
+		details = append(details, row.Detail)
+	}
+	joined := strings.Join(details, "\n")
+	t.Logf("plan:\n%s", joined)
+	if !strings.Contains(joined, "idx_event_records_created_at") {
+		t.Fatal("prune batch does not use the created_at index (plan above)")
+	}
+}

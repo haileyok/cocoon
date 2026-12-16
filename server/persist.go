@@ -206,11 +206,7 @@ func (p *DbPersister) pruneExpired(ctx context.Context, now time.Time) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		res := p.Db.WithContext(ctx).Exec(
-			"DELETE FROM event_records WHERE seq IN ("+
-				"SELECT seq FROM event_records WHERE created_at < ? AND seq < (SELECT MAX(seq) FROM event_records) "+
-				"ORDER BY seq LIMIT ?)",
-			cutoff, pruneBatchSize)
+		res := p.Db.WithContext(ctx).Exec(pruneBatchSQL, cutoff, pruneBatchSize)
 		if res.Error != nil {
 			return res.Error
 		}
@@ -219,6 +215,14 @@ func (p *DbPersister) pruneExpired(ctx context.Context, now time.Time) error {
 		}
 	}
 }
+
+// pruneBatchSQL deletes one batch of expired events, never the newest. The
+// batch is chosen in created_at order so the planner walks the created_at
+// index and stops at the cutoff; ordering by seq made it walk the primary key
+// and filter every retained row, under the write lock, on every sweep.
+const pruneBatchSQL = "DELETE FROM event_records WHERE seq IN (" +
+	"SELECT seq FROM event_records WHERE created_at < ? AND seq < (SELECT MAX(seq) FROM event_records) " +
+	"ORDER BY created_at LIMIT ?)"
 
 // pruneBatchSize is how many events one retention delete removes at most.
 // A variable so tests can make it small.
