@@ -49,7 +49,7 @@ var (
 	RelayRequestCrawls = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: NAMESPACE,
 		Name:      "relay_request_crawl_total",
-		Help:      "com.atproto.sync.requestCrawl calls to each configured relay, by final result after retries",
+		Help:      "com.atproto.sync.requestCrawl calls to each configured relay, by result",
 	}, []string{"relay", "result"})
 
 	RelayRequestCrawlTriggers = promauto.NewCounterVec(prometheus.CounterOpts{

@@ -130,6 +130,7 @@ type Server struct {
 	// http.DefaultClient, which has no response-header timeout.
 	proxyHTTPClient *http.Client
 
+	// lastRequestCrawl is when the last requestCrawl round was started.
 	lastRequestCrawl time.Time
 	requestCrawlMu   sync.Mutex
 
@@ -620,6 +621,10 @@ func New(args *Args) (*Server, error) {
 		spacesMigration: newSpacesMigrationPublisher(args.SpacesMigration),
 	}
 
+	// Like the reference PDS, which notifies its crawlers whenever it
+	// sequences events.
+	evtPersister.AfterPersist = func() { s.notifyRelays(crawlTriggerRepoEvent) }
+
 	s.loadTemplates()
 
 	s.repoman = NewRepoMan(s) // TODO: this is way too lazy, stop it
@@ -955,11 +960,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	go s.spacesMigrationRoutine(ctx)
 	go s.oauthTokenCleanupRoutine(ctx)
 
-	go func() {
-		if err := s.requestCrawl(ctx, crawlTriggerStartup); err != nil {
-			logger.Error("error requesting crawls", "error", err)
-		}
-	}()
+	s.notifyRelays(crawlTriggerStartup)
 
 	var httpErr error
 	select {
@@ -1011,46 +1012,62 @@ func (s *Server) Serve(ctx context.Context) error {
 
 // What caused a requestCrawl round, for cocoon_relay_request_crawl_triggers_total.
 const (
-	crawlTriggerStartup              = "startup"
-	crawlTriggerSubscriberDisconnect = "subscriber_disconnect"
+	crawlTriggerStartup   = "startup"
+	crawlTriggerRepoEvent = "repo_event"
 
 	crawlOutcomeRequested = "requested"
 	crawlOutcomeThrottled = "throttled"
 )
 
-func (s *Server) requestCrawl(ctx context.Context, trigger string) error {
-	logger := s.logger.With("component", "request-crawl")
+// requestCrawlInterval is the least time between requestCrawl rounds: the
+// reference PDS's NOTIFY_THRESHOLD.
+const requestCrawlInterval = 20 * time.Minute
+
+// requestCrawlTimeout bounds one round's requests.
+const requestCrawlTimeout = 30 * time.Second
+
+// notifyRelays asks the configured relays to crawl this PDS, at most once per
+// requestCrawlInterval, as the reference PDS does after sequencing events.
+// The round runs in the background, so callers holding the event lock are
+// not held up. Like the reference PDS, the interval starts when a round is
+// sent, whether or not the relays answered, so a failing relay is asked
+// again only in the next window.
+func (s *Server) notifyRelays(trigger string) {
 	s.requestCrawlMu.Lock()
-	defer s.requestCrawlMu.Unlock()
-
-	logger.Info("requesting crawl with configured relays")
-
-	if time.Since(s.lastRequestCrawl) <= 1*time.Minute {
+	due := s.lastRequestCrawl.IsZero() || time.Since(s.lastRequestCrawl) >= requestCrawlInterval
+	if due {
+		s.lastRequestCrawl = time.Now()
+	}
+	s.requestCrawlMu.Unlock()
+	if !due {
 		metrics.RelayRequestCrawlTriggers.WithLabelValues(trigger, crawlOutcomeThrottled).Inc()
-		return fmt.Errorf("a crawl request has already been made within the last minute")
+		return
 	}
 	metrics.RelayRequestCrawlTriggers.WithLabelValues(trigger, crawlOutcomeRequested).Inc()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), requestCrawlTimeout)
+		defer cancel()
+		s.requestCrawl(ctx)
+	}()
+}
 
+// requestCrawl asks each configured relay once to crawl this PDS. Like the
+// reference PDS it does not retry: the next round comes with later events.
+func (s *Server) requestCrawl(ctx context.Context) {
+	logger := s.logger.With("component", "request-crawl")
+	cli := outbound.WrapClient(&http.Client{Timeout: requestCrawlTimeout}, outbound.ServiceRelay, outbound.TrustHosts(s.config.Relays...))
 	for _, relay := range s.config.Relays {
 		logger := logger.With("relay", relay)
-		logger.Info("requesting crawl from relay")
-		// A fresh client per relay, as xrpc.Client builds when Client is
-		// nil, but counting every retry attempt.
-		cli := xrpc.Client{Host: relay, Client: outbound.NewRobustClient(outbound.ServiceRelay, outbound.TrustHosts(s.config.Relays...))}
-		err := atproto.SyncRequestCrawl(ctx, &cli, &atproto.SyncRequestCrawl_Input{
+		err := atproto.SyncRequestCrawl(ctx, &xrpc.Client{Host: relay, Client: cli}, &atproto.SyncRequestCrawl_Input{
 			Hostname: s.config.Hostname,
 		})
 		metrics.RelayRequestCrawls.WithLabelValues(outbound.HostLabel(relay), requestCrawlResult(err)).Inc()
 		if err != nil {
-			logger.Error("error requesting crawl", "error", err)
+			logger.Warn("failed to request crawl", "error", err)
 		} else {
-			logger.Info("crawl requested successfully")
+			logger.Info("crawl requested")
 		}
 	}
-
-	s.lastRequestCrawl = time.Now()
-
-	return nil
 }
 
 // requestCrawlResult is the result label for one relay's requestCrawl, after
