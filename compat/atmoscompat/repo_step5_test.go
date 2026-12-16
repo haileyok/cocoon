@@ -295,8 +295,17 @@ func (p *step5Pair) batch(t *testing.T, writes []legacyrepo.Write) (*newResult, 
 		return recs
 	}
 	legacyRecs, newRecs := opRecords(legacyOps(lres.Ops)), opRecords(nres.ops)
+	// A skipped block must be none the new commit needs: the commit, a
+	// path node, or a record a listed op names (newRecs, excluded below).
+	needed := map[acbor.CID]bool{nres.commit: true}
+	for c := range nres.pathNodes {
+		needed[c] = true
+	}
 	for c, b := range lres.CARBlocks {
 		if (legacyRecs[toA(c)] && !newRecs[toA(c)]) || (slices.Contains(nres.removed, toA(c)) && !newRecs[toA(c)]) {
+			if needed[toA(c)] {
+				t.Fatalf("legacy block %s skipped, but the new commit needs it", c)
+			}
 			if _, ok := car[toA(c)]; ok && !nres.written[toA(c)] {
 				t.Fatalf("new firehose CAR carries %s, a record no net op names", c)
 			}

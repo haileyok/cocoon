@@ -446,3 +446,118 @@ func TestCreateExistingAndUpdateMissingRefused(t *testing.T) {
 		})
 	}
 }
+
+// applyCapture runs one applyWrites batch on did and returns its #commit,
+// checked by verifyCommitEvent, and the CAR's blocks.
+func applyCapture(t *testing.T, s *Server, acct *testAccount, ops ...Op) (*comatproto.SyncSubscribeRepos_Commit, map[cbor.CID]bool) {
+	t.Helper()
+	evts, cancel, err := s.evtman.Subscribe(context.Background(), "test", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	if _, err := s.repoman.applyWrites(context.Background(), mustRepoActor(t, s, acct.Did).Repo, ops, nil, nil); err != nil {
+		t.Fatalf("applyWrites: %v", err)
+	}
+	evt := nextCommit(t, evts)
+	return evt, verifyCommitEvent(t, acct, evt)
+}
+
+func mustCID(t *testing.T, s string) cbor.CID {
+	t.Helper()
+	c, err := cbor.ParseCIDString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// A commit with no ops at all (an empty batch reaching RepoMan) still
+// carries the tree's root, without which indigo cannot load the tree.
+func TestApplyWritesZeroOpCommitVerifies(t *testing.T) {
+	for _, name := range []string{"empty-tree", "with-record"} {
+		t.Run(name, func(t *testing.T) {
+			s := newSubscribeTestServer(t)
+			acct := s.createTestAccount(t, "alice.pds.test")
+			s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+			if name == "with-record" {
+				mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("existing"), Record: rmPostRecord("x")})
+			}
+			before := mustRepoActor(t, s, acct.Did).Repo
+			evt, blocks := applyCapture(t, s, acct)
+			if len(evt.Ops) != 0 || evt.Rev <= before.Rev {
+				t.Fatalf("rev %s ops %+v, want a new rev and no ops", evt.Rev, evt.Ops)
+			}
+			if !blocks[mustCID(t, evt.PrevData.Val().Link)] {
+				t.Fatal("CAR lacks the (unchanged) tree root")
+			}
+		})
+	}
+}
+
+// Deleting a record and recreating it with the same content in one batch
+// changes nothing: no op is listed, the record and its block survive, and
+// the stored repo still opens.
+func TestApplyWritesDeleteThenRecreateIdentical(t *testing.T) {
+	s := newSubscribeTestServer(t)
+	acct := s.createTestAccount(t, "alice.pds.test")
+	s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+	rec := rmPostRecord("same")
+	key := strPtr("existing")
+	mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: key, Record: rec})
+	evt, _ := applyCapture(t, s, acct,
+		Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: key},
+		Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: key, Record: rec},
+	)
+	if len(evt.Ops) != 0 {
+		t.Fatalf("ops %+v, want none", evt.Ops)
+	}
+	if got := walkMstLeaves(t, s, acct.Did)["app.bsky.feed.post/existing"].String(); got != recordCID(t, rec) {
+		t.Fatalf("record is %s, want %s", got, recordCID(t, rec))
+	}
+	if _, err := s.getBlockstore(context.Background(), acct.Did).GetBlock(mustCID(t, recordCID(t, rec))); err != nil {
+		t.Fatalf("record block was deleted: %v", err)
+	}
+	s.repoman = NewRepoMan(s)
+	mustApply(t, s, acct.Did, Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: key, Record: rmPostRecord("changed")})
+}
+
+// A CID the batch supersedes at one path but leaves as the final value at
+// another must stay in the CAR (the create's record) and in storage.
+func TestApplyWritesSupersededCIDLiveElsewhere(t *testing.T) {
+	const coll = "app.bsky.feed.post"
+	orig, v1, v2 := rmPostRecord("original"), rmPostRecord("first"), rmPostRecord("second")
+	cases := []struct {
+		name string
+		ops  []Op
+		live *MarshalableMap // record superseded at "a", final at "b"
+	}{
+		{"pre-batch-value", []Op{
+			{Type: OpTypeUpdate, Collection: coll, Rkey: strPtr("a"), Record: v1},
+			{Type: OpTypeCreate, Collection: coll, Rkey: strPtr("b"), Record: orig},
+		}, orig},
+		{"written-in-batch", []Op{
+			{Type: OpTypeUpdate, Collection: coll, Rkey: strPtr("a"), Record: v1},
+			{Type: OpTypeUpdate, Collection: coll, Rkey: strPtr("a"), Record: v2},
+			{Type: OpTypeCreate, Collection: coll, Rkey: strPtr("b"), Record: v1},
+		}, v1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSubscribeTestServer(t)
+			acct := s.createTestAccount(t, "alice.pds.test")
+			s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+			mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: coll, Rkey: strPtr("a"), Record: orig})
+			evt, blocks := applyCapture(t, s, acct, tc.ops...)
+			live := mustCID(t, recordCID(t, tc.live))
+			if !blocks[live] {
+				t.Fatalf("CAR lacks %s, the final value at b (ops %+v)", live, evt.Ops)
+			}
+			if _, err := s.getBlockstore(context.Background(), acct.Did).GetBlock(live); err != nil {
+				t.Fatalf("record block live at b was deleted: %v", err)
+			}
+			s.repoman = NewRepoMan(s)
+			mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: coll, Rkey: strPtr("c"), Record: rmPostRecord("c")})
+		})
+	}
+}

@@ -173,8 +173,8 @@ func (refs LeafRefs) Apply(ops []*Op) {
 // RemovedBlocks: eg a record version a later op in the batch replaced),
 // and every node on the path to each key an op wrote in the new tree, as
 // the reference PDS sends a covering proof for every write. Those nodes are
-// what a consumer needs to invert the commit, and a commit that changed no
-// node still needs the tree's root; indigo wrote them because it marked
+// what a consumer needs to invert the commit, and every commit carries
+// the tree's root, even one that changed no node or has no ops; indigo wrote them because it marked
 // them dirty, atmos writes only nodes whose content changed. bs must still
 // hold the records deletes removed.
 func CommitCAR(bs *recording_blockstore.RecordingBlockstore, newCommit, newData cbor.CID, ops []*Op, removed []cbor.CID) ([]byte, error) {
@@ -222,6 +222,11 @@ func CommitCAR(bs *recording_blockstore.RecordingBlockstore, newCommit, newData 
 		if err := write(b.CID, b.Data); err != nil {
 			return nil, err
 		}
+	}
+	// The tree's root, even when no op names a key (an empty batch): a
+	// consumer cannot load the tree without it.
+	if err := put(newData); err != nil {
+		return nil, err
 	}
 	for _, op := range ops {
 		path, _, err := PathNodes(bs, newData, op.Path)
