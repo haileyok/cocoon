@@ -515,6 +515,10 @@ func TestOauthRefreshRejectionRevokesSession(t *testing.T) {
 				wantStatus, wantCount, wantError = 500, 2, "server_error"
 			case "invalid proof":
 				wantCount, wantError = 2, "InvalidRequest"
+			case "missing proof":
+				// Refused before the refresh token is looked up, as in the
+				// reference, so the session is kept.
+				wantCount, wantError = 2, "invalid_dpop_proof"
 			case "invalid client":
 				wantCount, wantError = 2, ""
 			case "unknown token":
@@ -544,6 +548,37 @@ func TestOauthRefreshRejectionRevokesSession(t *testing.T) {
 				t.Fatalf("rejection revoked unrelated session: %v", err)
 			}
 		})
+	}
+}
+
+// A refresh without a DPoP proof is refused before the refresh token is
+// looked up, as the reference's authenticateClient refuses it: the session
+// and its refresh token survive, and a refresh with a proof then succeeds.
+func TestOauthRefreshWithoutProofKeepsSession(t *testing.T) {
+	s, account := endpointTestServer(t)
+	auth, _ := authorizationCodeFixture(t, s, account)
+	token := provider.OauthToken{
+		ClientId: auth.ClientId, ClientAuth: auth.ClientAuth, Parameters: auth.Parameters,
+		Sub: account.Did, Token: "test-access", RefreshToken: "test-refresh", ExpiresAt: time.Now().Add(time.Hour),
+	}
+	if err := s.db.Create(t.Context(), &token, nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"client_id": {auth.ClientId}, "grant_type": {"refresh_token"}, "refresh_token": {token.RefreshToken}}
+	r := authorizationCodeRequest(t, s, form)
+	r.Header.Del("DPoP")
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	if w.Code != 400 || decodeOauthError(t, w) != "invalid_dpop_proof" {
+		t.Fatalf("refresh without a proof: %d %s, want 400 invalid_dpop_proof", w.Code, w.Body.String())
+	}
+	if err := s.db.First(t.Context(), &provider.OauthToken{}, "refresh_token = ?", token.RefreshToken).Error; err != nil {
+		t.Fatalf("a refresh without a proof revoked the session: %v", err)
+	}
+	w = httptest.NewRecorder()
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
+	if w.Code != 200 {
+		t.Fatalf("refresh with a proof: %d %s, want 200", w.Code, w.Body.String())
 	}
 }
 

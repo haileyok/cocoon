@@ -76,6 +76,13 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		logger.Error("error authenticating client", "client_id", req.ClientID, "error", err)
 		return helpers.InputError(e, to.StringPtr(err.Error()))
 	}
+	// Every client here is DPoP-bound. Like the reference's authenticateClient
+	// at the token endpoint, refuse a request without a proof before the code
+	// or refresh token is looked up: the code is not consumed, and the session
+	// is not revoked.
+	if client.Metadata.DpopBoundAccessTokens && proof == nil {
+		return e.JSON(400, map[string]string{"error": "invalid_dpop_proof", "error_description": "DPoP proof required"})
+	}
 
 	// TODO: this should come from an oauth provier config
 	if !slices.Contains([]string{"authorization_code", "refresh_token"}, req.GrantType) {
@@ -91,12 +98,6 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			return helpers.InputError(e, to.StringPtr(`"code" is required"`))
 		}
 		code := *req.Code
-		// Every client here is DPoP-bound. The reference's authenticateClient
-		// refuses a proofless request before the code is touched, so the code
-		// is kept.
-		if client.Metadata.DpopBoundAccessTokens && proof == nil {
-			return e.JSON(400, map[string]string{"error": "invalid_dpop_proof", "error_description": "DPoP proof required"})
-		}
 
 		// Find the code without consuming it, check the request against it,
 		// record the proof and assertion, and only then consume it. A replayed
