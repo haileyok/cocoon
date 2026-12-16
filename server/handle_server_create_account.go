@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
@@ -170,22 +172,8 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("EmailNotAvailable"))
 	}
 
-	// Claim one invite use atomically before any account creation so that
-	// concurrent signups cannot exceed a code's remaining uses. Done after the
-	// handle/email availability checks so those failures don't burn a use.
-	if s.config.RequireInvite {
-		consumed, err := s.consumeInviteCode(ctx, request.InviteCode)
-		if err != nil {
-			logger.Error("error consuming invite code", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-		if !consumed {
-			return helpers.InputError(e, to.StringPtr("InvalidInviteCode"))
-		}
-	}
-
-	// TODO: unsupported domains
-
+	// Choose the signing key before an invite use is claimed, so a refusal
+	// here doesn't spend one.
 	var k *atcrypto.K256PrivateKey
 	var reservedKey *models.ReservedKey
 
@@ -203,7 +191,40 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 				return helpers.ServerError(e, nil)
 			}
 		}
+		// With no reservation the account gets a new key, which its DID
+		// document can't name yet. That is the usual migration, which updates
+		// the document afterwards. But a document that already names this PDS
+		// expects the key it names to be held here: anything else, a new key
+		// or a reservation someone else made for the DID, would sign commits
+		// the document doesn't vouch for.
+		here, docKey, err := s.didDocForThisPDS(ctx, signupDid)
+		if err != nil {
+			logger.Error("error resolving did document", "error", err)
+			return helpers.ServerError(e, nil)
+		}
+		if here && k == nil {
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "reserved signing key does not exist"})
+		}
+		if here && k.PublicKey().DIDKey() != docKey {
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "reserved signing key does not match the DID document"})
+		}
 	}
+
+	// Claim one invite use atomically before any account creation so that
+	// concurrent signups cannot exceed a code's remaining uses. Done after the
+	// handle/email availability checks so those failures don't burn a use.
+	if s.config.RequireInvite {
+		consumed, err := s.consumeInviteCode(ctx, request.InviteCode)
+		if err != nil {
+			logger.Error("error consuming invite code", "error", err)
+			return helpers.ServerError(e, nil)
+		}
+		if !consumed {
+			return helpers.InputError(e, to.StringPtr("InvalidInviteCode"))
+		}
+	}
+
+	// TODO: unsupported domains
 
 	if k == nil {
 		k, err = atcrypto.GenerateK256()
@@ -218,6 +239,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	// the key it reserved, if any, and the spaces migration publishes it once
 	// the account is activated.
 	var kemKey *atcrypto.P256PrivateKey
+	var reservedKem *models.ReservedKemKey
 	if signupDid != "" {
 		reserved, err := s.getReservedKemKey(ctx, signupDid)
 		if err != nil {
@@ -228,11 +250,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 				logger.Error("error parsing reserved kem key", "error", err)
 				kemKey = nil
 			} else {
-				defer func() {
-					if err := s.deleteReservedKemKey(ctx, reserved); err != nil {
-						logger.Error("error deleting reserved kem key", "error", err)
-					}
-				}()
+				reservedKem = reserved
 			}
 		}
 	}
@@ -356,6 +374,13 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 			logger.Error("error deleting consumed reserved key", "error", err)
 		}
 	}
+	// Likewise the KEM reservation, only once the account holds its key, so
+	// a failed attempt leaves it for the next.
+	if reservedKem != nil {
+		if err := s.deleteReservedKemKey(ctx, reservedKem); err != nil {
+			logger.Error("error deleting reserved kem key", "error", err)
+		}
+	}
 
 	go func() {
 		if err := s.sendEmailVerification(urepo.Email, actor.Handle, *urepo.EmailVerificationCode); err != nil {
@@ -405,4 +430,31 @@ func (s *Server) initializeGenesisRepo(ctx context.Context, did string, signingK
 	}
 
 	return root, rev, nil
+}
+
+// didDocForThisPDS reports whether did's document names this server as its
+// #atproto_pds and, if so, the did:key of its #atproto signing key ("" if it
+// has none usable). It reads the document as validateServiceAuth just did.
+func (s *Server) didDocForThisPDS(ctx context.Context, did string) (bool, string, error) {
+	doc, err := s.passport.FetchDoc(ctx, did)
+	if err != nil {
+		return false, "", err
+	}
+	here := false
+	for _, service := range doc.Service {
+		if service.Id != "#atproto_pds" && service.Id != did+"#atproto_pds" {
+			continue
+		}
+		u, err := url.Parse(service.ServiceEndpoint)
+		here = err == nil && (strings.EqualFold(u.Host, s.config.Hostname) || strings.EqualFold(u.Hostname(), s.config.Hostname))
+		break
+	}
+	if !here {
+		return false, "", nil
+	}
+	key, err := identity.AtprotoSigningKey(did, doc.VerificationMethods)
+	if err != nil {
+		return true, "", nil
+	}
+	return true, key.DIDKey(), nil
 }

@@ -20,6 +20,12 @@ func (s *Server) handleServerResetPassword(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleServerResetPassword")
 
+	// Codes are guessable only by trying them, so attempts are limited per
+	// client IP, as in the reference PDS.
+	if !s.allowResetPasswordAttempt(e) {
+		return rateLimitExceeded(e)
+	}
+
 	var req ComAtprotoServerResetPasswordRequest
 	if err := e.Bind(&req); err != nil {
 		logger.Error("error binding", "error", err)

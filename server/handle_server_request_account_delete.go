@@ -44,7 +44,7 @@ func (s *Server) sendAccountDeleteEmail(email, handle, token string) error {
 	s.mail.Subject("Account Deletion Request for " + s.config.Hostname)
 	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your account deletion code is %s. This code will expire in fifteen minutes. If you did not request this, please ignore this email.", handle, token))
 
-	if err := s.mail.Send(); err != nil {
+	if err := s.sendMail(email); err != nil {
 		return err
 	}
 

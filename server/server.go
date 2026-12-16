@@ -162,6 +162,26 @@ type Server struct {
 	s3DeleteOnce   sync.Once
 	s3DeleteSlots  chan struct{}
 	s3Pending      s3PendingDeletes
+
+	// unauthLimits counts unauthenticated password reset requests and key
+	// reservations, per client IP and per mailbox; see unauth_limits.go.
+	unauthLimits unauthLimiters
+	// limitClock, if set, is the time unauthLimits count at; for tests.
+	limitClock func() time.Time
+	// resetMail sends password reset mail for requests made without a
+	// session, one at a time, from a bounded queue.
+	resetMail mailQueue
+	// sendResetMail sends a password reset code; nil means
+	// sendPasswordReset. Tests replace it to see what is sent.
+	sendResetMail func(email, handle, code string) error
+
+	// smtpAddr, smtpAuth and smtpTimeout are what sendMail needs to deliver
+	// s.mail; a zero smtpTimeout means defaultSMTPTimeout.
+	smtpAddr    string
+	smtpAuth    smtp.Auth
+	smtpTimeout time.Duration
+	// smtpDial dials the SMTP server; nil means a net.Dialer. For tests.
+	smtpDial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 type Args struct {
@@ -646,7 +666,9 @@ func New(args *Args) (*Server, error) {
 	if args.SmtpUser == "" || args.SmtpPass == "" || args.SmtpHost == "" || args.SmtpPort == "" || args.SmtpEmail == "" || args.SmtpName == "" {
 		args.Logger.Warn("not enough smtp args were provided. mailing will not work for your server.")
 	} else {
-		mail := mailyak.New(args.SmtpHost+":"+args.SmtpPort, smtp.PlainAuth("", args.SmtpUser, args.SmtpPass, args.SmtpHost))
+		s.smtpAddr = args.SmtpHost + ":" + args.SmtpPort
+		s.smtpAuth = smtp.PlainAuth("", args.SmtpUser, args.SmtpPass, args.SmtpHost)
+		mail := mailyak.New(s.smtpAddr, s.smtpAuth)
 		mail.From(s.config.SmtpEmail)
 		mail.FromName(s.config.SmtpName)
 
