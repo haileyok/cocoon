@@ -182,7 +182,9 @@ func TestUploadBlobS3Publication(t *testing.T) {
 		{name: "oversized", oversize: true, want: 400},
 		{name: "failed put after storing object", failPut: true, want: 500},
 		{name: "failed database insert", failDB: true, want: 500},
-		{name: "failed repeat preserves prior object", failDB: true, prior: true, want: 500},
+		// A repeated upload reuses the stored object: no PUT, no new row
+		// (the insert trigger would fail one).
+		{name: "repeat reuses prior object", failDB: true, prior: true, want: 200},
 		{name: "canceled after storing object", cancel: true, want: helpers.StatusClientClosedRequest},
 		{name: "commit acknowledgment lost", uncertainCommit: true, want: 500},
 	} {
@@ -293,6 +295,9 @@ func TestUploadBlobS3Publication(t *testing.T) {
 				} else if !bytes.Equal(stored, payload) {
 					t.Fatal("failed publication removed the possibly committed S3 object")
 				}
+			}
+			if tc.prior && requests != 0 {
+				t.Fatalf("repeated upload reached S3: %d requests", requests)
 			}
 			if tc.oversize && requests != 0 {
 				t.Fatalf("oversized upload reached S3: %d requests", requests)

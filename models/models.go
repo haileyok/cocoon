@@ -223,6 +223,14 @@ type Blob struct {
 	Cid       []byte `gorm:"index;index:idx_blob_did_cid"`
 	RefCount  int
 	Storage   string `gorm:"default:sqlite"`
+	// MimeType and Size are what uploadBlob measured. Rows uploaded before
+	// they were recorded hold NULL.
+	MimeType *string
+	Size     *int64
+	// Untethered marks an upload no record has referenced yet, the reference
+	// PDS's temporary blob. The first record write naming it must declare
+	// the recorded MimeType and Size.
+	Untethered bool `gorm:"default:false"`
 }
 
 type BlobPart struct {

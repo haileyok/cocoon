@@ -917,6 +917,11 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			if entry.Did != did {
 				return fmt.Errorf("record DID does not match repository")
 			}
+			if entry.Cid != "" {
+				if err := verifyRecordBlobs(ctx, tx, did, entry.Value); err != nil {
+					return err
+				}
+			}
 			var old models.Record
 			if err := tx.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, entry.Nsid, entry.Rkey).Scan(&old).Error; err != nil {
 				return err
@@ -956,6 +961,9 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 					blobs = append(blobs, l)
 				}
 			}
+		}
+		if err := tetherBlobs(ctx, tx, did, keep); err != nil {
+			return err
 		}
 		// Apply the batch's net change before removing any unused payloads.
 		for c, delta := range deltas {
