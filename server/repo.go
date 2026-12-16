@@ -96,15 +96,24 @@ func (rm *RepoMan) withRepo(ctx context.Context, did string, rootCid cbor.CID, f
 		cr.root = rootCid
 	}
 
+	// fn may have partly mutated the tree before failing, by error or by
+	// panic: drop the cached state unless it returned cleanly. Runs before
+	// the unlock above.
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			cr.repo = nil
+			cr.root = cbor.CID{}
+		}
+	}()
+
 	newRoot, err := fn(cr.repo)
 	if err != nil {
-		// invalidate on error since the tree may be partially mutated
-		cr.repo = nil
-		cr.root = cbor.CID{}
 		return err
 	}
 
 	cr.root = newRoot
+	succeeded = true
 	return nil
 }
 
@@ -211,7 +220,7 @@ func putRecordBlock(bs mst.BlockStore, rec *MarshalableMap) (cbor.CID, error) {
 	return c, nil
 }
 
-// errInvalidCollection marks a write whose collection or key is refused.
+// errInvalidCollection marks a write whose collection, key or value is refused.
 var errInvalidCollection = errors.New("invalid collection")
 
 // checkWriteKeys refuses writes before the tree is touched, so a bad key is
@@ -228,6 +237,9 @@ func checkWriteKeys(writes []Op) error {
 		}
 		if _, err := atmos.ParseNSID(op.Collection); err != nil {
 			return fmt.Errorf("%w: %q is not an NSID", errInvalidCollection, op.Collection)
+		}
+		if (op.Type == OpTypeCreate || op.Type == OpTypeUpdate) && op.Record == nil {
+			return fmt.Errorf("%w: %q has no record value", errInvalidCollection, op.Collection)
 		}
 		if op.Rkey != nil && !mst.IsValidMstKey(op.Collection+"/"+*op.Rkey) {
 			return fmt.Errorf("%w: %q is not a valid record key", errInvalidCollection, op.Collection+"/"+*op.Rkey)
