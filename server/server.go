@@ -45,7 +45,6 @@ import (
 	"github.com/haileyok/cocoon/plc"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
-	"github.com/labstack/echo-contrib/echoprometheus"
 	echo_session "github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
@@ -438,7 +437,7 @@ func New(args *Args) (*Server, error) {
 	store.Options.Secure = args.Version != "dev"
 	e.Use(browserSecurityHeaders)
 	e.Use(echo_session.Middleware(store))
-	e.Use(echoprometheus.NewMiddleware("cocoon"))
+	e.Use(newHTTPMetricsMiddleware(args.Hostname, nil))
 	e.Use(clientClosedRequest)
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
 		AllowOrigins:     []string{"*"},
