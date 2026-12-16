@@ -116,7 +116,7 @@ func testListReposPaginates(t *testing.T, loc *time.Location) {
 	if code, resp, body := listReposPage(t, s, ""); code != 200 || len(resp.Repos) != len(want) {
 		t.Fatalf("default page: %d %s", code, body)
 	}
-	for _, q := range []string{"?limit=0", "?limit=1001", "?limit=x", "?cursor=nope", "?cursor=123::", "?cursor=" + url.QueryEscape("x::did:plc:a")} {
+	for _, q := range []string{"?limit=0", "?limit=1001", "?limit=x", "?cursor=nope", "?cursor=123::"} {
 		if code, _, body := listReposPage(t, s, q); code != 400 || !strings.Contains(body, "InvalidRequest") {
 			t.Fatalf("%s: %d %s", q, code, body)
 		}
@@ -138,5 +138,101 @@ func TestListReposUsesIndex(t *testing.T) {
 	joined := strings.Join(details, "; ")
 	if !strings.Contains(joined, "idx_repos_created_at_did") || strings.Contains(joined, "TEMP B-TREE") {
 		t.Fatalf("plan: %s", joined)
+	}
+}
+
+// TestListReposMixedCreatedAtFormats pages through a SQLite repos table whose
+// created_at values were stored in different text formats over the years:
+// gorm/mattn's own format in several zones, older ISO "T…Z" strings, and an
+// integer. SQLite orders these as stored, so the cursor must carry the
+// stored value; re-formatting it as a time made a "T…Z" row compare below
+// its own cursor and come back forever. Every repo must be listed exactly
+// once at every page size.
+func TestListReposMixedCreatedAtFormats(t *testing.T) {
+	s, _ := endpointTestServer(t)
+	ctx := t.Context()
+	if err := s.db.Exec(ctx, "DELETE FROM repos", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	head := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("head")).Bytes()
+	stored := []any{
+		"2025-01-02T03:04:05Z",
+		"2025-01-02T03:04:05Z", // a tie, broken by did
+		"2025-01-02T03:04:05.123Z",
+		"2025-01-02 03:04:05+00:00",
+		"2025-01-02 03:04:05.000000001+00:00",
+		"2025-01-02 03:04:05.5-08:00",
+		"2025-01-01 19:04:05-08:00",
+		"2025-01-02 03:04:05+00:00",
+		int64(1735787045),
+	}
+	want := map[string]bool{}
+	for i, v := range stored {
+		acct := s.createTestAccount(t, fmt.Sprintf("mixed%d.pds.test", i))
+		if err := s.db.Exec(ctx, "UPDATE repos SET created_at = ?, root = ? WHERE did = ?", nil, v, head, acct.Did).Error; err != nil {
+			t.Fatal(err)
+		}
+		want[acct.Did] = true
+	}
+
+	for _, limit := range []int{1, 2, 3} {
+		t.Run(fmt.Sprint("limit=", limit), func(t *testing.T) {
+			seen := map[string]int{}
+			cursor := ""
+			for pages := 0; ; pages++ {
+				if pages > len(stored)+2 {
+					t.Fatalf("pagination did not terminate; seen %v", seen)
+				}
+				q := fmt.Sprintf("?limit=%d", limit)
+				if cursor != "" {
+					q += "&cursor=" + url.QueryEscape(cursor)
+				}
+				code, resp, body := listReposPage(t, s, q)
+				if code != 200 {
+					t.Fatalf("page %d: %d %s", pages, code, body)
+				}
+				for _, r := range resp.Repos {
+					seen[r.Did]++
+				}
+				if resp.Cursor == nil {
+					break
+				}
+				cursor = *resp.Cursor
+			}
+			for did := range want {
+				if seen[did] != 1 {
+					t.Fatalf("%s listed %d times; seen %v", did, seen[did], seen)
+				}
+			}
+			if len(seen) != len(want) {
+				t.Fatalf("listed %d repos, want %d", len(seen), len(want))
+			}
+		})
+	}
+}
+
+// TestListReposRefusesCursorThatDoesNotAdvance checks the safety net: if a
+// page's last row does not sort after the cursor it was asked for, the
+// handler errors instead of handing back a cursor that loops.
+func TestListReposRefusesCursorThatDoesNotAdvance(t *testing.T) {
+	s := newTestServer(t)
+	cur, ok := s.unpackListReposCursor("2025-01-02 03:04:05+00:00::did:plc:b")
+	if !ok {
+		t.Fatal("cursor did not parse")
+	}
+	for _, tc := range []struct {
+		key, did string
+		after    bool
+	}{
+		{"2025-01-02 03:04:05+00:00", "did:plc:c", true},
+		{"2025-01-02 03:04:06+00:00", "did:plc:a", true},
+		{"2025-01-02 03:04:05+00:00", "did:plc:b", false},
+		{"2025-01-02 03:04:05+00:00", "did:plc:a", false},
+		{"2025-01-02T03:04:05Z", "did:plc:z", true}, // 'T' sorts after ' '
+		{"2025-01-01 03:04:05+00:00", "did:plc:z", false},
+	} {
+		if got := s.listReposAfter(listReposRow{CreatedKey: tc.key, Did: tc.did}, cur); got != tc.after {
+			t.Fatalf("%s %s: after = %v, want %v", tc.key, tc.did, got, tc.after)
+		}
 	}
 }
