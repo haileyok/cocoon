@@ -18,6 +18,7 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"gorm.io/gorm"
 )
@@ -507,8 +508,12 @@ func TestOauthRefreshRejectionRevokesSession(t *testing.T) {
 			s.echo.ServeHTTP(w, r)
 			wantStatus, wantCount, wantError := 400, int64(1), "invalid_grant"
 			switch name {
-			case "cancellation", "account lookup failure", "signing failure":
+			case "cancellation", "signing failure":
 				wantStatus, wantError = 500, "server_error"
+			case "account lookup failure":
+				// An outage says nothing about the session, so it is kept, as
+				// in the reference, which reads the account with the token.
+				wantStatus, wantCount, wantError = 500, 2, "Internal server error"
 			case "scope failure":
 				// An unresolvable scope may be an outage: retryable, and
 				// the session is kept (see TestRefreshResolutionFailureIsRetryable).
@@ -579,6 +584,84 @@ func TestOauthRefreshWithoutProofKeepsSession(t *testing.T) {
 	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
 	if w.Code != 200 {
 		t.Fatalf("refresh with a proof: %d %s, want 200", w.Code, w.Body.String())
+	}
+}
+
+// A refresh whose client goes away during the account lookup keeps its
+// session: 499, then a retry succeeds.
+func TestOauthRefreshAccountLookupDisconnectKeepsSession(t *testing.T) {
+	s, account := endpointTestServer(t)
+	auth, _ := authorizationCodeFixture(t, s, account)
+	token := provider.OauthToken{
+		ClientId: auth.ClientId, ClientAuth: auth.ClientAuth, Parameters: auth.Parameters,
+		Sub: account.Did, Token: "test-access", RefreshToken: "test-refresh", ExpiresAt: time.Now().Add(time.Hour),
+	}
+	if err := s.db.Create(t.Context(), &token, nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	reqCtx, disconnect := context.WithCancel(t.Context())
+	defer disconnect()
+	var reached atomic.Bool
+	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("disconnect-at-account-lookup", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos") && reached.CompareAndSwap(false, true) {
+			disconnect()
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"client_id": {auth.ClientId}, "grant_type": {"refresh_token"}, "refresh_token": {token.RefreshToken}}
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form).WithContext(reqCtx))
+	if !reached.Load() {
+		t.Fatalf("the account lookup was never reached: %d %s", w.Code, w.Body.String())
+	}
+	if w.Code != 499 {
+		t.Fatalf("refresh whose client went away: %d %s, want 499", w.Code, w.Body.String())
+	}
+	if err := s.db.First(t.Context(), &provider.OauthToken{}, "refresh_token = ?", token.RefreshToken).Error; err != nil {
+		t.Fatalf("a disconnect at the account lookup revoked the session: %v", err)
+	}
+	w = httptest.NewRecorder()
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
+	if w.Code != 200 {
+		t.Fatalf("retry: %d %s, want 200", w.Code, w.Body.String())
+	}
+}
+
+// A private_key_jwt client's refresh without a DPoP proof is refused before
+// its assertion is recorded: the session is kept, and the same assertion with
+// a proof then succeeds.
+func TestOauthRefreshWithoutProofConfidentialClient(t *testing.T) {
+	s, account := endpointTestServer(t)
+	cc := newConfidentialClient(t)
+	auth, _ := authorizationCodeFixture(t, s, account)
+	auth.Parameters.RedirectURI = "https://example.com/callback"
+	token := provider.OauthToken{
+		ClientId: cc.id, ClientAuth: provider.ClientAuth{Method: "private_key_jwt", Kid: "client-key", Alg: "ES256", Jkt: cc.jkt},
+		Parameters: auth.Parameters, Sub: account.Did, Token: "test-access", RefreshToken: "test-refresh", ExpiresAt: time.Now().Add(time.Hour),
+	}
+	if err := s.db.Create(t.Context(), &token, nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{
+		"client_id": {cc.id}, "grant_type": {"refresh_token"}, "refresh_token": {token.RefreshToken},
+		"client_assertion_type": {constants.ClientAssertionTypeJwtBearer}, "client_assertion": {cc.assertion(t, nil)},
+	}
+	r := authorizationCodeRequest(t, s, form)
+	r.Header.Del("DPoP")
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	if w.Code != 400 || decodeOauthError(t, w) != "invalid_dpop_proof" {
+		t.Fatalf("confidential refresh without a proof: %d %s, want 400 invalid_dpop_proof", w.Code, w.Body.String())
+	}
+	if err := s.db.First(t.Context(), &provider.OauthToken{}, "refresh_token = ?", token.RefreshToken).Error; err != nil {
+		t.Fatalf("a refresh without a proof revoked the session: %v", err)
+	}
+	// The same assertion is accepted, so the refused request did not record it.
+	w = httptest.NewRecorder()
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
+	if w.Code != 200 {
+		t.Fatalf("the same assertion with a proof: %d %s, want 200", w.Code, w.Body.String())
 	}
 }
 

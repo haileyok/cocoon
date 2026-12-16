@@ -190,6 +190,12 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		if handled, err := s.recordTokenCredentials(e, proof, *authReq.Sub, client.Metadata.ClientID, clientAuth); handled {
 			return err
 		}
+		// A client that has gone away by now keeps its code for a retry:
+		// nothing has used it up yet. Once the consume starts, it runs to the
+		// end whatever the client does (see consumeCode).
+		if ctx.Err() != nil {
+			return helpers.ServerError(e, nil)
+		}
 		// Consume the code. Of concurrent exchanges that got this far, exactly
 		// one deletes it; the others were a second use of the code, and revoke
 		// any session already issued from it. From here failures must not
@@ -335,12 +341,15 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			return rejectRefresh(400, "invalid_grant", "Refresh token replayed")
 		}
 		repo, err := s.getRepoActorByDid(ctx, oauthToken.Sub)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return rejectRefresh(400, "invalid_grant", "Account not found")
+		}
 		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return rejectRefresh(400, "invalid_grant", "Account not found")
-			}
+			// An outage, or the client going away, says nothing about the
+			// session, so it is kept. The reference reads the account with
+			// the refresh token, before the step that revokes on failure.
 			logger.Error("error finding actor for refresh token", "error", err)
-			return rejectRefresh(500, "server_error", "Unable to load account")
+			return helpers.ServerError(e, nil)
 		}
 		if oauthToken.SessionVersion != repo.SessionVersion {
 			return rejectRefresh(400, "invalid_grant", "Session revoked")

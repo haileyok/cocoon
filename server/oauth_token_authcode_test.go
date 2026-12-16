@@ -922,6 +922,60 @@ func TestOauthCodeExchangeAccountLookup(t *testing.T) {
 	}
 }
 
+// goneCtx is a request context that reports the client gone (Err returns
+// context.Canceled) once gone is set. Built on context.Background, its Done
+// channel is nil, so database/sql and the SQLite driver don't watch it (the
+// driver checks Err on each step only for a context it watches). A query under
+// way, such as the account lookup that sets gone, still completes: only later
+// checks of Err see the disconnect.
+type goneCtx struct {
+	context.Context
+	gone atomic.Bool
+}
+
+func (c *goneCtx) Err() error {
+	if c.gone.Load() {
+		return context.Canceled
+	}
+	return c.Context.Err()
+}
+
+// A valid exchange whose client has gone away before the consume keeps its
+// code: 499, and a retry with a fresh proof is issued a token.
+func TestOauthCodeExchangeDisconnectBeforeConsumeKeepsCode(t *testing.T) {
+	s, account := endpointTestServer(t)
+	exchange := seedExchangeCodes(t, s, account, nil, "gone-code")
+	reqCtx := &goneCtx{Context: context.Background()}
+	// The client goes away once the last check that reads the database, the
+	// account lookup, has run.
+	if err := s.db.Client().Callback().Row().After("gorm:row").Register("gone-after-account-lookup", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos") && tx.Statement.Context == context.Context(reqCtx) {
+			reqCtx.gone.Store(true)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, exchange("gone-code", "")).WithContext(reqCtx))
+	if !reqCtx.gone.Load() {
+		t.Fatalf("the exchange never reached the account lookup: %d %s", w.Code, w.Body.String())
+	}
+	// The proof is recorded only once every check has passed, just before
+	// the consume.
+	if n := s.oauthProvider.DpopManager.RecordedProofs(); n != 1 {
+		t.Fatalf("the exchange stopped before the consume (%d proofs recorded): %d %s", n, w.Code, w.Body.String())
+	}
+	if w.Code != 499 || countAuthRequests(t, s) != 1 || countOauthTokens(t, s) != 0 {
+		t.Fatalf("exchange whose client went away before the consume: %d %s, %d codes, %d sessions; want 499 with the code kept",
+			w.Code, w.Body.String(), countAuthRequests(t, s), countOauthTokens(t, s))
+	}
+	w = httptest.NewRecorder()
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, exchange("gone-code", "")))
+	if w.Code != 200 {
+		t.Fatalf("retry: %d %s, want 200", w.Code, w.Body.String())
+	}
+}
+
 // When two exchanges of one code both pass every check, the one that loses
 // the consume is a second use of the code: the session already issued to the
 // winner is revoked, even if the loser's client has gone away by then.
