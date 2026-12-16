@@ -135,6 +135,7 @@ type Server struct {
 	// http.DefaultClient, which has no response-header timeout.
 	proxyHTTPClient *http.Client
 
+	// lastRequestCrawl is when the last requestCrawl round was started.
 	lastRequestCrawl time.Time
 	requestCrawlMu   sync.Mutex
 
@@ -622,6 +623,10 @@ func New(args *Args) (*Server, error) {
 		spacesMigration: newSpacesMigrationPublisher(args.SpacesMigration),
 	}
 
+	// Like the reference PDS, which notifies its crawlers whenever it
+	// sequences events.
+	evtPersister.AfterPersist = func() { s.notifyRelays(crawlTriggerRepoEvent) }
+
 	s.loadTemplates()
 
 	s.repoman = NewRepoMan(s) // TODO: this is way too lazy, stop it
@@ -984,11 +989,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	go s.spacesMigrationRoutine(ctx)
 	go s.oauthTokenCleanupRoutine(ctx)
 
-	go func() {
-		if err := s.requestCrawl(ctx, crawlTriggerStartup); err != nil {
-			logger.Error("error requesting crawls", "error", err)
-		}
-	}()
+	s.notifyRelays(crawlTriggerStartup)
 
 	var httpErr error
 	select {
@@ -1040,49 +1041,70 @@ func (s *Server) Serve(ctx context.Context) error {
 
 // What caused a requestCrawl round, for cocoon_relay_request_crawl_triggers_total.
 const (
-	crawlTriggerStartup              = "startup"
-	crawlTriggerSubscriberDisconnect = "subscriber_disconnect"
+	crawlTriggerStartup   = "startup"
+	crawlTriggerRepoEvent = "repo_event"
 
 	crawlOutcomeRequested = "requested"
 	crawlOutcomeThrottled = "throttled"
 )
 
-func (s *Server) requestCrawl(ctx context.Context, trigger string) error {
-	logger := s.logger.With("component", "request-crawl")
+// requestCrawlInterval is the least time between requestCrawl rounds: the
+// reference PDS's NOTIFY_THRESHOLD.
+const requestCrawlInterval = 20 * time.Minute
+
+// requestCrawlTimeout bounds each relay's request.
+const requestCrawlTimeout = 30 * time.Second
+
+// notifyRelays asks the configured relays to crawl this PDS, at most once per
+// requestCrawlInterval, as the reference PDS does after sequencing events.
+// The round runs in the background, so callers holding the event lock are
+// not held up. Like the reference PDS, the interval starts when a round is
+// sent, whether or not the relays answered, so a failing relay is asked
+// again only in the next window.
+func (s *Server) notifyRelays(trigger string) {
 	s.requestCrawlMu.Lock()
-	defer s.requestCrawlMu.Unlock()
-
-	logger.Info("requesting crawl with configured relays")
-
-	if time.Since(s.lastRequestCrawl) <= 1*time.Minute {
+	due := s.lastRequestCrawl.IsZero() || time.Since(s.lastRequestCrawl) >= requestCrawlInterval
+	if due {
+		s.lastRequestCrawl = time.Now()
+	}
+	s.requestCrawlMu.Unlock()
+	if !due {
 		metrics.RelayRequestCrawlTriggers.WithLabelValues(trigger, crawlOutcomeThrottled).Inc()
-		return fmt.Errorf("a crawl request has already been made within the last minute")
+		return
 	}
 	metrics.RelayRequestCrawlTriggers.WithLabelValues(trigger, crawlOutcomeRequested).Inc()
-
-	for _, relay := range s.config.Relays {
-		logger := logger.With("relay", relay)
-		logger.Info("requesting crawl from relay")
-		// A fresh client per relay, counting every retry attempt.
-		err := xrpcclient.Procedure(ctx, outbound.NewRobustClient(outbound.ServiceRelay, outbound.TrustHosts(s.config.Relays...)), relay, "com.atproto.sync.requestCrawl", map[string]string{
-			"hostname": s.config.Hostname,
-		}, nil)
-		metrics.RelayRequestCrawls.WithLabelValues(outbound.HostLabel(relay), requestCrawlResult(err)).Inc()
-		if err != nil {
-			logger.Error("error requesting crawl", "error", err)
-		} else {
-			logger.Info("crawl requested successfully")
-		}
-	}
-
-	s.lastRequestCrawl = time.Now()
-
-	return nil
+	go s.requestCrawl(context.Background())
 }
 
-// requestCrawlResult is the result label for one relay's requestCrawl, after
-// retries: success, a status class (or 429), retries_exhausted, or the
-// outbound error kind of the last attempt.
+// requestCrawl asks each configured relay once to crawl this PDS, all at
+// once and each with its own timeout, so a relay that hangs does not hold up
+// the rest. Like the reference PDS it does not retry: the next round comes
+// with later events.
+func (s *Server) requestCrawl(ctx context.Context) {
+	logger := s.logger.With("component", "request-crawl")
+	cli := outbound.WrapClient(&http.Client{Timeout: requestCrawlTimeout}, outbound.ServiceRelay, outbound.TrustHosts(s.config.Relays...))
+	var wg sync.WaitGroup
+	for _, relay := range s.config.Relays {
+		wg.Go(func() {
+			logger := logger.With("relay", relay)
+			ctx, cancel := context.WithTimeout(ctx, requestCrawlTimeout)
+			defer cancel()
+			err := xrpcclient.Procedure(ctx, cli, relay, "com.atproto.sync.requestCrawl", map[string]string{
+				"hostname": s.config.Hostname,
+			}, nil)
+			metrics.RelayRequestCrawls.WithLabelValues(outbound.HostLabel(relay), requestCrawlResult(err)).Inc()
+			if err != nil {
+				logger.Warn("failed to request crawl", "error", err)
+			} else {
+				logger.Info("crawl requested")
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// requestCrawlResult is the result label for one relay's requestCrawl:
+// success, a status class (or 429), or the outbound error kind.
 func requestCrawlResult(err error) string {
 	if err == nil {
 		return "success"
@@ -1091,13 +1113,7 @@ func requestCrawlResult(err error) string {
 	if errors.As(err, &xrpcErr) && xrpcErr.StatusCode != 0 {
 		return outbound.StatusResult(xrpcErr.StatusCode)
 	}
-	kind := outbound.ErrorResult(err)
-	if kind == outbound.ResultOther && strings.Contains(err.Error(), "giving up after") {
-		// retryablehttp discards the last response once it has retried a
-		// 5xx to exhaustion, leaving only this message.
-		return "retries_exhausted"
-	}
-	return kind
+	return outbound.ErrorResult(err)
 }
 
 // Keep the snapshot seekable for S3 retries. A slow backup can span multiple

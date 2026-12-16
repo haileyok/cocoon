@@ -21,6 +21,8 @@ type DbPersister struct {
 	Seq int64
 
 	Broadcast func(*firehose.Event)
+	// AfterPersist, when set, runs after each event is stored and broadcast.
+	AfterPersist func()
 
 	// how long do we actually want to keep these things around
 	Retention time.Duration
@@ -82,6 +84,9 @@ func (p *DbPersister) persistWith(ctx context.Context, e *firehose.Event, write 
 	}
 	if p.Broadcast != nil {
 		p.Broadcast(e)
+	}
+	if p.AfterPersist != nil {
+		p.AfterPersist()
 	}
 	return nil
 }
