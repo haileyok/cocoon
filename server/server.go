@@ -82,6 +82,10 @@ type Server struct {
 	agentLimits agentLimiter
 	// loginLimits counts password sign-in attempts per identifier and IP.
 	loginLimits loginLimiter
+	// notifyRepoUpdateLimits and notifyRevokedLimits count unauthenticated
+	// space notifications per service-auth issuer.
+	notifyRepoUpdateLimits spaceNotifyLimiter
+	notifyRevokedLimits    spaceNotifyLimiter
 
 	http          *http.Client
 	httpd         *http.Server

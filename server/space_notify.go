@@ -449,6 +449,9 @@ func (s *Server) handleSpaceNotifyRepoUpdate(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
+		if !s.notifyRepoUpdateLimits.allow(claims.Iss, time.Now()) {
+			return nil, errRateLimited()
+		}
 		// iss is the signer, so requiring it to match keeps a PDS from
 		// notifying on another account's behalf.
 		if claims.Iss != in.Repo {

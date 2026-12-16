@@ -266,6 +266,9 @@ func (s *Server) handleSpaceNotifyCredentialsRevoked(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
+		if !s.notifyRevokedLimits.allow(claims.Iss, time.Now()) {
+			return nil, errRateLimited()
+		}
 		var in struct {
 			Space       string   `json:"space"`
 			Credentials []string `json:"credentials"`
