@@ -3,12 +3,16 @@ package server
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
+	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
 
@@ -144,5 +148,108 @@ func TestAccountStatusWaitsForRepoWrite(t *testing.T) {
 				t.Fatal("expected the completed commit before the deactivation event")
 			}
 		})
+	}
+}
+
+// activationTestServer is a deactivated account whose DID document points at
+// this PDS, with a session context loaded before any later status change.
+func activationTestServer(t *testing.T) (*Server, *testAccount, *DbPersister, echo.Context, *httptest.ResponseRecorder) {
+	t.Helper()
+	s := newTestServer(t)
+	manager, persister := s.newTestEvtmanPersister(t)
+	s.evtman = manager
+	account := s.createTestAccount(t, "activate.pds.test")
+	s.seedGenesisRepo(t, account.Did, account.SigningKey)
+	attachStatusDID(t, s, account, account.Did, "valid")
+	if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", account.Did).Update("deactivated", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.activateAccount", "{}", nil)
+	c.Set("repo", mustRepoActor(t, s, account.Did))
+	return s, account, persister, c, w
+}
+
+func takeDown(t *testing.T, s *Server, did string) {
+	t.Helper()
+	if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", did).Update("takedown_ref", "test").Error; err != nil {
+		t.Error(err)
+	}
+}
+
+func assertRefusedTakendownActivation(t *testing.T, s *Server, did string, w *httptest.ResponseRecorder) {
+	t.Helper()
+	if w.Code != 400 || !strings.Contains(w.Body.String(), `"AccountTakedown"`) {
+		t.Errorf("activation of a taken-down account: %d %s", w.Code, w.Body.String())
+	}
+	if after := mustRepoActor(t, s, did); !after.Repo.Deactivated {
+		t.Error("a taken-down account was reactivated")
+	}
+	if types := eventTypesFor(t, s, did); len(types) != 0 {
+		t.Errorf("refused activation emitted events: %v", types)
+	}
+}
+
+// TestActivateAccountRefusesTakedown checks a takedown that lands after the
+// session was authenticated: the reference refuses to activate a taken-down
+// account, and cocoon announced it as active.
+func TestActivateAccountRefusesTakedown(t *testing.T) {
+	s, account, _, c, w := activationTestServer(t)
+	takeDown(t, s, account.Did)
+	if err := s.handleServerActivateAccount(c); err != nil {
+		t.Fatal(err)
+	}
+	assertRefusedTakendownActivation(t, s, account.Did, w)
+}
+
+// TestActivateAccountRechecksTakedownUnderLock lands the takedown after the
+// DID document check, just before the account is reloaded under the write
+// lock.
+func TestActivateAccountRechecksTakedownUnderLock(t *testing.T) {
+	s, account, _, c, w := activationTestServer(t)
+	loads := 0
+	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("takedown-before-reload", func(tx *gorm.DB) {
+		if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos r") {
+			return
+		}
+		// The second load is the reload under the lock.
+		if loads++; loads == 2 {
+			takeDown(t, s, account.Did)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handleServerActivateAccount(c); err != nil {
+		t.Fatal(err)
+	}
+	if loads < 2 {
+		t.Fatalf("activation loaded the account %d time(s); want a reload under the lock after the DID check", loads)
+	}
+	assertRefusedTakendownActivation(t, s, account.Did, w)
+}
+
+// TestActivateAccountChecksDIDOutsideLock checks that the DID document fetch
+// does not hold the account's write lock.
+func TestActivateAccountChecksDIDOutsideLock(t *testing.T) {
+	s, account, _, c, w := activationTestServer(t)
+	unlock := s.lockRepoWrite(account.Did)
+	fetched := make(chan struct{})
+	var once sync.Once
+	attachStatusDIDHook(t, s, account, account.Did, "valid", func() { once.Do(func() { close(fetched) }) })
+	done := make(chan error, 1)
+	go func() { done <- s.handleServerActivateAccount(c) }()
+	select {
+	case <-fetched:
+	case <-time.After(5 * time.Second):
+		unlock()
+		<-done
+		t.Fatal("the DID document was not fetched while the write lock was held")
+	}
+	unlock()
+	if err := <-done; err != nil || w.Code != 200 {
+		t.Fatalf("activation: %v %d %s", err, w.Code, w.Body.String())
+	}
+	got := eventTypesFor(t, s, account.Did)
+	if !reflect.DeepEqual(got, []string{"account", "identity", "sync"}) {
+		t.Fatalf("activation events: %v", got)
 	}
 }
