@@ -181,6 +181,11 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
+	if err := s.deleteAccountState(tx, req.Did); err != nil {
+		logger.Error("error deleting account state", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+
 	if err := tx.Exec("DELETE FROM actors WHERE did = ?", req.Did).Error; err != nil {
 		logger.Error("error deleting actor", "error", err)
 		return helpers.ServerError(e, nil)
@@ -226,7 +231,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	s.evtman.AddEvent(context.TODO(), &firehose.Event{
+	s.sequenceAccountDeletion(context.WithoutCancel(ctx), req.Did, &firehose.Event{
 		RepoAccount: &comatproto.SyncSubscribeRepos_Account{
 			Active: false,
 			DID:    req.Did,

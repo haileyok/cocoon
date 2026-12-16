@@ -2,10 +2,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/haileyok/cocoon/models"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/labstack/echo/v4"
+	"github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
 )
 
@@ -102,4 +105,21 @@ func (s *Server) getRepoActorByDid(ctx context.Context, did string) (*models.Rep
 // parameters a middleware vetted.
 func bindQuery(e echo.Context, i any) error {
 	return (&echo.DefaultBinder{}).BindQueryParams(e, i)
+}
+
+// isUniqueViolation reports whether err is a unique constraint violation
+// from either supported database.
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqliteErr sqlite3.Error
+	if errors.As(err, &sqliteErr) {
+		return sqliteErr.ExtendedCode == sqlite3.ErrConstraintUnique
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505"
+	}
+	return false
 }

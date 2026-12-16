@@ -461,13 +461,17 @@ func TestUpdateEmailConcurrentProofSingleUse(t *testing.T) {
 func TestUpdateEmailFailedWritePreservesProof(t *testing.T) {
 	s := newTestServer(t)
 	acct := s.createTestAccount(t, "alice.pds.test")
-	other := s.createTestAccount(t, "bob.pds.test")
 	s.setEmailConfirmed(t, acct.Did, true)
 	seedEmailUpdateChallenges(t, s, acct.Did)
 	before := emailUpdateState(t, s, acct.Did)
-	status, _ := callUpdateEmail(t, s, acct, fmt.Sprintf(`{"email":%q,"token":%q}`, other.Email, updateEmailTestToken))
+	// A taken address is now refused before the write; force the write
+	// itself to fail instead.
+	if err := s.db.Client().Exec(`CREATE TRIGGER fail_email_write BEFORE UPDATE ON repos BEGIN SELECT RAISE(ABORT, 'test failure'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	status, _ := callUpdateEmail(t, s, acct, fmt.Sprintf(`{"email":"fresh@example.com","token":%q}`, updateEmailTestToken))
 	if status != 500 {
-		t.Fatalf("expected existing unique-email constraint error, got %d", status)
+		t.Fatalf("expected the failed write to be a 500, got %d", status)
 	}
 	if !reflect.DeepEqual(before, emailUpdateState(t, s, acct.Did)) {
 		t.Fatal("failed email write consumed proof or changed account")
@@ -528,5 +532,53 @@ func TestUpdateEmailMixedCaseStoredAddressToggle(t *testing.T) {
 				t.Fatal("toggle must preserve stored email spelling, confirmation and unrelated state")
 			}
 		})
+	}
+}
+
+// TestUpdateEmailRejectsTakenOrMalformedAddress: changing to an address held
+// by another account, or to something that is not an address, is a 400
+// InvalidRequest as in the reference, not a 500 from the unique index, and
+// spends neither the address nor the emailed token.
+func TestUpdateEmailRejectsTakenOrMalformedAddress(t *testing.T) {
+	s := newTestServer(t)
+	acct := s.createTestAccount(t, "alice.pds.test")
+	other := s.createTestAccount(t, "bob.pds.test")
+
+	for _, tc := range []struct {
+		name, email, message string
+		confirmed            bool
+	}{
+		{"taken unconfirmed", other.Email, "already in use", false},
+		{"taken mixed case", strings.ToUpper(other.Email), "already in use", false},
+		{"taken confirmed", other.Email, "already in use", true},
+		{"malformed", "not-an-address", "not supported", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.setEmailConfirmed(t, acct.Did, tc.confirmed)
+			s.setEmailUpdateCode(t, acct.Did, updateEmailTestToken)
+			code, body := callUpdateEmail(t, s, acct, fmt.Sprintf(`{"email":%q,"token":%q}`, tc.email, updateEmailTestToken))
+			if code != http.StatusBadRequest || !strings.Contains(body, `"InvalidRequest"`) || !strings.Contains(body, tc.message) {
+				t.Fatalf("got %d %s, want 400 InvalidRequest %q", code, body, tc.message)
+			}
+			state := emailUpdateState(t, s, acct.Did)
+			if state.Email != acct.Email || state.EmailUpdateCode == nil {
+				t.Fatalf("rejected update changed state: email %q, token kept %t", state.Email, state.EmailUpdateCode != nil)
+			}
+		})
+	}
+
+	// Keeping one's own address is not a conflict.
+	s.setEmailConfirmed(t, acct.Did, false)
+	if code, body := callUpdateEmail(t, s, acct, fmt.Sprintf(`{"email":%q}`, acct.Email)); code != http.StatusOK {
+		t.Fatalf("own address: %d %s", code, body)
+	}
+
+	// The fallback for a concurrent claim recognises the index violation.
+	err := s.db.Client().Model(&models.Repo{}).Where("did = ?", acct.Did).Update("email", other.Email).Error
+	if !isUniqueViolation(err) {
+		t.Fatalf("isUniqueViolation(%v) = false", err)
+	}
+	if isUniqueViolation(fmt.Errorf("other")) {
+		t.Fatal("isUniqueViolation matched an unrelated error")
 	}
 }

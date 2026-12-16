@@ -176,3 +176,50 @@ func TestCreateAccountStaging(t *testing.T) {
 		})
 	}
 }
+
+// TestCreateAccountSignupEmailCodeConfirms: the confirmation code mailed at
+// signup must be accepted by confirmEmail. It used to be stored without an
+// expiry, which confirmEmail reads as expired, so it could never be used.
+func TestCreateAccountSignupEmailCodeConfirms(t *testing.T) {
+	s := newTestServer(t)
+	s.attachPlcClient(t, newPlcTestServer(t))
+
+	const handle = "signup.pds.test"
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDid(handle, ""); err != nil {
+		t.Fatal(err)
+	}
+	s.passport = identity.NewPassport(nil, cache)
+
+	body, err := json.Marshal(map[string]string{
+		"handle":   handle,
+		"email":    "signup@test.invalid",
+		"password": "correct-horse-battery-staple",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.createAccount", string(body), nil)
+	if err := s.handleCreateAccount(c); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("createAccount: %d %s %v", rec.Code, rec.Body.String(), err)
+	}
+	var resp ComAtprotoServerCreateAccountResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := mustRepoActor(t, s, resp.Did)
+	if repo.EmailVerificationCode == nil {
+		t.Fatal("no signup verification code stored")
+	}
+	if code := callEmailChallenge(t, s, repo, "confirmEmail", "signup@test.invalid", *repo.EmailVerificationCode); code != http.StatusOK {
+		t.Fatalf("confirmEmail with the signup code: got %d, want 200", code)
+	}
+	if mustRepoActor(t, s, resp.Did).EmailConfirmedAt == nil {
+		t.Fatal("email not confirmed")
+	}
+	// Same lifetime as requestEmailConfirmation, which the mail states.
+	if left := time.Until(*repo.EmailVerificationCodeExpiresAt); left <= 0 || left > emailVerificationCodeLifetime {
+		t.Fatalf("signup code expiry %s away, want within %s", left, emailVerificationCodeLifetime)
+	}
+}
