@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
+
+	"gorm.io/gorm"
 
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
@@ -81,5 +84,80 @@ func TestEventSeqSurvivesRetentionAndRestart(t *testing.T) {
 	}
 	if len(seqs) != 1 || seqs[0] != last+1 {
 		t.Fatalf("after second prune, retained seqs = %v, want [%d]", seqs, last+1)
+	}
+}
+
+// The retention sweep selects by created_at, so it needs an index, and it
+// deletes in bounded batches so a large backlog does not hold the SQLite
+// write lock for the whole sweep. The newest event is still kept.
+func TestPruneExpiredIsIndexedAndBatched(t *testing.T) {
+	s := newTestServer(t)
+	ctx := context.Background()
+	gdb := s.db.Client()
+
+	p, err := NewDbPersister(gdb, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gdb.Migrator().HasIndex(&models.EventRecord{}, "CreatedAt") {
+		t.Fatal("event_records.created_at has no index")
+	}
+
+	const events = 25
+	for range events {
+		evt := &firehose.Event{RepoAccount: &comatproto.SyncSubscribeRepos_Account{
+			DID: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", Active: true, Time: time.Now().Format(time.RFC3339),
+		}}
+		if err := p.Persist(ctx, evt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gdb.Model(&models.EventRecord{}).Where("1 = 1").Update("created_at", time.Now().Add(-2*time.Hour)).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	old := pruneBatchSize
+	pruneBatchSize = 10
+	t.Cleanup(func() { pruneBatchSize = old })
+
+	// Record the rows each event_records delete statement removes.
+	var deletes []int64
+	record := func(tx *gorm.DB) {
+		sql := tx.Statement.SQL.String()
+		if strings.Contains(sql, "DELETE FROM") && strings.Contains(sql, "event_records") {
+			deletes = append(deletes, tx.Statement.RowsAffected)
+		}
+	}
+	if err := gdb.Callback().Raw().After("gorm:raw").Register("test:prune-raw", record); err != nil {
+		t.Fatal(err)
+	}
+	if err := gdb.Callback().Delete().After("gorm:delete").Register("test:prune-delete", record); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = gdb.Callback().Raw().Remove("test:prune-raw")
+		_ = gdb.Callback().Delete().Remove("test:prune-delete")
+	})
+
+	if err := p.pruneExpired(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	var total int64
+	for _, n := range deletes {
+		if n > int64(pruneBatchSize) {
+			t.Fatalf("one delete removed %d rows, want at most %d (deletes: %v)", n, pruneBatchSize, deletes)
+		}
+		total += n
+	}
+	if total != events-1 || len(deletes) < 3 {
+		t.Fatalf("deletes = %v, want %d rows removed in batches of at most %d", deletes, events-1, pruneBatchSize)
+	}
+	var seqs []int64
+	if err := gdb.Raw("SELECT seq FROM event_records").Scan(&seqs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(seqs) != 1 || seqs[0] != p.Seq {
+		t.Fatalf("retained seqs = %v, want only the newest %d", seqs, p.Seq)
 	}
 }

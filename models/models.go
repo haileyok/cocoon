@@ -240,9 +240,10 @@ type ReservedKey struct {
 }
 
 type EventRecord struct {
-	Seq       int64 `gorm:"primaryKey;autoIncrement:false"`
-	CreatedAt time.Time
-	Did       string `gorm:"index"`
+	Seq int64 `gorm:"primaryKey;autoIncrement:false"`
+	// CreatedAt is indexed for the retention sweep, which selects by it.
+	CreatedAt time.Time `gorm:"index"`
+	Did       string    `gorm:"index"`
 	Type      string
 	Data      []byte
 }

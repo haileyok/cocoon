@@ -196,9 +196,30 @@ func (p *DbPersister) cleanupRoutine() {
 // longer than the retention would leave the table empty, and the next start
 // would fall back to a timestamp seed that can be below seqs already handed
 // to relays, which then see the stream go backwards.
+//
+// It deletes in batches of pruneBatchSize, each its own statement, so a large
+// backlog does not hold the database write lock for the whole sweep and event
+// writers can interleave between batches.
 func (p *DbPersister) pruneExpired(ctx context.Context, now time.Time) error {
 	cutoff := now.Add(-p.Retention)
-	return p.Db.WithContext(ctx).
-		Where("created_at < ? AND seq < (SELECT MAX(seq) FROM event_records)", cutoff).
-		Delete(&models.EventRecord{}).Error
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		res := p.Db.WithContext(ctx).Exec(
+			"DELETE FROM event_records WHERE seq IN ("+
+				"SELECT seq FROM event_records WHERE created_at < ? AND seq < (SELECT MAX(seq) FROM event_records) "+
+				"ORDER BY seq LIMIT ?)",
+			cutoff, pruneBatchSize)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected < int64(pruneBatchSize) {
+			return nil
+		}
+	}
 }
+
+// pruneBatchSize is how many events one retention delete removes at most.
+// A variable so tests can make it small.
+var pruneBatchSize = 1000
