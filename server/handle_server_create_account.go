@@ -29,7 +29,7 @@ import (
 type ComAtprotoServerCreateAccountRequest struct {
 	Email      string  `json:"email" validate:"required,email"`
 	Handle     string  `json:"handle" validate:"required,atproto-handle"`
-	Did        *string `json:"did" validate:"atproto-did"`
+	Did        *string `json:"did" validate:"omitempty,atproto-did"`
 	Password   string  `json:"password" validate:"required"`
 	InviteCode string  `json:"inviteCode" validate:"omitempty"`
 	// RecoveryKey is an optional did:key that is placed FIRST in the genesis
@@ -87,6 +87,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 				return helpers.InputError(e, to.StringPtr("InvalidInviteCode"))
 			}
 		}
+		return helpers.InputError(e, nil)
 	}
 
 	// Check the extra aliases before anything is claimed (an invite use, a
