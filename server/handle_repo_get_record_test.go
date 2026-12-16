@@ -3,14 +3,18 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multihash"
+	"gorm.io/gorm"
 )
 
 func insertTestRecord(t *testing.T, s *Server, did, nsid, rkey string, value map[string]any) string {
@@ -136,5 +140,51 @@ func TestRepoReadsResolveHandles(t *testing.T) {
 		if w.Code != 400 || errorName(w) != "RepoNotFound" {
 			t.Fatalf("describeRepo repo=%q: %d %s", repo, w.Code, w.Body.String())
 		}
+	}
+}
+
+// TestRepoReadsRejectNonASCIIHandles checks that a repo parameter which is
+// not valid handle syntax is refused before it is lowercased. Go's
+// strings.ToLower folds the Kelvin sign (U+212A) to "k", so without the
+// syntax check "Kelly.pds.test" would read kelly.pds.test's repo.
+func TestRepoReadsRejectNonASCIIHandles(t *testing.T) {
+	s, _ := endpointTestServer(t)
+	kelly := s.createTestAccount(t, "kelly.pds.test")
+	const nsid = "app.bsky.feed.post"
+	insertTestRecord(t, s, kelly.Did, nsid, "one", map[string]any{"$type": nsid, "text": "kelly's"})
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDoc(kelly.Did, &identity.DidDoc{Id: kelly.Did}); err != nil {
+		t.Fatal(err)
+	}
+	s.passport = identity.NewPassport(nil, cache)
+
+	kelvin := url.QueryEscape("Kelly.pds.test")
+	if strings.ToLower("Kelly.pds.test") != "kelly.pds.test" {
+		t.Fatal("test premise: the Kelvin sign no longer lowercases to k")
+	}
+	for _, target := range []string{
+		"/xrpc/com.atproto.repo.getRecord?repo=" + kelvin + "&collection=" + nsid + "&rkey=one",
+		"/xrpc/com.atproto.repo.describeRepo?repo=" + kelvin,
+		"/xrpc/com.atproto.repo.listRecords?repo=" + kelvin + "&collection=" + nsid,
+	} {
+		w := serve(s, http.MethodGet, target, "", nil)
+		if w.Code != 400 || errorName(w) != "InvalidRequest" {
+			t.Fatalf("%s: %d %s", target, w.Code, w.Body.String())
+		}
+	}
+	// The ASCII handle, in any case, still reads it.
+	w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.getRecord?repo=KELLY.pds.test&collection="+nsid+"&rkey=one", "", nil)
+	if w.Code != 200 {
+		t.Fatalf("ascii handle: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// TestGetActorByHandleEmpty checks that an empty handle names no one: gorm's
+// First drops a zero-valued condition and would return the first actor.
+func TestGetActorByHandleEmpty(t *testing.T) {
+	s := newTestServer(t)
+	s.createTestAccount(t, "first.pds.test")
+	if a, err := s.getActorByHandle(t.Context(), ""); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("empty handle: %+v, %v", a, err)
 	}
 }

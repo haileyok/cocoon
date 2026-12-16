@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -28,6 +29,9 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 	var repo *models.RepoActor
 	if err == nil {
 		repo, err = s.getRepoActorByDid(ctx, did)
+	}
+	if errors.Is(err, errInvalidRepoIdent) {
+		return helpers.InputError(e, nil)
 	}
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {

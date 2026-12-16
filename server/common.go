@@ -2,14 +2,21 @@ package server
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
 
 func (s *Server) getActorByHandle(ctx context.Context, handle string) (*models.Actor, error) {
+	// First drops a zero-valued condition, so an empty handle would match
+	// whichever actor comes first.
+	if handle == "" {
+		return nil, gorm.ErrRecordNotFound
+	}
 	var actor models.Actor
 	if err := s.db.First(ctx, &actor, models.Actor{Handle: handle}).Error; err != nil {
 		return nil, err
@@ -20,19 +27,26 @@ func (s *Server) getActorByHandle(ctx context.Context, handle string) (*models.A
 	return &actor, nil
 }
 
+// errInvalidRepoIdent is resolveRepoIdent's error for a `repo` parameter
+// that is neither a DID nor a syntactically valid handle.
+var errInvalidRepoIdent = errors.New("repo is not a valid at-identifier")
+
 // resolveRepoIdent maps a `repo` parameter (an at-identifier: a DID or a
 // handle) to the DID it names here. A DID is returned unchanged, whether or
 // not this PDS hosts it; a handle is matched case-insensitively, as the
 // reference PDS's getAccount does, and is gorm.ErrRecordNotFound if no local
-// account holds it.
+// account holds it (or it is empty). A handle that isn't valid handle syntax
+// is errInvalidRepoIdent: it is checked before lowercasing, because Unicode
+// lowercasing folds some non-ASCII letters (the Kelvin sign, U+212A, to
+// "k") onto ASCII and would match another account's handle.
 func (s *Server) resolveRepoIdent(ctx context.Context, ident string) (string, error) {
 	if strings.HasPrefix(ident, "did:") {
 		return ident, nil
 	}
-	// getActorByHandle drops a zero-valued condition, so an empty handle
-	// would match any actor.
-	if ident == "" {
-		return "", gorm.ErrRecordNotFound
+	if ident != "" {
+		if _, err := atmos.ParseHandle(ident); err != nil {
+			return "", errInvalidRepoIdent
+		}
 	}
 	actor, err := s.getActorByHandle(ctx, strings.ToLower(ident))
 	if err != nil {

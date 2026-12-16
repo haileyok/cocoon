@@ -82,6 +82,9 @@ func (s *Server) handleListRecords(e echo.Context) error {
 	if err == nil {
 		_, err = s.getRepoActorByDid(ctx, did)
 	}
+	if errors.Is(err, errInvalidRepoIdent) {
+		return helpers.InputError(e, nil)
+	}
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Could not find repo: " + req.Repo})
