@@ -1,14 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/haileyok/cocoon/models"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func deleteAccountFrom(s *Server, remoteAddr, did, password, token string) *httptest.ResponseRecorder {
@@ -163,5 +166,106 @@ func TestDeleteAccountSucceeds(t *testing.T) {
 	}
 	if accountExists(t, s, acct.Did) {
 		t.Fatal("account not deleted")
+	}
+}
+
+// waitForDeleteOnRepoLock waits until a deleteAccount request is blocked in
+// lockRepoWrite, that is, has passed its unlocked checks.
+func waitForDeleteOnRepoLock(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	buf := make([]byte, 1<<22)
+	for time.Now().Before(deadline) {
+		n := runtime.Stack(buf, true)
+		for _, g := range bytes.Split(buf[:n], []byte("\n\n")) {
+			if bytes.Contains(g, []byte("lockRepoWrite")) && bytes.Contains(g, []byte("handleServerDeleteAccount")) {
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("deleteAccount never waited on the repository lock")
+}
+
+// Changes made while a verified deletion waits for the repository lock are
+// caught by the re-check under the lock, before the transaction starts.
+func TestDeleteAccountRechecksUnderLock(t *testing.T) {
+	newHash, err := bcrypt.GenerateFromPassword([]byte("new-password"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change string
+		args   []any
+		want   int
+		body   string
+	}{
+		{"password reset", "UPDATE repos SET password = ? WHERE did = ?", []any{string(newHash)}, http.StatusUnauthorized, "Invalid did or password"},
+		{"new deletion code", "UPDATE repos SET account_delete_code = ? WHERE did = ?", []any{"fresh"}, http.StatusBadRequest, "InvalidToken"},
+		// setRepoTakedown holds the repository lock while it applies one.
+		{"takedown", "UPDATE repos SET takedown_ref = ? WHERE did = ?", []any{"admin"}, http.StatusUnauthorized, "AccountTakedown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, acct, _ := takedownTestServer(t)
+			setDeleteCode(t, s, acct.Did, "confirm")
+			// Reaching the actors DELETE fails with 500, so only the
+			// re-check under the lock can produce the wanted answer.
+			if err := s.db.Client().Exec(`CREATE TRIGGER reached_tx BEFORE DELETE ON actors BEGIN SELECT RAISE(ABORT, 'reached transaction'); END`).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			unlock := s.lockRepoWrite(acct.Did)
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() { done <- deleteAccountFrom(s, "203.0.113.7:4000", acct.Did, acct.Password, "confirm") }()
+			waitForDeleteOnRepoLock(t)
+			if err := s.db.Client().Exec(tc.change, append(tc.args, acct.Did)...).Error; err != nil {
+				unlock()
+				t.Fatal(err)
+			}
+			unlock()
+
+			w := <-done
+			if w.Code != tc.want || !strings.Contains(w.Body.String(), tc.body) {
+				t.Fatalf("got %d %s, want %d %s", w.Code, w.Body.String(), tc.want, tc.body)
+			}
+			if !accountExists(t, s, acct.Did) {
+				t.Fatal("account deleted")
+			}
+		})
+	}
+}
+
+// Password resets and new deletion codes don't take the repository lock, so
+// one can land after the re-check. The final DELETE matches only the checked
+// password and code, and the deletion rolls back with the matching error.
+func TestDeleteAccountFinalDeleteMatchesCheckedState(t *testing.T) {
+	for _, tc := range []struct {
+		name, trigger string
+		want          int
+		body          string
+	}{
+		{"password reset", "UPDATE repos SET password = 'changed' WHERE did = OLD.did", http.StatusUnauthorized, "Invalid did or password"},
+		{"new deletion code", "UPDATE repos SET account_delete_code = 'fresh' WHERE did = OLD.did", http.StatusBadRequest, "InvalidToken"},
+		{"row removed", "DELETE FROM repos WHERE did = OLD.did", http.StatusBadRequest, "account not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, acct, _ := takedownTestServer(t)
+			setDeleteCode(t, s, acct.Did, "confirm")
+			if err := s.db.Client().Exec(`CREATE TRIGGER mid_delete BEFORE DELETE ON actors BEGIN ` + tc.trigger + `; END`).Error; err != nil {
+				t.Fatal(err)
+			}
+			w := deleteAccountFrom(s, "203.0.113.7:4000", acct.Did, acct.Password, "confirm")
+			if w.Code != tc.want || !strings.Contains(w.Body.String(), tc.body) {
+				t.Fatalf("got %d %s, want %d %s", w.Code, w.Body.String(), tc.want, tc.body)
+			}
+			var actors int64
+			if err := s.db.Client().Model(&models.Actor{}).Where("did = ?", acct.Did).Count(&actors).Error; err != nil {
+				t.Fatal(err)
+			}
+			if actors != 1 || !accountExists(t, s, acct.Did) {
+				t.Fatal("deletion not rolled back")
+			}
+		})
 	}
 }

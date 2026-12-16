@@ -88,7 +88,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return err
 	}
 	// As in the reference PDS, a taken-down account can't be deleted by its
-	// owner. The final DELETE re-checks this inside the transaction.
+	// owner. Takedowns take the repository lock, so this check is current.
 	if latest.Repo.TakenDown() {
 		return errAccountTakedown()
 	}
@@ -186,16 +186,37 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	// A takedown can be applied without the repository lock; refuse here,
-	// rolling back the deletion, if one landed after the check above.
-	res := tx.Exec("DELETE FROM repos WHERE did = ? AND takedown_ref IS NULL", req.Did)
+	// Takedowns take the repository lock, so the check above holds; the
+	// takedown condition here is defence in depth. Password resets and new
+	// deletion codes do not take the lock, so the DELETE also matches only
+	// the password hash and code checked above. If any of these changed, the
+	// deletion rolls back and the caller is told which.
+	res := tx.Exec("DELETE FROM repos WHERE did = ? AND takedown_ref IS NULL AND password = ? AND account_delete_code = ?",
+		req.Did, latest.Repo.Password, *latest.Repo.AccountDeleteCode)
 	if res.Error != nil {
 		logger.Error("error deleting repo", "error", res.Error)
 		return helpers.ServerError(e, nil)
 	}
 	if res.RowsAffected != 1 {
-		logger.Error("account taken down during deletion")
-		return errAccountTakedown()
+		var now models.Repo
+		if err := tx.Raw("SELECT * FROM repos WHERE did = ?", req.Did).Scan(&now).Error; err != nil {
+			logger.Error("error re-reading repo after failed delete", "error", err)
+			return helpers.ServerError(e, nil)
+		}
+		switch {
+		case now.Did == "":
+			logger.Error("account removed during deletion")
+			return echo.NewHTTPError(400, "account not found")
+		case now.TakenDown():
+			logger.Error("account taken down during deletion")
+			return errAccountTakedown()
+		case now.Password != latest.Repo.Password:
+			logger.Error("password changed during deletion")
+			return echo.NewHTTPError(401, "Invalid did or password")
+		default:
+			logger.Error("deletion token changed during deletion")
+			return checkAccountDeleteTokenOrInvalid(&now, req.Token)
+		}
 	}
 
 	status = "ok"
@@ -248,5 +269,17 @@ func errAccountTakedown() error {
 	return echo.NewHTTPError(401, map[string]interface{}{
 		"error":   "AccountTakedown",
 		"message": "Account has been taken down",
+	})
+}
+
+// checkAccountDeleteTokenOrInvalid is checkAccountDeleteToken for a token
+// already known not to be the one checked: it always reports an error.
+func checkAccountDeleteTokenOrInvalid(repo *models.Repo, token string) error {
+	if err := checkAccountDeleteToken(repo, token); err != nil {
+		return err
+	}
+	return echo.NewHTTPError(400, map[string]interface{}{
+		"error":   "InvalidToken",
+		"message": "Token is invalid",
 	})
 }
