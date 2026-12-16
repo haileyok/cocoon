@@ -308,8 +308,9 @@ func countReservations(t *testing.T, s *Server, where string, args ...any) int64
 }
 
 // Unconsumed reservations expire, with a DID or without: createAccount only
-// consumes them by DID, so one made without a DID is never used, and one for a
-// DID that never moves here must not hold capacity for good either.
+// consumes them by DID, so one made without a DID is never used and goes
+// after a day, and one for a DID that never moves here must not hold
+// capacity for good either, so it goes after a week.
 func TestReserveSigningKeyExpiresReservations(t *testing.T) {
 	s := newTestServer(t)
 	did := "did:web:kept.test"
@@ -319,8 +320,8 @@ func TestReserveSigningKeyExpiresReservations(t *testing.T) {
 		{KeyDid: "anonymous-old", CreatedAt: time.Now().Add(-25 * time.Hour)},
 		{KeyDid: "anonymous-empty-old", Did: &empty, CreatedAt: time.Now().Add(-25 * time.Hour)},
 		{KeyDid: "anonymous-new", CreatedAt: time.Now().Add(-time.Hour)},
-		{KeyDid: "did-old", Did: &oldDid, CreatedAt: time.Now().Add(-25 * time.Hour)},
-		{KeyDid: "did-new", Did: &did, CreatedAt: time.Now().Add(-time.Hour)},
+		{KeyDid: "did-old", Did: &oldDid, CreatedAt: time.Now().Add(-8 * 24 * time.Hour)},
+		{KeyDid: "did-new", Did: &did, CreatedAt: time.Now().Add(-25 * time.Hour)},
 	}).Error; err != nil {
 		t.Fatal(err)
 	}

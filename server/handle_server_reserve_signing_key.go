@@ -20,11 +20,16 @@ import (
 
 const maxReservedSigningKeys = 10_000
 
-// Reservations take no session, so none may hold the pool for good: one
-// that createAccount hasn't consumed within reservationTTL expires, whether or
-// not it names a DID. createAccount consumes reservations only by DID, so one
-// made without a DID is never used; those also give way at capacity.
-const reservationTTL = 24 * time.Hour
+// Reservations take no session, so none may hold the pool for good. One that
+// createAccount hasn't consumed expires: after anonymousReservationTTL if it
+// names no DID (createAccount consumes reservations only by DID, so such a
+// one is never used, and it also gives way at capacity), and after
+// didReservationTTL if it does, which leaves a migration a week between
+// publishing the key and creating the account.
+const (
+	anonymousReservationTTL = 24 * time.Hour
+	didReservationTTL       = 7 * 24 * time.Hour
+)
 
 const anonymousReservation = "(did IS NULL OR did = '')"
 
@@ -41,9 +46,11 @@ func lockReservations(ctx context.Context, tx *db.DB, table string) error {
 	return tx.Exec(ctx, lock, nil).Error
 }
 
-// expireReservations deletes reservations on table older than reservationTTL.
+// expireReservations deletes reservations on table that have outlived their
+// TTL.
 func expireReservations(ctx context.Context, tx *db.DB, table string) error {
-	return tx.Exec(ctx, "DELETE FROM "+table+" WHERE created_at < ?", nil, time.Now().UTC().Add(-reservationTTL)).Error
+	now := time.Now().UTC()
+	return tx.Exec(ctx, "DELETE FROM "+table+" WHERE created_at < ? OR ("+anonymousReservation+" AND created_at < ?)", nil, now.Add(-didReservationTTL), now.Add(-anonymousReservationTTL)).Error
 }
 
 // makeReservationRoom makes room on table for one more reservation, evicting

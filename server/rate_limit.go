@@ -90,18 +90,66 @@ type rateLimit struct {
 	limit  int
 }
 
-// pairLimiter applies an hourly and a daily rateLimit to arbitrary keys,
-// counting each event in both windows, even once one refuses it.
-type pairLimiter struct {
+// maxLimiterKeys bounds each window of a keyedLimiter. When a window is full
+// of live keys, a new key is refused rather than tracked.
+const maxLimiterKeys = 100_000
+
+// keyedLimiter applies up to two rateLimits to arbitrary keys. An event is
+// counted only if every limit allows it, so refused requests cost the key
+// nothing and add no map entries.
+type keyedLimiter struct {
+	mu      sync.Mutex
 	windows [2]windowLimiter
 }
 
-func (l *pairLimiter) allow(limits [2]rateLimit, key string, now time.Time) bool {
-	ok := true
+func (l *keyedLimiter) allow(limits []rateLimit, key string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	for i, lim := range limits {
-		if !l.windows[i].take(key, lim.window, lim.limit, now) {
-			ok = false
+		if !l.windows[i].allows(key, lim.window, lim.limit, now) {
+			return false
 		}
 	}
-	return ok
+	for i, lim := range limits {
+		if !l.windows[i].takeCapped(key, lim.window, lim.limit, maxLimiterKeys, now) {
+			return false
+		}
+	}
+	return true
+}
+
+// allows reports whether take would record an event for key, without
+// recording one or adding key to the map.
+func (l *windowLimiter) allows(key string, window time.Duration, limit int, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w := l.windows[key]
+	return w == nil || now.Sub(w.start) >= window || w.n < limit
+}
+
+// takeCapped is take, but refuses a key it doesn't already track once
+// maxKeys live keys are tracked.
+func (l *windowLimiter) takeCapped(key string, window time.Duration, limit, maxKeys int, now time.Time) bool {
+	l.mu.Lock()
+	if _, tracked := l.windows[key]; !tracked && len(l.windows) >= maxKeys {
+		for k, w := range l.windows {
+			if now.Sub(w.start) >= window {
+				delete(l.windows, k)
+			}
+		}
+		l.lastSweep = now
+		if len(l.windows) >= maxKeys {
+			l.mu.Unlock()
+			return false
+		}
+	}
+	l.mu.Unlock()
+	return l.take(key, window, limit, now)
+}
+
+// keys reports how many keys the limiter tracks.
+func (l *windowLimiter) keys() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.windows)
 }

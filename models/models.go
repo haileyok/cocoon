@@ -26,6 +26,7 @@ type Repo struct {
 	EmailUpdateCodeExpiresAt       *time.Time
 	PasswordResetCode              *string `gorm:"index"`
 	PasswordResetCodeExpiresAt     *time.Time
+	PasswordResetCodeIssuedAt      *time.Time // a code is re-sent, not replaced, only for a while after this
 	PlcOperationCode               *string
 	PlcOperationCodeExpiresAt      *time.Time
 	AccountDeleteCode              *string

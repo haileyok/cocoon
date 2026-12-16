@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -202,6 +203,21 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 				logger.Error("error parsing reserved key", "error", err)
 				return helpers.ServerError(e, nil)
 			}
+		} else {
+			// With no reservation the account gets a new key, which its DID
+			// document can't name yet. That is the usual migration, which
+			// updates the document afterwards. But a document that already
+			// names this PDS was set up for a key reserved here, which has
+			// expired or gone: a new key would sign commits the document
+			// doesn't vouch for.
+			here, err := s.didDocNamesThisPDS(ctx, signupDid)
+			if err != nil {
+				logger.Error("error resolving did document", "error", err)
+				return helpers.ServerError(e, nil)
+			}
+			if here {
+				return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "reserved signing key does not exist"})
+			}
 		}
 	}
 
@@ -218,6 +234,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	// the key it reserved, if any, and the spaces migration publishes it once
 	// the account is activated.
 	var kemKey *atcrypto.P256PrivateKey
+	var reservedKem *models.ReservedKemKey
 	if signupDid != "" {
 		reserved, err := s.getReservedKemKey(ctx, signupDid)
 		if err != nil {
@@ -228,11 +245,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 				logger.Error("error parsing reserved kem key", "error", err)
 				kemKey = nil
 			} else {
-				defer func() {
-					if err := s.deleteReservedKemKey(ctx, reserved); err != nil {
-						logger.Error("error deleting reserved kem key", "error", err)
-					}
-				}()
+				reservedKem = reserved
 			}
 		}
 	}
@@ -340,6 +353,13 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 			logger.Error("error deleting consumed reserved key", "error", err)
 		}
 	}
+	// Likewise the KEM reservation, only once the account holds its key, so
+	// a failed attempt leaves it for the next.
+	if reservedKem != nil {
+		if err := s.deleteReservedKemKey(ctx, reservedKem); err != nil {
+			logger.Error("error deleting reserved kem key", "error", err)
+		}
+	}
 
 	go func() {
 		if err := s.sendEmailVerification(urepo.Email, actor.Handle, *urepo.EmailVerificationCode); err != nil {
@@ -379,4 +399,21 @@ func (s *Server) initializeGenesisRepo(ctx context.Context, did string, signingK
 	}
 
 	return root, rev, nil
+}
+
+// didDocNamesThisPDS reports whether did's document names this server as its
+// #atproto_pds. It reads the document as validateServiceAuth just did.
+func (s *Server) didDocNamesThisPDS(ctx context.Context, did string) (bool, error) {
+	doc, err := s.passport.FetchDoc(ctx, did)
+	if err != nil {
+		return false, err
+	}
+	for _, service := range doc.Service {
+		if service.Id != "#atproto_pds" && service.Id != did+"#atproto_pds" {
+			continue
+		}
+		u, err := url.Parse(service.ServiceEndpoint)
+		return err == nil && (strings.EqualFold(u.Host, s.config.Hostname) || strings.EqualFold(u.Hostname(), s.config.Hostname)), nil
+	}
+	return false, nil
 }

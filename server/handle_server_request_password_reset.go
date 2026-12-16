@@ -21,6 +21,11 @@ type ComAtprotoServerRequestPasswordResetRequest struct {
 // email, without a session, it answers the same way whether or not an account
 // has that address, as the reference PDS does, and sends the mail after
 // answering, so the time taken doesn't tell either.
+//
+// Requests are limited per client IP, with 429. A mailbox that has been sent
+// its share of mail gets no more for a while, but the request still answers
+// 200 and any code already sent stays valid, so requests naming someone's
+// address can neither lock them out nor learn whether it has an account.
 func (s *Server) handleServerRequestPasswordReset(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleServerRequestPasswordReset")
@@ -35,11 +40,20 @@ func (s *Server) handleServerRequestPasswordReset(e echo.Context) error {
 		if err := e.Validate(req); err != nil {
 			return err
 		}
+		// Before any limit, so an address never becomes a limiter key
+		// longer than a mailbox can be.
+		if len(req.Email) > maxEmailBytes {
+			return helpers.InputError(e, nil)
+		}
 
-		// Limit before the lookup, so the answer doesn't depend on whether
-		// an account has the address.
-		if !s.allowPasswordReset(e, req.Email) {
+		// The IP first: a refused request must not count against the
+		// mailbox. Both come before the lookup, so the answer doesn't
+		// depend on whether an account has the address.
+		if !s.allowPasswordResetFrom(e) {
 			return rateLimitExceeded(e)
+		}
+		if !s.allowResetMail(req.Email) {
+			return e.NoContent(200)
 		}
 
 		murepo, err := s.getRepoActorByEmail(ctx, req.Email)
@@ -52,7 +66,7 @@ func (s *Server) handleServerRequestPasswordReset(e echo.Context) error {
 		}
 
 		urepo = murepo
-	} else if !s.allowPasswordReset(e, urepo.Email) {
+	} else if !s.allowPasswordResetFrom(e) || !s.allowResetForAccount(urepo.Repo.Did) {
 		return rateLimitExceeded(e)
 	}
 
@@ -68,19 +82,24 @@ func (s *Server) handleServerRequestPasswordReset(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
+	send := s.sendResetMail
+	if send == nil {
+		send = s.sendPasswordReset
+	}
+
 	if !signedIn {
 		email, handle := urepo.Email, urepo.Handle
-		if !s.resetMail.enqueue(func() {
-			if err := s.sendPasswordReset(email, handle, code); err != nil {
+		if !s.resetMail.enqueue(email, func() {
+			if err := send(email, handle, code); err != nil {
 				logger.Error("error sending email", "error", err)
 			}
 		}) {
-			logger.Warn("password reset mail queue is full; not sending")
+			logger.Warn("password reset mail not queued: the queue is full or already holds mail for this mailbox")
 		}
 		return e.NoContent(200)
 	}
 
-	if err := s.sendPasswordReset(urepo.Email, urepo.Handle, code); err != nil {
+	if err := send(urepo.Email, urepo.Handle, code); err != nil {
 		logger.Error("error sending email", "error", err)
 		return helpers.ServerError(e, nil)
 	}
@@ -92,9 +111,15 @@ func (s *Server) handleServerRequestPasswordReset(e echo.Context) error {
 // read with.
 var errPasswordResetStale = errors.New("account email changed")
 
+// maxResetCodeLifetime is how long a reset code may be kept and re-sent
+// before a request replaces it.
+const maxResetCodeLifetime = time.Hour
+
 // issuePasswordResetCode gives the account a reset code valid for ten more
-// minutes and returns it. An unexpired code is kept rather than replaced, so
-// asking again doesn't make the code in an earlier mail useless.
+// minutes and returns it. An unexpired code issued within
+// maxResetCodeLifetime is kept rather than replaced, so asking again doesn't
+// make the code in an earlier mail useless; an older one is replaced, so
+// repeated requests can't keep one code alive indefinitely.
 func (s *Server) issuePasswordResetCode(ctx context.Context, urepo *models.RepoActor) (string, error) {
 	now := time.Now().UTC()
 	fresh := fmt.Sprintf("%s-%s", helpers.RandomVarchar(5), helpers.RandomVarchar(5))
@@ -102,10 +127,14 @@ func (s *Server) issuePasswordResetCode(ctx context.Context, urepo *models.RepoA
 	err := s.db.Transaction(ctx, func(tx *db.DB) error {
 		// Do not recreate a cleared recovery challenge for an old mailbox if
 		// updateEmail completed after this request read the account.
+		const keep = `password_reset_code IS NOT NULL AND password_reset_code_expires_at > ?
+			AND password_reset_code_issued_at IS NOT NULL AND password_reset_code_issued_at > ?`
+		issuedAfter := now.Add(-maxResetCodeLifetime)
 		result := tx.Exec(ctx, `UPDATE repos SET
-			password_reset_code = CASE WHEN password_reset_code IS NOT NULL AND password_reset_code_expires_at > ? THEN password_reset_code ELSE ? END,
+			password_reset_code = CASE WHEN `+keep+` THEN password_reset_code ELSE ? END,
+			password_reset_code_issued_at = CASE WHEN `+keep+` THEN password_reset_code_issued_at ELSE ? END,
 			password_reset_code_expires_at = ?
-			WHERE did = ? AND email = ?`, nil, now, fresh, now.Add(10*time.Minute), urepo.Repo.Did, urepo.Email)
+			WHERE did = ? AND email = ?`, nil, now, issuedAfter, fresh, now, issuedAfter, now, now.Add(10*time.Minute), urepo.Repo.Did, urepo.Email)
 		if result.Error != nil {
 			return result.Error
 		}

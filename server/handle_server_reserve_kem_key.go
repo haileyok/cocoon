@@ -22,7 +22,7 @@ type ServerReserveKemKeyResponse struct {
 }
 
 // maxReservedKemKeys caps KEM key reservations, as maxReservedSigningKeys
-// does signing key reservations; they expire after reservationTTL alike.
+// does signing key reservations; they expire alike.
 const maxReservedKemKeys = 10_000
 
 // handleServerReserveKemKey reserves an #atproto_kem key for an account
