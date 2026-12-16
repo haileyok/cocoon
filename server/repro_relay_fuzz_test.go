@@ -53,10 +53,15 @@ func TestReproRelayDeleteFuzz(t *testing.T) {
 					Type:       OpTypeCreate,
 					Collection: kr.collection,
 					Rkey:       &kr.rkey,
-					Record:     rmPostRecord(fmt.Sprintf("post %d", i)),
+					Record:     typedRecord(kr.collection, fmt.Sprintf("post %d", i)),
 				})
 			}
-			mustApply(t, s, did, ops...)
+			// a batch holds at most maxWrites ops
+			for len(ops) > 0 {
+				k := min(len(ops), maxWrites)
+				mustApply(t, s, did, ops[:k]...)
+				ops = ops[k:]
+			}
 
 			evts, cancel, err := s.evtman.Subscribe(context.Background(), "test", func(*firehose.Event) bool { return true }, nil)
 			if err != nil {

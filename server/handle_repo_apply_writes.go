@@ -116,6 +116,13 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		})
 	}
 
+	// Refuse a malformed batch (empty, too large, unknown action, bad
+	// $type) before the scope check, so even a client with no repo scope
+	// gets a 400 and never a commit.
+	if err := checkWriteKeys(ops); err != nil {
+		return writeInputError(e, err)
+	}
+
 	for _, op := range ops {
 		action := actionForOpType(op.Type)
 		allowed := s.hasRepoScope(e, op.Collection, action)
@@ -138,7 +145,7 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
 		}
 		if errors.Is(err, errInvalidCollection) {
-			return helpers.InputError(e, nil)
+			return writeInputError(e, err)
 		}
 		if errors.Is(err, errInvalidSwap) {
 			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
@@ -157,4 +164,13 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		Commit:  commit,
 		Results: results,
 	})
+}
+
+// writeInputError answers a refused write with 400 InvalidRequest and the
+// error's client message, if it has one.
+func writeInputError(e echo.Context, err error) error {
+	if msg := writeErrorMessage(err); msg != nil {
+		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": *msg})
+	}
+	return helpers.InputError(e, nil)
 }
