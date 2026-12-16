@@ -370,7 +370,8 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			// grants the set may since have dropped. RequestedScope is left
 			// as it is, so the first refresh after that recalculates them.
 			// Only sessions with a stored RequestedScope get here, so this
-			// can't happen until a session issued by this code is refreshed.
+			// can't happen until a session issued or refreshed by this code
+			// is refreshed.
 			expandedScope = oauthToken.Parameters.Scope
 		}
 		oauthToken.Parameters.Scope = expandedScope

@@ -35,7 +35,7 @@ var (
 	BlobVerifyCarriedOverMissing = promauto.NewCounter(prometheus.CounterOpts{
 		Namespace: NAMESPACE,
 		Name:      "blob_verify_carried_over_missing_total",
-		Help:      "blob references a record write carried over from the record's previous version although the account stores no such blob",
+		Help:      "blobs a committed record carries over from its previous version although the account stores no such blob, counted once per committed record and blob",
 	})
 	// OauthReplayUnrecorded counts credentials accepted without their jti
 	// being recorded because a fail-open replay pool was full, by kind

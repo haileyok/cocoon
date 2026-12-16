@@ -452,6 +452,36 @@ func TestBatchVerifiesAgainstCommittedVersion(t *testing.T) {
 	}
 }
 
+// Every create and update in a batch has its blobs checked, as the
+// reference's processWriteBlobs does, not only a path's last write: a later
+// write that fixes the metadata, or deletes the record, does not excuse an
+// earlier one.
+func TestBatchVerifiesEveryWriteToAPath(t *testing.T) {
+	const payload = "batch blob"
+	c := cbor.ComputeCID(cbor.CodecRaw, []byte(payload))
+	t.Run("create then corrected update", func(t *testing.T) {
+		s, account := blobVerifyServer(t)
+		uploadAs(t, s, account, payload, "text/plain")
+		bad := imageRecord(c, "text/html", 999)
+		good := imageRecord(c, "text/plain", int64(len(payload)))
+		err := applyBatch(t, s, account.Did,
+			Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("a"), Record: &bad},
+			Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("a"), Record: &good})
+		wantBlobErr(t, err, "InvalidMimeType")
+		if blob := storedBlobMeta(t, s, account.Did, c); !blob.Untethered {
+			t.Fatal("refused batch tethered the blob")
+		}
+	})
+	t.Run("create then delete", func(t *testing.T) {
+		s, account := blobVerifyServer(t)
+		unknown := imageRecord(cbor.ComputeCID(cbor.CodecRaw, []byte("never uploaded")), "image/jpeg", 14)
+		err := applyBatch(t, s, account.Did,
+			Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("b"), Record: &unknown},
+			Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr("b")})
+		wantBlobErr(t, err, "BlobNotFound")
+	})
+}
+
 func TestCarriedOverMissingCountedAfterCommit(t *testing.T) {
 	s, account := blobVerifyServer(t)
 	missing := cbor.ComputeCID(cbor.CodecRaw, []byte("never uploaded avatar"))
