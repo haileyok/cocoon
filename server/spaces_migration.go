@@ -327,7 +327,7 @@ func (s *Server) publishAccountKemKey(ctx context.Context, repo *models.Repo) (s
 		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
 			DID:  repo.Did,
 			Seq:  time.Now().UnixMicro(), // TODO: no
-			Time: time.Now().Format(httpclient.ISO8601),
+			Time: httpclient.FormatISO8601(time.Now()),
 		},
 	})
 	return "", nil

@@ -342,7 +342,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 				DID:    urepo.Did,
 				Handle: gt.Some(request.Handle),
 				Seq:    time.Now().UnixMicro(), // TODO: no
-				Time:   time.Now().Format(httpclient.ISO8601),
+				Time:   httpclient.FormatISO8601(time.Now()),
 			},
 		})
 

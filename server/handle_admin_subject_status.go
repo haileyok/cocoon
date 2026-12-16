@@ -272,7 +272,7 @@ func (s *Server) emitAccountStatus(ctx context.Context, did string) error {
 			DID:    did,
 			Status: optString(repo.Status()),
 			Seq:    time.Now().UnixMicro(),
-			Time:   time.Now().Format(httpclient.ISO8601),
+			Time:   httpclient.FormatISO8601(time.Now()),
 		},
 	})
 	return nil

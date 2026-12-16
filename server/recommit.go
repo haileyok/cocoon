@@ -141,7 +141,7 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 		return res
 	}
 
-	now := time.Now().Format(httpclient.ISO8601)
+	now := httpclient.FormatISO8601(time.Now())
 	handle := urepo.Actor.Handle
 	s.evtman.AddEvent(ctx, &firehose.Event{
 		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{

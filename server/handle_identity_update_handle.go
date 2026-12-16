@@ -405,7 +405,7 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 				DID:    repo.Repo.Did,
 				Handle: gt.Some(req.Handle),
 				Seq:    time.Now().UnixMicro(), // TODO: no
-				Time:   time.Now().Format(httpclient.ISO8601),
+				Time:   httpclient.FormatISO8601(time.Now()),
 			},
 		})
 	}
