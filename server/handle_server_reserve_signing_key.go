@@ -20,14 +20,53 @@ import (
 
 const maxReservedSigningKeys = 10_000
 
-// createAccount consumes reservations only by DID, so one made without a DID
-// is never used. Such reservations expire, and give way at capacity, rather
-// than letting anonymous requests hold the pool and block migrations.
-const anonymousReservationTTL = 24 * time.Hour
+// Reservations take no session, so none may hold the pool for good: one
+// that createAccount hasn't consumed within reservationTTL expires, whether or
+// not it names a DID. createAccount consumes reservations only by DID, so one
+// made without a DID is never used; those also give way at capacity.
+const reservationTTL = 24 * time.Hour
 
 const anonymousReservation = "(did IS NULL OR did = '')"
 
-var errReservationCapacity = errors.New("signing key reservation capacity reached")
+var errReservationCapacity = errors.New("key reservation capacity reached")
+
+// lockReservations serializes reservation admission on table within tx.
+// PostgreSQL needs a table lock even when there are no reservations; SQLite
+// needs writer intent before reads.
+func lockReservations(ctx context.Context, tx *db.DB, table string) error {
+	lock := "UPDATE " + table + " SET key_did = key_did WHERE 1 = 0"
+	if tx.Client().Dialector.Name() == "postgres" {
+		lock = "LOCK TABLE " + table + " IN EXCLUSIVE MODE"
+	}
+	return tx.Exec(ctx, lock, nil).Error
+}
+
+// expireReservations deletes reservations on table older than reservationTTL.
+func expireReservations(ctx context.Context, tx *db.DB, table string) error {
+	return tx.Exec(ctx, "DELETE FROM "+table+" WHERE created_at < ?", nil, time.Now().UTC().Add(-reservationTTL)).Error
+}
+
+// makeReservationRoom makes room on table for one more reservation, evicting
+// the oldest anonymous ones if it is at capacity, or reports
+// errReservationCapacity.
+func makeReservationRoom(ctx context.Context, tx *db.DB, table string, capacity int64) error {
+	var count int64
+	if err := tx.Raw(ctx, "SELECT COUNT(*) FROM "+table, nil).Scan(&count).Error; err != nil {
+		return err
+	}
+	if count < capacity {
+		return nil
+	}
+	need := count - capacity + 1
+	result := tx.Exec(ctx, "DELETE FROM "+table+" WHERE key_did IN (SELECT key_did FROM "+table+" WHERE "+anonymousReservation+" ORDER BY created_at, key_did LIMIT ?)", nil, need)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected < need {
+		return errReservationCapacity
+	}
+	return nil
+}
 
 type ServerReserveSigningKeyRequest struct {
 	Did *string `json:"did"`
@@ -75,18 +114,18 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 			return helpers.InputError(e, nil)
 		}
 	}
+	if !s.allowKeyReservation(e, "signing") {
+		return rateLimitExceeded(e)
+	}
 
 	unlock := s.lockRepoWrite("reserved-keys")
 	defer unlock()
 	var keyDid string
 	err = s.db.Transaction(ctx, func(tx *db.DB) error {
-		// Serialize before reading: PostgreSQL needs a table lock even when
-		// there are no reservations; SQLite needs writer intent before reads.
-		lock := "UPDATE reserved_keys SET key_did = key_did WHERE 1 = 0"
-		if tx.Client().Dialector.Name() == "postgres" {
-			lock = "LOCK TABLE reserved_keys IN EXCLUSIVE MODE"
+		if err := lockReservations(ctx, tx, "reserved_keys"); err != nil {
+			return err
 		}
-		if err := tx.Exec(ctx, lock, nil).Error; err != nil {
+		if err := expireReservations(ctx, tx, "reserved_keys"); err != nil {
 			return err
 		}
 		if req.Did != nil {
@@ -100,22 +139,8 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 				return nil
 			}
 		}
-		if err := tx.Exec(ctx, "DELETE FROM reserved_keys WHERE "+anonymousReservation+" AND created_at < ?", nil, time.Now().UTC().Add(-anonymousReservationTTL)).Error; err != nil {
+		if err := makeReservationRoom(ctx, tx, "reserved_keys", maxReservedSigningKeys); err != nil {
 			return err
-		}
-		var count int64
-		if err := tx.Client().Model(&models.ReservedKey{}).Count(&count).Error; err != nil {
-			return err
-		}
-		if count >= maxReservedSigningKeys {
-			need := count - maxReservedSigningKeys + 1
-			result := tx.Exec(ctx, "DELETE FROM reserved_keys WHERE key_did IN (SELECT key_did FROM reserved_keys WHERE "+anonymousReservation+" ORDER BY created_at, key_did LIMIT ?)", nil, need)
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected < need {
-				return errReservationCapacity
-			}
 		}
 		k, err := atcrypto.GenerateK256()
 		if err != nil {

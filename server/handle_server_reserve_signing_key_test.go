@@ -307,17 +307,20 @@ func countReservations(t *testing.T, s *Server, where string, args ...any) int64
 	return count
 }
 
-// Cocoon's createAccount only consumes reservations by DID, so a reservation
-// made without one is never used: it expires instead of holding capacity.
-func TestReserveSigningKeyExpiresAnonymousReservations(t *testing.T) {
+// Unconsumed reservations expire, with a DID or without: createAccount only
+// consumes them by DID, so one made without a DID is never used, and one for a
+// DID that never moves here must not hold capacity for good either.
+func TestReserveSigningKeyExpiresReservations(t *testing.T) {
 	s := newTestServer(t)
 	did := "did:web:kept.test"
+	oldDid := "did:web:abandoned.test"
 	empty := ""
 	if err := s.db.Client().Create(&[]models.ReservedKey{
 		{KeyDid: "anonymous-old", CreatedAt: time.Now().Add(-25 * time.Hour)},
 		{KeyDid: "anonymous-empty-old", Did: &empty, CreatedAt: time.Now().Add(-25 * time.Hour)},
 		{KeyDid: "anonymous-new", CreatedAt: time.Now().Add(-time.Hour)},
-		{KeyDid: "did-old", Did: &did, CreatedAt: time.Now().Add(-25 * time.Hour)},
+		{KeyDid: "did-old", Did: &oldDid, CreatedAt: time.Now().Add(-25 * time.Hour)},
+		{KeyDid: "did-new", Did: &did, CreatedAt: time.Now().Add(-time.Hour)},
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -325,16 +328,21 @@ func TestReserveSigningKeyExpiresAnonymousReservations(t *testing.T) {
 	if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 200 {
 		t.Fatalf("reserve: %d %v", w.Code, err)
 	}
-	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-old", "anonymous-empty-old"}); n != 0 {
-		t.Fatalf("expired anonymous reservations kept: %d", n)
+	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-old", "anonymous-empty-old", "did-old"}); n != 0 {
+		t.Fatalf("expired reservations kept: %d", n)
 	}
-	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-new", "did-old"}); n != 2 {
-		t.Fatalf("unexpired or DID reservations removed: %d remain", n)
+	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-new", "did-new"}); n != 2 {
+		t.Fatalf("unexpired reservations removed: %d remain", n)
+	}
+	// Asking again for an expired DID's reservation gets a new key.
+	c, w = newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", `{"did":"`+oldDid+`"}`, nil)
+	if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 200 || strings.Contains(w.Body.String(), "did-old") {
+		t.Fatalf("reserve for expired DID: %d %v %s", w.Code, err, w.Body.String())
 	}
 }
 
-// At capacity, the oldest anonymous reservation makes room; reservations for
-// a DID are never evicted.
+// At capacity, the oldest anonymous reservation makes room; unexpired
+// reservations for a DID are never evicted.
 func TestReserveSigningKeyEvictsAnonymousAtCapacity(t *testing.T) {
 	s := newTestServer(t)
 	rows := make([]models.ReservedKey, maxReservedSigningKeys)

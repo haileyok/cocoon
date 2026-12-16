@@ -195,5 +195,5 @@ type ReservedKemKey struct {
 	KeyDid     string  `gorm:"primaryKey"`
 	Did        *string `gorm:"index"`
 	PrivateKey []byte
-	CreatedAt  time.Time
+	CreatedAt  time.Time `gorm:"index"`
 }

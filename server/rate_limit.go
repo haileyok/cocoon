@@ -83,3 +83,25 @@ func (l *loginLimiter) allow(e echo.Context, identifier string) bool {
 func rateLimitExceeded(e echo.Context) error {
 	return e.JSON(429, map[string]string{"error": "RateLimitExceeded", "message": "Rate Limit Exceeded"})
 }
+
+// rateLimit is a number of events allowed per window.
+type rateLimit struct {
+	window time.Duration
+	limit  int
+}
+
+// pairLimiter applies an hourly and a daily rateLimit to arbitrary keys,
+// counting each event in both windows, even once one refuses it.
+type pairLimiter struct {
+	windows [2]windowLimiter
+}
+
+func (l *pairLimiter) allow(limits [2]rateLimit, key string, now time.Time) bool {
+	ok := true
+	for i, lim := range limits {
+		if !l.windows[i].take(key, lim.window, lim.limit, now) {
+			ok = false
+		}
+	}
+	return ok
+}

@@ -151,6 +151,13 @@ type Server struct {
 	s3DeleteOnce   sync.Once
 	s3DeleteSlots  chan struct{}
 	s3Pending      s3PendingDeletes
+
+	// unauthLimits counts unauthenticated password reset requests and key
+	// reservations, per client IP and per mailbox; see unauth_limits.go.
+	unauthLimits pairLimiter
+	// resetMail sends password reset mail for requests made without a
+	// session, one at a time, from a bounded queue.
+	resetMail mailQueue
 }
 
 type Args struct {
