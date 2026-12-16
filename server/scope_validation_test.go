@@ -103,3 +103,19 @@ func TestParAcceptsLegacyScopes(t *testing.T) {
 		t.Fatalf("expected 201 for legacy scopes, got %d (%v)", code, body)
 	}
 }
+
+// As in the reference, an include: aud must name a service (a DID with a
+// fragment).
+func TestParRejectsIncludeAudWithoutFragment(t *testing.T) {
+	s := newTestServer(t)
+	attachOauthProvider(t, s)
+	s.scopeResolver = stubResolver{valid: map[string]bool{"site.standard.authFull": true}}
+
+	code, body := postPar(t, s, "atproto include:site.standard.authFull?aud=did:web:example.com")
+	if code != 400 || body["error"] != "invalid_scope" {
+		t.Fatalf("expected 400 invalid_scope, got %d (%v)", code, body)
+	}
+	if code, body := postPar(t, s, "atproto include:site.standard.authFull?aud=did:web:example.com%23svc"); code != 201 {
+		t.Fatalf("expected 201 for a service aud, got %d (%v)", code, body)
+	}
+}

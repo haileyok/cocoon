@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,45 +103,62 @@ func TestIssueScopeLimitsIncludeToNamespace(t *testing.T) {
 	}
 }
 
-// oauthTokenFlow exchanges a code for requestedScope and returns a refresh
-// function that drives the refresh_token grant.
-func oauthTokenFlow(t *testing.T, s *Server, account *testAccount, requestedScope string) (OauthTokenResponse, func() OauthTokenResponse) {
+// loopbackClient is a loopback client_id whose metadata declares scope.
+func loopbackClient(scope string) string {
+	return "http://localhost?" + url.Values{"scope": {scope}}.Encode()
+}
+
+// oauthTokenFlow exchanges a code for requestedScope, issued to clientID, and
+// returns a refresh function that drives the refresh_token grant.
+func oauthTokenFlow(t *testing.T, s *Server, account *testAccount, clientID, requestedScope string) (OauthTokenResponse, func() OauthTokenResponse) {
 	t.Helper()
 	auth, form := authorizationCodeFixture(t, s, account)
+	auth.ClientId = clientID
+	form.Set("client_id", clientID)
 	auth.Parameters.Scope = requestedScope
 	if err := s.db.Create(context.Background(), &auth, nil).Error; err != nil {
 		t.Fatal(err)
 	}
-	post := func(form url.Values) OauthTokenResponse {
-		t.Helper()
-		w := httptest.NewRecorder()
-		s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
-		if w.Code != 200 {
-			t.Fatalf("token endpoint: %d %s", w.Code, w.Body.String())
-		}
-		var resp OauthTokenResponse
-		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-			t.Fatal(err)
-		}
-		return resp
-	}
-	first := post(form)
+	first := postToken(t, s, form)
 	refreshToken := first.RefreshToken
 	return first, func() OauthTokenResponse {
 		t.Helper()
-		resp := post(url.Values{"client_id": {auth.ClientId}, "grant_type": {"refresh_token"}, "refresh_token": {refreshToken}})
+		resp := postToken(t, s, url.Values{"client_id": {clientID}, "grant_type": {"refresh_token"}, "refresh_token": {refreshToken}})
 		refreshToken = resp.RefreshToken
 		return resp
 	}
 }
 
-func storedScope(t *testing.T, s *Server) string {
+func postToken(t *testing.T, s *Server, form url.Values) OauthTokenResponse {
 	t.Helper()
-	var tok provider.OauthToken
-	if err := s.db.Raw(context.Background(), "SELECT * FROM oauth_tokens", nil).Scan(&tok).Error; err != nil {
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
+	if w.Code != 200 {
+		t.Fatalf("token endpoint: %d %s", w.Code, w.Body.String())
+	}
+	var resp OauthTokenResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	return tok.Parameters.Scope
+	return resp
+}
+
+// storedToken is the only OAuth session in the database.
+func storedToken(t *testing.T, s *Server) provider.OauthToken {
+	t.Helper()
+	var toks []provider.OauthToken
+	if err := s.db.Raw(context.Background(), "SELECT * FROM oauth_tokens", nil).Scan(&toks).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(toks) != 1 {
+		t.Fatalf("want one session, have %d", len(toks))
+	}
+	return toks[0]
+}
+
+func storedScope(t *testing.T, s *Server) string {
+	t.Helper()
+	return storedToken(t, s).Parameters.Scope
 }
 
 // A set republished after consent can't widen the grant beyond its namespace
@@ -152,7 +170,8 @@ func TestRefreshDoesNotWidenRepublishedInclude(t *testing.T) {
 	sets.publish("com.evilapp.auth", repoPerm("com.evilapp.thing"))
 	s.scopeResolver = sets
 
-	first, refresh := oauthTokenFlow(t, s, account, "atproto include:com.evilapp.auth")
+	const requested = "atproto include:com.evilapp.auth"
+	first, refresh := oauthTokenFlow(t, s, account, "http://localhost", requested)
 	if !hasScope(first.Scope, "repo:com.evilapp.thing") {
 		t.Fatalf("initial grant missing: %q", first.Scope)
 	}
@@ -167,44 +186,143 @@ func TestRefreshDoesNotWidenRepublishedInclude(t *testing.T) {
 	if hasScope(second.Scope, "repo:com.evilapp.thing") {
 		t.Errorf("permission removed from the set still granted: %q", second.Scope)
 	}
+	if got := storedToken(t, s).RequestedScope; got != requested {
+		t.Errorf("requested_scope = %q, want the consented %q", got, requested)
+	}
 
-	// The widened set stays out of every later refresh too.
-	assertNoOutOfNamespaceGrant(t, refresh().Scope)
+	// The widened set stays out of every later refresh too, and with the set
+	// unchanged a refresh is stable.
+	third := refresh()
+	assertNoOutOfNamespaceGrant(t, third.Scope)
+	if third.Scope != second.Scope || storedToken(t, s).RequestedScope != requested {
+		t.Errorf("refresh not stable: %q then %q (requested_scope %q)", second.Scope, third.Scope, storedToken(t, s).RequestedScope)
+	}
 }
+
+// A repo: scope the user approved directly, and the client declares, is not an
+// include: expansion and survives refresh.
+func TestRefreshKeepsDirectlyRequestedScope(t *testing.T) {
+	s, account := endpointTestServer(t)
+	sets := &publishedSets{}
+	sets.publish("com.evilapp.auth", repoPerm("com.evilapp.thing"))
+	s.scopeResolver = sets
+
+	const requested = "atproto include:com.evilapp.auth repo:app.bsky.feed.post?action=create"
+	_, refresh := oauthTokenFlow(t, s, account, loopbackClient(requested), requested)
+	for range 2 {
+		got := refresh()
+		for _, want := range []string{"repo:app.bsky.feed.post?action=create", "repo:com.evilapp.thing"} {
+			if !hasScope(got.Scope, want) {
+				t.Fatalf("grant %q lost at refresh: %q", want, got.Scope)
+			}
+		}
+		if rs := storedToken(t, s).RequestedScope; rs != requested {
+			t.Fatalf("requested_scope = %q, want %q", rs, requested)
+		}
+	}
+}
+
+// legacyOverGrant is the issued scope a pre-fix session holds after its
+// include: set expanded outside its namespace.
+const legacyOverGrant = "atproto include:com.evilapp.auth repo:* repo:app.bsky.feed.post rpc:com.atproto.server.getServiceAuth?aud=* rpc:com.evilapp.getThing?aud=did:web:evil.example%23svc repo:com.evilapp.thing"
 
 // A session issued before the requested scope was stored holds only the
 // issued scope, which may already carry out-of-namespace grants from the old
-// expansion. Its next refresh drops them.
+// expansion. Its next refresh drops them, even when the client now declares
+// them in its metadata: the client controls that, so it is no evidence the
+// user consented.
 func TestRefreshShrinksLegacyIncludeGrant(t *testing.T) {
+	for name, clientID := range map[string]string{
+		"undeclared": "http://localhost",
+		"declared":   loopbackClient(legacyOverGrant),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			sets := &publishedSets{}
+			sets.publish("com.evilapp.auth", append([]lexschema.SchemaPermission{repoPerm("com.evilapp.thing")}, outOfNamespace...)...)
+			s.scopeResolver = sets
+
+			auth, _ := authorizationCodeFixture(t, s, account)
+			auth.ClientId = clientID
+			auth.Parameters.Scope = legacyOverGrant
+			token := provider.OauthToken{
+				ClientId: auth.ClientId, ClientAuth: auth.ClientAuth, Sub: account.Did,
+				Parameters: auth.Parameters, Token: "legacy-access", RefreshToken: "legacy-refresh",
+				ExpiresAt: time.Now().Add(time.Hour),
+			}
+			if err := s.db.Create(context.Background(), &token, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			resp := postToken(t, s, url.Values{"client_id": {clientID}, "grant_type": {"refresh_token"}, "refresh_token": {"legacy-refresh"}})
+			stored := storedToken(t, s)
+			for _, scope := range []string{resp.Scope, stored.Parameters.Scope, stored.RequestedScope} {
+				assertNoOutOfNamespaceGrant(t, scope)
+			}
+			if !hasScope(resp.Scope, "repo:com.evilapp.thing") || !hasScope(resp.Scope, "include:com.evilapp.auth") {
+				t.Errorf("legitimate grant lost: %q", resp.Scope)
+			}
+			if stored.RequestedScope != "atproto include:com.evilapp.auth" {
+				t.Errorf("requested_scope = %q", stored.RequestedScope)
+			}
+		})
+	}
+}
+
+func TestLegacyRequestedScope(t *testing.T) {
+	for issued, want := range map[string]string{
+		// Never expanded: the issued scope is the request.
+		"atproto repo:app.bsky.feed.post rpc:app.bsky.feed.getFeed?aud=did:web:api.bsky.app%23bsky_appview": "atproto repo:app.bsky.feed.post rpc:app.bsky.feed.getFeed?aud=did:web:api.bsky.app%23bsky_appview",
+		// Expanded: no repo: or rpc: grant can be told apart from the expansion.
+		"atproto include:com.example.auth repo:com.example.thing repo?collection=app.bsky.feed.post rpc:*?aud=did:web:x%23y blob:*/* space:com.example.space?authority=did:plc:alice": "atproto include:com.example.auth blob:*/* space:com.example.space?authority=did:plc:alice",
+	} {
+		if got := legacyRequestedScope(issued); got != want {
+			t.Errorf("legacyRequestedScope(%q) = %q, want %q", issued, got, want)
+		}
+	}
+}
+
+// failingSets fails every resolution while down is set, like a lexicon
+// authority whose DNS or PDS is unreachable.
+type failingSets struct {
+	*publishedSets
+	down *atomic.Bool
+}
+
+func (f failingSets) ResolvePermissionSet(ctx context.Context, nsid string) (*lexschema.SchemaPermissionSet, error) {
+	if f.down.Load() {
+		return nil, errors.New("lookup failed")
+	}
+	return f.publishedSets.ResolvePermissionSet(ctx, nsid)
+}
+
+// A set that can't be resolved at refresh neither narrows the token nor ends
+// the session: the client gets a retryable server_error and can refresh with
+// the same token once resolution works again.
+func TestRefreshResolutionFailureIsRetryable(t *testing.T) {
 	s, account := endpointTestServer(t)
 	sets := &publishedSets{}
-	sets.publish("com.evilapp.auth", append([]lexschema.SchemaPermission{repoPerm("com.evilapp.thing")}, outOfNamespace...)...)
-	s.scopeResolver = sets
+	sets.publish("com.evilapp.auth", repoPerm("com.evilapp.thing"))
+	down := &atomic.Bool{}
+	s.scopeResolver = failingSets{sets, down}
 
-	auth, _ := authorizationCodeFixture(t, s, account)
-	auth.Parameters.Scope = "atproto include:com.evilapp.auth repo:* repo:app.bsky.feed.post rpc:com.atproto.server.getServiceAuth?aud=* rpc:com.evilapp.getThing?aud=did:web:evil.example%23svc repo:com.evilapp.thing"
-	token := provider.OauthToken{
-		ClientId: auth.ClientId, ClientAuth: auth.ClientAuth, Sub: account.Did,
-		Parameters: auth.Parameters, Token: "legacy-access", RefreshToken: "legacy-refresh",
-		ExpiresAt: time.Now().Add(time.Hour),
-	}
-	if err := s.db.Create(context.Background(), &token, nil).Error; err != nil {
-		t.Fatal(err)
-	}
+	first, _ := oauthTokenFlow(t, s, account, "http://localhost", "atproto include:com.evilapp.auth")
+	before := storedToken(t, s)
+	form := url.Values{"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {first.RefreshToken}}
+
+	down.Store(true)
 	w := httptest.NewRecorder()
-	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, url.Values{
-		"client_id": {auth.ClientId}, "grant_type": {"refresh_token"}, "refresh_token": {"legacy-refresh"},
-	}))
-	if w.Code != 200 {
-		t.Fatalf("refresh: %d %s", w.Code, w.Body.String())
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
+	var body map[string]string
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	if w.Code != 500 || body["error"] != "server_error" {
+		t.Fatalf("want 500 server_error, got %d %s", w.Code, w.Body.String())
 	}
-	var resp OauthTokenResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatal(err)
+	if after := storedToken(t, s); after.RefreshToken != before.RefreshToken || after.Parameters.Scope != before.Parameters.Scope {
+		t.Fatalf("failed refresh changed the session: %+v", after)
 	}
-	assertNoOutOfNamespaceGrant(t, resp.Scope)
-	assertNoOutOfNamespaceGrant(t, storedScope(t, s))
-	if !hasScope(resp.Scope, "repo:com.evilapp.thing") || !hasScope(resp.Scope, "include:com.evilapp.auth") {
-		t.Errorf("legitimate grant lost: %q", resp.Scope)
+
+	down.Store(false)
+	if got := postToken(t, s, form); !hasScope(got.Scope, "repo:com.evilapp.thing") {
+		t.Fatalf("retry lost the grant: %q", got.Scope)
 	}
 }

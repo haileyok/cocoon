@@ -30,7 +30,8 @@ func IncludedScopes(include *Scope, set *lexschema.SchemaPermissionSet) []string
 		return nil
 	}
 	// The reference's include: parser requires aud to be an absolute DID
-	// reference; an include it can't parse expands to nothing.
+	// reference; an include it can't parse expands to nothing. (Parse
+	// already rejects one; this guards a hand-built Scope.)
 	if include.Aud != "" && !isAtprotoDidRefAbsolute(include.Aud) {
 		return nil
 	}

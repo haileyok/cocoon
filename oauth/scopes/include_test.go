@@ -77,8 +77,10 @@ func TestIncludedScopes(t *testing.T) {
 			`[{"type":"permission","resource":"rpc","inheritAud":true,"aud":"did:web:example.com#foo","lxm":["com.example.calendar.listEvents"]}]`, nil},
 		{"rpc inheritAud and wildcard aud", cal + "?aud=did:web:example.com%23bar",
 			`[{"type":"permission","resource":"rpc","inheritAud":true,"aud":"*","lxm":["com.example.calendar.listEvents"]}]`, nil},
-		{"include aud not a DID reference", cal + "?aud=did:web:example.com",
-			`[{"type":"permission","resource":"rpc","inheritAud":true,"lxm":["com.example.calendar.listEvents"]}]`, nil},
+		{"repo sibling prefix", "include:com.evilapp.auth",
+			`[{"type":"permission","resource":"repo","collection":["com.evilappx.thing"]}]`, nil},
+		{"rpc sibling prefix", "include:com.evilapp.auth",
+			`[{"type":"permission","resource":"rpc","aud":"*","lxm":["com.evilappx.getThing"]}]`, nil},
 		{"other resources", cal,
 			`[{"type":"permission","resource":"account","attr":"email"},{"type":"permission","resource":"identity","attr":"*"},{"type":"permission","resource":"blob","accept":["*/*"]}]`, nil},
 	} {
@@ -93,5 +95,24 @@ func TestIncludedScopes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The reference's include: parser takes aud only as a DID with a fragment, so
+// PAR rejects any other.
+func TestParseIncludeAud(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"include:com.example.calendar.auth":                               true,
+		"include:com.example.calendar.auth?aud=did:web:example.com%23svc": true,
+		"include:com.example.calendar.auth?aud=did:web:example.com#svc":   true,
+		"include:com.example.calendar.auth?aud=did:web:example.com":       false,
+		"include:com.example.calendar.auth?aud=did:web:example.com%23":    false,
+		"include:com.example.calendar.auth?aud=":                          false,
+		"include:com.example.calendar.auth?aud=*":                         false,
+		"include:com.example.calendar.auth?aud=https://example.com%23svc": false,
+	} {
+		if _, err := Parse(raw); (err == nil) != ok {
+			t.Errorf("Parse(%q) error = %v, want ok=%v", raw, err, ok)
+		}
 	}
 }

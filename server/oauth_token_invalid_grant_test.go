@@ -510,7 +510,9 @@ func TestOauthRefreshRejectionRevokesSession(t *testing.T) {
 			case "cancellation", "account lookup failure", "signing failure":
 				wantStatus, wantError = 500, "server_error"
 			case "scope failure":
-				wantError = "invalid_scope"
+				// An unresolvable scope may be an outage: retryable, and
+				// the session is kept (see TestRefreshResolutionFailureIsRetryable).
+				wantStatus, wantCount, wantError = 500, 2, "server_error"
 			case "invalid proof":
 				wantCount, wantError = 2, "InvalidRequest"
 			case "invalid client":
