@@ -75,11 +75,18 @@ func (s *Server) handleListRecords(e echo.Context) error {
 		dir = ">"
 	}
 
+	// A repo this PDS doesn't host is InvalidRequest, as in the reference
+	// (repo/listRecords.ts), not an empty page: an empty page says the
+	// collection is empty, which nobody here can know.
 	did, err := s.resolveRepoIdent(ctx, req.Repo)
+	if err == nil {
+		_, err = s.getRepoActorByDid(ctx, did)
+	}
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return helpers.InputError(e, to.StringPtr("RepoNotFound"))
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Could not find repo: " + req.Repo})
 		}
+		logger.Error("error looking up repo", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 

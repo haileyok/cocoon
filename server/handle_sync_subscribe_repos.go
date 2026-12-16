@@ -272,11 +272,19 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	if cursorStr := e.QueryParam("cursor"); cursorStr != "" {
 		cursor, err := strconv.ParseInt(cursorStr, 10, 64)
 		if err != nil {
+			// The lexicon types cursor as an integer. The reference PDS's
+			// xrpc-server validates params after the upgrade and answers a
+			// bad one with an InvalidRequest error frame, then closes;
+			// silently going live instead would hand the consumer a stream
+			// that skips everything between its real position and now.
 			logger.Warn("invalid cursor parameter", "cursor", cursorStr, "error", err)
-		} else {
-			since = &cursor
-			logger.Info("subscribing with cursor", "cursor", cursor)
+			if err := writeErrorFrame(conn, "InvalidRequest", "cursor must be an integer"); err != nil {
+				logger.Error("error writing invalid cursor frame", "error", err)
+			}
+			return nil
 		}
+		since = &cursor
+		logger.Info("subscribing with cursor", "cursor", cursor)
 	}
 
 	// Report a cursor behind the retained window before playback silently skips

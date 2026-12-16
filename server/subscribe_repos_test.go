@@ -969,3 +969,36 @@ func TestCommitUpdateOpCarriesPrev(t *testing.T) {
 		t.Fatalf("relay-style verification of the update commit failed: %v", err)
 	}
 }
+
+// TestSubscribeReposRejectsNonIntegerCursor asserts a cursor that is not an
+// integer is refused with an InvalidRequest error frame and the stream
+// closed, as the reference's xrpc-server does for invalid params, rather
+// than silently served live from the tip.
+func TestSubscribeReposRejectsNonIntegerCursor(t *testing.T) {
+	s := newSubscribeTestServer(t)
+	seedEvents(t, s, 3)
+	url := startSubscribeReposServer(t, s)
+
+	for _, cursor := range []string{"abc", "1.5", "99999999999999999999"} {
+		hdr := http.Header{}
+		hdr.Set("User-Agent", "relay/cursor-test")
+		c, _, err := websocket.DefaultDialer.Dial(url+"?cursor="+cursor, hdr)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		f := readWSFrameEmitting(t, s, c)
+		if f.header.Op != events.EvtKindErrorFrame {
+			t.Fatalf("cursor=%s: frame {op:%d t:%q}, want an error frame", cursor, f.header.Op, f.header.MsgType)
+		}
+		if ef := f.decodeError(t); ef.Error != "InvalidRequest" {
+			t.Fatalf("cursor=%s: error %q, want InvalidRequest", cursor, ef.Error)
+		}
+		if err := c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := c.ReadMessage(); err == nil {
+			t.Fatalf("cursor=%s: stream stayed open after the error frame", cursor)
+		}
+		c.Close()
+	}
+}
