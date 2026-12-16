@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -996,8 +997,10 @@ func TestSubscribeReposRejectsNonIntegerCursor(t *testing.T) {
 		if err := c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := c.ReadMessage(); err == nil {
-			t.Fatalf("cursor=%s: stream stayed open after the error frame", cursor)
+		_, _, err = c.ReadMessage()
+		var ce *websocket.CloseError
+		if !errors.As(err, &ce) || ce.Code != websocket.ClosePolicyViolation || ce.Text != "InvalidRequest" {
+			t.Fatalf("cursor=%s: after the error frame got %v, want close 1008 InvalidRequest", cursor, err)
 		}
 		c.Close()
 	}
