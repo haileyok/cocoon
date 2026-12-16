@@ -342,7 +342,7 @@ func TestServiceAuthRefetchesKeyOnceAfterRotation(t *testing.T) {
 	}
 
 	// Once the interval has passed, one more refetch is allowed.
-	s.serviceAuthRefresh.last[did] = time.Now().Add(-serviceAuthRefreshInterval)
+	s.serviceAuthRefresh.age(serviceAuthRefreshInterval)
 	for range 5 {
 		_ = validate(other, "ES256")
 	}
@@ -385,5 +385,176 @@ func TestRefreshLimiterBounded(t *testing.T) {
 	}
 	if len(l.last) != 1 {
 		t.Fatalf("expired entries not pruned: %d left", len(l.last))
+	}
+}
+
+// age moves every entry d into the past, as if d had elapsed.
+func (l *refreshLimiter) age(d time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for k, t := range l.last {
+		l.last[k] = t.Add(-d)
+	}
+	for i := range l.queue {
+		l.queue[i].at = l.queue[i].at.Add(-d)
+	}
+}
+
+// When the limiter is full, take must not rescan every tracked issuer: an
+// attacker who keeps it full (10000 did:web hosts) would otherwise make each
+// call walk the whole map under the global mutex.
+func TestRefreshLimiterFullDoesNotRescan(t *testing.T) {
+	var l refreshLimiter
+	t0 := time.Now()
+	for i := range serviceAuthRefreshMax {
+		if !l.take(fmt.Sprintf("did:plc:a%d", i), t0) {
+			t.Fatalf("take %d refused below the cap", i)
+		}
+	}
+	before := l.examined
+	const calls = 1000
+	for i := range calls {
+		if l.take(fmt.Sprintf("did:plc:b%d", i), t0.Add(time.Second)) {
+			t.Fatal("take allowed past the cap")
+		}
+	}
+	if n := l.examined - before; n > calls {
+		t.Fatalf("%d refused calls examined %d entries, want at most one each", calls, n)
+	}
+
+	// Staggered expiry: entries taken a millisecond apart age out one at a
+	// time, and each call prunes only what has expired.
+	var s refreshLimiter
+	for i := range serviceAuthRefreshMax {
+		s.take(fmt.Sprintf("did:plc:a%d", i), t0.Add(time.Duration(i)*time.Millisecond))
+	}
+	before = s.examined
+	for i := range calls {
+		now := t0.Add(serviceAuthRefreshInterval + time.Duration(i)*time.Millisecond)
+		if !s.take(fmt.Sprintf("did:plc:b%d", i), now) {
+			t.Fatalf("staggered take %d refused after an entry expired", i)
+		}
+	}
+	if n := s.examined - before; n > 3*calls {
+		t.Fatalf("%d staggered calls examined %d entries, want O(calls)", calls, n)
+	}
+	if len(s.last) != serviceAuthRefreshMax || len(s.queue)-s.head != serviceAuthRefreshMax {
+		t.Fatalf("map %d, queue %d: want both %d", len(s.last), len(s.queue)-s.head, serviceAuthRefreshMax)
+	}
+}
+
+// The atproto DID spec: DIDs are case-sensitive, and implementations should
+// reject invalid casing. A did:web with uppercase letters names the same host
+// as its lowercase form, so accepting it would give one host any number of
+// issuer identities, identity cache entries and refetch allowances.
+func TestServiceAuthRejectsUppercaseIssuer(t *testing.T) {
+	k, err := atcrypto.GenerateP256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := &countingCache{BackingCache: identity.NewMemCache(10)}
+	tr := &countingTransport{}
+	s := &Server{config: &config{Did: testDid}, passport: identity.NewPassport(&http.Client{Transport: tr}, cache)}
+	const lower, upper = "did:web:issuer.example.com", "did:web:Issuer.Example.com"
+	for _, did := range []string{lower, upper} {
+		if err := cache.PutDoc(did, docFor(did, k.PublicKey())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.validateServiceAuth(t.Context(), signJWT(t, k, "ES256", hardeningClaims(lower), nil), hardeningLxm); err != nil {
+		t.Fatalf("control: lowercase issuer refused: %v", err)
+	}
+	before := cache.gets.Load() + tr.n.Load()
+	if _, err := s.validateServiceAuth(t.Context(), signJWT(t, k, "ES256", hardeningClaims(upper), nil), hardeningLxm); err == nil {
+		t.Error("uppercase did:web issuer accepted")
+	}
+	if _, err := s.validateServiceAuth(t.Context(), signJWT(t, k, "ES256", hardeningClaims("did:web:ATTACKER.example"), nil), hardeningLxm); err == nil {
+		t.Error("uppercase uncached did:web issuer accepted")
+	}
+	if n := cache.gets.Load() + tr.n.Load() - before; n != 0 {
+		t.Errorf("uppercase issuers looked up %d times", n)
+	}
+
+	for did, ok := range map[string]bool{
+		lower:                              true,
+		"did:plc:ewvi7nxzyoun6zhxrhs64oiz": true,
+		"did:web:localhost%3A2583":         true,
+		"did:key:zQ3shOK":                  true, // not resolvable, but not ours to case-check
+		upper:                              false,
+		"did:web:ISSUER.EXAMPLE.COM":       false,
+		"did:plc:EWVI7NXZYOUN6ZHXRHS64OIZ": false,
+		"did:web:localhost%3a2583X":        false,
+		"not a did":                        false,
+	} {
+		if err := validServiceAuthIssuer(did); (err == nil) != ok {
+			t.Errorf("validServiceAuthIssuer(%q) = %v, want ok=%v", did, err, ok)
+		}
+	}
+}
+
+func spaceServiceAuth(t *testing.T, s *Server, tok string) error {
+	t.Helper()
+	c, _ := newRequestContext(http.MethodPost, "/xrpc/"+hardeningLxm, "", map[string]string{"Authorization": "Bearer " + tok})
+	_, err := s.verifyServiceAuth(c, hardeningLxm)
+	return err
+}
+
+// The space notify endpoints' verifyServiceAuth follows the same order as
+// validateServiceAuth: the cached key, then one bounded refetch. It used to
+// refetch on every failed signature, and to give up without refetching when
+// the alg did not match the cached key, refusing an issuer that had rotated
+// to the other curve until the cache expired.
+func TestSpaceServiceAuthRefetch(t *testing.T) {
+	const did = "did:web:space-issuer.example.com"
+	oldKey, err := atcrypto.GenerateK256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey, err := atcrypto.GenerateP256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := atcrypto.GenerateP256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDoc(did, docFor(did, oldKey.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	tr := &docTransport{}
+	tr.doc.Store(docFor(did, newKey.PublicKey()))
+	s := &Server{config: &config{Did: testDid}, passport: identity.NewPassport(&http.Client{Transport: tr}, cache)}
+
+	if err := spaceServiceAuth(t, s, signJWT(t, newKey, "ES256", hardeningClaims(did), nil)); err != nil {
+		t.Fatalf("token signed with the key rotated to the other curve refused: %v", err)
+	}
+	if n := tr.n.Load(); n != 1 {
+		t.Fatalf("want 1 refetch, got %d", n)
+	}
+	for range 50 {
+		if err := spaceServiceAuth(t, s, signJWT(t, other, "ES256", hardeningClaims(did), nil)); err == nil {
+			t.Fatal("token signed with an unrelated key accepted")
+		}
+	}
+	if n := tr.n.Load(); n != 1 {
+		t.Fatalf("bad signatures caused %d refetches within the interval, want none", n-1)
+	}
+
+	// Cheap refusals: no lookup at all.
+	counting := &countingCache{BackingCache: identity.NewMemCache(10)}
+	ct := &countingTransport{}
+	s2 := &Server{config: &config{Did: testDid}, passport: identity.NewPassport(&http.Client{Transport: ct}, counting)}
+	for name, tok := range map[string]string{
+		"alg none":      signJWTWithHeader(t, other, map[string]any{"alg": "none"}, hardeningClaims(did)),
+		"alg HS256":     signJWTWithHeader(t, other, map[string]any{"alg": "HS256"}, hardeningClaims(did)),
+		"uppercase iss": signJWT(t, other, "ES256", hardeningClaims("did:web:Space-Issuer.example.com"), nil),
+	} {
+		if err := spaceServiceAuth(t, s2, tok); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		if n := counting.gets.Load() + ct.n.Load(); n != 0 {
+			t.Errorf("%s: issuer looked up %d times", name, n)
+		}
 	}
 }

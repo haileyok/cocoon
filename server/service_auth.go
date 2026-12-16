@@ -173,9 +173,22 @@ const (
 // serviceAuthRefreshInterval. The reference refetches on every failed
 // signature; without a bound, a flood of badly signed tokens naming one
 // issuer would each cost a live fetch instead of a cache hit.
+//
+// Entries are also kept in a queue in the order they were taken, so expired
+// ones are dropped from its front: each call does work in proportion to what
+// it prunes, not to how many issuers are tracked.
 type refreshLimiter struct {
-	mu   sync.Mutex
-	last map[string]time.Time
+	mu    sync.Mutex
+	last  map[string]time.Time
+	queue []refreshEntry
+	head  int
+	// examined counts queue entries looked at while pruning, for tests.
+	examined int
+}
+
+type refreshEntry struct {
+	did string
+	at  time.Time
 }
 
 // take reports whether did may be refetched now, and records it if so.
@@ -185,20 +198,33 @@ func (l *refreshLimiter) take(did string, now time.Time) bool {
 	if l.last == nil {
 		l.last = map[string]time.Time{}
 	}
-	if t, ok := l.last[did]; ok && now.Sub(t) < serviceAuthRefreshInterval {
+	// Entries are queued in the order taken, so the expired ones are at the
+	// front. A clock that steps back only leaves entries queued longer, which
+	// refuses more refetches, never fewer.
+	for l.head < len(l.queue) {
+		l.examined++
+		e := l.queue[l.head]
+		if now.Sub(e.at) < serviceAuthRefreshInterval {
+			break
+		}
+		if t, ok := l.last[e.did]; ok && t.Equal(e.at) {
+			delete(l.last, e.did)
+		}
+		l.queue[l.head] = refreshEntry{}
+		l.head++
+	}
+	if l.head > 0 && l.head*2 >= len(l.queue) {
+		l.queue = append(l.queue[:0], l.queue[l.head:]...)
+		l.head = 0
+	}
+	if _, ok := l.last[did]; ok {
 		return false
 	}
 	if len(l.last) >= serviceAuthRefreshMax {
-		for k, t := range l.last {
-			if now.Sub(t) >= serviceAuthRefreshInterval {
-				delete(l.last, k)
-			}
-		}
-		if len(l.last) >= serviceAuthRefreshMax {
-			return false
-		}
+		return false
 	}
 	l.last[did] = now
+	l.queue = append(l.queue, refreshEntry{did: did, at: now})
 	return true
 }
 
@@ -211,8 +237,8 @@ func validateServiceAuthClaims(claims jwt.MapClaims, expectedAud, expectedLxm st
 	if !ok {
 		return fmt.Errorf("poorly formatted jwt: missing iss")
 	}
-	if _, err := atmos.ParseDID(iss); err != nil {
-		return fmt.Errorf("jwt iss is not a valid did")
+	if err := validServiceAuthIssuer(iss); err != nil {
+		return err
 	}
 	// As in the reference PDS, exp is required and compared with now directly.
 	// MapClaims.Valid is not enough: it treats an exp of 0 as no exp at all.
@@ -228,6 +254,36 @@ func validateServiceAuthClaims(claims jwt.MapClaims, expectedAud, expectedLxm st
 	}
 	if aud, _ := claims["aud"].(string); aud != expectedAud {
 		return fmt.Errorf("bad jwt audience (\"aud\"). must match: %s", expectedAud)
+	}
+	return nil
+}
+
+// validServiceAuthIssuer checks that did is a DID and, for did:plc and
+// did:web, that it is lowercase. The atproto DID spec says DIDs are
+// case-sensitive and implementations should reject invalid casing, even
+// though these methods could safely be lowercased. Without this, each case
+// variant of one did:web host would be its own issuer here: its own
+// identity cache entry, so its own fetch of that host's document, and its
+// own refetch allowance in serviceAuthRefresh.
+func validServiceAuthIssuer(did string) error {
+	if _, err := atmos.ParseDID(did); err != nil {
+		return fmt.Errorf("jwt iss is not a valid did")
+	}
+	id, ok := strings.CutPrefix(did, "did:web:")
+	if !ok {
+		id, ok = strings.CutPrefix(did, "did:plc:")
+	}
+	if !ok {
+		return nil
+	}
+	for i := 0; i < len(id); i++ {
+		switch c := id[i]; {
+		case c == '%':
+			// A percent escape (did:web:localhost%3A1234) keeps its case.
+			i += 2
+		case 'A' <= c && c <= 'Z':
+			return fmt.Errorf("jwt iss must be lowercase: %s", did)
+		}
 	}
 	return nil
 }
