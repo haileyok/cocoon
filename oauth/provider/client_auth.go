@@ -73,7 +73,11 @@ func (p *Provider) AuthenticateClient(ctx context.Context, req AuthenticateClien
 		// RFC 7523 §3 item 7: remember each assertion's jti for as long as the
 		// assertion could be accepted, so a captured assertion cannot be
 		// replayed within its lifetime.
-		if !p.clientAuthReplay.Unique(clientAssertionReplayKey(client.Metadata.ClientID, clientAuth.Jti), clientAssertionReplayTTL(clientAuth.Exp, time.Now())) {
+		unique, err := p.clientAuthReplay.Unique(clientAssertionReplayKey(client.Metadata.ClientID, clientAuth.Jti), clientAssertionReplayTTL(clientAuth.Exp, time.Now()))
+		if err != nil {
+			return nil, nil, fmt.Errorf("client assertion refused: %w", err)
+		}
+		if !unique {
 			return nil, nil, errors.New("private_key_jwt jti reused")
 		}
 	}

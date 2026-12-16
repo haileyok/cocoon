@@ -22,7 +22,7 @@ import (
 
 type Manager struct {
 	nonce    *Nonce
-	jtiCache *jtiCache
+	jtiCache *ReplayCache
 	logger   *slog.Logger
 	hostname string
 }
@@ -46,7 +46,7 @@ func NewManager(args ManagerArgs) *Manager {
 	}
 
 	if args.JTICacheSize == 0 {
-		args.JTICacheSize = 100_000
+		args.JTICacheSize = constants.ReplayCacheMaxEntries
 	}
 
 	if args.NonceSecret == nil {
@@ -59,7 +59,7 @@ func NewManager(args ManagerArgs) *Manager {
 			Secret:           args.NonceSecret,
 			OnSecretCreated:  args.OnNonceSecretCreated,
 		}),
-		jtiCache: newJTICache(args.JTICacheSize),
+		jtiCache: NewReplayCache(args.JTICacheSize),
 		logger:   args.Logger,
 		hostname: args.Hostname,
 	}
@@ -183,7 +183,11 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 		return nil, errors.New(`invalid dpop proof jwt: "jti" is missing`)
 	}
 
-	if dm.jtiCache.add(jti) {
+	unique, err := dm.jtiCache.Unique(jti, constants.DpopReplayTTL)
+	if err != nil {
+		return nil, fmt.Errorf("dpop proof refused: %w", err)
+	}
+	if !unique {
 		return nil, errors.New("dpop proof replay detected")
 	}
 

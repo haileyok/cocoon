@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -141,8 +143,8 @@ func TestClientAssertionReplay(t *testing.T) {
 	if _, _, err := s.oauthProvider.AuthenticateClient(t.Context(), c.credentials(assertion), nil, opts); err != nil {
 		t.Fatalf("first use rejected: %v", err)
 	}
-	if _, _, err := s.oauthProvider.AuthenticateClient(t.Context(), c.credentials(assertion), nil, opts); err == nil {
-		t.Fatal("replayed client assertion accepted")
+	if _, _, err := s.oauthProvider.AuthenticateClient(t.Context(), c.credentials(assertion), nil, opts); err == nil || !strings.Contains(err.Error(), "jti reused") {
+		t.Fatalf("replayed client assertion: err = %v, want jti reused", err)
 	}
 	// A fresh assertion from the same client is still accepted.
 	if _, _, err := s.oauthProvider.AuthenticateClient(t.Context(), c.credentials(c.assertion(t, nil)), nil, opts); err != nil {
@@ -188,8 +190,14 @@ func TestClientAssertionReplayAtPar(t *testing.T) {
 	if rec := push(); rec.Code != 201 {
 		t.Fatalf("first push: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := push(); rec.Code != 400 {
-		t.Fatalf("replayed push: %d %s, want 400", rec.Code, rec.Body.String())
+	// Each push carries a fresh DPoP proof, so only the assertion repeats.
+	rec := push()
+	var body struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	if rec.Code != 400 || !strings.Contains(body.Error, "jti reused") {
+		t.Fatalf("replayed push: %d %s, want 400 for a reused jti", rec.Code, rec.Body.String())
 	}
 	if n := countAuthRequests(t, s); n != 1 {
 		t.Fatalf("expected one authorization request row, got %d", n)
@@ -210,6 +218,50 @@ func TestClientAssertionKeyNotDpopKey(t *testing.T) {
 	_, _, err = s.oauthProvider.AuthenticateClient(t.Context(), c.credentials(c.assertion(t, nil)), &dpop.Proof{JKT: "a-different-key-thumbprint"}, nil)
 	if err != nil {
 		t.Fatalf("DPoP proof with a separate key rejected: %v", err)
+	}
+}
+
+// TestRevokeChecksDpopKeyAgainstAssertionKey verifies that the revocation
+// endpoint keeps the DPoP proof (its htu is the request path, which CheckProof
+// resolves against the server's hostname, as PAR and token do) and so applies
+// the rule that a client must not sign DPoP with its assertion key.
+func TestRevokeChecksDpopKeyAgainstAssertionKey(t *testing.T) {
+	s := newTestServer(t)
+	var logs bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	attachOauthProvider(t, s)
+	c := newConfidentialClient(t)
+
+	revoke := func(dpopKey *ecdsa.PrivateKey) string {
+		logs.Reset()
+		form := url.Values{
+			"client_id": {c.id}, "token": {"unknown-token"},
+			"client_assertion_type": {constants.ClientAssertionTypeJwtBearer},
+			"client_assertion":      {c.assertion(t, nil)},
+		}
+		proof := newTestDpopProofWithKey(t, s, http.MethodPost, "https://"+testHostname+"/oauth/revoke", nil, dpopKey)
+		ctx, rec := newRequestContext(http.MethodPost, "/oauth/revoke", form.Encode(), map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"DPoP":         proof,
+		})
+		if err := s.handleOauthRevoke(ctx); err != nil {
+			ctx.Error(err)
+		}
+		if rec.Code != 200 {
+			t.Fatalf("revoke: %d %s", rec.Code, rec.Body.String())
+		}
+		return logs.String()
+	}
+
+	if out := revoke(c.key); !strings.Contains(out, "different key than the client assertion") {
+		t.Fatalf("DPoP proof signed with the assertion key was not refused at revoke; logs:\n%s", out)
+	}
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := revoke(other); strings.Contains(out, "dpop") || strings.Contains(out, "could not authenticate") {
+		t.Fatalf("valid revoke logged a problem:\n%s", out)
 	}
 }
 

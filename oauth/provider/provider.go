@@ -29,7 +29,7 @@ func NewProvider(args Args) *Provider {
 		DpopManager:   dpop.NewManager(args.DpopManagerArgs),
 		hostname:      args.Hostname,
 
-		clientAuthReplay: dpop.NewReplayCache(constants.JTICacheSize),
+		clientAuthReplay: dpop.NewReplayCache(constants.ReplayCacheMaxEntries),
 	}
 }
 

@@ -23,6 +23,12 @@ func TestClientAssertionReplayTTL(t *testing.T) {
 		{"no exp", nil, maxWindow, maxWindow + time.Second},
 		{"far exp", f(time.Hour), maxWindow, maxWindow + time.Second},
 		{"near exp", f(10 * time.Second), 10*time.Second + constants.ClientAssertionClockSkew, 10*time.Second + constants.ClientAssertionClockSkew + time.Second},
+		// Expired by less than the skew: still accepted, so still remembered
+		// until exp+skew.
+		{"exp inside skew window", f(-10 * time.Second), constants.ClientAssertionClockSkew - 10*time.Second, constants.ClientAssertionClockSkew - 9*time.Second},
+		// Expired beyond the skew: the assertion is rejected before the replay
+		// check; the TTL is non-positive and ReplayCache clamps it to a second.
+		{"exp in the past", f(-time.Hour), -time.Hour, time.Second},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := clientAssertionReplayTTL(tt.exp, now)
