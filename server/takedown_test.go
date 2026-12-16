@@ -221,10 +221,10 @@ func TestTakendownSessionCanLeave(t *testing.T) {
 	}
 
 	// Still hidden from everyone else, and the session reaches no one else's.
-	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did, "", nil); errorName(w) != "RepoTakedown" {
+	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did, "", nil); errorName(w) != "RepoTakendown" {
 		t.Fatalf("anonymous export: %d %s", w.Code, w.Body.String())
 	}
-	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+other.Did, "", auth); errorName(w) != "RepoTakedown" {
+	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+other.Did, "", auth); errorName(w) != "RepoTakendown" {
 		t.Fatalf("another taken-down repo: %d %s", w.Code, w.Body.String())
 	}
 

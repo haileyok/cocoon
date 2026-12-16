@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
@@ -758,20 +757,6 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	}
 
 	return results, nil
-}
-
-// getRecordProof returns the head commit and the blocks proving collection/
-// rkey under it: the commit, the MST nodes on the key's path and the record.
-func (rm *RepoMan) getRecordProof(ctx context.Context, urepo models.Repo, collection, rkey string) (cbor.CID, []carutil.Block, error) {
-	commitCid, err := cbor.ParseCIDBytes(urepo.Root)
-	if err != nil {
-		return cbor.CID{}, nil, err
-	}
-	proof, err := repocore.ProofBlocks(rm.s.getBlockstore(ctx, urepo.Did), commitCid, collection+"/"+rkey)
-	if err != nil {
-		return cbor.CID{}, nil, err
-	}
-	return commitCid, proof, nil
 }
 
 // Each record contributes at most one reference to a given blob.

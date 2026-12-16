@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -23,8 +24,15 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleDescribeRepo")
 
-	did := e.QueryParam("repo")
-	repo, err := s.getRepoActorByDid(ctx, did)
+	// repo is a handle or a DID, as in the reference's assertRepoAvailability.
+	did, err := s.repoParamDid(e, e.QueryParam("repo"))
+	var repo *models.RepoActor
+	if err == nil {
+		repo, err = s.getRepoActorByDid(ctx, did)
+	}
+	if errors.Is(err, errInvalidRepoIdent) {
+		return helpers.InputError(e, nil)
+	}
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return helpers.InputError(e, to.StringPtr("RepoNotFound"))

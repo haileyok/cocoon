@@ -1,14 +1,15 @@
 package server
 
 import (
+	"errors"
 	"strconv"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
-	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 type ComAtprotoRepoListRecordsRequest struct {
@@ -74,13 +75,22 @@ func (s *Server) handleListRecords(e echo.Context) error {
 		dir = ">"
 	}
 
-	did := req.Repo
-	if _, err := atmos.ParseDID(did); err != nil {
-		actor, err := s.getActorByHandle(ctx, req.Repo)
-		if err != nil {
-			return helpers.InputError(e, to.StringPtr("RepoNotFound"))
+	// A repo this PDS doesn't host is InvalidRequest, as in the reference
+	// (repo/listRecords.ts), not an empty page: an empty page says the
+	// collection is empty, which nobody here can know.
+	did, err := s.repoParamDid(e, req.Repo)
+	if err == nil {
+		_, err = s.getRepoActorByDid(ctx, did)
+	}
+	if errors.Is(err, errInvalidRepoIdent) {
+		return helpers.InputError(e, nil)
+	}
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Could not find repo: " + req.Repo})
 		}
-		did = actor.Did
+		logger.Error("error looking up repo", "error", err)
+		return helpers.ServerError(e, nil)
 	}
 
 	params := []any{did, req.Collection}

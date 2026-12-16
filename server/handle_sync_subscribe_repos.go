@@ -208,6 +208,10 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	// Send a close frame first: a bare TCP close is indistinguishable from a
 	// crash on the peer's side — the relay logs it as "close 1006 (abnormal
 	// closure)" — which turns a routine teardown into an apparent outage.
+	// The close frame says why the stream ended: going away by default, or
+	// a policy violation naming the error after an error frame, as the
+	// reference's xrpc-server closes (CloseCode.Policy, the error name).
+	closeCode, closeReason := websocket.CloseGoingAway, ""
 	defer func() {
 		deadline := time.Now().Add(wsWriteTimeout)
 		streams.mu.Lock()
@@ -216,7 +220,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		}
 		streams.mu.Unlock()
 		if err := conn.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseGoingAway, ""),
+			websocket.FormatCloseMessage(closeCode, closeReason),
 			deadline); err != nil && !errors.Is(err, websocket.ErrCloseSent) {
 			logger.Warn("error sending websocket close frame", "error", err)
 		}
@@ -272,11 +276,20 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	if cursorStr := e.QueryParam("cursor"); cursorStr != "" {
 		cursor, err := strconv.ParseInt(cursorStr, 10, 64)
 		if err != nil {
+			// The lexicon types cursor as an integer. The reference PDS's
+			// xrpc-server validates params after the upgrade and answers a
+			// bad one with an InvalidRequest error frame, then closes;
+			// silently going live instead would hand the consumer a stream
+			// that skips everything between its real position and now.
 			logger.Warn("invalid cursor parameter", "cursor", cursorStr, "error", err)
-		} else {
-			since = &cursor
-			logger.Info("subscribing with cursor", "cursor", cursor)
+			if err := writeErrorFrame(conn, "InvalidRequest", "cursor must be an integer"); err != nil {
+				logger.Error("error writing invalid cursor frame", "error", err)
+			}
+			closeCode, closeReason = websocket.ClosePolicyViolation, "InvalidRequest"
+			return nil
 		}
+		since = &cursor
+		logger.Info("subscribing with cursor", "cursor", cursor)
 	}
 
 	// Report a cursor behind the retained window before playback silently skips

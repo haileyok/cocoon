@@ -31,16 +31,20 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 		syncRead := strings.HasPrefix(e.Request().URL.Path, "/xrpc/com.atproto.sync.")
 		did := e.QueryParam("did")
 		if !syncRead {
-			did = e.QueryParam("repo")
-			if did != "" && !strings.HasPrefix(did, "did:") {
-				actor, err := s.getActorByHandle(ctx, did)
-				if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Resolve a handle exactly as the handlers do, so whatever
+			// account a handler serves is the one checked here.
+			if repo := e.QueryParam("repo"); repo != "" {
+				resolved, err := s.resolveRepoIdent(ctx, repo)
+				e.Set(resolvedRepoKey, resolvedRepo{ident: repo, did: resolved, err: err})
+				if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, errInvalidRepoIdent) {
 					return next(e)
 				}
 				if err != nil {
 					return helpers.ServerError(e, nil)
 				}
-				did = actor.Did
+				did = resolved
+			} else {
+				did = ""
 			}
 		}
 		if did == "" {
@@ -71,7 +75,7 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 			if s.isAdminBasicAuth(e) {
 				return allow(e)
 			}
-			deny = func() error { return helpers.InputError(e, to.StringPtr("RepoTakedown")) }
+			deny = func() error { return helpers.InputError(e, to.StringPtr("RepoTakendown")) }
 		}
 		if !syncRead || e.Request().Header.Get("Authorization") == "" {
 			return deny()

@@ -1,9 +1,12 @@
 package server
 
 import (
+	"errors"
+
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/lexsyntax"
@@ -23,7 +26,16 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	rkey := e.QueryParam("rkey")
 	cidstr := e.QueryParam("cid")
 
-	params := []any{repo, collection, rkey}
+	// repo may be a handle. One no account here holds finds no record.
+	did, err := s.repoParamDid(e, repo)
+	if errors.Is(err, errInvalidRepoIdent) {
+		return helpers.InputError(e, nil)
+	}
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return helpers.ServerError(e, nil)
+	}
+
+	params := []any{did, collection, rkey}
 	cidquery := ""
 
 	if cidstr != "" {

@@ -16,9 +16,10 @@ var (
 )
 
 type Repo struct {
-	Did                            string `gorm:"primaryKey"`
-	CreatedAt                      time.Time
-	Email                          string `gorm:"uniqueIndex"`
+	// (created_at, did) is listRepos's keyset; the index serves its pages.
+	Did                            string    `gorm:"primaryKey;index:idx_repos_created_at_did,priority:2"`
+	CreatedAt                      time.Time `gorm:"index:idx_repos_created_at_did,priority:1"`
+	Email                          string    `gorm:"uniqueIndex"`
 	EmailConfirmedAt               *time.Time
 	EmailVerificationCode          *string
 	EmailVerificationCodeExpiresAt *time.Time

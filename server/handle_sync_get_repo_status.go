@@ -34,10 +34,17 @@ func (s *Server) handleSyncGetRepoStatus(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
+	// As in the reference (sync/getRepoStatus.ts), rev is reported only for
+	// an active repo: an inactive one serves no repo to be at a rev of.
+	var rev *string
+	if urepo.Active() {
+		rev = &urepo.Rev
+	}
+
 	return e.JSON(200, ComAtprotoSyncGetRepoStatusResponse{
 		Did:    urepo.Repo.Did,
 		Active: urepo.Active(),
 		Status: urepo.Status(),
-		Rev:    &urepo.Rev,
+		Rev:    rev,
 	})
 }

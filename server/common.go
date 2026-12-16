@@ -7,12 +7,18 @@ import (
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	"github.com/mattn/go-sqlite3"
 	"gorm.io/gorm"
 )
 
 func (s *Server) getActorByHandle(ctx context.Context, handle string) (*models.Actor, error) {
+	// First drops a zero-valued condition, so an empty handle would match
+	// whichever actor comes first.
+	if handle == "" {
+		return nil, gorm.ErrRecordNotFound
+	}
 	var actor models.Actor
 	if err := s.db.First(ctx, &actor, models.Actor{Handle: handle}).Error; err != nil {
 		return nil, err
@@ -40,6 +46,55 @@ func (s *Server) getAvailableActorByHandle(ctx context.Context, handle string) (
 		return nil, gorm.ErrRecordNotFound
 	}
 	return actor, nil
+}
+
+// errInvalidRepoIdent is resolveRepoIdent's error for a `repo` parameter
+// that is neither a DID nor a syntactically valid handle.
+var errInvalidRepoIdent = errors.New("repo is not a valid at-identifier")
+
+// resolveRepoIdent maps a `repo` parameter (an at-identifier: a DID or a
+// handle) to the DID it names here. A DID is returned unchanged, whether or
+// not this PDS hosts it; a handle is matched case-insensitively, as the
+// reference PDS's getAccount does, and is gorm.ErrRecordNotFound if no local
+// account holds it (or it is empty). A handle that isn't valid handle syntax
+// is errInvalidRepoIdent: it is checked before lowercasing, because Unicode
+// lowercasing folds some non-ASCII letters (the Kelvin sign, U+212A, to
+// "k") onto ASCII and would match another account's handle.
+func (s *Server) resolveRepoIdent(ctx context.Context, ident string) (string, error) {
+	if strings.HasPrefix(ident, "did:") {
+		return ident, nil
+	}
+	if ident != "" {
+		if _, err := atmos.ParseHandle(ident); err != nil {
+			return "", errInvalidRepoIdent
+		}
+	}
+	actor, err := s.getActorByHandle(ctx, strings.ToLower(ident))
+	if err != nil {
+		return "", err
+	}
+	return actor.Did, nil
+}
+
+// resolvedRepoKey is the echo context key under which the read middleware
+// records how it resolved the request's repo parameter.
+const resolvedRepoKey = "resolvedRepo"
+
+type resolvedRepo struct {
+	ident, did string
+	err        error
+}
+
+// repoParamDid resolves a handler's repo parameter. Behind the read
+// middleware it reuses the middleware's resolution of that same parameter,
+// so the handler serves exactly the account the middleware checked (a
+// handle moved to another account between two lookups can't slip past the
+// inactive-repo check) and the handle isn't looked up twice.
+func (s *Server) repoParamDid(e echo.Context, ident string) (string, error) {
+	if r, ok := e.Get(resolvedRepoKey).(resolvedRepo); ok && r.ident == ident {
+		return r.did, r.err
+	}
+	return s.resolveRepoIdent(e.Request().Context(), ident)
 }
 
 // accountExists reports whether the DID has a repo or an actor row here.

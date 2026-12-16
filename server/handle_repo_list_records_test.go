@@ -63,3 +63,21 @@ func TestListRecordsOrdersByRkey(t *testing.T) {
 		}
 	}
 }
+
+// TestListRecordsUnknownRepo checks that a repo this PDS doesn't host, named
+// by DID or by handle, is InvalidRequest (the reference's "Could not find
+// repo"), not an empty page.
+func TestListRecordsUnknownRepo(t *testing.T) {
+	s, a := endpointTestServer(t)
+	for _, repo := range []string{"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "nobody.pds.test"} {
+		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.listRecords?repo="+repo+"&collection=app.bsky.feed.post", "", nil)
+		if w.Code != 400 || errorName(w) != "InvalidRequest" || !strings.Contains(w.Body.String(), "Could not find repo: "+repo) {
+			t.Fatalf("repo=%s: %d %s", repo, w.Code, w.Body.String())
+		}
+	}
+	// A hosted repo with nothing in the collection is still an empty page.
+	w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.listRecords?repo="+a.Did+"&collection=app.bsky.feed.post", "", nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"records":[]`) {
+		t.Fatalf("hosted empty repo: %d %s", w.Code, w.Body.String())
+	}
+}

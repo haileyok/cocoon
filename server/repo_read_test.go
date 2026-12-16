@@ -88,6 +88,19 @@ func TestGetBlobRequiresPublicReferenceAndMetadata(t *testing.T) {
 				}
 			} else if w.Code != 200 || w.Body.String() != payload {
 				t.Fatalf("blob bytes: %d %s", w.Code, w.Body.String())
+			} else {
+				// The reference getBlob's security headers keep a blob
+				// from being sniffed, rendered or run on this origin.
+				for k, v := range map[string]string{
+					"X-Content-Type-Options":  "nosniff",
+					"Content-Security-Policy": "default-src 'none'; sandbox",
+					"Content-Disposition":     `attachment; filename="` + c.String() + `"`,
+					"Content-Type":            "application/octet-stream",
+				} {
+					if got := w.Header().Get(k); got != v {
+						t.Fatalf("%s = %q, want %q", k, got, v)
+					}
+				}
 			}
 
 			// Leave the public reference and stored payload intact.
@@ -139,6 +152,13 @@ func TestInactiveRepoReads(t *testing.T) {
 			"repo.listRecords?repo=" + account.Handle + "&collection=app.bsky.feed.post",
 			"repo.listRecords?repo=" + account.Handle + "&collection=app.bsky.feed.post&did=" + other.Did,
 			"repo.describeRepo?repo=" + account.Did,
+			// repo is an at-identifier: a handle, in any case, names the
+			// same account, for the inactive check as for the read.
+			"repo.getRecord?repo=" + account.Handle + "&collection=app.bsky.feed.post&rkey=one",
+			"repo.getRecord?repo=" + strings.ToUpper(account.Handle) + "&collection=app.bsky.feed.post&rkey=one",
+			"repo.listRecords?repo=" + strings.ToUpper(account.Handle) + "&collection=app.bsky.feed.post",
+			"repo.describeRepo?repo=" + account.Handle,
+			"repo.describeRepo?repo=" + strings.ToUpper(account.Handle),
 		} {
 			for _, auth := range []string{"anonymous", "owner", "other", "refresh", "invalid", "admin"} {
 				t.Run(endpoint+"/"+auth+map[bool]string{true: "/inactive", false: "/active"}[inactive], func(t *testing.T) {
