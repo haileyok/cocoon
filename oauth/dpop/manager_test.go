@@ -124,8 +124,13 @@ func newTestProofSigner(t *testing.T) *testProofSigner {
 
 func (s *testProofSigner) header(t *testing.T, dm *Manager, iat time.Time) http.Header {
 	t.Helper()
+	return s.headerFor(t, dm, iat, "https://pds.example.com/oauth/par")
+}
+
+func (s *testProofSigner) headerFor(t *testing.T, dm *Manager, iat time.Time, htu string) http.Header {
+	t.Helper()
 	tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
-		"jti": uuid.NewString(), "htm": http.MethodPost, "htu": "https://pds.example.com/oauth/par",
+		"jti": uuid.NewString(), "htm": http.MethodPost, "htu": htu,
 		"iat": iat.Unix(), "nonce": dm.NextNonce(),
 	})
 	tok.Header["typ"] = "dpop+jwt"
@@ -236,5 +241,33 @@ func TestProofCachesAreSeparate(t *testing.T) {
 	}
 	if err := dm.ConsumeResourceProof(proofs[3], "did:plc:a"); err != nil {
 		t.Fatalf("a full PAR pool blocked resource requests: %v", err)
+	}
+}
+
+// The htu must name the request's path, not just its origin: a proof made
+// for one endpoint is refused at another. Equivalent spellings of the same
+// URL are accepted.
+func TestCheckProofHtuPath(t *testing.T) {
+	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	s := newTestProofSigner(t)
+	for _, tt := range []struct {
+		htu, reqURL string
+		ok          bool
+	}{
+		{"https://pds.example.com/oauth/par", "/oauth/par", true},
+		{"https://PDS.example.com:443/oauth/par", "/oauth/par", true},
+		{"https://pds.example.com/oauth/par", "/oauth/par?x=1", true},
+		{"https://pds.example.com/oauth/token", "/oauth/par", false},
+		{"https://pds.example.com/", "/oauth/par", false},
+		{"https://pds.example.com/xrpc/com.atproto.server.getSession", "/xrpc/com.atproto.repo.createRecord", false},
+		{"https://other.example.com/oauth/par", "/oauth/par", false},
+	} {
+		_, err := dm.CheckProof(http.MethodPost, tt.reqURL, s.headerFor(t, dm, time.Now(), tt.htu), nil)
+		if tt.ok && err != nil {
+			t.Errorf("htu %s at %s: %v", tt.htu, tt.reqURL, err)
+		}
+		if !tt.ok && (err == nil || !strings.Contains(err.Error(), "htu")) {
+			t.Errorf("htu %s at %s: err = %v, want htu mismatch", tt.htu, tt.reqURL, err)
+		}
 	}
 }

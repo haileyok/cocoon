@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/labstack/echo/v4"
@@ -151,6 +152,20 @@ func OauthParseHtu(htu string) (string, error) {
 	return OauthNormalizeHtu(u), nil
 }
 
+// OauthNormalizeHtu reduces a DPoP htu, or the request URL it is checked
+// against, to origin plus path, as the reference does (origin + pathname):
+// lower-case scheme and host, no default port, the escaped path ("/" when
+// empty), and no query or fragment. Comparing u.RawPath instead, which is
+// empty for ordinary paths, left the path unchecked.
 func OauthNormalizeHtu(u *url.URL) string {
-	return u.Scheme + "://" + u.Host + u.RawPath
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Host)
+	if (scheme == "https" && strings.HasSuffix(host, ":443")) || (scheme == "http" && strings.HasSuffix(host, ":80")) {
+		host = host[:strings.LastIndex(host, ":")]
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	return scheme + "://" + host + path
 }
