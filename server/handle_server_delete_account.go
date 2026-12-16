@@ -171,6 +171,11 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
+	if err := s.deleteAccountState(tx, req.Did); err != nil {
+		logger.Error("error deleting account state", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+
 	if err := tx.Exec("DELETE FROM actors WHERE did = ?", req.Did).Error; err != nil {
 		logger.Error("error deleting actor", "error", err)
 		return helpers.ServerError(e, nil)
