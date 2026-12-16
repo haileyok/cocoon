@@ -31,6 +31,11 @@ import (
 func (s *Server) legacyValidateServiceAuth(ctx context.Context, rawToken string, nsid string) (string, error) {
 	token := strings.TrimSpace(rawToken)
 	parsedToken, err := jwt.ParseWithClaims(token, jwt.MapClaims{}, func(token *jwt.Token) (interface{}, error) {
+		// The registered ES256K method now refuses non-secp256k1 keys; the
+		// legacy verifier took ES256K for either curve, so model it here.
+		if token.Method.Alg() == "ES256K" {
+			token.Method = legacyAnyCurveES256K{}
+		}
 		iss, ok := token.Claims.(jwt.MapClaims)["iss"].(string)
 		if !ok {
 			return nil, fmt.Errorf("missing iss")
@@ -69,6 +74,28 @@ func (s *Server) legacyValidateServiceAuth(ctx context.Context, rawToken string,
 		return "", err
 	}
 	return claims["iss"].(string), nil
+}
+
+// legacyAnyCurveES256K is the ES256K verifier as it was before it was limited
+// to secp256k1 keys: it verified with whatever atcrypto key it was given.
+type legacyAnyCurveES256K struct{}
+
+func (legacyAnyCurveES256K) Alg() string { return "ES256K" }
+
+func (legacyAnyCurveES256K) Verify(signingString, signature string, key interface{}) error {
+	sig, err := jwt.DecodeSegment(signature)
+	if err != nil {
+		return err
+	}
+	pub, ok := key.(atcrypto.PublicKey)
+	if !ok {
+		return fmt.Errorf("unsupported service-auth key type %T", key)
+	}
+	return pub.HashAndVerifyLenient([]byte(signingString), sig)
+}
+
+func (legacyAnyCurveES256K) Sign(string, interface{}) (string, error) {
+	return "", fmt.Errorf("unimplemented")
 }
 
 type signer interface {

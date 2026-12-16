@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/identity"
@@ -25,11 +26,14 @@ func (m *ES256KSigningMethod) Verify(signingString string, signature string, key
 	if err != nil {
 		return err
 	}
-	// Lenient: service-auth JWTs may carry high-S signatures.
-	pub, ok := key.(atcrypto.PublicKey)
+	// ES256K is secp256k1 only. Accepting any atcrypto key here would let a
+	// jwt.Parse caller verify a P-256 signature under an "ES256K" header,
+	// which is the alg confusion validateServiceAuth pins against.
+	pub, ok := key.(*atcrypto.K256PublicKey)
 	if !ok {
-		return fmt.Errorf("unsupported service-auth key type %T", key)
+		return fmt.Errorf("unsupported service-auth key type %T: ES256K needs a secp256k1 public key", key)
 	}
+	// Lenient: service-auth JWTs may carry high-S signatures.
 	return pub.HashAndVerifyLenient([]byte(signingString), signatureBytes)
 }
 
@@ -48,6 +52,11 @@ func init() {
 // issuer's #atproto signing key. As in the reference PDS, the header alg must
 // be the one for that key's curve (ES256 for P-256, ES256K for secp256k1), so
 // either curve is accepted but neither can stand in for the other.
+//
+// Everything that can be checked from the token alone is checked before the
+// issuer's DID document is resolved, so an unauthenticated caller cannot make
+// this PDS fetch arbitrary did:web or did:plc documents with a token that would
+// be refused anyway (expired, wrong aud or lxm, bad iss).
 func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid string) (string, error) {
 	token := strings.TrimSpace(rawToken)
 
@@ -55,26 +64,40 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 	if err != nil {
 		return "", fmt.Errorf("invalid token: %s", err)
 	}
+	if err := validateServiceAuthTyp(parsedToken.Header); err != nil {
+		return "", err
+	}
 	claims := parsedToken.Claims.(jwt.MapClaims)
-	if err := s.verifyServiceAuthSignature(ctx, parsedToken, parts); err != nil {
-		return "", fmt.Errorf("invalid token: %s", err)
-	}
-	// exp, iat and nbf, as jwt.Parse would check them.
-	if err := claims.Valid(); err != nil {
-		return "", fmt.Errorf("invalid token: %s", err)
-	}
 	if err := validateServiceAuthClaims(claims, s.config.Did, nsid); err != nil {
 		return "", err
 	}
-	return claims["iss"].(string), nil
+	// iat and nbf, as jwt.Parse would check them (exp is checked above).
+	if err := claims.Valid(); err != nil {
+		return "", fmt.Errorf("invalid token: %s", err)
+	}
+	iss := claims["iss"].(string)
+	if err := s.verifyServiceAuthSignature(ctx, iss, parsedToken, parts); err != nil {
+		return "", fmt.Errorf("invalid token: %s", err)
+	}
+	return iss, nil
 }
 
-func (s *Server) verifyServiceAuthSignature(ctx context.Context, token *jwt.Token, parts []string) error {
-	// Checked again with the other claims; here it must not panic.
-	iss, ok := token.Claims.(jwt.MapClaims)["iss"].(string)
-	if !ok {
-		return fmt.Errorf("missing iss")
+// validateServiceAuthTyp refuses the JWT types the reference PDS refuses for
+// service auth: OAuth access tokens, its refresh tokens and DPoP proofs. Space
+// tokens are refused too, as the legacy session middleware refuses them.
+func validateServiceAuthTyp(header map[string]any) error {
+	typ, _ := header["typ"].(string)
+	switch {
+	case typ == "at+jwt", typ == "refresh+jwt", typ == "dpop+jwt", space.IsTokenTyp(typ):
+		return fmt.Errorf("invalid jwt type %q", typ)
 	}
+	return nil
+}
+
+// verifyServiceAuthSignature resolves iss, which validateServiceAuthClaims has
+// already checked is a DID, and verifies the token's signature with its
+// #atproto key.
+func (s *Server) verifyServiceAuthSignature(ctx context.Context, iss string, token *jwt.Token, parts []string) error {
 	did := atmos.DID(iss)
 	didDoc, err := s.passport.FetchDoc(ctx, did.String())
 	if err != nil {
@@ -99,19 +122,26 @@ func (s *Server) verifyServiceAuthSignature(ctx context.Context, token *jwt.Toke
 	return pub.HashAndVerifyLenient([]byte(parts[0]+"."+parts[1]), sig)
 }
 
-// validateServiceAuthClaims enforces that a service-auth JWT expires, is
-// addressed to this PDS (aud) and is scoped to the expected lexicon method
-// (lxm). Without the
-// aud check a token a user minted for another service could be replayed here.
+// validateServiceAuthClaims enforces that a service-auth JWT has a DID issuer,
+// has not expired, is addressed to this PDS (aud) and is scoped to the
+// expected lexicon method (lxm). Without the aud check a token a user minted
+// for another service could be replayed here.
 func validateServiceAuthClaims(claims jwt.MapClaims, expectedAud, expectedLxm string) error {
-	// As in the reference PDS, a service token must carry iss and exp: one
-	// without exp would never expire. MapClaims.Valid has already refused an exp
-	// in the past.
-	if _, ok := claims["iss"].(string); !ok {
+	iss, ok := claims["iss"].(string)
+	if !ok {
 		return fmt.Errorf("poorly formatted jwt: missing iss")
 	}
-	if _, ok := claims["exp"].(float64); !ok {
+	if _, err := atmos.ParseDID(iss); err != nil {
+		return fmt.Errorf("jwt iss is not a valid did")
+	}
+	// As in the reference PDS, exp is required and compared with now directly.
+	// MapClaims.Valid is not enough: it treats an exp of 0 as no exp at all.
+	exp, ok := claims["exp"].(float64)
+	if !ok || exp <= 0 {
 		return fmt.Errorf("poorly formatted jwt: missing exp")
+	}
+	if float64(time.Now().UnixMilli())/1000 > exp {
+		return fmt.Errorf("jwt expired")
 	}
 	if lxm, _ := claims["lxm"].(string); lxm != expectedLxm {
 		return fmt.Errorf("bad jwt lexicon method (\"lxm\"). must match: %s", expectedLxm)
