@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
@@ -31,16 +30,22 @@ func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
 // bytes included) for the rest of the retention window. The reference
 // deletes every repo_seq row for the DID except the deletion event
 // (sequencer.sequenceAccountDeletion). Here the deletion event is sequenced
-// after this transaction commits, under the repo write lock, so deleting all
-// of the DID's rows now leaves exactly that event.
+// after this transaction commits, under the repo write lock, so it is not
+// yet among the rows deleted.
+//
+// The newest row in the table always survives, even if it is this
+// account's: the persister resumes from MAX(seq) on startup (or from the
+// clock if the table is empty), so if the process died, or persisting
+// failed, before the deletion event was written, removing it would reuse
+// seqs relays have already seen.
 func deleteAccountEvents(tx *gorm.DB, did string) error {
-	return execAll(tx, did, "DELETE FROM event_records WHERE did = ?")
+	return execAll(tx, did, "DELETE FROM event_records WHERE did = ? AND seq < (SELECT MAX(seq) FROM event_records)")
 }
 
 // deleteAccountGrants removes the account's OAuth state. Grants are checked
-// against the account's session_version, which starts again at 0 if the same
-// DID is recreated (migrating back), so rows left behind would become valid
-// again.
+// against the account's session_version; a recreated DID gets a fresh one
+// (initialSessionVersion), but nothing issued to the deleted account should
+// outlive it either way.
 func deleteAccountGrants(tx *gorm.DB, did string) error {
 	return execAll(tx, did,
 		"DELETE FROM oauth_used_refresh_tokens WHERE oauth_token_id IN (SELECT id FROM oauth_tokens WHERE sub = ?)",
@@ -72,6 +77,9 @@ func deleteAccountSpaces(tx *gorm.DB, did string) error {
 		&models.SpaceRecord{}, &models.SpaceRecordBlob{}, &models.SpaceRepo{},
 		&models.SpaceRecordOplog{}, &models.SpaceWriter{},
 		&models.SpaceNotifyRegistration{}, &models.SpacesMigration{},
+		// Keys reserved for migrating in, kept with the space tables; the
+		// handler deletes reserved_keys likewise.
+		&models.ReservedKemKey{},
 	} {
 		if err := tx.Where("did = ?", did).Delete(model).Error; err != nil {
 			return fmt.Errorf("delete %T: %w", model, err)
@@ -84,12 +92,11 @@ func deleteAccountSpaces(tx *gorm.DB, did string) error {
 	if err := tx.Where("repo = ?", did).Delete(&models.SpaceNotificationRetry{}).Error; err != nil {
 		return fmt.Errorf("delete space notification retries: %w", err)
 	}
-	// A DID may contain % and _, which LIKE would read as wildcards.
-	prefix := likeEscaper.Replace(space.SpaceURIPrefix+did+"/") + "%"
-	if err := tx.Where(`space LIKE ? ESCAPE '\'`, prefix).Delete(&models.SpaceSyncerNotificationRetry{}).Error; err != nil {
+	// An exact, case-sensitive prefix comparison. LIKE would need escaping
+	// (a DID may contain % and _) and is case-insensitive on SQLite.
+	prefix := space.SpaceURIPrefix + did + "/"
+	if err := tx.Where("substr(space, 1, length(?)) = ?", prefix, prefix).Delete(&models.SpaceSyncerNotificationRetry{}).Error; err != nil {
 		return fmt.Errorf("delete space syncer notification retries: %w", err)
 	}
 	return nil
 }
-
-var likeEscaper = strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`)

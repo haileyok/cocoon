@@ -4,12 +4,17 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/sessions"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
+	atcrypto "github.com/jcalabro/atmos/crypto"
+	"gorm.io/gorm"
 )
 
 // countWhere counts rows of table matching cond.
@@ -148,6 +153,7 @@ func TestDeleteAccountRemovesSpaceData(t *testing.T) {
 			&models.SpaceNotificationRetry{Repo: owner, Space: "at:space/" + peer + "/com.example.space/self", RepoRev: rev, Data: []byte("h")},
 			&models.SpaceSyncerNotificationRetry{Space: sp, Endpoint: "https://syncer.example", Token: "t", NoticeJson: "{}"},
 			&models.SpacesMigration{Did: owner},
+			&models.ReservedKemKey{KeyDid: "did:key:kem-" + owner, Did: &owner, PrivateKey: []byte("k"), CreatedAt: time.Now()},
 			&models.RevokedSpaceCredential{Space: sp, Jti: "jti", ExpiresAt: "later"},
 			&models.SpaceUsedJti{Namespace: sp, Jti: "jti"},
 		} {
@@ -158,6 +164,13 @@ func TestDeleteAccountRemovesSpaceData(t *testing.T) {
 	}
 	seed(gone.Did, kept.Did)
 	seed(kept.Did, gone.Did)
+	// Syncer retries for spaces whose authority only resembles the deleted
+	// account: a DID it is a prefix of, and the same DID in another case.
+	for _, authority := range []string{gone.Did + "d", strings.ToUpper(gone.Did)} {
+		if err := db.Create(&models.SpaceSyncerNotificationRetry{Space: "at:space/" + authority + "/com.example.space/self", Endpoint: "https://syncer.example", Token: "t", NoticeJson: "{}"}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	deleteTestAccount(t, s, gone, http.StatusOK)
 
@@ -178,6 +191,7 @@ func TestDeleteAccountRemovesSpaceData(t *testing.T) {
 		{"space_notification_retries", "repo = ?", 0},
 		{"space_syncer_notification_retries", "space = 'at:space/' || ? || '/com.example.space/self'", 0},
 		{"spaces_migrations", "did = ?", 0},
+		{"reserved_kem_keys", "did = ?", 0},
 		// Rows in the other account's space that name the deleted one.
 		{"memberspace_members", "member_did = ?", 1},
 		{"space_writers", "writer_did = ?", 1},
@@ -194,7 +208,138 @@ func TestDeleteAccountRemovesSpaceData(t *testing.T) {
 			t.Errorf("%s: other account has %d rows, want 1", table, n)
 		}
 	}
-	if n := countWhere(t, s, "space_syncer_notification_retries", "space <> ?", goneSpace); n != 1 {
-		t.Errorf("other account's syncer retry: %d rows, want 1", n)
+	if n := countWhere(t, s, "reserved_kem_keys", "did = ?", kept.Did); n != 1 {
+		t.Errorf("reserved_kem_keys: other account has %d rows, want 1", n)
+	}
+	// The other account's, the prefix sibling's and the other-case one's.
+	if n := countWhere(t, s, "space_syncer_notification_retries", "space <> ?", goneSpace); n != 3 {
+		t.Errorf("other syncer retries: %d rows, want 3", n)
+	}
+
+	// A DID may contain % and _, which must not act as wildcards.
+	wild := "did:web:a_b%c.example"
+	for _, authority := range []string{wild, "did:web:aXbYYc.example"} {
+		if err := db.Create(&models.SpaceSyncerNotificationRetry{Space: "at:space/" + authority + "/com.example.space/self", Endpoint: "https://syncer.example", Token: "t", NoticeJson: "{}"}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error { return deleteAccountSpaces(tx, wild) }); err != nil {
+		t.Fatal(err)
+	}
+	for authority, want := range map[string]int64{wild: 0, "did:web:aXbYYc.example": 1} {
+		if n := countWhere(t, s, "space_syncer_notification_retries", "space = ?", "at:space/"+authority+"/com.example.space/self"); n != want {
+			t.Errorf("wildcard DID: %d retries for %s, want %d", n, authority, want)
+		}
+	}
+}
+
+// createAccountWithDid creates an account for did through createAccount's
+// existing-DID path, signing the service auth token with k.
+func createAccountWithDid(t *testing.T, s *Server, k *atcrypto.K256PrivateKey, did, handle string) *models.RepoActor {
+	t.Helper()
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDid(handle, did); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.PutDoc(did, &identity.DidDoc{Id: did, VerificationMethods: []identity.DidDocVerificationMethod{{
+		Id: did + "#atproto", Type: "Multikey", Controller: did, PublicKeyMultibase: k.PublicKey().Multibase(),
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	s.passport = identity.NewPassport(nil, cache)
+	tok := mintServiceAuthToken(t, k.Bytes(), did, s.config.Did, "com.atproto.server.createAccount", time.Now().Add(time.Minute))
+	body := fmt.Sprintf(`{"handle":%q,"email":%q,"password":"correct-horse-battery-staple","did":%q}`, handle, "back@test.invalid", did)
+	c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.createAccount", body, map[string]string{"authorization": "Bearer " + tok})
+	if err := s.handleCreateAccount(c); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("createAccount: %d %s %v", rec.Code, rec.Body.String(), err)
+	}
+	return mustRepoActor(t, s, did)
+}
+
+// TestRecreatedAccountRejectsOldCookie: a browser cookie issued to an
+// account must not sign in to a later account with the same DID (deleted,
+// then migrated back). Cookies, like tokens and OAuth grants, are valid only
+// at the account's session_version, which used to start at 0 every time.
+func TestRecreatedAccountRejectsOldCookie(t *testing.T) {
+	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
+	s.attachPlcClient(t, newPlcTestServer(t))
+	k, err := atcrypto.GenerateK256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const did = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+
+	first := createAccountWithDid(t, s, k, did, "back.pds.test")
+	versioned := sessions.NewSession(nil, "versioned")
+	setSessionDids(versioned, []string{did})
+	versioned.Values["version:"+did] = first.SessionVersion
+	legacy := sessions.NewSession(nil, "legacy")
+	setSessionDids(legacy, []string{did})
+	if accounts, _, err := s.getSessionAccountActors(context.Background(), versioned); err != nil || len(accounts) != 1 {
+		t.Fatalf("setup: cookie not valid for its own account: %d %v", len(accounts), err)
+	}
+
+	deleteTestAccount(t, s, &testAccount{Did: did, Password: "correct-horse-battery-staple"}, http.StatusOK)
+	second := createAccountWithDid(t, s, k, did, "back.pds.test")
+	if second.SessionVersion == first.SessionVersion {
+		t.Errorf("recreated account reused session_version %d", first.SessionVersion)
+	}
+
+	for name, sess := range map[string]*sessions.Session{"versioned": versioned, "legacy": legacy} {
+		accounts, _, err := s.getSessionAccountActors(context.Background(), sess)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(accounts) != 0 {
+			t.Errorf("%s cookie from the deleted account signs in to the recreated one", name)
+		}
+	}
+}
+
+// TestDeleteAccountKeepsNewestEvent: if the deleted account owns the newest
+// event and the process dies (or persisting fails) before the #account
+// deleted event is written, the persister must still resume from the same
+// seq. Deleting the newest row would make it reuse seqs relays have seen,
+// or restart from the clock on an emptied table.
+func TestDeleteAccountKeepsNewestEvent(t *testing.T) {
+	ctx := context.Background()
+	s, did := newApplyWritesServer(t)
+	urepo, err := s.getRepoActorByDid(ctx, did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		rec := postRecord(fmt.Sprintf("post %d", i))
+		if _, err := s.repoman.applyWrites(ctx, urepo.Repo, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Record: &rec}}, nil, nil); err != nil {
+			t.Fatalf("applyWrites: %v", err)
+		}
+		if urepo, err = s.getRepoActorByDid(ctx, did); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var before []int64
+	if err := s.db.Client().Raw("SELECT seq FROM event_records ORDER BY seq").Scan(&before).Error; err != nil || len(before) != 2 {
+		t.Fatalf("setup: seqs %v, %v", before, err)
+	}
+
+	// The deletion transaction commits; the deletion event is never written.
+	if err := s.db.Client().Transaction(func(tx *gorm.DB) error { return s.deleteAccountState(tx, did) }); err != nil {
+		t.Fatal(err)
+	}
+
+	var after []int64
+	if err := s.db.Client().Raw("SELECT seq FROM event_records ORDER BY seq").Scan(&after).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != 1 || after[0] != before[1] {
+		t.Fatalf("event seqs after deletion = %v, want only the newest %d", after, before[1])
+	}
+	restarted, err := NewDbPersister(s.db.Client(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Seq != before[1] {
+		t.Fatalf("restarted persister resumes at %d, want %d", restarted.Seq, before[1])
 	}
 }

@@ -133,6 +133,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 		SigningKey:            k.Bytes(),
 		KemKey:                kemKey.Bytes(),
 		Agent:                 true,
+		SessionVersion:        initialSessionVersion(),
 	}
 	if args.Principal != "" {
 		urepo.AgentPrincipal = &args.Principal

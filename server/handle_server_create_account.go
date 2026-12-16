@@ -283,6 +283,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		SigningKey:                     k.Bytes(),
 		KemKey:                         kemKey.Bytes(),
 		Deactivated:                    request.Did != nil,
+		SessionVersion:                 initialSessionVersion(),
 	}
 
 	actor = &models.Actor{
@@ -361,6 +362,16 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		Did:        signupDid,
 	})
 }
+
+// initialSessionVersion is a new account's session_version. Browser cookies,
+// legacy tokens and OAuth grants are valid only while their recorded version
+// equals the account's. Starting every account at 0 meant that if a DID was
+// deleted and created again (migrating back), anything issued to the old
+// account at a matching version worked again. Starting from the clock puts a
+// recreated account far above any version the old one reached by +1 bumps.
+// It fits in the int64 column (BIGINT on Postgres, INTEGER on SQLite) until
+// 2262.
+func initialSessionVersion() int64 { return time.Now().UnixNano() }
 
 // initializeGenesisRepo commits an empty MST for did and records it as the
 // repo's current head.
