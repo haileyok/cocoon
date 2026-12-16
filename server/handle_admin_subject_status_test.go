@@ -264,3 +264,33 @@ func waitAccountEvent(t *testing.T, evts <-chan *firehose.Event, did string, act
 		}
 	}
 }
+
+// TestAdminUpdateSubjectStatusUnknownDid answers an unknown repo subject with
+// 400 SubjectNotFound, as getSubjectStatus does, rather than a 500 once the
+// update changed no row.
+func TestAdminUpdateSubjectStatusUnknownDid(t *testing.T) {
+	const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+	for name, status := range map[string]string{
+		"takedown":   `"takedown": {"applied": true, "ref": "spam"}`,
+		"untakedown": `"takedown": {"applied": false}`,
+		"deactivate": `"deactivated": {"applied": true}`,
+		"reactivate": `"deactivated": {"applied": false}`,
+		"no change":  ``,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestServer(t)
+			s.evtman = s.newTestEvtman(t)
+			body := `{"subject": {"$type": "com.atproto.admin.defs#repoRef", "did": "` + did + `"}`
+			if status != "" {
+				body += `, ` + status
+			}
+			code, resp := adminCall(t, s, http.MethodPost, "/xrpc/com.atproto.admin.updateSubjectStatus", body+`}`)
+			if code != http.StatusBadRequest || !strings.Contains(resp, `"SubjectNotFound"`) {
+				t.Fatalf("got %d %s, want 400 SubjectNotFound", code, resp)
+			}
+			if types := eventTypesFor(t, s, did); len(types) != 0 {
+				t.Fatalf("unknown subject emitted events: %v", types)
+			}
+		})
+	}
+}

@@ -80,6 +80,15 @@ func (s *Server) handleAdminUpdateSubjectStatus(e echo.Context) error {
 		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Cannot activate and takedown an account at the same time"})
 	}
 
+	// An unknown subject is a client error, as in getSubjectStatus; the
+	// status updates below would change no row and then fail to announce it.
+	if _, err := s.getRepoActorByDid(ctx, did); errors.Is(err, gorm.ErrRecordNotFound) {
+		return helpers.InputError(e, to.StringPtr("SubjectNotFound"))
+	} else if err != nil {
+		logger.Error("error loading repo", "did", did, "error", err)
+		return helpers.ServerError(e, nil)
+	}
+
 	if req.Takedown != nil {
 		if err := s.setRepoTakedown(ctx, did, *req.Takedown.Applied, req.Takedown.Ref); err != nil {
 			logger.Error("error applying takedown", "did", did, "error", err)
