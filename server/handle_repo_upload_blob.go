@@ -136,13 +136,13 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 	// (after an import) is permanent at once; any other waits for the first
 	// record write to confirm its type and size.
 	untethered := refs == 0 && spaceRefs == 0
-	stored, err := s.reuseStoredBlob(ctx, urepo.Repo.Did, c, mime, read, untethered)
+	stored, storedMime, err := s.reuseStoredBlob(ctx, urepo.Repo.Did, c, mime, read, untethered)
 	if err != nil {
 		logger.Error("error reading stored blob", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 	if stored {
-		return e.JSON(200, uploadBlobResponse(c, mime, read))
+		return e.JSON(200, uploadBlobResponse(c, storedMime, read))
 	}
 	blob := models.Blob{Did: urepo.Repo.Did, Cid: c.Bytes(), RefCount: int(refs), CreatedAt: s.repoman.clock.Next().String(), Storage: "sqlite", MimeType: &mime, Size: &read, Untethered: untethered}
 	s3Upload := s.s3Config != nil && s.s3Config.BlobstoreEnabled
@@ -222,21 +222,32 @@ func sniffBlobMime(file io.ReaderAt, declared string) (string, error) {
 }
 
 // reuseStoredBlob reports whether the account already stores these bytes,
-// so a repeated upload adds no copy. The caller holds the repository write
-// lock, which garbage collection also takes. A row still waiting for its
-// first reference (or one from before metadata was kept) takes this
-// upload's metadata, which the response returns; a referenced row keeps its
-// own, which is no longer checked.
-func (s *Server) reuseStoredBlob(ctx context.Context, did string, c cbor.CID, mime string, size int64, untethered bool) (bool, error) {
-	var rows int64
-	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&rows).Error; err != nil {
-		return false, err
+// so a repeated upload adds no copy, and the type to answer with. The
+// caller holds the repository write lock, which garbage collection also
+// takes. As in the reference PDS, the first recorded type stands: the
+// response repeats it, so the client declares what will be checked. A row
+// from before metadata was kept takes this upload's. An upload whose
+// records are already indexed makes the row permanent.
+func (s *Server) reuseStoredBlob(ctx context.Context, did string, c cbor.CID, mime string, size int64, untethered bool) (bool, string, error) {
+	var rows []struct{ MimeType *string }
+	if err := s.db.Raw(ctx, "SELECT mime_type FROM blobs WHERE did = ? AND cid = ? ORDER BY id", nil, did, c.Bytes()).Scan(&rows).Error; err != nil {
+		return false, "", err
 	}
-	if rows == 0 {
-		return false, nil
+	if len(rows) == 0 {
+		return false, "", nil
 	}
-	if err := s.db.Exec(ctx, "UPDATE blobs SET mime_type = ?, size = ?, untethered = ? WHERE did = ? AND cid = ? AND (untethered OR mime_type IS NULL OR size IS NULL)", nil, mime, size, untethered, did, c.Bytes()).Error; err != nil {
-		return false, err
+	if err := s.db.Exec(ctx, "UPDATE blobs SET mime_type = ?, size = ?, untethered = ? WHERE did = ? AND cid = ? AND (mime_type IS NULL OR size IS NULL)", nil, mime, size, untethered, did, c.Bytes()).Error; err != nil {
+		return false, "", err
 	}
-	return true, nil
+	if !untethered {
+		if err := s.db.Exec(ctx, "UPDATE blobs SET untethered = ? WHERE did = ? AND cid = ?", nil, false, did, c.Bytes()).Error; err != nil {
+			return false, "", err
+		}
+	}
+	for _, row := range rows {
+		if row.MimeType != nil {
+			return true, *row.MimeType, nil
+		}
+	}
+	return true, mime, nil
 }

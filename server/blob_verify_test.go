@@ -14,9 +14,11 @@ import (
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/jcalabro/atmos/cbor"
+	dto "github.com/prometheus/client_model/go"
 )
 
 // pngPayload starts with the PNG signature, so uploadBlob records image/png
@@ -202,10 +204,118 @@ func TestImportUnaffectedByBlobVerification(t *testing.T) {
 	if resp := uploadAs(t, s, account, pngPayload, "image/png"); resp.Blob.MimeType != "image/png" {
 		t.Fatalf("upload: %+v", resp.Blob)
 	}
+	// A new record naming the blob as the imported ones do is not checked
+	// against our sniffer: the blob is permanent. (Before the edit below,
+	// which would tether it anyway.)
+	if code, body := writeBlobRecord(t, s, account, "createRecord", "two", imageRecord(c, "image/apng", int64(len(pngPayload)))); code != 200 {
+		t.Fatalf("new record naming an imported blob: %d %v", code, body)
+	}
 	imported["text"] = "edited after migration"
 	if code, body := writeBlobRecord(t, s, account, "putRecord", "one", imported); code != 200 {
 		t.Fatalf("editing an imported record: %d %v", code, body)
 	}
+}
+
+// The other order: the blob is uploaded first, then the import names it.
+func TestUploadBeforeImportIsTethered(t *testing.T) {
+	s, account := blobVerifyServer(t)
+	c := cbor.ComputeCID(cbor.CodecRaw, []byte(pngPayload))
+	if resp := uploadAs(t, s, account, pngPayload, "image/png"); resp.Blob.MimeType != "image/png" {
+		t.Fatalf("upload: %+v", resp.Blob)
+	}
+	imported := imageRecord(c, "image/apng", int64(len(pngPayload)))
+	root, blocks, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/one"}, imported)
+	if code, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
+		t.Fatalf("import: %d %s", code, msg)
+	}
+	if code, body := writeBlobRecord(t, s, account, "createRecord", "two", imageRecord(c, "image/apng", int64(len(pngPayload)))); code != 200 {
+		t.Fatalf("new record naming a blob uploaded before import: %d %v", code, body)
+	}
+}
+
+func carriedOverMissing(t *testing.T) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := metrics.BlobVerifyCarriedOverMissing.Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetCounter().GetValue()
+}
+
+// Accounts can hold records naming blobs cocoon has no row for. Rewriting
+// such a record unchanged must keep working; adding a new unknown blob, or
+// naming the missing one from another record, must not.
+func TestCarriedOverMissingBlobRef(t *testing.T) {
+	s, account := blobVerifyServer(t)
+	missing := cbor.ComputeCID(cbor.CodecRaw, []byte("never uploaded avatar"))
+	profile := imageRecord(missing, "image/jpeg", 21)
+	root, blocks, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/self"}, profile)
+	if code, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
+		t.Fatalf("import: %d %s", code, msg)
+	}
+	before := carriedOverMissing(t)
+	profile["text"] = "edited"
+	if code, body := writeBlobRecord(t, s, account, "putRecord", "self", profile); code != 200 {
+		t.Fatalf("carrying over a missing ref: %d %v", code, body)
+	}
+	if got := carriedOverMissing(t) - before; got != 1 {
+		t.Fatalf("carried-over missing refs counted %v, want 1", got)
+	}
+	added := cbor.ComputeCID(cbor.CodecRaw, []byte("also never uploaded"))
+	profile["banner"] = lexdata.Blob{Ref: lexdata.CIDLink(added), MimeType: "image/jpeg", Size: 19}
+	if code, body := writeBlobRecord(t, s, account, "putRecord", "self", profile); code != 400 || body["error"] != "BlobNotFound" || !strings.Contains(body["message"], added.String()) {
+		t.Fatalf("adding a new missing ref: %d %v", code, body)
+	}
+	if code, body := writeBlobRecord(t, s, account, "createRecord", "other", imageRecord(missing, "image/jpeg", 21)); code != 400 || body["error"] != "BlobNotFound" {
+		t.Fatalf("naming the missing ref from another record: %d %v", code, body)
+	}
+}
+
+func storedBlobMeta(t *testing.T, s *Server, did string, c cbor.CID) models.Blob {
+	t.Helper()
+	var blob models.Blob
+	if err := s.db.Client().Where("did = ? AND cid = ?", did, c.Bytes()).First(&blob).Error; err != nil {
+		t.Fatal(err)
+	}
+	if blob.MimeType == nil || blob.Size == nil {
+		t.Fatal("blob has no metadata")
+	}
+	return blob
+}
+
+func TestReuploadKeepsFirstMetadata(t *testing.T) {
+	const payload = "plain text blob"
+	size := int64(len(payload))
+	t.Run("untethered", func(t *testing.T) {
+		s, account := blobVerifyServer(t)
+		uploadAs(t, s, account, payload, "text/plain")
+		resp := uploadAs(t, s, account, payload, "application/json")
+		if resp.Blob.MimeType != "text/plain" {
+			t.Fatalf("repeat upload answered %q, want the first type", resp.Blob.MimeType)
+		}
+		c := cbor.ComputeCID(cbor.CodecRaw, []byte(payload))
+		if blob := storedBlobMeta(t, s, account.Did, c); *blob.MimeType != "text/plain" || !blob.Untethered {
+			t.Fatalf("stored %q untethered=%v", *blob.MimeType, blob.Untethered)
+		}
+		if code, body := writeBlobRecord(t, s, account, "createRecord", "one", imageRecord(c, "application/json", size)); code != 400 || body["error"] != "InvalidMimeType" {
+			t.Fatalf("second declared type: %d %v", code, body)
+		}
+		if code, body := writeBlobRecord(t, s, account, "createRecord", "one", imageRecord(c, resp.Blob.MimeType, size)); code != 200 {
+			t.Fatalf("type from the repeat response: %d %v", code, body)
+		}
+	})
+	t.Run("tethered", func(t *testing.T) {
+		s, account := blobVerifyServer(t)
+		uploadAs(t, s, account, payload, "text/plain")
+		c := cbor.ComputeCID(cbor.CodecRaw, []byte(payload))
+		if code, body := writeBlobRecord(t, s, account, "createRecord", "one", imageRecord(c, "text/plain", size)); code != 200 {
+			t.Fatalf("first reference: %d %v", code, body)
+		}
+		uploadAs(t, s, account, payload, "application/json")
+		if blob := storedBlobMeta(t, s, account.Did, c); *blob.MimeType != "text/plain" || *blob.Size != size || blob.Untethered {
+			t.Fatalf("repeat upload changed a permanent blob: %q %d untethered=%v", *blob.MimeType, *blob.Size, blob.Untethered)
+		}
+	})
 }
 
 func blobRows(t *testing.T, s *Server, did string, c cbor.CID) (rows, parts int64) {

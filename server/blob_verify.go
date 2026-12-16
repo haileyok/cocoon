@@ -3,10 +3,14 @@ package server
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"slices"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/metrics"
+	"github.com/haileyok/cocoon/models"
 )
 
 // blobRefError rejects a record write whose blob reference does not match an
@@ -26,13 +30,33 @@ func (e blobRefError) Error() string { return e.msg }
 // size uploadBlob recorded. Rows from before that metadata was kept, and
 // blobs a record already references, are only checked to exist. Imports do
 // not come through here: a migrating account uploads its blobs afterwards.
-func verifyRecordBlobs(ctx context.Context, tx *db.DB, did string, value []byte) error {
-	decoded, err := lexdata.DecodeStoredRecord(value)
+//
+// Unlike the reference, a blob the record's previous version already named
+// is not checked at all. Clients rewrite whole records (a profile edit
+// carries its avatar over), and some accounts name blobs cocoon never
+// stored: unfinished migrations, and rows an old reference-counting bug
+// deleted. Refusing those would block every edit until the image is
+// replaced; they are counted instead.
+func verifyRecordBlobs(ctx context.Context, tx *db.DB, entry models.Record, previous []cidutil.Key) error {
+	did := entry.Did
+	decoded, err := lexdata.DecodeStoredRecord(entry.Value)
 	if err != nil {
 		return err
 	}
 	for _, blob := range lexdata.ExtractBlobs(decoded) {
 		c := cidutil.KeyOf(blob.Ref.CID())
+		if slices.Contains(previous, c) {
+			var n int64
+			if err := tx.Raw(ctx, "SELECT COUNT(*) FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&n).Error; err != nil {
+				return err
+			}
+			if n == 0 {
+				metrics.BlobVerifyCarriedOverMissing.Inc()
+				slog.Default().Debug("record write carries over a reference to a blob the account does not store",
+					"did", did, "collection", entry.Nsid, "rkey", entry.Rkey, "cid", c.String())
+			}
+			continue
+		}
 		var rows []struct {
 			MimeType   *string
 			Size       *int64

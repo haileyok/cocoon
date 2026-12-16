@@ -917,11 +917,6 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			if entry.Did != did {
 				return fmt.Errorf("record DID does not match repository")
 			}
-			if entry.Cid != "" {
-				if err := verifyRecordBlobs(ctx, tx, did, entry.Value); err != nil {
-					return err
-				}
-			}
 			var old models.Record
 			if err := tx.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, entry.Nsid, entry.Rkey).Scan(&old).Error; err != nil {
 				return err
@@ -933,6 +928,11 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			}
 			for _, c := range previous {
 				deltas[c]--
+			}
+			if entry.Cid != "" {
+				if err := verifyRecordBlobs(ctx, tx, entry, previous); err != nil {
+					return err
+				}
 			}
 			current, err := replacePublicBlobRefs(ctx, tx, entry, rev)
 			if err != nil {

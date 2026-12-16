@@ -27,6 +27,12 @@ var (
 		Name:      "repo_operations",
 		Help:      "number of operations made against repos",
 	}, []string{"kind"})
+
+	BlobVerifyCarriedOverMissing = promauto.NewCounter(prometheus.CounterOpts{
+		Namespace: NAMESPACE,
+		Name:      "blob_verify_carried_over_missing_total",
+		Help:      "blob references a record write carried over from the record's previous version although the account stores no such blob",
+	})
 )
 
 // Outbound HTTP requests, made by cocoon to other services. Every attempt is

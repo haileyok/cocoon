@@ -117,7 +117,9 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 			return err
 		}
 		for c, count := range refs {
-			if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ? WHERE did = ? AND cid = ?", nil, count, urepo.Repo.Did, c.Bytes()).Error; err != nil {
+			// An upload made before the import is permanent now, as one made
+			// after it is: the imported records' declared types stand.
+			if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ?, untethered = ? WHERE did = ? AND cid = ?", nil, count, false, urepo.Repo.Did, c.Bytes()).Error; err != nil {
 				return err
 			}
 		}
