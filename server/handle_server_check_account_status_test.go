@@ -94,6 +94,13 @@ func TestCheckAccountStatusBlobCounts(t *testing.T) {
 
 func attachStatusDID(t *testing.T, s *Server, account *testAccount, did, scenario string) {
 	t.Helper()
+	attachStatusDIDHook(t, s, account, did, scenario, nil)
+}
+
+// attachStatusDIDHook is attachStatusDID, calling onFetch (when not nil) as
+// each DID document or PLC data request arrives.
+func attachStatusDIDHook(t *testing.T, s *Server, account *testAccount, did, scenario string, onFetch func()) {
+	t.Helper()
 	rk, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
@@ -134,6 +141,9 @@ func attachStatusDID(t *testing.T, s *Server, account *testAccount, did, scenari
 		VerificationMethods: []identity.DidDocVerificationMethod{{Id: prefix + "#atproto", PublicKeyMultibase: strings.TrimPrefix(data.VerificationMethods["atproto"], "did:key:")}},
 	}
 	remote := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if onFetch != nil {
+			onFetch()
+		}
 		if scenario == "unavailable" {
 			w.WriteHeader(503)
 			return
