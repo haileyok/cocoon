@@ -86,7 +86,13 @@ type OauthUsedRefreshToken struct {
 
 type OauthAuthorizationRequest struct {
 	gorm.Model
-	RequestId      string     `gorm:"primaryKey"`
+	// RequestId is how the authorize and sign-in pages find a request, and
+	// it needs its own index. The primaryKey tag does not provide one: on
+	// SQLite gorm makes id alone the primary key, and on Postgres the key is
+	// (id, request_id), which leads with id. AutoMigrate can't change a
+	// primary key, so the key stays. Request ids are 16 bytes from
+	// crypto/rand, so the index can be unique.
+	RequestId      string     `gorm:"primaryKey;uniqueIndex:idx_oauth_authorization_requests_request_id"`
 	ClientId       string     `gorm:"index"`
 	ClientAuth     ClientAuth `gorm:"type:json"`
 	Parameters     ParRequest `gorm:"type:json"`

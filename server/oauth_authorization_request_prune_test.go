@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,16 +30,86 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 )
 
-// authorizationCodeQueries are the token endpoint's lookups by code: the
-// consuming DELETE it runs today, and the SELECT and plain DELETE a find
-// before consume would use.
-var authorizationCodeQueries = []string{
-	"DELETE FROM oauth_authorization_requests WHERE code = ? RETURNING *",
-	"SELECT * FROM oauth_authorization_requests WHERE code = ?",
-	"DELETE FROM oauth_authorization_requests WHERE code = ?",
+const (
+	authorizationCodeIndex      = "idx_oauth_authorization_requests_code"
+	authorizationRequestIdIndex = "idx_oauth_authorization_requests_request_id"
+)
+
+// authorizationRequestLookup is a query that finds authorization requests
+// by code or by request_id, and the index it must use.
+type authorizationRequestLookup struct {
+	query string
+	index string
+	// column is the looked-up column; its ? is the first after WHERE.
+	column string
 }
 
-const authorizationCodeIndex = "idx_oauth_authorization_requests_code"
+// authorizationRequestLookups is every lookup of an authorization request by
+// code or request_id. TestAuthorizationRequestLookupsListed keeps it in step
+// with the server's queries.
+var authorizationRequestLookups = []authorizationRequestLookup{
+	// The token endpoint's consuming DELETE, and the SELECT and plain DELETE
+	// a find before consume uses.
+	{"DELETE FROM oauth_authorization_requests WHERE code = ? RETURNING *", authorizationCodeIndex, "code"},
+	{"SELECT * FROM oauth_authorization_requests WHERE code = ?", authorizationCodeIndex, "code"},
+	{"DELETE FROM oauth_authorization_requests WHERE code = ?", authorizationCodeIndex, "code"},
+	// Authorize GET, consent POST and the sign-in page read the request.
+	{"SELECT * FROM oauth_authorization_requests WHERE request_id = ?", authorizationRequestIdIndex, "request_id"},
+	// Authorize GET extends a request before consent.
+	{"UPDATE oauth_authorization_requests SET expires_at = ? WHERE request_id = ? AND sub IS NULL", authorizationRequestIdIndex, "request_id"},
+	// Consent POST rejects or accepts it.
+	{"DELETE FROM oauth_authorization_requests WHERE request_id = ?", authorizationRequestIdIndex, "request_id"},
+	{"UPDATE oauth_authorization_requests SET sub = ?, session_version = ?, code = ?, accepted = ?, ip = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND code IS NULL", authorizationRequestIdIndex, "request_id"},
+}
+
+// lookupParam is the position of l's looked-up value among its ? params.
+func (l authorizationRequestLookup) lookupParam() int {
+	return strings.Count(l.query[:strings.Index(l.query, " WHERE ")], "?")
+}
+
+// TestAuthorizationRequestLookupsListed fails when a query in this package
+// finds authorization requests by code or request_id but is missing from
+// authorizationRequestLookups, so the plan tests cover every lookup.
+func TestAuthorizationRequestLookupsListed(t *testing.T) {
+	listed := map[string]bool{}
+	for _, l := range authorizationRequestLookups {
+		listed[l.query] = true
+	}
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	var found int
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			q, err := strconv.Unquote(lit.Value)
+			if err != nil || !strings.Contains(q, "oauth_authorization_requests") ||
+				!(strings.Contains(q, "code = ?") || strings.Contains(q, "request_id = ?")) {
+				return true
+			}
+			found++
+			if !listed[q] {
+				t.Errorf("%s: %q is not in authorizationRequestLookups", fset.Position(lit.Pos()), q)
+			}
+			return true
+		})
+	}
+	if found == 0 {
+		t.Fatal("found no lookups; is the scan reading the server package?")
+	}
+}
 
 // setAuthorizationRequestPruneBatch makes prune batches small and back to
 // back for one test.
@@ -312,32 +387,49 @@ func fillAuthorizationRequests(t *testing.T, s *Server) {
 	}
 }
 
-// TestAuthorizationCodeLookupsUseIndex checks SQLite plans every lookup by
-// code on the partial code index, rather than a scan of every request, and
-// the prune batch on the expires_at index.
-func TestAuthorizationCodeLookupsUseIndex(t *testing.T) {
-	s := newTestServer(t)
-	var indexes []struct {
-		Name    string
-		Partial int
+// lookupValue is a stored value for l's column in the filled tables.
+func (l authorizationRequestLookup) lookupValue(code, requestId string) string {
+	if l.column == "code" {
+		return code
 	}
-	if err := s.db.Raw(t.Context(), "SELECT name, partial FROM pragma_index_list('oauth_authorization_requests')", nil).Scan(&indexes).Error; err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Contains(indexes, struct {
-		Name    string
-		Partial int
-	}{authorizationCodeIndex, 1}) {
-		t.Errorf("no partial %s: indexes %+v", authorizationCodeIndex, indexes)
-	}
-	fillAuthorizationRequests(t, s)
+	return requestId
+}
 
-	for _, q := range authorizationCodeQueries {
-		plan := sqliteQueryPlan(t, s, q, "cod-fill-0100")
-		if !searchesIndex(plan, authorizationCodeIndex, "code=?") {
-			t.Errorf("%s\nplan:\n%s", q, plan)
+// checkSqliteLookupPlans checks SQLite plans every lookup on its index,
+// rather than a scan of every request.
+func checkSqliteLookupPlans(t *testing.T, s *Server) {
+	t.Helper()
+	for _, l := range authorizationRequestLookups {
+		args := make([]any, strings.Count(l.query, "?"))
+		args[l.lookupParam()] = l.lookupValue("cod-fill-0100", "req-fill-0100")
+		plan := sqliteQueryPlan(t, s, l.query, args...)
+		if !searchesIndex(plan, l.index, l.column+"=?") {
+			t.Errorf("%s\nplan:\n%s", l.query, plan)
 		}
 	}
+}
+
+// TestAuthorizationRequestLookupsUseIndexes checks SQLite plans every lookup
+// by code or request_id on its index, and the prune batch on the expires_at
+// index.
+func TestAuthorizationRequestLookupsUseIndexes(t *testing.T) {
+	s := newTestServer(t)
+	type indexInfo struct {
+		Name    string
+		Unique  int
+		Partial int
+	}
+	var indexes []indexInfo
+	if err := s.db.Raw(t.Context(), "SELECT name, \"unique\", partial FROM pragma_index_list('oauth_authorization_requests')", nil).Scan(&indexes).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []indexInfo{{authorizationCodeIndex, 0, 1}, {authorizationRequestIdIndex, 1, 0}} {
+		if !slices.Contains(indexes, want) {
+			t.Errorf("no %+v: indexes %+v", want, indexes)
+		}
+	}
+	fillAuthorizationRequests(t, s)
+	checkSqliteLookupPlans(t, s)
 
 	plan := sqliteQueryPlan(t, s, pruneAuthorizationRequestsBatchSQL, time.Now(), authorizationRequestPruneBatchSize)
 	if !strings.Contains(plan, "SEARCH oauth_authorization_requests USING INTEGER PRIMARY KEY (rowid=?)") ||
@@ -349,31 +441,36 @@ func TestAuthorizationCodeLookupsUseIndex(t *testing.T) {
 	}
 }
 
-// TestMigrateAddsAuthorizationCodeIndex starts from a database made before
-// the index, with requests in it. The production migration must add the
-// index, and running it again must change nothing.
-func TestMigrateAddsAuthorizationCodeIndex(t *testing.T) {
+// TestMigrateAddsAuthorizationRequestIndexes starts from a database made
+// before the indexes, with requests in it. The production migration must add
+// them, and running it again must change nothing.
+func TestMigrateAddsAuthorizationRequestIndexes(t *testing.T) {
 	s := newTestServer(t)
 	ctx := t.Context()
-	if err := s.db.Exec(ctx, "DROP INDEX "+authorizationCodeIndex, nil).Error; err != nil {
-		t.Fatal(err)
+	for _, index := range []string{authorizationCodeIndex, authorizationRequestIdIndex} {
+		if err := s.db.Exec(ctx, "DROP INDEX IF EXISTS "+index, nil).Error; err != nil {
+			t.Fatal(err)
+		}
 	}
 	fillAuthorizationRequests(t, s)
 	for i := range 2 {
 		if err := s.Migrate(ctx); err != nil {
 			t.Fatalf("migration %d: %v", i+1, err)
 		}
-		var defs []string
-		if err := s.db.Raw(ctx, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", nil, authorizationCodeIndex).Scan(&defs).Error; err != nil {
-			t.Fatal(err)
-		}
-		if len(defs) != 1 || !strings.HasSuffix(defs[0], "(`code`) WHERE code IS NOT NULL") {
-			t.Fatalf("migration %d: index definitions %q", i+1, defs)
+		for index, want := range map[string]string{
+			authorizationCodeIndex:      "CREATE INDEX `" + authorizationCodeIndex + "` ON `oauth_authorization_requests`(`code`) WHERE code IS NOT NULL",
+			authorizationRequestIdIndex: "CREATE UNIQUE INDEX `" + authorizationRequestIdIndex + "` ON `oauth_authorization_requests`(`request_id`)",
+		} {
+			var defs []string
+			if err := s.db.Raw(ctx, "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", nil, index).Scan(&defs).Error; err != nil {
+				t.Fatal(err)
+			}
+			if len(defs) != 1 || defs[0] != want {
+				t.Errorf("migration %d: %s definitions %q, want %q", i+1, index, defs, want)
+			}
 		}
 	}
-	if plan := sqliteQueryPlan(t, s, authorizationCodeQueries[0], "cod-fill-0100"); !strings.Contains(plan, authorizationCodeIndex) {
-		t.Fatalf("lookup by code after migration:\n%s", plan)
-	}
+	checkSqliteLookupPlans(t, s)
 }
 
 // postgresTestDB opens a fresh schema in the disposable database named by
@@ -414,52 +511,75 @@ func postgresTestDB(t *testing.T) *gorm.DB {
 	return pg
 }
 
-// TestAuthorizationCodeIndexPostgres checks the migration, the lookups by
-// code and the prune on Postgres.
-func TestAuthorizationCodeIndexPostgres(t *testing.T) {
+// TestAuthorizationRequestIndexesPostgres checks the migration, every lookup
+// by code or request_id, and the prune on Postgres.
+func TestAuthorizationRequestIndexesPostgres(t *testing.T) {
 	pg := postgresTestDB(t)
-	for i := range 2 {
-		if err := pg.AutoMigrate(&provider.OauthAuthorizationRequest{}); err != nil {
-			t.Fatalf("migration %d: %v", i+1, err)
-		}
-	}
-	var defs []string
-	if err := pg.Raw("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?", authorizationCodeIndex).Scan(&defs).Error; err != nil {
+	if err := pg.AutoMigrate(&provider.OauthAuthorizationRequest{}); err != nil {
 		t.Fatal(err)
 	}
-	if len(defs) != 1 || !strings.HasSuffix(defs[0], "(code) WHERE (code IS NOT NULL)") {
-		t.Errorf("index definitions %q", defs)
-	}
-
-	// Rows shaped like production's, then real statistics.
+	// Rows shaped like production's.
 	if err := pg.Exec(`INSERT INTO oauth_authorization_requests (request_id, client_id, client_auth, parameters, expires_at, code)
 		SELECT 'req-fill-' || g, 'http://localhost', '{}', '{}', now() - g * interval '1 minute',
 		CASE WHEN g % 100 = 0 THEN 'cod-fill-' || g END
 		FROM generate_series(1, 20000) g`).Error; err != nil {
 		t.Fatal(err)
 	}
+	// A table from before the indexes: the migration adds them to it, and
+	// running it again changes nothing.
+	for _, index := range []string{authorizationCodeIndex, authorizationRequestIdIndex} {
+		if err := pg.Exec("DROP INDEX IF EXISTS " + index).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 2 {
+		if err := pg.AutoMigrate(&provider.OauthAuthorizationRequest{}); err != nil {
+			t.Fatalf("migration %d: %v", i+1, err)
+		}
+	}
+	for index, want := range map[string][2]string{
+		authorizationCodeIndex:      {"CREATE INDEX ", " USING btree (code) WHERE (code IS NOT NULL)"},
+		authorizationRequestIdIndex: {"CREATE UNIQUE INDEX ", " USING btree (request_id)"},
+	} {
+		var defs []string
+		if err := pg.Raw("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?", index).Scan(&defs).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(defs) != 1 || !strings.HasPrefix(defs[0], want[0]) || !strings.HasSuffix(defs[0], want[1]) {
+			t.Errorf("%s definitions %q", index, defs)
+		}
+	}
 	if err := pg.Exec("ANALYZE oauth_authorization_requests").Error; err != nil {
 		t.Fatal(err)
 	}
+
 	sqlDB, err := pg.DB()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// genericPlan plans query as a prepared statement planned without the
-	// code's value, as a cached statement may come to be.
-	genericPlan := func(query string) string {
+	// plan plans l as a prepared statement under plan_cache_mode mode: a
+	// custom plan for the looked-up value, or the generic plan a cached
+	// statement may switch to.
+	plan := func(l authorizationRequestLookup, mode string) string {
 		t.Helper()
 		conn, err := sqlDB.Conn(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer conn.Close()
+		query := l.query
+		args := make([]string, strings.Count(query, "?"))
+		for i := range args {
+			query = strings.Replace(query, "?", fmt.Sprintf("$%d", i+1), 1)
+			args[i] = "NULL"
+		}
+		args[l.lookupParam()] = "'" + l.lookupValue("cod-fill-100", "req-fill-100") + "'"
 		var lines []string
 		for _, stmt := range []string{
-			"SET plan_cache_mode = force_generic_plan",
-			"PREPARE authreq_code_lookup(text) AS " + strings.Replace(query, "?", "$1", 1),
-			"EXPLAIN EXECUTE authreq_code_lookup('cod-fill-100')",
-			"DEALLOCATE authreq_code_lookup",
+			"SET plan_cache_mode = " + mode,
+			"PREPARE authreq_lookup AS " + query,
+			"EXPLAIN EXECUTE authreq_lookup(" + strings.Join(args, ", ") + ")",
+			"DEALLOCATE authreq_lookup",
 			"RESET plan_cache_mode",
 		} {
 			rows, err := conn.QueryContext(t.Context(), stmt)
@@ -480,22 +600,18 @@ func TestAuthorizationCodeIndexPostgres(t *testing.T) {
 		}
 		return strings.Join(lines, "\n")
 	}
-	boundPlan := func(query string, args ...any) string {
-		t.Helper()
-		var lines []string
-		if err := pg.Raw("EXPLAIN "+query, args...).Scan(&lines).Error; err != nil {
-			t.Fatal(err)
-		}
-		return strings.Join(lines, "\n")
-	}
-	for _, q := range authorizationCodeQueries {
-		for _, plan := range []string{boundPlan(q, "cod-fill-100"), genericPlan(q)} {
-			if !strings.Contains(plan, authorizationCodeIndex) || strings.Contains(plan, "Seq Scan") {
-				t.Errorf("%s\nplan:\n%s", q, plan)
+	for _, l := range authorizationRequestLookups {
+		for _, mode := range []string{"force_custom_plan", "force_generic_plan"} {
+			if p := plan(l, mode); !strings.Contains(p, "Index Scan using "+l.index) || strings.Contains(p, "Seq Scan") {
+				t.Errorf("%s (%s)\nplan:\n%s", l.query, mode, p)
 			}
 		}
 	}
-	t.Logf("prune batch plan:\n%s", boundPlan(pruneAuthorizationRequestsBatchSQL, time.Now(), authorizationRequestPruneBatchSize))
+	var prunePlan []string
+	if err := pg.Raw("EXPLAIN "+pruneAuthorizationRequestsBatchSQL, time.Now(), authorizationRequestPruneBatchSize).Scan(&prunePlan).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("prune batch plan:\n%s", strings.Join(prunePlan, "\n"))
 
 	// The prune's SQL runs on Postgres and keeps live requests.
 	s := &Server{db: db.NewDB(pg)}
