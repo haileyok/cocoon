@@ -239,37 +239,55 @@ var ErrRecordNotFound = fmt.Errorf("record not found")
 // ProofBlocks returns the blocks proving key under the commit at
 // commitCid: the commit, the MST nodes on the key's path and the record.
 func ProofBlocks(store mst.BlockStore, commitCid cbor.CID, key string) ([]carutil.Block, error) {
-	commitData, err := store.GetBlock(commitCid)
-	if err != nil {
-		return nil, fmt.Errorf("reading commit block for proof: %w", err)
-	}
-	commit, err := DecodeCommit(commitData)
-	if err != nil {
-		return nil, fmt.Errorf("parsing commit block: %w", err)
-	}
-	if !validKeyLength(key) {
-		return nil, ErrInvalidKey
-	}
-	nodes, recordCid, err := PathNodes(store, commit.Data, key)
+	proof, found, err := RecordProof(store, commitCid, key)
 	if err != nil {
 		return nil, err
 	}
-	if recordCid == nil {
+	if !found {
 		return nil, fmt.Errorf("%w: %s", ErrRecordNotFound, key)
+	}
+	return proof, nil
+}
+
+// RecordProof returns the blocks proving key's presence or absence under
+// the commit at commitCid, and whether the key is present. Either way the
+// proof is the commit and the MST nodes a search for key visits; a present
+// key adds its record. Those nodes are enough to show an absent key is
+// absent: every node a lookup would read is there, and none holds it. This
+// is the reference implementation's MST.cidsForPath, which its
+// sync.getRecord serves for a missing record as well as a present one.
+func RecordProof(store mst.BlockStore, commitCid cbor.CID, key string) ([]carutil.Block, bool, error) {
+	commitData, err := store.GetBlock(commitCid)
+	if err != nil {
+		return nil, false, fmt.Errorf("reading commit block for proof: %w", err)
+	}
+	commit, err := DecodeCommit(commitData)
+	if err != nil {
+		return nil, false, fmt.Errorf("parsing commit block: %w", err)
+	}
+	if !validKeyLength(key) {
+		return nil, false, ErrInvalidKey
+	}
+	nodes, recordCid, err := PathNodes(store, commit.Data, key)
+	if err != nil {
+		return nil, false, err
 	}
 	proof := []carutil.Block{{CID: commitCid, Data: commitData}}
 	for _, nc := range nodes {
 		b, err := store.GetBlock(nc)
 		if err != nil {
-			return nil, fmt.Errorf("reading MST node for proof: %w", err)
+			return nil, false, fmt.Errorf("reading MST node for proof: %w", err)
 		}
 		proof = append(proof, carutil.Block{CID: nc, Data: b})
 	}
+	if recordCid == nil {
+		return proof, false, nil
+	}
 	b, err := store.GetBlock(*recordCid)
 	if err != nil {
-		return nil, fmt.Errorf("reading record block for proof: %w", err)
+		return nil, false, fmt.Errorf("reading record block for proof: %w", err)
 	}
-	return append(proof, carutil.Block{CID: *recordCid, Data: b}), nil
+	return append(proof, carutil.Block{CID: *recordCid, Data: b}), true, nil
 }
 
 // Reachable returns every block reachable from the commit at head: the
