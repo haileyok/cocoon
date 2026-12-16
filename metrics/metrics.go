@@ -27,6 +27,15 @@ var (
 		Name:      "repo_operations",
 		Help:      "number of operations made against repos",
 	}, []string{"kind"})
+
+	// OauthReplayUnrecorded counts credentials accepted without their jti
+	// being recorded because a fail-open replay pool was full, by kind
+	// ("par_dpop", "par_assertion").
+	OauthReplayUnrecorded = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: NAMESPACE,
+		Name:      "oauth_replay_unrecorded",
+		Help:      "credentials accepted without recording their jti because the replay pool was full",
+	}, []string{"kind"})
 )
 
 // Outbound HTTP requests, made by cocoon to other services. Every attempt is

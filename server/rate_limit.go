@@ -1,6 +1,7 @@
 package server
 
 import (
+	"container/list"
 	"net/netip"
 	"strings"
 	"sync"
@@ -23,11 +24,13 @@ var loginLimits = []struct {
 // ready to use.
 type windowLimiter struct {
 	mu        sync.Mutex
-	windows   map[string]*limitWindow
+	windows   map[string]*list.Element // of *limitWindow
+	order     *list.List               // front: most recently charged
 	lastSweep time.Time
 }
 
 type limitWindow struct {
+	key   string
 	start time.Time
 	n     int
 }
@@ -38,37 +41,60 @@ func (l *windowLimiter) take(key string, window time.Duration, limit int, now ti
 	return l.takeCapped(key, window, limit, 0, now)
 }
 
-// takeCapped is take with at most maxKeys keys tracked (0 for no cap). At
-// the cap a key not already tracked is refused (fail closed) until finished
-// windows are dropped by the periodic sweep; tracked keys are unaffected.
+// takeCapped is take with at most maxKeys keys tracked (0 for no cap). It
+// never refuses a key for want of room: at the cap it drops keys whose window
+// has finished, least recently charged first, and if none has, it evicts the
+// least recently charged key. Eviction only resets that key's count, so the
+// cap bounds memory without turning a flood of addresses into a refusal of
+// everyone else.
 func (l *windowLimiter) takeCapped(key string, window time.Duration, limit, maxKeys int, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.windows == nil {
-		l.windows = map[string]*limitWindow{}
+		l.windows = map[string]*list.Element{}
+		l.order = list.New()
 	}
 	// Drop finished windows now and then so the map tracks only recent keys.
 	if now.Sub(l.lastSweep) >= window {
-		for k, w := range l.windows {
-			if now.Sub(w.start) >= window {
+		for k, el := range l.windows {
+			if now.Sub(el.Value.(*limitWindow).start) >= window {
+				l.order.Remove(el)
 				delete(l.windows, k)
 			}
 		}
 		l.lastSweep = now
 	}
-	w := l.windows[key]
-	if w == nil && maxKeys > 0 && len(l.windows) >= maxKeys {
-		return false
+	el := l.windows[key]
+	if el == nil {
+		if maxKeys > 0 && len(l.windows) >= maxKeys {
+			// Finished windows first; each key is dropped once, so this is
+			// amortised O(1).
+			for back := l.order.Back(); back != nil && now.Sub(back.Value.(*limitWindow).start) >= window; back = l.order.Back() {
+				l.evict(back)
+			}
+			if len(l.windows) >= maxKeys {
+				l.evict(l.order.Back())
+			}
+		}
+		el = l.order.PushFront(&limitWindow{key: key, start: now})
+		l.windows[key] = el
+	} else {
+		l.order.MoveToFront(el)
 	}
-	if w == nil || now.Sub(w.start) >= window {
-		w = &limitWindow{start: now}
-		l.windows[key] = w
+	w := el.Value.(*limitWindow)
+	if now.Sub(w.start) >= window {
+		w.start, w.n = now, 0
 	}
 	if w.n >= limit {
 		return false
 	}
 	w.n++
 	return true
+}
+
+func (l *windowLimiter) evict(el *list.Element) {
+	l.order.Remove(el)
+	delete(l.windows, el.Value.(*limitWindow).key)
 }
 
 // loginLimiter applies loginLimits, one windowLimiter per window.
@@ -103,12 +129,12 @@ func rateLimitExceeded(e echo.Context) error {
 // client assertion replay caches.
 const oauthLimitWindow = time.Minute
 
-// oauthLimiterMaxKeys caps the addresses the OAuth limiter tracks (about
-// 100 bytes each). At the cap, new addresses are refused (fail closed) until
-// the next sweep, at most oauthLimitWindow later. Filling it takes requests
-// from 100k distinct addresses or IPv6 /64s within one window; failing open
-// instead would let such a botnet bypass the limits and fill the replay
-// caches, refusing everyone for longer.
+// oauthLimiterMaxKeys caps the addresses (IPv4) and /64s (IPv6) the OAuth
+// limiter tracks, about 100 bytes each. At the cap the least recently charged
+// key is evicted rather than a new address refused: a single /48 holds 65k
+// /64s, so failing closed would let one host refuse every address it had not
+// seen recently. Eviction can reset a flooding address's own count, but only
+// after it has pushed out the whole cap of other keys.
 const oauthLimiterMaxKeys = 100_000
 
 var oauthEndpointLimits = map[string]int{

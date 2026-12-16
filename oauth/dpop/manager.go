@@ -124,6 +124,11 @@ func (dm *Manager) ConsumeResourceProof(p *Proof, sub string) error {
 	return consumeProof(dm.resourceJTIs, 0, sub, p)
 }
 
+// RecordedProofs returns how many proof jtis are held across all pools.
+func (dm *Manager) RecordedProofs() int {
+	return dm.oauthJTIs.Len(parProofPool) + dm.oauthJTIs.Len(tokenProofPool) + dm.resourceJTIs.Len(0)
+}
+
 func consumeProof(c *ReplayCache, pool int, namespace string, p *Proof) error {
 	unique, err := c.Unique(pool, namespace, p.JTI, constants.DpopReplayTTL)
 	if err != nil {

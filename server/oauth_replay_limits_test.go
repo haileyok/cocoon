@@ -17,13 +17,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo/v4"
 	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // attachOauthProviderWith is attachOauthProvider with args adjusted by edit,
@@ -88,43 +91,6 @@ func TestParRecordsDpopProof(t *testing.T) {
 	if rec := pushPar(t, s, form, proof); rec.Code != 400 || decodeOauthError(t, rec) != "invalid_dpop_proof" {
 		t.Fatalf("replayed proof: %d %s, want 400 invalid_dpop_proof", rec.Code, rec.Body.String())
 	}
-}
-
-// A full DPoP or client assertion cache is a temporary server condition:
-// 503 temporarily_unavailable with Retry-After, not a 400.
-func TestParFullReplayCacheIs503(t *testing.T) {
-	t.Run("dpop", func(t *testing.T) {
-		s := newTestServer(t)
-		attachOauthProviderWith(t, s, func(a *provider.Args) { a.DpopManagerArgs.ParProofLimits = limits(1, 1) })
-		form, _ := url.ParseQuery(parForm("http://127.0.0.1/"))
-		for i, want := range []int{201, 503} {
-			rec := pushPar(t, s, form, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil))
-			if rec.Code != want {
-				t.Fatalf("push %d: %d %s, want %d", i, rec.Code, rec.Body.String(), want)
-			}
-			if want == 503 {
-				assertTemporarilyUnavailable(t, rec)
-			}
-		}
-	})
-	t.Run("client assertion", func(t *testing.T) {
-		s := newTestServer(t)
-		attachOauthProviderWith(t, s, func(a *provider.Args) { a.ParAssertionLimits = limits(1, 1) })
-		c := newConfidentialClient(t)
-		form, _ := url.ParseQuery(parForm("https://example.com/callback"))
-		form.Set("client_id", c.id)
-		form.Set("client_assertion_type", constants.ClientAssertionTypeJwtBearer)
-		for i, want := range []int{201, 503} {
-			form.Set("client_assertion", c.assertion(t, nil))
-			rec := pushPar(t, s, form, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil))
-			if rec.Code != want {
-				t.Fatalf("push %d: %d %s, want %d", i, rec.Code, rec.Body.String(), want)
-			}
-			if want == 503 {
-				assertTemporarilyUnavailable(t, rec)
-			}
-		}
-	})
 }
 
 // seedResourceGrant stores an access token bound to priv's DPoP key.
@@ -389,7 +355,8 @@ func TestParFloodDoesNotBlockRefresh(t *testing.T) {
 		f.Set("client_assertion", flooder.assertion(t, nil))
 		return f
 	}
-	for i, want := range []int{201, 503, 503} {
+	// The PAR pools fail open, so the flood itself succeeds; it fills them.
+	for i, want := range []int{201, 201, 201} {
 		rec := pushPar(t, s, parFormFor(), newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil))
 		if rec.Code != want {
 			t.Fatalf("flood push %d: %d %s, want %d", i, rec.Code, rec.Body.String(), want)
@@ -453,49 +420,73 @@ func TestClientAddressKey(t *testing.T) {
 	}
 }
 
-// At its key cap the limiter refuses new keys (fail closed) but keeps
-// serving keys it already tracks, until finished windows are swept.
-func TestWindowLimiterKeyCapFailsClosed(t *testing.T) {
-	var l windowLimiter
-	now := time.Unix(1_700_000_000, 0)
-	for _, k := range []string{"a", "b"} {
-		if !l.takeCapped(k, time.Minute, 10, 2, now) {
-			t.Fatalf("key %s refused below the cap", k)
+// The PAR pools fail open: when one is full a new, valid pushed request is
+// still accepted (unrecorded, and counted), but a jti that was recorded is
+// still refused.
+func TestParFullReplayPoolFailsOpen(t *testing.T) {
+	t.Run("dpop", func(t *testing.T) {
+		s := newTestServer(t)
+		attachOauthProviderWith(t, s, func(a *provider.Args) { a.DpopManagerArgs.ParProofLimits = limits(1, 1) })
+		form, _ := url.ParseQuery(parForm("http://127.0.0.1/"))
+		first := newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)
+		if rec := pushPar(t, s, form, first); rec.Code != 201 {
+			t.Fatalf("first push: %d %s", rec.Code, rec.Body.String())
 		}
-	}
-	if l.takeCapped("c", time.Minute, 10, 2, now) {
-		t.Fatal("a new key was admitted past the cap")
-	}
-	if !l.takeCapped("a", time.Minute, 10, 2, now) {
-		t.Fatal("a tracked key was refused at the cap")
-	}
-	if !l.takeCapped("c", time.Minute, 10, 2, now.Add(time.Minute)) {
-		t.Fatal("new key still refused after the sweep")
-	}
+		before := testutil.ToFloat64(metrics.OauthReplayUnrecorded.WithLabelValues("par_dpop"))
+		if rec := pushPar(t, s, form, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)); rec.Code != 201 {
+			t.Fatalf("push with the pool full: %d %s, want 201", rec.Code, rec.Body.String())
+		}
+		if got := testutil.ToFloat64(metrics.OauthReplayUnrecorded.WithLabelValues("par_dpop")) - before; got != 1 {
+			t.Fatalf("unrecorded counter rose by %v, want 1", got)
+		}
+		if rec := pushPar(t, s, form, first); rec.Code != 400 || decodeOauthError(t, rec) != "invalid_dpop_proof" {
+			t.Fatalf("replay of a recorded proof: %d %s, want 400 invalid_dpop_proof", rec.Code, rec.Body.String())
+		}
+	})
+	t.Run("client assertion", func(t *testing.T) {
+		s := newTestServer(t)
+		attachOauthProviderWith(t, s, func(a *provider.Args) { a.ParAssertionLimits = limits(1, 1) })
+		c := newConfidentialClient(t)
+		form, _ := url.ParseQuery(parForm("https://example.com/callback"))
+		form.Set("client_id", c.id)
+		form.Set("client_assertion_type", constants.ClientAssertionTypeJwtBearer)
+		first := c.assertion(t, nil)
+		for i, assertion := range []string{first, c.assertion(t, nil)} {
+			form.Set("client_assertion", assertion)
+			if rec := pushPar(t, s, form, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)); rec.Code != 201 {
+				t.Fatalf("push %d: %d %s, want 201", i, rec.Code, rec.Body.String())
+			}
+		}
+		form.Set("client_assertion", first)
+		if rec := pushPar(t, s, form, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)); rec.Code != 400 || decodeOauthError(t, rec) != "invalid_grant" {
+			t.Fatalf("replay of a recorded assertion: %d %s, want 400 invalid_grant", rec.Code, rec.Body.String())
+		}
+	})
 }
 
 // A pushed request refused by its checks (here an unregistered redirect_uri)
-// records nothing, so it cannot use up the PAR pool.
-func TestParFailedRequestDoesNotConsumeReplayCapacity(t *testing.T) {
+// does not record its proof: the same proof then works for a valid request.
+func TestParFailedRequestDoesNotRecordProof(t *testing.T) {
 	s := newTestServer(t)
-	attachOauthProviderWith(t, s, func(a *provider.Args) { a.DpopManagerArgs.ParProofLimits = limits(1, 1) })
+	attachOauthProvider(t, s)
+	proof := newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)
 	bad, _ := url.ParseQuery(parForm("https://evil.example.com/cb"))
-	if rec := pushPar(t, s, bad, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)); rec.Code != 400 {
+	if rec := pushPar(t, s, bad, proof); rec.Code != 400 {
 		t.Fatalf("bad push: %d %s", rec.Code, rec.Body.String())
 	}
 	good, _ := url.ParseQuery(parForm("http://127.0.0.1/"))
-	if rec := pushPar(t, s, good, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)); rec.Code != 201 {
-		t.Fatalf("valid push after a refused one: %d %s, want 201", rec.Code, rec.Body.String())
+	if rec := pushPar(t, s, good, proof); rec.Code != 201 {
+		t.Fatalf("valid push with the refused request's proof: %d %s, want 201", rec.Code, rec.Body.String())
 	}
 }
 
 // Revocation does not record proofs: they are optional there and a replay
-// grants nothing, so revoke requests cannot fill the PAR or token pools.
+// grants nothing, so revoke requests cannot fill the token pool.
 func TestRevokeDoesNotRecordProofs(t *testing.T) {
 	s, account := endpointTestServer(t)
 	attachOauthProviderWith(t, s, func(a *provider.Args) {
-		a.DpopManagerArgs.ParProofLimits = limits(1, 1)
 		a.DpopManagerArgs.TokenProofLimits = limits(1, 1)
+		a.DpopManagerArgs.ParProofLimits = limits(1, 1)
 	})
 	for i := 0; i < 3; i++ {
 		c, rec := newRequestContext(http.MethodPost, "/oauth/revoke", revokeForm("http://localhost", "unknown"), map[string]string{
@@ -509,9 +500,8 @@ func TestRevokeDoesNotRecordProofs(t *testing.T) {
 			t.Fatalf("revoke: %d", rec.Code)
 		}
 	}
-	good, _ := url.ParseQuery(parForm("http://127.0.0.1/"))
-	if rec := pushPar(t, s, good, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)); rec.Code != 201 {
-		t.Fatalf("PAR after revokes: %d %s, want 201", rec.Code, rec.Body.String())
+	if n := s.oauthProvider.DpopManager.RecordedProofs(); n != 0 {
+		t.Fatalf("revocation recorded %d proofs", n)
 	}
 	auth, form := authorizationCodeFixture(t, s, account)
 	if err := s.db.Create(t.Context(), &auth, nil).Error; err != nil {
@@ -519,5 +509,133 @@ func TestRevokeDoesNotRecordProofs(t *testing.T) {
 	}
 	if w := tokenRequest(t, s, form, ""); w.Code != 200 {
 		t.Fatalf("token after revokes: %d %s, want 200", w.Code, w.Body.String())
+	}
+}
+
+// At its key cap the limiter evicts rather than refuses: a new address is
+// admitted, and the least recently charged key is the one forgotten.
+func TestWindowLimiterKeyCapEvicts(t *testing.T) {
+	var l windowLimiter
+	now := time.Unix(1_700_000_000, 0)
+	const limit, cap = 2, 2
+	for _, k := range []string{"a", "b", "a"} {
+		if !l.takeCapped(k, time.Minute, limit, cap, now) {
+			t.Fatalf("key %s refused", k)
+		}
+	}
+	if !l.takeCapped("c", time.Minute, limit, cap, now) {
+		t.Fatal("a full limiter refused a new address")
+	}
+	if len(l.windows) != cap {
+		t.Fatalf("limiter tracks %d keys, cap %d", len(l.windows), cap)
+	}
+	// "a" was charged after "b", so "b" went and "a" keeps its count.
+	if l.takeCapped("a", time.Minute, limit, cap, now) {
+		t.Fatal("the most recently charged key was evicted instead of the least")
+	}
+}
+
+// At its cap the limiter first drops the least recently charged keys whose
+// window has finished, all of them, not just one, before it would evict a
+// live key.
+func TestWindowLimiterKeyCapDropsFinishedFirst(t *testing.T) {
+	var l windowLimiter
+	t0 := time.Unix(1_700_000_000, 0)
+	l.takeCapped("old-1", time.Minute, 1, 3, t0)                    // windows end at t0+60s, t0+61s
+	l.takeCapped("old-2", time.Minute, 1, 3, t0.Add(time.Second))   //
+	l.takeCapped("live", time.Minute, 1, 3, t0.Add(30*time.Second)) // still live at t0+70s
+	l.lastSweep = t0.Add(65 * time.Second)                          // no periodic sweep due
+	if !l.takeCapped("new", time.Minute, 1, 3, t0.Add(70*time.Second)) {
+		t.Fatal("new address refused")
+	}
+	if _, ok := l.windows["old-2"]; ok || len(l.windows) != 2 {
+		t.Fatalf("finished keys not all dropped: %d keys tracked, want 2 (live, new)", len(l.windows))
+	}
+	if l.takeCapped("live", time.Minute, 1, 3, t0.Add(70*time.Second)) {
+		t.Fatal("a live key was evicted while finished ones were available")
+	}
+}
+
+// Password sign-in attempts from one IPv6 /64 share a limit.
+func TestLoginLimiterGroupsIPv6By64(t *testing.T) {
+	var l loginLimiter
+	attempt := func(ip string) bool {
+		r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.createSession", nil)
+		r.RemoteAddr = "[" + ip + "]:1234"
+		return l.allow(echo.New().NewContext(r, httptest.NewRecorder()), "alice.test")
+	}
+	limit := loginLimits[0].limit
+	for i := 0; i < limit; i++ {
+		if !attempt(fmt.Sprintf("2001:db8:7:8::%x", i+1)) {
+			t.Fatalf("attempt %d refused early", i)
+		}
+	}
+	if attempt("2001:db8:7:8:ffff::1") {
+		t.Fatal("another address in the same /64 was not limited")
+	}
+	if !attempt("2001:db8:7:9::1") {
+		t.Fatal("a different /64 was limited")
+	}
+}
+
+// Token proofs count against the account's share: one account at its quota
+// is refused while another account's exchange works.
+func TestTokenProofQuotaPerAccount(t *testing.T) {
+	s, alice := endpointTestServer(t)
+	attachOauthProviderWith(t, s, func(a *provider.Args) { a.DpopManagerArgs.TokenProofLimits = limits(100, 1) })
+	bob := s.createTestAccount(t, "bob.pds.test")
+	exchange := func(account *testAccount, n int) *httptest.ResponseRecorder {
+		auth, form := authorizationCodeFixture(t, s, account)
+		auth.RequestId = fmt.Sprintf("quota-request-%d", n)
+		auth.Code = to.StringPtr(fmt.Sprintf("quota-code-%d", n))
+		form.Set("code", *auth.Code)
+		if err := s.db.Create(t.Context(), &auth, nil).Error; err != nil {
+			t.Fatal(err)
+		}
+		return tokenRequest(t, s, form, "")
+	}
+	if w := exchange(alice, 1); w.Code != 200 {
+		t.Fatalf("alice first: %d %s", w.Code, w.Body.String())
+	}
+	assertTemporarilyUnavailable(t, exchange(alice, 2))
+	if w := exchange(bob, 3); w.Code != 200 {
+		t.Fatalf("bob refused because alice used her share: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// A refresh that fails its checks (wrong DPoP key, wrong client) records
+// nothing, so it cannot use up the token pool before a valid refresh.
+func TestTokenRefreshFailuresDoNotConsumeReplayCapacity(t *testing.T) {
+	for _, failure := range []string{"wrong dpop key", "wrong client"} {
+		t.Run(failure, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			attachOauthProviderWith(t, s, func(a *provider.Args) { a.DpopManagerArgs.TokenProofLimits = limits(1, 1) })
+			auth, _ := authorizationCodeFixture(t, s, account)
+			for _, n := range []string{"1", "2"} {
+				tok := provider.OauthToken{
+					ClientId: "http://localhost", ClientAuth: provider.ClientAuth{Method: "none"}, Sub: account.Did,
+					Parameters: auth.Parameters, Token: "access-" + n, RefreshToken: "refresh-" + n,
+					ExpiresAt: time.Now().Add(-time.Hour),
+				}
+				if err := s.db.Create(t.Context(), &tok, nil).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			bad := url.Values{"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {"refresh-1"}}
+			dpopHeader := ""
+			switch failure {
+			case "wrong dpop key":
+				dpopHeader = newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/token", nil)
+			case "wrong client":
+				bad.Set("client_id", "http://localhost/")
+			}
+			if w := tokenRequest(t, s, bad, dpopHeader); w.Code != 400 || decodeOauthError(t, w) != "invalid_grant" {
+				t.Fatalf("failing refresh: %d %s, want 400 invalid_grant", w.Code, w.Body.String())
+			}
+			good := url.Values{"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {"refresh-2"}}
+			if w := tokenRequest(t, s, good, ""); w.Code != 200 {
+				t.Fatalf("valid refresh after a failed one: %d %s, want 200", w.Code, w.Body.String())
+			}
+		})
 	}
 }

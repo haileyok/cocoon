@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo/v4"
@@ -64,14 +65,29 @@ func replayRecordError(e echo.Context, err error) error {
 // recordParCredentials records the DPoP proof and client assertion of a
 // pushed authorization request that passed every check, against the
 // client's share of the PAR pools. It returns a non-nil response error if
-// the request must be refused.
+// the request must be refused: when a jti is already recorded.
+//
+// The PAR pools fail open. client_ids cost nothing to vary, so anyone can
+// fill them, and refusing would block every new sign-in. A PAR proof cannot
+// be reused elsewhere (htu pins the path), and replaying a pushed request
+// grants nothing without the DPoP key and the user's consent. So when a pool
+// or quota is full the request proceeds unrecorded, as with the reference,
+// which has no cap; it is logged and counted.
 func (s *Server) recordParCredentials(e echo.Context, proof *dpop.Proof, clientID string, auth *provider.ClientAuth) (handled bool, err error) {
+	failOpen := func(kind string, err error) error {
+		if errors.Is(err, dpop.ErrReplayCacheFull) {
+			metrics.OauthReplayUnrecorded.WithLabelValues(kind).Inc()
+			s.logger.Warn("replay pool full, accepting PAR credential unrecorded", "kind", kind, "client_id", clientID)
+			return nil
+		}
+		return err
+	}
 	if proof != nil {
-		if err := s.oauthProvider.DpopManager.ConsumeParProof(proof, clientID); err != nil {
+		if err := failOpen("par_dpop", s.oauthProvider.DpopManager.ConsumeParProof(proof, clientID)); err != nil {
 			return true, replayRecordError(e, err)
 		}
 	}
-	if err := s.oauthProvider.ConsumeParAssertion(clientID, auth); err != nil {
+	if err := failOpen("par_assertion", s.oauthProvider.ConsumeParAssertion(clientID, auth)); err != nil {
 		return true, replayRecordError(e, err)
 	}
 	return false, nil
