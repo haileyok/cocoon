@@ -29,7 +29,36 @@ const (
 	maxOauthRefreshLifetime = constants.ConfidentialClientRefreshLifetime
 
 	oauthTokenCleanupInterval = time.Hour
+
+	// authorizationRequestPruneDelay is how long an authorization request is
+	// kept after it expires. The reference PDS keeps one 10 minutes
+	// (removeOldExpiredQB), so someone who comes back to an expired sign-in
+	// is told it expired, rather than that it doesn't exist. Cocoon keeps it
+	// an hour more. SQLite stores expires_at as text in the server's local
+	// zone, and the prune compares it as text, so in the hour after clocks go
+	// back, a request that has not expired can sort before the cutoff.
+	authorizationRequestPruneDelay = 10*time.Minute + time.Hour
 )
+
+// Variables so tests can change them.
+var (
+	// authorizationRequestPruneBatchSize is the most authorization requests
+	// one prune statement deletes.
+	authorizationRequestPruneBatchSize = 1000
+	// authorizationRequestPrunePause is the wait between full batches. A
+	// SQLite write that finds the database locked sleeps up to 100ms before
+	// it tries again, so with no pause, other writes could wait out the
+	// whole prune and fail at the busy timeout.
+	authorizationRequestPrunePause = 100 * time.Millisecond
+)
+
+// pruneAuthorizationRequestsBatchSQL deletes one batch of authorization
+// requests that expired before the cutoff. The batch is picked in expires_at
+// order, so it is read off the expires_at index and stops at the cutoff, and
+// deleted by id, the primary key on SQLite and the primary key's first
+// column on Postgres.
+const pruneAuthorizationRequestsBatchSQL = "DELETE FROM oauth_authorization_requests WHERE id IN (" +
+	"SELECT id FROM oauth_authorization_requests WHERE expires_at < ? ORDER BY expires_at LIMIT ?)"
 
 // accountSession is one signed-in OAuth session shown on the account page.
 type accountSession struct {
@@ -260,15 +289,63 @@ func (s *Server) pruneOauthTokens(ctx context.Context, now time.Time) (int64, er
 	return n, res.Error
 }
 
+// pruneOauthAuthorizationRequests deletes authorization requests that can no
+// longer be used: those that expired more than authorizationRequestPruneDelay
+// before now. Abandoned requests are otherwise never deleted, and anyone can
+// create them through PAR.
+//
+// expires_at is the deadline in every state of a request. PAR sets it
+// ParExpiresIn ahead. Before consent, each authorize page view moves it
+// ParExpiresIn ahead, and consent issues the code and moves it
+// AuthorizationInactivityTimeout ahead for the exchange. Past expires_at the
+// authorize page and consent refuse the request, and the token endpoint
+// refuses its code, answering just as for an unknown code. Neither extension
+// can revive an expired request: each runs only after the handler has found
+// the request unexpired, and neither applies once a code is issued. So once
+// expired, with a code or without, a request is only ever shown as expired
+// or rejected, and the delay keeps it for that.
+//
+// It deletes in batches, each its own statement, so a large backlog never
+// holds the SQLite write lock for long, and pauses between them so other
+// writes get in.
+func (s *Server) pruneOauthAuthorizationRequests(ctx context.Context, now time.Time) (int64, error) {
+	cutoff := now.Add(-authorizationRequestPruneDelay)
+	var n int64
+	for {
+		res := s.db.Exec(ctx, pruneAuthorizationRequestsBatchSQL, nil, cutoff, authorizationRequestPruneBatchSize)
+		if res.Error != nil {
+			return n, res.Error
+		}
+		n += res.RowsAffected
+		if res.RowsAffected < int64(authorizationRequestPruneBatchSize) {
+			return n, nil
+		}
+		pause := time.NewTimer(authorizationRequestPrunePause)
+		select {
+		case <-ctx.Done():
+			pause.Stop()
+			return n, ctx.Err()
+		case <-pause.C:
+		}
+	}
+}
+
 func (s *Server) oauthTokenCleanupRoutine(ctx context.Context) {
 	run := func() {
-		n, err := s.pruneOauthTokens(ctx, time.Now())
+		now := time.Now()
+		n, err := s.pruneOauthTokens(ctx, now)
 		if err != nil {
 			s.logger.Error("pruning expired oauth tokens", "error", err)
-			return
-		}
-		if n > 0 {
+		} else if n > 0 {
 			s.logger.Info("pruned expired oauth tokens", "count", n)
+		}
+
+		n, err = s.pruneOauthAuthorizationRequests(ctx, now)
+		if n > 0 {
+			s.logger.Info("pruned expired oauth authorization requests", "count", n)
+		}
+		if err != nil && ctx.Err() == nil {
+			s.logger.Error("pruning expired oauth authorization requests", "error", err)
 		}
 	}
 

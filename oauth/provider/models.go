@@ -94,7 +94,12 @@ type OauthAuthorizationRequest struct {
 	DeviceId       *string
 	Sub            *string
 	SessionVersion int64 `gorm:"not null;default:0"`
-	Code           *string
-	Accepted       *bool
-	Ip             string
+	// Code is looked up on every token exchange. The index covers only rows
+	// with a code: anyone can add requests through PAR, and until consent
+	// they have none. A query on code = ? implies code IS NOT NULL, so SQLite
+	// and Postgres both use it. The reference PDS has the same partial index,
+	// authorization_request_code_idx.
+	Code     *string `gorm:"index:idx_oauth_authorization_requests_code,where:code IS NOT NULL"`
+	Accepted *bool
+	Ip       string
 }
