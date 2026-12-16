@@ -472,8 +472,10 @@ func mustCID(t *testing.T, s string) cbor.CID {
 	return c
 }
 
-// A commit with no ops at all (an empty batch reaching RepoMan) still
-// carries the tree's root, without which indigo cannot load the tree.
+// A batch whose writes cancel out (create then delete one key) commits a
+// new rev that lists no ops, and its CAR still carries the tree's root, so
+// both verifiers accept it. (An empty batch is refused before RepoMan
+// commits; CommitCAR with no ops at all is checked in repocore.)
 func TestApplyWritesZeroOpCommitVerifies(t *testing.T) {
 	for _, name := range []string{"empty-tree", "with-record"} {
 		t.Run(name, func(t *testing.T) {
@@ -484,7 +486,10 @@ func TestApplyWritesZeroOpCommitVerifies(t *testing.T) {
 				mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("existing"), Record: rmPostRecord("x")})
 			}
 			before := mustRepoActor(t, s, acct.Did).Repo
-			evt, blocks := applyCapture(t, s, acct)
+			evt, blocks := applyCapture(t, s, acct,
+				Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("transient"), Record: rmPostRecord("gone")},
+				Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr("transient")},
+			)
 			if len(evt.Ops) != 0 || evt.Rev <= before.Rev {
 				t.Fatalf("rev %s ops %+v, want a new rev and no ops", evt.Rev, evt.Ops)
 			}
