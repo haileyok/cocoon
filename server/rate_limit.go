@@ -118,11 +118,13 @@ const oauthLimitWindow = time.Minute
 
 // oauthLimiterMaxKeys caps the addresses (IPv4) and /64s (IPv6) the OAuth
 // limiter tracks, and separately the /48s, about 200 bytes each. At the cap
-// the least recently charged key is evicted rather than a new address
-// refused: a single /48 holds 65k /64s, so failing closed would let one host
-// refuse every address it had not seen recently. Cycling through more /64s
-// than the cap resets each one's count, but every /64 is also counted against
-// its /48, and an attacker would need more /48s than the cap to reset those.
+// the least recently used key is evicted rather than a new address refused:
+// a single /48 holds 65k /64s, so failing closed would let one host refuse
+// every address it had not seen recently. Cycling through more /64s than the
+// cap resets each one's count, but every /64 is also counted against its
+// /48. The three endpoints share the /48 tier, so resetting a /48's count by
+// eviction would take about a third of the cap in other /48s (33.4k), each
+// sending to all three.
 const oauthLimiterMaxKeys = 100_000
 
 var oauthEndpointLimits = map[string]int{

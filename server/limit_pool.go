@@ -30,7 +30,8 @@ const (
 	// deleteAccount and space notifications).
 	noKeyCap = -1
 	// siteLimitFactor is how many hosts' worth of events an IPv6 /48 is
-	// allowed, in every window, when a pool counts client addresses.
+	// allowed in a rule's shortest window, when a pool counts client
+	// addresses. Its longer windows apply per host only.
 	siteLimitFactor = 8
 )
 
@@ -40,21 +41,23 @@ const (
 // one pool must give rules with the same windows in the same order; the
 // limits may differ (the OAuth endpoints share a pool).
 //
-// An event is allowed if every window of every tier it is counted in has
+// An event is allowed if every window it is counted in, in every tier, has
 // room. A refused event is charged nowhere.
 //
-// Keys are dropped as soon as all of their windows have finished. Each window
-// keeps its live keys in a list in the order the windows started, which, as
-// every key's window has the same length, is also the order they finish. So
-// finished keys are found at the fronts of those lists, however recently they
-// were charged.
+// A key is dropped once all of its windows have finished, at the next call
+// that uses its tier (the /48 tier is used only by IPv6 calls; until then
+// its keys are bounded by its cap). Each window keeps its live keys in a list
+// in the order the windows started, which, as every key's window has the
+// same length, is also the order they finish. So finished keys are found at
+// the fronts of those lists, however recently they were charged.
 //
 // A pool never refuses a key for want of room. At maxKeys, once finished keys
 // are gone, a new key evicts the key least recently charged or refused, which
 // resets that key's counts. A key that keeps sending, even refused, stays at
 // the back, so resetting a client's count takes more keys sent from after it
 // than the cap. allowClient's /48 tier is what keeps an IPv6 client, with
-// 65,536 /64s to a /48, from doing that.
+// 65,536 /64s to a /48, from doing that: the /48 tier has a cap of its own,
+// which /64s can't use up.
 //
 // Every call is O(1) amortized: a key goes onto a window's live list once
 // each time that window starts and comes off it at most once, eviction takes
@@ -129,9 +132,13 @@ func (p *limitPool) allow(r limitRule, key string, now time.Time) bool {
 
 // allowClient records one event from the client at ip, keyed by prefix and
 // the client's host (see clientAddressKey), if r allows it. For an IPv6
-// client it is also counted against the client's /48, which is allowed
-// siteLimitFactor times each limit: a /48 holds 65,536 /64s, and without a
-// limit on the /48 one holder could send from as many hosts as it liked.
+// client it is also counted against the client's /48 in r's shortest window,
+// which the /48 is allowed siteLimitFactor times: a /48 holds 65,536 /64s,
+// and without a limit on the /48 one holder could send from as many hosts
+// as it liked. Only the shortest window, because a /48 is often not one
+// site (an ISP's customers, a carrier's phones, a cloud's tenants): a
+// neighbour who spends the /48's budget blocks the others for that window at
+// most, not for a day.
 func (p *limitPool) allowClient(r limitRule, prefix, ip string, now time.Time) bool {
 	host, site, ok := clientKeys(ip)
 	if !ok {
@@ -150,12 +157,16 @@ func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite 
 	defer p.mu.Unlock()
 	p.fixWindows(r.limits)
 	type count struct {
-		tier   *limitTier
-		key    string
-		factor int
-		e      *limitEntry
+		tier    *limitTier
+		key     string
+		factor  int
+		windows uint8 // bit i set: counted in window i
+		e       *limitEntry
 	}
-	counts := [2]count{{&p.keys, key, 1, nil}, {&p.sites, site, siteLimitFactor, nil}}
+	counts := [2]count{
+		{&p.keys, key, 1, 1<<p.nwin - 1, nil},
+		{&p.sites, site, siteLimitFactor, 1 << shortestWindow(r.limits), nil},
+	}
 	n := 1
 	if withSite {
 		n = 2
@@ -165,7 +176,7 @@ func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite 
 		c := &counts[i]
 		c.tier.dropFinished(p.windows[:p.nwin], now)
 		c.e = c.tier.entries[c.key]
-		if c.e != nil && !c.e.hasRoom(r.limits, c.factor, now) {
+		if c.e != nil && !c.e.hasRoom(r.limits, c.windows, c.factor, now) {
 			ok = false
 		}
 	}
@@ -185,7 +196,7 @@ func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite 
 		if c.e == nil {
 			c.e = c.tier.admit(c.key, maxKeys)
 		}
-		c.tier.charge(c.e, r.limits, now)
+		c.tier.charge(c.e, r.limits, c.windows, now)
 		c.tier.touch(c.e)
 	}
 	return true
@@ -240,10 +251,24 @@ func (e *limitEntry) isLive(nwin int) bool {
 	return false
 }
 
-// hasRoom reports whether every live window of e is under its limit times
-// factor.
-func (e *limitEntry) hasRoom(limits []rateLimit, factor int, now time.Time) bool {
+// shortestWindow returns the index of the shortest of limits' windows.
+func shortestWindow(limits []rateLimit) int {
+	s := 0
 	for i, lim := range limits {
+		if lim.window < limits[s].window {
+			s = i
+		}
+	}
+	return s
+}
+
+// hasRoom reports whether each live window of e in windows (a bit per
+// window) is under its limit times factor.
+func (e *limitEntry) hasRoom(limits []rateLimit, windows uint8, factor int, now time.Time) bool {
+	for i, lim := range limits {
+		if windows&(1<<i) == 0 {
+			continue
+		}
 		if now.Sub(e.starts[i]) < lim.window && e.counts[i] >= lim.limit*factor {
 			return false
 		}
@@ -251,10 +276,13 @@ func (e *limitEntry) hasRoom(limits []rateLimit, factor int, now time.Time) bool
 	return true
 }
 
-// charge counts one event in every window of e, starting afresh any window
-// that has finished.
-func (t *limitTier) charge(e *limitEntry, limits []rateLimit, now time.Time) {
+// charge counts one event in each window of e in windows (a bit per
+// window), starting afresh any that has finished.
+func (t *limitTier) charge(e *limitEntry, limits []rateLimit, windows uint8, now time.Time) {
 	for i, lim := range limits {
+		if windows&(1<<i) == 0 {
+			continue
+		}
 		if now.Sub(e.starts[i]) >= lim.window {
 			e.starts[i], e.counts[i] = now, 0
 			t.live[i].remove(e, 1+i)

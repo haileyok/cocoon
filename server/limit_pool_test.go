@@ -219,6 +219,30 @@ func TestLimitPoolSiteTier(t *testing.T) {
 		}
 	})
 
+	t.Run("only the shortest window applies to the /48", func(t *testing.T) {
+		var p limitPool
+		rule := limitRule{limits: []rateLimit{{time.Minute, 2}, {time.Hour, 3}}}
+		for minute := range 3 {
+			at := now.Add(time.Duration(minute) * time.Minute)
+			allowed := 0
+			for i := range 100 {
+				if p.allowClient(rule, "", v6(1, minute*100+i), at) {
+					allowed++
+				}
+			}
+			if allowed != siteBudget {
+				t.Fatalf("minute %d: 100 new /64s of one /48 got %d requests, want %d: the /48 is limited past its shortest window", minute, allowed, siteBudget)
+			}
+		}
+		// Each host still has its hourly limit.
+		host := v6(2, 0)
+		for minute := range 4 {
+			if got, want := p.allowClient(rule, "", host, now.Add(time.Duration(minute)*time.Minute)), minute < 3; got != want {
+				t.Fatalf("one host, minute %d: %v, want %v", minute, got, want)
+			}
+		}
+	})
+
 	t.Run("IPv4 addresses have no site tier", func(t *testing.T) {
 		var p limitPool
 		for i := range 100 {
@@ -232,6 +256,73 @@ func TestLimitPoolSiteTier(t *testing.T) {
 			t.Fatalf("%d site keys for IPv4 clients", n)
 		}
 	})
+}
+
+// A request its /48 refuses is charged to its host no more than to the /48,
+// even if the host had room: the host keeps its count for when the /48's
+// window ends.
+func TestLimitPoolSiteRefusalDoesNotChargeHost(t *testing.T) {
+	var p limitPool
+	rule := limitRule{limits: []rateLimit{{time.Minute, 2}}}
+	t0 := time.Unix(1_700_000_000, 0)
+	v6 := func(host int) string { return fmt.Sprintf("2001:db8:1:%x::1", host) }
+	a := v6(1000)
+	if !p.allowClient(rule, "", v6(0), t0) { // the /48's window: t0 to t0+60s
+		t.Fatal("first request refused")
+	}
+	if !p.allowClient(rule, "", a, t0.Add(30*time.Second)) { // a's window: t0+30s to t0+90s
+		t.Fatal("a's first request refused")
+	}
+	for i := 1; i < siteLimitFactor; i++ { // the rest of the /48's 16, by t0+31s
+		for range 2 {
+			if !p.allowClient(rule, "", v6(i), t0.Add(31*time.Second)) {
+				t.Fatalf("host %d refused before the /48 was full", i)
+			}
+		}
+	}
+	if p.allowClient(rule, "", a, t0.Add(32*time.Second)) {
+		t.Fatal("a allowed with its /48 full")
+	}
+	if !p.allowClient(rule, "", a, t0.Add(61*time.Second)) {
+		t.Fatal("a refused at t0+61s, in a new /48 window with 1 of its own 2 used: the /48's refusal was charged to a")
+	}
+}
+
+// /48 keys are kept in a tier of their own, with a cap of their own: hosts
+// churning through the host tier, past its cap, don't evict a /48's count.
+func TestLimitPoolSitesHaveTheirOwnTier(t *testing.T) {
+	var p limitPool
+	rule := limitRule{limits: []rateLimit{{time.Minute, 1}}, maxKeys: 4}
+	now := time.Unix(1_700_000_000, 0)
+	v6 := func(site, host int) string { return fmt.Sprintf("2001:db8:%x:%x::1", site, host) }
+	for i := range siteLimitFactor {
+		if !p.allowClient(rule, "", v6(1, i), now) {
+			t.Fatalf("host %d refused", i)
+		}
+	}
+	if _, ok := p.sites.entries["2001:db8:1::/48"]; !ok || len(p.sites.entries) != 1 {
+		t.Fatalf("site tier holds %d keys, want only 2001:db8:1::/48", len(p.sites.entries))
+	}
+	if _, ok := p.keys.entries["2001:db8:1::/48"]; ok {
+		t.Fatal("the /48's key is in the host tier")
+	}
+	for i := range 100 {
+		if !p.allowClient(rule, "", fmt.Sprintf("203.0.113.%d", i), now) {
+			t.Fatalf("IPv4 client %d refused", i)
+		}
+	}
+	if n := len(p.keys.entries); n != 4 {
+		t.Fatalf("host tier holds %d keys, want its cap of 4", n)
+	}
+	if p.allowClient(rule, "", v6(1, 100), now) {
+		t.Fatal("100 IPv4 clients evicted the full /48's count from the pool")
+	}
+	for i := 2; i < 10; i++ {
+		p.allowClient(rule, "", v6(i, 0), now)
+	}
+	if n := len(p.sites.entries); n != 4 {
+		t.Fatalf("site tier holds %d keys after 9 /48s, want its cap of 4", n)
+	}
 }
 
 func TestClientKeys(t *testing.T) {
