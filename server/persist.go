@@ -40,9 +40,10 @@ func NewDbPersister(db *gorm.DB, retention time.Duration) (*DbPersister, error) 
 		Retention: retention,
 	}
 
-	// kind of hacky. we will try and get the latest one from the db, but if it doesn't exist...well we have a problem
-	// because the relay will already have _some_ value > 0 set as a cursor, we'll want to just set this to some high value
-	// we'll just grab a current unix timestamp and set that as the cursor
+	// Resume from the newest event; pruneExpired never deletes it, so the
+	// table is only empty on a fresh database. Then a relay may still hold a
+	// cursor from some earlier store, so start from a high value: the current
+	// unix timestamp.
 	var lastEvent models.EventRecord
 	if err := db.Order("seq desc").Limit(1).First(&lastEvent).Error; err != nil {
 		if err != gorm.ErrRecordNotFound {
@@ -183,9 +184,21 @@ func (p *DbPersister) cleanupRoutine() {
 	defer ticker.Stop()
 
 	for range ticker.C {
-		cutoff := time.Now().Add(-p.Retention)
-		if err := p.Db.Where("created_at < ?", cutoff).Delete(&models.EventRecord{}).Error; err != nil {
-			continue
-		}
+		_ = p.pruneExpired(context.Background(), time.Now())
 	}
+}
+
+// pruneExpired deletes events older than the retention period, except the
+// newest event, which is kept however old it is.
+//
+// NewDbPersister resumes numbering from the highest seq in event_records, so
+// that row is the persisted high-water mark. Pruning it after an idle spell
+// longer than the retention would leave the table empty, and the next start
+// would fall back to a timestamp seed that can be below seqs already handed
+// to relays, which then see the stream go backwards.
+func (p *DbPersister) pruneExpired(ctx context.Context, now time.Time) error {
+	cutoff := now.Add(-p.Retention)
+	return p.Db.WithContext(ctx).
+		Where("created_at < ? AND seq < (SELECT MAX(seq) FROM event_records)", cutoff).
+		Delete(&models.EventRecord{}).Error
 }
