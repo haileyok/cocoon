@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
 )
 
@@ -116,5 +117,84 @@ func TestDeleteAccountPrunesEvents(t *testing.T) {
 	}
 	if !otherCommit {
 		t.Fatal("another account's commit was pruned")
+	}
+}
+
+// TestDeleteAccountRemovesSpaceData: deleteAccount must remove the account's
+// space data (the reference destroys the account's whole store, space tables
+// included), but not rows in another account's spaces that name it, nor the
+// global revoked_space_credentials and space_used_jtis.
+func TestDeleteAccountRemovesSpaceData(t *testing.T) {
+	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
+	gone := s.createTestAccount(t, "gone.test")
+	kept := s.createTestAccount(t, "kept.test")
+	db := s.db.Client()
+
+	seed := func(owner, peer string) {
+		t.Helper()
+		sp := "at:space/" + owner + "/com.example.space/self"
+		rev := "3laaaaaaaaaa2"
+		for _, row := range []any{
+			&models.Space{Did: owner, Uri: sp, Authority: owner, Type: "com.example.space", CreatedAt: "now"},
+			&models.SpacePolicy{Did: owner, Uri: sp, PolicyJson: "{}"},
+			&models.MemberspaceMember{Did: owner, Space: sp, MemberDid: peer, Read: true},
+			&models.SpaceRecord{Uri: sp + "/" + owner + "/r", Did: owner, Space: sp, Collection: "com.example.post", Rkey: "r", Cid: "c", Value: []byte("private"), RepoRev: rev, IndexedAt: "now"},
+			&models.SpaceRecordBlob{Did: owner, BlobCid: "blob-" + owner, RecordUri: sp + "/" + owner + "/r"},
+			&models.SpaceRepo{Did: owner, Space: sp, Rev: &rev},
+			&models.SpaceRecordOplog{Did: owner, Space: sp, Rev: rev, Action: "create", Uri: sp + "/r", Collection: "com.example.post", Rkey: "r"},
+			&models.SpaceWriter{Did: owner, Space: sp, WriterDid: peer, RepoRev: rev, SpaceRev: rev, Data: []byte("h")},
+			&models.SpaceNotifyRegistration{Did: owner, Space: sp, Endpoint: "https://syncer.example", Token: "t", ExpiresAt: "later"},
+			&models.SpaceNotificationRetry{Repo: owner, Space: "at:space/" + peer + "/com.example.space/self", RepoRev: rev, Data: []byte("h")},
+			&models.SpaceSyncerNotificationRetry{Space: sp, Endpoint: "https://syncer.example", Token: "t", NoticeJson: "{}"},
+			&models.SpacesMigration{Did: owner},
+			&models.RevokedSpaceCredential{Space: sp, Jti: "jti", ExpiresAt: "later"},
+			&models.SpaceUsedJti{Namespace: sp, Jti: "jti"},
+		} {
+			if err := db.Create(row).Error; err != nil {
+				t.Fatalf("seed %T: %v", row, err)
+			}
+		}
+	}
+	seed(gone.Did, kept.Did)
+	seed(kept.Did, gone.Did)
+
+	deleteTestAccount(t, s, gone, http.StatusOK)
+
+	goneSpace := "at:space/" + gone.Did + "/com.example.space/self"
+	for _, c := range []struct {
+		table, cond string
+		want        int64
+	}{
+		{"spaces", "did = ?", 0},
+		{"space_policies", "did = ?", 0},
+		{"memberspace_members", "did = ?", 0},
+		{"space_records", "did = ?", 0},
+		{"space_record_blobs", "did = ?", 0},
+		{"space_repos", "did = ?", 0},
+		{"space_record_oplogs", "did = ?", 0},
+		{"space_writers", "did = ?", 0},
+		{"space_notify_registrations", "did = ?", 0},
+		{"space_notification_retries", "repo = ?", 0},
+		{"space_syncer_notification_retries", "space = 'at:space/' || ? || '/com.example.space/self'", 0},
+		{"spaces_migrations", "did = ?", 0},
+		// Rows in the other account's space that name the deleted one.
+		{"memberspace_members", "member_did = ?", 1},
+		{"space_writers", "writer_did = ?", 1},
+		// Global in the reference too.
+		{"revoked_space_credentials", "space = 'at:space/' || ? || '/com.example.space/self'", 1},
+		{"space_used_jtis", "namespace = 'at:space/' || ? || '/com.example.space/self'", 1},
+	} {
+		if n := countWhere(t, s, c.table, c.cond, gone.Did); n != c.want {
+			t.Errorf("%s where %s: %d rows, want %d", c.table, c.cond, n, c.want)
+		}
+	}
+	for _, table := range []string{"spaces", "space_policies", "space_records", "space_record_blobs", "space_repos", "space_record_oplogs", "space_notify_registrations", "spaces_migrations"} {
+		if n := countWhere(t, s, table, "did = ?", kept.Did); n != 1 {
+			t.Errorf("%s: other account has %d rows, want 1", table, n)
+		}
+	}
+	if n := countWhere(t, s, "space_syncer_notification_retries", "space <> ?", goneSpace); n != 1 {
+		t.Errorf("other account's syncer retry: %d rows, want 1", n)
 	}
 }

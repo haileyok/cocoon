@@ -2,7 +2,10 @@ package server
 
 import (
 	"fmt"
+	"strings"
 
+	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/space"
 	"gorm.io/gorm"
 )
 
@@ -10,6 +13,9 @@ import (
 // account's rows that the handler's own statements do not cover.
 func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
 	if err := deleteAccountGrants(tx, did); err != nil {
+		return err
+	}
+	if err := deleteAccountSpaces(tx, did); err != nil {
 		return err
 	}
 	if s.evtpersister != nil {
@@ -51,3 +57,39 @@ func execAll(tx *gorm.DB, did string, stmts ...string) error {
 	}
 	return nil
 }
+
+// deleteAccountSpaces removes the account's space data. The reference keeps
+// these tables in the account's own store and deletes the store with the
+// account (ActorStore.destroy); here they share one database and carry the
+// account's DID in did, so they are deleted by it. Rows in other accounts'
+// spaces that name this one (memberspace_members.member_did,
+// space_writers.writer_did) belong to those accounts, as in the reference.
+// revoked_space_credentials and space_used_jtis are global in the reference
+// too and stay.
+func deleteAccountSpaces(tx *gorm.DB, did string) error {
+	for _, model := range []any{
+		&models.Space{}, &models.SpacePolicy{}, &models.MemberspaceMember{},
+		&models.SpaceRecord{}, &models.SpaceRecordBlob{}, &models.SpaceRepo{},
+		&models.SpaceRecordOplog{}, &models.SpaceWriter{},
+		&models.SpaceNotifyRegistration{}, &models.SpacesMigration{},
+	} {
+		if err := tx.Where("did = ?", did).Delete(model).Error; err != nil {
+			return fmt.Errorf("delete %T: %w", model, err)
+		}
+	}
+	// This account's pending notifications as a writer, and pending notices
+	// to the syncers of the spaces it governs. The retry worker would drop
+	// them once the account is gone, but would send them again if the DID
+	// were recreated first.
+	if err := tx.Where("repo = ?", did).Delete(&models.SpaceNotificationRetry{}).Error; err != nil {
+		return fmt.Errorf("delete space notification retries: %w", err)
+	}
+	// A DID may contain % and _, which LIKE would read as wildcards.
+	prefix := likeEscaper.Replace(space.SpaceURIPrefix+did+"/") + "%"
+	if err := tx.Where(`space LIKE ? ESCAPE '\'`, prefix).Delete(&models.SpaceSyncerNotificationRetry{}).Error; err != nil {
+		return fmt.Errorf("delete space syncer notification retries: %w", err)
+	}
+	return nil
+}
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`)
