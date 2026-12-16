@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"time"
@@ -47,10 +48,27 @@ func lockReservations(ctx context.Context, tx *db.DB, table string) error {
 }
 
 // expireReservations deletes reservations on table that have outlived their
-// TTL.
-func expireReservations(ctx context.Context, tx *db.DB, table string) error {
+// TTL. A reservation naming a DID may already be published in that DID's
+// document, and its key is lost with it, so each one expiring is logged.
+func expireReservations(ctx context.Context, tx *db.DB, logger *slog.Logger, table string) error {
 	now := time.Now().UTC()
-	return tx.Exec(ctx, "DELETE FROM "+table+" WHERE created_at < ? OR ("+anonymousReservation+" AND created_at < ?)", nil, now.Add(-didReservationTTL), now.Add(-anonymousReservationTTL)).Error
+	didCutoff, anonCutoff := now.Add(-didReservationTTL), now.Add(-anonymousReservationTTL)
+	const logged = 20
+	var expired []struct {
+		Did    string
+		KeyDid string
+	}
+	if err := tx.Raw(ctx, "SELECT did, key_did FROM "+table+" WHERE NOT "+anonymousReservation+" AND created_at < ? ORDER BY created_at LIMIT ?", nil, didCutoff, logged+1).Scan(&expired).Error; err != nil {
+		return err
+	}
+	for i, r := range expired {
+		if i == logged {
+			logger.Warn("more reservations for DIDs expired unconsumed", "table", table)
+			break
+		}
+		logger.Warn("reservation for a DID expired unconsumed; a DID document naming its key can no longer be served", "table", table, "did", r.Did, "key", r.KeyDid)
+	}
+	return tx.Exec(ctx, "DELETE FROM "+table+" WHERE created_at < ? OR ("+anonymousReservation+" AND created_at < ?)", nil, didCutoff, anonCutoff).Error
 }
 
 // makeReservationRoom makes room on table for one more reservation, evicting
@@ -132,7 +150,7 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 		if err := lockReservations(ctx, tx, "reserved_keys"); err != nil {
 			return err
 		}
-		if err := expireReservations(ctx, tx, "reserved_keys"); err != nil {
+		if err := expireReservations(ctx, tx, logger, "reserved_keys"); err != nil {
 			return err
 		}
 		if req.Did != nil {

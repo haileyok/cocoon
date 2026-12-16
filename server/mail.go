@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -123,13 +124,15 @@ func (s *Server) sendTwoFactorCode(email, handle, code string) error {
 	return nil
 }
 
-// defaultSMTPTimeout bounds one message's whole SMTP conversation, so a
-// server that stalls can't hold mailLk, and the mail queue's one sender, for
-// good. mailyak dials and talks with no deadline of its own.
+// defaultSMTPTimeout bounds one message's whole SMTP conversation, from
+// dialling to QUIT, so a server that stalls can't hold mailLk, and the reset
+// mail queue's one sender, for good. mailyak dials and talks with no deadline
+// of its own.
 const defaultSMTPTimeout = 30 * time.Second
 
 // sendMail delivers s.mail, already addressed to to, as mailyak's STARTTLS
-// sender would, but under a deadline. Callers hold mailLk.
+// sender would, but under one deadline for the whole exchange. Callers hold
+// mailLk.
 func (s *Server) sendMail(to string) error {
 	if s.smtpAddr == "" {
 		return errors.New("smtp is not configured")
@@ -138,6 +141,7 @@ func (s *Server) sendMail(to string) error {
 	if timeout <= 0 {
 		timeout = defaultSMTPTimeout
 	}
+	deadline := time.Now().Add(timeout)
 	body, err := s.mail.MimeBuf()
 	if err != nil {
 		return err
@@ -146,12 +150,18 @@ func (s *Server) sendMail(to string) error {
 	if err != nil {
 		host = s.smtpAddr
 	}
-	conn, err := (&net.Dialer{Timeout: timeout}).Dial("tcp", s.smtpAddr)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	dial := s.smtpDial
+	if dial == nil {
+		dial = (&net.Dialer{}).DialContext
+	}
+	conn, err := dial(ctx, "tcp", s.smtpAddr)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = conn.Close() }()
-	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+	if err := conn.SetDeadline(deadline); err != nil {
 		return err
 	}
 	c, err := smtp.NewClient(conn, host)
@@ -185,5 +195,7 @@ func (s *Server) sendMail(to string) error {
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return c.Quit()
+	// The server has accepted the message; a failed QUIT doesn't unsend it.
+	_ = c.Quit()
+	return nil
 }

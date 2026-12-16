@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
 	"sync"
 	"time"
@@ -8,14 +10,21 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// Password reset request limits, as in the reference PDS's
-// requestPasswordReset: 15 an hour and 50 a day per client IP. The same
-// limits apply per mailbox, to bound the mail one inbox can be sent; a
-// mailbox over them gets no more mail, but the request still succeeds, so it
-// neither locks the owner out nor says whether the address has an account.
+// Password reset request limits per client IP, as in the reference PDS's
+// requestPasswordReset: 15 an hour and 50 a day.
 var passwordResetLimits = []rateLimit{
 	{time.Hour, 15},
 	{24 * time.Hour, 50},
+}
+
+// resetMailboxLimits bound the reset mail one mailbox is sent: one every two
+// minutes and 15 an hour. A mailbox over them is sent nothing more for a
+// while, but the request still succeeds, and the code in its last mail stays
+// valid. There is no daily window, so requests naming someone's address can
+// hold back their mail for at most an hour.
+var resetMailboxLimits = []rateLimit{
+	{2 * time.Minute, 1},
+	{time.Hour, 15},
 }
 
 // resetPasswordLimits are the reference PDS's limits on resetPassword: 50
@@ -33,6 +42,18 @@ var keyReservationLimits = []rateLimit{
 	{24 * time.Hour, 300},
 }
 
+// unauthLimiters holds one limitPool per limit family, so no family's keys
+// can sweep, evict or crowd out another's, and mailbox keys never compete
+// with client IPs for room.
+type unauthLimiters struct {
+	resetIP        limitPool
+	resetMailbox   limitPool
+	resetAccount   limitPool
+	resetAttempt   limitPool
+	reserveSigning limitPool
+	reserveKem     limitPool
+}
+
 // maxEmailBytes is the longest address a mailbox can have (RFC 5321's path
 // limit, less the angle brackets). Longer ones are refused before any limit
 // is consulted, so they never become limiter keys.
@@ -45,37 +66,55 @@ func limitKey(ip string) string {
 	return ip
 }
 
+// limitNow is the time limits are counted at; tests replace limitClock.
+func (s *Server) limitNow() time.Time {
+	if s.limitClock != nil {
+		return s.limitClock()
+	}
+	return time.Now()
+}
+
 // allowPasswordResetFrom records one reset request from the request's client
 // IP and reports whether it is within passwordResetLimits.
 func (s *Server) allowPasswordResetFrom(e echo.Context) bool {
-	return s.unauthLimits.allow(passwordResetLimits, "reset-ip:"+limitKey(e.RealIP()), time.Now())
+	return s.unauthLimits.resetIP.allow(passwordResetLimits, limitKey(e.RealIP()), s.limitNow())
 }
 
 // allowResetMail records one reset mail to email and reports whether the
-// mailbox is within passwordResetLimits. Call it only for requests that are
+// mailbox is within resetMailboxLimits. Call it only for requests that are
 // otherwise allowed, so refused requests don't use up a mailbox's budget.
 func (s *Server) allowResetMail(email string) bool {
-	return s.unauthLimits.allow(passwordResetLimits, "reset-email:"+normalizeEmail(email), time.Now())
+	return s.unauthLimits.resetMailbox.allow(resetMailboxLimits, normalizeEmail(email), s.limitNow())
 }
 
 // allowResetForAccount records one reset request by a signed-in account and
 // reports whether it is within passwordResetLimits. It is keyed by the
 // account, not the mailbox, so requests naming the mailbox can't use it up.
 func (s *Server) allowResetForAccount(did string) bool {
-	return s.unauthLimits.allow(passwordResetLimits, "reset-account:"+did, time.Now())
+	return s.unauthLimits.resetAccount.allow(passwordResetLimits, did, s.limitNow())
 }
 
 // allowResetPasswordAttempt records one resetPassword attempt from the
 // request's client IP and reports whether it is within resetPasswordLimits.
 func (s *Server) allowResetPasswordAttempt(e echo.Context) bool {
-	return s.unauthLimits.allow(resetPasswordLimits, "reset-attempt-ip:"+limitKey(e.RealIP()), time.Now())
+	return s.unauthLimits.resetAttempt.allow(resetPasswordLimits, limitKey(e.RealIP()), s.limitNow())
 }
 
 // allowKeyReservation records one reservation of kind ("signing" or "kem")
 // from the request's client IP and reports whether it is within
 // keyReservationLimits.
 func (s *Server) allowKeyReservation(e echo.Context, kind string) bool {
-	return s.unauthLimits.allow(keyReservationLimits, "reserve-"+kind+"-ip:"+limitKey(e.RealIP()), time.Now())
+	pool := &s.unauthLimits.reserveSigning
+	if kind == "kem" {
+		pool = &s.unauthLimits.reserveKem
+	}
+	return pool.allow(keyReservationLimits, limitKey(e.RealIP()), s.limitNow())
+}
+
+// mailboxLogID identifies a mailbox in logs without writing the address.
+func mailboxLogID(email string) string {
+	sum := sha256.Sum256([]byte(normalizeEmail(email)))
+	return hex.EncodeToString(sum[:8])
 }
 
 // resetMailQueueSize bounds the reset mail waiting to go out. A request that
@@ -139,74 +178,4 @@ func runMailJob(send func()) {
 		}
 	}()
 	send()
-}
-
-// rateLimit is a number of events allowed per window.
-type rateLimit struct {
-	window time.Duration
-	limit  int
-}
-
-// maxLimiterKeys bounds each window of a keyedLimiter. When a window is full
-// of live keys, a new key is refused rather than tracked.
-const maxLimiterKeys = 100_000
-
-// keyedLimiter applies up to two rateLimits to arbitrary keys. An event is
-// counted only if every limit allows it, so refused requests cost the key
-// nothing and add no map entries.
-type keyedLimiter struct {
-	mu      sync.Mutex
-	windows [2]windowLimiter
-}
-
-func (l *keyedLimiter) allow(limits []rateLimit, key string, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for i, lim := range limits {
-		if !l.windows[i].allows(key, lim.window, lim.limit, now) {
-			return false
-		}
-	}
-	for i, lim := range limits {
-		if !l.windows[i].takeBounded(key, lim.window, lim.limit, maxLimiterKeys, now) {
-			return false
-		}
-	}
-	return true
-}
-
-// allows reports whether take would record an event for key, without
-// recording one or adding key to the map.
-func (l *windowLimiter) allows(key string, window time.Duration, limit int, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	w := l.windows[key]
-	return w == nil || now.Sub(w.start) >= window || w.n < limit
-}
-
-// takeBounded is take, but refuses a key it doesn't already track once
-// maxKeys live keys are tracked.
-func (l *windowLimiter) takeBounded(key string, window time.Duration, limit, maxKeys int, now time.Time) bool {
-	l.mu.Lock()
-	if _, tracked := l.windows[key]; !tracked && len(l.windows) >= maxKeys {
-		for k, w := range l.windows {
-			if now.Sub(w.start) >= window {
-				delete(l.windows, k)
-			}
-		}
-		l.lastSweep = now
-		if len(l.windows) >= maxKeys {
-			l.mu.Unlock()
-			return false
-		}
-	}
-	l.mu.Unlock()
-	return l.take(key, window, limit, now)
-}
-
-// keys reports how many keys the limiter tracks.
-func (l *windowLimiter) keys() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.windows)
 }

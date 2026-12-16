@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -83,15 +84,38 @@ func TestRequestPasswordResetLimitsPerIP(t *testing.T) {
 	}
 }
 
+// refreshesCode reports whether a reset request issued or refreshed did's
+// code, which it does exactly when it sends mail.
+func refreshesCode(t *testing.T, s *Server, did string, request func() int) bool {
+	t.Helper()
+	sentinel := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Second)
+	if err := s.db.Exec(context.Background(), "UPDATE repos SET password_reset_code_expires_at = ? WHERE did = ? AND password_reset_code IS NOT NULL", nil, sentinel, did).Error; err != nil {
+		t.Fatal(err)
+	}
+	if code := request(); code != 200 {
+		t.Fatalf("request: %d, want 200", code)
+	}
+	code, expires := resetCodeOf(t, s, did)
+	return code != "" && !expires.Equal(sentinel)
+}
+
 // Requests naming someone's address, from however many clients, can neither
-// get them a 429 nor stop their reset: a request refused for its IP costs the
-// mailbox nothing, a mailbox over its limit is answered 200 and sent nothing
-// more, a code already sent stays valid, and signing in avoids the mailbox
+// get them a 429 nor hold back their mail for long: a request refused for its
+// IP costs the mailbox nothing; a mailbox is sent at most one mail every two
+// minutes and 15 an hour, past which a request is answered 200, sends
+// nothing, logs the mailbox hashed, and leaves the code already sent valid;
+// and the next hour it is sent mail again. Signing in avoids the mailbox
 // limit altogether. Unknown addresses are answered the same way.
 func TestRequestPasswordResetCannotLockOutVictim(t *testing.T) {
 	s, victim := recoveryServer(t)
 	mail := recordResetMail(s)
+	var logs bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	now := time.Now()
+	s.limitClock = func() time.Time { return now }
 	const attacker = "203.0.113.7:4000"
+	ip := 0
+	fresh := func() string { ip++; return fmt.Sprintf("192.0.%d.%d:4000", 2+ip/250, ip%250) }
 
 	// The attacker uses up its IP's budget, then keeps asking for the
 	// victim's mailbox: every one is refused, and none counts against it.
@@ -111,38 +135,51 @@ func TestRequestPasswordResetCannotLockOutVictim(t *testing.T) {
 		t.Fatal("refused requests used up the victim's mailbox: no code issued")
 	}
 
-	// Now from many addresses, past the mailbox's hourly limit.
+	// Within two minutes of that mail, requests from fresh clients, for the
+	// victim or an unknown address, get 200 and send nothing.
 	for _, email := range []string{victim.Email, "nobody@test.invalid"} {
-		for i := range passwordResetLimits[0].limit + 5 {
-			if code := resetRequestFrom(s, fmt.Sprintf("192.0.2.%d:4000", i), email); code != 200 {
-				t.Fatalf("%s request %d from a fresh client: %d, want 200", email, i+1, code)
+		for range 20 {
+			if refreshesCode(t, s, victim.Did, func() int { return resetRequestFrom(s, fresh(), email) }) {
+				t.Fatalf("%s: mail sent within the two-minute cooldown", email)
 			}
 		}
 	}
-	// Past its limit, the mailbox's code is no longer refreshed or re-sent...
-	if err := s.db.Exec(context.Background(), "UPDATE repos SET password_reset_code_expires_at = ? WHERE did = ?", nil, time.Now().UTC().Add(5*time.Minute), victim.Did).Error; err != nil {
-		t.Fatal(err)
+	if !strings.Contains(logs.String(), "mailbox="+mailboxLogID(victim.Email)) || strings.Contains(logs.String(), victim.Email) {
+		t.Fatalf("dropped mail not logged by hashed mailbox: %s", logs.String())
 	}
-	_, before := resetCodeOf(t, s, victim.Did)
-	if code := resetRequestFrom(s, "198.51.100.2:4000", strings.ToUpper(victim.Email)); code != 200 {
-		t.Fatalf("victim with the mailbox over its limit: %d, want 200", code)
+
+	// Every two minutes the attacker gets one mail sent, up to 15 in the hour.
+	for i := 1; i < resetMailboxLimits[1].limit; i++ {
+		now = now.Add(resetMailboxLimits[0].window)
+		if !refreshesCode(t, s, victim.Did, func() int { return resetRequestFrom(s, fresh(), victim.Email) }) {
+			t.Fatalf("mail %d of the hour not sent", i+1)
+		}
 	}
-	if code, after := resetCodeOf(t, s, victim.Did); code != issued || !after.Equal(before) {
-		t.Fatalf("a request past the mailbox's limit changed its code: %s %v -> %s %v", issued, before, code, after)
+	now = now.Add(resetMailboxLimits[0].window)
+	if refreshesCode(t, s, victim.Did, func() int { return resetRequestFrom(s, "198.51.100.2:4000", victim.Email) }) {
+		t.Fatal("a 16th mail was sent in the hour")
 	}
-	// ...but the code already sent still resets the password.
+	// The code already sent still resets the password...
 	if w := resetWithCode(s, issued); w.Code != 200 {
 		t.Fatalf("reset with the code already sent: %d %s", w.Code, w.Body.String())
 	}
+	// ...and an hour on, the victim is sent mail again.
+	now = now.Add(resetMailboxLimits[1].window)
+	if code := resetRequestFrom(s, "198.51.100.3:4000", victim.Email); code != 200 {
+		t.Fatalf("victim an hour later: %d", code)
+	}
+	if code, _ := resetCodeOf(t, s, victim.Did); code == "" {
+		t.Fatal("no code issued an hour later")
+	}
 
 	// Signed in, the victim is limited by account, not mailbox, and is sent
-	// a code.
+	// a code even in the cooldown.
 	repo, err := s.getRepoActorByDid(context.Background(), victim.Did)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.requestPasswordReset", `{}`, nil)
-	c.Request().RemoteAddr = "198.51.100.3:4000"
+	c.Request().RemoteAddr = "198.51.100.4:4000"
 	c.Set("repo", repo)
 	sentBefore := mail.count(victim.Email)
 	if err := s.handleServerRequestPasswordReset(c); err != nil || w.Code != 200 {
@@ -150,6 +187,29 @@ func TestRequestPasswordResetCannotLockOutVictim(t *testing.T) {
 	}
 	if mail.count(victim.Email) != sentBefore+1 {
 		t.Fatal("signed-in request sent no mail")
+	}
+}
+
+// A resetPassword attempt must not reset the hourly reset-request counters:
+// each limit family has its own pool, so one family's sweep can't drop
+// another's keys.
+func TestResetPasswordAttemptKeepsHourlyCounts(t *testing.T) {
+	s, _ := recoveryServer(t)
+	now := time.Now()
+	s.limitClock = func() time.Time { return now }
+	const client = "203.0.113.7:4000"
+	for i := range passwordResetLimits[0].limit {
+		if code := resetRequestFrom(s, client, fmt.Sprintf("nobody%d@test.invalid", i)); code != 200 {
+			t.Fatalf("request %d: %d", i+1, code)
+		}
+	}
+	now = now.Add(6 * time.Minute)
+	r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.resetPassword", strings.NewReader(`{"token":"WRONG-GUESS","password":"new-password"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.RemoteAddr = "198.51.100.77:4000"
+	s.echo.ServeHTTP(httptest.NewRecorder(), r)
+	if code := resetRequestFrom(s, client, "another@test.invalid"); code != http.StatusTooManyRequests {
+		t.Fatalf("hourly limit after a resetPassword call 6 minutes later: %d, want 429", code)
 	}
 }
 
@@ -162,7 +222,7 @@ func TestRequestPasswordResetRefusedRequestsAddNoKeys(t *testing.T) {
 	for i := range passwordResetLimits[0].limit {
 		resetRequestFrom(s, attacker, fmt.Sprintf("filler%d@test.invalid", i))
 	}
-	keys := func() int { return s.unauthLimits.windows[0].keys() + s.unauthLimits.windows[1].keys() }
+	keys := func() int { return s.unauthLimits.resetIP.len() + s.unauthLimits.resetMailbox.len() }
 	before := keys()
 	pad := strings.Repeat("a", 200)
 	for i := range 500 {
@@ -178,35 +238,14 @@ func TestRequestPasswordResetRefusedRequestsAddNoKeys(t *testing.T) {
 	}
 }
 
-// A limiter window tracks at most maxKeys live keys: a new key is refused once
-// it is full, keys already tracked carry on, and finished windows make room.
-func TestWindowLimiterCapsKeys(t *testing.T) {
-	var l windowLimiter
-	now := time.Now()
-	for i := range 3 {
-		if !l.takeBounded(fmt.Sprint(i), time.Minute, 10, 3, now) {
-			t.Fatalf("key %d refused below the cap", i)
-		}
-	}
-	if l.takeBounded("new", time.Minute, 10, 3, now) {
-		t.Fatal("a new key was tracked past the cap")
-	}
-	if !l.takeBounded("0", time.Minute, 10, 3, now) {
-		t.Fatal("a tracked key was refused at the cap")
-	}
-	if !l.takeBounded("new", time.Minute, 10, 3, now.Add(2*time.Minute)) {
-		t.Fatal("finished windows did not make room")
-	}
-	if l.keys() != 1 {
-		t.Fatalf("%d keys tracked after the sweep, want 1", l.keys())
-	}
-}
-
 // Asking again while a code is unexpired sends the same code, so a later
 // request can't make an earlier mail's code useless; but only for an hour
 // after it was issued, so requests can't keep one code alive for good.
 func TestRequestPasswordResetKeepsUnexpiredCode(t *testing.T) {
 	s, account := recoveryServer(t)
+	// Space the requests past the mailbox's two-minute cooldown.
+	now := time.Now()
+	s.limitClock = func() time.Time { now = now.Add(3 * time.Minute); return now }
 	first := requestRecoveryCode(t, s, account)
 	if again := requestRecoveryCode(t, s, account); again != first {
 		t.Fatalf("second request replaced the code: %s, then %s", first, again)
@@ -564,7 +603,7 @@ func migratingAccount(t *testing.T, s *Server, did, pdsEndpoint string) *atcrypt
 func createMigratingAccount(t *testing.T, s *Server, did string, k *atcrypto.K256PrivateKey, password string) *httptest.ResponseRecorder {
 	t.Helper()
 	tok := mintServiceAuthToken(t, k.Bytes(), did, s.config.Did, "com.atproto.server.createAccount", time.Now().Add(time.Minute))
-	body, _ := json.Marshal(map[string]string{"did": did, "handle": "mover.pds.test", "email": "mover@test.invalid", "password": password})
+	body, _ := json.Marshal(map[string]string{"did": did, "handle": "mover.pds.test", "email": "mover@test.invalid", "password": password, "inviteCode": "mover-invite"})
 	c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.createAccount", string(body), map[string]string{"authorization": "Bearer " + tok})
 	if err := s.handleCreateAccount(c); err != nil {
 		t.Fatal(err)
@@ -572,28 +611,47 @@ func createMigratingAccount(t *testing.T, s *Server, did string, k *atcrypto.K25
 	return w
 }
 
-// A DID-bound reservation lasts a week. Once it has expired, createAccount
-// must not hand a DID whose document already names this PDS a new signing
-// key the document doesn't name; it refuses, as the reference PDS does for a
-// missing reservation. A DID still naming its old PDS migrates as usual,
-// with a new key it publishes afterwards.
-func TestCreateAccountAfterReservationExpires(t *testing.T) {
+// A DID-bound reservation lasts a week. When a migrating DID's document
+// already names this PDS, the account must sign with the key the document
+// names, so createAccount refuses, before spending an invite, if the
+// reservation has expired (as the reference PDS does for a missing one) or
+// holds another key (reserveSigningKey takes no session, so anyone can
+// reserve for any DID). A DID still naming its old PDS migrates as usual,
+// with a new key it publishes afterwards. An expiring DID reservation is
+// logged.
+func TestCreateAccountChecksReservationAgainstDidDoc(t *testing.T) {
 	const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+	const fresh = 3 * 24 * time.Hour
+	expired := didReservationTTL + time.Hour
 	for _, tc := range []struct {
 		name     string
 		age      time.Duration
 		endpoint string
-		want     int
+		otherKey bool // the reservation holds a key the document doesn't name
+		refusal  string
 	}{
-		{"expired, document names this PDS", didReservationTTL + time.Hour, "https://" + testHostname, 400},
-		{"expired, document names the old PDS", didReservationTTL + time.Hour, "https://old-pds.test", 200},
-		{"unexpired", 3 * 24 * time.Hour, "https://" + testHostname, 200},
+		{"expired, document names this PDS", expired, "https://" + testHostname, false, "reserved signing key does not exist"},
+		{"expired, document names the old PDS", expired, "https://old-pds.test", false, ""},
+		{"unexpired", fresh, "https://" + testHostname, false, ""},
+		{"unexpired, another key, document names this PDS", fresh, "https://" + testHostname, true, "reserved signing key does not match the DID document"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestServer(t)
+			var logs bytes.Buffer
+			s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			s.config.RequireInvite = true
+			s.insertInviteCode(t, "mover-invite", 3)
 			k := migratingAccount(t, s, did, tc.endpoint)
+			reserved := k
+			if tc.otherKey {
+				other, err := atcrypto.GenerateK256()
+				if err != nil {
+					t.Fatal(err)
+				}
+				reserved = other
+			}
 			d := did
-			if err := s.db.Client().Create(&models.ReservedKey{KeyDid: k.PublicKey().DIDKey(), Did: &d, PrivateKey: k.Bytes(), CreatedAt: time.Now().Add(-tc.age)}).Error; err != nil {
+			if err := s.db.Client().Create(&models.ReservedKey{KeyDid: reserved.PublicKey().DIDKey(), Did: &d, PrivateKey: reserved.Bytes(), CreatedAt: time.Now().Add(-tc.age)}).Error; err != nil {
 				t.Fatal(err)
 			}
 			// Any reservation sweeps expired ones.
@@ -601,24 +659,33 @@ func TestCreateAccountAfterReservationExpires(t *testing.T) {
 			if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 200 {
 				t.Fatalf("sweep: %d %v", w.Code, err)
 			}
+			if logged := strings.Contains(logs.String(), "level=WARN") && strings.Contains(logs.String(), "expired unconsumed") && strings.Contains(logs.String(), did); logged != (tc.age == expired) {
+				t.Fatalf("expiry logged=%v for a reservation %v old: %s", logged, tc.age, logs.String())
+			}
 
 			rec := createMigratingAccount(t, s, did, k, "correct-horse-battery-staple")
-			if rec.Code != tc.want {
-				t.Fatalf("createAccount: %d %s, want %d", rec.Code, rec.Body.String(), tc.want)
-			}
 			exists, err := s.accountExists(context.Background(), did)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.want != 200 {
-				if exists || !strings.Contains(rec.Body.String(), "reserved signing key does not exist") {
-					t.Fatalf("refusal: exists=%v body=%s", exists, rec.Body.String())
+			if tc.refusal != "" {
+				if rec.Code != 400 || exists || !strings.Contains(rec.Body.String(), tc.refusal) {
+					t.Fatalf("want refusal %q: %d %s, exists=%v", tc.refusal, rec.Code, rec.Body.String(), exists)
+				}
+				if n := s.inviteRemaining(t, "mover-invite"); n != 3 {
+					t.Fatalf("the refusal spent an invite use: %d remain", n)
 				}
 				return
+			}
+			if rec.Code != 200 {
+				t.Fatalf("createAccount: %d %s", rec.Code, rec.Body.String())
 			}
 			repo := mustRepoActor(t, s, did)
 			if kept := tc.age < didReservationTTL; kept != bytes.Equal(repo.SigningKey, k.Bytes()) {
 				t.Fatalf("reservation kept=%v but account key matches it=%v", kept, !kept)
+			}
+			if n := s.inviteRemaining(t, "mover-invite"); n != 2 {
+				t.Fatalf("%d invite uses remain after signup, want 2", n)
 			}
 		})
 	}

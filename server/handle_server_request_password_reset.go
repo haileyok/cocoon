@@ -18,14 +18,16 @@ type ComAtprotoServerRequestPasswordResetRequest struct {
 }
 
 // handleServerRequestPasswordReset sends a password reset code. Asked by
-// email, without a session, it answers the same way whether or not an account
-// has that address, as the reference PDS does, and sends the mail after
-// answering, so the time taken doesn't tell either.
+// email, without a session, it gives the same answer whether or not an
+// account has that address, as the reference PDS does. It sends the mail
+// after answering, so SMTP doesn't slow the answer for a real account; the
+// database write for one still can, so timing is not entirely uniform.
 //
-// Requests are limited per client IP, with 429. A mailbox that has been sent
-// its share of mail gets no more for a while, but the request still answers
-// 200 and any code already sent stays valid, so requests naming someone's
-// address can neither lock them out nor learn whether it has an account.
+// Requests are limited per client IP, with 429. A mailbox is sent at most
+// one mail every two minutes and 15 an hour: past that a request still gets
+// 200 but sends nothing, and the code already sent stays valid, so requests
+// naming someone's address can't lock them out with 429 or hold back their
+// mail for more than an hour.
 func (s *Server) handleServerRequestPasswordReset(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleServerRequestPasswordReset")
@@ -53,6 +55,7 @@ func (s *Server) handleServerRequestPasswordReset(e echo.Context) error {
 			return rateLimitExceeded(e)
 		}
 		if !s.allowResetMail(req.Email) {
+			logger.Info("password reset mail not sent: mailbox over its limit", "mailbox", mailboxLogID(req.Email))
 			return e.NoContent(200)
 		}
 
@@ -94,7 +97,7 @@ func (s *Server) handleServerRequestPasswordReset(e echo.Context) error {
 				logger.Error("error sending email", "error", err)
 			}
 		}) {
-			logger.Warn("password reset mail not queued: the queue is full or already holds mail for this mailbox")
+			logger.Info("password reset mail not queued: the queue is full or already holds mail for this mailbox", "mailbox", mailboxLogID(email))
 		}
 		return e.NoContent(200)
 	}

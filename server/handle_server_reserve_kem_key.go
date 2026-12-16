@@ -55,7 +55,7 @@ func (s *Server) handleServerReserveKemKey(e echo.Context) error {
 		if err := lockReservations(ctx, tx, "reserved_kem_keys"); err != nil {
 			return err
 		}
-		if err := expireReservations(ctx, tx, "reserved_kem_keys"); err != nil {
+		if err := expireReservations(ctx, tx, logger, "reserved_kem_keys"); err != nil {
 			return err
 		}
 		if req.Did != nil {

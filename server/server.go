@@ -154,7 +154,9 @@ type Server struct {
 
 	// unauthLimits counts unauthenticated password reset requests and key
 	// reservations, per client IP and per mailbox; see unauth_limits.go.
-	unauthLimits keyedLimiter
+	unauthLimits unauthLimiters
+	// limitClock, if set, is the time unauthLimits count at; for tests.
+	limitClock func() time.Time
 	// resetMail sends password reset mail for requests made without a
 	// session, one at a time, from a bounded queue.
 	resetMail mailQueue
@@ -167,6 +169,8 @@ type Server struct {
 	smtpAddr    string
 	smtpAuth    smtp.Auth
 	smtpTimeout time.Duration
+	// smtpDial dials the SMTP server; nil means a net.Dialer. For tests.
+	smtpDial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 type Args struct {
