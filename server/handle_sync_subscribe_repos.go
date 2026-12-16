@@ -321,14 +321,14 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 					logger.Error("error writing outdated cursor frame", "error", err)
 					return err
 				}
-				metrics.RelaySends.WithLabelValues(ident, "OutdatedCursor").Inc()
+				metrics.RelaySends.WithLabelValues("OutdatedCursor").Inc()
 			}
 		}
 	}
 
-	metrics.RelaysConnected.WithLabelValues(ident).Inc()
+	metrics.RelaysConnected.Inc()
 	defer func() {
-		metrics.RelaysConnected.WithLabelValues(ident).Dec()
+		metrics.RelaysConnected.Dec()
 	}()
 
 	evts, evtManCancel, err := s.evtman.Subscribe(ctx, ident, func(evt *firehose.Event) bool {
@@ -394,7 +394,7 @@ forward:
 				break forward
 			}
 
-			metrics.RelaySends.WithLabelValues(ident, msgType).Inc()
+			metrics.RelaySends.WithLabelValues(msgType).Inc()
 		}
 	}
 

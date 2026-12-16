@@ -10,17 +10,21 @@ const (
 )
 
 var (
-	RelaysConnected = promauto.NewGaugeVec(prometheus.GaugeOpts{
+	// The subscribeRepos metrics carry no per-connection label. Anyone can
+	// open a subscribeRepos stream, and each label value would be a series
+	// that is never deleted; the connecting address and User-Agent belong in
+	// the connection's logs only.
+	RelaysConnected = promauto.NewGauge(prometheus.GaugeOpts{
 		Namespace: NAMESPACE,
 		Name:      "relays_connected",
-		Help:      "number of connected relays, by host",
-	}, []string{"host"})
+		Help:      "number of open subscribeRepos connections",
+	})
 
 	RelaySends = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: NAMESPACE,
 		Name:      "relay_sends",
-		Help:      "number of events sent to a relay, by host",
-	}, []string{"host", "kind"})
+		Help:      "number of frames sent to subscribeRepos connections, by kind",
+	}, []string{"kind"})
 
 	RepoOperations = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: NAMESPACE,

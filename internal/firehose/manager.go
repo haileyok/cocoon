@@ -22,16 +22,19 @@ type Persister interface {
 	SetEventBroadcaster(func(*Event))
 }
 
+// The event counters are not labeled by subscriber: Subscribe's ident comes
+// from the client (its address and User-Agent), and a label series per ident
+// would never be deleted.
 var (
-	eventsEnqueued = promauto.NewCounterVec(prometheus.CounterOpts{
+	eventsEnqueued = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "cocoon_events_enqueued_for_broadcast_total",
 		Help: "Total number of events enqueued to broadcast to subscribers",
-	}, []string{"pool"})
+	})
 
-	eventsBroadcast = promauto.NewCounterVec(prometheus.CounterOpts{
+	eventsBroadcast = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "cocoon_events_broadcast_total",
 		Help: "Total number of events broadcast to subscribers",
-	}, []string{"pool"})
+	})
 )
 
 // Default buffer sizes, as in indigo's EventManager.
@@ -183,8 +186,8 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 		outgoing:         make(chan *Event, em.bufferSize),
 		filter:           filter,
 		done:             done,
-		enqueuedCounter:  eventsEnqueued.WithLabelValues(ident),
-		broadcastCounter: eventsBroadcast.WithLabelValues(ident),
+		enqueuedCounter:  eventsEnqueued,
+		broadcastCounter: eventsBroadcast,
 	}
 
 	sub.cleanup = sync.OnceFunc(func() {
