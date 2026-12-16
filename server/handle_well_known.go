@@ -86,7 +86,7 @@ func (s *Server) handleAtprotoDid(e echo.Context) error {
 		return e.NoContent(404)
 	}
 
-	actor, err := s.getActorByHandle(ctx, host)
+	actor, err := s.getAvailableActorByHandle(ctx, host)
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return e.NoContent(404)

@@ -20,6 +20,25 @@ func (s *Server) getActorByHandle(ctx context.Context, handle string) (*models.A
 	return &actor, nil
 }
 
+// getAvailableActorByHandle is getActorByHandle limited to accounts that are
+// neither deactivated nor taken down, as the reference PDS's getAccount is by
+// default. Handle resolution uses it so a hidden account's handle does not
+// resolve to its DID.
+func (s *Server) getAvailableActorByHandle(ctx context.Context, handle string) (*models.Actor, error) {
+	actor, err := s.getActorByHandle(ctx, handle)
+	if err != nil {
+		return nil, err
+	}
+	var repo models.Repo
+	if err := s.db.First(ctx, &repo, models.Repo{Did: actor.Did}).Error; err != nil {
+		return nil, err
+	}
+	if !repo.Active() {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return actor, nil
+}
+
 // accountExists reports whether the DID has a repo or an actor row here.
 func (s *Server) accountExists(ctx context.Context, did string) (bool, error) {
 	var n int64
