@@ -25,7 +25,7 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 	logger := s.logger.With("name", "handleDescribeRepo")
 
 	// repo is a handle or a DID, as in the reference's assertRepoAvailability.
-	did, err := s.resolveRepoIdent(ctx, e.QueryParam("repo"))
+	did, err := s.repoParamDid(e, e.QueryParam("repo"))
 	var repo *models.RepoActor
 	if err == nil {
 		repo, err = s.getRepoActorByDid(ctx, did)

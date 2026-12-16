@@ -35,6 +35,7 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 			// account a handler serves is the one checked here.
 			if repo := e.QueryParam("repo"); repo != "" {
 				resolved, err := s.resolveRepoIdent(ctx, repo)
+				e.Set(resolvedRepoKey, resolvedRepo{ident: repo, did: resolved, err: err})
 				if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, errInvalidRepoIdent) {
 					return next(e)
 				}

@@ -27,7 +27,7 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	cidstr := e.QueryParam("cid")
 
 	// repo may be a handle. One no account here holds finds no record.
-	did, err := s.resolveRepoIdent(ctx, repo)
+	did, err := s.repoParamDid(e, repo)
 	if errors.Is(err, errInvalidRepoIdent) {
 		return helpers.InputError(e, nil)
 	}

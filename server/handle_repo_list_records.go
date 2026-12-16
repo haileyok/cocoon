@@ -78,7 +78,7 @@ func (s *Server) handleListRecords(e echo.Context) error {
 	// A repo this PDS doesn't host is InvalidRequest, as in the reference
 	// (repo/listRecords.ts), not an empty page: an empty page says the
 	// collection is empty, which nobody here can know.
-	did, err := s.resolveRepoIdent(ctx, req.Repo)
+	did, err := s.repoParamDid(e, req.Repo)
 	if err == nil {
 		_, err = s.getRepoActorByDid(ctx, did)
 	}

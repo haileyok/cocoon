@@ -13,6 +13,7 @@ import (
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
+	"github.com/labstack/echo/v4"
 	"github.com/multiformats/go-multihash"
 	"gorm.io/gorm"
 )
@@ -186,5 +187,83 @@ func TestGetActorByHandleEmpty(t *testing.T) {
 	s.createTestAccount(t, "first.pds.test")
 	if a, err := s.getActorByHandle(t.Context(), ""); !errors.Is(err, gorm.ErrRecordNotFound) {
 		t.Fatalf("empty handle: %+v, %v", a, err)
+	}
+}
+
+// TestRepoReadsUseMiddlewareResolution checks that the handlers serve the
+// account the read middleware resolved and checked, not a second lookup of
+// the handle. A handle moved between the two lookups (here, between the
+// middleware and the handler) to a deactivated account must not expose it.
+func TestRepoReadsUseMiddlewareResolution(t *testing.T) {
+	const nsid = "app.bsky.feed.post"
+	for _, tc := range []struct {
+		name    string
+		target  string
+		handler func(*Server) echo.HandlerFunc
+		check   func(t *testing.T, body []byte, want string)
+	}{
+		{"getRecord", "/xrpc/com.atproto.repo.getRecord?repo=swap.pds.test&collection=" + nsid + "&rkey=one",
+			func(s *Server) echo.HandlerFunc { return s.handleRepoGetRecord },
+			func(t *testing.T, body []byte, want string) {
+				var got ComAtprotoRepoGetRecordResponse
+				if json.Unmarshal(body, &got) != nil || got.Uri != "at://"+want+"/"+nsid+"/one" {
+					t.Fatalf("served %s, want %s", body, want)
+				}
+			}},
+		{"listRecords", "/xrpc/com.atproto.repo.listRecords?repo=swap.pds.test&collection=" + nsid,
+			func(s *Server) echo.HandlerFunc { return s.handleListRecords },
+			func(t *testing.T, body []byte, want string) {
+				var got ComAtprotoRepoListRecordsResponse
+				if json.Unmarshal(body, &got) != nil || len(got.Records) != 1 || got.Records[0].Uri != "at://"+want+"/"+nsid+"/one" {
+					t.Fatalf("served %s, want %s", body, want)
+				}
+			}},
+		{"describeRepo", "/xrpc/com.atproto.repo.describeRepo?repo=swap.pds.test",
+			func(s *Server) echo.HandlerFunc { return s.handleDescribeRepo },
+			func(t *testing.T, body []byte, want string) {
+				var got ComAtprotoRepoDescribeRepoResponse
+				if json.Unmarshal(body, &got) != nil || got.Did != want {
+					t.Fatalf("served %s, want %s", body, want)
+				}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			active := s.createTestAccount(t, "swap.pds.test")
+			hidden := s.createTestAccount(t, "hidden.pds.test")
+			insertTestRecord(t, s, active.Did, nsid, "one", map[string]any{"$type": nsid, "text": "public"})
+			insertTestRecord(t, s, hidden.Did, nsid, "one", map[string]any{"$type": nsid, "text": "hidden"})
+			if err := s.db.Exec(t.Context(), "UPDATE repos SET deactivated = true WHERE did = ?", nil, hidden.Did).Error; err != nil {
+				t.Fatal(err)
+			}
+			cache := identity.NewMemCache(10)
+			for _, did := range []string{active.Did, hidden.Did} {
+				if err := cache.PutDoc(did, &identity.DidDoc{Id: did}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.passport = identity.NewPassport(nil, cache)
+
+			// Between the middleware's check and the handler, the handle
+			// moves from the active account to the deactivated one.
+			swap := func(e echo.Context) error {
+				for _, q := range []struct{ handle, did string }{
+					{"moved.pds.test", active.Did}, {"swap.pds.test", hidden.Did},
+				} {
+					if err := s.db.Exec(t.Context(), "UPDATE actors SET handle = ? WHERE did = ?", nil, q.handle, q.did).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				return tc.handler(s)(e)
+			}
+			e, rec := newRequestContext(http.MethodGet, tc.target, "", nil)
+			if err := s.handleRepoReadMiddleware(swap)(e); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != 200 {
+				t.Fatalf("%d %s", rec.Code, rec.Body.String())
+			}
+			tc.check(t, rec.Body.Bytes(), active.Did)
+		})
 	}
 }

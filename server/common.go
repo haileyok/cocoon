@@ -55,6 +55,27 @@ func (s *Server) resolveRepoIdent(ctx context.Context, ident string) (string, er
 	return actor.Did, nil
 }
 
+// resolvedRepoKey is the echo context key under which the read middleware
+// records how it resolved the request's repo parameter.
+const resolvedRepoKey = "resolvedRepo"
+
+type resolvedRepo struct {
+	ident, did string
+	err        error
+}
+
+// repoParamDid resolves a handler's repo parameter. Behind the read
+// middleware it reuses the middleware's resolution of that same parameter,
+// so the handler serves exactly the account the middleware checked (a
+// handle moved to another account between two lookups can't slip past the
+// inactive-repo check) and the handle isn't looked up twice.
+func (s *Server) repoParamDid(e echo.Context, ident string) (string, error) {
+	if r, ok := e.Get(resolvedRepoKey).(resolvedRepo); ok && r.ident == ident {
+		return r.did, r.err
+	}
+	return s.resolveRepoIdent(e.Request().Context(), ident)
+}
+
 // accountExists reports whether the DID has a repo or an actor row here.
 func (s *Server) accountExists(ctx context.Context, did string) (bool, error) {
 	var n int64
