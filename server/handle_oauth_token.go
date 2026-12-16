@@ -90,34 +90,52 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		if req.Code == nil {
 			return helpers.InputError(e, to.StringPtr(`"code" is required"`))
 		}
+		code := *req.Code
+		// Every client here is DPoP-bound. The reference's authenticateClient
+		// refuses a proofless request before the code is touched, so the code
+		// is kept.
+		if client.Metadata.DpopBoundAccessTokens && proof == nil {
+			return e.JSON(400, map[string]string{"error": "invalid_dpop_proof", "error_description": "DPoP proof required"})
+		}
 
-		// Match the reference: consume before grant validation. Later failures
-		// must not restore the code, including failure to persist the token.
+		// Find the code without consuming it, check the request against it,
+		// record the proof and assertion, and only then consume it. A replayed
+		// proof or assertion, or a full replay pool, is then refused with the
+		// code kept, so the client can retry: the reference checks replays
+		// before consuming the code. Any check on the code itself that fails
+		// still consumes it, as in the reference (RFC 6749 §4.1.2, §10.5).
 		var authReq provider.OauthAuthorizationRequest
-		if err := s.db.Raw(ctx, "DELETE FROM oauth_authorization_requests WHERE code = ? RETURNING *", nil, *req.Code).Scan(&authReq).Error; err != nil {
-			logger.Error("error consuming authorization request", "error", err)
+		if err := s.db.Raw(ctx, "SELECT * FROM oauth_authorization_requests WHERE code = ?", nil, code).Scan(&authReq).Error; err != nil {
+			logger.Error("error finding authorization request", "error", err)
 			return helpers.ServerError(e, nil)
 		}
-		if authReq.Sub == nil || authReq.Code == nil || !time.Now().Before(authReq.ExpiresAt) {
-			// A replay invalidates any session already issued from this code.
-			if err := s.db.Exec(ctx, "DELETE FROM oauth_tokens WHERE code = ?", nil, *req.Code).Error; err != nil {
-				logger.Error("error revoking replayed authorization code", "error", err)
+		// rejectCode consumes the code after a failed check, then answers
+		// with respond. The caller going away must not cancel this, or a
+		// failed check could leave the code usable.
+		rejectCode := func(respond func() error) error {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if _, err := s.consumeAuthorizationCode(cleanupCtx, code); err != nil {
+				logger.Error("error consuming rejected authorization code", "error", err)
 				return helpers.ServerError(e, nil)
 			}
-			return helpers.InvalidGrantError(e, "Invalid authorization code")
+			return respond()
+		}
+		invalidCode := func(description string) error {
+			return rejectCode(func() error { return helpers.InvalidGrantError(e, description) })
+		}
+		if authReq.Sub == nil || authReq.Code == nil || !time.Now().Before(authReq.ExpiresAt) {
+			return invalidCode("Invalid authorization code")
 		}
 
 		if client.Metadata.ClientID != authReq.ClientId {
-			return helpers.InvalidGrantError(e, "Authorization code was issued to a different client")
+			return invalidCode("Authorization code was issued to a different client")
 		}
 		if err := authReq.ClientAuth.ValidateBinding(*clientAuth); err != nil {
-			return helpers.InvalidGrantError(e, err.Error())
+			return invalidCode(err.Error())
 		}
 		if !dpopJktMatches(authReq.Parameters.DpopJkt, proof) {
-			return helpers.InvalidGrantError(e, "DPoP proof does not match authorization code")
-		}
-		if client.Metadata.DpopBoundAccessTokens && proof == nil {
-			return e.JSON(400, map[string]string{"error": "invalid_dpop_proof"})
+			return invalidCode("DPoP proof does not match authorization code")
 		}
 		// Standard authorization can bind the key at the token endpoint.
 		if authReq.Parameters.DpopJkt == nil && proof != nil {
@@ -125,36 +143,51 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		}
 
 		if req.RedirectURI == nil || *req.RedirectURI != authReq.Parameters.RedirectURI {
-			return helpers.InvalidGrantError(e, `"redirect_uri" mismatch`)
+			return invalidCode(`"redirect_uri" mismatch`)
 		}
 
 		if authReq.Parameters.CodeChallenge != nil {
 			if req.CodeVerifier == nil {
-				return helpers.InvalidGrantError(e, `"code_verifier" is required`)
+				return invalidCode(`"code_verifier" is required`)
 			}
 
 			if len(*req.CodeVerifier) < 43 {
-				return helpers.InvalidGrantError(e, `"code_verifier" is too short`)
+				return invalidCode(`"code_verifier" is too short`)
 			}
 
 			if err := verifyPKCE(*authReq.Parameters.CodeChallenge, authReq.Parameters.CodeChallengeMethod, *req.CodeVerifier); err != nil {
-				return helpers.InvalidGrantError(e, err.Error())
+				return invalidCode(err.Error())
 			}
 		} else if req.CodeVerifier != nil {
-			return helpers.InputError(e, to.StringPtr("code_challenge parameter wasn't provided"))
+			return rejectCode(func() error {
+				return helpers.InputError(e, to.StringPtr("code_challenge parameter wasn't provided"))
+			})
 		}
 
 		repo, err := s.getRepoActorByDid(ctx, *authReq.Sub)
 		if err != nil {
-			return helpers.InputError(e, to.StringPtr("unable to find actor"))
+			return rejectCode(func() error { return helpers.InputError(e, to.StringPtr("unable to find actor")) })
 		}
 		if authReq.SessionVersion != repo.SessionVersion {
-			return helpers.InvalidGrantError(e, "Session revoked")
+			return invalidCode("Session revoked")
 		}
-		// The grant is valid: record the proof and assertion before issuing,
-		// and not earlier, so failed requests cannot fill the replay caches.
+		// The grant is valid: record the proof and assertion, and not earlier,
+		// so failed requests cannot fill the replay caches. A refusal here
+		// leaves the code unconsumed.
 		if handled, err := s.recordTokenCredentials(e, proof, *authReq.Sub, client.Metadata.ClientID, clientAuth); handled {
 			return err
+		}
+		// Consume the code. Of concurrent exchanges that got this far, exactly
+		// one deletes it; the others were a second use of the code. From here
+		// failures must not restore the code, including failure to persist
+		// the token.
+		consumed, err := s.consumeAuthorizationCode(ctx, code)
+		if err != nil {
+			logger.Error("error consuming authorization request", "error", err)
+			return helpers.ServerError(e, nil)
+		}
+		if !consumed {
+			return helpers.InvalidGrantError(e, "Invalid authorization code")
 		}
 
 		now := time.Now()
@@ -447,6 +480,26 @@ func invalidScopeError(e echo.Context, err error) error {
 		"error":             "invalid_scope",
 		"error_description": err.Error(),
 	})
+}
+
+// consumeAuthorizationCode deletes the authorization request holding code and
+// reports whether this call deleted it. The delete is the one step that uses
+// a code up, so of concurrent callers at most one sees consumed. A code that
+// is already gone has been used before: like the reference, which revokes
+// the session issued from a code presented again, this revokes any session
+// issued from it (RFC 6749 §4.1.2).
+func (s *Server) consumeAuthorizationCode(ctx context.Context, code string) (consumed bool, err error) {
+	result := s.db.Exec(ctx, "DELETE FROM oauth_authorization_requests WHERE code = ?", nil, code)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected > 0 {
+		return true, nil
+	}
+	if err := s.db.Exec(ctx, "DELETE FROM oauth_tokens WHERE code = ?", nil, code).Error; err != nil {
+		return false, fmt.Errorf("revoking sessions issued from a reused code: %w", err)
+	}
+	return false, nil
 }
 
 // legacyRequestedScope derives a consented scope for a session issued before

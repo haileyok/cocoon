@@ -24,6 +24,7 @@ import (
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/lestrrat-go/jwx/v2/jwk"
+	"gorm.io/gorm"
 )
 
 func attachOauthProvider(t *testing.T, s *Server) {
@@ -135,6 +136,38 @@ func authorizationCodeRequest(t *testing.T, s *Server, form url.Values) *http.Re
 	return r
 }
 
+// seedExchangeCodes stores an authorization code for account under each of
+// codes, issued to the loopback client or, if cc is set, to that
+// confidential client. It returns a valid exchange form for a code; for a
+// confidential client the form carries assertion.
+func seedExchangeCodes(t *testing.T, s *Server, account *testAccount, cc *confidentialClient, codes ...string) func(code, assertion string) url.Values {
+	t.Helper()
+	auth, form := authorizationCodeFixture(t, s, account)
+	if cc != nil {
+		auth.ClientId = cc.id
+		auth.ClientAuth = provider.ClientAuth{Method: "private_key_jwt", Kid: "client-key", Alg: "ES256", Jkt: cc.jkt}
+		auth.Parameters.RedirectURI = "https://example.com/callback"
+		form.Set("client_id", cc.id)
+		form.Set("redirect_uri", auth.Parameters.RedirectURI)
+		form.Set("client_assertion_type", constants.ClientAssertionTypeJwtBearer)
+	}
+	for _, code := range codes {
+		seeded := auth
+		seeded.RequestId, seeded.Code = "request-"+code, to.StringPtr(code)
+		if err := s.db.Create(t.Context(), &seeded, nil).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	return func(code, assertion string) url.Values {
+		f, _ := url.ParseQuery(form.Encode())
+		f.Set("code", code)
+		if cc != nil {
+			f.Set("client_assertion", assertion)
+		}
+		return f
+	}
+}
+
 // confidentialClientFixture serves real client metadata/JWKS and adds a signed
 // assertion to form. The returned binding is derived from the fixture's key,
 // independently of the provider's authentication result.
@@ -195,10 +228,14 @@ func (f codeExchangeResolver) ResolvePermissionSet(ctx context.Context, _ string
 	}}, nil
 }
 
+// A code that fails a check once it has been found is consumed, as in the
+// reference, where these checks follow consumeCode. A missing DPoP proof is
+// refused before the code is looked up, as the reference's authenticateClient
+// refuses it, and is covered by TestOauthCodeExchangeProtocolFailurePreservesGrant.
 func TestOauthCodeExchangeValidation(t *testing.T) {
 	for _, name := range []string{
-		"expired", "wrong client", "changed auth method", "missing proof", "wrong proof",
-		"missing proof without prior binding", "wrong redirect", "missing redirect", "missing verifier", "short verifier", "wrong verifier", "revoked session",
+		"expired", "wrong client", "changed auth method", "wrong proof",
+		"wrong redirect", "missing redirect", "missing verifier", "short verifier", "wrong verifier", "revoked session",
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, account := endpointTestServer(t)
@@ -210,8 +247,6 @@ func TestOauthCodeExchangeValidation(t *testing.T) {
 				auth.ClientId = "http://localhost?scope=atproto"
 			case "changed auth method":
 				auth.ClientAuth.Method = "private_key_jwt"
-			case "missing proof without prior binding":
-				auth.Parameters.DpopJkt = nil
 			case "wrong redirect":
 				form.Set("redirect_uri", "http://127.0.0.1/other")
 			case "missing redirect":
@@ -229,26 +264,12 @@ func TestOauthCodeExchangeValidation(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := authorizationCodeRequest(t, s, form)
-			switch name {
-			case "missing proof", "missing proof without prior binding":
-				r.Header.Del("DPoP")
-			case "wrong proof":
+			if name == "wrong proof" {
 				r.Header.Set("DPoP", newTestDpopProof(t, s, r.Method, r.URL.String(), nil))
 			}
 			w := httptest.NewRecorder()
 			s.echo.ServeHTTP(w, r)
-			if w.Code != 400 {
-				t.Errorf("status = %d, want 400: %s", w.Code, w.Body.String())
-			}
-			wantError := "invalid_grant"
-			switch name {
-			case "missing proof without prior binding":
-				wantError = "invalid_dpop_proof"
-			}
-			var response map[string]string
-			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response["error"] != wantError {
-				t.Fatalf("expected %s: %s", wantError, w.Body.String())
-			}
+			assertInvalidGrant(t, w)
 			if countAuthRequests(t, s) != 0 || countOauthTokens(t, s) != 0 {
 				t.Fatal("rejected exchange must consume the grant without issuing a token")
 			}
@@ -532,11 +553,17 @@ func TestOauthCodeExchangeConcurrentConsumption(t *testing.T) {
 	}
 }
 
+// Failures the reference detects before consumeCode leave the code usable:
+// an invalid or missing DPoP proof (checkDpopProof, and authenticateClient for
+// a DPoP-bound client), client authentication and the grant type.
 func TestOauthCodeExchangeProtocolFailurePreservesGrant(t *testing.T) {
-	for _, name := range []string{"invalid proof", "invalid client", "unsupported grant"} {
+	for _, name := range []string{"invalid proof", "missing proof", "missing proof without prior binding", "invalid client", "unsupported grant"} {
 		t.Run(name, func(t *testing.T) {
 			s, account := endpointTestServer(t)
 			auth, form := authorizationCodeFixture(t, s, account)
+			if name == "missing proof without prior binding" {
+				auth.Parameters.DpopJkt = nil
+			}
 			if err := s.db.Create(context.Background(), &auth, nil).Error; err != nil {
 				t.Fatal(err)
 			}
@@ -547,13 +574,19 @@ func TestOauthCodeExchangeProtocolFailurePreservesGrant(t *testing.T) {
 				badForm.Set("grant_type", "unsupported")
 			}
 			r := authorizationCodeRequest(t, s, badForm)
-			if name == "invalid proof" {
+			switch name {
+			case "invalid proof":
 				r.Header.Set("DPoP", "not-a-proof")
+			case "missing proof", "missing proof without prior binding":
+				r.Header.Del("DPoP")
 			}
 			w := httptest.NewRecorder()
 			s.echo.ServeHTTP(w, r)
 			if w.Code != 400 || countAuthRequests(t, s) != 1 {
 				t.Fatalf("protocol failure consumed grant: %d %s", w.Code, w.Body.String())
+			}
+			if strings.HasPrefix(name, "missing proof") && decodeOauthError(t, w) != "invalid_dpop_proof" {
+				t.Fatalf("missing proof: %s, want invalid_dpop_proof", w.Body.String())
 			}
 			w = httptest.NewRecorder()
 			s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
@@ -561,6 +594,228 @@ func TestOauthCodeExchangeProtocolFailurePreservesGrant(t *testing.T) {
 				t.Fatalf("corrected exchange: %d %s", w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+// A replayed DPoP proof or client assertion is refused without consuming the
+// code, as in the reference, which checks both before consumeCode. The client
+// can redeem the code with fresh credentials.
+func TestOauthCodeExchangeReplayKeepsCode(t *testing.T) {
+	for _, replayed := range []string{"dpop proof", "client assertion"} {
+		t.Run(replayed, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			var cc *confidentialClient
+			assertion := ""
+			if replayed == "client assertion" {
+				cc = newConfidentialClient(t)
+				assertion = cc.assertion(t, nil)
+			}
+			exchange := seedExchangeCodes(t, s, account, cc, "first-code", "second-code")
+			// The first exchange records its proof and assertion.
+			first := authorizationCodeRequest(t, s, exchange("first-code", assertion))
+			usedProof := first.Header.Get("DPoP")
+			w := httptest.NewRecorder()
+			s.echo.ServeHTTP(w, first)
+			if w.Code != 200 {
+				t.Fatalf("first exchange: %d %s", w.Code, w.Body.String())
+			}
+			replay := authorizationCodeRequest(t, s, exchange("second-code", assertion))
+			wantError := "invalid_grant"
+			if replayed == "dpop proof" {
+				replay.Header.Set("DPoP", usedProof)
+				wantError = "invalid_dpop_proof"
+			}
+			w = httptest.NewRecorder()
+			s.echo.ServeHTTP(w, replay)
+			if w.Code != 400 || decodeOauthError(t, w) != wantError {
+				t.Fatalf("replayed %s: %d %s, want 400 %s", replayed, w.Code, w.Body.String(), wantError)
+			}
+			if countAuthRequests(t, s) != 1 || countOauthTokens(t, s) != 1 {
+				t.Fatalf("replayed %s burned the code: %d codes left, %d sessions", replayed, countAuthRequests(t, s), countOauthTokens(t, s))
+			}
+			if cc != nil {
+				assertion = cc.assertion(t, nil)
+			}
+			w = httptest.NewRecorder()
+			s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, exchange("second-code", assertion)))
+			if w.Code != 200 {
+				t.Fatalf("exchange with fresh credentials after a replay: %d %s, want 200", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+// A full token replay pool answers 503 without consuming the code, which can
+// be redeemed once the pool has room.
+func TestOauthCodeExchangeFullReplayPoolKeepsCode(t *testing.T) {
+	for _, pool := range []string{"dpop proof", "client assertion"} {
+		t.Run(pool, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			var cc *confidentialClient
+			assertion := ""
+			attachOauthProviderWith(t, s, func(a *provider.Args) {
+				if pool == "dpop proof" {
+					a.DpopManagerArgs.TokenProofLimits = limits(1, 1)
+				} else {
+					a.TokenAssertionLimits = limits(1, 1)
+				}
+			})
+			// Another account's proof, or another client's assertion, fills the pool.
+			var err error
+			if pool == "dpop proof" {
+				err = s.oauthProvider.DpopManager.ConsumeTokenProof(&dpop.Proof{JTI: "filler"}, "did:plc:filler")
+			} else {
+				cc = newConfidentialClient(t)
+				assertion = cc.assertion(t, nil)
+				err = s.oauthProvider.ConsumeTokenAssertion("https://filler.example/client-metadata.json", &provider.ClientAuth{Method: "private_key_jwt", Jti: "filler"})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			exchange := seedExchangeCodes(t, s, account, cc, "pool-code")
+			assertTemporarilyUnavailable(t, tokenRequest(t, s, exchange("pool-code", assertion), ""))
+			if countAuthRequests(t, s) != 1 || countOauthTokens(t, s) != 0 {
+				t.Fatalf("503 burned the code: %d codes left, %d sessions", countAuthRequests(t, s), countOauthTokens(t, s))
+			}
+			// An empty cache stands in for the pool's entries expiring.
+			attachOauthProvider(t, s)
+			if cc != nil {
+				assertion = cc.assertion(t, nil)
+			}
+			if w := tokenRequest(t, s, exchange("pool-code", assertion), ""); w.Code != 200 {
+				t.Fatalf("exchange once the pool has room: %d %s, want 200", w.Code, w.Body.String())
+			}
+		})
+	}
+}
+
+// A request that fails a check on a code it found consumes the code, as in
+// the reference: a corrected retry is refused, and the failed request
+// recorded no proof.
+func TestOauthCodeExchangeFailureConsumesCode(t *testing.T) {
+	for _, failure := range []string{"wrong client", "wrong verifier", "wrong redirect_uri", "wrong dpop key"} {
+		t.Run(failure, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			exchange := seedExchangeCodes(t, s, account, nil, "failed-code")
+			bad := exchange("failed-code", "")
+			dpopHeader := ""
+			switch failure {
+			case "wrong client":
+				// Another valid client presents the code.
+				bad.Set("client_id", "http://localhost/")
+			case "wrong verifier":
+				bad.Set("code_verifier", strings.Repeat("x", 43))
+			case "wrong redirect_uri":
+				bad.Set("redirect_uri", "http://127.0.0.1/other")
+			case "wrong dpop key":
+				dpopHeader = newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/token", nil)
+			}
+			assertInvalidGrant(t, tokenRequest(t, s, bad, dpopHeader))
+			if n := countAuthRequests(t, s); n != 0 {
+				t.Fatalf("%s left the code unconsumed (%d left)", failure, n)
+			}
+			if n := s.oauthProvider.DpopManager.RecordedProofs(); n != 0 {
+				t.Fatalf("%s recorded %d proofs", failure, n)
+			}
+			assertInvalidGrant(t, tokenRequest(t, s, exchange("failed-code", ""), ""))
+			if n := countOauthTokens(t, s); n != 0 {
+				t.Fatalf("a code that failed a check issued %d sessions", n)
+			}
+		})
+	}
+}
+
+// Two exchanges that both find and validate a code, and record their proofs,
+// race only on consuming it: exactly one is issued a token.
+func TestOauthCodeExchangeConcurrentValidExchanges(t *testing.T) {
+	s, account := endpointTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sqlDB, err := s.db.Client().DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	auth, form := authorizationCodeFixture(t, s, account)
+	auth.Parameters.Scope = "atproto include:com.example.permissions"
+	if err := s.db.Create(ctx, &auth, nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	// Hold each exchange at the statement that consumes the code until both
+	// have reached it.
+	var arrivals atomic.Int32
+	bothArrived := make(chan struct{})
+	hold := func(tx *gorm.DB) {
+		if !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM oauth_authorization_requests") {
+			return
+		}
+		if n := arrivals.Add(1); n <= 2 {
+			if n == 2 {
+				close(bothArrived)
+			}
+			select {
+			case <-bothArrived:
+			case <-ctx.Done():
+			}
+		}
+	}
+	if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("hold-code-consume", hold); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("hold-code-consume", hold); err != nil {
+		t.Fatal(err)
+	}
+	// Whoever consumes the code waits in scope resolution until the other has
+	// answered, so the loser's replay revocation runs before any issuance.
+	var resolutions atomic.Int32
+	release, bothResolving := make(chan struct{}), make(chan struct{})
+	s.scopeResolver = codeExchangeResolver(func(ctx context.Context) {
+		if resolutions.Add(1) == 2 {
+			close(bothResolving)
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	})
+	results := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		r := authorizationCodeRequest(t, s, form).WithContext(ctx)
+		go func() {
+			w := httptest.NewRecorder()
+			s.echo.ServeHTTP(w, r)
+			results <- w
+		}()
+	}
+	var responses []*httptest.ResponseRecorder
+	select {
+	case w := <-results:
+		responses = append(responses, w)
+	case <-bothResolving:
+		// Both consumed the code; the counts below fail.
+	case <-ctx.Done():
+		t.Fatal("neither exchange finished")
+	}
+	close(release)
+	for len(responses) < 2 {
+		responses = append(responses, <-results)
+	}
+	if n := arrivals.Load(); n < 2 {
+		t.Fatalf("only %d exchange reached the consume", n)
+	}
+	wins := 0
+	for _, w := range responses {
+		if w.Code == 200 {
+			wins++
+			continue
+		}
+		assertInvalidGrant(t, w)
+	}
+	if wins != 1 || resolutions.Load() != 1 {
+		t.Fatalf("%d of 2 concurrent exchanges were issued tokens (%d consumed the code), want 1", wins, resolutions.Load())
+	}
+	if countOauthTokens(t, s) != 1 || countAuthRequests(t, s) != 0 {
+		t.Fatalf("want one session and no code left: %d sessions, %d codes", countOauthTokens(t, s), countAuthRequests(t, s))
 	}
 }
 
