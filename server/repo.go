@@ -229,6 +229,9 @@ func checkWriteKeys(writes []Op) error {
 		if _, err := atmos.ParseNSID(op.Collection); err != nil {
 			return fmt.Errorf("%w: %q is not an NSID", errInvalidCollection, op.Collection)
 		}
+		if op.Rkey == nil && op.Type != OpTypeCreate {
+			return fmt.Errorf("%w: %s requires a record key", errInvalidCollection, op.Type)
+		}
 		if op.Rkey != nil && !mst.IsValidMstKey(op.Collection+"/"+*op.Rkey) {
 			return fmt.Errorf("%w: %q is not a valid record key", errInvalidCollection, op.Collection+"/"+*op.Rkey)
 		}
