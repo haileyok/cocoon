@@ -85,13 +85,13 @@ type Server struct {
 	// service-auth signature.
 	serviceAuthRefresh refreshLimiter
 	// deleteAccountLimits counts deleteAccount calls per client IP.
-	deleteAccountLimits windowLimiter
+	deleteAccountLimits limitPool
 	// notifyRepoUpdateLimits and notifyRevokedLimits count unauthenticated
 	// space notifications per service-auth issuer.
 	notifyRepoUpdateLimits spaceNotifyLimiter
 	notifyRevokedLimits    spaceNotifyLimiter
 	// oauthLimits counts requests to the OAuth endpoints per endpoint and IP.
-	oauthLimits windowLimiter
+	oauthLimits limitPool
 
 	http          *http.Client
 	httpd         *http.Server
@@ -166,7 +166,8 @@ type Server struct {
 	// unauthLimits counts unauthenticated password reset requests and key
 	// reservations, per client IP and per mailbox; see unauth_limits.go.
 	unauthLimits unauthLimiters
-	// limitClock, if set, is the time unauthLimits count at; for tests.
+	// limitClock, if set, is the time unauthLimits, oauthLimits and
+	// deleteAccountLimits count at; for tests.
 	limitClock func() time.Time
 	// resetMail sends password reset mail for requests made without a
 	// session, one at a time, from a bounded queue.

@@ -13,9 +13,8 @@ import (
 // as earlier requests would have.
 func fillSpaceNotifyWindow(l *spaceNotifyLimiter, window int, iss string, n int) {
 	now := time.Now()
-	lim := spaceNotifyLimits[window]
 	for range n {
-		l.windows[window].take(iss, lim.window, lim.limit, now)
+		l.windows[window].allow(spaceNotifyRule(window), iss, now)
 	}
 }
 
@@ -119,7 +118,7 @@ func TestSpaceNotifyRateLimitKeysOnBareDID(t *testing.T) {
 		if l.allow("did:web:example.com#another", now) {
 			t.Fatal("a fragment variant got past a spent budget")
 		}
-		if n := len(l.windows[0].windows); n != 1 {
+		if n := l.windows[0].len(); n != 1 {
 			t.Fatalf("limiter holds %d entries for one DID, want 1", n)
 		}
 		if !l.allow("did:web:other.example", now) {

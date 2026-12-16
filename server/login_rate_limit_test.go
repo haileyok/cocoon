@@ -103,25 +103,26 @@ func TestAccountSigninRateLimit(t *testing.T) {
 }
 
 func TestWindowLimiter(t *testing.T) {
-	var l windowLimiter
+	var l limitPool
+	rule := limitRule{limits: []rateLimit{{time.Minute, 3}}, maxKeys: noKeyCap}
 	now := time.Unix(1_000_000, 0)
 	for i := range 3 {
-		if !l.take("k", time.Minute, 3, now.Add(time.Duration(i)*time.Second)) {
+		if !l.allow(rule, "k", now.Add(time.Duration(i)*time.Second)) {
 			t.Fatalf("take %d refused", i+1)
 		}
 	}
-	if l.take("k", time.Minute, 3, now.Add(10*time.Second)) {
+	if l.allow(rule, "k", now.Add(10*time.Second)) {
 		t.Fatal("fourth take in the window allowed")
 	}
-	if !l.take("other", time.Minute, 3, now.Add(10*time.Second)) {
+	if !l.allow(rule, "other", now.Add(10*time.Second)) {
 		t.Fatal("another key was limited")
 	}
-	if !l.take("k", time.Minute, 3, now.Add(time.Minute)) {
+	if !l.allow(rule, "k", now.Add(time.Minute)) {
 		t.Fatal("take in the next window refused")
 	}
 	// Finished windows are swept.
-	l.take("k", time.Minute, 3, now.Add(10*time.Minute))
-	if len(l.windows) != 1 {
-		t.Fatalf("%d windows tracked after a sweep, want 1", len(l.windows))
+	l.allow(rule, "k", now.Add(10*time.Minute))
+	if l.len() != 1 {
+		t.Fatalf("%d windows tracked after a sweep, want 1", l.len())
 	}
 }
