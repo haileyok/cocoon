@@ -186,7 +186,8 @@ func isDidDocMisconfiguredError(err error) bool {
 	}
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
-	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) {
+	var idErr *identity.DidDocIdMismatchError
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) || errors.As(err, &idErr) {
 		return true
 	}
 	if errors.Is(err, gttp.ErrBlockedByIPPolicy) {

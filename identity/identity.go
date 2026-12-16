@@ -184,7 +184,11 @@ func DidToDocUrl(plcURL, did string) (string, error) {
 		if len(host) > 253 || !webDidHostPattern.MatchString(host) {
 			return "", fmt.Errorf("invalid did:web %q", did)
 		}
-		return fmt.Sprintf("https://%s/.well-known/did.json", host), nil
+		// Hostnames are case-insensitive, so the host can't tell which
+		// casing was asked for; the reference's URL parsing lowercases it
+		// too. FetchDidDoc then requires the document's id to match the DID
+		// exactly, so at most one casing of a did:web resolves.
+		return fmt.Sprintf("https://%s/.well-known/did.json", strings.ToLower(host)), nil
 	} else {
 		return "", fmt.Errorf("did was not a supported did type")
 	}
@@ -201,6 +205,21 @@ func (e *FetchStatusError) Error() string {
 	return fmt.Sprintf("unable to find did doc at url. did: %s. url: %s", e.Did, e.URL)
 }
 
+// DidDocIdMismatchError reports a DID document whose id is not the DID it
+// was fetched for.
+type DidDocIdMismatchError struct {
+	Did string
+	Id  string
+}
+
+func (e *DidDocIdMismatchError) Error() string {
+	return fmt.Sprintf("did document id %q does not match did %q", e.Id, e.Did)
+}
+
+// FetchDidDoc fetches the DID document for did. As in the reference
+// resolver (packages/identity did/base-resolver.ts validateDidDoc), the
+// document's id must equal did exactly, with no normalization: a document
+// served for one DID is never accepted as another's.
 func FetchDidDoc(ctx context.Context, cli *http.Client, plcURL, did string) (*DidDoc, error) {
 	if cli == nil {
 		cli = httpclient.Robust()
@@ -234,6 +253,9 @@ func FetchDidDoc(ctx context.Context, cli *http.Client, plcURL, did string) (*Di
 	var diddoc DidDoc
 	if err := json.Unmarshal(body, &diddoc); err != nil {
 		return nil, err
+	}
+	if diddoc.Id != did {
+		return nil, &DidDocIdMismatchError{Did: did, Id: diddoc.Id}
 	}
 
 	return &diddoc, nil

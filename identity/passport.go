@@ -98,6 +98,8 @@ func (p *Passport) FetchDocLive(ctx context.Context, did string) (*DidDoc, error
 	return FetchDidDoc(ctx, h, p.plcURL, did)
 }
 
+// FetchDoc returns the DID document for did, from the cache when it holds
+// one. Only a document whose id is exactly did is returned or cached.
 func (p *Passport) FetchDoc(ctx context.Context, did string) (*DidDoc, error) {
 	skipCache, _ := ctx.Value("skip-cache").(bool)
 
@@ -106,7 +108,10 @@ func (p *Passport) FetchDoc(ctx context.Context, did string) (*DidDoc, error) {
 		cached, ok := p.bc.GetDoc(did)
 		p.mu.RUnlock()
 
-		if ok {
+		// FetchDocLive never yields a document for another DID, but a
+		// BackingCache may hold entries written some other way; one whose
+		// id doesn't match is a miss.
+		if ok && cached != nil && cached.Id == did {
 			return cached, nil
 		}
 	}
