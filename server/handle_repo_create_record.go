@@ -84,6 +84,9 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 		if errors.Is(err, errInvalidSwap) {
 			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
 		}
+		if errors.Is(err, errInvalidCollection) {
+			return writeInputError(e, err)
+		}
 		logger.Error("error applying writes", "error", err)
 		return helpers.ServerError(e, nil)
 	}

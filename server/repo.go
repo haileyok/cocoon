@@ -96,15 +96,24 @@ func (rm *RepoMan) withRepo(ctx context.Context, did string, rootCid cbor.CID, f
 		cr.root = rootCid
 	}
 
+	// fn may have partly mutated the tree before failing, by error or by
+	// panic: drop the cached state unless it returned cleanly. Runs before
+	// the unlock above.
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			cr.repo = nil
+			cr.root = cbor.CID{}
+		}
+	}()
+
 	newRoot, err := fn(cr.repo)
 	if err != nil {
-		// invalidate on error since the tree may be partially mutated
-		cr.repo = nil
-		cr.root = cbor.CID{}
 		return err
 	}
 
 	cr.root = newRoot
+	succeeded = true
 	return nil
 }
 
@@ -211,15 +220,49 @@ func putRecordBlock(bs mst.BlockStore, rec *MarshalableMap) (cbor.CID, error) {
 	return c, nil
 }
 
-// errInvalidCollection marks a write whose collection or key is refused.
+// errInvalidCollection marks a write whose collection, key or value is refused.
 var errInvalidCollection = errors.New("invalid collection")
+
+// maxWrites is the reference PDS's cap on one batch, and the most ops a
+// relay accepts in one commit.
+const maxWrites = 200
+
+// invalidWriteError is a refused write with a message for the client. It
+// matches errInvalidCollection.
+type invalidWriteError string
+
+func (e invalidWriteError) Error() string { return string(e) }
+func (e invalidWriteError) Unwrap() error { return errInvalidCollection }
+
+// writeErrorMessage is the client message for a refused write, if any.
+func writeErrorMessage(err error) *string {
+	var iw invalidWriteError
+	if errors.As(err, &iw) {
+		return to.StringPtr(string(iw))
+	}
+	return nil
+}
 
 // checkWriteKeys refuses writes before the tree is touched, so a bad key is
 // a 400 and not an MST error. Creates and updates need an NSID collection.
 // A delete needs only a valid MST key: older cocoon accepted collections
 // like "foo" or "a_b", and their records must stay deletable.
+//
+// It also sets a missing record $type to the collection and refuses one
+// naming another collection, as the reference's prepareWrite does.
 func checkWriteKeys(writes []Op) error {
+	if len(writes) == 0 {
+		return invalidWriteError("No writes")
+	}
+	if len(writes) > maxWrites {
+		return invalidWriteError(fmt.Sprintf("Too many writes. Max: %d", maxWrites))
+	}
 	for _, op := range writes {
+		switch op.Type {
+		case OpTypeCreate, OpTypeUpdate, OpTypeDelete:
+		default:
+			return invalidWriteError("Action not supported: " + string(op.Type))
+		}
 		if op.Type == OpTypeDelete {
 			if op.Rkey == nil || !mst.IsValidMstKey(op.Collection+"/"+*op.Rkey) {
 				return fmt.Errorf("%w: %q is not a valid record key", errInvalidCollection, op.Collection+"/"+derefString(op.Rkey))
@@ -231,6 +274,15 @@ func checkWriteKeys(writes []Op) error {
 		}
 		if op.Rkey == nil && op.Type != OpTypeCreate {
 			return fmt.Errorf("%w: %s requires a record key", errInvalidCollection, op.Type)
+		}
+		if op.Record == nil {
+			return fmt.Errorf("%w: %q has no record value", errInvalidCollection, op.Collection)
+		}
+		switch t, ok := (*op.Record)["$type"]; {
+		case !ok:
+			(*op.Record)["$type"] = op.Collection
+		case t != op.Collection:
+			return invalidWriteError(fmt.Sprintf("Invalid $type: expected %s, got %v", op.Collection, t))
 		}
 		if op.Rkey != nil && !mst.IsValidMstKey(op.Collection+"/"+*op.Rkey) {
 			return fmt.Errorf("%w: %q is not a valid record key", errInvalidCollection, op.Collection+"/"+*op.Rkey)
@@ -421,11 +473,6 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				}
 				mm := MarshalableMap(out)
 
-				// HACK: if a record doesn't contain a $type, we can manually set it here based on the op's collection
-				if mm["$type"] == "" {
-					mm["$type"] = op.Collection
-				}
-
 				nc, err := putRecordBlock(bs, &mm)
 				if err != nil {
 					return cbor.CID{}, err
@@ -526,6 +573,9 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 					Cid:              to.StringPtr(nc.String()),
 					ValidationStatus: to.StringPtr("valid"), // TODO: obviously this might not be true atm lol
 				})
+			default:
+				// checkWriteKeys refuses these; never skip an op silently.
+				return cbor.CID{}, invalidWriteError("Action not supported: " + string(op.Type))
 			}
 		}
 

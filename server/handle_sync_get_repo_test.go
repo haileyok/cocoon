@@ -27,7 +27,7 @@ func TestGetRepoMatchesStructScan(t *testing.T) {
 		firehoseWrites(t, s, did)
 		for i := range 40 {
 			rk := fmt.Sprintf("3l3qo2vutsx%02d", i)
-			mustApply(t, s, did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.like", Rkey: &rk, Record: rmPostRecord(fmt.Sprint(i))})
+			mustApply(t, s, did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.like", Rkey: &rk, Record: typedRecord("app.bsky.feed.like", fmt.Sprint(i))})
 		}
 	}
 
