@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -151,6 +152,25 @@ func TestCreateAccountStaging(t *testing.T) {
 			for _, want := range []string{"identity", "sync"} {
 				if !contains(types, want) {
 					t.Fatalf("missing %q event after account creation; got %v", want, types)
+				}
+			}
+			if !existingDID {
+				// Reference sequenceAccountCreation: #identity, #account
+				// (active), #commit, #sync. Cocoon announces the genesis
+				// repo with #sync alone.
+				if want := []string{"identity", "account", "sync"}; strings.Join(types, ",") != strings.Join(want, ",") {
+					t.Fatalf("account creation events = %v, want %v", types, want)
+				}
+				var rec models.EventRecord
+				if err := s.db.Client().Where("did = ? AND type = ?", did, firehose.TypeAccount).First(&rec).Error; err != nil {
+					t.Fatal(err)
+				}
+				evt, err := firehose.UnmarshalStored(rec.Type, rec.Data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if evt.RepoAccount == nil || !evt.RepoAccount.Active || evt.RepoAccount.DID != did {
+					t.Fatalf("account creation #account event = %+v, want active for %s", evt.RepoAccount, did)
 				}
 			}
 		})
