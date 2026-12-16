@@ -166,6 +166,90 @@ func TestLimitPoolRefusedKeyIsNotEvictedFirst(t *testing.T) {
 	}
 }
 
+// A client address is counted by its host and, for IPv6, by its /48, which
+// gets siteLimitFactor times each limit.
+func TestLimitPoolSiteTier(t *testing.T) {
+	rule := limitRule{limits: []rateLimit{{time.Minute, 2}}}
+	now := time.Unix(1_700_000_000, 0)
+	v6 := func(site, host int) string { return fmt.Sprintf("2001:db8:%x:%x::1", site, host) }
+	siteBudget := siteLimitFactor * rule.limits[0].limit
+
+	t.Run("a /48 gets siteLimitFactor hosts' worth", func(t *testing.T) {
+		var p limitPool
+		allowed := 0
+		for i := range 100 {
+			if p.allowClient(rule, "x-", v6(1, i), now) {
+				allowed++
+			}
+		}
+		if allowed != siteBudget {
+			t.Fatalf("100 /64s of one /48 got %d requests, want %d", allowed, siteBudget)
+		}
+		if n := len(p.keys.entries); n != allowed {
+			t.Fatalf("%d hosts tracked, want %d: refused requests added keys", n, allowed)
+		}
+		if !p.allowClient(rule, "x-", v6(2, 0), now) {
+			t.Fatal("another /48 was limited")
+		}
+		if !p.allowClient(rule, "y-", v6(1, 1000), now) {
+			t.Fatal("another prefix's budget was spent")
+		}
+		if !p.allowClient(rule, "x-", v6(1, 0), now.Add(time.Minute)) {
+			t.Fatal("the /48 was still limited in the next window")
+		}
+	})
+
+	t.Run("one host over its limit does not spend its /48", func(t *testing.T) {
+		var p limitPool
+		for i := range 50 {
+			if got, want := p.allowClient(rule, "", v6(1, 0), now), i < 2; got != want {
+				t.Fatalf("request %d from one host: %v, want %v", i+1, got, want)
+			}
+		}
+		// The other hosts share what the first host's refusals didn't use.
+		for i := 1; i < siteLimitFactor; i++ {
+			for j := range 2 {
+				if !p.allowClient(rule, "", v6(1, i), now) {
+					t.Fatalf("host %d request %d refused: refusals were charged to the /48", i, j+1)
+				}
+			}
+		}
+		if p.allowClient(rule, "", v6(1, siteLimitFactor), now) {
+			t.Fatal("the /48 got more than its budget")
+		}
+	})
+
+	t.Run("IPv4 addresses have no site tier", func(t *testing.T) {
+		var p limitPool
+		for i := range 100 {
+			for _, ip := range []string{fmt.Sprintf("203.0.113.%d", i), fmt.Sprintf("::ffff:198.51.100.%d", i)} {
+				if !p.allowClient(rule, "", ip, now) {
+					t.Fatalf("%s refused", ip)
+				}
+			}
+		}
+		if n := len(p.sites.entries); n != 0 {
+			t.Fatalf("%d site keys for IPv4 clients", n)
+		}
+	})
+}
+
+func TestClientKeys(t *testing.T) {
+	for in, want := range map[string][3]string{
+		"192.0.2.7":            {"192.0.2.7", "", "false"},
+		"::ffff:192.0.2.7":     {"192.0.2.7", "", "false"},
+		"2001:db8:1:2:3:4:5:6": {"2001:db8:1:2::/64", "2001:db8:1::/48", "true"},
+		"2001:db8:1:ffff::1":   {"2001:db8:1:ffff::/64", "2001:db8:1::/48", "true"},
+		"fe80::1%eth0":         {"fe80::/64", "fe80::/48", "true"},
+		"not an address":       {"not an address", "", "false"},
+	} {
+		host, site, ok := clientKeys(in)
+		if got := [3]string{host, site, fmt.Sprint(ok)}; got != want {
+			t.Errorf("clientKeys(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 // A pool's windows are fixed by its first call: its live lists are in
 // finishing order only if every key's window has the same length.
 func TestLimitPoolRefusesOtherWindows(t *testing.T) {

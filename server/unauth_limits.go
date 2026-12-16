@@ -45,8 +45,9 @@ var keyReservationLimits = []rateLimit{
 
 // unauthLimiters holds one limitPool per limit family, so no family's keys
 // can evict or crowd out another's, and mailbox keys never compete with
-// client IPs for room. The per-IP families key an IPv6 client by its /64
-// (see clientAddressKey).
+// client IPs for room. The per-IP families count an IPv6 client by its /64
+// and its /48, which is allowed siteLimitFactor times each limit (see
+// limitPool.allowClient).
 type unauthLimiters struct {
 	resetIP        limitPool
 	resetMailbox   limitPool
@@ -64,7 +65,7 @@ const maxEmailBytes = 254
 // allowPasswordResetFrom records one reset request from the request's client
 // IP and reports whether it is within passwordResetLimits.
 func (s *Server) allowPasswordResetFrom(e echo.Context) bool {
-	return s.unauthLimits.resetIP.allow(limitRule{limits: passwordResetLimits}, clientAddressKey(e.RealIP()), s.limitNow())
+	return s.unauthLimits.resetIP.allowClient(limitRule{limits: passwordResetLimits}, "", e.RealIP(), s.limitNow())
 }
 
 // allowResetMail records one reset mail to email and reports whether the
@@ -84,7 +85,7 @@ func (s *Server) allowResetForAccount(did string) bool {
 // allowResetPasswordAttempt records one resetPassword attempt from the
 // request's client IP and reports whether it is within resetPasswordLimits.
 func (s *Server) allowResetPasswordAttempt(e echo.Context) bool {
-	return s.unauthLimits.resetAttempt.allow(limitRule{limits: resetPasswordLimits}, clientAddressKey(e.RealIP()), s.limitNow())
+	return s.unauthLimits.resetAttempt.allowClient(limitRule{limits: resetPasswordLimits}, "", e.RealIP(), s.limitNow())
 }
 
 // allowKeyReservation records one reservation of kind ("signing" or "kem")
@@ -95,7 +96,7 @@ func (s *Server) allowKeyReservation(e echo.Context, kind string) bool {
 	if kind == "kem" {
 		pool = &s.unauthLimits.reserveKem
 	}
-	return pool.allow(limitRule{limits: keyReservationLimits}, clientAddressKey(e.RealIP()), s.limitNow())
+	return pool.allowClient(limitRule{limits: keyReservationLimits}, "", e.RealIP(), s.limitNow())
 }
 
 // mailboxLogID identifies a mailbox in logs without writing the address.

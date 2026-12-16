@@ -112,15 +112,17 @@ func rateLimitExceeded(e echo.Context) error {
 // each), and a session refreshes about once per access-token lifetime, so
 // real clients use a small fraction of these even several to an address.
 // They bound how fast one address can add entries to the OAuth DPoP and
-// client assertion replay caches.
+// client assertion replay caches. An IPv6 /48 is allowed siteLimitFactor
+// times each.
 const oauthLimitWindow = time.Minute
 
 // oauthLimiterMaxKeys caps the addresses (IPv4) and /64s (IPv6) the OAuth
-// limiter tracks, about 200 bytes each. At the cap the least recently charged
-// key is evicted rather than a new address refused: a single /48 holds 65k
-// /64s, so failing closed would let one host refuse every address it had not
-// seen recently. Eviction can reset a flooding address's own count, but only
-// after it has pushed out the whole cap of other keys.
+// limiter tracks, and separately the /48s, about 200 bytes each. At the cap
+// the least recently charged key is evicted rather than a new address
+// refused: a single /48 holds 65k /64s, so failing closed would let one host
+// refuse every address it had not seen recently. Cycling through more /64s
+// than the cap resets each one's count, but every /64 is also counted against
+// its /48, and an attacker would need more /48s than the cap to reset those.
 const oauthLimiterMaxKeys = 100_000
 
 var oauthEndpointLimits = map[string]int{
@@ -140,7 +142,7 @@ func (s *Server) oauthRateLimit(endpoint string) echo.MiddlewareFunc {
 	prefix := endpoint + "-"
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(e echo.Context) error {
-			if !s.oauthLimits.allow(rule, prefix+clientAddressKey(e.RealIP()), s.limitNow()) {
+			if !s.oauthLimits.allowClient(rule, prefix, e.RealIP(), s.limitNow()) {
 				e.Response().Header().Set("Retry-After", "60")
 				return rateLimitExceeded(e)
 			}

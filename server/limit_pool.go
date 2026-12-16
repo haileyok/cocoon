@@ -14,7 +14,7 @@ type rateLimit struct {
 }
 
 // limitRule is what a limitPool enforces: each limit in fixed windows per
-// key, with at most maxKeys keys tracked.
+// key, with at most maxKeys keys tracked in each tier.
 type limitRule struct {
 	limits  []rateLimit // one or two (maxLimitWindows)
 	maxKeys int         // 0 means defaultPoolKeys; noKeyCap means no cap
@@ -23,12 +23,15 @@ type limitRule struct {
 const (
 	// maxLimitWindows is the most limits a rule can have.
 	maxLimitWindows = 2
-	// defaultPoolKeys bounds the keys one limitPool tracks.
+	// defaultPoolKeys bounds the keys one tier of a limitPool tracks.
 	defaultPoolKeys = 100_000
 	// noKeyCap, as a rule's maxKeys, tracks every key that has a live
 	// window. Only the limiters that never had a cap use it (sign-in,
 	// deleteAccount and space notifications).
 	noKeyCap = -1
+	// siteLimitFactor is how many hosts' worth of events an IPv6 /48 is
+	// allowed, in every window, when a pool counts client addresses.
+	siteLimitFactor = 8
 )
 
 // limitPool counts events per key in fixed windows. The sign-in,
@@ -37,8 +40,8 @@ const (
 // one pool must give rules with the same windows in the same order; the
 // limits may differ (the OAuth endpoints share a pool).
 //
-// An event is allowed if every window has room. A refused event is charged
-// nowhere.
+// An event is allowed if every window of every tier it is counted in has
+// room. A refused event is charged nowhere.
 //
 // Keys are dropped as soon as all of their windows have finished. Each window
 // keeps its live keys in a list in the order the windows started, which, as
@@ -50,7 +53,8 @@ const (
 // are gone, a new key evicts the key least recently charged or refused, which
 // resets that key's counts. A key that keeps sending, even refused, stays at
 // the back, so resetting a client's count takes more keys sent from after it
-// than the cap.
+// than the cap. allowClient's /48 tier is what keeps an IPv6 client, with
+// 65,536 /64s to a /48, from doing that.
 //
 // Every call is O(1) amortized: a key goes onto a window's live list once
 // each time that window starts and comes off it at most once, eviction takes
@@ -60,6 +64,7 @@ type limitPool struct {
 	windows [maxLimitWindows]time.Duration
 	nwin    int // 0 until the first call fixes windows
 	keys    limitTier
+	sites   limitTier // IPv6 /48s, for allowClient
 }
 
 type limitTier struct {
@@ -119,6 +124,23 @@ func (l *entryList) remove(e *limitEntry, slot int) {
 // allow records one event for key if every limit in r allows it, and reports
 // whether it did.
 func (p *limitPool) allow(r limitRule, key string, now time.Time) bool {
+	return p.take(r, now, key, "", false)
+}
+
+// allowClient records one event from the client at ip, keyed by prefix and
+// the client's host (see clientAddressKey), if r allows it. For an IPv6
+// client it is also counted against the client's /48, which is allowed
+// siteLimitFactor times each limit: a /48 holds 65,536 /64s, and without a
+// limit on the /48 one holder could send from as many hosts as it liked.
+func (p *limitPool) allowClient(r limitRule, prefix, ip string, now time.Time) bool {
+	host, site, ok := clientKeys(ip)
+	if !ok {
+		return p.take(r, now, prefix+host, "", false)
+	}
+	return p.take(r, now, prefix+host, prefix+site, true)
+}
+
+func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite bool) bool {
 	for _, lim := range r.limits {
 		if lim.limit < 1 {
 			return false
@@ -127,22 +149,45 @@ func (p *limitPool) allow(r limitRule, key string, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.fixWindows(r.limits)
-	t := &p.keys
-	t.dropFinished(p.windows[:p.nwin], now)
-	e := t.entries[key]
-	if e != nil && !e.hasRoom(r.limits, now) {
-		t.touch(e)
+	type count struct {
+		tier   *limitTier
+		key    string
+		factor int
+		e      *limitEntry
+	}
+	counts := [2]count{{&p.keys, key, 1, nil}, {&p.sites, site, siteLimitFactor, nil}}
+	n := 1
+	if withSite {
+		n = 2
+	}
+	ok := true
+	for i := range counts[:n] {
+		c := &counts[i]
+		c.tier.dropFinished(p.windows[:p.nwin], now)
+		c.e = c.tier.entries[c.key]
+		if c.e != nil && !c.e.hasRoom(r.limits, c.factor, now) {
+			ok = false
+		}
+	}
+	if !ok {
+		for _, c := range counts[:n] {
+			if c.e != nil {
+				c.tier.touch(c.e)
+			}
+		}
 		return false
 	}
-	if e == nil {
-		maxKeys := r.maxKeys
-		if maxKeys == 0 {
-			maxKeys = defaultPoolKeys
-		}
-		e = t.admit(key, maxKeys)
+	maxKeys := r.maxKeys
+	if maxKeys == 0 {
+		maxKeys = defaultPoolKeys
 	}
-	t.charge(e, r.limits, now)
-	t.touch(e)
+	for _, c := range counts[:n] {
+		if c.e == nil {
+			c.e = c.tier.admit(c.key, maxKeys)
+		}
+		c.tier.charge(c.e, r.limits, now)
+		c.tier.touch(c.e)
+	}
 	return true
 }
 
@@ -195,10 +240,11 @@ func (e *limitEntry) isLive(nwin int) bool {
 	return false
 }
 
-// hasRoom reports whether every live window of e is under its limit.
-func (e *limitEntry) hasRoom(limits []rateLimit, now time.Time) bool {
+// hasRoom reports whether every live window of e is under its limit times
+// factor.
+func (e *limitEntry) hasRoom(limits []rateLimit, factor int, now time.Time) bool {
 	for i, lim := range limits {
-		if now.Sub(e.starts[i]) < lim.window && e.counts[i] >= lim.limit {
+		if now.Sub(e.starts[i]) < lim.window && e.counts[i] >= lim.limit*factor {
 			return false
 		}
 	}
@@ -246,31 +292,45 @@ func (t *limitTier) evict(e *limitEntry) {
 	delete(t.entries, e.key)
 }
 
-// len reports how many keys the pool tracks.
+// len reports how many keys the pool tracks, in every tier.
 func (p *limitPool) len() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.keys.entries)
+	return len(p.keys.entries) + len(p.sites.entries)
 }
 
-// clientAddressKey is the rate-limit key for a client address: an IPv4
-// address as is, an IPv6 address by its /64, since a single host or site is
-// usually given a whole /64 and could otherwise rotate through it freely.
-// An unparseable value is used as is.
-func clientAddressKey(ip string) string {
+// clientKeys returns the keys a client address is limited by: host is an
+// IPv4 address as is, or an IPv6 address's /64, since a single host or site
+// is usually given a whole /64 and could otherwise rotate through it freely;
+// site, when ok, is an IPv6 address's /48. An unparseable value is its own
+// host key and has no site.
+func clientKeys(ip string) (host, site string, ok bool) {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
-		return ip
+		return ip, "", false
 	}
 	addr = addr.Unmap()
 	if addr.Is4() {
-		return addr.String()
+		return addr.String(), "", false
 	}
-	prefix, err := addr.WithZone("").Prefix(64)
+	addr = addr.WithZone("")
+	p64, err := addr.Prefix(64)
 	if err != nil {
-		return ip
+		return ip, "", false
 	}
-	return prefix.String()
+	p48, err := addr.Prefix(48)
+	if err != nil {
+		return p64.String(), "", false
+	}
+	return p64.String(), p48.String(), true
+}
+
+// clientAddressKey is the rate-limit key for a client's host: an IPv4
+// address as is, an IPv6 address by its /64. An unparseable value is used as
+// is.
+func clientAddressKey(ip string) string {
+	host, _, _ := clientKeys(ip)
+	return host
 }
 
 // limitNow is the time the server's limits are counted at, and reset codes
