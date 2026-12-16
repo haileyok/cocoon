@@ -7,7 +7,20 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
+
+// updateEmailAddress checks a new address with the same rule as
+// createAccount's email field.
+type updateEmailAddress struct {
+	Email string `validate:"email"`
+}
+
+// emailInUseError is the reference's UserAlreadyExistsError, which
+// updateEmail returns as InvalidRequest.
+func emailInUseError(e echo.Context) error {
+	return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "This email address is already in use, please use a different email."})
+}
 
 type ComAtprotoServerUpdateEmailRequest struct {
 	Email           string `json:"email" validate:"required"`
@@ -41,6 +54,7 @@ func (s *Server) handleServerUpdateEmail(e echo.Context) error {
 	explicitToggle := req.EmailAuthFactor != nil && req.Email == strings.ToLower(urepo.Email)
 	updates := map[string]any{"two_factor_type": urepo.TwoFactorType}
 	checkToken := false
+	checkAvailable := false
 
 	if req.EmailAuthFactor != nil && *req.EmailAuthFactor {
 		// Enabling is only safe for the existing, confirmed mailbox. Never
@@ -61,6 +75,14 @@ func (s *Server) handleServerUpdateEmail(e echo.Context) error {
 			updates["email_update_code_expires_at"] = nil
 		}
 	} else {
+		// As the reference does before changing the address: reject what is
+		// not an address, then (after the token check below) one already
+		// held by another account, rather than leaving that to the unique
+		// index, whose violation surfaced as a 500.
+		if err := e.Validate(updateEmailAddress{Email: req.Email}); err != nil {
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "This email address is not supported, please use a different email."})
+		}
+		checkAvailable = true
 		// An omitted toggle takes the normal update path, even for the same
 		// address. Reset confirmation, the email factor, and every challenge
 		// delivered to the old mailbox in the same write. Authenticator
@@ -103,7 +125,22 @@ func (s *Server) handleServerUpdateEmail(e echo.Context) error {
 			req.Token, urepo.EmailUpdateCodeExpiresAt, now)
 	}
 
+	if checkAvailable {
+		other, err := s.getRepoByEmail(ctx, req.Email)
+		if err != nil && err != gorm.ErrRecordNotFound {
+			logger.Error("error looking up email", "error", err)
+			return helpers.ServerError(e, nil)
+		}
+		if err == nil && other.Did != urepo.Repo.Did {
+			return emailInUseError(e)
+		}
+	}
+
 	result := query.Updates(updates)
+	if checkAvailable && isUniqueViolation(result.Error) {
+		// Taken by a concurrent update since the check above.
+		return emailInUseError(e)
+	}
 	if result.Error != nil {
 		logger.Error("error updating repo", "error", result.Error)
 		return helpers.ServerError(e, nil)
