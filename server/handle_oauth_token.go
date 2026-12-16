@@ -109,13 +109,19 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			logger.Error("error finding authorization request", "error", err)
 			return helpers.ServerError(e, nil)
 		}
-		// rejectCode consumes the code after a failed check, then answers
-		// with respond. The caller going away must not cancel this, or a
-		// failed check could leave the code usable.
-		rejectCode := func(respond func() error) error {
+		// consumeCode consumes the code, and revokes on a reused code, under a
+		// context detached from the caller. A client going away must not
+		// leave a code it failed to redeem usable, or cut short the
+		// revocation that a second use of a code triggers.
+		consumeCode := func() (bool, error) {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			if _, err := s.consumeAuthorizationCode(cleanupCtx, code); err != nil {
+			return s.consumeAuthorizationCode(cleanupCtx, code)
+		}
+		// rejectCode consumes the code after a failed check, then answers
+		// with respond.
+		rejectCode := func(respond func() error) error {
+			if _, err := consumeCode(); err != nil {
 				logger.Error("error consuming rejected authorization code", "error", err)
 				return helpers.ServerError(e, nil)
 			}
@@ -178,10 +184,10 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			return err
 		}
 		// Consume the code. Of concurrent exchanges that got this far, exactly
-		// one deletes it; the others were a second use of the code. From here
-		// failures must not restore the code, including failure to persist
-		// the token.
-		consumed, err := s.consumeAuthorizationCode(ctx, code)
+		// one deletes it; the others were a second use of the code, and revoke
+		// any session already issued from it. From here failures must not
+		// restore the code, including failure to persist the token.
+		consumed, err := consumeCode()
 		if err != nil {
 			logger.Error("error consuming authorization request", "error", err)
 			return helpers.ServerError(e, nil)

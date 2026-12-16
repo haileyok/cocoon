@@ -693,7 +693,13 @@ func TestOauthCodeExchangeFullReplayPoolKeepsCode(t *testing.T) {
 // the reference: a corrected retry is refused, and the failed request
 // recorded no proof.
 func TestOauthCodeExchangeFailureConsumesCode(t *testing.T) {
-	for _, failure := range []string{"wrong client", "wrong verifier", "wrong redirect_uri", "wrong dpop key"} {
+	for _, tc := range []struct{ failure, description string }{
+		{"wrong client", "issued to a different client"},
+		{"wrong verifier", "invalid code_verifier"},
+		{"wrong redirect_uri", `"redirect_uri" mismatch`},
+		{"wrong dpop key", "DPoP proof does not match authorization code"},
+	} {
+		failure := tc.failure
 		t.Run(failure, func(t *testing.T) {
 			s, account := endpointTestServer(t)
 			exchange := seedExchangeCodes(t, s, account, nil, "failed-code")
@@ -710,7 +716,12 @@ func TestOauthCodeExchangeFailureConsumesCode(t *testing.T) {
 			case "wrong dpop key":
 				dpopHeader = newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/token", nil)
 			}
-			assertInvalidGrant(t, tokenRequest(t, s, bad, dpopHeader))
+			w := tokenRequest(t, s, bad, dpopHeader)
+			assertInvalidGrant(t, w)
+			var body map[string]string
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || !strings.Contains(body["error_description"], tc.description) {
+				t.Fatalf("%s: error_description %q, want it to contain %q", failure, body["error_description"], tc.description)
+			}
 			if n := countAuthRequests(t, s); n != 0 {
 				t.Fatalf("%s left the code unconsumed (%d left)", failure, n)
 			}
@@ -816,6 +827,117 @@ func TestOauthCodeExchangeConcurrentValidExchanges(t *testing.T) {
 	}
 	if countOauthTokens(t, s) != 1 || countAuthRequests(t, s) != 0 {
 		t.Fatalf("want one session and no code left: %d sessions, %d codes", countOauthTokens(t, s), countAuthRequests(t, s))
+	}
+	// Both passed every check and recorded their proofs before the consume.
+	if n := s.oauthProvider.DpopManager.RecordedProofs(); n != 2 {
+		t.Fatalf("%d proofs recorded, want 2", n)
+	}
+}
+
+// A request that fails a check consumes the code even if its client has gone
+// away by the time the code is consumed.
+func TestOauthCodeExchangeFailedCheckConsumesAfterDisconnect(t *testing.T) {
+	s, account := endpointTestServer(t)
+	exchange := seedExchangeCodes(t, s, account, nil, "disconnect-code")
+	reqCtx, disconnect := context.WithCancel(t.Context())
+	defer disconnect()
+	if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("disconnect-before-consume", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM oauth_authorization_requests") {
+			disconnect()
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bad := exchange("disconnect-code", "")
+	bad.Set("code_verifier", strings.Repeat("x", 43))
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, bad).WithContext(reqCtx))
+	if reqCtx.Err() == nil {
+		t.Fatalf("the failed exchange never reached the consume: %d %s", w.Code, w.Body.String())
+	}
+	if n := countAuthRequests(t, s); n != 0 {
+		t.Fatalf("a failed check left the code usable after the client went away (%d left): %d %s", n, w.Code, w.Body.String())
+	}
+}
+
+// When two exchanges of one code both pass every check, the one that loses
+// the consume is a second use of the code: the session already issued to the
+// winner is revoked, even if the loser's client has gone away by then.
+func TestOauthCodeExchangeLostRaceRevokesSession(t *testing.T) {
+	for _, loser := range []string{"connected", "disconnected"} {
+		t.Run("loser "+loser, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			sqlDB, err := s.db.Client().DB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sqlDB.SetMaxOpenConns(1)
+			auth, form := authorizationCodeFixture(t, s, account)
+			if err := s.db.Create(ctx, &auth, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			// Once both exchanges have reached the consume, the first goes
+			// ahead; the second waits there until the first has its session.
+			var arrivals atomic.Int32
+			bothArrived, releaseLoser := make(chan struct{}), make(chan struct{})
+			hold := func(tx *gorm.DB) {
+				if !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM oauth_authorization_requests") {
+					return
+				}
+				switch arrivals.Add(1) {
+				case 1:
+					select {
+					case <-bothArrived:
+					case <-ctx.Done():
+					}
+				case 2:
+					close(bothArrived)
+					select {
+					case <-releaseLoser:
+					case <-ctx.Done():
+					}
+				}
+			}
+			if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("hold-code-consume", hold); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.db.Client().Callback().Row().Before("gorm:row").Register("hold-code-consume", hold); err != nil {
+				t.Fatal(err)
+			}
+			reqCtx, disconnect := context.WithCancel(ctx)
+			defer disconnect()
+			results := make(chan *httptest.ResponseRecorder, 2)
+			for range 2 {
+				r := authorizationCodeRequest(t, s, form).WithContext(reqCtx)
+				go func() {
+					w := httptest.NewRecorder()
+					s.echo.ServeHTTP(w, r)
+					results <- w
+				}()
+			}
+			var winner *httptest.ResponseRecorder
+			select {
+			case winner = <-results:
+			case <-ctx.Done():
+				t.Fatal("neither exchange finished")
+			}
+			if winner.Code != 200 || countOauthTokens(t, s) != 1 {
+				t.Fatalf("winner: %d %s, %d sessions", winner.Code, winner.Body.String(), countOauthTokens(t, s))
+			}
+			if loser == "disconnected" {
+				disconnect()
+			}
+			close(releaseLoser)
+			w := <-results
+			if loser == "connected" {
+				assertInvalidGrant(t, w)
+			}
+			if n := countOauthTokens(t, s); n != 0 {
+				t.Fatalf("the winner's session survived the lost race (%d sessions); loser got %d %s", n, w.Code, w.Body.String())
+			}
+		})
 	}
 }
 
