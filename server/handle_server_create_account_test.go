@@ -156,3 +156,27 @@ func TestCreateAccountStaging(t *testing.T) {
 		})
 	}
 }
+
+// TestCreateAccountRejectsInvalidDid answers a malformed did with
+// InvalidRequest. Validation errors other than the email, handle, password
+// and invite code ones used to fall through to account creation.
+func TestCreateAccountRejectsInvalidDid(t *testing.T) {
+	for _, did := range []string{"not-a-did", "did:plc:", ""} {
+		t.Run(did, func(t *testing.T) {
+			s := newTestServer(t)
+			body, _ := json.Marshal(map[string]string{
+				"handle":   "alice.pds.test",
+				"email":    "alice@test.invalid",
+				"password": "correct-horse-battery-staple",
+				"did":      did,
+			})
+			c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.createAccount", string(body), nil)
+			if err := s.handleCreateAccount(c); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != 400 || !strings.Contains(rec.Body.String(), `"InvalidRequest"`) {
+				t.Fatalf("got %d %s, want 400 InvalidRequest", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
