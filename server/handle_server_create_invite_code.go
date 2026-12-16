@@ -31,6 +31,10 @@ func (s *Server) handleCreateInviteCode(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
+	if req.UseCount < 1 {
+		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "useCount must be at least 1"})
+	}
+
 	ic := uuid.NewString()
 
 	var acc string
