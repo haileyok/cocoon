@@ -194,7 +194,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 			DID:    req.Did,
 			Status: gt.Some("deleted"),
 			Seq:    time.Now().UnixMicro(),
-			Time:   time.Now().Format(httpclient.ISO8601),
+			Time:   httpclient.FormatISO8601(time.Now()),
 		},
 	})
 

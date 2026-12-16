@@ -99,7 +99,7 @@ func (s *Server) handleSubmitPlcOperation(e echo.Context) error {
 		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
 			DID:  repo.Repo.Did,
 			Seq:  time.Now().UnixMicro(), // TODO: no
-			Time: time.Now().Format(httpclient.ISO8601),
+			Time: httpclient.FormatISO8601(time.Now()),
 		},
 	})
 

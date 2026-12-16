@@ -15,8 +15,15 @@ import (
 )
 
 // ISO8601 is the timestamp layout indigo's httpclient.ISO8601 used for firehose
-// event times: millisecond precision, literal Z.
+// event times: millisecond precision, literal Z. The Z is not a zone verb, so
+// a time must be in UTC before it is formatted with it; use FormatISO8601.
 const ISO8601 = "2006-01-02T15:04:05.000Z"
+
+// FormatISO8601 formats t in UTC with the ISO8601 layout. Formatting a local
+// time with the layout directly would label local time as UTC.
+func FormatISO8601(t time.Time) string {
+	return t.UTC().Format(ISO8601)
+}
 
 // Robust returns a client that retries transport errors and 5xx responses
 // (except 501) up to 3 times with 1s-10s exponential backoff, does not retry

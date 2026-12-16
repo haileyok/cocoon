@@ -15,10 +15,10 @@ func (s *Server) handleAgeAssurance(e echo.Context) error {
 		"state": map[string]any{
 			"status":          "assured",
 			"access":          "full",
-			"lastInitiatedAt": time.Now().Format(httpclient.ISO8601),
+			"lastInitiatedAt": httpclient.FormatISO8601(time.Now()),
 		},
 		"metadata": map[string]any{
-			"accountCreatedAt": repo.CreatedAt.Format(httpclient.ISO8601),
+			"accountCreatedAt": httpclient.FormatISO8601(repo.CreatedAt),
 		},
 	}
 

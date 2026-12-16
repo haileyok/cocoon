@@ -158,7 +158,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 			RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
 				DID:    did,
 				Handle: gt.Some(handle),
-				Time:   time.Now().Format(httpclient.ISO8601),
+				Time:   httpclient.FormatISO8601(time.Now()),
 			},
 		})
 		if root, err := cbor.ParseCIDBytes(urepo.Root); err == nil {

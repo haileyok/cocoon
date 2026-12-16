@@ -84,7 +84,7 @@ func (s *Server) handleServerActivateAccount(e echo.Context) error {
 		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
 			DID:    urepo.Repo.Did,
 			Handle: gt.Some(urepo.Handle),
-			Time:   time.Now().Format(httpclient.ISO8601),
+			Time:   httpclient.FormatISO8601(time.Now()),
 		},
 	})
 
