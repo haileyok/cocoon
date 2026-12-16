@@ -353,7 +353,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 			RepoAccount: &comatproto.SyncSubscribeRepos_Account{
 				Active: true,
 				DID:    urepo.Did,
-				Time:   time.Now().Format(httpclient.ISO8601),
+				Time:   httpclient.FormatISO8601(time.Now()),
 			},
 		})
 
