@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -91,6 +92,49 @@ const (
 // IP and reports whether it is within the limit.
 func (s *Server) allowDeleteAccount(e echo.Context) bool {
 	return s.deleteAccountLimits.take(e.RealIP(), deleteAccountWindow, deleteAccountLimit, time.Now())
+}
+
+// Space notification limits, as in the reference PDS's notifyRepoUpdate and
+// notifyCredentialsRevoked: per service-auth issuer, 1500 an hour and 10000 a
+// day. The endpoints take no session, and a revocation writes up to 100 rows.
+var spaceNotifyLimits = [2]struct {
+	window time.Duration
+	limit  int
+}{
+	{time.Hour, 1500},
+	{24 * time.Hour, 10000},
+}
+
+// spaceNotifyLimiter applies spaceNotifyLimits to one endpoint. Each endpoint
+// has its own, as the reference's route limits are per method.
+type spaceNotifyLimiter struct {
+	windows [2]windowLimiter
+}
+
+// allow records one notification from iss and reports whether it is within
+// the limits.
+func (l *spaceNotifyLimiter) allow(iss string, now time.Time) bool {
+	key := spaceNotifyKey(iss)
+	ok := true
+	for i, lim := range spaceNotifyLimits {
+		if !l.windows[i].take(key, lim.window, lim.limit, now) {
+			ok = false
+		}
+	}
+	return ok
+}
+
+// spaceNotifyKey is the budget an issuer draws on: its bare DID, lowercased.
+// verifyServiceAuth accepts any #fragment on iss, and a did:web host is
+// case-insensitive, so keying on the raw iss would give one signer a fresh
+// budget, and a new map entry, per variant.
+func spaceNotifyKey(iss string) string {
+	did, _, _ := strings.Cut(iss, "#")
+	return strings.ToLower(did)
+}
+
+func errRateLimited() *xrpcError {
+	return &xrpcError{Status: http.StatusTooManyRequests, Name: "RateLimitExceeded", Message: "Rate Limit Exceeded"}
 }
 
 func rateLimitExceeded(e echo.Context) error {

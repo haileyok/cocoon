@@ -87,6 +87,10 @@ type Server struct {
 	serviceAuthRefresh refreshLimiter
 	// deleteAccountLimits counts deleteAccount calls per client IP.
 	deleteAccountLimits windowLimiter
+	// notifyRepoUpdateLimits and notifyRevokedLimits count unauthenticated
+	// space notifications per service-auth issuer.
+	notifyRepoUpdateLimits spaceNotifyLimiter
+	notifyRevokedLimits    spaceNotifyLimiter
 
 	http          *http.Client
 	httpd         *http.Server

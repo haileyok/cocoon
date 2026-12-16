@@ -253,3 +253,53 @@ func TestCreateAccountRefusesHandlesOutsideTheDomains(t *testing.T) {
 		}
 	}
 }
+
+// The reference's resolveHandle and /.well-known/atproto-did look the handle
+// up with getAccount, which skips deactivated and taken-down accounts; on a
+// service handle domain the miss is HandleNotFound (resolveHandle) or 404
+// (well-known) rather than the hidden account's DID.
+func TestHandleResolutionSkipsHiddenAccounts(t *testing.T) {
+	s := handleDomainsServer(t)
+	s.config.Hostname = "pds.example.social"
+
+	resolve := func(handle string) *httptest.ResponseRecorder {
+		e, rec := newRequestContext(http.MethodGet, "/xrpc/com.atproto.identity.resolveHandle?handle="+handle, "", nil)
+		if err := s.handleResolveHandle(e); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+
+	for _, tc := range []struct {
+		name, handle, update string
+		value                any
+	}{
+		{"deactivated", "deactivated.example.social", "deactivated", true},
+		{"taken down", "takendown.example.social", "takedown_ref", "mod-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acct := s.createTestAccount(t, tc.handle)
+			if rec := resolve(tc.handle); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), acct.Did) {
+				t.Fatalf("active account: %d %q", rec.Code, rec.Body.String())
+			}
+			if err := s.db.Client().Exec("UPDATE repos SET "+tc.update+" = ? WHERE did = ?", tc.value, acct.Did).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			rec := resolve(tc.handle)
+			if rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), acct.Did) {
+				t.Fatalf("resolveHandle: %d %q, want 400 without the DID", rec.Code, rec.Body.String())
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body["error"] != "HandleNotFound" || body["message"] != "Unable to resolve handle" {
+				t.Fatalf("resolveHandle error body = %v", body)
+			}
+			if rec := atprotoDid(t, s, tc.handle); rec.Code != http.StatusNotFound {
+				t.Fatalf("well-known: %d %q, want 404", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}

@@ -31,14 +31,15 @@ func (s *Server) handleResolveHandle(e echo.Context) error {
 	}
 	normalized := parsed.Normalize().String()
 
-	if actor, err := s.getActorByHandle(e.Request().Context(), normalized); err == nil {
+	if actor, err := s.getAvailableActorByHandle(e.Request().Context(), normalized); err == nil {
 		return e.JSON(200, Resp{Did: actor.Did})
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		logger.Error("error looking up handle", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 	if s.isServiceSubdomain(normalized) || normalized == strings.ToLower(s.config.Hostname) {
-		return helpers.InputError(e, to.StringPtr("HandleNotFound"))
+		// The reference's InvalidRequestError('Unable to resolve handle', 'HandleNotFound').
+		return e.JSON(400, map[string]string{"error": "HandleNotFound", "message": "Unable to resolve handle"})
 	}
 
 	ctx := context.WithValue(e.Request().Context(), "skip-cache", true)

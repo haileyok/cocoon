@@ -322,6 +322,17 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 			},
 		})
 
+		// The reference's sequenceAccountCreation announces the new account
+		// as active between its #identity and #sync, so relays learn its
+		// hosting status without waiting for a later status change.
+		s.evtman.AddEvent(context.TODO(), &firehose.Event{
+			RepoAccount: &comatproto.SyncSubscribeRepos_Account{
+				Active: true,
+				DID:    urepo.Did,
+				Time:   time.Now().Format(httpclient.ISO8601),
+			},
+		})
+
 		if err := s.emitRepoSync(context.TODO(), urepo.Did, rev, root); err != nil {
 			logger.Error("error emitting repo sync event", "error", err)
 		}
