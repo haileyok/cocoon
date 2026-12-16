@@ -147,6 +147,9 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		if errors.Is(err, errInvalidCollection) {
 			return writeInputError(e, err)
 		}
+		if errors.Is(err, errInvalidWrite) {
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": err.Error()})
+		}
 		if errors.Is(err, errInvalidSwap) {
 			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
 		}

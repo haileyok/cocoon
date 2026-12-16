@@ -81,6 +81,9 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 		if errors.As(err, &downErr) {
 			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
 		}
+		if errors.Is(err, errInvalidWrite) {
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": err.Error()})
+		}
 		if errors.Is(err, errInvalidSwap) {
 			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
 		}

@@ -62,7 +62,7 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", req.Collection, action))
 	}
 
-	results, err := s.repoman.applyWrites(ctx, repo.Repo, []Op{
+	results, err := s.repoman.applyWritesSkipNoop(ctx, repo.Repo, []Op{
 		{
 			Type:       optype,
 			Collection: req.Collection,
@@ -70,6 +70,7 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 			Validate:   req.Validate,
 			Record:     &req.Record,
 			SwapRecord: swapRecord,
+			Upsert:     true,
 		},
 	}, swapCommit, s.repoWriteAuthorization(e))
 	if err != nil {

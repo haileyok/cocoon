@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -130,15 +131,24 @@ func (ot OpType) String() string {
 }
 
 type Op struct {
-	Type       OpType          `json:"$type"`
-	Collection string          `json:"collection"`
-	Rkey       *string         `json:"rkey,omitempty"`
-	Validate   *bool           `json:"validate,omitempty"`
-	SwapRecord *repoSwap       `json:"-"` // nil: unchecked
-	Record     *MarshalableMap `json:"record,omitempty"`
+	Type       OpType    `json:"$type"`
+	Collection string    `json:"collection"`
+	Rkey       *string   `json:"rkey,omitempty"`
+	Validate   *bool     `json:"validate,omitempty"`
+	SwapRecord *repoSwap `json:"-"` // nil: unchecked
+	// Upsert makes a create or update write the key whether or not it
+	// holds a record (putRecord). Without it a create of a key that holds
+	// a record, or an update of one that holds none, is refused.
+	Upsert bool            `json:"-"`
+	Record *MarshalableMap `json:"record,omitempty"`
 }
 
 var errInvalidSwap = errors.New("InvalidSwap")
+
+// errInvalidWrite marks a create of a key that holds a record, or an
+// update of a key that holds none. The reference PDS refuses both (its MST
+// add and update throw), as a 500; cocoon answers 400 InvalidRequest.
+var errInvalidWrite = errors.New("invalid write")
 
 type MarshalableMap map[string]any
 
@@ -334,6 +344,19 @@ func blobLink(k cidutil.Key) (lextypes.LexCIDLink, bool) {
 }
 
 func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
+	return rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, false)
+}
+
+// applyWritesSkipNoop is applyWrites for putRecord and deleteRecord: when
+// the writes change nothing (a record put with its current content, a
+// delete of an absent record), it commits nothing, emits no event and
+// returns results without a commit, as the reference PDS does for those
+// endpoints. applyWrites itself, like the reference's, always commits.
+func (rm *RepoMan) applyWritesSkipNoop(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
+	return rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, true)
+}
+
+func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error, skipNoop bool) ([]ApplyWriteResult, error) {
 	unlock := rm.s.lockRepoWrite(urepo.Did)
 	defer unlock()
 	// A taken-down account cannot write, and writes within this process are
@@ -396,6 +419,7 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	var newData cbor.CID
 	var rev string
 	var removedCids []cbor.CID
+	noop := false
 
 	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *openedRepo) (cbor.CID, error) {
 		// Authorize the entire batch under the write lock before persisting blocks.
@@ -418,14 +442,13 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				}
 				exists = existing != nil
 			}
-			action := actionForOpType(op.Type)
-			if op.Type == OpTypeCreate || op.Type == OpTypeUpdate {
-				action = "create"
+			if op.Upsert && (op.Type == OpTypeCreate || op.Type == OpTypeUpdate) {
+				op.Type = OpTypeCreate
 				if exists {
-					action = "update"
 					op.Type = OpTypeUpdate
 				}
 			}
+			action := actionForOpType(op.Type)
 			if authorize != nil {
 				if err := authorize(op.Collection, action); err != nil {
 					return cbor.CID{}, err
@@ -443,6 +466,12 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 				if !op.SwapRecord.matches(current) {
 					return cbor.CID{}, errInvalidSwap
 				}
+			}
+			switch {
+			case op.Type == OpTypeCreate && exists:
+				return cbor.CID{}, fmt.Errorf("%w: a record already exists at %s", errInvalidWrite, path)
+			case op.Type == OpTypeUpdate && !exists:
+				return cbor.CID{}, fmt.Errorf("%w: no record to update at %s", errInvalidWrite, path)
 			}
 			present[path] = op.Type != OpTypeDelete
 		}
@@ -579,6 +608,17 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 			}
 		}
 
+		if skipNoop && !slices.ContainsFunc(ops, func(op *repocore.Op) bool {
+			return op.IsCreate() || op.IsUpdate() || op.IsDelete()
+		}) {
+			// The tree is untouched: no-op writes do not modify it.
+			noop = true
+			return rootcid, nil
+		}
+		// One op per path, from its value in the previous commit to its
+		// value in this one.
+		ops = repocore.NetOps(ops)
+
 		// commit and get the new root
 		var commitErr error
 		newroot, rev, commitErr = commitRepo(bs, r, urepo.SigningKey)
@@ -612,9 +652,15 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	}); err != nil {
 		return nil, err
 	}
+	if noop {
+		for i := range results {
+			results[i].Type = to.StringPtr(*results[i].Type + "Result")
+		}
+		return results, nil
+	}
 
 	// create a buffer for dumping our new cbor into
-	buf, err := repocore.CommitCAR(bs, newroot, newData, ops)
+	buf, err := repocore.CommitCAR(bs, newroot, newData, ops, removedCids)
 	if err != nil {
 		return nil, err
 	}
