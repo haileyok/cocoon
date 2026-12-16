@@ -60,11 +60,11 @@ type unauthLimiters struct {
 // is consulted, so they never become limiter keys.
 const maxEmailBytes = 254
 
-// limitKey is the rate limit key for a client IP. It is the one place that
-// decides how addresses are grouped, so IPv6 prefix keying can be switched
-// in here.
+// limitKey is the rate limit key for a client IP: IPv6 addresses are
+// grouped by /64, as for the OAuth and deleteAccount limits (see
+// clientAddressKey).
 func limitKey(ip string) string {
-	return ip
+	return clientAddressKey(ip)
 }
 
 // limitNow is the time limits are counted at, and reset codes issued at, so
