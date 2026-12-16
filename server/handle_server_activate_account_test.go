@@ -2,16 +2,19 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -194,11 +197,139 @@ func assertRefusedTakendownActivation(t *testing.T, s *Server, did string, w *ht
 // account, and cocoon announced it as active.
 func TestActivateAccountRefusesTakedown(t *testing.T) {
 	s, account, _, c, w := activationTestServer(t)
+	fetches := countDIDFetches(t, s, account)
 	takeDown(t, s, account.Did)
 	if err := s.handleServerActivateAccount(c); err != nil {
 		t.Fatal(err)
 	}
 	assertRefusedTakendownActivation(t, s, account.Did, w)
+	// The takedown is caught before the DID document is fetched.
+	if n := fetches.Load(); n != 0 {
+		t.Errorf("fetched the DID document %d time(s) for a taken-down account; want 0", n)
+	}
+}
+
+// countDIDFetches counts the account's DID document (PLC data) fetches.
+func countDIDFetches(t *testing.T, s *Server, account *testAccount) *atomic.Int32 {
+	t.Helper()
+	var n atomic.Int32
+	attachStatusDIDHook(t, s, account, account.Did, "valid", func() { n.Add(1) })
+	return &n
+}
+
+// onReloadUnderLock runs change just before activateAccount reloads the
+// account under the write lock: its second load, after the DID check.
+func onReloadUnderLock(t *testing.T, s *Server, change func()) {
+	t.Helper()
+	loads := 0
+	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("change-before-reload", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos r") {
+			if loads++; loads == 2 {
+				change()
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestActivateAccountRechecksChangedDIDConfig changes what the DID document
+// must match between the DID check and the reload under the lock: the check
+// runs again, and refuses once the document no longer matches.
+func TestActivateAccountRechecksChangedDIDConfig(t *testing.T) {
+	t.Run("handle", func(t *testing.T) {
+		s, account, _, c, w := activationTestServer(t)
+		fetches := countDIDFetches(t, s, account)
+		onReloadUnderLock(t, s, func() {
+			if err := s.db.Client().Model(&models.Actor{}).Where("did = ?", account.Did).Update("handle", "renamed.pds.test").Error; err != nil {
+				t.Error(err)
+			}
+		})
+		if err := s.handleServerActivateAccount(c); err != nil {
+			t.Fatal(err)
+		}
+		if n := fetches.Load(); n != 2 {
+			t.Errorf("fetched the DID document %d time(s); want 2 after a handle change", n)
+		}
+		// The handle is not in what the PLC data must match.
+		if w.Code != 200 {
+			t.Errorf("activation: %d %s", w.Code, w.Body.String())
+		}
+	})
+	t.Run("signing key", func(t *testing.T) {
+		s, account, _, c, w := activationTestServer(t)
+		fetches := countDIDFetches(t, s, account)
+		rotated, err := atcrypto.GenerateK256()
+		if err != nil {
+			t.Fatal(err)
+		}
+		onReloadUnderLock(t, s, func() {
+			if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", account.Did).Update("signing_key", rotated.Bytes()).Error; err != nil {
+				t.Error(err)
+			}
+		})
+		if err := s.handleServerActivateAccount(c); err != nil {
+			t.Fatal(err)
+		}
+		if n := fetches.Load(); n != 2 {
+			t.Errorf("fetched the DID document %d time(s); want 2 after a key rotation", n)
+		}
+		if w.Code != 400 {
+			t.Errorf("activation with a signing key the document lacks: %d %s", w.Code, w.Body.String())
+		}
+		if after := mustRepoActor(t, s, account.Did); !after.Repo.Deactivated {
+			t.Error("the account was activated")
+		}
+		if types := eventTypesFor(t, s, account.Did); len(types) != 0 {
+			t.Errorf("refused activation emitted events: %v", types)
+		}
+	})
+}
+
+// TestActivateAccountFetchesDIDOnce checks that an unchanged account's DID
+// document is fetched once, outside the lock, and not again under it.
+func TestActivateAccountFetchesDIDOnce(t *testing.T) {
+	s, account, _, c, w := activationTestServer(t)
+	fetches := countDIDFetches(t, s, account)
+	if err := s.handleServerActivateAccount(c); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 {
+		t.Fatalf("activation: %d %s", w.Code, w.Body.String())
+	}
+	if n := fetches.Load(); n != 1 {
+		t.Errorf("fetched the DID document %d time(s); want 1", n)
+	}
+}
+
+// TestActivateAccountAnnouncesActiveWhenStatusReadFails makes the status read
+// behind the #account event fail: activation still sends #account (active)
+// before #identity and #sync.
+func TestActivateAccountAnnouncesActiveWhenStatusReadFails(t *testing.T) {
+	s, account, persister, c, w := activationTestServer(t)
+	if err := s.db.Client().Callback().Query().Before("gorm:query").Register("fail-status-read", func(tx *gorm.DB) {
+		if tx.Statement.Table == "repos" {
+			_ = tx.AddError(errors.New("injected status read failure"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.handleServerActivateAccount(c); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 {
+		t.Fatalf("activation: %d %s", w.Code, w.Body.String())
+	}
+	var got []*firehose.Event
+	if err := persister.Playback(context.Background(), 0, func(evt *firehose.Event) error {
+		got = append(got, evt)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].RepoAccount == nil || !got[0].RepoAccount.Active || got[0].RepoAccount.DID != account.Did || got[1].RepoIdentity == nil || got[2].RepoSync == nil {
+		t.Fatalf("want #account (active), #identity, #sync; got %+v", got)
+	}
 }
 
 // TestActivateAccountRechecksTakedownUnderLock lands the takedown after the
