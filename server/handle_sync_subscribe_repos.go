@@ -413,21 +413,5 @@ forward:
 		}
 	}
 
-	// we should tell the relay to request a new crawl at this point if we got disconnected
-	// use a new context since the old one might be cancelled at this point
-	go func() {
-		streams.mu.Lock()
-		stopping := !streams.deadline.IsZero()
-		streams.mu.Unlock()
-		if stopping {
-			return
-		}
-		retryCtx, retryCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer retryCancel()
-		if err := s.requestCrawl(retryCtx, crawlTriggerSubscriberDisconnect); err != nil {
-			logger.Error("error requesting crawls", "error", err)
-		}
-	}()
-
 	return nil
 }

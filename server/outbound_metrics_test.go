@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bluesky-social/indigo/api/atproto"
+	"github.com/bluesky-social/indigo/events"
 	"github.com/bluesky-social/indigo/xrpc"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/outbound"
@@ -35,8 +36,11 @@ func outboundCount(service, host, method, result string) float64 {
 	return testutil.ToFloat64(metrics.OutboundRequests.WithLabelValues(service, host, method, result))
 }
 
-func TestRequestCrawlMetrics(t *testing.T) {
-	var okHits, badHits atomic.Int32
+// crawlRelays starts two relays, one accepting requestCrawl and one
+// rejecting it, and points s at them.
+func crawlRelays(t *testing.T, s *Server) (okHits, badHits *atomic.Int32, okHost, badHost string) {
+	t.Helper()
+	okHits, badHits = new(atomic.Int32), new(atomic.Int32)
 	okRelay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		okHits.Add(1)
 		if r.URL.Path != "/xrpc/com.atproto.sync.requestCrawl" {
@@ -53,19 +57,31 @@ func TestRequestCrawlMetrics(t *testing.T) {
 		io.WriteString(w, `{"error":"InvalidRequest","message":"no"}`)
 	}))
 	t.Cleanup(badRelay.Close)
-
-	s := newTestServer(t)
 	s.config.Relays = []string{okRelay.URL, badRelay.URL}
-	okHost, badHost := outbound.HostLabel(okRelay.URL), outbound.HostLabel(badRelay.URL)
+	return okHits, badHits, outbound.HostLabel(okRelay.URL), outbound.HostLabel(badRelay.URL)
+}
+
+func waitForHits(t *testing.T, ok, bad *atomic.Int32, wantOK, wantBad int32) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for ok.Load() < wantOK || bad.Load() < wantBad {
+		if time.Now().After(deadline) {
+			t.Fatalf("relay hits = %d, %d, want %d, %d", ok.Load(), bad.Load(), wantOK, wantBad)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestRequestCrawlMetrics(t *testing.T) {
+	s := newTestServer(t)
+	okHits, badHits, okHost, badHost := crawlRelays(t, s)
 
 	okBefore, badBefore := crawlCount(okHost, "success"), crawlCount(badHost, "4xx")
-	startupBefore := crawlTriggerCount(crawlTriggerStartup, crawlOutcomeRequested)
 	attemptsBefore := outboundCount(outbound.ServiceRelay, okHost, "POST", "2xx")
 	badAttemptsBefore := outboundCount(outbound.ServiceRelay, badHost, "POST", "4xx")
 
-	if err := s.requestCrawl(t.Context(), crawlTriggerStartup); err != nil {
-		t.Fatal(err)
-	}
+	// One relay failing does not stop the others being asked.
+	s.requestCrawl(t.Context())
 	if okHits.Load() != 1 || badHits.Load() != 1 {
 		t.Fatalf("relay hits = %d, %d, want 1, 1", okHits.Load(), badHits.Load())
 	}
@@ -75,9 +91,6 @@ func TestRequestCrawlMetrics(t *testing.T) {
 	if d := crawlCount(badHost, "4xx") - badBefore; d != 1 {
 		t.Errorf("4xx crawls for %s moved by %v, want 1", badHost, d)
 	}
-	if d := crawlTriggerCount(crawlTriggerStartup, crawlOutcomeRequested) - startupBefore; d != 1 {
-		t.Errorf("startup triggers moved by %v, want 1", d)
-	}
 	// Configured relays are trusted hosts in the outbound metrics too.
 	if d := outboundCount(outbound.ServiceRelay, okHost, "POST", "2xx") - attemptsBefore; d != 1 {
 		t.Errorf("relay outbound attempts for %s moved by %v, want 1", okHost, d)
@@ -85,31 +98,82 @@ func TestRequestCrawlMetrics(t *testing.T) {
 	if d := outboundCount(outbound.ServiceRelay, badHost, "POST", "4xx") - badAttemptsBefore; d != 1 {
 		t.Errorf("relay outbound attempts for %s moved by %v, want 1", badHost, d)
 	}
+}
 
-	// A subscriber disconnecting within the minute is throttled, and the
-	// throttle is counted but sends nothing.
-	throttledBefore := crawlTriggerCount(crawlTriggerSubscriberDisconnect, crawlOutcomeThrottled)
-	requestedBefore := crawlTriggerCount(crawlTriggerSubscriberDisconnect, crawlOutcomeRequested)
-	if err := s.requestCrawl(t.Context(), crawlTriggerSubscriberDisconnect); err == nil {
-		t.Fatal("expected the second crawl within a minute to be throttled")
+// A relay that hangs does not hold up the others.
+func TestRequestCrawlHangingRelay(t *testing.T) {
+	s := newTestServer(t)
+	release := make(chan struct{})
+	hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(hung.Close)
+	t.Cleanup(func() { close(release) })
+	okHits, badHits, _, _ := crawlRelays(t, s)
+	s.config.Relays = append([]string{hung.URL}, s.config.Relays...)
+
+	go s.requestCrawl(t.Context())
+	waitForHits(t, okHits, badHits, 1, 1)
+}
+
+// Like the reference PDS, relays are notified at most once every 20 minutes
+// however many events are sequenced.
+func TestNotifyRelaysThrottle(t *testing.T) {
+	s := newTestServer(t)
+	okHits, badHits, _, _ := crawlRelays(t, s)
+
+	startupBefore := crawlTriggerCount(crawlTriggerStartup, crawlOutcomeRequested)
+	requestedBefore := crawlTriggerCount(crawlTriggerRepoEvent, crawlOutcomeRequested)
+	throttledBefore := crawlTriggerCount(crawlTriggerRepoEvent, crawlOutcomeThrottled)
+
+	s.notifyRelays(crawlTriggerStartup)
+	waitForHits(t, okHits, badHits, 1, 1)
+	for range 5 {
+		s.notifyRelays(crawlTriggerRepoEvent)
 	}
+	// Give a wrongly started round time to arrive.
+	time.Sleep(200 * time.Millisecond)
 	if okHits.Load() != 1 || badHits.Load() != 1 {
-		t.Fatalf("throttled crawl reached the relays: %d, %d", okHits.Load(), badHits.Load())
+		t.Fatalf("throttled notifications reached the relays: %d, %d", okHits.Load(), badHits.Load())
 	}
-	if d := crawlTriggerCount(crawlTriggerSubscriberDisconnect, crawlOutcomeThrottled) - throttledBefore; d != 1 {
-		t.Errorf("throttled disconnect triggers moved by %v, want 1", d)
+	if d := crawlTriggerCount(crawlTriggerStartup, crawlOutcomeRequested) - startupBefore; d != 1 {
+		t.Errorf("requested startup triggers moved by %v, want 1", d)
 	}
-	if d := crawlTriggerCount(crawlTriggerSubscriberDisconnect, crawlOutcomeRequested) - requestedBefore; d != 0 {
-		t.Errorf("requested disconnect triggers moved by %v, want 0", d)
+	if d := crawlTriggerCount(crawlTriggerRepoEvent, crawlOutcomeThrottled) - throttledBefore; d != 5 {
+		t.Errorf("throttled repo-event triggers moved by %v, want 5", d)
 	}
 
-	// Once the minute has passed it runs again.
-	s.lastRequestCrawl = time.Now().Add(-2 * time.Minute)
-	if err := s.requestCrawl(t.Context(), crawlTriggerSubscriberDisconnect); err != nil {
+	// After the interval the next event notifies again.
+	s.requestCrawlMu.Lock()
+	s.lastRequestCrawl = time.Now().Add(-requestCrawlInterval - time.Minute)
+	s.requestCrawlMu.Unlock()
+	s.notifyRelays(crawlTriggerRepoEvent)
+	waitForHits(t, okHits, badHits, 2, 2)
+	if d := crawlTriggerCount(crawlTriggerRepoEvent, crawlOutcomeRequested) - requestedBefore; d != 1 {
+		t.Errorf("requested repo-event triggers moved by %v, want 1", d)
+	}
+}
+
+func TestPersistRunsAfterPersist(t *testing.T) {
+	s := newTestServer(t)
+	p, err := NewDbPersister(s.db.Client(), time.Hour)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if d := crawlTriggerCount(crawlTriggerSubscriberDisconnect, crawlOutcomeRequested) - requestedBefore; d != 1 {
-		t.Errorf("requested disconnect triggers moved by %v, want 1", d)
+	var calls atomic.Int32
+	p.AfterPersist = func() { calls.Add(1) }
+	for range 2 {
+		if err := p.Persist(t.Context(), &events.XRPCStreamEvent{
+			RepoAccount: &atproto.SyncSubscribeRepos_Account{Did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", Active: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("AfterPersist ran %d times, want 2", calls.Load())
 	}
 }
 
@@ -124,9 +188,7 @@ func TestRequestCrawlResult(t *testing.T) {
 		{"bad_request", &xrpc.Error{StatusCode: 400}, "4xx"},
 		{"rate_limited", &xrpc.Error{StatusCode: 429}, "429"},
 		{"server_error", &xrpc.Error{StatusCode: 502}, "5xx"},
-		// retryablehttp drops the status after its last 5xx attempt.
-		{"retries_exhausted", fmt.Errorf("request failed: %w", errors.New("POST https://relay.test/xrpc/com.atproto.sync.requestCrawl giving up after 4 attempt(s)")), "retries_exhausted"},
-		{"refused_after_retries", fmt.Errorf("request failed: %w", fmt.Errorf("POST x giving up after 4 attempt(s): %w", refused)), "conn_refused"},
+		{"refused", fmt.Errorf("request failed: %w", refused), "conn_refused"},
 		{"timeout", fmt.Errorf("request failed: %w", context.DeadlineExceeded), "timeout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
