@@ -566,3 +566,79 @@ func TestTetherOnlyWritingAccount(t *testing.T) {
 		t.Fatalf("other account's first reference: %d %v", code, body)
 	}
 }
+
+// A batch that writes one path more than once commits one record, so its
+// carried-over missing refs are counted once: by the path's last write, and
+// once per blob however often that record names it. A path the batch ends by
+// deleting commits no record and counts nothing.
+func TestCarriedOverMissingCountedOncePerPath(t *testing.T) {
+	s, account := blobVerifyServer(t)
+	missing := cbor.ComputeCID(cbor.CodecRaw, []byte("never uploaded avatar"))
+	root, blocks, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/self"}, imageRecord(missing, "image/jpeg", 21))
+	if code, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
+		t.Fatalf("import: %d %s", code, msg)
+	}
+	version := func(text string) *MarshalableMap {
+		r := imageRecord(missing, "image/jpeg", 21)
+		r["text"] = text
+		return &r
+	}
+	update := func(r *MarshalableMap) Op {
+		return Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("self"), Record: r}
+	}
+	counted := func(t *testing.T, ops ...Op) float64 {
+		t.Helper()
+		before := carriedOverMissingCount(t)
+		if err := applyBatch(t, s, account.Did, ops...); err != nil {
+			t.Fatal(err)
+		}
+		return carriedOverMissingCount(t) - before
+	}
+
+	if got := counted(t, update(version("first")), update(version("second"))); got != 1 {
+		t.Fatalf("path updated twice in one batch counted %v, want 1", got)
+	}
+	twice := version("the same blob twice")
+	images := (*twice)["embed"].(map[string]any)["images"].([]any)
+	(*twice)["embed"].(map[string]any)["images"] = append(images, images[0])
+	if got := counted(t, update(twice)); got != 1 {
+		t.Fatalf("record naming the missing blob twice counted %v, want 1", got)
+	}
+	if got := counted(t, update(version("then deleted")), Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr("self")}); got != 0 {
+		t.Fatalf("path updated then deleted in one batch counted %v, want 0", got)
+	}
+}
+
+// The declared type is read as the reference's xrpc-server reads
+// Content-Type (normalizeMime): without parameters. So parameters never reach
+// the stored type, and application/octet-stream with parameters or in another
+// case is still the generic type: it neither replaces a generic first type
+// nor stops a specific one from replacing it.
+func TestUploadDeclaredTypeDropsParameters(t *testing.T) {
+	const payload = "\x00\x01\x02\x03 unsniffable bytes, declared types"
+	t.Run("parameters", func(t *testing.T) {
+		s, account := blobVerifyServer(t)
+		if resp := uploadAs(t, s, account, payload, "image/heic; foo=bar"); resp.Blob.MimeType != "image/heic" {
+			t.Fatalf("upload answered %q, want image/heic", resp.Blob.MimeType)
+		}
+	})
+	for _, generic := range []string{"application/octet-stream; charset=binary", "Application/Octet-Stream"} {
+		t.Run(generic, func(t *testing.T) {
+			s, account := blobVerifyServer(t)
+			uploadAs(t, s, account, payload, "application/octet-stream")
+			if resp := uploadAs(t, s, account, payload, generic); resp.Blob.MimeType != "application/octet-stream" {
+				t.Fatalf("generic repeat answered %q", resp.Blob.MimeType)
+			}
+			if resp := uploadAs(t, s, account, payload, "image/heic"); resp.Blob.MimeType != "image/heic" {
+				t.Fatalf("specific repeat answered %q, want image/heic", resp.Blob.MimeType)
+			}
+		})
+	}
+	t.Run("generic first upload in another case", func(t *testing.T) {
+		s, account := blobVerifyServer(t)
+		uploadAs(t, s, account, payload, "Application/Octet-Stream")
+		if resp := uploadAs(t, s, account, payload, "image/heic"); resp.Blob.MimeType != "image/heic" {
+			t.Fatalf("specific repeat answered %q, want image/heic", resp.Blob.MimeType)
+		}
+	})
+}

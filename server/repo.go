@@ -1003,7 +1003,11 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 		// The committed version's refs, from a path's first write in the
 		// batch: a later write's previous version may be one this batch wrote.
 		committed := make(map[string][]cidutil.Key)
-		missing = nil
+		// A path written more than once commits one record: keep the
+		// carried-over missing refs of its last write only, and none for a
+		// path the batch ends by deleting.
+		var paths []string
+		pathMissing := make(map[string][]carriedOverMissing)
 		for _, entry := range entries {
 			if entry.Did != did {
 				return fmt.Errorf("record DID does not match repository")
@@ -1023,13 +1027,15 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			path := entry.Nsid + "/" + entry.Rkey
 			if _, seen := committed[path]; !seen {
 				committed[path] = previous
+				paths = append(paths, path)
 			}
+			pathMissing[path] = nil
 			if entry.Cid != "" {
 				m, err := verifyRecordBlobs(ctx, tx, entry, committed[path])
 				if err != nil {
 					return err
 				}
-				missing = append(missing, m...)
+				pathMissing[path] = m
 			}
 			current, err := replacePublicBlobRefs(ctx, tx, entry, rev)
 			if err != nil {
@@ -1058,6 +1064,10 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 					blobs = append(blobs, l)
 				}
 			}
+		}
+		missing = nil
+		for _, path := range paths {
+			missing = append(missing, pathMissing[path]...)
 		}
 		if err := tetherBlobs(ctx, tx, did, keep); err != nil {
 			return err
