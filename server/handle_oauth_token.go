@@ -15,6 +15,7 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
@@ -157,9 +158,10 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 
 		refreshToken := oauth.GenerateRefreshToken()
 
-		expandedScope, err := s.issueScope(ctx, authReq.Parameters.Scope, repo.Repo.Did)
+		requestedScope := authReq.Parameters.Scope
+		expandedScope, err := s.issueScope(ctx, requestedScope, repo.Repo.Did)
 		if err != nil {
-			s.logger.Error("refusing to issue token: space type declaration unavailable", "client_id", authReq.ClientId, "scope", authReq.Parameters.Scope, "error", err)
+			s.logger.Error("refusing to issue token: scope could not be resolved", "client_id", authReq.ClientId, "scope", authReq.Parameters.Scope, "error", err)
 			return invalidScopeError(e, err)
 		}
 		authReq.Parameters.Scope = expandedScope
@@ -206,6 +208,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 				ClientId:       authReq.ClientId,
 				ClientAuth:     *clientAuth,
 				Parameters:     authReq.Parameters,
+				RequestedScope: requestedScope,
 				ExpiresAt:      eat,
 				DeviceId:       "",
 				Sub:            repo.Repo.Did,
@@ -327,10 +330,32 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		nextTokenId := oauth.GenerateTokenId()
 		nextRefreshToken := oauth.GenerateRefreshToken()
 
-		expandedScope, err := s.issueScope(ctx, oauthToken.Parameters.Scope, oauthToken.Sub)
+		// Re-issue from the consented scope, not the scope last issued: the
+		// reference re-resolves include: sets at refresh, so a republished set
+		// takes effect, but only within its namespace authority.
+		legacy := oauthToken.RequestedScope == ""
+		if legacy {
+			oauthToken.RequestedScope = legacyRequestedScope(oauthToken.Parameters.Scope)
+		}
+		expandedScope, err := s.issueScope(ctx, oauthToken.RequestedScope, oauthToken.Sub)
 		if err != nil {
-			s.logger.Error("refusing to refresh token: space type declaration unavailable", "scope", oauthToken.Parameters.Scope, "error", err)
-			return rejectRefresh(400, "invalid_scope", err.Error())
+			// A set or space type that can't be resolved (an outage, or a set
+			// that was deleted or moved) must neither mint a narrower token
+			// nor end the session. The reference can answer a 500 here because
+			// its lexicon store falls back to the last good copy; cocoon only
+			// caches resolutions briefly, so a set that stays gone would fail
+			// every refresh forever. Instead re-issue the scope this session
+			// was last issued: for a session with a stored consented scope it
+			// was built under the namespace rules. A legacy session's previous
+			// scope may predate those rules, so it gets a retryable
+			// server_error with the refresh token unrotated.
+			if legacy {
+				s.logger.Error("refusing to refresh legacy token: scope could not be resolved", "scope", oauthToken.RequestedScope, "error", err)
+				return e.JSON(500, map[string]string{"error": "server_error", "error_description": "Unable to resolve the session's permissions; try again later"})
+			}
+			s.logger.Warn("re-issuing previous scope: consented scope could not be resolved", "client_id", oauthToken.ClientId, "scope", oauthToken.RequestedScope, "error", err)
+			metrics.OauthRefreshScopeFallbacks.Inc()
+			expandedScope = oauthToken.Parameters.Scope
 		}
 		oauthToken.Parameters.Scope = expandedScope
 
@@ -363,10 +388,10 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		notRotated := errors.New("refresh token was not rotated")
 		err = s.db.Transaction(ctx, func(tx *db.DB) error {
 			result := tx.Exec(ctx, `UPDATE oauth_tokens
-				SET token = ?, refresh_token = ?, expires_at = ?, updated_at = ?, parameters = ?, client_auth = ?
+				SET token = ?, refresh_token = ?, expires_at = ?, updated_at = ?, parameters = ?, client_auth = ?, requested_scope = ?
 				WHERE refresh_token = ? AND created_at >= ? AND updated_at >= ?
 				AND EXISTS (SELECT 1 FROM repos WHERE did = ? AND session_version = ?)`,
-				nil, accessString, nextRefreshToken, eat, now, oauthToken.Parameters, oauthToken.ClientAuth, *req.RefreshToken,
+				nil, accessString, nextRefreshToken, eat, now, oauthToken.Parameters, oauthToken.ClientAuth, oauthToken.RequestedScope, *req.RefreshToken,
 				checkedAt.Add(-sessionLifetime), checkedAt.Add(-refreshLifetime), oauthToken.Sub, oauthToken.SessionVersion)
 			if result.Error != nil {
 				return result.Error
@@ -413,6 +438,40 @@ func invalidScopeError(e echo.Context, err error) error {
 	})
 }
 
+// legacyRequestedScope derives a consented scope for a session issued before
+// RequestedScope was stored. Such a session keeps only its issued scope: the
+// request plus whatever its include: sets expanded to, back when expansion
+// ignored the sets' namespace authority. The request itself is gone (the
+// authorization request row is deleted at code exchange), and nothing else
+// can tell a repo: or rpc: grant the user approved directly from one an
+// over-broad set injected; client metadata can't, as the client controls it.
+// So a session with an include: scope keeps no repo: or rpc: grant of its
+// own: its include: scopes are re-expanded under the namespace rules, and its
+// other scopes are kept. Space grants are kept, since their expansion always
+// applied the authority rule. A session without include: was never expanded,
+// so its issued scope is its request.
+func legacyRequestedScope(issued string) string {
+	fields := strings.Fields(issued)
+	if !slices.ContainsFunc(fields, func(raw string) bool { return scopeResource(raw) == scopes.ResourceInclude }) {
+		return issued
+	}
+	var out []string
+	for _, raw := range fields {
+		if r := scopeResource(raw); r == scopes.ResourceRepo || r == scopes.ResourceRPC {
+			continue
+		}
+		out = append(out, raw)
+	}
+	return strings.Join(out, " ")
+}
+
+// scopeResource is the resource name a scope string starts with.
+func scopeResource(raw string) string {
+	resource, _, _ := strings.Cut(raw, "?")
+	resource, _, _ = strings.Cut(resource, ":")
+	return resource
+}
+
 // expandScopes is issueScope for display, as on the consent screen: a space
 // type whose declaration can't be resolved leaves its grant as it is instead
 // of failing.
@@ -423,67 +482,68 @@ func (s *Server) expandScopes(ctx context.Context, rawScope, userDid string) str
 
 // issueScope parses a raw scope string, resolves any include: scopes via
 // the permission-set resolver, and appends the expanded granular scopes
-// alongside the originals. If the resolver is nil or resolution fails, the
-// original scope string is returned unchanged. Space grants are then
+// alongside the originals. An include: scope only contributes the
+// permissions its set may grant under the set's namespace authority (see
+// scopes.IncludedScopes). With no resolver, include: scopes are left
+// unexpanded; tokens that don't parse pass through as they are. Space
+// grants are then
 // finished for userDid, as the reference does at issuance: bare
 // space:<type> grants gain the type's declared collections, and a "self"
 // authority resolves to the user.
 //
-// An error means a bare space:<type> grant names a type whose declaration
+// An error means an include: set (or its space permissions) could not be
+// resolved, or a bare space:<type> grant names a type whose declaration
 // can't be resolved. The returned scope is still usable for display, but a
 // token must not be minted from it: it would carry no write targets, a
 // narrower grant than the user consented to.
 func (s *Server) issueScope(ctx context.Context, rawScope, userDid string) (string, error) {
-	parsed, err := scopes.ParseList(rawScope)
-	if err != nil {
-		return rawScope, nil
-	}
 	if s.scopeResolver == nil {
 		return s.finishSpaceScopes(ctx, strings.Fields(rawScope), userDid)
 	}
 	var out []string
-	for _, sc := range parsed {
-		out = append(out, sc.Raw)
-		if sc.Resource != scopes.ResourceInclude {
+	var resolveErr error
+	for _, raw := range strings.Fields(rawScope) {
+		out = append(out, raw)
+		// A token that doesn't parse (say, an include: an older parser
+		// accepted) passes through unexpanded, as the reference's
+		// buildTokenScope passes it through, without costing the rest
+		// of the scope its expansion.
+		sc, err := scopes.Parse(raw)
+		if err != nil || sc.Resource != scopes.ResourceInclude {
 			continue
 		}
 		ps, err := s.scopeResolver.ResolvePermissionSet(ctx, sc.Nsid)
-		if err != nil || ps == nil {
+		if err == nil && ps == nil {
+			err = errors.New("empty permission set")
+		}
+		if err != nil {
+			// Issuing without the set would mint a narrower grant than
+			// the user consented to.
+			if resolveErr == nil {
+				resolveErr = fmt.Errorf("include scope %q could not be resolved: %w", sc.Raw, err)
+			}
 			continue
 		}
-		for _, perm := range ps.Permissions {
-			switch perm.Resource {
-			case "repo":
-				for _, coll := range perm.Collection {
-					if len(perm.Action) > 0 {
-						for _, act := range perm.Action {
-							out = append(out, fmt.Sprintf("repo:%s?action=%s", coll, act))
-						}
-					} else {
-						out = append(out, fmt.Sprintf("repo:%s", coll))
-					}
-				}
-			case "rpc":
-				for _, lxm := range perm.LXM {
-					aud := perm.Audience
-					if aud == "" {
-						aud = "*"
-					}
-					out = append(out, fmt.Sprintf("rpc:%s?aud=%s", lxm, aud))
-				}
-			}
-		}
+		// Only what the set may grant under its own namespace authority,
+		// as the reference's IncludeScope decides.
+		out = append(out, scopes.IncludedScopes(sc, ps)...)
 		// Space permissions, which indigo's permission-set schema doesn't
 		// model, resolve separately.
 		if sr, ok := s.scopeResolver.(scopes.SpacePermissionSetResolver); ok {
-			if perms, err := sr.ResolveSpacePermissions(ctx, sc.Nsid); err == nil {
-				for _, p := range perms {
-					out = append(out, p.String())
-				}
+			perms, err := sr.ResolveSpacePermissions(ctx, sc.Nsid)
+			if err != nil && resolveErr == nil {
+				resolveErr = fmt.Errorf("include scope %q space permissions could not be resolved: %w", sc.Raw, err)
+			}
+			for _, p := range perms {
+				out = append(out, p.String())
 			}
 		}
 	}
-	return s.finishSpaceScopes(ctx, out, userDid)
+	scope, err := s.finishSpaceScopes(ctx, out, userDid)
+	if resolveErr != nil {
+		return scope, resolveErr
+	}
+	return scope, err
 }
 
 // finishSpaceScopes materializes declared collections into bare space:

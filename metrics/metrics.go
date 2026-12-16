@@ -58,3 +58,12 @@ var (
 		Help:      "times a requestCrawl round was triggered, by trigger and whether it ran or was throttled",
 	}, []string{"trigger", "outcome"})
 )
+
+// OauthRefreshScopeFallbacks counts OAuth refreshes that re-issued the
+// session's previous scope because its consented scope could not be
+// resolved again (an include: set or space type that is gone or unreachable).
+var OauthRefreshScopeFallbacks = promauto.NewCounter(prometheus.CounterOpts{
+	Namespace: NAMESPACE,
+	Name:      "oauth_refresh_scope_fallbacks_total",
+	Help:      "OAuth refreshes that re-issued the previous scope because re-resolution failed",
+})

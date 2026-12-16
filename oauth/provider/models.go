@@ -68,6 +68,12 @@ type OauthToken struct {
 	Token          string `gorm:"uniqueIndex"`
 	RefreshToken   string `gorm:"uniqueIndex"`
 	Ip             string
+	// RequestedScope is the scope the user consented to, before include:
+	// expansion; Parameters.Scope holds the scope issued from it. A refresh
+	// re-issues from RequestedScope, as the reference re-builds the token
+	// scope from the request's parameters. Empty on sessions issued before
+	// the column existed.
+	RequestedScope string `gorm:"not null;default:''"`
 }
 
 // OauthUsedRefreshToken records a rotated refresh token, so a later replay

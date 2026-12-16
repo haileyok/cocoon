@@ -306,7 +306,21 @@ func parseInclude(raw, positional string, hasPositional bool, params url.Values)
 	if _, err := atmos.ParseNSID(positional); err != nil {
 		return nil, fmt.Errorf("include scope %q has invalid nsid %q: %w", raw, positional, err)
 	}
-	return &Scope{Raw: raw, Resource: ResourceInclude, Nsid: positional, Aud: params.Get("aud")}, nil
+	// As in the reference, aud is the only parameter, given at most once,
+	// and names a service: a DID with a fragment.
+	for k, v := range params {
+		if k != "aud" {
+			return nil, fmt.Errorf("include scope %q has unknown parameter %q", raw, k)
+		}
+		if len(v) != 1 {
+			return nil, fmt.Errorf("include scope %q repeats aud", raw)
+		}
+	}
+	aud := params.Get("aud")
+	if _, ok := params["aud"]; ok && !isAtprotoDidRefAbsolute(aud) {
+		return nil, fmt.Errorf("include scope %q has invalid aud %q", raw, aud)
+	}
+	return &Scope{Raw: raw, Resource: ResourceInclude, Nsid: positional, Aud: aud}, nil
 }
 
 // AllowsRepoWrite reports whether this scope grants the given repo write action

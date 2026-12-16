@@ -23,9 +23,11 @@ func (r stubResolver) ResolvePermissionSet(ctx context.Context, nsid string) (*l
 	return nil, fmt.Errorf("permission set %q not found", nsid)
 }
 
+// parScopeForm builds a PAR form from a loopback client that declares the
+// scope it requests, as a client must.
 func parScopeForm(scope string) string {
 	form := url.Values{
-		"client_id":             {"http://localhost"},
+		"client_id":             {"http://localhost?" + url.Values{"scope": {scope}}.Encode()},
 		"response_type":         {"code"},
 		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
@@ -99,5 +101,42 @@ func TestParAcceptsLegacyScopes(t *testing.T) {
 	code, body := postPar(t, s, "atproto transition:generic")
 	if code != 201 {
 		t.Fatalf("expected 201 for legacy scopes, got %d (%v)", code, body)
+	}
+}
+
+// As in the reference, an include: aud must name a service (a DID with a
+// fragment).
+func TestParRejectsIncludeAudWithoutFragment(t *testing.T) {
+	s := newTestServer(t)
+	attachOauthProvider(t, s)
+	s.scopeResolver = stubResolver{valid: map[string]bool{"site.standard.authFull": true}}
+
+	code, body := postPar(t, s, "atproto include:site.standard.authFull?aud=did:web:example.com")
+	if code != 400 || body["error"] != "invalid_scope" {
+		t.Fatalf("expected 400 invalid_scope, got %d (%v)", code, body)
+	}
+	if code, body := postPar(t, s, "atproto include:site.standard.authFull?aud=did:web:example.com%23svc"); code != 201 {
+		t.Fatalf("expected 201 for a service aud, got %d (%v)", code, body)
+	}
+}
+
+// PAR fails on whatever would fail issuance, so the user isn't sent through
+// consent to a code exchange that can't succeed.
+func TestParRejectsUnresolvableIncludeSpacePermissions(t *testing.T) {
+	for _, mode := range []string{"space", "nil"} {
+		s := newTestServer(t)
+		attachOauthProvider(t, s)
+		sets := newFlakySets()
+		sets.mode.Store(mode)
+		s.scopeResolver = sets
+		if code, body := postPar(t, s, "atproto include:com.evilapp.auth"); code != 400 || body["error"] != "invalid_scope" {
+			t.Errorf("%s: expected 400 invalid_scope, got %d (%v)", mode, code, body)
+		}
+	}
+	s := newTestServer(t)
+	attachOauthProvider(t, s)
+	s.scopeResolver = newFlakySets()
+	if code, body := postPar(t, s, "atproto include:com.evilapp.auth"); code != 201 {
+		t.Fatalf("resolvable set rejected: %d (%v)", code, body)
 	}
 }
