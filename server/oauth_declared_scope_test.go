@@ -35,7 +35,16 @@ func TestUndeclaredScopeRejected(t *testing.T) {
 			if err := s.handleOauthAuthorizeGet(c); err != nil {
 				c.Error(err)
 			}
-			assertUndeclaredScopeRejected(t, s, rec)
+			// The authorize endpoint takes only a request_uri from PAR, so
+			// it refuses the bare parameters before looking at the scope.
+			var body map[string]string
+			_ = json.Unmarshal(rec.Body.Bytes(), &body)
+			if rec.Code != 400 || body["error"] != "invalid_request" || body["error_description"] != "Pushed authorization request required" {
+				t.Fatalf("expected 400 invalid_request (PAR required), got %d %s", rec.Code, rec.Body.String())
+			}
+			if n := countAuthRequests(t, s); n != 0 {
+				t.Fatalf("authorize persisted %d authorization requests", n)
+			}
 		})
 	}
 

@@ -151,6 +151,11 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		if authReq.SessionVersion != repo.SessionVersion {
 			return helpers.InvalidGrantError(e, "Session revoked")
 		}
+		// The grant is valid: record the proof and assertion before issuing,
+		// and not earlier, so failed requests cannot fill the replay caches.
+		if handled, err := s.recordTokenCredentials(e, proof, *authReq.Sub, client.Metadata.ClientID, clientAuth); handled {
+			return err
+		}
 
 		now := time.Now()
 		eat := now.Add(constants.TokenMaxAge)
@@ -325,6 +330,12 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 
 		if client.Metadata.DpopBoundAccessTokens && oauthToken.Parameters.DpopJkt == nil {
 			return rejectRefresh(400, "invalid_grant", "dpop jkt is required for dpop bound access tokens")
+		}
+		// The refresh is valid: record the proof and assertion before issuing.
+		// A replayed or unrecordable proof is refused without revoking the
+		// session, as when the proof itself is rejected.
+		if handled, err := s.recordTokenCredentials(e, proof, oauthToken.Sub, client.Metadata.ClientID, clientAuth); handled {
+			return err
 		}
 
 		nextTokenId := oauth.GenerateTokenId()

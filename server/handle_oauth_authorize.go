@@ -43,99 +43,32 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 		}
 		reqId = id
 	} else {
-		var parRequest provider.ParRequest
-		if err := e.Bind(&parRequest); err != nil {
-			s.logger.Error("error binding for standard auth request", "error", err)
-			return helpers.InputError(e, to.StringPtr("InvalidRequest"))
-		}
-
-		if err := e.Validate(parRequest); err != nil {
-			// render page for logged out dev
-			if s.config.Version == "dev" && parRequest.ClientID == "" {
-				return e.Render(200, "authorize.html", map[string]any{
-					"Scopes":       []string{"atproto", "transition:generic"},
-					"Permissions":  describeScopes("atproto transition:generic"),
-					"AppName":      "DEV MODE AUTHORIZATION PAGE",
-					"Handle":       "paula.cocoon.social",
-					"RequestUri":   "",
-					"QueryParams":  queryParams,
-					"SigninURL":    "/account/signin?" + queryParams,
-					"SignoutURL":   "/account/signout?" + queryParams,
-					"Accounts":     []string{},
-					"ActiveDid":    "",
-					"HasLoginHint": false,
-				})
-			}
-			return helpers.InputError(e, to.StringPtr("no request uri and invalid parameters"))
-		}
-
-		// As for PAR: atproto OAuth requires S256. With plain, the challenge
-		// is the verifier, so anyone who sees the request can redeem the code.
-		if parRequest.CodeChallengeMethod != "S256" {
-			return e.JSON(400, map[string]string{
-				"error":             "invalid_request",
-				"error_description": "code_challenge_method must be S256",
+		// render page for logged out dev
+		if s.config.Version == "dev" && e.QueryParam("client_id") == "" {
+			return e.Render(200, "authorize.html", map[string]any{
+				"Scopes":       []string{"atproto", "transition:generic"},
+				"Permissions":  describeScopes("atproto transition:generic"),
+				"AppName":      "DEV MODE AUTHORIZATION PAGE",
+				"Handle":       "paula.cocoon.social",
+				"RequestUri":   "",
+				"QueryParams":  queryParams,
+				"SigninURL":    "/account/signin?" + queryParams,
+				"SignoutURL":   "/account/signout?" + queryParams,
+				"Accounts":     []string{},
+				"ActiveDid":    "",
+				"HasLoginHint": false,
 			})
 		}
 
-		client, clientAuth, err := s.oauthProvider.AuthenticateClient(ctx, parRequest.AuthenticateClientRequestBase, nil, &provider.AuthenticateClientOptions{
-			AllowMissingDpopProof: true,
+		// The server metadata sets require_pushed_authorization_requests, so,
+		// as RFC 9126 §4 and the reference require, refuse any request that
+		// does not carry a request_uri from the PAR endpoint. Accepting
+		// parameters here would also store an authorization request for every
+		// unauthenticated GET. Not redirected: redirect_uri is unvalidated.
+		return e.JSON(400, map[string]string{
+			"error":             "invalid_request",
+			"error_description": "Pushed authorization request required",
 		})
-		if err != nil {
-			s.logger.Error("error authenticating client in standard request", "client_id", parRequest.ClientID, "error", err)
-			return helpers.ServerError(e, to.StringPtr(err.Error()))
-		}
-
-		if !client.IsRedirectURIAllowed(parRequest.RedirectURI) {
-			s.logger.Error("redirect_uri is not registered for client", "client_id", parRequest.ClientID, "redirect_uri", parRequest.RedirectURI)
-			return helpers.InputError(e, to.StringPtr("invalid_request"))
-		}
-
-		if err := checkDeclaredScopes(parRequest.Scope, client.Metadata.Scope); err != nil {
-			s.logger.Error("requested scope not declared by client", "client_id", parRequest.ClientID, "scope", parRequest.Scope, "error", err)
-			return e.JSON(400, map[string]string{
-				"error":             "invalid_scope",
-				"error_description": err.Error(),
-			})
-		}
-
-		if err := s.validateRequestedScopes(ctx, parRequest.Scope); err != nil {
-			s.logger.Error("invalid requested scope", "client_id", parRequest.ClientID, "scope", parRequest.Scope, "error", err)
-			return e.JSON(400, map[string]string{
-				"error":             "invalid_scope",
-				"error_description": err.Error(),
-			})
-		}
-
-		if parRequest.DpopJkt == nil {
-			if client.Metadata.DpopBoundAccessTokens {
-			}
-		} else {
-			if !client.Metadata.DpopBoundAccessTokens {
-				msg := "dpop bound access tokens are not enabled for this client"
-				return helpers.InputError(e, &msg)
-			}
-		}
-
-		eat := time.Now().Add(constants.ParExpiresIn)
-		id := oauth.GenerateRequestId()
-
-		authRequest := &provider.OauthAuthorizationRequest{
-			RequestId:  id,
-			ClientId:   client.Metadata.ClientID,
-			ClientAuth: *clientAuth,
-			Parameters: parRequest,
-			ExpiresAt:  eat,
-		}
-
-		if err := s.db.Create(ctx, authRequest, nil).Error; err != nil {
-			s.logger.Error("error creating auth request in db", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-
-		input.RequestUri = oauth.EncodeRequestUri(id)
-		reqId = id
-
 	}
 
 	var req provider.OauthAuthorizationRequest

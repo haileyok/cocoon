@@ -3,6 +3,9 @@ package server
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -137,7 +140,13 @@ func authorizationCodeRequest(t *testing.T, s *Server, form url.Values) *http.Re
 // independently of the provider's authentication result.
 func confidentialClientFixture(t *testing.T, s *Server, form url.Values, grantTypes []string) provider.ClientAuth {
 	t.Helper()
-	key, err := jwk.FromRaw(s.privateKey.Public())
+	// A key of its own: the DPoP proofs these tests send are signed with
+	// s.privateKey, and a client must not use its assertion key for DPoP.
+	clientKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := jwk.FromRaw(clientKey.Public())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +176,7 @@ func confidentialClientFixture(t *testing.T, s *Server, form url.Values, grantTy
 		"iat": time.Now().Unix(), "exp": exp, "jti": "current-client-assertion",
 	})
 	assertion.Header["kid"] = "client-key"
-	signed, err := assertion.SignedString(s.privateKey)
+	signed, err := assertion.SignedString(clientKey)
 	if err != nil {
 		t.Fatal(err)
 	}

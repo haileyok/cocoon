@@ -41,6 +41,13 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		})
 	}
 
+	if code, desc := checkAtprotoAuthorizationRequest(parRequest); code != "" {
+		return e.JSON(400, map[string]string{
+			"error":             code,
+			"error_description": desc,
+		})
+	}
+
 	// TODO: this seems wrong. should be a way to get the entire request url i believe, but this will work for now
 	dpopProof, err := s.oauthProvider.DpopManager.CheckProof(e.Request().Method, "https://"+s.config.Hostname+e.Request().URL.String(), e.Request().Header, nil)
 	if err != nil {
@@ -124,6 +131,13 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 			logger.Error(msg)
 			return helpers.InputError(e, &msg)
 		}
+	}
+
+	// Record the proof and assertion only now that the client is
+	// authenticated and the request valid, so failed requests cannot fill
+	// the replay caches.
+	if handled, err := s.recordParCredentials(e, dpopProof, client.Metadata.ClientID, clientAuth); handled {
+		return err
 	}
 
 	eat := time.Now().Add(constants.ParExpiresIn)

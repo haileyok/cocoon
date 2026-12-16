@@ -63,7 +63,75 @@ func (p *Provider) AuthenticateClient(ctx context.Context, req AuthenticateClien
 		return nil, nil, err
 	}
 
+	if clientAuth.Method == "private_key_jwt" {
+		// As the reference does: clients must not sign DPoP proofs with their
+		// client assertion key.
+		if proof != nil && proof.JKT == clientAuth.Jkt {
+			return nil, nil, errors.New("the DPoP proof must be signed with a different key than the client assertion")
+		}
+
+	}
+
+	// The assertion's jti is not recorded here: the caller records it with
+	// ConsumeParAssertion or ConsumeTokenAssertion once the request is
+	// otherwise valid, so failed requests do not fill the replay cache.
 	return client, clientAuth, nil
+}
+
+// ErrClientAssertionReplayed is returned when a client assertion's jti was
+// already used.
+var ErrClientAssertionReplayed = errors.New("private_key_jwt jti reused")
+
+// ConsumeParAssertion records the jti of a private_key_jwt assertion accepted
+// at PAR (RFC 7523 §3 item 7), so a captured assertion cannot be replayed
+// while it could still be accepted. Call it once the request has passed its
+// checks. Public clients have nothing to record. It returns
+// ErrClientAssertionReplayed for a reused jti and dpop.ErrReplayCacheFull
+// when the PAR pool or the client's share is full.
+func (p *Provider) ConsumeParAssertion(clientID string, auth *ClientAuth) error {
+	return p.consumeAssertion(parAssertionPool, clientID, auth)
+}
+
+// ConsumeTokenAssertion is ConsumeParAssertion for the token endpoint, called
+// once the code or refresh token has been validated. A jti used at PAR is
+// refused here too.
+func (p *Provider) ConsumeTokenAssertion(clientID string, auth *ClientAuth) error {
+	return p.consumeAssertion(tokenAssertionPool, clientID, auth)
+}
+
+func (p *Provider) consumeAssertion(pool int, clientID string, auth *ClientAuth) error {
+	if auth == nil || auth.Method != "private_key_jwt" {
+		return nil
+	}
+	unique, err := p.clientAuthReplay.Unique(pool, clientID, clientAssertionReplayKey(clientID, auth.Jti), clientAssertionReplayTTL(auth.Exp, time.Now()))
+	if err != nil {
+		return fmt.Errorf("client assertion refused: %w", err)
+	}
+	if !unique {
+		return ErrClientAssertionReplayed
+	}
+	return nil
+}
+
+// clientAssertionReplayKey scopes a jti to its client. The length prefix keeps
+// distinct (client_id, jti) pairs from producing the same key.
+func clientAssertionReplayKey(clientID, jti string) string {
+	return fmt.Sprintf("Auth@%d:%s:%s", len(clientID), clientID, jti)
+}
+
+// clientAssertionReplayTTL is how long an assertion accepted at now could
+// still be accepted: until its iat is older than ClientAssertionMaxAge (iat
+// may be up to ClientAssertionClockSkew in the future), and no later than its
+// exp plus the same skew.
+func clientAssertionReplayTTL(exp *float64, now time.Time) time.Duration {
+	ttl := constants.ClientAssertionMaxAge + constants.ClientAssertionClockSkew
+	if exp != nil {
+		untilExp := time.Unix(int64(*exp), 0).Add(constants.ClientAssertionClockSkew).Sub(now)
+		if untilExp < ttl {
+			ttl = untilExp
+		}
+	}
+	return ttl + time.Second
 }
 
 func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequestBase, client *client.Client) (*ClientAuth, error) {
@@ -131,14 +199,21 @@ func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequest
 			return nil, errors.New("no claims in client_assertion jwt")
 		}
 
+		// RFC 7523 §3, as the reference checks them: "iss" and "sub" are the
+		// client_id, and "aud" is required and must name this authorization
+		// server (a string, or an array containing it).
+		iss, _ := claims["iss"].(string)
+		if iss != metadata.ClientID {
+			return nil, errors.New("issuer must be client_id")
+		}
+
 		sub, _ := claims["sub"].(string)
 		if sub != metadata.ClientID {
 			return nil, errors.New("subject must be client_id")
 		}
 
-		aud, _ := claims["aud"].(string)
-		if aud != "" && aud != "https://"+p.hostname {
-			return nil, fmt.Errorf("audience must be %s, got %s", "https://"+p.hostname, aud)
+		if !audienceIncludes(claims["aud"], p.Issuer()) {
+			return nil, fmt.Errorf("audience must include %s", p.Issuer())
 		}
 
 		iat, iatOk := claims["iat"].(float64)
@@ -192,4 +267,20 @@ func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequest
 	}
 
 	return nil, fmt.Errorf("auth method %s is not implemented in this pds", metadata.TokenEndpointAuthMethod)
+}
+
+// audienceIncludes reports whether a JWT "aud" claim, a string or an array of
+// strings, contains want. A missing claim includes nothing.
+func audienceIncludes(aud any, want string) bool {
+	switch aud := aud.(type) {
+	case string:
+		return aud == want
+	case []any:
+		for _, a := range aud {
+			if s, ok := a.(string); ok && s == want {
+				return true
+			}
+		}
+	}
+	return false
 }
