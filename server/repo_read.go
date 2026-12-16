@@ -74,7 +74,7 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 			if s.isAdminBasicAuth(e) {
 				return allow(e)
 			}
-			deny = func() error { return helpers.InputError(e, to.StringPtr("RepoTakedown")) }
+			deny = func() error { return helpers.InputError(e, to.StringPtr("RepoTakendown")) }
 		}
 		if !syncRead || e.Request().Header.Get("Authorization") == "" {
 			return deny()
