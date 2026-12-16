@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -178,7 +179,7 @@ func waitForDeleteOnRepoLock(t *testing.T) {
 	for time.Now().Before(deadline) {
 		n := runtime.Stack(buf, true)
 		for _, g := range bytes.Split(buf[:n], []byte("\n\n")) {
-			if bytes.Contains(g, []byte("lockRepoWrite")) && bytes.Contains(g, []byte("handleServerDeleteAccount")) {
+			if bytes.Contains(g, []byte("(*Server).lockRepoWrite")) && bytes.Contains(g, []byte("(*Server).handleServerDeleteAccount")) {
 				return
 			}
 		}
@@ -215,15 +216,19 @@ func TestDeleteAccountRechecksUnderLock(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// Release the lock even if the test fails while holding it, so
+			// the request goroutine isn't left blocked.
+			var once sync.Once
 			unlock := s.lockRepoWrite(acct.Did)
+			release := func() { once.Do(unlock) }
+			defer release()
 			done := make(chan *httptest.ResponseRecorder, 1)
 			go func() { done <- deleteAccountFrom(s, "203.0.113.7:4000", acct.Did, acct.Password, "confirm") }()
 			waitForDeleteOnRepoLock(t)
 			if err := s.db.Client().Exec(tc.change, append(tc.args, acct.Did)...).Error; err != nil {
-				unlock()
 				t.Fatal(err)
 			}
-			unlock()
+			release()
 
 			w := <-done
 			if w.Code != tc.want || !strings.Contains(w.Body.String(), tc.body) {
@@ -247,6 +252,7 @@ func TestDeleteAccountFinalDeleteMatchesCheckedState(t *testing.T) {
 	}{
 		{"password reset", "UPDATE repos SET password = 'changed' WHERE did = OLD.did", http.StatusUnauthorized, "Invalid did or password"},
 		{"new deletion code", "UPDATE repos SET account_delete_code = 'fresh' WHERE did = OLD.did", http.StatusBadRequest, "InvalidToken"},
+		{"takedown", "UPDATE repos SET takedown_ref = 'race' WHERE did = OLD.did", http.StatusUnauthorized, "AccountTakedown"},
 		{"row removed", "DELETE FROM repos WHERE did = OLD.did", http.StatusBadRequest, "account not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
