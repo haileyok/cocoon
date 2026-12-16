@@ -9,7 +9,26 @@ import (
 // deleteAccountState removes, inside the deleteAccount transaction, the
 // account's rows that the handler's own statements do not cover.
 func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
-	return deleteAccountGrants(tx, did)
+	if err := deleteAccountGrants(tx, did); err != nil {
+		return err
+	}
+	if s.evtpersister != nil {
+		if err := deleteAccountEvents(tx, did); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteAccountEvents removes the account's sequenced events, so a consumer
+// replaying from an older cursor no longer receives its commits (record
+// bytes included) for the rest of the retention window. The reference
+// deletes every repo_seq row for the DID except the deletion event
+// (sequencer.sequenceAccountDeletion). Here the deletion event is sequenced
+// after this transaction commits, under the repo write lock, so deleting all
+// of the DID's rows now leaves exactly that event.
+func deleteAccountEvents(tx *gorm.DB, did string) error {
+	return execAll(tx, did, "DELETE FROM event_records WHERE did = ?")
 }
 
 // deleteAccountGrants removes the account's OAuth state. Grants are checked
