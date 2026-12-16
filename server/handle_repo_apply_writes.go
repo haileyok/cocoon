@@ -131,7 +131,7 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		}
 	}
 
-	results, err := s.repoman.applyWrites(ctx, repo.Repo, ops, swapCommit, s.repoWriteAuthorization(e))
+	results, err := s.repoman.applyWrites(ctx, repo.Repo, ops, swapCommit, s.clientRepoWriteAuthorization(e, repo.Repo.Did))
 	if err != nil {
 		var scopeErr repoScopeError
 		if errors.As(err, &scopeErr) {
@@ -140,6 +140,9 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		var downErr errAccountTakenDown
 		if errors.As(err, &downErr) {
 			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
+		}
+		if errors.Is(err, errAccountDeactivated) {
+			return accountDeactivatedError(e)
 		}
 		if errors.Is(err, errInvalidCollection) {
 			return helpers.InputError(e, nil)

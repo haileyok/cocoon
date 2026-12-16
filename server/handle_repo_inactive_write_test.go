@@ -3,10 +3,12 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 // TestRecordWritesRefuseInactiveAccounts checks the four record-write methods
@@ -112,4 +114,75 @@ func TestUploadBlobAllowedWhileDeactivated(t *testing.T) {
 		t.Fatal(err)
 	}
 	uploadTestBlob(t, s, account, "migrating blob")
+}
+
+// TestRecordWritesRecheckDeactivationUnderLock deactivates the account after
+// the request was authenticated, just before RepoMan.applyWrites reloads it
+// under the write lock. The write is refused rather than staged.
+func TestRecordWritesRecheckDeactivationUnderLock(t *testing.T) {
+	const collection = "app.bsky.feed.post"
+	handlers := []struct {
+		nsid string
+		call func(*Server, echo.Context) error
+		body func(did string) any
+	}{
+		{"createRecord", (*Server).handleCreateRecord, func(did string) any {
+			return ComAtprotoRepoCreateRecordInput{Repo: did, Collection: collection, Record: postRecord("hi")}
+		}},
+		{"putRecord", (*Server).handlePutRecord, func(did string) any {
+			return ComAtprotoRepoPutRecordInput{Repo: did, Collection: collection, Rkey: "self", Record: postRecord("hi")}
+		}},
+		{"deleteRecord", (*Server).handleDeleteRecord, func(did string) any {
+			return ComAtprotoRepoDeleteRecordInput{Repo: did, Collection: collection, Rkey: "existing"}
+		}},
+		{"applyWrites", (*Server).handleApplyWrites, func(did string) any {
+			return ComAtprotoRepoApplyWritesInput{Repo: did, Writes: []ComAtprotoRepoApplyWritesItem{
+				{Type: OpTypeCreate.String(), Collection: collection, Rkey: "new", Value: rmPostRecord("hi")},
+			}}
+		}},
+	}
+	for _, h := range handlers {
+		t.Run(h.nsid, func(t *testing.T) {
+			s := newTestServer(t)
+			s.repoman = NewRepoMan(s)
+			s.evtman = s.newTestEvtman(t)
+			account := s.createTestAccount(t, "racing.pds.test")
+			s.seedGenesisRepo(t, account.Did, account.SigningKey)
+			if _, err := s.repoman.applyWrites(t.Context(), mustRepoActor(t, s, account.Did).Repo, []Op{
+				{Type: OpTypeCreate, Collection: collection, Rkey: strPtr("existing"), Record: rmPostRecord("existing")},
+			}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			authenticated := mustRepoActor(t, s, account.Did)
+			// The first load of the account is RepoMan's, under the lock.
+			loads := 0
+			if err := s.db.Client().Callback().Row().Before("gorm:row").Register("deactivate-before-reload", func(tx *gorm.DB) {
+				if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos r") {
+					if loads++; loads == 1 {
+						if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", account.Did).Update("deactivated", true).Error; err != nil {
+							t.Error(err)
+						}
+					}
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			body, err := json.Marshal(h.body(account.Did))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, w := newRequestContext("POST", "/xrpc/com.atproto.repo."+h.nsid, string(body), nil)
+			c.Set("repo", authenticated)
+			c.Set("credentialKind", credentialLegacyAccess)
+			if err := h.call(s, c); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != 401 || !strings.Contains(w.Body.String(), `"AccountDeactivated"`) {
+				t.Fatalf("write deactivated under the lock: %d %s", w.Code, w.Body.String())
+			}
+			if after := mustRepoActor(t, s, account.Did); !bytes.Equal(after.Root, authenticated.Root) || after.Rev != authenticated.Rev {
+				t.Fatal("a refused write changed the repo")
+			}
+		})
+	}
 }

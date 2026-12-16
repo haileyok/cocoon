@@ -100,6 +100,12 @@ func (s *Server) handleCreateAgentXrpc(e echo.Context) error {
 	if !slices.Contains(s.config.AgentPrincipals, principal) {
 		return e.JSON(403, map[string]string{"error": "Forbidden", "message": "this account may not create agents here"})
 	}
+	// The endorsement is a record write in the principal's repo, refused
+	// for an inactive account like any other; refuse before the agent is
+	// created rather than leave it unendorsed.
+	if refused, err := refuseInactiveRepoWrite(e, &repo.Repo); refused {
+		return err
+	}
 
 	var in createAgentInput
 	if err := e.Bind(&in); err != nil {
@@ -146,7 +152,7 @@ func (s *Server) handleCreateAgentXrpc(e echo.Context) error {
 	record := MarshalableMap{"$type": endorsementCollection, "agent": res.Did}
 	results, err := s.repoman.applyWrites(ctx, repo.Repo, []Op{{
 		Type: OpTypeCreate, Collection: endorsementCollection, Rkey: &rkey, Record: &record,
-	}}, nil, s.repoWriteAuthorization(e))
+	}}, nil, s.clientRepoWriteAuthorization(e, principal))
 	if err != nil {
 		var scopeErr repoScopeError
 		if !errors.As(err, &scopeErr) {

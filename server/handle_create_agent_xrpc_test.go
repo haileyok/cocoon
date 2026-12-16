@@ -115,4 +115,38 @@ func TestCreateAgentEndpoint(t *testing.T) {
 			t.Fatalf("with no principals configured: %d", code)
 		}
 	})
+
+	// Like any record write, the endorsement is refused for an inactive
+	// principal, before an agent is created.
+	t.Run("inactive principal", func(t *testing.T) {
+		for _, status := range []struct {
+			name, column string
+			value        any
+			code         int
+			errorName    string
+		}{
+			{"deactivated", "deactivated", true, 401, "AccountDeactivated"},
+			{"taken down", "takedown_ref", "test", 400, "AccountTakedown"},
+		} {
+			t.Run(status.name, func(t *testing.T) {
+				s, p, principal := setup(t)
+				if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", principal.Repo.Did).Update(status.column, status.value).Error; err != nil {
+					t.Fatal(err)
+				}
+				code, _, body := call(t, s, mustRepoActor(t, s, principal.Repo.Did), credentialOAuth, oauthScopes(s), map[string]any{})
+				var got map[string]string
+				_ = json.Unmarshal([]byte(body), &got)
+				if code != status.code || got["error"] != status.errorName {
+					t.Fatalf("got %d %s, want %d %s", code, body, status.code, status.errorName)
+				}
+				var agents int64
+				if err := s.db.Client().Model(&models.Repo{}).Where("agent = ?", true).Count(&agents).Error; err != nil {
+					t.Fatal(err)
+				}
+				if agents != 0 || len(p.ops) != 0 {
+					t.Fatalf("an inactive principal created an agent: %d accounts, %d PLC operations", agents, len(p.ops))
+				}
+			})
+		}
+	})
 }

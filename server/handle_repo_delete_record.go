@@ -65,7 +65,7 @@ func (s *Server) handleDeleteRecord(e echo.Context) error {
 			Rkey:       &req.Rkey,
 			SwapRecord: swapRecord,
 		},
-	}, swapCommit, s.repoWriteAuthorization(e))
+	}, swapCommit, s.clientRepoWriteAuthorization(e, repo.Repo.Did))
 	if err != nil {
 		var scopeErr repoScopeError
 		if errors.As(err, &scopeErr) {
@@ -74,6 +74,9 @@ func (s *Server) handleDeleteRecord(e echo.Context) error {
 		var downErr errAccountTakenDown
 		if errors.As(err, &downErr) {
 			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
+		}
+		if errors.Is(err, errAccountDeactivated) {
+			return accountDeactivatedError(e)
 		}
 		if errors.Is(err, errInvalidSwap) {
 			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
