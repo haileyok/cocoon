@@ -7,6 +7,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -43,36 +44,59 @@ func init() {
 	})
 }
 
+// validateServiceAuth verifies an inbound service-auth JWT against the
+// issuer's #atproto signing key. As in the reference PDS, the header alg must
+// be the one for that key's curve (ES256 for P-256, ES256K for secp256k1), so
+// either curve is accepted but neither can stand in for the other.
 func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid string) (string, error) {
 	token := strings.TrimSpace(rawToken)
 
-	parsedToken, err := jwt.ParseWithClaims(token, jwt.MapClaims{}, func(token *jwt.Token) (interface{}, error) {
-		// Checked again with the other claims below; here it must not panic.
-		iss, ok := token.Claims.(jwt.MapClaims)["iss"].(string)
-		if !ok {
-			return nil, fmt.Errorf("missing iss")
-		}
-		did := atmos.DID(iss)
-		didDoc, err := s.passport.FetchDoc(ctx, did.String())
-		if err != nil {
-			return nil, fmt.Errorf("unable to resolve did %s: %s", did, err)
-		}
-
-		pub, err := identity.AtprotoSigningKey(did.String(), didDoc.VerificationMethods)
-		if err != nil {
-			return nil, fmt.Errorf("signing key not found for did %s: %s", did, err)
-		}
-		return pub, nil
-	})
+	parsedToken, parts, err := new(jwt.Parser).ParseUnverified(token, jwt.MapClaims{})
 	if err != nil {
 		return "", fmt.Errorf("invalid token: %s", err)
 	}
-
 	claims := parsedToken.Claims.(jwt.MapClaims)
+	if err := s.verifyServiceAuthSignature(ctx, parsedToken, parts); err != nil {
+		return "", fmt.Errorf("invalid token: %s", err)
+	}
+	// exp, iat and nbf, as jwt.Parse would check them.
+	if err := claims.Valid(); err != nil {
+		return "", fmt.Errorf("invalid token: %s", err)
+	}
 	if err := validateServiceAuthClaims(claims, s.config.Did, nsid); err != nil {
 		return "", err
 	}
 	return claims["iss"].(string), nil
+}
+
+func (s *Server) verifyServiceAuthSignature(ctx context.Context, token *jwt.Token, parts []string) error {
+	// Checked again with the other claims; here it must not panic.
+	iss, ok := token.Claims.(jwt.MapClaims)["iss"].(string)
+	if !ok {
+		return fmt.Errorf("missing iss")
+	}
+	did := atmos.DID(iss)
+	didDoc, err := s.passport.FetchDoc(ctx, did.String())
+	if err != nil {
+		return fmt.Errorf("unable to resolve did %s: %s", did, err)
+	}
+	pub, err := identity.AtprotoSigningKey(did.String(), didDoc.VerificationMethods)
+	if err != nil {
+		return fmt.Errorf("signing key not found for did %s: %s", did, err)
+	}
+	keyAlg, err := space.JWTAlg(pub)
+	if err != nil {
+		return err
+	}
+	if alg, _ := token.Header["alg"].(string); alg != keyAlg {
+		return fmt.Errorf("jwt alg %q does not match the issuer's %s key", token.Header["alg"], keyAlg)
+	}
+	sig, err := jwt.DecodeSegment(parts[2])
+	if err != nil {
+		return err
+	}
+	// Lenient: service-auth JWTs may carry high-S signatures.
+	return pub.HashAndVerifyLenient([]byte(parts[0]+"."+parts[1]), sig)
 }
 
 // validateServiceAuthClaims enforces that a service-auth JWT expires, is
@@ -81,7 +105,7 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 // aud check a token a user minted for another service could be replayed here.
 func validateServiceAuthClaims(claims jwt.MapClaims, expectedAud, expectedLxm string) error {
 	// As in the reference PDS, a service token must carry iss and exp: one
-	// without exp would never expire. jwt.Parse has already refused an exp
+	// without exp would never expire. MapClaims.Valid has already refused an exp
 	// in the past.
 	if _, ok := claims["iss"].(string); !ok {
 		return fmt.Errorf("poorly formatted jwt: missing iss")

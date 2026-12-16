@@ -224,33 +224,40 @@ func TestServiceAuthMatchesIndigoIdentity(t *testing.T) {
 			return c
 		}
 	}
+	// The alg the issuer's key calls for, and the other curve's. validateServiceAuth
+	// now pins the alg to the key's curve, as the reference PDS does, where the
+	// legacy verifier took ES256K for either curve and ES256 for neither; so the
+	// legacy side is given ES256K where cocoon is given the key's own alg, and
+	// the other curve's alg, which cocoon must refuse, is not compared.
+	const native, foreign = "native", "foreign"
 	tokens := []tokenVariant{
-		{"valid", "ES256K", base, nil},
-		{"high-S", "ES256K", base, highS},
-		{"bad signature", "ES256K", base, func(*big.Int) func([]byte) []byte { return flip }},
-		{"truncated signature", "ES256K", base, func(*big.Int) func([]byte) []byte { return func(b []byte) []byte { return b[:63] } }},
-		{"alg ES256", "ES256", base, nil},
+		{"valid", native, base, nil},
+		{"high-S", native, base, highS},
+		{"bad signature", native, base, func(*big.Int) func([]byte) []byte { return flip }},
+		{"truncated signature", native, base, func(*big.Int) func([]byte) []byte { return func(b []byte) []byte { return b[:63] } }},
+		{"alg of the other curve", foreign, base, nil},
 		{"alg none", "none", base, nil},
 		{"alg HS256", "HS256", base, nil},
-		{"no iat", "ES256K", with("iat", nil), nil},
-		{"old iat", "ES256K", with("iat", now.Add(-24*time.Hour).Unix()), nil},
-		{"future iat", "ES256K", with("iat", now.Add(time.Hour).Unix()), nil},
-		{"long exp", "ES256K", with("exp", now.Add(24*time.Hour).Unix()), nil},
-		{"expired", "ES256K", with("exp", now.Add(-time.Minute).Unix()), nil},
-		{"no exp", "ES256K", with("exp", nil), nil},
-		{"string exp", "ES256K", with("exp", "soon"), nil},
-		{"nbf future", "ES256K", with("nbf", now.Add(time.Hour).Unix()), nil},
-		{"wrong aud", "ES256K", with("aud", "did:web:other.test"), nil},
-		{"no aud", "ES256K", with("aud", nil), nil},
-		{"wrong lxm", "ES256K", with("lxm", "com.atproto.repo.createRecord"), nil},
-		{"no lxm", "ES256K", with("lxm", nil), nil},
-		{"no iss", "ES256K", with("iss", nil), nil},
-		{"numeric iss", "ES256K", with("iss", 5), nil},
+		{"no iat", native, with("iat", nil), nil},
+		{"old iat", native, with("iat", now.Add(-24*time.Hour).Unix()), nil},
+		{"future iat", native, with("iat", now.Add(time.Hour).Unix()), nil},
+		{"long exp", native, with("exp", now.Add(24*time.Hour).Unix()), nil},
+		{"expired", native, with("exp", now.Add(-time.Minute).Unix()), nil},
+		{"no exp", native, with("exp", nil), nil},
+		{"string exp", native, with("exp", "soon"), nil},
+		{"nbf future", native, with("nbf", now.Add(time.Hour).Unix()), nil},
+		{"wrong aud", native, with("aud", "did:web:other.test"), nil},
+		{"no aud", native, with("aud", nil), nil},
+		{"wrong lxm", native, with("lxm", "com.atproto.repo.createRecord"), nil},
+		{"no lxm", native, with("lxm", nil), nil},
+		{"no iss", native, with("iss", nil), nil},
+		{"numeric iss", native, with("iss", 5), nil},
 	}
 
 	accepted, rejected := 0, 0
 	acceptedNames := map[string]bool{}
 	for _, issKind := range []string{"did:plc:", "did:web:"} {
+		keyAlg := []string{"ES256K", "ES256"}
 		for ki, key := range []signer{k256, p256} {
 			n := k256N
 			if ki == 1 {
@@ -271,14 +278,25 @@ func TestServiceAuthMatchesIndigoIdentity(t *testing.T) {
 					if tv.mutate != nil {
 						mutate = tv.mutate(n)
 					}
+					alg, legacyAlg := tv.alg, tv.alg
+					switch tv.alg {
+					case native:
+						alg, legacyAlg = keyAlg[ki], "ES256K"
+					case foreign:
+						alg, legacyAlg = keyAlg[1-ki], ""
+					}
 					claims := tv.claims(did)
-					token := signJWT(t, key, tv.alg, claims, mutate)
 					// An issuer with no document at all.
-					unknown := signJWT(t, key, tv.alg, tv.claims("did:plc:zzzzzzzzzzzzzzzzzzzzzzzz"), mutate)
-					for _, tok := range []string{token, unknown, " " + token + "\n"} {
+					unknownClaims := tv.claims("did:plc:zzzzzzzzzzzzzzzzzzzzzzzz")
+					token, unknown := signJWT(t, key, alg, claims, mutate), signJWT(t, key, alg, unknownClaims, mutate)
+					legacyToken, legacyUnknown := signJWT(t, key, legacyAlg, claims, mutate), signJWT(t, key, legacyAlg, unknownClaims, mutate)
+					for i, tok := range []string{token, unknown, " " + token + "\n"} {
 						name := fmt.Sprintf("%s/%T/%s/%s", issKind, key, d.name, tv.name)
 						ciss, cerr := s.validateServiceAuth(t.Context(), tok, lxm)
-						iiss, ierr := s.legacyValidateServiceAuth(t.Context(), tok, lxm)
+						iiss, ierr := ciss, cerr
+						if legacyAlg != "" {
+							iiss, ierr = s.legacyValidateServiceAuth(t.Context(), []string{legacyToken, legacyUnknown, " " + legacyToken + "\n"}[i], lxm)
+						}
 						if (cerr == nil) != (ierr == nil) || ciss != iiss {
 							t.Errorf("%s: cocoon %q/%v, legacy %q/%v", name, ciss, cerr, iiss, ierr)
 						}
