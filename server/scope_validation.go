@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/haileyok/cocoon/oauth/scopes"
 )
@@ -71,6 +74,24 @@ func (s *Server) validateSpaceTypes(ctx context.Context, types map[string]bool) 
 	for _, t := range names {
 		if _, err := r.ResolveSpaceCollections(ctx, t); err != nil {
 			return fmt.Errorf("space type %q declaration could not be retrieved: %w", t, err)
+		}
+	}
+	return nil
+}
+
+// checkDeclaredScopes rejects a request for any scope the client doesn't
+// declare in its metadata, as the reference's Client.validateRequest does
+// (bluesky-social/atproto packages/oauth/oauth-provider/src/client/client.ts):
+// each space-separated requested value must appear verbatim in the declared
+// list.
+func checkDeclaredScopes(requested, declared string) error {
+	if declared == "" {
+		return errors.New("client has no declared scopes in its metadata")
+	}
+	declaredScopes := strings.Split(declared, " ")
+	for _, sc := range strings.Split(requested, " ") {
+		if !slices.Contains(declaredScopes, sc) {
+			return fmt.Errorf("scope %q is not declared in the client metadata", sc)
 		}
 	}
 	return nil

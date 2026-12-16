@@ -23,9 +23,11 @@ func (r stubResolver) ResolvePermissionSet(ctx context.Context, nsid string) (*l
 	return nil, fmt.Errorf("permission set %q not found", nsid)
 }
 
+// parScopeForm builds a PAR form from a loopback client that declares the
+// scope it requests, as a client must.
 func parScopeForm(scope string) string {
 	form := url.Values{
-		"client_id":             {"http://localhost"},
+		"client_id":             {"http://localhost?" + url.Values{"scope": {scope}}.Encode()},
 		"response_type":         {"code"},
 		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
