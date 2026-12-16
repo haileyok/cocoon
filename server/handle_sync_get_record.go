@@ -3,9 +3,9 @@ package server
 import (
 	"bytes"
 
+	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/carstore"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	cbor "github.com/ipfs/go-ipld-cbor"
 	"github.com/ipld/go-car"
@@ -20,13 +20,17 @@ func (s *Server) handleSyncGetRecord(e echo.Context) error {
 	collection := e.QueryParam("collection")
 	rkey := e.QueryParam("rkey")
 
-	var urepo models.Repo
-	if err := s.db.Raw(ctx, "SELECT * FROM repos WHERE did = ?", nil, did).Scan(&urepo).Error; err != nil {
+	// Only allocate a persistent repository lock for a local account.
+	exists, err := s.accountExists(ctx, did)
+	if err != nil {
 		logger.Error("error getting repo", "error", err)
 		return helpers.ServerError(e, nil)
 	}
+	if !exists {
+		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
+	}
 
-	root, blocks, err := s.repoman.getRecordProof(ctx, urepo, collection, rkey)
+	root, blocks, err := s.repoman.getRecordProof(ctx, did, collection, rkey)
 	if err != nil {
 		return err
 	}
