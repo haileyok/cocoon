@@ -184,17 +184,17 @@ func TestWindowLimiterCapsKeys(t *testing.T) {
 	var l windowLimiter
 	now := time.Now()
 	for i := range 3 {
-		if !l.takeCapped(fmt.Sprint(i), time.Minute, 10, 3, now) {
+		if !l.takeBounded(fmt.Sprint(i), time.Minute, 10, 3, now) {
 			t.Fatalf("key %d refused below the cap", i)
 		}
 	}
-	if l.takeCapped("new", time.Minute, 10, 3, now) {
+	if l.takeBounded("new", time.Minute, 10, 3, now) {
 		t.Fatal("a new key was tracked past the cap")
 	}
-	if !l.takeCapped("0", time.Minute, 10, 3, now) {
+	if !l.takeBounded("0", time.Minute, 10, 3, now) {
 		t.Fatal("a tracked key was refused at the cap")
 	}
-	if !l.takeCapped("new", time.Minute, 10, 3, now.Add(2*time.Minute)) {
+	if !l.takeBounded("new", time.Minute, 10, 3, now.Add(2*time.Minute)) {
 		t.Fatal("finished windows did not make room")
 	}
 	if l.keys() != 1 {
