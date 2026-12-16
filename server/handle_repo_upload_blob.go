@@ -53,10 +53,7 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
 	}
 
-	mime := e.Request().Header.Get("content-type")
-	if mime == "" {
-		mime = "application/octet-stream"
-	}
+	mime := declaredBlobMime(e.Request().Header.Get("content-type"))
 
 	limit := s.blobUploadLimit()
 	if e.Request().ContentLength > limit {
@@ -204,6 +201,20 @@ func uploadBlobResponse(c cbor.CID, mime string, size int64) ComAtprotoRepoUploa
 	return resp
 }
 
+// genericBlobMime is the type of bytes nothing more is known about.
+const genericBlobMime = "application/octet-stream"
+
+// declaredBlobMime is the type a client's Content-Type declares, without
+// parameters, as the reference's xrpc-server reads it (normalizeMime). Case
+// is kept, as there. A missing or empty type is the generic type.
+func declaredBlobMime(contentType string) string {
+	base, _, _ := strings.Cut(contentType, ";")
+	if base = strings.TrimSpace(base); base != "" {
+		return base
+	}
+	return genericBlobMime
+}
+
 // sniffBlobMime returns the type the content's signature names, else the
 // type the client declared, as the reference PDS does with file-type.
 // net/http's text and unknown verdicts are guesses, not signatures, so they
@@ -241,8 +252,10 @@ func (s *Server) reuseStoredBlob(ctx context.Context, did string, c cbor.CID, mi
 	if err := s.db.Exec(ctx, "UPDATE blobs SET mime_type = ?, size = ?, untethered = ? WHERE did = ? AND cid = ? AND (mime_type IS NULL OR size IS NULL)", nil, mime, size, untethered, did, c.Bytes()).Error; err != nil {
 		return false, "", err
 	}
-	if mime != "application/octet-stream" {
-		if err := s.db.Exec(ctx, "UPDATE blobs SET mime_type = ? WHERE did = ? AND cid = ? AND untethered AND mime_type = ?", nil, mime, did, c.Bytes(), "application/octet-stream").Error; err != nil {
+	// Media types are case-insensitive (RFC 9110), so the generic type in
+	// any case is still the generic type.
+	if !strings.EqualFold(mime, genericBlobMime) {
+		if err := s.db.Exec(ctx, "UPDATE blobs SET mime_type = ? WHERE did = ? AND cid = ? AND untethered AND LOWER(mime_type) = ?", nil, mime, did, c.Bytes(), genericBlobMime).Error; err != nil {
 			return false, "", err
 		}
 	}

@@ -46,9 +46,15 @@ func verifyRecordBlobs(ctx context.Context, tx *db.DB, entry models.Record, prev
 		return nil, err
 	}
 	var missing []carriedOverMissing
+	checked := make(map[cidutil.Key]bool)
 	for _, blob := range lexdata.ExtractBlobs(decoded) {
 		c := cidutil.KeyOf(blob.Ref.CID())
 		if slices.Contains(previous, c) {
+			// A record naming one blob twice carries it over once.
+			if checked[c] {
+				continue
+			}
+			checked[c] = true
 			var n int64
 			if err := tx.Raw(ctx, "SELECT COUNT(*) FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&n).Error; err != nil {
 				return nil, err
@@ -85,7 +91,8 @@ func verifyRecordBlobs(ctx context.Context, tx *db.DB, entry models.Record, prev
 }
 
 // carriedOverMissing is a carried-over reference to a blob the account does
-// not store.
+// not store. indexRecords keeps those of each path's last write in a batch,
+// so each committed record counts a missing blob once.
 type carriedOverMissing struct {
 	did, collection, rkey, cid string
 }
