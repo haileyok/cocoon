@@ -41,6 +41,13 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		})
 	}
 
+	if code, desc := checkAtprotoAuthorizationRequest(parRequest); code != "" {
+		return e.JSON(400, map[string]string{
+			"error":             code,
+			"error_description": desc,
+		})
+	}
+
 	// TODO: this seems wrong. should be a way to get the entire request url i believe, but this will work for now
 	dpopProof, err := s.oauthProvider.DpopManager.CheckProof(e.Request().Method, "https://"+s.config.Hostname+e.Request().URL.String(), e.Request().Header, nil)
 	if err != nil {

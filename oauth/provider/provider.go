@@ -2,6 +2,7 @@ package provider
 
 import (
 	"github.com/haileyok/cocoon/oauth/client"
+	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
 )
 
@@ -10,6 +11,10 @@ type Provider struct {
 	DpopManager   *dpop.Manager
 
 	hostname string
+
+	// clientAuthReplay holds the jti of every accepted private_key_jwt
+	// client assertion until the assertion could no longer be accepted.
+	clientAuthReplay *dpop.ReplayCache
 }
 
 type Args struct {
@@ -23,7 +28,15 @@ func NewProvider(args Args) *Provider {
 		ClientManager: client.NewManager(args.ClientManagerArgs),
 		DpopManager:   dpop.NewManager(args.DpopManagerArgs),
 		hostname:      args.Hostname,
+
+		clientAuthReplay: dpop.NewReplayCache(constants.JTICacheSize),
 	}
+}
+
+// Issuer is this authorization server's issuer identifier, as published in
+// its metadata.
+func (p *Provider) Issuer() string {
+	return "https://" + p.hostname
 }
 
 func (p *Provider) NextNonce() string {
