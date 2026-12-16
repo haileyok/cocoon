@@ -10,6 +10,11 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
+// emailVerificationCodeLifetime is how long an email confirmation code is
+// valid, both the one mailed at signup and one from requestEmailConfirmation.
+// The mail tells the user ten minutes.
+const emailVerificationCodeLifetime = 10 * time.Minute
+
 func (s *Server) handleServerRequestEmailConfirmation(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleServerRequestEmailConfirm")
@@ -21,7 +26,7 @@ func (s *Server) handleServerRequestEmailConfirmation(e echo.Context) error {
 	}
 
 	code := fmt.Sprintf("%s-%s", helpers.RandomVarchar(5), helpers.RandomVarchar(5))
-	eat := time.Now().Add(10 * time.Minute).UTC()
+	eat := time.Now().Add(emailVerificationCodeLifetime).UTC()
 
 	// Only replace the challenge if the mailbox, confirmation and prior
 	// challenge still match. Do not hold a transaction while mailing.

@@ -270,15 +270,19 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
+	verificationExpiry := time.Now().Add(emailVerificationCodeLifetime).UTC()
 	urepo := models.Repo{
 		Did:                   signupDid,
 		CreatedAt:             time.Now(),
 		Email:                 request.Email,
 		EmailVerificationCode: to.StringPtr(fmt.Sprintf("%s-%s", helpers.RandomVarchar(6), helpers.RandomVarchar(6))),
-		Password:              string(hashed),
-		SigningKey:            k.Bytes(),
-		KemKey:                kemKey.Bytes(),
-		Deactivated:           request.Did != nil,
+		// confirmEmail treats a code without an expiry as expired, so the
+		// code mailed at signup needs one to be usable at all.
+		EmailVerificationCodeExpiresAt: &verificationExpiry,
+		Password:                       string(hashed),
+		SigningKey:                     k.Bytes(),
+		KemKey:                         kemKey.Bytes(),
+		Deactivated:                    request.Did != nil,
 	}
 
 	actor = &models.Actor{
