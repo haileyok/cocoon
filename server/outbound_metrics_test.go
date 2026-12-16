@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -101,6 +100,25 @@ func TestRequestCrawlMetrics(t *testing.T) {
 	}
 }
 
+// A relay that hangs does not hold up the others.
+func TestRequestCrawlHangingRelay(t *testing.T) {
+	s := newTestServer(t)
+	release := make(chan struct{})
+	hung := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(hung.Close)
+	t.Cleanup(func() { close(release) })
+	okHits, badHits, _, _ := crawlRelays(t, s)
+	s.config.Relays = append([]string{hung.URL}, s.config.Relays...)
+
+	go s.requestCrawl(t.Context())
+	waitForHits(t, okHits, badHits, 1, 1)
+}
+
 // Like the reference PDS, relays are notified at most once every 20 minutes
 // however many events are sequenced.
 func TestNotifyRelaysThrottle(t *testing.T) {
@@ -170,9 +188,7 @@ func TestRequestCrawlResult(t *testing.T) {
 		{"bad_request", &xrpc.Error{StatusCode: 400}, "4xx"},
 		{"rate_limited", &xrpc.Error{StatusCode: 429}, "429"},
 		{"server_error", &xrpc.Error{StatusCode: 502}, "5xx"},
-		// retryablehttp drops the status after its last 5xx attempt.
-		{"retries_exhausted", fmt.Errorf("request failed: %w", errors.New("POST https://relay.test/xrpc/com.atproto.sync.requestCrawl giving up after 4 attempt(s)")), "retries_exhausted"},
-		{"refused_after_retries", fmt.Errorf("request failed: %w", fmt.Errorf("POST x giving up after 4 attempt(s): %w", refused)), "conn_refused"},
+		{"refused", fmt.Errorf("request failed: %w", refused), "conn_refused"},
 		{"timeout", fmt.Errorf("request failed: %w", context.DeadlineExceeded), "timeout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

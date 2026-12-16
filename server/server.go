@@ -1023,7 +1023,7 @@ const (
 // reference PDS's NOTIFY_THRESHOLD.
 const requestCrawlInterval = 20 * time.Minute
 
-// requestCrawlTimeout bounds one round's requests.
+// requestCrawlTimeout bounds each relay's request.
 const requestCrawlTimeout = 30 * time.Second
 
 // notifyRelays asks the configured relays to crawl this PDS, at most once per
@@ -1044,35 +1044,38 @@ func (s *Server) notifyRelays(trigger string) {
 		return
 	}
 	metrics.RelayRequestCrawlTriggers.WithLabelValues(trigger, crawlOutcomeRequested).Inc()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), requestCrawlTimeout)
-		defer cancel()
-		s.requestCrawl(ctx)
-	}()
+	go s.requestCrawl(context.Background())
 }
 
-// requestCrawl asks each configured relay once to crawl this PDS. Like the
-// reference PDS it does not retry: the next round comes with later events.
+// requestCrawl asks each configured relay once to crawl this PDS, all at
+// once and each with its own timeout, so a relay that hangs does not hold up
+// the rest. Like the reference PDS it does not retry: the next round comes
+// with later events.
 func (s *Server) requestCrawl(ctx context.Context) {
 	logger := s.logger.With("component", "request-crawl")
 	cli := outbound.WrapClient(&http.Client{Timeout: requestCrawlTimeout}, outbound.ServiceRelay, outbound.TrustHosts(s.config.Relays...))
+	var wg sync.WaitGroup
 	for _, relay := range s.config.Relays {
-		logger := logger.With("relay", relay)
-		err := atproto.SyncRequestCrawl(ctx, &xrpc.Client{Host: relay, Client: cli}, &atproto.SyncRequestCrawl_Input{
-			Hostname: s.config.Hostname,
+		wg.Go(func() {
+			logger := logger.With("relay", relay)
+			ctx, cancel := context.WithTimeout(ctx, requestCrawlTimeout)
+			defer cancel()
+			err := atproto.SyncRequestCrawl(ctx, &xrpc.Client{Host: relay, Client: cli}, &atproto.SyncRequestCrawl_Input{
+				Hostname: s.config.Hostname,
+			})
+			metrics.RelayRequestCrawls.WithLabelValues(outbound.HostLabel(relay), requestCrawlResult(err)).Inc()
+			if err != nil {
+				logger.Warn("failed to request crawl", "error", err)
+			} else {
+				logger.Info("crawl requested")
+			}
 		})
-		metrics.RelayRequestCrawls.WithLabelValues(outbound.HostLabel(relay), requestCrawlResult(err)).Inc()
-		if err != nil {
-			logger.Warn("failed to request crawl", "error", err)
-		} else {
-			logger.Info("crawl requested")
-		}
 	}
+	wg.Wait()
 }
 
-// requestCrawlResult is the result label for one relay's requestCrawl, after
-// retries: success, a status class (or 429), retries_exhausted, or the
-// outbound error kind of the last attempt.
+// requestCrawlResult is the result label for one relay's requestCrawl:
+// success, a status class (or 429), or the outbound error kind.
 func requestCrawlResult(err error) string {
 	if err == nil {
 		return "success"
@@ -1081,13 +1084,7 @@ func requestCrawlResult(err error) string {
 	if errors.As(err, &xrpcErr) && xrpcErr.StatusCode != 0 {
 		return outbound.StatusResult(xrpcErr.StatusCode)
 	}
-	kind := outbound.ErrorResult(err)
-	if kind == outbound.ResultOther && strings.Contains(err.Error(), "giving up after") {
-		// retryablehttp discards the last response once it has retried a
-		// 5xx to exhaustion, leaving only this message.
-		return "retries_exhausted"
-	}
-	return kind
+	return outbound.ErrorResult(err)
 }
 
 // Keep the snapshot seekable for S3 retries. A slow backup can span multiple
