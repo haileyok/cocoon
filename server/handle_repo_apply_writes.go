@@ -70,7 +70,7 @@ type ComAtprotoRepoApplyWritesItem struct {
 	// Checked by RepoMan.applyWrites: an NSID for creates and updates, any
 	// valid MST key for deletes (older cocoon stored other collections).
 	Collection string          `json:"collection" validate:"required"`
-	Rkey       string          `json:"rkey"`
+	Rkey       *string         `json:"rkey,omitempty"`
 	Value      *MarshalableMap `json:"value,omitempty"`
 }
 
@@ -111,7 +111,7 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		ops = append(ops, Op{
 			Type:       OpType(item.Type),
 			Collection: item.Collection,
-			Rkey:       &item.Rkey,
+			Rkey:       item.Rkey,
 			Record:     item.Value,
 		})
 	}
