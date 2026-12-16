@@ -1,14 +1,17 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -281,4 +284,50 @@ func TestLegacyServiceTokenClaimsBeforeRepoLookup(t *testing.T) {
 		called, rec := runServiceTokenMiddleware(t, s, sign(legacyServiceClaims(s, stranger, time.Now().Add(time.Minute))))
 		wantAuthRequired(t, called, rec, "BadJwtIss")
 	})
+}
+
+// A stored signing key that won't load is a server fault, answered with the
+// XRPC error shape and logged, rather than a raw error handed to echo.
+func TestLegacyServiceTokenBadStoredKeyIsServerError(t *testing.T) {
+	ctx := context.Background()
+	s := newTestServer(t)
+	acct := s.createTestAccount(t, "badkey.pds.test")
+	input := signingInput(t, map[string]any{"alg": "ES256K", "typ": "JWT"}, legacyServiceClaims(s, acct.Did, time.Now().Add(time.Minute)))
+	r, sv := signES256K(t, acct.SigningKey, input)
+
+	if err := s.db.Exec(ctx, "UPDATE repos SET signing_key = ? WHERE did = ?", nil, []byte("not a key"), acct.Did).Error; err != nil {
+		t.Fatalf("corrupt signing key: %v", err)
+	}
+	var logs bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	called, rec := runServiceTokenMiddleware(t, s, withSig(input, r, sv))
+	if called || rec.Code != http.StatusInternalServerError || errorName(rec) != "Internal server error" {
+		t.Fatalf("got called=%v %d %s, want 500 Internal server error", called, rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), "can't load repo signing key") {
+		t.Fatalf("key failure not logged: %s", logs.String())
+	}
+}
+
+// A service token without a string iss is logged as such, not with an
+// unrelated error value left over from parsing.
+func TestLegacyServiceTokenMissingIssLog(t *testing.T) {
+	s := newTestServer(t)
+	acct := s.createTestAccount(t, "noiss.pds.test")
+	claims := legacyServiceClaims(s, acct.Did, time.Now().Add(time.Minute))
+	delete(claims, "iss")
+	input := signingInput(t, map[string]any{"alg": "ES256K", "typ": "JWT"}, claims)
+	r, sv := signES256K(t, acct.SigningKey, input)
+
+	var logs bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	called, rec := runServiceTokenMiddleware(t, s, withSig(input, r, sv))
+	if called || rec.Code != http.StatusBadRequest {
+		t.Fatalf("got called=%v %d %s, want 400", called, rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(logs.String(), "iss is missing or not a string") || strings.Contains(logs.String(), "error=") {
+		t.Fatalf("unexpected log: %s", logs.String())
+	}
 }

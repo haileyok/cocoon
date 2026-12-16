@@ -133,7 +133,7 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 
 			maybeDid, ok := claims["iss"].(string)
 			if !ok {
-				logger.Error("no iss in service auth token", "error", err)
+				logger.Info("service auth token iss is missing or not a string", "iss", claims["iss"])
 				return helpers.InputError(e, nil)
 			}
 			did = maybeDid
@@ -205,8 +205,10 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 
 			sk, err := secp256k1secec.NewPrivateKey(repo.SigningKey)
 			if err != nil {
-				logger.Error("can't load private key", "error", err)
-				return err
+				// The key comes from our own db, so only bad stored data
+				// gets here: a server fault, not the caller's.
+				logger.Error("can't load repo signing key", "did", did, "error", err)
+				return helpers.ServerError(e, nil)
 			}
 
 			pubKey, ok := sk.Public().(*secp256k1secec.PublicKey)
