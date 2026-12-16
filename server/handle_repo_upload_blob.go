@@ -225,24 +225,35 @@ func sniffBlobMime(file io.ReaderAt, declared string) (string, error) {
 // so a repeated upload adds no copy, and the type to answer with. The
 // caller holds the repository write lock, which garbage collection also
 // takes. As in the reference PDS, the first recorded type stands: the
-// response repeats it, so the client declares what will be checked. A row
-// from before metadata was kept takes this upload's. An upload whose
-// records are already indexed makes the row permanent.
+// response repeats it, so the client declares what will be checked. Two
+// exceptions: a row from before metadata was kept takes this upload's, and
+// an untethered row recorded only as application/octet-stream takes a more
+// specific type, so a first upload without one does not fix it for good.
+// An upload whose records are already indexed makes the row permanent.
 func (s *Server) reuseStoredBlob(ctx context.Context, did string, c cbor.CID, mime string, size int64, untethered bool) (bool, string, error) {
-	var rows []struct{ MimeType *string }
-	if err := s.db.Raw(ctx, "SELECT mime_type FROM blobs WHERE did = ? AND cid = ? ORDER BY id", nil, did, c.Bytes()).Scan(&rows).Error; err != nil {
+	var n int64
+	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&n).Error; err != nil {
 		return false, "", err
 	}
-	if len(rows) == 0 {
+	if n == 0 {
 		return false, "", nil
 	}
 	if err := s.db.Exec(ctx, "UPDATE blobs SET mime_type = ?, size = ?, untethered = ? WHERE did = ? AND cid = ? AND (mime_type IS NULL OR size IS NULL)", nil, mime, size, untethered, did, c.Bytes()).Error; err != nil {
 		return false, "", err
 	}
+	if mime != "application/octet-stream" {
+		if err := s.db.Exec(ctx, "UPDATE blobs SET mime_type = ? WHERE did = ? AND cid = ? AND untethered AND mime_type = ?", nil, mime, did, c.Bytes(), "application/octet-stream").Error; err != nil {
+			return false, "", err
+		}
+	}
 	if !untethered {
 		if err := s.db.Exec(ctx, "UPDATE blobs SET untethered = ? WHERE did = ? AND cid = ?", nil, false, did, c.Bytes()).Error; err != nil {
 			return false, "", err
 		}
+	}
+	var rows []struct{ MimeType *string }
+	if err := s.db.Raw(ctx, "SELECT mime_type FROM blobs WHERE did = ? AND cid = ? ORDER BY id", nil, did, c.Bytes()).Scan(&rows).Error; err != nil {
+		return false, "", err
 	}
 	for _, row := range rows {
 		if row.MimeType != nil {

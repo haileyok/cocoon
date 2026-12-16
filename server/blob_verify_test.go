@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -233,7 +234,7 @@ func TestUploadBeforeImportIsTethered(t *testing.T) {
 	}
 }
 
-func carriedOverMissing(t *testing.T) float64 {
+func carriedOverMissingCount(t *testing.T) float64 {
 	t.Helper()
 	var m dto.Metric
 	if err := metrics.BlobVerifyCarriedOverMissing.Write(&m); err != nil {
@@ -253,12 +254,12 @@ func TestCarriedOverMissingBlobRef(t *testing.T) {
 	if code, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
 		t.Fatalf("import: %d %s", code, msg)
 	}
-	before := carriedOverMissing(t)
+	before := carriedOverMissingCount(t)
 	profile["text"] = "edited"
 	if code, body := writeBlobRecord(t, s, account, "putRecord", "self", profile); code != 200 {
 		t.Fatalf("carrying over a missing ref: %d %v", code, body)
 	}
-	if got := carriedOverMissing(t) - before; got != 1 {
+	if got := carriedOverMissingCount(t) - before; got != 1 {
 		t.Fatalf("carried-over missing refs counted %v, want 1", got)
 	}
 	added := cbor.ComputeCID(cbor.CodecRaw, []byte("also never uploaded"))
@@ -311,7 +312,9 @@ func TestReuploadKeepsFirstMetadata(t *testing.T) {
 		if code, body := writeBlobRecord(t, s, account, "createRecord", "one", imageRecord(c, "text/plain", size)); code != 200 {
 			t.Fatalf("first reference: %d %v", code, body)
 		}
-		uploadAs(t, s, account, payload, "application/json")
+		if resp := uploadAs(t, s, account, payload, "application/json"); resp.Blob.MimeType != "text/plain" {
+			t.Fatalf("repeat upload of a permanent blob answered %q", resp.Blob.MimeType)
+		}
 		if blob := storedBlobMeta(t, s, account.Did, c); *blob.MimeType != "text/plain" || *blob.Size != size || blob.Untethered {
 			t.Fatalf("repeat upload changed a permanent blob: %q %d untethered=%v", *blob.MimeType, *blob.Size, blob.Untethered)
 		}
@@ -409,5 +412,157 @@ func TestRepeatedUploadStoresOnce(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func applyBatch(t *testing.T, s *Server, did string, ops ...Op) error {
+	t.Helper()
+	_, err := s.repoman.applyWrites(t.Context(), mustRepoActor(t, s, did).Repo, ops, nil, nil)
+	return err
+}
+
+func wantBlobErr(t *testing.T, err error, name string) {
+	t.Helper()
+	var blobErr blobRefError
+	if !errors.As(err, &blobErr) || blobErr.name != name {
+		t.Fatalf("error = %v, want %s", err, name)
+	}
+}
+
+// A path written twice in one batch: the second write's previous version is
+// the first's, which is not committed and must not exempt anything.
+func TestBatchVerifiesAgainstCommittedVersion(t *testing.T) {
+	const payload = "batch blob"
+	s, account := blobVerifyServer(t)
+	uploadAs(t, s, account, payload, "text/plain")
+	c := cbor.ComputeCID(cbor.CodecRaw, []byte(payload))
+	good := imageRecord(c, "text/plain", int64(len(payload)))
+	bad := imageRecord(c, "text/html", 999)
+	err := applyBatch(t, s, account.Did,
+		Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("a"), Record: &good},
+		Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("a"), Record: &bad})
+	wantBlobErr(t, err, "InvalidMimeType")
+	// The same mismatch on two paths, for comparison.
+	err = applyBatch(t, s, account.Did,
+		Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("a"), Record: &good},
+		Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("b"), Record: &bad})
+	wantBlobErr(t, err, "InvalidMimeType")
+	if blob := storedBlobMeta(t, s, account.Did, c); !blob.Untethered || *blob.MimeType != "text/plain" {
+		t.Fatalf("refused batches tethered the blob: %q untethered=%v", *blob.MimeType, blob.Untethered)
+	}
+}
+
+func TestCarriedOverMissingCountedAfterCommit(t *testing.T) {
+	s, account := blobVerifyServer(t)
+	missing := cbor.ComputeCID(cbor.CodecRaw, []byte("never uploaded avatar"))
+	profile := imageRecord(missing, "image/jpeg", 21)
+	root, blocks, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/self"}, profile)
+	if code, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
+		t.Fatalf("import: %d %s", code, msg)
+	}
+	profile["text"] = "edited"
+	carry := Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("self"), Record: &profile}
+	before := carriedOverMissingCount(t)
+
+	// A later write in the batch fails verification.
+	other := imageRecord(cbor.ComputeCID(cbor.CodecRaw, []byte("also missing")), "image/jpeg", 12)
+	err := applyBatch(t, s, account.Did, carry, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("x"), Record: &other})
+	wantBlobErr(t, err, "BlobNotFound")
+	if got := carriedOverMissingCount(t) - before; got != 0 {
+		t.Fatalf("refused batch counted %v", got)
+	}
+
+	// Indexing succeeds, but the enclosing transaction fails to publish.
+	if err := s.db.Client().Exec(`CREATE TRIGGER fail_event BEFORE INSERT ON event_records BEGIN SELECT RAISE(ABORT, 'test failure'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := applyBatch(t, s, account.Did, carry); err == nil {
+		t.Fatal("expected event failure")
+	}
+	if got := carriedOverMissingCount(t) - before; got != 0 {
+		t.Fatalf("rolled-back write counted %v", got)
+	}
+	if err := s.db.Client().Exec("DROP TRIGGER fail_event").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := applyBatch(t, s, account.Did, carry); err != nil {
+		t.Fatal(err)
+	}
+	if got := carriedOverMissingCount(t) - before; got != 1 {
+		t.Fatalf("committed write counted %v, want 1", got)
+	}
+}
+
+func TestCarriedOverStoredBlobNotCounted(t *testing.T) {
+	const payload = "stored avatar"
+	s, account := blobVerifyServer(t)
+	uploadAs(t, s, account, payload, "text/plain")
+	c := cbor.ComputeCID(cbor.CodecRaw, []byte(payload))
+	profile := imageRecord(c, "text/plain", int64(len(payload)))
+	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("self"), Record: &profile})
+	before := carriedOverMissingCount(t)
+	profile["text"] = "edited"
+	mustApply(t, s, account.Did, Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("self"), Record: &profile})
+	if got := carriedOverMissingCount(t) - before; got != 0 {
+		t.Fatalf("carrying over a stored blob counted %v", got)
+	}
+}
+
+// A first upload the server could not type stays open to a better type
+// until a record names it.
+func TestReuploadUpgradesOctetStream(t *testing.T) {
+	const payload = "\x00\x01\x02\x03 unsniffable image bytes"
+	size := int64(len(payload))
+	c := cbor.ComputeCID(cbor.CodecRaw, []byte(payload))
+	t.Run("untethered", func(t *testing.T) {
+		s, account := blobVerifyServer(t)
+		if resp := uploadAs(t, s, account, payload, "application/octet-stream"); resp.Blob.MimeType != "application/octet-stream" {
+			t.Fatalf("first upload: %q", resp.Blob.MimeType)
+		}
+		if resp := uploadAs(t, s, account, payload, "image/heic"); resp.Blob.MimeType != "image/heic" {
+			t.Fatalf("repeat upload answered %q, want image/heic", resp.Blob.MimeType)
+		}
+		// A generic type never replaces a specific one.
+		if resp := uploadAs(t, s, account, payload, "application/octet-stream"); resp.Blob.MimeType != "image/heic" {
+			t.Fatalf("generic repeat answered %q", resp.Blob.MimeType)
+		}
+		if code, body := writeBlobRecord(t, s, account, "createRecord", "one", imageRecord(c, "image/heic", size)); code != 200 {
+			t.Fatalf("upgraded type: %d %v", code, body)
+		}
+	})
+	t.Run("tethered", func(t *testing.T) {
+		s, account := blobVerifyServer(t)
+		uploadAs(t, s, account, payload, "application/octet-stream")
+		if code, body := writeBlobRecord(t, s, account, "createRecord", "one", imageRecord(c, "application/octet-stream", size)); code != 200 {
+			t.Fatalf("first reference: %d %v", code, body)
+		}
+		if resp := uploadAs(t, s, account, payload, "image/heic"); resp.Blob.MimeType != "application/octet-stream" {
+			t.Fatalf("repeat upload of a permanent blob answered %q", resp.Blob.MimeType)
+		}
+		if blob := storedBlobMeta(t, s, account.Did, c); *blob.MimeType != "application/octet-stream" {
+			t.Fatalf("permanent blob changed to %q", *blob.MimeType)
+		}
+	})
+}
+
+// Tethering is per account: another account's upload of the same bytes
+// keeps its own first-reference check.
+func TestTetherOnlyWritingAccount(t *testing.T) {
+	const payload = "shared bytes"
+	s, account := blobVerifyServer(t)
+	other := s.createTestAccount(t, "other-tether.pds.test")
+	s.seedGenesisRepo(t, other.Did, other.SigningKey)
+	uploadAs(t, s, account, payload, "text/plain")
+	uploadAs(t, s, other, payload, "text/plain")
+	c := cbor.ComputeCID(cbor.CodecRaw, []byte(payload))
+	size := int64(len(payload))
+	if code, body := writeBlobRecord(t, s, account, "createRecord", "one", imageRecord(c, "text/plain", size)); code != 200 {
+		t.Fatalf("first reference: %d %v", code, body)
+	}
+	if blob := storedBlobMeta(t, s, other.Did, c); !blob.Untethered {
+		t.Fatal("another account's write tethered this account's blob")
+	}
+	if code, body := writeBlobRecord(t, s, other, "createRecord", "one", imageRecord(c, "text/html", size)); code != 400 || body["error"] != "InvalidMimeType" {
+		t.Fatalf("other account's first reference: %d %v", code, body)
 	}
 }

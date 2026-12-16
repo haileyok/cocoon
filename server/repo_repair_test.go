@@ -144,7 +144,7 @@ func (l *legacyCocoon) apply(writes ...legacyWrite) {
 	if err := lrepoPersist(ctx, l.db, res); err != nil {
 		l.t.Fatal(err)
 	}
-	if _, _, err := indexRecords(ctx, l.s.db, l.did, res.Signed.Rev, entries); err != nil {
+	if _, _, _, err := indexRecords(ctx, l.s.db, l.did, res.Signed.Rev, entries); err != nil {
 		l.t.Fatal(err)
 	}
 	l.setHead(res.Commit, res.Signed.Rev)

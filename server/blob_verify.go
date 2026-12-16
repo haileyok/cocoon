@@ -36,24 +36,25 @@ func (e blobRefError) Error() string { return e.msg }
 // carries its avatar over), and some accounts name blobs cocoon never
 // stored: unfinished migrations, and rows an old reference-counting bug
 // deleted. Refusing those would block every edit until the image is
-// replaced; they are counted instead.
-func verifyRecordBlobs(ctx context.Context, tx *db.DB, entry models.Record, previous []cidutil.Key) error {
+// replaced; they are returned to be counted once the write commits.
+// previous must be the committed version's refs, not those of a version an
+// earlier write in the same batch produced.
+func verifyRecordBlobs(ctx context.Context, tx *db.DB, entry models.Record, previous []cidutil.Key) ([]carriedOverMissing, error) {
 	did := entry.Did
 	decoded, err := lexdata.DecodeStoredRecord(entry.Value)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var missing []carriedOverMissing
 	for _, blob := range lexdata.ExtractBlobs(decoded) {
 		c := cidutil.KeyOf(blob.Ref.CID())
 		if slices.Contains(previous, c) {
 			var n int64
 			if err := tx.Raw(ctx, "SELECT COUNT(*) FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&n).Error; err != nil {
-				return err
+				return nil, err
 			}
 			if n == 0 {
-				metrics.BlobVerifyCarriedOverMissing.Inc()
-				slog.Default().Debug("record write carries over a reference to a blob the account does not store",
-					"did", did, "collection", entry.Nsid, "rkey", entry.Rkey, "cid", c.String())
+				missing = append(missing, carriedOverMissing{did: did, collection: entry.Nsid, rkey: entry.Rkey, cid: c.String()})
 			}
 			continue
 		}
@@ -63,24 +64,41 @@ func verifyRecordBlobs(ctx context.Context, tx *db.DB, entry models.Record, prev
 			Untethered bool
 		}
 		if err := tx.Raw(ctx, "SELECT mime_type, size, COALESCE(untethered, false) AS untethered FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&rows).Error; err != nil {
-			return err
+			return nil, err
 		}
 		if len(rows) == 0 {
-			return blobRefError{"BlobNotFound", fmt.Sprintf("Could not find blob: %s", c)}
+			return nil, blobRefError{"BlobNotFound", fmt.Sprintf("Could not find blob: %s", c)}
 		}
 		for _, row := range rows {
 			if !row.Untethered || row.MimeType == nil || row.Size == nil {
 				continue
 			}
 			if blob.MimeType != *row.MimeType {
-				return blobRefError{"InvalidMimeType", fmt.Sprintf("Referenced Mimetype does not match stored blob. Expected: %s, Got: %s", *row.MimeType, blob.MimeType)}
+				return nil, blobRefError{"InvalidMimeType", fmt.Sprintf("Referenced Mimetype does not match stored blob. Expected: %s, Got: %s", *row.MimeType, blob.MimeType)}
 			}
 			if blob.Size != *row.Size {
-				return blobRefError{"InvalidSize", fmt.Sprintf("Referenced Size does not match stored blob. Expected: %d, Got: %d", *row.Size, blob.Size)}
+				return nil, blobRefError{"InvalidSize", fmt.Sprintf("Referenced Size does not match stored blob. Expected: %d, Got: %d", *row.Size, blob.Size)}
 			}
 		}
 	}
-	return nil
+	return missing, nil
+}
+
+// carriedOverMissing is a carried-over reference to a blob the account does
+// not store.
+type carriedOverMissing struct {
+	did, collection, rkey, cid string
+}
+
+// reportCarriedOverMissing counts and logs the carried-over references a
+// committed write kept to blobs the account does not store. Call it only
+// after the write commits, so rolled-back writes are not counted.
+func reportCarriedOverMissing(missing []carriedOverMissing) {
+	for _, m := range missing {
+		metrics.BlobVerifyCarriedOverMissing.Inc()
+		slog.Default().Debug("record write carries over a reference to a blob the account does not store",
+			"did", m.did, "collection", m.collection, "rkey", m.rkey, "cid", m.cid)
+	}
 }
 
 // tetherBlobs marks blobs a committed write references as permanent, so
