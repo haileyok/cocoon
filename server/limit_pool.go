@@ -26,8 +26,8 @@ const (
 	// defaultPoolKeys bounds the keys one tier of a limitPool tracks.
 	defaultPoolKeys = 100_000
 	// noKeyCap, as a rule's maxKeys, tracks every key that has a live
-	// window. Only the limiters that never had a cap use it (sign-in,
-	// deleteAccount and space notifications).
+	// window. Only the limiters that never had a cap use it (sign-in and
+	// space notifications).
 	noKeyCap = -1
 	// siteLimitFactor is how many hosts' worth of events an IPv6 /48 is
 	// allowed in a rule's shortest window, when a pool counts client

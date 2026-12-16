@@ -40,21 +40,19 @@ func (l *loginLimiter) allow(e echo.Context, identifier string) bool {
 }
 
 // deleteAccount is limited per client IP as in the reference PDS: 50 calls
-// every five minutes.
+// every five minutes. As for the other client limits, an IPv6 client is
+// counted by its /64, and its /48 gets siteLimitFactor times that.
 const (
 	deleteAccountWindow = 5 * time.Minute
 	deleteAccountLimit  = 50
 )
 
-var deleteAccountRule = limitRule{
-	limits:  []rateLimit{{deleteAccountWindow, deleteAccountLimit}},
-	maxKeys: noKeyCap,
-}
+var deleteAccountRule = limitRule{limits: []rateLimit{{deleteAccountWindow, deleteAccountLimit}}}
 
 // allowDeleteAccount records one deleteAccount call from the request's client
 // IP and reports whether it is within the limit.
 func (s *Server) allowDeleteAccount(e echo.Context) bool {
-	return s.deleteAccountLimits.allow(deleteAccountRule, e.RealIP(), s.limitNow())
+	return s.deleteAccountLimits.allowClient(deleteAccountRule, "", e.RealIP(), s.limitNow())
 }
 
 // Space notification limits, as in the reference PDS's notifyRepoUpdate and

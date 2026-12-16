@@ -84,7 +84,7 @@ type Server struct {
 	// serviceAuthRefresh bounds forced DID refetches after a failed
 	// service-auth signature.
 	serviceAuthRefresh refreshLimiter
-	// deleteAccountLimits counts deleteAccount calls per client IP.
+	// deleteAccountLimits counts deleteAccount calls per client /64 and /48.
 	deleteAccountLimits limitPool
 	// notifyRepoUpdateLimits and notifyRevokedLimits count unauthenticated
 	// space notifications per service-auth issuer.

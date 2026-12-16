@@ -3,12 +3,15 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/labstack/echo/v4"
 )
 
 func createSessionFrom(s *Server, remoteAddr, xff, identifier, password string) int {
@@ -124,5 +127,47 @@ func TestWindowLimiter(t *testing.T) {
 	l.allow(rule, "k", now.Add(10*time.Minute))
 	if l.len() != 1 {
 		t.Fatalf("%d windows tracked after a sweep, want 1", l.len())
+	}
+}
+
+// deleteAccount is limited per /64, and per /48 at siteLimitFactor /64s'
+// worth, not per address: rotating through a /64 neither gets around the
+// limit nor adds keys.
+func TestDeleteAccountLimitGroupsIPv6(t *testing.T) {
+	s := &Server{}
+	now := time.Now()
+	s.limitClock = func() time.Time { return now }
+	e := echo.New()
+	r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.deleteAccount", nil)
+	call := func(ip string) bool {
+		r.RemoteAddr = net.JoinHostPort(ip, "1234")
+		return s.allowDeleteAccount(e.NewContext(r, nil))
+	}
+	for i := range deleteAccountLimit {
+		if !call(fmt.Sprintf("2001:db8:1:0::%x", i+1)) {
+			t.Fatalf("call %d refused early", i+1)
+		}
+	}
+	if call("2001:db8:1:0:ffff::1") {
+		t.Fatal("another address in the same /64 was not limited")
+	}
+	if n := s.deleteAccountLimits.len(); n != 2 {
+		t.Fatalf("%d keys for one /64, want 2 (its /64 and /48)", n)
+	}
+	for i := 1; i < siteLimitFactor; i++ {
+		for j := range deleteAccountLimit {
+			if !call(fmt.Sprintf("2001:db8:1:%x::%x", i, j+1)) {
+				t.Fatalf("/64 %d call %d refused before the /48 was full", i, j+1)
+			}
+		}
+	}
+	if call("2001:db8:1:ff::1") {
+		t.Fatal("the /48 got more than siteLimitFactor /64s' worth")
+	}
+	if !call("2001:db8:2::1") {
+		t.Fatal("another /48 was limited")
+	}
+	if !call("192.0.2.1") {
+		t.Fatal("an IPv4 client was limited")
 	}
 }
