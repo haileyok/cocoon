@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -127,8 +128,6 @@ func TestServiceAuthRejectsBeforeResolvingIssuer(t *testing.T) {
 		"wrong lxm":  {"lxm": "com.atproto.repo.createRecord"},
 		"no iss":     {"iss": nil},
 		"iss no did": {"iss": "https://attacker.example"},
-		"nbf future": {"nbf": time.Now().Add(time.Hour).Unix()},
-		"iat future": {"iat": time.Now().Add(time.Hour).Unix()},
 	} {
 		c := hardeningClaims(remote)
 		for k, v := range override {
@@ -144,6 +143,17 @@ func TestServiceAuthRejectsBeforeResolvingIssuer(t *testing.T) {
 		}
 		if n := lookups() - before; n != 0 {
 			t.Errorf("%s: issuer looked up %d times before the token was refused", name, n)
+		}
+	}
+	// Only ES256 and ES256K can verify; any other alg is refused unresolved.
+	for _, alg := range []string{"none", "HS256", "ES384", "RS256", "EdDSA", ""} {
+		before := lookups()
+		tok := signJWTWithHeader(t, k, map[string]any{"alg": alg, "typ": "JWT"}, hardeningClaims(remote))
+		if _, err := s.validateServiceAuth(t.Context(), tok, hardeningLxm); err == nil {
+			t.Errorf("alg %q: accepted", alg)
+		}
+		if n := lookups() - before; n != 0 {
+			t.Errorf("alg %q: issuer looked up %d times before the token was refused", alg, n)
 		}
 	}
 	for _, typ := range []string{"at+jwt", "refresh+jwt", "dpop+jwt"} {
@@ -219,5 +229,161 @@ func TestES256KMethodRefusesNonK256Keys(t *testing.T) {
 	}
 	if err := parse(signJWT(t, k256, "ES256K", claims, nil), k256); err == nil {
 		t.Fatal("ES256K verified with a private key value")
+	}
+}
+
+// The reference checks neither iat nor nbf. cocoon checked both with no
+// leeway, so a token from an issuer whose clock ran a second or two ahead
+// was refused, and createAccount for a migrating user failed intermittently.
+func TestServiceAuthIgnoresIatAndNbf(t *testing.T) {
+	k, err := atcrypto.GenerateP256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, did := hardeningServer(t, k.PublicKey(), &http.Client{Transport: parityStub{}}, identity.NewMemCache(10))
+	for name, override := range map[string]map[string]any{
+		"iat now+2s":  {"iat": time.Now().Add(2 * time.Second).Unix()},
+		"iat now+1m":  {"iat": time.Now().Add(time.Minute).Unix()},
+		"nbf now+2s":  {"nbf": time.Now().Add(2 * time.Second).Unix()},
+		"no iat":      {"iat": nil},
+		"string iat":  {"iat": "soon"},
+		"iat past":    {"iat": time.Now().Add(-time.Hour).Unix()},
+		"nbf in past": {"nbf": time.Now().Add(-time.Minute).Unix()},
+	} {
+		c := hardeningClaims(did)
+		for k, v := range override {
+			if v == nil {
+				delete(c, k)
+			} else {
+				c[k] = v
+			}
+		}
+		if _, err := s.validateServiceAuth(t.Context(), signJWT(t, k, "ES256", c, nil), hardeningLxm); err != nil {
+			t.Errorf("%s: refused: %v", name, err)
+		}
+	}
+	// exp is still enforced.
+	c := hardeningClaims(did)
+	c["exp"] = time.Now().Add(-time.Second).Unix()
+	if _, err := s.validateServiceAuth(t.Context(), signJWT(t, k, "ES256", c, nil), hardeningLxm); err == nil {
+		t.Error("expired token accepted")
+	}
+}
+
+// docTransport serves one DID document for every request and counts them.
+type docTransport struct {
+	n   atomic.Int64
+	doc atomic.Pointer[identity.DidDoc]
+}
+
+func (d *docTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	d.n.Add(1)
+	b, _ := json.Marshal(d.doc.Load())
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(b))), Header: http.Header{"Content-Type": {"application/json"}}, Request: req}, nil
+}
+
+func docFor(did string, pub atcrypto.PublicKey) *identity.DidDoc {
+	return &identity.DidDoc{Id: did, VerificationMethods: []identity.DidDocVerificationMethod{{
+		Id: did + "#atproto", Type: "Multikey", Controller: did, PublicKeyMultibase: pub.Multibase(),
+	}}}
+}
+
+// As in the reference, a signature that fails against the cached key is
+// retried once against a freshly fetched DID document, so an issuer that
+// just rotated its key is not refused until the cache expires. The refetch
+// is bounded per issuer, so badly signed tokens cannot each force a fetch.
+func TestServiceAuthRefetchesKeyOnceAfterRotation(t *testing.T) {
+	const did = "did:web:issuer.example.com"
+	oldKey, err := atcrypto.GenerateK256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey, err := atcrypto.GenerateP256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := atcrypto.GenerateP256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDoc(did, docFor(did, oldKey.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	tr := &docTransport{}
+	tr.doc.Store(docFor(did, newKey.PublicKey()))
+	s := &Server{config: &config{Did: testDid}, passport: identity.NewPassport(&http.Client{Transport: tr}, cache)}
+	validate := func(key signer, alg string) error {
+		_, err := s.validateServiceAuth(t.Context(), signJWT(t, key, alg, hardeningClaims(did), nil), hardeningLxm)
+		return err
+	}
+
+	// Signed with the rotated-in key, while the cache still holds the old one:
+	// accepted after exactly one refetch, which also refreshes the cache.
+	if err := validate(newKey, "ES256"); err != nil {
+		t.Fatalf("token signed with the rotated key refused: %v", err)
+	}
+	if n := tr.n.Load(); n != 1 {
+		t.Fatalf("want 1 refetch, got %d", n)
+	}
+	if err := validate(newKey, "ES256"); err != nil || tr.n.Load() != 1 {
+		t.Fatalf("second token: err=%v fetches=%d, want cached key", err, tr.n.Load())
+	}
+
+	// A flood of badly signed tokens for the same issuer: the refetch is
+	// spent, so none of them reaches the network.
+	for range 50 {
+		if err := validate(other, "ES256"); err == nil {
+			t.Fatal("token signed with an unrelated key accepted")
+		}
+	}
+	if n := tr.n.Load(); n != 1 {
+		t.Fatalf("bad signatures caused %d refetches within the interval, want none", n-1)
+	}
+
+	// Once the interval has passed, one more refetch is allowed.
+	s.serviceAuthRefresh.last[did] = time.Now().Add(-serviceAuthRefreshInterval)
+	for range 5 {
+		_ = validate(other, "ES256")
+	}
+	if n := tr.n.Load(); n != 2 {
+		t.Fatalf("after the interval: %d fetches, want 2", n)
+	}
+
+	// The same holds for a rotation on the same curve, where the cached key
+	// fails on the signature itself rather than on the alg.
+	const did2 = "did:web:issuer2.example.com"
+	sameCurveOld, err := atcrypto.GenerateP256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.PutDoc(did2, docFor(did2, sameCurveOld.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	tr.doc.Store(docFor(did2, newKey.PublicKey()))
+	if _, err := s.validateServiceAuth(t.Context(), signJWT(t, newKey, "ES256", hardeningClaims(did2), nil), hardeningLxm); err != nil {
+		t.Fatalf("same-curve rotation refused: %v", err)
+	}
+	if n := tr.n.Load(); n != 3 {
+		t.Fatalf("same-curve rotation: %d fetches, want 3", n)
+	}
+}
+
+func TestRefreshLimiterBounded(t *testing.T) {
+	var l refreshLimiter
+	now := time.Now()
+	for i := range serviceAuthRefreshMax {
+		if !l.take(fmt.Sprintf("did:plc:%d", i), now) {
+			t.Fatalf("take %d refused below the cap", i)
+		}
+	}
+	if l.take("did:plc:new", now) {
+		t.Fatal("take allowed past the cap")
+	}
+	if !l.take("did:plc:new", now.Add(serviceAuthRefreshInterval)) {
+		t.Fatal("take refused after entries aged out")
+	}
+	if len(l.last) != 1 {
+		t.Fatalf("expired entries not pruned: %d left", len(l.last))
 	}
 }

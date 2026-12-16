@@ -82,6 +82,9 @@ type Server struct {
 	agentLimits agentLimiter
 	// loginLimits counts password sign-in attempts per identifier and IP.
 	loginLimits loginLimiter
+	// serviceAuthRefresh bounds forced DID refetches after a failed
+	// service-auth signature.
+	serviceAuthRefresh refreshLimiter
 
 	http          *http.Client
 	httpd         *http.Server

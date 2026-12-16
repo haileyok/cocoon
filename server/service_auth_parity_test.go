@@ -30,7 +30,10 @@ import (
 // legacyValidateServiceAuth is validateServiceAuth before Step 7.
 func (s *Server) legacyValidateServiceAuth(ctx context.Context, rawToken string, nsid string) (string, error) {
 	token := strings.TrimSpace(rawToken)
-	parsedToken, err := jwt.ParseWithClaims(token, jwt.MapClaims{}, func(token *jwt.Token) (interface{}, error) {
+	// iat and nbf are left out on both sides: cocoon no longer checks them,
+	// as the reference doesn't. exp is still checked, by the shared
+	// validateServiceAuthClaims.
+	parsedToken, err := (&jwt.Parser{SkipClaimsValidation: true}).ParseWithClaims(token, jwt.MapClaims{}, func(token *jwt.Token) (interface{}, error) {
 		// The registered ES256K method now refuses non-secp256k1 keys; the
 		// legacy verifier took ES256K for either curve, so model it here.
 		if token.Method.Alg() == "ES256K" {
@@ -340,14 +343,14 @@ func TestServiceAuthMatchesIndigoIdentity(t *testing.T) {
 	}
 	t.Logf("%d accepted, %d rejected by both", accepted, rejected)
 	// Controls on the shared decisions: exactly these documents yield the
-	// signing key, and cocoon's verifier requires neither iat nor a short
-	// lifetime (atmos's serviceauth.VerifyToken would refuse "no iat",
-	// "old iat" and "long exp").
+	// signing key, and cocoon's verifier, like the reference, neither requires
+	// nor checks iat or nbf and does not require a short lifetime (atmos's
+	// serviceauth.VerifyToken would refuse "no iat", "old iat" and "long exp").
 	want := map[string]bool{}
 	for _, issKind := range []string{"did:plc:", "did:web:"} {
 		for _, key := range []string{"*crypto.K256PrivateKey", "*crypto.P256PrivateKey"} {
 			for _, d := range []string{"multikey", "relative id", "foreign prefix id", "legacy", "foreign controller first"} {
-				for _, tv := range []string{"valid", "high-S", "no iat", "old iat", "long exp"} {
+				for _, tv := range []string{"valid", "high-S", "no iat", "old iat", "future iat", "nbf future", "long exp"} {
 					want[issKind+"/"+key+"/"+d+"/"+tv] = true
 				}
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -53,10 +54,11 @@ func init() {
 // be the one for that key's curve (ES256 for P-256, ES256K for secp256k1), so
 // either curve is accepted but neither can stand in for the other.
 //
-// Everything that can be checked from the token alone is checked before the
-// issuer's DID document is resolved, so an unauthenticated caller cannot make
-// this PDS fetch arbitrary did:web or did:plc documents with a token that would
-// be refused anyway (expired, wrong aud or lxm, bad iss).
+// Everything that can be checked from the token alone (typ, alg, iss, exp, aud,
+// lxm) is checked before the issuer's DID document is resolved, so a token
+// that fails those checks never makes this PDS fetch a DID document. A token
+// that passes them but carries a bad signature is still resolved, as in the
+// reference: only the signature can tell.
 func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid string) (string, error) {
 	token := strings.TrimSpace(rawToken)
 
@@ -67,13 +69,16 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 	if err := validateServiceAuthTyp(parsedToken.Header); err != nil {
 		return "", err
 	}
+	// The signature check pins alg to the issuer key's curve; refusing every
+	// other alg here keeps "none", HS256 and the like from causing a fetch.
+	if alg, _ := parsedToken.Header["alg"].(string); alg != "ES256" && alg != "ES256K" {
+		return "", fmt.Errorf("invalid jwt alg %q", parsedToken.Header["alg"])
+	}
 	claims := parsedToken.Claims.(jwt.MapClaims)
+	// Like the reference, iat and nbf are not checked: with no leeway they
+	// would refuse tokens from an issuer whose clock runs slightly ahead.
 	if err := validateServiceAuthClaims(claims, s.config.Did, nsid); err != nil {
 		return "", err
-	}
-	// iat and nbf, as jwt.Parse would check them (exp is checked above).
-	if err := claims.Valid(); err != nil {
-		return "", fmt.Errorf("invalid token: %s", err)
 	}
 	iss := claims["iss"].(string)
 	if err := s.verifyServiceAuthSignature(ctx, iss, parsedToken, parts); err != nil {
@@ -96,30 +101,105 @@ func validateServiceAuthTyp(header map[string]any) error {
 
 // verifyServiceAuthSignature resolves iss, which validateServiceAuthClaims has
 // already checked is a DID, and verifies the token's signature with its
-// #atproto key.
+// #atproto key. As in the reference, a signature that fails against the cached
+// key is tried once more against a freshly fetched one, in case the issuer
+// rotated its key; serviceAuthRefresh bounds how often that refetch happens.
 func (s *Server) verifyServiceAuthSignature(ctx context.Context, iss string, token *jwt.Token, parts []string) error {
-	did := atmos.DID(iss)
-	didDoc, err := s.passport.FetchDoc(ctx, did.String())
-	if err != nil {
-		return fmt.Errorf("unable to resolve did %s: %s", did, err)
-	}
-	pub, err := identity.AtprotoSigningKey(did.String(), didDoc.VerificationMethods)
-	if err != nil {
-		return fmt.Errorf("signing key not found for did %s: %s", did, err)
-	}
-	keyAlg, err := space.JWTAlg(pub)
-	if err != nil {
-		return err
-	}
-	if alg, _ := token.Header["alg"].(string); alg != keyAlg {
-		return fmt.Errorf("jwt alg %q does not match the issuer's %s key", token.Header["alg"], keyAlg)
-	}
 	sig, err := jwt.DecodeSegment(parts[2])
 	if err != nil {
 		return err
 	}
-	// Lenient: service-auth JWTs may carry high-S signatures.
-	return pub.HashAndVerifyLenient([]byte(parts[0]+"."+parts[1]), sig)
+	input := []byte(parts[0] + "." + parts[1])
+	alg, _ := token.Header["alg"].(string)
+	pub, err := s.serviceAuthKey(ctx, iss, false)
+	if err != nil {
+		return err
+	}
+	err = verifyServiceAuthWithKey(pub, alg, input, sig)
+	if err == nil || !s.serviceAuthRefresh.take(iss, time.Now()) {
+		return err
+	}
+	fresh, ferr := s.serviceAuthKey(ctx, iss, true)
+	if ferr != nil {
+		return ferr
+	}
+	if fresh.Equal(pub) {
+		return err
+	}
+	return verifyServiceAuthWithKey(fresh, alg, input, sig)
+}
+
+// serviceAuthKey resolves did's #atproto key, bypassing the identity cache
+// when fresh is set.
+func (s *Server) serviceAuthKey(ctx context.Context, did string, fresh bool) (atcrypto.PublicKey, error) {
+	if fresh {
+		ctx = context.WithValue(ctx, "skip-cache", true)
+	}
+	didDoc, err := s.passport.FetchDoc(ctx, did)
+	if err != nil {
+		return nil, fmt.Errorf("unable to resolve did %s: %s", did, err)
+	}
+	pub, err := identity.AtprotoSigningKey(did, didDoc.VerificationMethods)
+	if err != nil {
+		return nil, fmt.Errorf("signing key not found for did %s: %s", did, err)
+	}
+	return pub, nil
+}
+
+// verifyServiceAuthWithKey requires alg to be the one for pub's curve, then
+// verifies sig. Lenient: service-auth JWTs may carry high-S signatures.
+func verifyServiceAuthWithKey(pub atcrypto.PublicKey, alg string, input, sig []byte) error {
+	keyAlg, err := space.JWTAlg(pub)
+	if err != nil {
+		return err
+	}
+	if alg != keyAlg {
+		return fmt.Errorf("jwt alg %q does not match the issuer's %s key", alg, keyAlg)
+	}
+	return pub.HashAndVerifyLenient(input, sig)
+}
+
+const (
+	// serviceAuthRefreshInterval is how long after a forced refetch of an
+	// issuer's DID document another one is refused for that issuer.
+	serviceAuthRefreshInterval = 30 * time.Second
+	// serviceAuthRefreshMax caps the issuers tracked at once. When full, no
+	// forced refetch happens until entries age out: the retry is a courtesy
+	// for key rotation, so refusing it fails closed.
+	serviceAuthRefreshMax = 10000
+)
+
+// refreshLimiter allows one forced DID document refetch per issuer per
+// serviceAuthRefreshInterval. The reference refetches on every failed
+// signature; without a bound, a flood of badly signed tokens naming one
+// issuer would each cost a live fetch instead of a cache hit.
+type refreshLimiter struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+// take reports whether did may be refetched now, and records it if so.
+func (l *refreshLimiter) take(did string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.last == nil {
+		l.last = map[string]time.Time{}
+	}
+	if t, ok := l.last[did]; ok && now.Sub(t) < serviceAuthRefreshInterval {
+		return false
+	}
+	if len(l.last) >= serviceAuthRefreshMax {
+		for k, t := range l.last {
+			if now.Sub(t) >= serviceAuthRefreshInterval {
+				delete(l.last, k)
+			}
+		}
+		if len(l.last) >= serviceAuthRefreshMax {
+			return false
+		}
+	}
+	l.last[did] = now
+	return true
 }
 
 // validateServiceAuthClaims enforces that a service-auth JWT has a DID issuer,
