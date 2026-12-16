@@ -116,28 +116,33 @@ func testListReposPaginates(t *testing.T, loc *time.Location) {
 	if code, resp, body := listReposPage(t, s, ""); code != 200 || len(resp.Repos) != len(want) {
 		t.Fatalf("default page: %d %s", code, body)
 	}
-	for _, q := range []string{"?limit=0", "?limit=1001", "?limit=x", "?cursor=nope", "?cursor=123::"} {
+	for _, q := range []string{"?limit=0", "?limit=1001", "?limit=x", "?cursor=nope", "?cursor=123::",
+		"?cursor=" + url.QueryEscape("x::did:plc:a"), "?cursor=" + url.QueryEscape("2025'--::did:plc:a"), "?cursor=" + url.QueryEscape("::did:plc:a")} {
 		if code, _, body := listReposPage(t, s, q); code != 400 || !strings.Contains(body, "InvalidRequest") {
 			t.Fatalf("%s: %d %s", q, code, body)
 		}
 	}
 }
 
-// TestListReposUsesIndex checks that SQLite plans the keyset page as an index
-// scan rather than a full scan and sort of repos.
+// TestListReposUsesIndex checks that SQLite plans the handler's own page
+// query, first page and later pages, as an index scan rather than a full
+// scan and sort of repos.
 func TestListReposUsesIndex(t *testing.T) {
 	s := newTestServer(t)
-	var plan []struct{ Detail string }
-	if err := s.db.Raw(t.Context(), "EXPLAIN QUERY PLAN SELECT did, created_at, rev, root, deactivated, takedown_ref FROM repos WHERE (created_at, did) > (?, ?) ORDER BY created_at ASC, did ASC LIMIT ?", nil, time.Now(), "did:plc:x", 10).Scan(&plan).Error; err != nil {
-		t.Fatal(err)
-	}
-	var details []string
-	for _, p := range plan {
-		details = append(details, p.Detail)
-	}
-	joined := strings.Join(details, "; ")
-	if !strings.Contains(joined, "idx_repos_created_at_did") || strings.Contains(joined, "TEMP B-TREE") {
-		t.Fatalf("plan: %s", joined)
+	for _, after := range []*listReposCursor{nil, {key: "2025-01-02 03:04:05+00:00", did: "did:plc:x"}} {
+		query, params := s.listReposQuery(after, 10)
+		var plan []struct{ Detail string }
+		if err := s.db.Raw(t.Context(), "EXPLAIN QUERY PLAN "+query, nil, params...).Scan(&plan).Error; err != nil {
+			t.Fatal(err)
+		}
+		var details []string
+		for _, p := range plan {
+			details = append(details, p.Detail)
+		}
+		joined := strings.Join(details, "; ")
+		if !strings.Contains(joined, "idx_repos_created_at_did") || strings.Contains(joined, "TEMP B-TREE") {
+			t.Fatalf("cursor %v: plan: %s", after, joined)
+		}
 	}
 }
 
@@ -211,28 +216,129 @@ func TestListReposMixedCreatedAtFormats(t *testing.T) {
 	}
 }
 
-// TestListReposRefusesCursorThatDoesNotAdvance checks the safety net: if a
-// page's last row does not sort after the cursor it was asked for, the
-// handler errors instead of handing back a cursor that loops.
-func TestListReposRefusesCursorThatDoesNotAdvance(t *testing.T) {
-	s := newTestServer(t)
-	cur, ok := s.unpackListReposCursor("2025-01-02 03:04:05+00:00::did:plc:b")
-	if !ok {
-		t.Fatal("cursor did not parse")
+// TestListReposNumericCreatedAt walks repos whose created_at was stored as
+// integers next to text timestamps. created_at has NUMERIC affinity, so
+// SQLite compares a numeric-looking cursor key as a number (999 < 1000),
+// not as bytes ("1000" < "999"); the walk must follow SQLite's order, and a
+// numeric cursor a client makes up is an ordinary position, not an error.
+func TestListReposNumericCreatedAt(t *testing.T) {
+	s, _ := endpointTestServer(t)
+	ctx := t.Context()
+	if err := s.db.Exec(ctx, "DELETE FROM repos", nil).Error; err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		key, did string
-		after    bool
-	}{
-		{"2025-01-02 03:04:05+00:00", "did:plc:c", true},
-		{"2025-01-02 03:04:06+00:00", "did:plc:a", true},
-		{"2025-01-02 03:04:05+00:00", "did:plc:b", false},
-		{"2025-01-02 03:04:05+00:00", "did:plc:a", false},
-		{"2025-01-02T03:04:05Z", "did:plc:z", true}, // 'T' sorts after ' '
-		{"2025-01-01 03:04:05+00:00", "did:plc:z", false},
-	} {
-		if got := s.listReposAfter(listReposRow{CreatedKey: tc.key, Did: tc.did}, cur); got != tc.after {
-			t.Fatalf("%s %s: after = %v, want %v", tc.key, tc.did, got, tc.after)
+	head := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("head")).Bytes()
+	want := map[string]bool{}
+	for i, v := range []any{int64(999), int64(1000), int64(5), "2025-01-02 03:04:05+00:00", int64(1000)} {
+		acct := s.createTestAccount(t, fmt.Sprintf("num%d.pds.test", i))
+		if err := s.db.Exec(ctx, "UPDATE repos SET created_at = ?, root = ? WHERE did = ?", nil, v, head, acct.Did).Error; err != nil {
+			t.Fatal(err)
+		}
+		want[acct.Did] = true
+	}
+	for _, limit := range []int{1, 2} {
+		seen := map[string]int{}
+		cursor := ""
+		for pages := 0; ; pages++ {
+			if pages > 10 {
+				t.Fatalf("limit %d: pagination did not terminate; seen %v", limit, seen)
+			}
+			q := fmt.Sprintf("?limit=%d", limit)
+			if cursor != "" {
+				q += "&cursor=" + url.QueryEscape(cursor)
+			}
+			code, resp, body := listReposPage(t, s, q)
+			if code != 200 {
+				t.Fatalf("limit %d page %d: %d %s", limit, pages, code, body)
+			}
+			for _, r := range resp.Repos {
+				seen[r.Did]++
+			}
+			if resp.Cursor == nil {
+				break
+			}
+			cursor = *resp.Cursor
+		}
+		if len(seen) != len(want) {
+			t.Fatalf("limit %d: listed %v, want %d repos", limit, seen, len(want))
+		}
+		for did, n := range seen {
+			if n != 1 || !want[did] {
+				t.Fatalf("limit %d: %s listed %d times", limit, did, n)
+			}
+		}
+	}
+	// A made-up numeric position is a valid cursor: the rows after it.
+	for _, c := range []string{"5::did:x", "999::did:plc:zzzz"} {
+		if code, _, body := listReposPage(t, s, "?cursor="+url.QueryEscape(c)); code != 200 {
+			t.Fatalf("cursor %s: %d %s", c, code, body)
+		}
+	}
+}
+
+// TestListReposSkipsNullCreatedAt checks that a row without created_at
+// neither stalls the walk (its empty key made a malformed cursor) nor hides
+// the rows after it.
+func TestListReposSkipsNullCreatedAt(t *testing.T) {
+	s, _ := endpointTestServer(t)
+	ctx := t.Context()
+	if err := s.db.Exec(ctx, "DELETE FROM repos", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	head := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("head")).Bytes()
+	var want []string
+	for i := range 3 {
+		acct := s.createTestAccount(t, fmt.Sprintf("null%d.pds.test", i))
+		var created any = fmt.Sprintf("2025-01-0%d 00:00:00+00:00", i+1)
+		if i == 0 {
+			created = nil
+		} else {
+			want = append(want, acct.Did)
+		}
+		if err := s.db.Exec(ctx, "UPDATE repos SET created_at = ?, root = ? WHERE did = ?", nil, created, head, acct.Did).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	cursor := ""
+	for pages := 0; ; pages++ {
+		if pages > 5 {
+			t.Fatal("pagination did not terminate")
+		}
+		q := "?limit=1"
+		if cursor != "" {
+			q += "&cursor=" + url.QueryEscape(cursor)
+		}
+		code, resp, body := listReposPage(t, s, q)
+		if code != 200 {
+			t.Fatalf("page %d: %d %s", pages, code, body)
+		}
+		for _, r := range resp.Repos {
+			got = append(got, r.Did)
+		}
+		if resp.Cursor == nil {
+			break
+		}
+		cursor = *resp.Cursor
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("listed %v, want %v", got, want)
+	}
+}
+
+// TestListReposNextCursorRefusesNoProgress checks the loop guard: a next
+// cursor identical to the incoming one is refused (the handler answers 400),
+// and any other is handed out, whatever its byte order relative to the
+// incoming one.
+func TestListReposNextCursorRefusesNoProgress(t *testing.T) {
+	s := newTestServer(t)
+	row := listReposRow{CreatedKey: "1000", Did: "did:plc:b"}
+	if _, ok := s.listReposNextCursor("1000::did:plc:b", row); ok {
+		t.Fatal("identical cursor accepted")
+	}
+	for _, incoming := range []string{"", "999::did:plc:z", "1000::did:plc:a", "2025-01-01 00:00:00+00:00::did:plc:a"} {
+		if next, ok := s.listReposNextCursor(incoming, row); !ok || next != "1000::did:plc:b" {
+			t.Fatalf("incoming %q: next %q ok %v", incoming, next, ok)
 		}
 	}
 }
