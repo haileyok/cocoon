@@ -308,13 +308,21 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 	if claims.Lxm != lxm {
 		return nil, errAuthRequired("BadJwtLexiconMethod", "bad jwt lexicon method (\"lxm\"). must match: %s", lxm)
 	}
+	// Cheap checks first, as in validateServiceAuth: an alg no issuer key can
+	// have, or an issuer that is not a lowercase DID, is refused unresolved.
+	if header.Alg != "ES256" && header.Alg != "ES256K" {
+		return nil, errAuthRequired("BadJwtSignature", "jwt signature does not match jwt issuer")
+	}
 	did, frag, _ := strings.Cut(claims.Iss, "#")
+	if validServiceAuthIssuer(did) != nil {
+		return nil, errAuthRequired("BadJwtIss", "jwt iss is not a valid did")
+	}
 	keyID := "atproto"
 	if frag == "atproto_labeler" {
 		keyID = "atproto_label"
 	}
 	input := []byte(parts[0] + "." + parts[1])
-	for _, fresh := range []bool{false, true} {
+	key := func(fresh bool) (atcrypto.PublicKey, error) {
 		doc, err := s.fetchDidDoc(ctx, did, fresh)
 		if err != nil {
 			return nil, errAuthRequired("", "could not resolve iss did")
@@ -327,10 +335,25 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 		if err != nil {
 			return nil, errAuthRequired("", "missing or bad key in did doc")
 		}
-		if alg, _ := space.JWTAlg(pub); alg != header.Alg {
-			return nil, errAuthRequired("BadJwtSignature", "jwt signature does not match jwt issuer")
+		return pub, nil
+	}
+	// As in verifyServiceAuthSignature: the cached key first, then, once and
+	// within serviceAuthRefresh's bound, a freshly fetched one if it differs.
+	// An alg that does not match the cached key also gets the retry, since the
+	// issuer may have rotated to a key on the other curve.
+	pub, err := key(false)
+	if err != nil {
+		return nil, err
+	}
+	if verifyServiceAuthWithKey(pub, header.Alg, input, sig) == nil {
+		return &claims, nil
+	}
+	if s.serviceAuthRefresh.take(did, time.Now()) {
+		fresh, err := key(true)
+		if err != nil {
+			return nil, err
 		}
-		if pub.HashAndVerifyLenient(input, sig) == nil {
+		if !fresh.Equal(pub) && verifyServiceAuthWithKey(fresh, header.Alg, input, sig) == nil {
 			return &claims, nil
 		}
 	}
