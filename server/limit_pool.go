@@ -94,7 +94,9 @@ func (p *limitPool) allow(limits []rateLimit, key string, now time.Time) bool {
 		}
 		e.counts[i]++
 	}
-	e.last = now
+	if now.After(e.last) {
+		e.last = now
+	}
 	p.order.MoveToBack(el)
 	return true
 }

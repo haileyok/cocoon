@@ -24,10 +24,10 @@ type ComAtprotoServerRequestPasswordResetRequest struct {
 // database write for one still can, so timing is not entirely uniform.
 //
 // Requests are limited per client IP, with 429. A mailbox is sent at most
-// one mail every two minutes and 15 an hour: past that a request still gets
-// 200 but sends nothing, and the code already sent stays valid, so requests
-// naming someone's address can't lock them out with 429 or hold back their
-// mail for more than an hour.
+// one mail every two minutes: within that a request still gets 200 but sends
+// nothing, and the code sent at most two minutes earlier is still valid for
+// eight more. So requests naming someone's address can neither lock them out
+// with 429 nor leave them without a usable code.
 func (s *Server) handleServerRequestPasswordReset(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleServerRequestPasswordReset")
@@ -124,7 +124,7 @@ const maxResetCodeLifetime = time.Hour
 // make the code in an earlier mail useless; an older one is replaced, so
 // repeated requests can't keep one code alive indefinitely.
 func (s *Server) issuePasswordResetCode(ctx context.Context, urepo *models.RepoActor) (string, error) {
-	now := time.Now().UTC()
+	now := s.limitNow().UTC()
 	fresh := fmt.Sprintf("%s-%s", helpers.RandomVarchar(5), helpers.RandomVarchar(5))
 	var code string
 	err := s.db.Transaction(ctx, func(tx *db.DB) error {

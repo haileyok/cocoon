@@ -18,13 +18,14 @@ var passwordResetLimits = []rateLimit{
 }
 
 // resetMailboxLimits bound the reset mail one mailbox is sent: one every two
-// minutes and 15 an hour. A mailbox over them is sent nothing more for a
-// while, but the request still succeeds, and the code in its last mail stays
-// valid. There is no daily window, so requests naming someone's address can
-// hold back their mail for at most an hour.
+// minutes. A request within the cooldown still succeeds but sends nothing.
+// There is deliberately no hourly or daily window: each mail's code is valid
+// for ten minutes, so while requests keep coming, one is sent every couple of
+// minutes and the mailbox always holds a usable code. A longer window would
+// let requests naming someone's address leave them with an expired code and
+// no new mail until it ended.
 var resetMailboxLimits = []rateLimit{
 	{2 * time.Minute, 1},
-	{time.Hour, 15},
 }
 
 // resetPasswordLimits are the reference PDS's limits on resetPassword: 50
@@ -66,7 +67,8 @@ func limitKey(ip string) string {
 	return ip
 }
 
-// limitNow is the time limits are counted at; tests replace limitClock.
+// limitNow is the time limits are counted at, and reset codes issued at, so
+// tests can move both on one clock by setting limitClock.
 func (s *Server) limitNow() time.Time {
 	if s.limitClock != nil {
 		return s.limitClock()

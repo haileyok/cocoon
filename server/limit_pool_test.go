@@ -31,6 +31,22 @@ func TestLimitPoolFullEvictsOldest(t *testing.T) {
 	if p.allow(testPoolLimits, "c", now.Add(5*time.Second)) {
 		t.Fatal("a tracked key lost its count")
 	}
+
+	// Eviction goes by when a key was last charged, not when it was added:
+	// "x" is added before "y" but charged again later, so "y" goes first.
+	q := limitPool{maxKeys: 2}
+	q.allow(testPoolLimits, "x", now)
+	q.allow(testPoolLimits, "y", now.Add(time.Second))
+	if !q.allow(testPoolLimits, "x", now.Add(2*time.Minute)) {
+		t.Fatal("x refused after its minute")
+	}
+	q.allow(testPoolLimits, "z", now.Add(2*time.Minute+time.Second))
+	if q.allow(testPoolLimits, "x", now.Add(2*time.Minute+2*time.Second)) {
+		t.Fatal("x, the key charged most recently, was evicted")
+	}
+	if !q.allow(testPoolLimits, "y", now.Add(2*time.Minute+3*time.Second)) {
+		t.Fatal("y, the key charged least recently, was not evicted")
+	}
 }
 
 // With the pool full, admitting a new key costs no more than a few map and
@@ -87,5 +103,20 @@ func TestLimitPoolDropsIdleKeys(t *testing.T) {
 	p.allow(testPoolLimits, "late", now.Add(2*time.Hour))
 	if p.len() != 1 {
 		t.Fatalf("%d keys tracked after the others went idle, want 1", p.len())
+	}
+}
+
+// A call with an earlier time than the key's last charge (callers read the
+// clock before taking the lock) doesn't move its last charge back, so the key
+// isn't dropped as idle while its window is live.
+func TestLimitPoolLastNeverMovesBack(t *testing.T) {
+	var p limitPool
+	limits := []rateLimit{{time.Hour, 100}}
+	now := time.Now()
+	p.allow(limits, "a", now.Add(10*time.Minute))
+	p.allow(limits, "a", now)
+	p.allow(limits, "b", now.Add(61*time.Minute))
+	if p.len() != 2 {
+		t.Fatalf("%d keys tracked, want 2: a was dropped while charged 51 minutes ago", p.len())
 	}
 }

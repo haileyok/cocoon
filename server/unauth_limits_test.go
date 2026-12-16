@@ -49,6 +49,21 @@ func recordResetMail(s *Server) *resetMailLog {
 	return l
 }
 
+// waitFor reports whether code is mailed to email within a few seconds.
+func (l *resetMailLog) waitFor(email, code string) bool {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		l.mu.Lock()
+		sent := l.sent[email]
+		l.mu.Unlock()
+		for _, c := range sent {
+			if c == code {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (l *resetMailLog) count(email string) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -100,12 +115,12 @@ func refreshesCode(t *testing.T, s *Server, did string, request func() int) bool
 }
 
 // Requests naming someone's address, from however many clients, can neither
-// get them a 429 nor hold back their mail for long: a request refused for its
-// IP costs the mailbox nothing; a mailbox is sent at most one mail every two
-// minutes and 15 an hour, past which a request is answered 200, sends
-// nothing, logs the mailbox hashed, and leaves the code already sent valid;
-// and the next hour it is sent mail again. Signing in avoids the mailbox
-// limit altogether. Unknown addresses are answered the same way.
+// get them a 429 nor leave them without a usable code: a request refused for
+// its IP costs the mailbox nothing; a mailbox is sent at most one mail every
+// two minutes, and a request within that cooldown is answered 200, sends
+// nothing and logs the mailbox hashed; and under sustained requests the
+// mailbox always holds a mailed code that is still valid. Signing in avoids
+// the mailbox limit altogether. Unknown addresses are answered the same way.
 func TestRequestPasswordResetCannotLockOutVictim(t *testing.T) {
 	s, victim := recoveryServer(t)
 	mail := recordResetMail(s)
@@ -148,28 +163,27 @@ func TestRequestPasswordResetCannotLockOutVictim(t *testing.T) {
 		t.Fatalf("dropped mail not logged by hashed mailbox: %s", logs.String())
 	}
 
-	// Every two minutes the attacker gets one mail sent, up to 15 in the hour.
-	for i := 1; i < resetMailboxLimits[1].limit; i++ {
-		now = now.Add(resetMailboxLimits[0].window)
-		if !refreshesCode(t, s, victim.Did, func() int { return resetRequestFrom(s, fresh(), victim.Email) }) {
-			t.Fatalf("mail %d of the hour not sent", i+1)
+	// A sustained attacker asks for the victim's address every minute, from
+	// fresh clients, for two hours: past the code's ten-minute TTL and its
+	// one-hour lifetime. A mail goes out every two minutes, so at every
+	// moment the victim's mailbox holds a code that is still valid.
+	for minute := 1; minute <= 120; minute++ {
+		now = now.Add(time.Minute)
+		if code := resetRequestFrom(s, fresh(), victim.Email); code != 200 {
+			t.Fatalf("minute %d: %d, want 200", minute, code)
+		}
+		code, expires := resetCodeOf(t, s, victim.Did)
+		if code == "" || !expires.After(now) {
+			t.Fatalf("minute %d: the victim has no usable code (%q expires %v)", minute, code, expires)
+		}
+		if !mail.waitFor(victim.Email, code) {
+			t.Fatalf("minute %d: the current code %q was never mailed", minute, code)
 		}
 	}
-	now = now.Add(resetMailboxLimits[0].window)
-	if refreshesCode(t, s, victim.Did, func() int { return resetRequestFrom(s, "198.51.100.2:4000", victim.Email) }) {
-		t.Fatal("a 16th mail was sent in the hour")
-	}
-	// The code already sent still resets the password...
-	if w := resetWithCode(s, issued); w.Code != 200 {
-		t.Fatalf("reset with the code already sent: %d %s", w.Code, w.Body.String())
-	}
-	// ...and an hour on, the victim is sent mail again.
-	now = now.Add(resetMailboxLimits[1].window)
-	if code := resetRequestFrom(s, "198.51.100.3:4000", victim.Email); code != 200 {
-		t.Fatalf("victim an hour later: %d", code)
-	}
-	if code, _ := resetCodeOf(t, s, victim.Did); code == "" {
-		t.Fatal("no code issued an hour later")
+	// The code in the latest mail resets the password.
+	latest, _ := resetCodeOf(t, s, victim.Did)
+	if w := resetWithCode(s, latest); w.Code != 200 {
+		t.Fatalf("reset with the latest mailed code: %d %s", w.Code, w.Body.String())
 	}
 
 	// Signed in, the victim is limited by account, not mailbox, and is sent
