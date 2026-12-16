@@ -443,10 +443,11 @@ func New(args *Args) (*Server, error) {
 
 	e := echo.New()
 	// Take the client IP from X-Forwarded-For only when the request came
-	// through a proxy on a loopback, link-local or private address. Without
-	// an extractor echo believes those headers from anyone, and IP-keyed
-	// limits could be dodged by sending a new one each time.
-	e.IPExtractor = echo.ExtractIPFromXFFHeader()
+	// through a proxy on a loopback, link-local or private address, or on a
+	// Unix socket. Without an extractor echo believes those headers from
+	// anyone, and IP-keyed limits could be dodged by sending a new one each
+	// time.
+	e.IPExtractor = newClientIPExtractor(args.Logger.With("component", "client-ip"))
 
 	e.Pre(middleware.RemoveTrailingSlash())
 	e.Logger = newEchoLogger(args.Logger, e.Logger)

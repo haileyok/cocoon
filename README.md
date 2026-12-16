@@ -137,6 +137,10 @@ COCOON_ADDR="unix:/run/cocoon/cocoon.sock"
 
 The socket's parent directory must exist and be writable, and the reverse proxy must have permission to connect to the socket. A stale socket left behind by an unclean shutdown is replaced on startup. A socket that is still in use and an existing regular file at the path are errors.
 
+A process connecting over the socket has no IP address, so Cocoon treats it as a trusted reverse proxy and takes each request's client address from `X-Forwarded-For`. It reads the header from the right and uses the first entry that isn't a loopback, link-local or private address, the same rule it applies to a proxy that connects over TCP from such an address. The proxy must set the header or append to it, never pass a client's header through unchanged, or clients can pick their own address. Caddy's `reverse_proxy` does this by default; with nginx, add `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. `X-Real-IP` is not used.
+
+A request that reaches the socket without `X-Forwarded-For`, or with an entry that isn't an IP address, has no client IP. All such requests share one key in every per-IP rate limit, so for them those limits (password sign-in attempts per account, OAuth requests, password resets, account deletion, key reservations) apply to the whole server rather than to each client, and an OAuth sign-in made that way shows its IP address as unknown. Cocoon logs a warning the first time it sees such a request. A health check that connects to the socket directly sends no `X-Forwarded-For`, so it triggers the warning too.
+
 > **Note**: The bundled Docker Compose files set `COCOON_ADDR` to `:8080` and proxy and health-check over TCP. To use a socket there, override `COCOON_ADDR`, share a socket directory between the Cocoon and Caddy containers, point Caddy at `unix//path/to/socket`, and change the health check.
 
 #### Handle Domains
