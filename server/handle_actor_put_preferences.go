@@ -1,7 +1,8 @@
 package server
 
 import (
-	"encoding/json"
+	"net/http"
+	"strings"
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
@@ -10,23 +11,35 @@ import (
 // This is kinda lame. Not great to implement app.bsky in the pds, but alas
 
 func (s *Server) handleActorPutPreferences(e echo.Context) error {
-	ctx := e.Request().Context()
-
 	repo := e.Get("repo").(*models.RepoActor)
 
-	var prefs map[string]any
-	if err := json.NewDecoder(e.Request().Body).Decode(&prefs); err != nil {
-		return err
-	}
-
-	b, err := json.Marshal(prefs)
+	body, err := readCheckedJSON(e.Request(), putPreferencesInput)
 	if err != nil {
-		return err
+		return writeBodyError(e, err)
+	}
+	prefs := parsePreferences(body)
+	fullAccess := hasFullAccess(e)
+	var denied []string
+	for _, p := range prefs {
+		if !p.inNamespace() {
+			return writeInvalidRequest(e, "Some preferences are not in the "+preferencesNamespace+" namespace")
+		}
+		if !p.allowed(fullAccess) {
+			denied = append(denied, p.typ)
+		}
+	}
+	if len(denied) > 0 {
+		return writeInvalidRequest(e, "Do not have authorization to set preferences: "+strings.Join(denied, ", "))
 	}
 
-	if err := s.db.Exec(ctx, "UPDATE repos SET preferences = ? WHERE did = ?", nil, b, repo.Repo.Did).Error; err != nil {
+	if err := s.replacePreferences(e.Request().Context(), repo.Repo.Did, prefs, fullAccess); err != nil {
 		return err
 	}
+	return e.NoContent(http.StatusOK)
+}
 
-	return nil
+// hasFullAccess reports whether the session is the account's own, rather than
+// an OAuth client's.
+func hasFullAccess(e echo.Context) bool {
+	return e.Get("credentialKind") == credentialLegacyAccess
 }

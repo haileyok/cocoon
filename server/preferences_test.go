@@ -1,0 +1,159 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+const testPreferencesAudience = "did:web:appview.test%23view"
+
+func storePreferences(t *testing.T, s *Server, did, raw string) {
+	t.Helper()
+	if err := s.db.Exec(context.Background(), "UPDATE repos SET preferences = ? WHERE did = ?", nil, []byte(raw), did).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func storedPreferences(t *testing.T, s *Server, did string) string {
+	t.Helper()
+	repo, err := s.getRepoActorByDid(context.Background(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(repo.Preferences)
+}
+
+func sameJSON(t *testing.T, got, want string) bool {
+	t.Helper()
+	var g, w any
+	if err := json.Unmarshal([]byte(got), &g); err != nil {
+		t.Fatalf("%v: %s", err, got)
+	}
+	if err := json.Unmarshal([]byte(want), &w); err != nil {
+		t.Fatalf("%v: %s", err, want)
+	}
+	return reflect.DeepEqual(g, w)
+}
+
+func sessionHeader(t *testing.T, s *Server, did string) map[string]string {
+	t.Helper()
+	repo, err := s.getRepoActorByDid(context.Background(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := s.createSession(context.Background(), &repo.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]string{"Authorization": "Bearer " + session.AccessToken}
+}
+
+// A putPreferences the server can't use must leave what is stored alone: it
+// used to replace all of an account's preferences with whatever came.
+func TestPutPreferencesRefusesBadInput(t *testing.T) {
+	const stored = `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","items":[]}]}`
+	s, account := endpointTestServer(t)
+	auth := sessionHeader(t, s, account.Did)
+	storePreferences(t, s, account.Did, stored)
+	for body, want := range map[string]string{
+		`{}`:                              `{"error":"InvalidRequest","message":"Missing required key \"preferences\" at $"}`,
+		`[]`:                              `{"error":"InvalidRequest","message":"Expected object value type (got []) at $"}`,
+		`{"preferences":null}`:            `{"error":"InvalidRequest","message":"Expected array value type (got null) at $.preferences"}`,
+		`{"preferences":{}}`:              `{"error":"InvalidRequest","message":"Expected array value type (got {}) at $.preferences"}`,
+		`{"preferences":[{"a":1}]}`:       `{"error":"InvalidRequest","message":"Expected an object which includes the \"$type\" property value type (got {\"a\": ...}) at $.preferences[0]"}`,
+		`{"preferences":[{"$type":"a"}]}`: `{"error":"InvalidRequest","message":"Some preferences are not in the app.bsky namespace"}`,
+		`{"preferences":[{"$type":"app.bsky.actor.defs#adultContentPref","enabled":"yes"}]}`: `{"error":"InvalidRequest","message":"Expected boolean value type (got \"yes\") at $.preferences[0].enabled"}`,
+		`{"preferences":`:      `{"error":"SyntaxError","message":"The request body is not valid JSON"}`,
+		`null`:                 `{"error":"SyntaxError","message":"The request body is not valid JSON"}`,
+		`{"preferences":[]} x`: `{"error":"SyntaxError","message":"The request body is not valid JSON"}`,
+	} {
+		w := serve(s, "POST", "/xrpc/app.bsky.actor.putPreferences", body, auth)
+		if w.Code != 400 || !sameJSON(t, w.Body.String(), want) {
+			t.Errorf("%s\ngot  %d %s\nwant 400 %s", body, w.Code, w.Body, want)
+		}
+		if got := storedPreferences(t, s, account.Did); got != stored {
+			t.Fatalf("%s changed the stored preferences to %s", body, got)
+		}
+	}
+
+	for contentType, want := range map[string]string{
+		"":           `{"error":"InvalidRequest","message":"Request encoding (Content-Type) required but not provided"}`,
+		"text/plain": `{"error":"InvalidRequest","message":"Wrong request encoding (Content-Type): text/plain"}`,
+	} {
+		r := httptest.NewRequest("POST", "/xrpc/app.bsky.actor.putPreferences", strings.NewReader(`{"preferences":[]}`))
+		r.Header.Set("Authorization", auth["Authorization"])
+		r.Header.Set("Content-Type", contentType)
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		if w.Code != 400 || !sameJSON(t, w.Body.String(), want) {
+			t.Errorf("content type %q: %d %s", contentType, w.Code, w.Body)
+		}
+	}
+	if w := serve(s, "POST", "/xrpc/app.bsky.actor.putPreferences", "", auth); w.Code != 400 {
+		t.Errorf("no body: %d %s", w.Code, w.Body)
+	}
+	if got := storedPreferences(t, s, account.Did); got != stored {
+		t.Fatalf("stored preferences are now %s", got)
+	}
+}
+
+func TestPutPreferencesReplacesOnlyItsNamespace(t *testing.T) {
+	const put = "/xrpc/app.bsky.actor.putPreferences"
+	const (
+		foreign = `{"$type":"com.example.pref","a":1}`
+		untyped = `{"a":1}`
+		details = `{"$type":"app.bsky.actor.defs#personalDetailsPref","birthDate":"2000-01-01T00:00:00.000Z"}`
+		old     = `{"$type":"app.bsky.actor.defs#oldPref"}`
+		age     = `{"$type":"app.bsky.actor.defs#declaredAgePref","isOverAge13":false}`
+		future  = `{"$type":"app.bsky.actor.defs#futurePref","a":[1.5,null]}`
+	)
+	s, account := endpointTestServer(t)
+	auth := sessionHeader(t, s, account.Did)
+
+	storePreferences(t, s, account.Did, `{"preferences":[`+foreign+`,`+old+`,`+untyped+`,`+details+`,`+age+`]}`)
+	body := `{"preferences":[` + future + `,` + age + `,{"$type":"app.bsky.actor.defs#feedViewPref","feed":"home"}]}`
+	if w := serve(s, "POST", put, body, auth); w.Code != 200 || w.Body.Len() != 0 {
+		t.Fatalf("put: %d %s", w.Code, w.Body)
+	}
+	want := `{"preferences":[` + foreign + `,` + untyped + `,` + future + `,{"$type":"app.bsky.actor.defs#feedViewPref","feed":"home","hideRepliesByUnfollowed":true}]}`
+	if got := storedPreferences(t, s, account.Did); !sameJSON(t, got, want) {
+		t.Fatalf("stored\n%s\nwant\n%s", got, want)
+	}
+
+	// An OAuth client neither sees nor touches the personal details.
+	storePreferences(t, s, account.Did, `{"preferences":[`+details+`,`+old+`]}`)
+	for _, tc := range []struct {
+		body string
+		want int
+	}{{`{"preferences":[` + details + `]}`, 400}, {`{"preferences":[` + future + `]}`, 200}} {
+		if err := s.db.Exec(context.Background(), "DELETE FROM oauth_tokens", nil).Error; err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest("POST", put, strings.NewReader(tc.body))
+		r.Header.Set("Content-Type", "application/json")
+		setProxyTestOAuth(t, s, r, account.Did, "rpc:app.bsky.actor.putPreferences?aud="+testPreferencesAudience)
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("OAuth put %s: %d %s", tc.body, w.Code, w.Body)
+		}
+	}
+	if got, want := storedPreferences(t, s, account.Did), `{"preferences":[`+details+`,`+future+`]}`; !sameJSON(t, got, want) {
+		t.Fatalf("after an OAuth put\n%s\nwant\n%s", got, want)
+	}
+
+	// What older versions stored must not get in the way of a new put.
+	for _, odd := range []string{`{}`, `{"preferences":null}`, `{"preferences":{}}`, `[]`, `null`, ``} {
+		storePreferences(t, s, account.Did, odd)
+		if w := serve(s, "POST", put, `{"preferences":[`+future+`]}`, auth); w.Code != 200 {
+			t.Fatalf("put over %q: %d %s", odd, w.Code, w.Body)
+		}
+		if got := storedPreferences(t, s, account.Did); !sameJSON(t, got, `{"preferences":[`+future+`]}`) {
+			t.Fatalf("put over %q stored %s", odd, got)
+		}
+	}
+}
