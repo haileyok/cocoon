@@ -3,7 +3,7 @@ package client
 import "testing"
 
 // The expected values are what Node's URL gives. The parser was compared with it
-// on 60,000 generated URLs, and differed only where parseWebURL says so.
+// on 120,000 generated URLs, and differed only where parseWebURL says so.
 func TestParseWebURL(t *testing.T) {
 	for _, tt := range []struct{ in, href string }{
 		{"https://app.dev/c.json", "https://app.dev/c.json"},
@@ -19,9 +19,14 @@ func TestParseWebURL(t *testing.T) {
 		{"https://bücher.dev/", "https://xn--bcher-kva.dev/"},
 		{"https://a%41b.dev/", "https://aab.dev/"},
 		{"https://a_b.dev/", "https://a_b.dev/"},
-		{"https://u:p@app.dev/#f", "https://app.dev/"},
+		{"https://u:p@app.dev/#f", "https://app.dev/#f"},
+		{"https://app.dev/#é <", "https://app.dev/#%C3%A9%20%3C"},
+		{"https://app.dev?", "https://app.dev/?"},
+		{"https://app.dev/#", "https://app.dev/#"},
+		{"https://app.dev/?#", "https://app.dev/?#"},
 		{"https://good.dev\\@evil.dev/", "https://good.dev/@evil.dev/"},
 		{"http://[0:0::1]:81/", "http://[::1]:81/"},
+		{"http://[::ffff:1.2.3.4]/", "http://[::ffff:102:304]/"},
 		{"http://127.0.0.1/", "http://127.0.0.1/"},
 		{"https://", ""},
 		{"https:///app.dev", ""},

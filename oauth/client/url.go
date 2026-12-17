@@ -1,7 +1,9 @@
 package client
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -22,7 +24,7 @@ type webURL struct {
 	path        string // normalised
 	rawPath     string // as written
 	query       string // with its "?", or empty
-	fragment    string // as written, without its "#"
+	fragment    string // with its "#", or empty
 }
 
 func (u *webURL) origin() string {
@@ -32,8 +34,8 @@ func (u *webURL) origin() string {
 	return u.scheme + "://" + u.host + ":" + u.port
 }
 
-// href is the normalised URL, without any credentials or fragment.
-func (u *webURL) href() string { return u.origin() + u.path + u.query }
+// href is the normalised URL, without any credentials.
+func (u *webURL) href() string { return u.origin() + u.path + u.query + u.fragment }
 
 func (u *webURL) isIP() bool {
 	_, err := netip.ParseAddr(strings.Trim(u.host, "[]"))
@@ -56,10 +58,12 @@ func parseWebURL(raw string) (*webURL, error) {
 	}
 	u.scheme = scheme
 
-	rest, u.fragment, _ = strings.Cut(rest, "#")
-	rest, query, _ := strings.Cut(rest, "?")
-	if query != "" {
-		u.query = "?" + percentEncode(query, "\"#<>'")
+	// A "?" or "#" with nothing after it stays in the normal form.
+	if i := strings.IndexByte(rest, '#'); i >= 0 {
+		rest, u.fragment = rest[:i], "#"+percentEncode(rest[i+1:], "\"<>`")
+	}
+	if i := strings.IndexByte(rest, '?'); i >= 0 {
+		rest, u.query = rest[:i], "?"+percentEncode(rest[i+1:], "\"#<>'")
 	}
 
 	authority := rest
@@ -102,6 +106,10 @@ func parseHost(host string) (string, error) {
 		addr, err := netip.ParseAddr(strings.TrimSuffix(host[1:], "]"))
 		if err != nil || !strings.HasSuffix(host, "]") || !addr.Is6() || addr.Zone() != "" {
 			return "", errInvalidURL
+		}
+		if addr.Is4In6() { // netip ends these in a dotted address
+			b := addr.As16()
+			return fmt.Sprintf("[::ffff:%x:%x]", binary.BigEndian.Uint16(b[12:]), binary.BigEndian.Uint16(b[14:])), nil
 		}
 		return "[" + addr.String() + "]", nil
 	}

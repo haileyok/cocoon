@@ -63,6 +63,8 @@ func TestClientIDForms(t *testing.T) {
 		"https://bücher.dev/c.json":                             "https://xn--bcher-kva.dev/c.json",
 		"https://app.dev/c.json?app=1":                          "https://app.dev/c.json?app=1",
 		"https://a_b.dev/oauth":                                 "https://a_b.dev/oauth",
+		"https://app.dev/c.json?":                               "https://app.dev/c.json?",
+		"https://app.dev/c.json#":                               "https://app.dev/c.json#",
 	} {
 		t.Run(id, func(t *testing.T) {
 			var fetched []string
@@ -83,7 +85,8 @@ func TestClientIDForms(t *testing.T) {
 			if c, err := m.GetClient(t.Context(), normal); err != nil || c.Metadata.ClientID != normal {
 				t.Errorf("normal form: %v, %v", c, err)
 			}
-			if got := strings.Join(fetched, " "); got != normal {
+			// A fragment is never sent.
+			if got := strings.Join(fetched, " "); got != strings.TrimSuffix(normal, "#") {
 				t.Errorf("fetched %s, want %s once", got, normal)
 			}
 		})
