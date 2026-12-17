@@ -107,8 +107,12 @@ func Parse(raw string) (*Scope, error) {
 	positional := ""
 	hasPositional := false
 	if i := strings.IndexByte(left, ':'); i >= 0 {
-		resource, positional = left[:i], left[i+1:]
+		resource = left[:i]
 		hasPositional = true
+		var err error
+		if positional, err = url.PathUnescape(left[i+1:]); err != nil {
+			return nil, fmt.Errorf("invalid percent encoding in scope %q: %w", raw, err)
+		}
 	}
 
 	if resource == ResourceTransition {
@@ -274,16 +278,19 @@ func parseAccount(raw, positional string, hasPositional bool, params url.Values)
 	if err != nil {
 		return nil, err
 	}
-	if attr != "email" && attr != "repo" {
+	if attr != "email" && attr != "repo" && attr != "status" {
 		return nil, fmt.Errorf("account scope %q has invalid attribute %q", raw, attr)
 	}
-	action := params.Get("action")
-	switch action {
-	case "", "read":
-		action = "read"
-	case "manage":
-	default:
-		return nil, fmt.Errorf("account scope %q has invalid action %q", raw, action)
+	// action may be repeated; manage includes read.
+	action := "read"
+	for _, a := range params["action"] {
+		switch a {
+		case "", "read":
+		case "manage":
+			action = "manage"
+		default:
+			return nil, fmt.Errorf("account scope %q has invalid action %q", raw, a)
+		}
 	}
 	return &Scope{Raw: raw, Resource: ResourceAccount, Attr: attr, Action: action}, nil
 }
@@ -300,15 +307,25 @@ func parseIdentity(raw, positional string, hasPositional bool, params url.Values
 }
 
 func parseInclude(raw, positional string, hasPositional bool, params url.Values) (*Scope, error) {
-	if !hasPositional || positional == "" {
+	nsid := positional
+	if named, ok := params["nsid"]; ok {
+		if hasPositional || len(named) != 1 {
+			return nil, fmt.Errorf("include scope %q must specify a single nsid", raw)
+		}
+		nsid = named[0]
+	}
+	if nsid == "" {
 		return nil, fmt.Errorf("include scope %q requires an nsid", raw)
 	}
-	if _, err := atmos.ParseNSID(positional); err != nil {
-		return nil, fmt.Errorf("include scope %q has invalid nsid %q: %w", raw, positional, err)
+	if _, err := atmos.ParseNSID(nsid); err != nil {
+		return nil, fmt.Errorf("include scope %q has invalid nsid %q: %w", raw, nsid, err)
 	}
-	// As in the reference, aud is the only parameter, given at most once,
-	// and names a service: a DID with a fragment.
+	// As in the reference, aud is the only other parameter, given at most
+	// once, and names a service: a DID with a fragment.
 	for k, v := range params {
+		if k == "nsid" {
+			continue
+		}
 		if k != "aud" {
 			return nil, fmt.Errorf("include scope %q has unknown parameter %q", raw, k)
 		}
@@ -320,7 +337,7 @@ func parseInclude(raw, positional string, hasPositional bool, params url.Values)
 	if _, ok := params["aud"]; ok && !isAtprotoDidRefAbsolute(aud) {
 		return nil, fmt.Errorf("include scope %q has invalid aud %q", raw, aud)
 	}
-	return &Scope{Raw: raw, Resource: ResourceInclude, Nsid: positional, Aud: aud}, nil
+	return &Scope{Raw: raw, Resource: ResourceInclude, Nsid: nsid, Aud: aud}, nil
 }
 
 // AllowsRepoWrite reports whether this scope grants the given repo write action

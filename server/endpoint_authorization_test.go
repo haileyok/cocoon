@@ -48,6 +48,7 @@ func TestEndpointAuthorizationDenied(t *testing.T) {
 		{"POST", "com.atproto.server.requestAccountDelete", "account:repo?action=manage"},
 		{"POST", "com.atproto.server.activateAccount", "transition:generic"},
 		{"POST", "com.atproto.server.deactivateAccount", "account:repo?action=manage"},
+		{"POST", "com.atproto.server.deactivateAccount", "transition:generic account:status"},
 		{"GET", "app.bsky.actor.getPreferences", "atproto"},
 		{"POST", "app.bsky.actor.putPreferences", "rpc:app.bsky.actor.getPreferences?aud=did:web:appview.test%23view"},
 	} {
@@ -91,6 +92,7 @@ func TestEndpointAuthorizationAllowed(t *testing.T) {
 		{"POST", "com.atproto.repo.uploadBlob", "blob:image/*"},
 		{"POST", "com.atproto.server.confirmEmail", "account:email?action=manage"},
 		{"POST", "com.atproto.server.requestEmailConfirmation", "account:email?action=manage"},
+		{"POST", "com.atproto.server.deactivateAccount", "account:status?action=manage"},
 		{"GET", "app.bsky.actor.getPreferences", "rpc:app.bsky.actor.getPreferences?aud=did:web:appview.test%23view"},
 		{"POST", "app.bsky.actor.putPreferences", "transition:generic"},
 		{"GET", "com.atproto.identity.getRecommendedDidCredentials", "atproto"},

@@ -63,6 +63,23 @@ func TestParseValid(t *testing.T) {
 			&Scope{Raw: "account:email?action=manage", Resource: ResourceAccount, Attr: "email", Action: "manage"},
 		},
 		{
+			"account:status?action=manage",
+			&Scope{Raw: "account:status?action=manage", Resource: ResourceAccount, Attr: "status", Action: "manage"},
+		},
+		{
+			"account:email?action=read&action=manage",
+			&Scope{Raw: "account:email?action=read&action=manage", Resource: ResourceAccount, Attr: "email", Action: "manage"},
+		},
+		// Either part of a scope may be percent-encoded.
+		{
+			"repo:app.bsky.feed%2Epost",
+			&Scope{Raw: "repo:app.bsky.feed%2Epost", Resource: ResourceRepo, Collections: []string{"app.bsky.feed.post"}, Actions: []string{"create", "update", "delete"}},
+		},
+		{
+			"include?nsid=site.standard.authFull",
+			&Scope{Raw: "include?nsid=site.standard.authFull", Resource: ResourceInclude, Nsid: "site.standard.authFull"},
+		},
+		{
 			"identity:*",
 			&Scope{Raw: "identity:*", Resource: ResourceIdentity, Attr: "*"},
 		},
@@ -119,6 +136,9 @@ func TestParseInvalid(t *testing.T) {
 		"include:not_a_valid_nsid",
 		"include:",
 		"account:bogus",
+		"account:email?action=read&action=bogus",
+		"repo:%zz",
+		"include:site.standard.authFull?nsid=site.standard.authFull",
 		"identity:bogus",
 		"account",
 		"account?action=read",
