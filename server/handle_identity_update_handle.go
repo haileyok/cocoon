@@ -188,7 +188,7 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 		return xrpc.Write(e, err)
 	}
 	if err := s.updateHandle(e.Request().Context(), e.Get("repo").(*models.RepoActor), req.Handle); err != nil {
-		return xrpc.Write(e, err)
+		return xrpc.Write(e, plcError(err))
 	}
 	return e.NoContent(http.StatusOK)
 }

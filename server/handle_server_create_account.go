@@ -74,7 +74,7 @@ func errDidHasAccount() error {
 func (s *Server) handleCreateAccount(e echo.Context) error {
 	res, err := s.createAccount(e)
 	if err != nil {
-		return xrpc.Write(e, err)
+		return xrpc.Write(e, plcError(err))
 	}
 	return e.JSON(http.StatusOK, res)
 }

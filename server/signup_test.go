@@ -35,6 +35,8 @@ import (
 type signupPLC struct {
 	mu   sync.Mutex
 	logs map[string][]map[string]any
+	// data answers for the state of DIDs that have no log here.
+	data map[string]identity.DidData
 	// down refuses every request.
 	down bool
 	// onPost decides the fate of an operation. store, called at most once,
@@ -102,6 +104,9 @@ func (p *signupPLC) RoundTrip(r *http.Request) (*http.Response, error) {
 		if len(log) > 0 && rest == "" {
 			last := log[len(log)-1]
 			return respond(200, map[string]any{"@context": []string{"https://www.w3.org/ns/did/v1"}, "id": did, "alsoKnownAs": last["alsoKnownAs"]})
+		}
+		if data, ok := p.data[did]; ok && rest == "data" {
+			return respond(200, data)
 		}
 		if len(log) == 0 || rest != "log/audit" {
 			return respond(404, map[string]string{"message": "DID not registered: " + did})
@@ -674,16 +679,17 @@ func TestSignupPLCOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		onPost func(*signupWorld) func(func()) *plcAnswer
-		ok     bool
+		// failure is what createAccount answers, "" if it succeeds.
+		failure string
 	}{
-		{"accepted", func(*signupWorld) func(func()) *plcAnswer { return nil }, true},
-		{"refused", status(400, false), false},
-		{"server error", status(500, false), false},
-		{"server error, but accepted", status(502, true), true},
-		{"no answer", lost(false, false), false},
-		{"no answer, but accepted", lost(true, false), true},
-		{"no answer, then down", lost(false, true), false},
-		{"no answer, but accepted, then down", lost(true, true), false},
+		{"accepted", func(*signupWorld) func(func()) *plcAnswer { return nil }, ""},
+		{"refused", status(400, false), "400 injected"},
+		{"server error", status(500, false), "502 injected"},
+		{"server error, but accepted", status(502, true), ""},
+		{"no answer", lost(false, false), "500 Internal Server Error"},
+		{"no answer, but accepted", lost(true, false), ""},
+		{"no answer, then down", lost(false, true), "500 Internal Server Error"},
+		{"no answer, but accepted, then down", lost(true, true), "500 Internal Server Error"},
 	} {
 		for _, kind := range []string{"new", "agent"} {
 			t.Run(tc.name+"/"+kind, func(t *testing.T) {
@@ -692,16 +698,14 @@ func TestSignupPLCOutcomes(t *testing.T) {
 				defer w.stopRelay()
 				w.plc.onPost = tc.onPost(w)
 				_, failure := w.signUp(context.Background(), nil)
-				if (failure == "") != tc.ok {
-					t.Errorf("answered %q, want success: %t", failure, tc.ok)
-				}
-				if kind == "new" && failure != "" && !strings.HasPrefix(failure, "500 ") {
-					t.Errorf("answered %q, want a 500", failure)
+				ok := tc.failure == ""
+				if (failure == "") != ok || kind == "new" && failure != tc.failure {
+					t.Errorf("answered %q, want %q", failure, tc.failure)
 				}
 				w.plc.onPost, w.plc.down = nil, false
 				existing := w.check()
-				if (existing != "") != tc.ok {
-					t.Errorf("account %q, want one: %t", existing, tc.ok)
+				if (existing != "") != ok {
+					t.Errorf("account %q, want one: %t", existing, ok)
 				}
 				w.again(existing)
 				if n := len(w.plc.logs); n != 1 {

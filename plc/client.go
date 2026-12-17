@@ -66,7 +66,7 @@ func (c *Client) GetData(ctx context.Context, did string) (*identity.DidData, er
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetching PLC data: status %d", resp.StatusCode)
+		return nil, newStatusError("fetching PLC data", resp)
 	}
 	var data identity.DidData
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
@@ -206,19 +206,17 @@ func (c *Client) send(ctx context.Context, did string, op any) error {
 	}
 	defer resp.Body.Close()
 
-	b, err = io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("error sending operation. status code: %d, response: %s", resp.StatusCode, string(b))
-	}
-
 	// Match the reference did-plc client, which throws PlcClientError for any
 	// non-2xx response. Without this, a PLC-side rejection (bad signature,
 	// wrong prev, tombstoned DID, ...) is reported as success and callers
 	// mutate local state while PLC state is unchanged.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &StatusError{StatusCode: resp.StatusCode, msg: fmt.Sprintf("error sending operation: status code %d, response: %s", resp.StatusCode, string(b))}
+		return newStatusError("sending a PLC operation", resp)
 	}
 
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody)); err != nil {
+		return fmt.Errorf("reading the answer to a PLC operation: %w", err)
+	}
 	return nil
 }
 
@@ -242,8 +240,7 @@ func (c *Client) GetLastOp(ctx context.Context, did string) (*identity.DidLogEnt
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		io.Copy(io.Discard, resp.Body)
-		return nil, "", &StatusError{StatusCode: resp.StatusCode, msg: "could not find identity in plc registry"}
+		return nil, "", newStatusError("fetching the PLC log", resp)
 	}
 
 	var log identity.DidAuditLog
@@ -305,10 +302,28 @@ func normalizeDidLogEntry(op identity.DidLogEntry) identity.DidLogEntry {
 // StatusError is a PLC response with an unexpected status code.
 type StatusError struct {
 	StatusCode int
-	msg        string
+	// Message is what the directory says is wrong, if it does.
+	Message string
+	msg     string
 }
 
 func (e *StatusError) Error() string { return e.msg }
+
+const maxErrorBody = 64 << 10
+
+// newStatusError reads what resp says is wrong.
+func newStatusError(doing string, resp *http.Response) *StatusError {
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	var body struct {
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(b, &body) // no message then
+	return &StatusError{
+		StatusCode: resp.StatusCode,
+		Message:    body.Message,
+		msg:        fmt.Sprintf("%s: status %d, response: %s", doing, resp.StatusCode, b),
+	}
+}
 
 func DidFromOp(op *Operation) (string, error) {
 	b, err := op.MarshalCBOR()

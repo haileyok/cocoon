@@ -372,7 +372,7 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 		t.Fatal("timed out waiting for retry RepoIdentity event")
 	}
 
-	// PLC rejection on SendOperation returns 500 without touching DB, cache, or firehose.
+	// PLC rejection on SendOperation is passed on without touching DB, cache, or firehose.
 	rejectedHandle := "alice4." + testHostname
 	p.status = http.StatusBadRequest
 	p.ops = nil
@@ -388,8 +388,8 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	if err := s.handleIdentityUpdateHandle(e); err != nil {
 		t.Fatal(err)
 	}
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("PLC rejection got %d %s, want 500", rec.Code, rec.Body.String())
+	if want := `{"error":"InvalidRequest","message":"Unable to perform PLC operation"}`; rec.Code != http.StatusBadRequest || rec.Body.String() != want {
+		t.Fatalf("PLC rejection got %d %s, want 400 %s", rec.Code, rec.Body.String(), want)
 	}
 	if actor, err := s.getActorByHandle(context.Background(), retryHandle); err != nil || actor.Did != alice.Did {
 		t.Fatalf("DB handle changed on PLC rejection: %v %v", actor, err)
