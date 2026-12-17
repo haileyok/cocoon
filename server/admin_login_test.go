@@ -119,8 +119,9 @@ func (w *adminWorld) block(ip string) {
 
 func (w *adminWorld) wantBlocked(what string, res *httptest.ResponseRecorder) {
 	w.t.Helper()
-	if res.Code != 429 || !strings.Contains(res.Body.String(), `"RateLimitExceeded"`) || res.Header().Get("Retry-After") == "" {
-		w.t.Errorf("%s: %d %s, Retry-After %q; want 429 RateLimitExceeded", what, res.Code, res.Body, res.Header().Get("Retry-After"))
+	h := res.Header()
+	if res.Code != 429 || !strings.Contains(res.Body.String(), `"RateLimitExceeded"`) || h.Get("Retry-After") == "" || h.Get("Cache-Control") != "no-store" {
+		w.t.Errorf("%s: %d %s, Retry-After %q, Cache-Control %q; want 429 RateLimitExceeded, not to be stored", what, res.Code, res.Body, h.Get("Retry-After"), h.Get("Cache-Control"))
 	}
 }
 
@@ -336,7 +337,6 @@ func (w *adminWorld) takesAdmin(r adminRoute) bool {
 // password without the limit.
 func TestAdminGuessLimitOnEveryRoute(t *testing.T) {
 	w := newAdminWorld(t)
-	takesAny, refuses := map[string]bool{}, map[string]string{}
 	walk := func(t *testing.T) map[string]bool {
 		takes := map[string]bool{}
 		for _, r := range w.routes() {
@@ -348,17 +348,22 @@ func TestAdminGuessLimitOnEveryRoute(t *testing.T) {
 			}
 			if !w.takesAdmin(r) {
 				if res.Code == 429 {
-					refuses[r.nsid] = r.target
+					t.Errorf("%s doesn't take the admin password, but refuses the address: %s", r.target, res.Body)
 				}
 				continue
 			}
-			takes[r.nsid], takesAny[r.nsid] = true, true
+			takes[r.nsid] = true
 			w.wantBlocked(r.nsid+" over the limit", res)
 
 			// A wrong password here counts for all of them.
 			ip := w.freshHost()
 			w.guess(ip, adminGuessLimits[0].limit-1)
-			w.send(r.method, r.target, r.body, ip, "admin", "wrong")
+			wrong := w.send(r.method, r.target, r.body, ip, "admin", "wrong")
+			// As on the reference: no shared cache may keep it, and no cache
+			// is told how long it lasts.
+			if h := wrong.Header(); wrong.Code == 401 && (h.Get("Cache-Control") != "private" || h.Get("Expires") != "") {
+				t.Errorf("a wrong password at %s: Cache-Control %q, Expires %q", r.nsid, h.Get("Cache-Control"), h.Get("Expires"))
+			}
 			w.wantBlocked("a guess at "+r.nsid, w.login(ip, testAdminPassword))
 		}
 		t.Logf("%d routes take the admin password: %v", len(takes), slices.Sorted(maps.Keys(takes)))
@@ -392,11 +397,6 @@ func TestAdminGuessLimitOnEveryRoute(t *testing.T) {
 		}
 		check(t, walk(t), always)
 	})
-	for nsid, target := range refuses {
-		if !takesAny[nsid] {
-			t.Errorf("%s never takes the admin password, but refuses the address", target)
-		}
-	}
 }
 
 // adminLogin is the only code that may read a name and password from a request
