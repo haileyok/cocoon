@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -9,6 +10,8 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
+	"github.com/jcalabro/atmos/mst"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -35,24 +38,29 @@ func (s *Server) handleSyncGetRecord(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	urepo, err := s.getRepoActorByDid(ctx, did)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+	// The head and its blocks are read in separate queries. A write that
+	// commits in between deletes the old head's commit and the nodes and
+	// records it replaced, and the proof hits a missing block. (A proof that
+	// reads completely is a proof at one head: every block is reached by hash
+	// from it.) On a missing block, read again holding the repo's write lock.
+	// Every writer that deletes blocks holds it, so the second read can't
+	// race one. Reads that don't race a write never take the lock.
+	root, blocks, err := s.recordProofAtHead(ctx, did, collection+"/"+rkey)
+	if errors.Is(err, mst.ErrBlockNotFound) {
+		root, blocks, err = func() (cbor.CID, []carutil.Block, error) {
+			unlock := s.lockRepoWrite(did)
+			defer unlock()
+			return s.recordProofAtHead(ctx, did, collection+"/"+rkey)
+		}()
+	}
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
 		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
-	}
-	if err != nil {
-		logger.Error("error getting repo", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	root, err := repoRootCID(urepo.Root)
-	if err != nil {
+	case errors.Is(err, errNoRepoRoot):
 		// No commit yet: the reference answers InvalidRequest "Could not
 		// find repo" for an account without a repo root.
 		return helpers.InputError(e, nil)
-	}
-
-	blocks, _, err := repocore.RecordProof(s.getBlockstore(ctx, urepo.Repo.Did), root, collection+"/"+rkey)
-	if err != nil {
+	case err != nil:
 		logger.Error("error building record proof", "error", err)
 		return helpers.ServerError(e, nil)
 	}
@@ -78,4 +86,25 @@ func (s *Server) handleSyncGetRecord(e echo.Context) error {
 	}
 
 	return e.Stream(200, "application/vnd.ipld.car", bytes.NewReader(buf.Bytes()))
+}
+
+// errNoRepoRoot is an account that has no commit yet.
+var errNoRepoRoot = errors.New("repo has no root")
+
+// recordProofAtHead reads did's head and the blocks proving key's presence
+// or absence under it. An unknown DID is gorm.ErrRecordNotFound.
+func (s *Server) recordProofAtHead(ctx context.Context, did, key string) (cbor.CID, []carutil.Block, error) {
+	urepo, err := s.getRepoActorByDid(ctx, did)
+	if err != nil {
+		return cbor.CID{}, nil, err
+	}
+	root, err := repoRootCID(urepo.Root)
+	if err != nil {
+		return cbor.CID{}, nil, errNoRepoRoot
+	}
+	blocks, _, err := repocore.RecordProof(s.getBlockstore(ctx, did), root, key)
+	if err != nil {
+		return cbor.CID{}, nil, err
+	}
+	return root, blocks, nil
 }
