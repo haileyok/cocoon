@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/plc"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
@@ -215,4 +217,79 @@ func TestActivateAccountIsWhole(t *testing.T) {
 		}
 		return hit
 	})
+}
+
+// plcOperation is a valid next operation for an account: it adds a rotation key.
+func (w *signupWorld) plcOperation(did string) json.RawMessage {
+	w.t.Helper()
+	acct := mustRepoActor(w.t, w.s, did)
+	last, prev, err := w.s.plcClient.GetLastOp(context.Background(), did)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	op := plc.Operation{
+		Type: "plc_operation", VerificationMethods: last.VerificationMethods, RotationKeys: append([]string{sampleUserKey}, last.RotationKeys...),
+		AlsoKnownAs: last.AlsoKnownAs, Services: last.Services, Prev: &prev,
+	}
+	key, err := atcrypto.ParsePrivateK256(acct.SigningKey)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if err := w.s.plcClient.SignOp(key, &op); err != nil {
+		w.t.Fatal(err)
+	}
+	b, err := json.Marshal(op)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return b
+}
+
+// TestSubmitPlcOperationIsAnnounced: once PLC has an operation, the #identity
+// event is stored, or the client is told of a failure and trying again stores
+// it. The event's failure used to be ignored, and an operation whose answer
+// was lost was never announced.
+func TestSubmitPlcOperationIsAnnounced(t *testing.T) {
+	setUp := func(t *testing.T, mdb *modelDB) (w *signupWorld, submit func(context.Context) (int, string), announced func() bool) {
+		w, did, token := signedUp(t, mdb)
+		t.Cleanup(w.stopRelay)
+		op := w.plcOperation(did)
+		before := len(eventTypesFor(t, w.s, did))
+		submit = func(ctx context.Context) (int, string) {
+			code, res := w.post(ctx, "com.atproto.identity.submitPlcOperation", token, map[string]any{"operation": op})
+			return code, fmt.Sprint(res["error"], ": ", res["message"])
+		}
+		return w, submit, func() bool { return len(eventTypesFor(t, w.s, did)) > before }
+	}
+	eachFault(t, func(t *testing.T, mdb *modelDB, at int, mode faultMode) string {
+		w, submit, announced := setUp(t, mdb)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w.mdb.faults.arm(at, mode, cancel)
+		code, failure := submit(ctx)
+		_, hit := w.mdb.faults.disarm()
+		if code == 200 && !announced() {
+			t.Error("reported success without announcing it")
+		}
+		if code != 200 {
+			code, failure = submit(context.Background())
+			if code != 200 && failure != "InvalidRequest: Operations not correctly ordered" {
+				t.Errorf("trying again: %d %s", code, failure)
+			}
+			if !announced() {
+				t.Error("trying again didn't announce it")
+			}
+		}
+		return hit
+	})
+
+	w, submit, announced := setUp(t, signupDBs(t, "sqlite")())
+	w.plc.onPost = func(store func()) *plcAnswer { store(); return &plcAnswer{lost: true} }
+	if code, failure := submit(t.Context()); code != 200 || !announced() {
+		t.Errorf("an operation whose answer was lost: %d %s, announced: %v", code, failure, announced())
+	}
+	w.plc.onPost = nil
+	if code, failure := submit(t.Context()); code != 400 || failure != "InvalidRequest: Operations not correctly ordered" {
+		t.Errorf("the same operation again: %d %s", code, failure)
+	}
 }
