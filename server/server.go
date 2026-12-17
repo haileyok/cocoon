@@ -1455,10 +1455,20 @@ func configureSQLitePool(db *sql.DB) {
 // can't keep up.
 const sqliteWalAutocheckpoint = 10000
 
-// checkpointRoutine checkpoints SQLite's WAL outside of commits.
+// checkpointRoutine checkpoints SQLite's WAL outside of commits. It leaves that
+// to them with synchronous=FULL: then each commit syncs the WAL, and on a disk
+// that does one thing at a time it would wait for the sync of a checkpoint. A
+// few long waits would become many shorter ones.
 func (s *Server) checkpointRoutine(ctx context.Context) {
 	pool, ok := s.db.Client().ConnPool.(*db.SQLitePool)
 	if !ok {
+		return
+	}
+	var sync int // 2 is FULL; every connection has the same
+	if err := pool.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&sync); err != nil || sync >= 2 {
+		if err != nil && ctx.Err() == nil {
+			s.logger.Error("reading SQLite's synchronous setting; only commits will checkpoint", "error", err)
+		}
 		return
 	}
 	for {

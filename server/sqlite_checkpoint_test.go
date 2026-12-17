@@ -15,12 +15,17 @@ import (
 // A server checkpoints its WAL long before a commit has to, and stops doing
 // that before Serve returns.
 func TestServeCheckpointsBetweenCommits(t *testing.T) {
+	t.Run("synchronous=NORMAL", func(t *testing.T) { testServeCheckpoints(t, false) })
+	t.Run("synchronous=FULL", func(t *testing.T) { testServeCheckpoints(t, true) })
+}
+
+func testServeCheckpoints(t *testing.T, syncFull bool) {
 	s := newTestServer(t)
 	var path string
 	if err := s.db.Client().Raw("SELECT file FROM pragma_database_list WHERE name = 'main'").Row().Scan(&path); err != nil {
 		t.Fatal(err)
 	}
-	conn, err := gorm.Open(SQLiteDialector(path, false), &gorm.Config{})
+	conn, err := gorm.Open(SQLiteDialector(path, syncFull), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,6 +52,13 @@ func TestServeCheckpointsBetweenCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	pages, copied := wal()
+	if syncFull { // commits do it, at their limit
+		time.Sleep(500 * time.Millisecond)
+		if pages, copied = wal(); copied != 0 {
+			t.Errorf("%d of %d pages were copied", copied, pages)
+		}
+		copied = pages
+	}
 	for deadline := time.Now().Add(20 * time.Second); copied < pages; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("%d of %d pages of the WAL are in the database file", copied, pages)
