@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/haileyok/cocoon/models"
@@ -207,4 +208,34 @@ func TestSpaceRetriesDontWaitForEachOther(t *testing.T) {
 	if a, b := notifRetryRows(t, n), notifSyncerRetries(t, n.pds1); len(a) != 0 || len(b) != 0 {
 		t.Fatalf("%d notifications and %d notices waited for another host", len(a), len(b))
 	}
+}
+
+// An update reaches every syncer of a space, however many of the others never
+// answer.
+func TestSpaceUpdateReachesSyncersAfterManyDeadOnes(t *testing.T) {
+	pds := newSpaceNet(t).newPDS()
+	s, sp := pds.s, createSpace(t, pds.createActor("alice"), spaceOpts{})
+	// Every slot is taken three times over, for ten seconds each.
+	const dead = 3 * syncerNotifyConcurrency
+	for i := range dead {
+		notifPutRegistration(t, pds, sp, fmt.Sprintf("https://dead-%03d.example", i), "token", time.Now().Add(time.Hour))
+	}
+	notifPutRegistration(t, pds, sp, "https://live.example", "token", time.Now().Add(time.Hour))
+	synctest.Test(t, func(t *testing.T) {
+		var live, failed atomic.Int32
+		s.spaceHTTP = &http.Client{Transport: backupTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "live.example" && r.Context().Err() == nil {
+				live.Add(1)
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+			}
+			<-r.Context().Done()
+			failed.Add(1)
+			return nil, r.Context().Err()
+		})}
+		s.forwardSpaceUpdate(notifMustParseRef(t, sp), map[string]any{"$type": typeRepoRemoved, "repo": "did:plc:gone"}, nextTID(""))
+		s.spaceJobs.wg.Wait()
+		if failed.Load() != dead || live.Load() != 1 {
+			t.Errorf("%d dead endpoints tried, want %d; the live one was sent %d updates, want 1", failed.Load(), dead, live.Load())
+		}
+	})
 }

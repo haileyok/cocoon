@@ -344,13 +344,13 @@ func (s *Server) reserveSpaceJob() *spaceJob {
 	return &spaceJob{jobs: j}
 }
 
-// run starts the reserved work in the background.
+// run starts the reserved work in the background. Its context has no deadline:
+// each request the work makes has its own, and how many it makes depends on how
+// many syncers a space has. Shutdown cancels it.
 func (r *spaceJob) run(fn func(ctx context.Context)) {
 	go func() {
 		defer r.release()
-		ctx, cancel := context.WithTimeout(r.jobs.parent, 30*time.Second)
-		defer cancel()
-		fn(ctx)
+		fn(r.jobs.parent)
 	}()
 }
 

@@ -378,9 +378,9 @@ func (s *Server) notifySyncers(ctx context.Context, ref space.Ref, regs []models
 }
 
 func (s *Server) queueSyncerNotice(ctx context.Context, uri, endpoint, token string, notice syncerNotice) {
-	// Persisting a retry must not fail because the fan-out's own deadline
-	// passed while it waited on slow endpoints, but it gets a deadline of its
-	// own so a stalled database can't hold the job (and shutdown) forever.
+	// Persisting a retry must not fail because shutdown cut the delivery
+	// short, but it gets a deadline of its own so a stalled database can't
+	// hold the job (and shutdown) forever.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	b, _ := json.Marshal(notice.update())
