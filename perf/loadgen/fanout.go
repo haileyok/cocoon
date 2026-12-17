@@ -26,6 +26,7 @@ type fanout struct {
 	events    atomic.Int64
 	bytes     atomic.Int64
 	reads     atomic.Int64
+	fragments atomic.Int64 // before the last of a message
 	measuring atomic.Bool
 	mu        sync.Mutex
 	lag       []time.Duration
@@ -77,6 +78,7 @@ func (f *fanout) resetWindow() {
 	f.events.Store(0)
 	f.bytes.Store(0)
 	f.reads.Store(0)
+	f.fragments.Store(0)
 	f.lag = nil
 	f.measuring.Store(true)
 }
@@ -120,7 +122,8 @@ func (f *fanout) consume(ctx context.Context, pds string, stalled bool, ready *s
 		if err != nil {
 			return err
 		}
-		opcode, size, n := head[0]&15, int(head[1]&127), 2
+		head0, size, n := head[0], int(head[1]&127), 2
+		opcode := head0 & 15
 		switch size {
 		case 126:
 			n = 4
@@ -151,10 +154,14 @@ func (f *fanout) consume(ctx context.Context, pds string, stalled bool, ready *s
 				return err
 			}
 		default:
-			mine++
-			f.events.Add(1)
 			f.bytes.Add(int64(size))
-			if mine%lagEvery == 0 && size <= r.Size() {
+			if head0&0x80 != 0 { // the last fragment of a message
+				mine++
+				f.events.Add(1)
+			} else {
+				f.fragments.Add(1)
+			}
+			if opcode != 0 && mine%lagEvery == 0 && size <= r.Size() {
 				frame, err := r.Peek(size)
 				if err != nil {
 					return err
@@ -199,6 +206,7 @@ func (f *fanout) report(sum *summary, cfg config) {
 	sum.Extra["fanout.deliveriesPerSec"] = n / el
 	sum.Extra["fanout.MBPerSec"] = float64(f.bytes.Load()) / el / 1e6
 	sum.Extra["fanout.eventsPerRead"] = n / float64(max(f.reads.Load(), 1))
+	sum.Extra["fanout.fragmentsPerEvent"] = 1 + float64(f.fragments.Load())/max(n, 1)
 	if cores, ok := sum.Server["cpuCores"]; ok && n > 0 {
 		sum.Extra["fanout.cpuUsPerDelivery"] = cores * el * 1e6 / n
 	}
