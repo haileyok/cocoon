@@ -28,7 +28,7 @@ import (
 var (
 	zone    = os.Getenv("CONF_ZONE")
 	control = os.Getenv("CONF_CONTROL")
-	run     = fmt.Sprintf("%x", time.Now().UnixNano()&0xffffffffff)
+	run     = fmt.Sprintf("%010x", time.Now().UnixNano()&0xffffffffff) // normalize.go expects 10 digits
 )
 
 func main() {
