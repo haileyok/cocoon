@@ -877,7 +877,7 @@ func TestRetirePendingSignups(t *testing.T) {
 		t.Error(err)
 	}
 	kept("too early")
-	unlock, _ := w.s.signupLocks.tryLock(signupHandle)
+	unlock, _ := w.s.handleLocks.tryLock(signupHandle)
 	if err := w.s.retirePendingSignups(ctx, later); err != nil {
 		t.Error(err)
 	}
@@ -950,7 +950,7 @@ func TestSignupConcurrent(t *testing.T) {
 			if n := len(w.plc.logs); n != 1 {
 				t.Errorf("%d DIDs were made", n)
 			}
-			if n := len(w.s.signupLocks.held); n != 0 {
+			if n := len(w.s.handleLocks.held); n != 0 {
 				t.Errorf("%d handle locks are left", n)
 			}
 		})

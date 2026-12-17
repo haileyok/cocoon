@@ -1,0 +1,131 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/models"
+)
+
+// signedUp returns a world with one account in it, and its access token.
+func signedUp(t *testing.T, mdb *modelDB) (w *signupWorld, did, token string) {
+	t.Helper()
+	w = newSignupWorld(t, mdb, "new")
+	did, failure := w.signUp(t.Context(), nil)
+	if failure != "" {
+		t.Fatal(failure)
+	}
+	code, res := w.post(t.Context(), "com.atproto.server.createSession", "", map[string]string{"identifier": did, "password": signupPassword})
+	if code != 200 {
+		t.Fatalf("signing in: %d %v", code, res)
+	}
+	return w, did, res["accessJwt"].(string)
+}
+
+// eachFault runs a test for every database statement of what it does, on both
+// databases. run prepares, calls arm, does it, calls disarm, and checks. It
+// returns the statement that failed.
+func eachFault(t *testing.T, run func(t *testing.T, mdb *modelDB, at int, mode faultMode) (hit string)) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		modes := []faultMode{faultError, faultCancel, faultCancelAfter}
+		if backend == "postgres" {
+			modes = append(modes, faultLostAck)
+		}
+		for _, mode := range modes {
+			t.Run(mode.String(), func(t *testing.T) {
+				t.Parallel()
+				next := signupDBs(t, backend)
+				for at := 0; ; at++ {
+					hit := run(t, next(), at, mode)
+					if t.Failed() {
+						t.Fatalf("with %s at statement %d (%.100s)", mode, at, hit)
+					}
+					if hit == "" {
+						if at < 3 {
+							t.Fatalf("only %d statements", at)
+						}
+						return
+					}
+				}
+			})
+		}
+	})
+}
+
+// TestUpdateHandleIsWhole: the handle changes here only together with the
+// #identity event that says so. They were separate, so a failure between them
+// left relays and AppViews with the old handle. Updating again repairs what a
+// failure after the PLC operation left undone.
+func TestUpdateHandleIsWhole(t *testing.T) {
+	const newHandle = "renamed.pds.test"
+	eachFault(t, func(t *testing.T, mdb *modelDB, at int, mode faultMode) string {
+		w, did, token := signedUp(t, mdb)
+		defer w.stopRelay()
+		state := func() (handle string, events int, inPLC string) {
+			var identities []models.EventRecord
+			if err := w.s.db.Client().Where("did = ? AND type = ?", did, firehose.TypeIdentity).Order("seq").Find(&identities).Error; err != nil {
+				t.Fatal(err)
+			}
+			last, err := firehose.UnmarshalStored(identities[len(identities)-1].Type, identities[len(identities)-1].Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := mustRepoActor(t, w.s, did).Handle; got != last.RepoIdentity.Handle.Val() {
+				t.Errorf("the handle is %s, and was last announced as %s", got, last.RepoIdentity.Handle.Val())
+			}
+			log := w.plc.logs[did]
+			return mustRepoActor(t, w.s, did).Handle, len(identities), log[len(log)-1]["alsoKnownAs"].([]any)[0].(string)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w.mdb.faults.arm(at, mode, cancel)
+		code, res := w.post(ctx, "com.atproto.identity.updateHandle", token, map[string]string{"handle": newHandle})
+		_, hit := w.mdb.faults.disarm()
+		handle, _, inPLC := state()
+		if (code == 200) != (handle == newHandle) && mode != faultLostAck {
+			t.Errorf("answered %d %v, and the handle is %s", code, res, handle)
+		}
+		if mode != faultError && mode != faultLostAck && inPLC == "at://"+newHandle && handle != newHandle {
+			t.Error("a client that left stopped its update after PLC had the new handle")
+		}
+		if code, res := w.post(context.Background(), "com.atproto.identity.updateHandle", token, map[string]string{"handle": newHandle}); code != 200 {
+			t.Errorf("updating again: %d %v", code, res)
+		}
+		if handle, _, inPLC := state(); handle != newHandle || inPLC != "at://"+newHandle {
+			t.Errorf("after updating again the handle is %s, and %s in PLC", handle, inPLC)
+		}
+		return hit
+	})
+}
+
+// TestUpdateHandleWaitsForASignup: a handle that a signup is publishing is
+// refused to an account that asks for it meanwhile, before PLC is told.
+func TestUpdateHandleWaitsForASignup(t *testing.T) {
+	w, did, token := signedUp(t, signupDBs(t, "sqlite")())
+	defer w.stopRelay()
+	const contested = "contested.pds.test"
+	updated := make(chan string, 1)
+	w.plc.onPost = func(store func()) *plcAnswer {
+		w.plc.onPost = nil
+		go func() {
+			code, res := w.post(context.Background(), "com.atproto.identity.updateHandle", token, map[string]string{"handle": contested})
+			updated <- fmt.Sprint(code, " ", res["error"])
+		}()
+		time.Sleep(100 * time.Millisecond)
+		store()
+		return nil
+	}
+	if _, failure := w.signUp(t.Context(), map[string]any{"handle": contested, "email": "other@test.invalid"}); failure != "" {
+		t.Errorf("the signup lost its handle: %s", failure)
+	}
+	if got := <-updated; !strings.HasPrefix(got, "400 HandleNotAvailable") {
+		t.Errorf("the update answered %s", got)
+	}
+	if n := len(w.plc.logs[did]); n != 1 {
+		t.Errorf("the other account has %d PLC operations, want only its first", n)
+	}
+}

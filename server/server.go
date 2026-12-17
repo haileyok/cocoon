@@ -126,8 +126,9 @@ type Server struct {
 	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
 	// handleUpdateLocks: DID -> *sync.Mutex; one handle update per account.
 	handleUpdateLocks sync.Map
-	// signupLocks: one signup at a time per handle.
-	signupLocks  keyedLocks
+	// handleLocks: one signup or update at a time that claims a handle, so
+	// that none publishes in PLC a handle another is about to take.
+	handleLocks  keyedLocks
 	relayStreams relayStreams
 
 	// spaceJobs tracks notification fan-out and post-commit S3 cleanup.

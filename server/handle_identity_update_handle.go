@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
@@ -229,6 +231,15 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 	}
 	repo = current
 
+	// Two accounts that want the same handle, or a signup and an update, must
+	// not both put it in PLC: the one that then loses the handle here would
+	// have to put its old one back.
+	unlockClaim, err := s.handleLocks.lock(ctx, req.Handle)
+	if err != nil {
+		return helpers.ServerError(e, nil)
+	}
+	defer unlockClaim()
+
 	actor, err := s.getActorByHandle(ctx, req.Handle)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		logger.Error("error looking up handle in db", "error", err)
@@ -238,7 +249,6 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
 	}
 
-	plcUpdated := false
 	if strings.HasPrefix(repo.Repo.Did, "did:plc:") {
 		lastOp, lastCid, err := s.plcClient.GetLastOp(ctx, repo.Repo.Did)
 		if err != nil {
@@ -272,11 +282,15 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 				return helpers.ServerError(e, nil)
 			}
 
-			if err := s.plcClient.SendOperation(e.Request().Context(), repo.Repo.Did, &op); err != nil {
+			// PLC may act on this whether or not the client waits for it, so
+			// from here on the client going away changes nothing.
+			ctx = context.WithoutCancel(ctx)
+			sendCtx, cancel := context.WithTimeout(ctx, plcSendTimeout)
+			defer cancel()
+			if err := s.plcClient.SendOperation(sendCtx, repo.Repo.Did, &op); err != nil {
 				logger.Error("error sending plc operation", "error", err)
 				return helpers.ServerError(e, nil)
 			}
-			plcUpdated = true
 		}
 	} else {
 		doc, err := s.passport.FetchDocLive(ctx, repo.Repo.Did)
@@ -293,61 +307,23 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 		}
 	}
 
-	dbCtx := ctx
-	if plcUpdated {
-		dbCtx = context.WithoutCancel(ctx)
-	}
-
-	// A takedown or deletion can land while the requests above are in flight.
-	// Deletion leaves no row to update, which is reported below.
-	var takenDown bool
-	res := func() *gorm.DB {
-		unlock := s.lockRepoWrite(repo.Repo.Did)
-		defer unlock()
-		if latest, err := s.getRepoActorByDid(dbCtx, repo.Repo.Did); err == nil && latest.Repo.TakenDown() {
-			takenDown = true
-			return nil
-		}
-		return s.db.Exec(dbCtx, "UPDATE actors SET handle = ? WHERE did = ?", nil, req.Handle, repo.Repo.Did)
-	}()
-	if takenDown {
-		if plcUpdated && s.passport != nil {
-			if err := s.passport.BustDoc(context.TODO(), repo.Repo.Did); err != nil {
-				logger.Warn("error busting did doc after takedown", "error", err)
-			}
-		}
-		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
-	}
-	if res.Error != nil {
-		if plcUpdated && s.passport != nil {
-			if err := s.passport.BustDoc(context.TODO(), repo.Repo.Did); err != nil {
-				logger.Warn("error busting did doc after db failure", "error", err)
-			}
-		}
-		if other, lookupErr := s.getActorByHandle(dbCtx, req.Handle); lookupErr == nil && other.Did != repo.Repo.Did {
-			// Two DIDs racing for the same handle take separate per-DID locks,
-			// so the loser may have already posted a PLC op before hitting the
-			// unique index; its doc cache is busted above and it may need to
-			// reassert its previous handle.
-			return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
-		}
-		logger.Error("error updating handle in db", "error", res.Error)
-		return helpers.ServerError(e, nil)
-	}
-	if res.RowsAffected != 1 {
-		if plcUpdated && s.passport != nil {
-			if err := s.passport.BustDoc(context.TODO(), repo.Repo.Did); err != nil {
-				logger.Warn("error busting did doc after unexpected row count", "error", err)
-			}
-		}
-		logger.Error("unexpected rows affected updating handle", "did", repo.Repo.Did, "rows", res.RowsAffected)
-		return helpers.ServerError(e, nil)
-	}
-
+	err = s.storeHandle(ctx, repo.Repo.Did, req.Handle)
 	if s.passport != nil {
 		if err := s.passport.BustDoc(context.TODO(), repo.Repo.Did); err != nil {
 			logger.Warn("error busting did doc", "error", err)
 		}
+	}
+	switch {
+	case errors.Is(err, errHandleAccountTakenDown):
+		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
+	case errors.Is(err, errHandleTaken):
+		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
+	case err != nil:
+		logger.Error("error updating handle in db", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+
+	if s.passport != nil {
 		if err := s.passport.BustDid(context.TODO(), repo.Handle); err != nil {
 			logger.Warn("error busting old handle", "error", err)
 		}
@@ -357,17 +333,49 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 			}
 		}
 	}
-
-	if s.evtman != nil {
-		s.evtman.AddEvent(context.TODO(), &firehose.Event{
-			RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
-				DID:    repo.Repo.Did,
-				Handle: gt.Some(req.Handle),
-				Seq:    time.Now().UnixMicro(), // TODO: no
-				Time:   httpclient.FormatISO8601(time.Now()),
-			},
-		})
-	}
-
 	return nil
+}
+
+var (
+	errHandleTaken            = errors.New("another account has this handle")
+	errHandleAccountTakenDown = errors.New("the account is taken down")
+)
+
+// storeHandle gives an account its new handle and announces it, in one
+// transaction. If it fails after PLC has the new handle, updating to the same
+// handle again finishes the job, as in the reference.
+func (s *Server) storeHandle(ctx context.Context, did, handle string) error {
+	// A takedown or deletion can land while the caller waits on the network.
+	unlock := s.lockRepoWrite(did)
+	defer unlock()
+	err := s.evtpersister.persistEvents(ctx, func(tx *db.DB) ([]*firehose.Event, error) {
+		var repo models.Repo
+		if err := tx.Raw(ctx, "SELECT * FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
+			return nil, err
+		}
+		if repo.TakenDown() {
+			return nil, errHandleAccountTakenDown
+		}
+		res := tx.Exec(ctx, "UPDATE actors SET handle = ? WHERE did = ?", nil, handle, did)
+		if res.Error != nil {
+			return nil, res.Error
+		}
+		if res.RowsAffected != 1 {
+			return nil, fmt.Errorf("%d rows to update for %s", res.RowsAffected, did)
+		}
+		return []*firehose.Event{{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+			DID: did, Handle: gt.Some(handle), Time: httpclient.FormatISO8601(time.Now()),
+		}}}, nil
+	})
+	if err == nil || errors.Is(err, errHandleAccountTakenDown) {
+		return err
+	}
+	// The unique index says only that the statement failed, and a COMMIT can
+	// take effect and still report an error.
+	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if owner, lookupErr := s.getActorByHandle(lookupCtx, handle); lookupErr == nil && owner.Did != did {
+		return errHandleTaken
+	}
+	return err
 }

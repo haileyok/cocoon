@@ -81,7 +81,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 		return nil, err
 	}
 
-	unlock, err := s.signupLocks.lock(ctx, handle)
+	unlock, err := s.handleLocks.lock(ctx, handle)
 	if err != nil {
 		return nil, err
 	}

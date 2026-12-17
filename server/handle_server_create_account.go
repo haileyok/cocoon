@@ -160,7 +160,7 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 	// One signup at a time for a handle, so that one sent again while the
 	// first still runs waits for its outcome, and one sent after it failed
 	// can continue it.
-	unlock, err := s.signupLocks.lock(ctx, handle)
+	unlock, err := s.handleLocks.lock(ctx, handle)
 	if err != nil {
 		return nil, err
 	}

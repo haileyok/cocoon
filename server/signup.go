@@ -77,7 +77,7 @@ var (
 )
 
 // signup describes a new account. The caller has validated it all, and holds
-// the handle's signup lock.
+// the handle's lock (handleLocks).
 type signup struct {
 	handle, email string
 	passwordHash  string
@@ -495,7 +495,7 @@ func (s *Server) retirePendingSignups(ctx context.Context, now time.Time) error 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		unlock, ok := s.signupLocks.tryLock(rows[i].Handle)
+		unlock, ok := s.handleLocks.tryLock(rows[i].Handle)
 		if !ok {
 			continue // a signup may be continuing it
 		}
