@@ -533,8 +533,8 @@ var runRecommitRepos = &cli.Command{
 	Description: "Re-commits each listed repo so its rev becomes a valid 13-char TID (producing a new head), " +
 		"then emits #sync, #identity, and #account events for active repos. Inactive and taken-down repos " +
 		"are repaired locally without emitting events.\n\n" +
-		"Dry-run by default; pass --confirm to apply. Because firehose events use an in-memory sequence " +
-		"counter, the PDS MUST be stopped while this runs, or sequence numbers will collide with the live server.",
+		"Dry-run by default; pass --confirm to apply. The PDS MUST be stopped while this runs: it doesn't know " +
+		"of the repos being changed, and a write to one of them at the same time could be lost.",
 	Flags: []cli.Flag{
 		&cli.StringSliceFlag{
 			Name:     "dids",
@@ -702,7 +702,8 @@ var runCreateAgent = &cli.Command{
 		"The genesis PLC operation's rotationKeys put --recovery-key FIRST, before the PDS's own key, so the operator " +
 		"holds identity recovery offline. It writes no records.\n\n" +
 		"Uses the same config as `run` (COCOON_* env vars): needs the database, rotation key, JWK, and PLC settings. " +
-		"Run with the PDS stopped (it opens the same database).",
+		"It opens the PDS's database and can run while the PDS does, if the PDS has this version or a later one. " +
+		"Stop an older one first: its next writes would fail, and no relay would hear of the new account.",
 	Flags: []cli.Flag{
 		&cli.StringFlag{
 			Name:     "handle",

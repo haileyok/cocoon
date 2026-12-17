@@ -103,6 +103,7 @@ func newTestServer(t *testing.T) *Server {
 		&provider.OauthToken{},
 		&provider.OauthUsedRefreshToken{},
 		&provider.OauthAuthorizationRequest{},
+		&models.EventRecord{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -136,11 +137,12 @@ func newTestServer(t *testing.T) *Server {
 	}
 
 	return &Server{
-		db:         dbw,
-		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		privateKey: pkey,
-		publicJwk:  publicJwk,
-		publicKid:  publicKid,
+		evtpersister: &DbPersister{Db: gdb},
+		db:           dbw,
+		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		privateKey:   pkey,
+		publicJwk:    publicJwk,
+		publicKid:    publicKid,
 		config: &config{
 			Version:          "test",
 			Did:              testDid,

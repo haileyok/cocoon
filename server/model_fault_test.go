@@ -154,10 +154,10 @@ func (r *seqRunner) faults(t *testing.T, fc faultCase, mode faultMode) (fired in
 		if msg := w.try(func() {
 			fc.prep(w, w.accts[0])
 			w.checkAll()
-			// The last fault's COMMIT may be in doubt still. Settle it, or
-			// this fault can hit the reading back and only delay an event.
+			// The last fault may have hit the reading back of an event whose
+			// COMMIT only looked failed. Send it, or it comes with the next.
 			w.s.evtpersister.Lk.Lock()
-			w.s.evtpersister.inDoubt = false
+			w.s.evtpersister.broadcastStored(context.Background())
 			w.s.evtpersister.Lk.Unlock()
 		}); msg != "" {
 			t.Fatalf("%s at statement %d, preparing: %s", mode, at, msg)
