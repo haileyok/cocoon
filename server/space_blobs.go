@@ -17,38 +17,42 @@ import (
 // com.atproto.repo.uploadBlob and belongs to a space once a record there
 // references it.
 
-// readBlobBytes reads an account's blob from its storage.
-func (s *Server) readBlobBytes(ctx context.Context, did string, c cidutil.Key) ([]byte, bool, error) {
+// readBlob reads an account's blob from its storage, with the type it was
+// uploaded as. The type is empty for a blob uploaded before it was recorded.
+func (s *Server) readBlob(ctx context.Context, did string, c cidutil.Key) (data []byte, mimeType string, found bool, err error) {
 	var blobs []models.Blob
 	if err := s.db.Raw(ctx, "SELECT * FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&blobs).Error; err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	if len(blobs) == 0 {
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 	blob := blobs[0]
+	if blob.MimeType != nil {
+		mimeType = *blob.MimeType
+	}
 	switch blob.Storage {
 	case "s3":
 		if s.s3Config == nil || !s.s3Config.BlobstoreEnabled {
-			return nil, false, fmt.Errorf("s3 storage disabled")
+			return nil, "", false, fmt.Errorf("s3 storage disabled")
 		}
 		body, err := s.getS3Blob(ctx, did, c)
 		if err != nil {
-			return nil, false, err
+			return nil, "", false, err
 		}
 		defer body.Close()
 		b, err := io.ReadAll(body)
-		return b, err == nil, err
+		return b, mimeType, err == nil, err
 	default:
 		var parts []models.BlobPart
 		if err := s.db.Raw(ctx, "SELECT * FROM blob_parts WHERE blob_id = ? ORDER BY idx", nil, blob.ID).Scan(&parts).Error; err != nil {
-			return nil, false, err
+			return nil, "", false, err
 		}
 		var buf bytes.Buffer
 		for _, p := range parts {
 			buf.Write(p.Data)
 		}
-		return buf.Bytes(), true, nil
+		return buf.Bytes(), mimeType, true, nil
 	}
 }
 
@@ -157,7 +161,7 @@ func (s *Server) handleSpaceGetBlob(e echo.Context) error {
 	if !in {
 		return writeSpaceResult(e, nil, errInvalid("BlobNotFound", "Blob not found"))
 	}
-	data, found, err := s.readBlobBytes(e.Request().Context(), p.repo, c)
+	data, mimeType, found, err := s.readBlob(e.Request().Context(), p.repo, c)
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
@@ -168,7 +172,10 @@ func (s *Server) handleSpaceGetBlob(e echo.Context) error {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", c.String()))
 	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	return e.Blob(http.StatusOK, "application/octet-stream", data)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	return e.Blob(http.StatusOK, mimeType, data)
 }
 
 func (s *Server) handleSpaceListBlobs(e echo.Context) error {

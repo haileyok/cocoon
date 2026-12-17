@@ -44,7 +44,7 @@ func spaceBlobsGet(t *testing.T, c *spaceCredential, p *spacePDS, sp, repo, blob
 
 func spaceBlobsExists(t *testing.T, a *actor, blobCid string) bool {
 	t.Helper()
-	_, found, err := a.pds.s.readBlobBytes(context.Background(), a.did, cidutil.KeyOf(mustCid(t, blobCid)))
+	_, _, found, err := a.pds.s.readBlob(context.Background(), a.did, cidutil.KeyOf(mustCid(t, blobCid)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +88,18 @@ func TestSpaceBlobs(t *testing.T) {
 		got := spaceBlobsGet(t, cred, pds1, sp, alice.did, blobCid)
 		if got.status != 200 || !bytes.Equal(got.raw, data) {
 			t.Fatalf("%d %v", got.status, got.raw)
+		}
+		if ct := got.header.Get("Content-Type"); ct != "image/png" {
+			t.Errorf("Content-Type = %q, want the type it was uploaded as", ct)
+		}
+
+		// One uploaded before its type was recorded.
+		if err := pds1.s.db.Exec(context.Background(), "UPDATE blobs SET mime_type = NULL WHERE did = ? AND cid = ?", nil, alice.did, mustCid(t, blobCid).Bytes()).Error; err != nil {
+			t.Fatal(err)
+		}
+		got = spaceBlobsGet(t, cred, pds1, sp, alice.did, blobCid)
+		if ct := got.header.Get("Content-Type"); got.status != 200 || ct != "application/octet-stream" {
+			t.Errorf("untyped blob: %d, Content-Type = %q", got.status, ct)
 		}
 	})
 
