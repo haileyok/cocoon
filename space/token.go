@@ -409,7 +409,7 @@ func VerifySpaceToken(typ TokenType, jwt string, opts VerifyTokenOpts) (*Token, 
 }
 
 func matchesSignature(didKey string, t *ParsedToken) (bool, error) {
-	pub, err := atcrypto.ParsePublicDIDKey(didKey)
+	pub, err := ParseDIDKey(didKey)
 	if err != nil {
 		return false, tokErr("BadJwtSignature", "could not verify token signature: %v", err)
 	}

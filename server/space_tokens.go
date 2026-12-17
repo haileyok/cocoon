@@ -40,7 +40,7 @@ func (s *Server) fetchDidDoc(ctx context.Context, did string, fresh bool) (*iden
 func didDocKey(doc *identity.DidDoc, keyID string) (string, bool) {
 	for _, vm := range doc.VerificationMethods {
 		if (vm.Id == "#"+keyID || vm.Id == doc.Id+"#"+keyID) && vm.Controller == doc.Id {
-			pub, err := atcrypto.ParsePublicMultibase(vm.PublicKeyMultibase)
+			pub, err := space.ParseDIDKey("did:key:" + vm.PublicKeyMultibase)
 			if err != nil {
 				return "", false
 			}
@@ -345,7 +345,7 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 		if !ok {
 			return nil, errAuthRequired("", "missing or bad key in did doc")
 		}
-		pub, err := atcrypto.ParsePublicDIDKey(didKey)
+		pub, err := space.ParseDIDKey(didKey)
 		if err != nil {
 			return nil, errAuthRequired("", "missing or bad key in did doc")
 		}

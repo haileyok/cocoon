@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -285,5 +286,24 @@ func TestHTTPSigVectors(t *testing.T) {
 		if err := VerifyCredentialSig(hdrs(v.Headers), v.KeyDid); err != nil {
 			t.Errorf("vector %d: %v", i, err)
 		}
+	}
+}
+
+// Whoever sends a credential may choose the key it is bound to, and decoding
+// base58 takes time that grows with the square of its length.
+func TestLongDIDKeyIsCheap(t *testing.T) {
+	long := "did:key:z" + strings.Repeat("9", 450_000)
+	start := time.Now()
+	if IsP256DIDKey(long) {
+		t.Error("accepted as a credential key")
+	}
+	if _, err := Encapsulate(long); err == nil {
+		t.Error("accepted as a KEM key")
+	}
+	if _, err := matchesSignature(long, &ParsedToken{}); err == nil {
+		t.Error("accepted as a signing key")
+	}
+	if took := time.Since(start); took > 100*time.Millisecond {
+		t.Errorf("took %v", took)
 	}
 }

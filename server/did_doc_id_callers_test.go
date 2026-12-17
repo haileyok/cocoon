@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/xrpc"
@@ -117,5 +118,21 @@ func TestSpaceTokenIssuerDidDocIdMismatch(t *testing.T) {
 	_, err = s.verifySpaceToken(context.Background(), space.TokenCredential, credential)
 	if !errors.As(err, &xe) || xe.Status != 401 || xe.Name != "BadJwtIss" {
 		t.Fatalf("unresolvable issuer: %#v", err)
+	}
+}
+
+// Anyone can publish a DID document, and decoding base58 takes time that grows
+// with the square of its length.
+func TestDidDocKeyLongKeyIsCheap(t *testing.T) {
+	const did = "did:web:long.example"
+	doc := &identity.DidDoc{Id: did, VerificationMethods: []identity.DidDocVerificationMethod{{
+		Id: did + "#atproto", Type: "Multikey", Controller: did, PublicKeyMultibase: "z" + strings.Repeat("9", 450_000),
+	}}}
+	start := time.Now()
+	if _, ok := didDocKey(doc, "atproto"); ok {
+		t.Error("accepted")
+	}
+	if took := time.Since(start); took > 100*time.Millisecond {
+		t.Errorf("took %v", took)
 	}
 }
