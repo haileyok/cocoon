@@ -33,7 +33,7 @@ func attachOauthProvider(t *testing.T, s *Server) {
 	s.oauthProvider = provider.NewProvider(provider.Args{
 		Hostname: testHostname,
 		ClientManagerArgs: client.ManagerArgs{
-			Cli:    http.DefaultClient,
+			Cli:    clientDocsHTTP,
 			Logger: s.logger,
 		},
 		DpopManagerArgs: dpop.ManagerArgs{
@@ -197,12 +197,10 @@ func confidentialClientFixture(t *testing.T, s *Server, form url.Values, grantTy
 		"token_endpoint_auth_method": "private_key_jwt", "token_endpoint_auth_signing_alg": "ES256",
 		"dpop_bound_access_tokens": true, "jwks": map[string]any{"keys": []any{key}},
 	}
-	clientServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	clientID := serveClientDocs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(metadata)
-	}))
-	t.Cleanup(clientServer.Close)
-	clientID := clientServer.URL + "/client-metadata.json"
+	})) + "/client-metadata.json"
 	metadata["client_id"] = clientID
 	exp := float64(time.Now().Add(time.Minute).Unix())
 	assertion := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
