@@ -156,6 +156,43 @@ func (p *DbPersister) broadcastStored(ctx context.Context) {
 	}
 }
 
+// otherEventsInterval is how often a server looks for events that another
+// process has stored: as often as the reference PDS's sequencer, when idle.
+const otherEventsInterval = time.Second
+
+// broadcastOtherEvents broadcasts the events of other processes as they come.
+// Without it they would wait for this server's next event.
+func (p *DbPersister) broadcastOtherEvents(ctx context.Context) {
+	ticker := time.NewTicker(otherEventsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if err := p.catchUp(ctx); err != nil && ctx.Err() == nil {
+			slog.Default().Error("looking for the events of other processes", "err", err)
+		}
+	}
+}
+
+// catchUp broadcasts the stored events that were not sent, if there are any. It
+// reads the newest number first. Once it has the lock, this process has sent
+// its own events up to that number, so it goes on only for those of others.
+func (p *DbPersister) catchUp(ctx context.Context) error {
+	var newest int64
+	if err := p.Db.WithContext(ctx).Raw("SELECT COALESCE(MAX(seq), 0) FROM event_records").Scan(&newest).Error; err != nil {
+		return err
+	}
+	p.Lk.Lock()
+	defer p.Lk.Unlock()
+	if newest > p.sentSeq {
+		p.broadcastStored(ctx)
+	}
+	return nil
+}
+
 // insertEventSQL stores an event unless its number, or a later one, is taken.
 // A later one alone can be: old events are deleted, but never the newest.
 // On Postgres a number can be taken by a transaction that hasn't ended yet.

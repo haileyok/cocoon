@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 
 	"github.com/haileyok/cocoon/internal/db"
@@ -503,4 +505,83 @@ func TestEventsAreSentAfterAFailedReading(t *testing.T) {
 		w.store(w.server, 1)
 		live()
 	})
+}
+
+// TestCatchUp: a server that stores nothing itself looks for the events of
+// others. It asks the relays to crawl it once for what it finds.
+func TestCatchUp(t *testing.T) {
+	ctx := context.Background()
+	eachBackend(t, func(t *testing.T, backend string) {
+		w := newTwoProcesses(t, signupDBs(t, backend)())
+		notified := 0
+		w.server.AfterPersist = func() { notified++ }
+		catchUp := func(want int) {
+			t.Helper()
+			if err := w.server.catchUp(ctx); err != nil {
+				t.Error(err)
+			}
+			if notified != want {
+				t.Errorf("notified %d times, want %d", notified, want)
+			}
+		}
+		catchUp(0) // an empty database
+		w.store(w.server, 1)
+		start := w.server.Seq
+		live := w.subscribe("a live consumer", start, false)
+		catchUp(1)
+		w.store(w.process(), 4)
+		catchUp(2)
+		live()
+		catchUp(2)
+		live = w.subscribe("a second live consumer", w.server.Seq, false)
+		w.store(w.server, 2)
+		catchUp(3)
+		live()
+
+		// Consumers of a restarted server have their cursors for the rest.
+		w.server = w.process()
+		w.events = firehose.NewEventManager(w.server)
+		live = w.subscribe("a consumer of the restarted server", w.server.Seq, false)
+		catchUp(3)
+		w.store(w.server, 1)
+		live()
+		w.contiguous(start - 1)
+	})
+}
+
+// TestServeSendsEventsOfOtherProcesses without an event of its own.
+func TestServeSendsEventsOfOtherProcesses(t *testing.T) {
+	s := newSubscribeTestServer(t)
+	s.echo = echo.New()
+	s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+		s.stopSpaceWorkers()
+	}()
+	events, stop, err := s.evtman.Subscribe(ctx, "a live consumer", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	command, err := NewDbPersister(s.db.Client(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Persist(ctx, identityEvent("did:plc:other", "other.test")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case e := <-events:
+		if e.Sequence() != command.Seq {
+			t.Errorf("got event %d, want %d", e.Sequence(), command.Seq)
+		}
+	case <-time.After(10 * otherEventsInterval):
+		t.Error("the event was not sent")
+	}
 }
