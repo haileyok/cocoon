@@ -9,7 +9,7 @@
 # that run is done first.
 set -euo pipefail
 cd "$(dirname "$0")"
-export CONF_NAME="${CONF_NAME:-conformance}"
+export CONF_NAME="${CONF_NAME:-$(basename "$(cd .. && pwd)")}"
 home="${CONF_HOME:-$HOME/cocoon-perf/conformance}"
 src="${COCOON_SRC:-$(cd .. && pwd)}"
 CPUS="${CPUS:-0-11,24-35}"
