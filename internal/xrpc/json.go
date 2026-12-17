@@ -36,16 +36,30 @@ func (JSONSerializer) Serialize(e echo.Context, v any, _ string) error {
 	body := buf.Bytes()
 	body = body[:len(body)-1] // the encoder ends with a newline
 
-	r, w := e.Request(), e.Response()
-	h := w.Header()
-	oauth := IsOAuth(r.URL.Path)
+	h := e.Response().Header()
+	oauth := IsOAuth(e.Request().URL.Path)
 	if h.Get("Content-Type") == echo.MIMEApplicationJSON && !oauth {
 		h.Set("Content-Type", contentTypeJSON)
 	}
-	if !oauth && h.Get("ETag") == "" {
+	return send(e, body, !oauth)
+}
+
+// Text answers with body as the reference's express does with a string.
+func Text(e echo.Context, status int, contentType, body string) error {
+	e.Response().Header().Set("Content-Type", contentType)
+	e.Response().Status = status
+	return send(e, []byte(body), true)
+}
+
+// send writes a response whose status and content type are set. With tag it has
+// an ETag, and may become a 304.
+func send(e echo.Context, body []byte, tag bool) error {
+	r, w := e.Request(), e.Response()
+	h := w.Header()
+	if tag && h.Get("ETag") == "" {
 		h.Set("ETag", etag(body))
 	}
-	if !oauth && w.Status == http.StatusOK && (r.Method == http.MethodGet || r.Method == http.MethodHead) && isFresh(r.Header, h.Get("ETag")) {
+	if tag && w.Status == http.StatusOK && (r.Method == http.MethodGet || r.Method == http.MethodHead) && isFresh(r.Header, h.Get("ETag")) {
 		h.Del("Content-Type")
 		w.WriteHeader(http.StatusNotModified)
 		return nil

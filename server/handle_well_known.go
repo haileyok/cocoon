@@ -6,6 +6,7 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/oauth/jws"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
@@ -83,26 +84,38 @@ func (s *Server) handleAtprotoDid(e echo.Context) error {
 	host = strings.ToLower(strings.TrimSpace(host))
 
 	if host == s.config.Hostname {
-		return e.String(200, s.config.Did)
+		return plainText(e, s.config.Did)
 	}
 
 	if !s.isServiceHandle(host) {
-		return e.NoContent(404)
+		return handleNotHere(e)
 	}
 
 	actor, err := s.getAvailableActorByHandle(ctx, host)
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
-			return e.NoContent(404)
+			return handleNotHere(e)
 		}
 		logger.Error("error looking up actor by handle", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 
-	return e.String(200, actor.Did)
+	return plainText(e, actor.Did)
+}
+
+func plainText(e echo.Context, body string) error {
+	return xrpc.Text(e, 200, "text/plain; charset=utf-8", body)
+}
+
+// handleNotHere is the reference's answer about a handle no account here has.
+func handleNotHere(e echo.Context) error {
+	return xrpc.Text(e, 404, "text/html; charset=utf-8", "User not found")
 }
 
 func (s *Server) handleOauthProtectedResource(e echo.Context) error {
+	// The reference sends these two, the first spelled like this.
+	e.Response().Header().Set("Access-Control-Allow-Method", "*")
+	e.Response().Header().Set("Access-Control-Allow-Headers", "*")
 	return e.JSON(200, map[string]any{
 		"resource": "https://" + s.config.Hostname,
 		"authorization_servers": []string{
