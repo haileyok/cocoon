@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/haileyok/cocoon/identity"
 )
 
 // TestRepoReadRefusals compares what every read says about an account it won't
@@ -82,6 +84,60 @@ func TestRepoReadRefusals(t *testing.T) {
 		w = serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepoStatus?did="+acct.Did, "", nil)
 		if got := strings.TrimSpace(w.Body.String()); w.Code != 200 || got != `{"did":"`+acct.Did+`","active":true}` {
 			t.Errorf("getRepoStatus without a commit: %d %s", w.Code, got)
+		}
+	})
+}
+
+// What a taken-down account may read with a session made with allowTakendown is
+// what the reference gives AuthScope.Takendown: the three sync methods that
+// export its own repo. It opens nobody else's.
+func TestReadsOfTakendownSession(t *testing.T) {
+	const cid = "bafyreie5cvv4h45feadgeuwhbcutmh6t2ceseocckahdoe6uat64zmz454"
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		down := s.createTestAccount(t, "down.pds.test")
+		if _, _, err := s.initializeGenesisRepo(t.Context(), down.Did, down.SigningKey); err != nil {
+			t.Fatal(err)
+		}
+		otherDown := s.createTestAccount(t, "otherdown.pds.test")
+		mustExec(t, s, "UPDATE repos SET takedown_ref = 'mod/1' WHERE did IN (?, ?)", down.Did, otherDown.Did)
+		var restricted ComAtprotoServerCreateSessionResponse
+		if w := signIn(s, down, true); json.Unmarshal(w.Body.Bytes(), &restricted) != nil || w.Code != 200 {
+			t.Fatalf("allowTakendown sign-in: %d %s", w.Code, w.Body)
+		}
+
+		cache := identity.NewMemCache(1)
+		if err := cache.PutDoc(acct.Did, &identity.DidDoc{Id: acct.Did}); err != nil { // for describeRepo
+			t.Fatal(err)
+		}
+		s.passport = identity.NewPassport(nil, cache)
+
+		const scope, hidden, blob = "InvalidToken", "RepoTakendown", "BlobNotFound"
+		for _, tc := range []struct {
+			method, query          string
+			own, otherDown, active string // "" is a 200
+		}{
+			{"sync.getRepo", "did=%s", "", hidden, ""},
+			{"sync.listBlobs", "did=%s", "", hidden, ""},
+			{"sync.getBlob", "cid=" + cid + "&did=%s", blob, hidden, blob},
+			{"sync.getLatestCommit", "did=%s", scope, scope, scope},
+			{"sync.getRecord", "collection=com.example.note&rkey=one&did=%s", scope, scope, scope},
+			{"sync.getBlocks", "cids=" + cid + "&did=%s", scope, scope, scope},
+			{"sync.getHead", "did=%s", scope, scope, scope},
+			{"sync.getCheckout", "did=%s", scope, scope, scope},
+			// These ignore the token, so they show what anyone sees.
+			{"repo.describeRepo", "repo=%s", hidden, hidden, ""},
+			{"repo.listRecords", "collection=com.example.note&repo=%s", "InvalidRequest", "InvalidRequest", ""},
+		} {
+			ask := func(whose, did, want string) {
+				t.Helper()
+				w := serve(s, http.MethodGet, "/xrpc/com.atproto."+tc.method+"?"+strings.ReplaceAll(tc.query, "%s", did), "", map[string]string{"Authorization": "Bearer " + restricted.AccessJwt})
+				if (w.Code == 200) != (want == "") || (want != "" && errorName(w) != want) {
+					t.Errorf("%s, %s: %d %.200s, want %q", tc.method, whose, w.Code, w.Body, want)
+				}
+			}
+			ask("the taken-down account's own", down.Did, tc.own)
+			ask("another taken-down account's", otherDown.Did, tc.otherDown)
+			ask("an active account's", acct.Did, tc.active)
 		}
 	})
 }
