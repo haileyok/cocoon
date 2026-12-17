@@ -583,9 +583,12 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		if err == nil || whole || !treeUnlike(err) {
 			break
 		}
-		rm.s.logger.Warn("a write read the whole repo, as a part of it is damaged", "did", urepo.Did, "rev", urepo.Rev, "error", err)
+		rm.s.logger.Warn("a write found a part of its repo damaged and reads all of it", "did", urepo.Did, "rev", urepo.Rev, "error", err)
 	}
 	if err != nil {
+		if errors.Is(err, mst.ErrBlockNotFound) {
+			rm.s.logger.Error("a write failed, as its repo lacks a block", "did", urepo.Did, "rev", urepo.Rev, "error", err)
+		}
 		return nil, nil, err
 	}
 	if noop {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	mrand "math/rand/v2"
 	"reflect"
@@ -451,4 +452,69 @@ func recordExists(t *testing.T, s *Server, did, coll, key string) bool {
 		t.Fatal(err)
 	}
 	return n > 0
+}
+
+// A write that doesn't need a missing node succeeds, and takes nothing that the
+// node links. One that does need it fails, changes nothing and logs which block is
+// missing.
+func TestWriteToRepoWithMissingNode(t *testing.T) {
+	const posts = "app.bsky.feed.post"
+	s, did := newApplyWritesServer(t)
+	var ops []Op
+	for i := range 60 {
+		ops = append(ops, Op{Type: OpTypeCreate, Collection: posts, Rkey: strPtr(fmt.Sprintf("k%02d", i)), Record: rmPostRecord(fmt.Sprint(i % 7))})
+	}
+	mustApply(t, s, did, ops...)
+	var logs bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	written, failed := 0, 0
+	for i := range 60 {
+		// Each round lacks another node and writes at another place.
+		nodes, _, _ := storedLinks(t, s, did)
+		sorted := slices.SortedFunc(maps.Keys(nodes), func(a, b cbor.CID) int { return strings.Compare(a.String(), b.String()) })
+		var lost models.Block
+		c := sorted[i%len(sorted)]
+		if err := s.db.Client().First(&lost, "did = ? AND cid = ?", did, c.Bytes()).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.Client().Exec("DELETE FROM blocks WHERE did = ? AND cid = ?", did, c.Bytes()).Error; err != nil {
+			t.Fatal(err)
+		}
+		op := Op{Type: OpTypeDelete, Collection: posts, Rkey: strPtr(fmt.Sprintf("k%02d", i))}
+		if i%3 == 0 {
+			op.Type, op.Record = OpTypeUpdate, rmPostRecord(fmt.Sprint(i%5))
+		}
+		before := importState(t, s, did)
+		logs.Reset()
+		_, err := s.repoman.applyWrites(t.Context(), mustRepoActor(t, s, did).Repo, []Op{op}, nil, nil)
+		switch {
+		case err == nil:
+			written++
+		case !errors.Is(err, mst.ErrBlockNotFound):
+			t.Fatal(err)
+		default:
+			failed++
+			if !reflect.DeepEqual(before, importState(t, s, did)) {
+				t.Error("a write that failed changed the repo")
+			}
+			if line := logs.String(); !strings.Contains(line, "level=ERROR") || !strings.Contains(line, did) || !strings.Contains(line, c.String()) {
+				t.Errorf("no log of the missing block %s of %s: %q", c, did, line)
+			}
+		}
+		// With the node back, nothing else may be missing or left over.
+		if err := s.db.Client().Create(&lost).Error; err != nil {
+			t.Fatal(err)
+		}
+		if _, _, links := storedLinks(t, s, did); err == nil && links[c] == 0 {
+			t.Errorf("a write without the node %s replaced it", c)
+		}
+		checkLinks(t, s, did)
+		if t.Failed() {
+			t.Fatalf("in round %d", i)
+		}
+	}
+	if written < 10 || failed < 10 {
+		t.Errorf("%d writes went through and %d failed; that tests one side only", written, failed)
+	}
+	t.Logf("%d writes went through, %d failed", written, failed)
 }
