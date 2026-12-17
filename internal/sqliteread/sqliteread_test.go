@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -463,4 +464,75 @@ func TestDeclarations(t *testing.T) {
 			t.Errorf("%s is not %s in the library", m[1], m[2])
 		}
 	}
+}
+
+// FuzzQuery stores values taken from data and reads them back, with a buffer of
+// any size to begin with, as results and as arguments. Run it with -asan too:
+//
+//	CGO_CFLAGS="-g -O1" go test -asan -fuzz FuzzQuery ./internal/sqliteread
+func FuzzQuery(f *testing.F) {
+	for _, seed := range []string{"", "\x00", "\x05\x03abc", "\x40\x04\x03\x00\x00\x00\x23text\x00\x01\x02\x63", "\xff\x13\xff\xff\xff\x24\x00\xff\xfe"} {
+		f.Add([]byte(seed))
+	}
+	for size := 1; size < 1<<17; size = size*2 + 1 {
+		f.Add(append([]byte{byte(size), 3, 1}, bytes.Repeat([]byte{3, 250}, size/128+1)...))
+	}
+	_, w, p := newDB(f)
+	all := NewQuery("SELECT k, v, v FROM t ORDER BY k")
+	equal := NewQuery("SELECT v IS ?, v IS ?, ? IS v FROM t WHERE k = ?")
+	f.Fuzz(func(t *testing.T, data []byte) {
+		start := 1
+		if len(data) > 0 {
+			start, data = int(data[0])*7, data[1:]
+		}
+		// Each value is a tag and a size, and then its bytes, repeated so
+		// that they can be more than data has.
+		values := []any{}
+		for len(data) >= 2 && len(values) < 100 {
+			tag, n, rest := data[0], int(data[1]), data[2:]
+			content := rest[:min(n, len(rest))]
+			data = rest[len(content):]
+			if tag>>4 != 0 && len(content) > 0 {
+				content = bytes.Repeat(content, int(tag>>4)*37)
+			}
+			var number [8]byte
+			copy(number[:], content)
+			switch tag % 5 {
+			case tagNull:
+				values = append(values, nil)
+			case tagInt:
+				values = append(values, int64(binary.LittleEndian.Uint64(number[:])))
+			case tagFloat:
+				values = append(values, float64(int64(binary.LittleEndian.Uint64(number[:])))/8)
+			case tagText:
+				values = append(values, string(content))
+			case tagBlob:
+				values = append(values, append([]byte{}, content...))
+			}
+		}
+		mustExec(t, w, "DELETE FROM t")
+		want := NewBuilder()
+		for k, v := range values {
+			mustExec(t, w, "INSERT INTO t VALUES (?, ?)", k, v)
+			if err := want.Add([]any{int64(k), v, v}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Whatever the size of the buffer, the rows are the same.
+		rowsPool.Put(&Rows{buf: make([]byte, 0, max(start, 1))})
+		got := mustQuery(t, p, all)
+		if got.Len() != len(values) || !bytes.Equal(got.buf, want.Rows().buf) {
+			t.Fatalf("%d rows, want %d:\n got %.200x\nwant %.200x", got.Len(), len(values), got.buf, want.Rows().buf)
+		}
+		got.Close()
+		want.Rows().Close()
+		for k, v := range values {
+			r := mustQuery(t, p, equal, v, v, v, k)
+			if !r.Next() || !r.Bool() || !r.Bool() || !r.Bool() {
+				t.Fatalf("the argument %.80v isn't what is stored", v)
+			}
+			r.Close()
+		}
+	})
 }

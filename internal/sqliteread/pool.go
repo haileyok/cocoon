@@ -26,6 +26,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -68,10 +69,27 @@ type Query struct {
 	id  int
 }
 
-var queries atomic.Int64
+var queries struct {
+	sync.Mutex
+	all []*Query // by id
+}
 
 // NewQuery returns a Query. Its placeholders are all plain question marks.
-func NewQuery(sql string) *Query { return &Query{sql: sql, id: int(queries.Add(1)) - 1} }
+func NewQuery(sql string) *Query {
+	queries.Lock()
+	defer queries.Unlock()
+	q := &Query{sql: sql, id: len(queries.all)}
+	queries.all = append(queries.all, q)
+	return q
+}
+
+// Queries returns every query of the program, so that a test can check that
+// each one uses an index.
+func Queries() []*Query {
+	queries.Lock()
+	defer queries.Unlock()
+	return slices.Clone(queries.all)
+}
 
 func (q *Query) SQL() string { return q.sql }
 
