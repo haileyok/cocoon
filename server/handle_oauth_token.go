@@ -46,6 +46,7 @@ type OauthTokenResponse struct {
 func (s *Server) handleOauthToken(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleOauthToken")
+	s.setOauthResponseHeaders(e)
 
 	var req OauthTokenRequest
 	if err := e.Bind(&req); err != nil {
@@ -55,18 +56,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 
 	proof, err := s.oauthProvider.DpopManager.CheckProof(e.Request().Method, e.Request().URL.String(), e.Request().Header, nil)
 	if err != nil {
-		if errors.Is(err, dpop.ErrUseDpopNonce) {
-			nonce := s.oauthProvider.NextNonce()
-			if nonce != "" {
-				e.Response().Header().Set("DPoP-Nonce", nonce)
-				e.Response().Header().Add("access-control-expose-headers", "DPoP-Nonce")
-			}
-			return e.JSON(400, map[string]string{
-				"error": "use_dpop_nonce",
-			})
-		}
-		logger.Error("error getting dpop proof", "error", err)
-		return helpers.InputError(e, nil)
+		return oauthError(e, logger, "invalid dpop proof", err)
 	}
 
 	client, clientAuth, err := s.oauthProvider.AuthenticateClient(e.Request().Context(), req.AuthenticateClientRequestBase, proof, &provider.AuthenticateClientOptions{
@@ -81,7 +71,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 	// or refresh token is looked up: the code is not consumed, and the session
 	// is not revoked.
 	if client.Metadata.DpopBoundAccessTokens && proof == nil {
-		return e.JSON(400, map[string]string{"error": "invalid_dpop_proof", "error_description": "DPoP proof required"})
+		return oauthError(e, logger, "no dpop proof", dpop.ErrProofRequired)
 	}
 
 	// TODO: this should come from an oauth provier config

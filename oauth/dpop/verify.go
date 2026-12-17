@@ -1,0 +1,145 @@
+package dpop
+
+import (
+	"crypto"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"slices"
+	"strings"
+
+	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/lestrrat-go/jwx/v2/jwk"
+)
+
+// verifyProofJWT checks that raw is a JWT signed by the public key in its own
+// header, and returns its claims and that key's thumbprint. The claims are not
+// checked. Failures are described as the reference's JWT library (jose) does.
+func verifyProofJWT(raw string) (claims map[string]any, jkt string, err error) {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return nil, "", unverifiable("Invalid Compact JWS", nil)
+	}
+	header, err := decodeJSONPart(parts[0])
+	if err != nil || header == nil {
+		return nil, "", unverifiable("JWS Protected Header is invalid", err)
+	}
+	// A JWT may not be accepted without understanding what it marks critical,
+	// and no extension is understood here.
+	if v, ok := header["crit"]; ok {
+		names, _ := v.([]any)
+		if len(names) == 0 {
+			return nil, "", unverifiable(`"crit" (Critical) Header Parameter MUST be an array of non-empty strings when present`, nil)
+		}
+		return nil, "", unverifiable(fmt.Sprintf(`Extension Header Parameter "%v" is not recognized`, names[0]), nil)
+	}
+	alg, _ := header["alg"].(string)
+	if alg == "" {
+		return nil, "", unverifiable(`JWS "alg" (Algorithm) Header Parameter missing or invalid`, nil)
+	}
+	jwkMap, ok := header["jwk"].(map[string]any)
+	if !ok {
+		return nil, "", unverifiable(`"jwk" (JSON Web Key) Header Parameter must be a JSON object`, nil)
+	}
+	_, private := jwkMap["d"]
+	_, symmetric := jwkMap["k"]
+	if private || symmetric {
+		return nil, "", unverifiable(`"jwk" (JSON Web Key) Header Parameter must be a public key`, nil)
+	}
+
+	jkt, err = verifySignature(alg, jwkMap, parts[0]+"."+parts[1], parts[2])
+	if err != nil {
+		return nil, "", err
+	}
+
+	if typ, _ := header["typ"].(string); typ != "dpop+jwt" {
+		return nil, "", unverifiable(`unexpected "typ" JWT header value`, nil)
+	}
+	claims, err = decodeJSONPart(parts[1])
+	if err != nil || claims == nil {
+		return nil, "", unverifiable("JWT Claims Set must be a top-level JSON object", err)
+	}
+	return claims, jkt, nil
+}
+
+// decodeJSONPart decodes a base64url JSON object. It returns nil for a JSON null.
+func decodeJSONPart(part string) (map[string]any, error) {
+	b, err := base64.RawURLEncoding.DecodeString(part)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// acceptedAlgs are the algorithms a proof may be signed with. EdDSA is not
+// advertised, but the reference accepts it too.
+var acceptedAlgs = []string{"ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"}
+
+// verifySignature checks signature over signed with the key in jwkMap, and
+// returns the key's thumbprint. The signing method refuses a key of another
+// type than alg's.
+func verifySignature(alg string, jwkMap map[string]any, signed, signature string) (string, error) {
+	if kty, _ := jwkMap["kty"].(string); kty != "EC" && kty != "RSA" && kty != "OKP" {
+		return "", unverifiable(`Unsupported "kty" (Key Type) Parameter value`, nil)
+	}
+	if strings.HasPrefix(alg, "HS") {
+		return "", unverifiable("", fmt.Errorf("symmetric alg %q", alg))
+	}
+	if !slices.Contains(acceptedAlgs, alg) {
+		return "", unverifiable(fmt.Sprintf("alg %s is not supported either by JOSE or your javascript runtime", alg), nil)
+	}
+	b, err := json.Marshal(jwkMap)
+	if err != nil {
+		return "", unverifiable("", err)
+	}
+	key, err := jwk.ParseKey(b)
+	if err != nil {
+		return "", unverifiable("", err)
+	}
+	var pub any
+	if err := key.Raw(&pub); err != nil {
+		return "", unverifiable("", err)
+	}
+	err = jwt.GetSigningMethod(alg).Verify(signed, signature, pub)
+	if errors.Is(err, jwt.ErrInvalidKeyType) {
+		return "", unverifiable("", err)
+	}
+	if err != nil {
+		return "", unverifiable("signature verification failed", err)
+	}
+	thumb, err := key.Thumbprint(crypto.SHA256)
+	if err != nil {
+		return "", invalidProof("Failed to calculate jkt", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(thumb), nil
+}
+
+// checkHtu checks that a proof's htu names the request's URL, apart from query
+// and fragment.
+func checkHtu(htu, reqURL string) error {
+	u, err := url.Parse(htu)
+	if err != nil || u.Scheme == "" {
+		return invalidProof(`DPoP "htu" is not a valid URL`, err)
+	}
+	if u.User != nil && u.User.String() != "" {
+		return invalidProof(`DPoP "htu" must not contain credentials`, nil)
+	}
+	if scheme := strings.ToLower(u.Scheme); scheme != "http" && scheme != "https" {
+		return invalidProof(`DPoP "htu" must be http or https`, nil)
+	}
+	req, err := url.Parse(reqURL)
+	if err != nil {
+		return fmt.Errorf("parsing the request's own URL: %w", err)
+	}
+	if helpers.OauthNormalizeHtu(u) != helpers.OauthNormalizeHtu(req) {
+		return invalidProof(`DPoP "htu" mismatch`, nil)
+	}
+	return nil
+}

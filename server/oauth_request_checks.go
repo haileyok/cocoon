@@ -1,15 +1,47 @@
 package server
 
 import (
+	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 
+	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/oauth/dpop"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo/v4"
 )
+
+// setOauthResponseHeaders sets the headers the reference puts on every PAR,
+// token and revocation response, errors included (create-oauth-middleware.ts
+// oauthHandler). A client that gets a nonce with each response seldom needs
+// to be refused for lack of one.
+func (s *Server) setOauthResponseHeaders(e echo.Context) {
+	h := e.Response().Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Pragma", "no-cache")
+	h.Set("DPoP-Nonce", s.oauthProvider.NextNonce())
+	h.Add("Access-Control-Expose-Headers", "DPoP-Nonce")
+}
+
+// oauthError answers a PAR, token or revocation request that failed with err,
+// and logs it. Only an *oautherr.Error says anything about itself to the client.
+func oauthError(e echo.Context, logger *slog.Logger, msg string, err error) error {
+	var oe *oautherr.Error
+	if errors.As(err, &oe) {
+		logger.Warn(msg, "error", err)
+		return oautherr.Respond(e, err)
+	}
+	logger.Error(msg, "error", err)
+	if errors.Is(e.Request().Context().Err(), context.Canceled) {
+		// The client left: not our failure. ServerError answers 499.
+		return helpers.ServerError(e, nil)
+	}
+	return oautherr.Respond(e, err)
+}
 
 // checkAtprotoAuthorizationRequest applies the reference's atproto checks on
 // an authorization request (request-manager.ts validate()): only the "code"
@@ -55,7 +87,7 @@ func replayRecordError(e echo.Context, err error) error {
 	case errors.Is(err, dpop.ErrReplayCacheFull):
 		return replayCacheFull(e)
 	case errors.Is(err, dpop.ErrProofReplayed):
-		return e.JSON(400, map[string]string{"error": "invalid_dpop_proof", "error_description": err.Error()})
+		return oautherr.Respond(e, err)
 	default:
 		// As the reference: a reused client assertion jti is invalid_grant.
 		return e.JSON(400, map[string]string{"error": "invalid_grant", "error_description": err.Error()})

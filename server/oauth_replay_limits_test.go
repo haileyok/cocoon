@@ -88,8 +88,8 @@ func TestParRecordsDpopProof(t *testing.T) {
 	if rec := pushPar(t, s, form, proof); rec.Code != 201 {
 		t.Fatalf("first push: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := pushPar(t, s, form, proof); rec.Code != 400 || decodeOauthError(t, rec) != "invalid_dpop_proof" {
-		t.Fatalf("replayed proof: %d %s, want 400 invalid_dpop_proof", rec.Code, rec.Body.String())
+	if rec := pushPar(t, s, form, proof); rec.Code != 401 || decodeOauthError(t, rec) != "invalid_dpop_proof" {
+		t.Fatalf("replayed proof: %d %s, want 401 invalid_dpop_proof", rec.Code, rec.Body.String())
 	}
 }
 
@@ -314,8 +314,8 @@ func TestTokenProofReplay(t *testing.T) {
 		t.Fatalf("exchange: %d %s", w.Code, w.Body.String())
 	}
 	refresh := url.Values{"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {resp.RefreshToken}}
-	if w := tokenRequest(t, s, refresh, proof); w.Code != 400 || decodeOauthError(t, w) != "invalid_dpop_proof" {
-		t.Fatalf("refresh with a used proof: %d %s, want 400 invalid_dpop_proof", w.Code, w.Body.String())
+	if w := tokenRequest(t, s, refresh, proof); w.Code != 401 || decodeOauthError(t, w) != "invalid_dpop_proof" {
+		t.Fatalf("refresh with a used proof: %d %s, want 401 invalid_dpop_proof", w.Code, w.Body.String())
 	}
 	// The replay is refused without revoking the session.
 	if w := tokenRequest(t, s, refresh, ""); w.Code != 200 {
@@ -439,8 +439,8 @@ func TestParFullReplayPoolFailsOpen(t *testing.T) {
 		if got := testutil.ToFloat64(metrics.OauthReplayUnrecorded.WithLabelValues("par_dpop")) - before; got != 1 {
 			t.Fatalf("unrecorded counter rose by %v, want 1", got)
 		}
-		if rec := pushPar(t, s, form, first); rec.Code != 400 || decodeOauthError(t, rec) != "invalid_dpop_proof" {
-			t.Fatalf("replay of a recorded proof: %d %s, want 400 invalid_dpop_proof", rec.Code, rec.Body.String())
+		if rec := pushPar(t, s, form, first); rec.Code != 401 || decodeOauthError(t, rec) != "invalid_dpop_proof" {
+			t.Fatalf("replay of a recorded proof: %d %s, want 401 invalid_dpop_proof", rec.Code, rec.Body.String())
 		}
 	})
 	t.Run("client assertion", func(t *testing.T) {

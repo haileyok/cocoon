@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/oauth/constants"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
@@ -281,5 +283,117 @@ func TestCheckProofHtuPath(t *testing.T) {
 		if !tt.ok && (err == nil || !strings.Contains(err.Error(), "htu")) {
 			t.Errorf("htu %s at %s: err = %v, want htu mismatch", tt.htu, tt.reqURL, err)
 		}
+	}
+}
+
+// The texts are the reference's: its own (dpop-manager.ts) and, after "Failed
+// to verify DPoP proof: ", those of its JWT library.
+func TestCheckProofErrorDescriptions(t *testing.T) {
+	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	s := newTestProofSigner(t)
+	now := time.Now().Unix()
+	token := "access-token"
+	type m = map[string]any
+	for _, tt := range []struct {
+		name  string
+		edit  func(header, claims m)
+		token *string
+		want  string
+		code  string
+	}{
+		{"no iat", func(_, c m) { delete(c, "iat") }, nil, `Failed to verify DPoP proof: missing required "iat" claim`, ""},
+		{"iat not a number", func(_, c m) { c["iat"] = "now" }, nil, `Failed to verify DPoP proof: "iat" claim must be a number`, ""},
+		{"old", func(_, c m) { c["iat"] = now - 300 }, nil, `Failed to verify DPoP proof: "iat" claim timestamp check failed (too far in the past)`, ""},
+		{"future", func(_, c m) { c["iat"] = now + 300 }, nil, `Failed to verify DPoP proof: "iat" claim timestamp check failed (it should be in the past)`, ""},
+		{"expired", func(_, c m) { c["exp"] = now - 300 }, nil, `Failed to verify DPoP proof: "exp" claim timestamp check failed`, ""},
+		{"typ", func(h, _ m) { h["typ"] = "JWT" }, nil, `Failed to verify DPoP proof: unexpected "typ" JWT header value`, ""},
+		{"no jwk", func(h, _ m) { delete(h, "jwk") }, nil, `Failed to verify DPoP proof: "jwk" (JSON Web Key) Header Parameter must be a JSON object`, ""},
+		{"private jwk", func(h, _ m) {
+			h["jwk"] = m{"kty": "EC", "crv": "P-256", "x": s.pubMap["x"], "y": s.pubMap["y"], "d": "AA"}
+		}, nil, `Failed to verify DPoP proof: "jwk" (JSON Web Key) Header Parameter must be a public key`, ""},
+		{"another key's jwk", func(h, _ m) { h["jwk"] = newTestProofSigner(t).pubMap }, nil, `Failed to verify DPoP proof: signature verification failed`, ""},
+		{"bad jwk", func(h, _ m) { h["jwk"] = m{"kty": "EC", "crv": "P-256"} }, nil, `Failed to verify DPoP proof`, ""},
+		{"crit", func(h, _ m) { h["crit"] = []string{"exp"} }, nil, `Failed to verify DPoP proof: Extension Header Parameter "exp" is not recognized`, ""},
+		{"nonce type", func(_, c m) { c["nonce"] = 1 }, nil, `Invalid DPoP "nonce" type`, ""},
+		{"no jti", func(_, c m) { delete(c, "jti") }, nil, `DPoP "jti" missing`, ""},
+		{"htm", func(_, c m) { c["htm"] = "post" }, nil, `DPoP "htm" mismatch`, ""},
+		{"no htu", func(_, c m) { delete(c, "htu") }, nil, `Invalid DPoP "htu" type`, ""},
+		{"relative htu", func(_, c m) { c["htu"] = "/oauth/par" }, nil, `DPoP "htu" is not a valid URL`, ""},
+		{"htu with credentials", func(_, c m) { c["htu"] = "https://u:p@pds.example.com/oauth/par" }, nil, `DPoP "htu" must not contain credentials`, ""},
+		{"htu scheme", func(_, c m) { c["htu"] = "ftp://pds.example.com/oauth/par" }, nil, `DPoP "htu" must be http or https`, ""},
+		{"htu", func(_, c m) { c["htu"] = "https://pds.example.com/oauth/token" }, nil, `DPoP "htu" mismatch`, ""},
+		{"no nonce", func(_, c m) { delete(c, "nonce") }, nil, `Authorization server requires nonce in DPoP proof`, "use_dpop_nonce"},
+		{"stale nonce", func(_, c m) { c["nonce"] = "stale" }, nil, `DPoP "nonce" mismatch`, "use_dpop_nonce"},
+		{"no ath", func(_, _ m) {}, &token, `DPoP "ath" mismatch`, ""},
+		{"ath", func(_, c m) { c["ath"] = "other" }, &token, `DPoP "ath" mismatch`, ""},
+		{"ath without a token", func(_, c m) { c["ath"] = "other" }, nil, `DPoP "ath" claim not allowed`, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			claims := jwt.MapClaims{
+				"jti": uuid.NewString(), "htm": http.MethodPost, "htu": "https://pds.example.com/oauth/par",
+				"iat": now, "nonce": dm.NextNonce(),
+			}
+			tok := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
+			tok.Header["typ"] = "dpop+jwt"
+			tok.Header["jwk"] = s.pubMap
+			tt.edit(tok.Header, claims)
+			proof, err := tok.SignedString(s.priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertProofError(t, dm, http.Header{"Dpop": {proof}}, tt.token, tt.code, tt.want)
+		})
+	}
+
+	// Failures that are not about a signed proof's contents.
+	valid := s.header(t, dm, time.Now()).Get("DPoP")
+	withHeader := func(h map[string]any) string {
+		h["typ"] = "dpop+jwt"
+		b, err := json.Marshal(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base64.RawURLEncoding.EncodeToString(b) + valid[strings.Index(valid, "."):]
+	}
+	for _, tt := range []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{"empty header", []string{""}, "DPoP header cannot be empty"},
+		{"two proofs", []string{valid, valid}, "Failed to verify DPoP proof: Invalid Compact JWS"},
+		{"not a JWT", []string{"junk"}, "Failed to verify DPoP proof: Invalid Compact JWS"},
+		{"header not JSON", []string{"a.b.c"}, "Failed to verify DPoP proof: JWS Protected Header is invalid"},
+		{"no alg", []string{withHeader(m{"jwk": s.pubMap})}, `Failed to verify DPoP proof: JWS "alg" (Algorithm) Header Parameter missing or invalid`},
+		{"unsigned", []string{withHeader(m{"alg": "none", "jwk": s.pubMap})}, "Failed to verify DPoP proof: alg none is not supported either by JOSE or your javascript runtime"},
+		{"symmetric alg", []string{withHeader(m{"alg": "HS256", "jwk": s.pubMap})}, "Failed to verify DPoP proof"},
+		{"another key type's alg", []string{withHeader(m{"alg": "RS256", "jwk": s.pubMap})}, "Failed to verify DPoP proof"},
+		{"no kty", []string{withHeader(m{"alg": "ES256", "jwk": m{}})}, `Failed to verify DPoP proof: Unsupported "kty" (Key Type) Parameter value`},
+		{"symmetric key", []string{withHeader(m{"alg": "HS256", "jwk": m{"kty": "oct", "k": "AAAA"}})}, `Failed to verify DPoP proof: "jwk" (JSON Web Key) Header Parameter must be a public key`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertProofError(t, dm, http.Header{"Dpop": tt.values}, nil, "", tt.want)
+		})
+	}
+}
+
+// assertProofError checks the error for a POST to /oauth/par. code "" means
+// the 401 invalid_dpop_proof.
+func assertProofError(t *testing.T, dm *Manager, h http.Header, token *string, code, want string) {
+	t.Helper()
+	status := 0 // oautherr's 400
+	if code == "" {
+		code, status = oautherr.InvalidDpopProof, http.StatusUnauthorized
+	}
+	_, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, token)
+	var oe *oautherr.Error
+	if !errors.As(err, &oe) {
+		t.Fatalf("err = %v, want an OAuth error", err)
+	}
+	if oe.Description != want || oe.Code != code || oe.Status != status {
+		t.Errorf("got %d %s %q, want %d %s %q", oe.Status, oe.Code, oe.Description, status, code, want)
+	}
+	if errors.Is(err, ErrUseDpopNonce) != (code == "use_dpop_nonce") {
+		t.Errorf("errors.Is(%v, ErrUseDpopNonce) is wrong", err)
 	}
 }

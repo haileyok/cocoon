@@ -21,6 +21,7 @@ type OauthRevokeRequest struct {
 func (s *Server) handleOauthRevoke(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleOauthRevoke")
+	s.setOauthResponseHeaders(e)
 
 	var req OauthRevokeRequest
 	if err := e.Bind(&req); err != nil {

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"errors"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -21,6 +20,7 @@ type OauthParResponse struct {
 func (s *Server) handleOauthPar(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleOauthPar")
+	s.setOauthResponseHeaders(e)
 
 	var parRequest provider.ParRequest
 	if err := e.Bind(&parRequest); err != nil {
@@ -51,19 +51,7 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 	// TODO: this seems wrong. should be a way to get the entire request url i believe, but this will work for now
 	dpopProof, err := s.oauthProvider.DpopManager.CheckProof(e.Request().Method, "https://"+s.config.Hostname+e.Request().URL.String(), e.Request().Header, nil)
 	if err != nil {
-		if errors.Is(err, dpop.ErrUseDpopNonce) {
-			nonce := s.oauthProvider.NextNonce()
-			if nonce != "" {
-				e.Response().Header().Set("DPoP-Nonce", nonce)
-				e.Response().Header().Add("access-control-expose-headers", "DPoP-Nonce")
-			}
-			logger.Error("nonce error: use_dpop_nonce", "headers", e.Request().Header)
-			return e.JSON(400, map[string]string{
-				"error": "use_dpop_nonce",
-			})
-		}
-		logger.Error("error getting dpop proof", "error", err)
-		return helpers.InputError(e, nil)
+		return oauthError(e, logger, "invalid dpop proof", err)
 	}
 
 	client, clientAuth, err := s.oauthProvider.AuthenticateClient(e.Request().Context(), parRequest.AuthenticateClientRequestBase, dpopProof, &provider.AuthenticateClientOptions{
@@ -108,15 +96,7 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 				// n.b. The reference PDS implementation is lenient to this
 				// behaviour currently but it's stated as deprecated.
 				// https://atproto.com/blog/oauth-improvements#deprecation-notice
-				nonce := s.oauthProvider.NextNonce()
-				if nonce != "" {
-					e.Response().Header().Set("DPoP-Nonce", nonce)
-					e.Response().Header().Add("access-control-expose-headers", "DPoP-Nonce")
-				}
-				logger.Error("no dpop_jkt and no dpop proof: use_dpop_nonce")
-				return e.JSON(400, map[string]string{
-					"error": "use_dpop_nonce",
-				})
+				return oauthError(e, logger, "no dpop_jkt and no dpop proof", dpop.ErrNonceRequired)
 			}
 		}
 	} else {

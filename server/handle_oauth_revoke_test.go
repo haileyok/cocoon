@@ -36,6 +36,13 @@ func newTestDpopProof(t *testing.T, s *Server, method, htu string, accessToken *
 
 func newTestDpopProofWithKey(t *testing.T, s *Server, method, htu string, accessToken *string, priv *ecdsa.PrivateKey) string {
 	t.Helper()
+	return newEditedDpopProof(t, s, method, htu, accessToken, priv, nil)
+}
+
+// newEditedDpopProof is newTestDpopProofWithKey with the JWT's header and
+// claims adjusted by edit before signing.
+func newEditedDpopProof(t *testing.T, s *Server, method, htu string, accessToken *string, priv *ecdsa.PrivateKey, edit func(header, claims map[string]any)) string {
+	t.Helper()
 	pub, err := jwk.FromRaw(priv.Public())
 	if err != nil {
 		t.Fatalf("build public jwk: %v", err)
@@ -64,6 +71,9 @@ func newTestDpopProofWithKey(t *testing.T, s *Server, method, htu string, access
 	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
 	token.Header["typ"] = "dpop+jwt"
 	token.Header["jwk"] = jwkMap
+	if edit != nil {
+		edit(token.Header, claims)
+	}
 
 	signed, err := token.SignedString(priv)
 	if err != nil {

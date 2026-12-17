@@ -583,11 +583,15 @@ func TestOauthCodeExchangeProtocolFailurePreservesGrant(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			s.echo.ServeHTTP(w, r)
-			if w.Code != 400 || countAuthRequests(t, s) != 1 {
+			wantCode := 400
+			if strings.Contains(name, "proof") {
+				wantCode = 401
+			}
+			if w.Code != wantCode || countAuthRequests(t, s) != 1 {
 				t.Fatalf("protocol failure consumed grant: %d %s", w.Code, w.Body.String())
 			}
-			if strings.HasPrefix(name, "missing proof") && decodeOauthError(t, w) != "invalid_dpop_proof" {
-				t.Fatalf("missing proof: %s, want invalid_dpop_proof", w.Body.String())
+			if wantCode == 401 && decodeOauthError(t, w) != "invalid_dpop_proof" {
+				t.Fatalf("%s: %s, want invalid_dpop_proof", name, w.Body.String())
 			}
 			w = httptest.NewRecorder()
 			s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
@@ -621,15 +625,15 @@ func TestOauthCodeExchangeReplayKeepsCode(t *testing.T) {
 				t.Fatalf("first exchange: %d %s", w.Code, w.Body.String())
 			}
 			replay := authorizationCodeRequest(t, s, exchange("second-code", assertion))
-			wantError := "invalid_grant"
+			wantCode, wantError := 400, "invalid_grant"
 			if replayed == "dpop proof" {
 				replay.Header.Set("DPoP", usedProof)
-				wantError = "invalid_dpop_proof"
+				wantCode, wantError = 401, "invalid_dpop_proof"
 			}
 			w = httptest.NewRecorder()
 			s.echo.ServeHTTP(w, replay)
-			if w.Code != 400 || decodeOauthError(t, w) != wantError {
-				t.Fatalf("replayed %s: %d %s, want 400 %s", replayed, w.Code, w.Body.String(), wantError)
+			if w.Code != wantCode || decodeOauthError(t, w) != wantError {
+				t.Fatalf("replayed %s: %d %s, want %d %s", replayed, w.Code, w.Body.String(), wantCode, wantError)
 			}
 			if countAuthRequests(t, s) != 1 || countOauthTokens(t, s) != 1 {
 				t.Fatalf("replayed %s burned the code: %d codes left, %d sessions", replayed, countAuthRequests(t, s), countOauthTokens(t, s))
