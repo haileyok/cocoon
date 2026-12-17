@@ -35,6 +35,8 @@ func TestRepoReadRefusals(t *testing.T) {
 		reads := func(did string) []string {
 			return []string{
 				"sync.getRepo?did=" + did,
+				"sync.getCheckout?did=" + did,
+				"sync.getHead?did=" + did,
 				"sync.getBlocks?did=" + did + "&cids=" + cid,
 				"sync.getRecord?did=" + did + "&collection=com.example.note&rkey=one",
 				"sync.getLatestCommit?did=" + did,
@@ -73,6 +75,8 @@ func TestRepoReadRefusals(t *testing.T) {
 		set("root", nil)
 		set("rev", "")
 		ask(t, "sync.getRepo?did="+acct.Did, answer{"InvalidRequest", "Could not find repo for DID: " + acct.Did})
+		ask(t, "sync.getCheckout?did="+acct.Did, answer{"InvalidRequest", "Could not find repo for DID: " + acct.Did})
+		ask(t, "sync.getHead?did="+acct.Did, answer{"HeadNotFound", "Could not find root for DID: " + acct.Did})
 		ask(t, "sync.getLatestCommit?did="+acct.Did, answer{"RepoNotFound", "Could not find root for DID: " + acct.Did})
 		ask(t, "sync.getRecord?collection=com.example.note&rkey=one&did="+acct.Did, answer{"InvalidRequest", "Could not find repo for DID: " + acct.Did})
 		w = serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepoStatus?did="+acct.Did, "", nil)

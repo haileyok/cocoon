@@ -68,6 +68,8 @@ func TestRepoReadChecksTheRepoServed(t *testing.T) {
 		{"com.atproto.sync.getBlocks", "did", "&cids=" + root.String(), takendown},
 		{"com.atproto.sync.getLatestCommit", "did", "", takendown},
 		{"com.atproto.sync.getRepo", "did", "", takendown},
+		{"com.atproto.sync.getCheckout", "did", "", takendown},
+		{"com.atproto.sync.getHead", "did", "", takendown},
 		{"com.atproto.sync.listBlobs", "did", "", takendown},
 		{"com.atproto.sync.getBlob", "did", "&cid=" + blobCID.String(), takendown},
 	}

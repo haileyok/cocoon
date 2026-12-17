@@ -754,6 +754,8 @@ func (s *Server) addRoutes() {
 	method("com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
 	method("com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getHead", s.handleSyncGetHead, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getCheckout", s.handleSyncGetCheckout, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.subscribeRepos", s.handleSyncSubscribeRepos)
 	method("com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
