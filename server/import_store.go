@@ -44,11 +44,12 @@ import (
 
 // importBatchRows and importBatchBytes are how much an import changes in one
 // transaction. The bytes are those that reach the database, roughly: a key
-// counts once for the table and once for each index it is in. Variables, so that
-// tests can make them small.
+// counts once for the table and once for each index it is in. A transaction writes
+// every page that it changes to the disk, so larger ones write less in all, but
+// other writers wait longer for each. Variables, so that tests can make them small.
 var (
-	importBatchRows  = 500
-	importBatchBytes = 512 << 10
+	importBatchRows  = 2000
+	importBatchBytes = 1 << 20
 )
 
 // An import writes faster than a slow disk can take it. While SQLite's WAL has
