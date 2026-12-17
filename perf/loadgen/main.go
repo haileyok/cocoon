@@ -45,6 +45,7 @@ type config struct {
 	serverPID   int
 	metrics     string
 	wal         string
+	window      string
 }
 
 func main() {
@@ -71,6 +72,7 @@ func main() {
 	flag.IntVar(&cfg.serverPID, "server-pid", 0, "also report what this process used: CPU, disk writes, allocations, GC and peak RSS")
 	flag.StringVar(&cfg.metrics, "metrics", "http://127.0.0.1:2584", "server metrics listener, for -server-pid")
 	flag.StringVar(&cfg.wal, "wal", "", "SQLite WAL to report the peak size of, for -server-pid")
+	flag.StringVar(&cfg.window, "window", "", "when the measured time starts, write \"SERVER-PID SECONDS OUT\" to this file, for instructions.sh")
 	flag.Parse()
 
 	seed, err := pclient.LoadSeed(cfg.seedPath)
@@ -119,6 +121,12 @@ func main() {
 	}
 	start := time.Now()
 	watch := startServerWatch(cfg.serverPID, cfg.metrics, cfg.wal)
+	if cfg.window != "" {
+		line := fmt.Sprintf("%d %.1f %s\n", cfg.serverPID, cfg.duration.Seconds(), cfg.outPath)
+		if err := os.WriteFile(cfg.window+".new", []byte(line), 0o644); err == nil {
+			_ = os.Rename(cfg.window+".new", cfg.window)
+		}
+	}
 	close(lg.measuring)
 	go lg.progress(runCtx, start)
 	<-runCtx.Done()
