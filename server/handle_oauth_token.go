@@ -14,7 +14,6 @@ import (
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/db"
-	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
@@ -60,7 +59,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 	})
 	if err != nil {
 		logger.Error("error authenticating client", "client_id", req.ClientID, "error", err)
-		return helpers.InputError(e, to.StringPtr(err.Error()))
+		return oautherr.Respond(e, err)
 	}
 	// Every client here is DPoP-bound. Like the reference's authenticateClient
 	// at the token endpoint, refuse a request without a proof before the code

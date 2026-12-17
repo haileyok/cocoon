@@ -123,6 +123,7 @@ func browserSignin(t *testing.T, s *Server, account *testAccount, password strin
 	form := url.Values{"username": {account.Handle}, "password": {password}}
 	r := httptest.NewRequest("POST", "/account/signin", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", "http://"+r.Host)
 	w := httptest.NewRecorder()
 	s.echo.ServeHTTP(w, r)
 	if w.Code != 303 || w.Header().Get("Location") != "/account" {

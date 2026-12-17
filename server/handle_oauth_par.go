@@ -4,7 +4,6 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
@@ -50,7 +49,7 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 	})
 	if err != nil {
 		logger.Error("error authenticating client", "client_id", parRequest.ClientID, "error", err)
-		return helpers.InputError(e, to.StringPtr(err.Error()))
+		return oautherr.Respond(e, err)
 	}
 
 	if requested.DpopJkt == nil {

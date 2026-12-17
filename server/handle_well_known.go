@@ -7,6 +7,7 @@ import (
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/oauth/dpop"
+	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -19,10 +20,6 @@ var (
 		"transition:chat.bsky",
 	}
 )
-
-// clientAssertionAlgs are the algorithms a client may sign its assertions
-// with, in the reference's order.
-var clientAssertionAlgs = []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES256K", "ES384", "ES512"}
 
 // oauthDocumentCacheControl lets clients keep the OAuth metadata documents and
 // the signing keys as long as the reference does.
@@ -145,7 +142,7 @@ func (s *Server) handleOauthAuthorizationServer(e echo.Context) error {
 		AuthorizationEndpoint:             fmt.Sprintf("https://%s/oauth/authorize", s.config.Hostname),
 		TokenEndpoint:                     fmt.Sprintf("https://%s/oauth/token", s.config.Hostname),
 		TokenEndpointAuthMethodsSupported: []string{"none", "private_key_jwt"},
-		TokenEndpointAuthSigningAlgValuesSupported: clientAssertionAlgs,
+		TokenEndpointAuthSigningAlgValuesSupported: provider.ClientAssertionAlgs,
 		RevocationEndpoint:                         fmt.Sprintf("https://%s/oauth/revoke", s.config.Hostname),
 		PushedAuthorizationRequestEndpoint:         fmt.Sprintf("https://%s/oauth/par", s.config.Hostname),
 		RequirePushedAuthorizationRequests:         true,

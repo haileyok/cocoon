@@ -35,7 +35,7 @@ func attachOauthProviderWith(t *testing.T, s *Server, edit func(*provider.Args))
 	t.Helper()
 	args := provider.Args{
 		Hostname:          testHostname,
-		ClientManagerArgs: client.ManagerArgs{Cli: http.DefaultClient, Logger: s.logger},
+		ClientManagerArgs: client.ManagerArgs{Cli: clientDocsHTTP, Logger: s.logger},
 		DpopManagerArgs: dpop.ManagerArgs{
 			NonceSecret:           []byte("test-nonce-secret"),
 			NonceRotationInterval: time.Hour,

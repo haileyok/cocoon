@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"strings"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
 
@@ -38,16 +40,27 @@ func bodyLimitForRoute(path string) int64 {
 }
 
 func payloadTooLarge(e echo.Context) error {
-	return e.JSON(http.StatusRequestEntityTooLarge, map[string]string{
-		"error":   "PayloadTooLarge",
-		"message": "request entity too large",
-	})
+	return xrpc.Fail(e, http.StatusRequestEntityTooLarge, "PayloadTooLargeError", "request entity too large")
 }
 
-// requestBodyLimit caps every request body by its route, so an anonymous
-// request can't make a handler buffer an arbitrarily large body. It runs after
+// requestBodyLimit applies limitBody to the routes that don't go through
+// addRoutes' method, which applies it after authentication. It runs after
 // routing, so e.Path() is the matched route pattern.
 func requestBodyLimit(next echo.HandlerFunc) echo.HandlerFunc {
+	limited := limitBody(next)
+	return func(e echo.Context) error {
+		nsid, isMethod := strings.CutPrefix(e.Path(), "/xrpc/")
+		// The Spaces methods have their own registration (space_routes.go).
+		if isMethod && !strings.HasPrefix(nsid, "com.atproto.space.") && !strings.HasPrefix(nsid, "com.atproto.memberspace.") {
+			return next(e)
+		}
+		return limited(e)
+	}
+}
+
+// limitBody caps a request's body by its route, so that no request can make a
+// handler buffer an arbitrarily large one.
+func limitBody(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
 		limit := bodyLimitForRoute(e.Path())
 		req := e.Request()
@@ -63,7 +76,7 @@ func requestBodyLimit(next echo.HandlerFunc) echo.HandlerFunc {
 			// the handler makes of a truncated body.
 			buf, err := io.ReadAll(io.LimitReader(req.Body, limit+1))
 			if err != nil {
-				return e.JSON(http.StatusBadRequest, map[string]string{"error": "InvalidRequest", "message": "could not read request body"})
+				return xrpc.Write(e, xrpc.NewError(http.StatusBadRequest, "BadRequestError", "request aborted").Wrap(err))
 			}
 			if int64(len(buf)) > limit {
 				return payloadTooLarge(e)

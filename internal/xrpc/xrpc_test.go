@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -272,6 +273,11 @@ func TestPaths(t *testing.T) {
 		{"HEAD", "/xrpc/_health", 200, "healthy"},
 		{"GET", "/xrpc/", 400, bad},
 		{"GET", "/xrpc", 400, bad},
+		{"GET", "/xrpc//", 400, bad},
+		{"GET", "/xrpc/_health/", 200, "healthy"},
+		{"GET", "/xrpc/com.atproto.server.describeServer/?a=1", 200, "/xrpc/com.atproto.server.describeServer /xrpc/com.atproto.server.describeServer/?a=1"},
+		{"GET", "/xrpc/com.atproto.server.describeServer//", 400, bad},
+		{"GET", "/xrpc/app.bsky.feed.getTimeline/", 200, "proxied /xrpc/app.bsky.feed.getTimeline"},
 		{"GET", "/xrpc/a", 400, bad},
 		{"GET", "/xrpc/com.atproto.server.describeServer/x", 400, bad},
 		{"GET", "/xrpc/com.atproto.server%2edescribeServer", 400, bad},
@@ -283,6 +289,105 @@ func TestPaths(t *testing.T) {
 		e.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
 		if rec.Code != tc.status || rec.Body.String() != tc.want {
 			t.Errorf("%s %s: got %d %s, want %d %s", tc.method, tc.path, rec.Code, rec.Body, tc.status, tc.want)
+		}
+	}
+}
+
+// TestJSONSerializer checks JSON responses against what express sends for the
+// same bodies: the ETag is the one the npm package gives.
+func TestJSONSerializer(t *testing.T) {
+	const charset = "application/json; charset=utf-8"
+	e := echo.New()
+	e.JSONSerializer = JSONSerializer{}
+	e.HTTPErrorHandler = ErrorHandler
+	status := 200
+	h := func(c echo.Context) error { return c.JSON(status, map[string]string{"a": "<b>&"}) }
+	e.GET("/xrpc/a.b", h)
+	e.POST("/xrpc/a.b", h)
+	e.GET("/oauth/x", h)
+	e.GET("/ld", func(c echo.Context) error {
+		c.Response().Header().Set("Content-Type", "application/ld+json")
+		return h(c)
+	})
+	e.GET("/bad", func(c echo.Context) error { return c.JSON(200, func() {}) })
+	const body, tag = `{"a":"<b>&"}`, `W/"c-aJzq1XpKfJyKMkpzCARYytK8xCg"`
+	type headers map[string]string
+	for _, tc := range []struct {
+		name, method, path string
+		header             headers
+		status, wantStatus int
+		contentType, etag  string
+	}{
+		{"plain", "GET", "/xrpc/a.b", nil, 200, 200, charset, tag},
+		{"post", "POST", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 200, charset, ""},
+		{"error", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 400, 400, charset, ""},
+		{"oauth", "GET", "/oauth/x", nil, 200, 200, "application/json", tag},
+		{"own type", "GET", "/ld", nil, 200, 200, "application/ld+json", tag},
+		{"same tag", "GET", "/xrpc/a.b", headers{"If-None-Match": tag}, 200, 304, "", tag},
+		{"one of several, strong", "GET", "/xrpc/a.b", headers{"If-None-Match": `"x", ` + tag[2:]}, 200, 304, "", tag},
+		{"any", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 304, "", tag},
+		{"another tag", "GET", "/xrpc/a.b", headers{"If-None-Match": `W/"c-x"`}, 200, 200, charset, tag},
+		{"reload", "GET", "/xrpc/a.b", headers{"If-None-Match": tag, "Cache-Control": "max-age=0, No-Cache"}, 200, 200, charset, tag},
+		{"unencodable", "GET", "/bad", nil, 200, 500, charset, ""},
+	} {
+		status = tc.status
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		for k, v := range tc.header {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		want := body
+		switch tc.wantStatus {
+		case 304:
+			want = ""
+		case 500:
+			want = `{"error":"InternalServerError","message":"Internal Server Error"}`
+		}
+		length := strconv.Itoa(len(want))
+		if want == "" {
+			length = ""
+		}
+		if h := rec.Header(); rec.Code != tc.wantStatus || rec.Body.String() != want || h.Get("Content-Type") != tc.contentType ||
+			h.Get("ETag") != tc.etag || h.Get("Content-Length") != length {
+			t.Errorf("%s: %d %q %v", tc.name, rec.Code, rec.Body, h)
+		}
+	}
+}
+
+// Whoever reads the query after the parameters were checked sees what
+// GetParams returns, in the middleware behind the check as in the handler.
+func TestQueryParamAgreesWithGetParams(t *testing.T) {
+	const nsid, did = "com.atproto.sync.getLatestCommit", "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
+	var checked, served string
+	e := echo.New()
+	Handle(e, nsid, func(c echo.Context) error {
+		p, err := GetParams(c, nsid)
+		if err != nil {
+			return Write(c, err)
+		}
+		served = p.String("did")
+		return c.String(200, OriginalURI(c))
+	}, func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			checked = c.QueryParam("did")
+			return next(c)
+		}
+	})
+	CompleteRoutes(e)
+	for _, q := range []string{
+		"did=" + did, "did=&did=" + did, "did&did=" + did, "did=" + did + "&did=", "&&did=" + did + "&",
+		"%64id=" + did, "did=&%64id=" + did, "=x&did=" + did, "did=" + did + "&other=a;b",
+	} {
+		checked, served = "", ""
+		w := httptest.NewRecorder()
+		target := "/xrpc/" + nsid + "?" + q
+		e.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+		if w.Code != 200 || checked != did || served != did {
+			t.Errorf("%s: %d, checked %q, served %q", q, w.Code, checked, served)
+		}
+		if got := w.Body.String(); got != target {
+			t.Errorf("the client asked for %s, not %s", target, got)
 		}
 	}
 }

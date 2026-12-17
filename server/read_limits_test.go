@@ -128,7 +128,7 @@ func TestRequestBodyLimit(t *testing.T) {
 		t.Fatalf("small body refused: %d", w.Code)
 	}
 	w, body := post("/xrpc/com.atproto.server.createSession", 8<<20, false)
-	if w.Code != http.StatusRequestEntityTooLarge || errorName(w) != "PayloadTooLarge" || body.read != 0 {
+	if w.Code != http.StatusRequestEntityTooLarge || errorName(w) != "PayloadTooLargeError" || body.read != 0 {
 		t.Fatalf("declared 8 MiB body: %d %s, read %d bytes", w.Code, w.Body.String(), body.read)
 	}
 	w, body = post("/xrpc/com.atproto.server.createSession", 8<<20, true)
@@ -137,6 +137,14 @@ func TestRequestBodyLimit(t *testing.T) {
 	}
 	if w, _ := post("/xrpc/com.atproto.server.createSession", 10, true); w.Code == http.StatusRequestEntityTooLarge {
 		t.Fatal("small chunked body refused")
+	}
+	// Who is asking comes first, as in the reference, and nothing is read from
+	// someone who may not.
+	for _, chunked := range []bool{false, true} {
+		w, body = post("/xrpc/com.atproto.repo.createRecord", 8<<20, chunked)
+		if w.Code != http.StatusUnauthorized || body.read != 0 {
+			t.Fatalf("8 MiB body without a session (chunked %v): %d %s, read %d bytes", chunked, w.Code, w.Body.String(), body.read)
+		}
 	}
 
 	// Routes with their own limits, and the proxy, are not cut to 150 KiB.
