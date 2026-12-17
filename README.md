@@ -221,7 +221,8 @@ arrive, the import gets HTTP 409 `InvalidSwap` and changes nothing.
 An import is written in many short transactions, so that other accounts can write
 meanwhile. The importing account's own reads and writes wait until it ends. That
 takes seconds for most repositories, and minutes for one that is full of references
-to blobs.
+to blobs. On a spinning disk a large repository takes minutes too, because the
+import waits for the disk, so that the others don't have to.
 
 An import that has begun to change the repository goes on if its client leaves. If
 it fails or the server stops, the old repository is put back, after a stop when

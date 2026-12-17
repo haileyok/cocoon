@@ -27,7 +27,7 @@ type SQLitePool struct {
 	*sql.DB
 	turn    chan struct{} // holds one while someone has the turn
 	maxWait time.Duration
-	wrote   chan struct{} // holds one: a writer has ended since this was last received
+	wrote   chan struct{} // holds one: there may be something for KeepCheckpointed to do
 }
 
 // NewSQLitePool returns a pool of db's connections.
@@ -49,9 +49,14 @@ func (p *SQLitePool) take(ctx context.Context) error {
 	}
 }
 
-// end gives the turn back and tells KeepCheckpointed.
+// end gives the turn back.
 func (p *SQLitePool) end() {
 	<-p.turn
+	p.wake()
+}
+
+// wake makes KeepCheckpointed look at the WAL.
+func (p *SQLitePool) wake() {
 	select {
 	case p.wrote <- struct{}{}:
 	default:

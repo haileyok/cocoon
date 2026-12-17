@@ -51,6 +51,16 @@ var (
 	importBatchBytes = 512 << 10
 )
 
+// An import writes faster than a slow disk can take it. While SQLite's WAL has
+// importWALPages pages or more, it waits for checkpointRoutine to copy them: at
+// sqliteWalSafetyLimit a commit does that, and every other writer waits for it. Half
+// of that is left for what others write during the copying, which can take minutes.
+// After importCheckpointWait the import goes on anyway, so that it ends.
+var (
+	importWALPages       = sqliteWalSafetyLimit / 2
+	importCheckpointWait = 10 * time.Minute
+)
+
 // importPageRows is how many rows are read at a time where reading all of them
 // would take too much memory.
 var importPageRows = 500
@@ -323,14 +333,18 @@ func (s *Server) lockRepo(ctx context.Context, did string) (func(), error) {
 // repoRows changes the rows of did's repo, a few in each transaction. The caller
 // holds the repo's write lock.
 type repoRows struct {
-	s   *Server
-	ctx context.Context
-	did string
+	s       *Server
+	ctx     context.Context
+	did     string
+	hurried bool // no longer waits for checkpoints
 }
 
 // transact changes some rows, and then leaves the database to others for as long
 // as that took: see finishAccountDeletion.
 func (r *repoRows) transact(change func(tx *db.DB) error) error {
+	if err := r.waitForCheckpoint(); err != nil {
+		return err
+	}
 	start := time.Now()
 	if err := r.s.db.Transaction(r.ctx, change); err != nil {
 		return err
@@ -342,6 +356,23 @@ func (r *repoRows) transact(change func(tx *db.DB) error) error {
 		}
 	}
 	return nil
+}
+
+// waitForCheckpoint waits as importWALPages says.
+func (r *repoRows) waitForCheckpoint() error {
+	pool, ok := r.s.db.Client().ConnPool.(*db.SQLitePool)
+	if !ok || r.hurried {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, importCheckpointWait)
+	defer cancel()
+	err := pool.WaitForCheckpoint(ctx, importWALPages)
+	if ctx.Err() != nil && r.ctx.Err() == nil {
+		r.hurried = true
+		r.s.logger.Warn("an import goes on although SQLite's write-ahead log (WAL) has not been copied into the database file: either something has been reading the database for long, or the disk is too slow or failing. Writes may have to wait for the copying", "did", r.did, "waited", importCheckpointWait.String())
+		return nil
+	}
+	return err
 }
 
 // rowBatch collects rows until there are enough for a transaction. They have to

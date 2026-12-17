@@ -329,6 +329,83 @@ func TestImportWritesInIndexOrder(t *testing.T) {
 	}
 }
 
+// An import writes faster than a slow disk takes it. When the WAL is over the limit
+// for commits, one of them copies it, and every writer waits. That took 43 s on a
+// simulated spinning disk, and creates of other accounts failed.
+func TestImportWaitsForCheckpoints(t *testing.T) {
+	for _, stuck := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stuck=%v", stuck), func(t *testing.T) {
+			defer fatalFailure(t)
+			oldPages, oldWait := importWALPages, importCheckpointWait
+			defer func() { importWALPages, importCheckpointWait = oldPages, oldWait }()
+			if stuck {
+				importCheckpointWait = 200 * time.Millisecond
+			}
+			mdb, done := newSeqRunner(t, "sqlite").open()
+			defer done()
+			pool := db.NewSQLitePool(mdb.pool) // as SQLiteDialector does
+			mdb.gdb.ConnPool, mdb.gdb.Statement.ConnPool = pool, pool
+			w, a := importWorld(t, mdb)
+			defer func() { w.stopEvts() }()
+			ctx, stop := context.WithCancel(t.Context())
+			kept := make(chan error, 1)
+			go func() { kept <- pool.KeepCheckpointed(ctx, 100) }()
+			defer func() {
+				stop()
+				if err := <-kept; err != nil {
+					t.Error(err)
+				}
+			}()
+			walPages := func() int64 {
+				size, _, err := pool.WALSize(t.Context())
+				w.must(err, "size of the WAL")
+				return size / 4096
+			}
+
+			// A long read keeps the checkpoints from copying what comes after it.
+			read, err := mdb.pool.Conn(t.Context())
+			w.must(err, "connect")
+			defer read.Close()
+			for _, q := range []string{"BEGIN DEFERRED", "SELECT COUNT(*) FROM records"} {
+				_, err := read.ExecContext(t.Context(), q)
+				w.must(err, q)
+			}
+			car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
+			answer := make(chan *reply, 1)
+			importWALPages = int(walPages()) + 20 // the import writes about 80
+			go func() { answer <- w.session(t.Context(), a, importRequest(car)) }()
+			var got *reply
+			if stuck {
+				got = <-answer // it doesn't wait forever
+			} else {
+				eventually(t, "the WAL is as long as an import may make it", func() bool { return walPages() >= int64(importWALPages) })
+				select {
+				case got = <-answer:
+					t.Errorf("did not wait: %s", got)
+				case <-time.After(500 * time.Millisecond):
+				}
+				if n := walPages(); n > int64(importWALPages)+30 {
+					t.Errorf("the WAL has %d pages, want %d and one transaction's", n, importWALPages)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				_, err := pool.ExecContext(ctx, "UPDATE repos SET rev = rev WHERE did = ?", "did:example:other")
+				w.must(err, "another write meanwhile")
+			}
+			_, err = read.ExecContext(t.Context(), "ROLLBACK")
+			w.must(err, "end the read")
+			if got == nil {
+				got = <-answer
+			}
+			if got.code != 200 {
+				t.Fatalf("import: %s", got)
+			}
+			w.imported(a, recs)
+			w.checkAll()
+		})
+	}
+}
+
 // waitForImports returns once n imports of did hold or wait for its place.
 func waitForImports(t *testing.T, s *Server, did string, n int) {
 	t.Helper()

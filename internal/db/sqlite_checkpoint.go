@@ -56,6 +56,25 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 	}
 }
 
+// WaitForCheckpoint returns once the WAL has fewer than pages pages, or the next
+// writer starts it over. Who writes much in many transactions calls it before each:
+// a slow disk can take minutes to copy the WAL, and once that is over the limit for
+// commits, one of them copies all of it while every writer waits.
+func (p *SQLitePool) WaitForCheckpoint(ctx context.Context, pages int) error {
+	for {
+		total, copied, err := p.checkpoint(ctx, "NOOP")
+		if err != nil || total < pages || copied == total {
+			return err
+		}
+		p.wake() // KeepCheckpointed may have left some pages for the next writer
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(checkpointPause):
+		}
+	}
+}
+
 // checkpoint returns how many pages are in the WAL since it was last started
 // over, and how many of them are in the database file too. NOOP copies none.
 func (p *SQLitePool) checkpoint(ctx context.Context, mode string) (total, copied int, err error) {
