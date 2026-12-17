@@ -9,12 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/dpop"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/space"
 	"github.com/labstack/echo/v4"
@@ -254,87 +254,69 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 	return next(e)
 }
 
+// handleOauthSessionMiddleware authenticates a request that carries a DPoP
+// token, and applies the endpoint policy to that and to what
+// handleLegacySessionMiddleware authenticated.
 func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
 		ctx := e.Request().Context()
-		logger := s.logger.With("name", "handleOauthSessionMiddleware")
-
-		authheader := e.Request().Header.Get("authorization")
-		if authheader == "" {
-			return e.JSON(401, map[string]string{"error": "Unauthorized"})
+		setAuthHeaders(e)
+		scheme, accessToken, err := parseAuthorization(e.Request())
+		if err != nil {
+			return xrpc.Write(e, err)
 		}
-
-		pts := strings.Split(authheader, " ")
-		if len(pts) != 2 {
-			return helpers.ServerError(e, nil)
+		if scheme == "" {
+			return xrpc.AuthMissing(e)
 		}
-
-		if pts[0] != "DPoP" {
+		if scheme != schemeDPoP {
 			return s.authorizeEndpoint(e, next)
 		}
 
-		accessToken := pts[1]
-
-		nonce := s.oauthProvider.NextNonce()
-		if nonce != "" {
+		if nonce := s.oauthProvider.NextNonce(); nonce != "" {
 			e.Response().Header().Set("DPoP-Nonce", nonce)
-			e.Response().Header().Add("access-control-expose-headers", "DPoP-Nonce")
+			e.Response().Header().Add("Access-Control-Expose-Headers", "DPoP-Nonce")
 		}
 
-		proof, err := s.oauthProvider.DpopManager.CheckProof(e.Request().Method, "https://"+s.config.Hostname+xrpc.OriginalURI(e), e.Request().Header, to.StringPtr(accessToken))
+		proof, err := s.oauthProvider.DpopManager.CheckProof(e.Request().Method, "https://"+s.config.Hostname+xrpc.OriginalURI(e), e.Request().Header, &accessToken)
 		if err != nil {
-			if errors.Is(err, dpop.ErrUseDpopNonce) {
-				e.Response().Header().Set("WWW-Authenticate", `DPoP error="use_dpop_nonce"`)
-				e.Response().Header().Add("access-control-expose-headers", "WWW-Authenticate")
-				return e.JSON(401, map[string]string{
-					"error": "use_dpop_nonce",
-				})
+			if !errors.Is(err, dpop.ErrUseDpopNonce) { // every client's first request
+				s.logger.Info("refused a DPoP proof", "error", err)
 			}
-			logger.Error("invalid dpop proof", "error", err)
-			return helpers.InputError(e, nil)
-		}
-
-		if proof == nil {
-			logger.Error("No DPoP proof")
-			return helpers.InputError(e, nil)
+			return refuseProof(e, err)
 		}
 
 		var oauthToken provider.OauthToken
 		if err := s.db.Raw(ctx, "SELECT * FROM oauth_tokens WHERE token = ?", nil, accessToken).Scan(&oauthToken).Error; err != nil {
-			logger.Error("error finding access token in db", "error", err)
-			return helpers.InputError(e, nil)
+			return xrpc.InternalError(e, fmt.Errorf("looking up an access token: %w", err))
 		}
-
 		if oauthToken.Token == "" {
-			e.Response().Header().Set("WWW-Authenticate", `DPoP error="invalid_token", error_description="Token is invalid"`)
-			e.Response().Header().Add("access-control-expose-headers", "WWW-Authenticate")
-			return e.JSON(401, map[string]string{
-				"error":             "invalid_token",
-				"error_description": "Token is invalid",
-			})
+			// Not one of ours, or no longer. A password session's token sent
+			// with this scheme ends up here too.
+			if strings.Count(accessToken, ".") != 2 {
+				return refuseOauthRequest(e, "invalid_token", "Malformed token")
+			}
+			return refuseOauthRequest(e, "invalid_token", "Invalid token")
 		}
-
-		if *oauthToken.Parameters.DpopJkt != proof.JKT {
-			logger.Error("jkt mismatch", "token", oauthToken.Parameters.DpopJkt, "proof", proof.JKT)
-			return helpers.InputError(e, to.StringPtr("dpop jkt mismatch"))
+		if proof == nil {
+			return refuseOauthRequest(e, "invalid_dpop_proof", "DPoP proof required")
 		}
-
+		if jkt := oauthToken.Parameters.DpopJkt; jkt == nil || *jkt != proof.JKT {
+			return refuseOauthRequest(e, "invalid_token", "Invalid DPoP key binding")
+		}
 		if time.Now().After(oauthToken.ExpiresAt) {
-			e.Response().Header().Set("WWW-Authenticate", `DPoP error="invalid_token", error_description="Token expired"`)
-			e.Response().Header().Add("access-control-expose-headers", "WWW-Authenticate")
-			return e.JSON(401, map[string]string{
-				"error":             "invalid_token",
-				"error_description": "Token expired",
-			})
+			return refuseOauthRequest(e, "invalid_token", "Token expired at "+oauthToken.ExpiresAt.UTC().Format("2006-01-02T15:04:05.000Z"))
 		}
 
 		repo, err := s.getRepoActorByDid(ctx, oauthToken.Sub)
-		if err != nil {
-			logger.Error("could not find actor in db", "error", err)
-			return helpers.ServerError(e, nil)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return xrpc.InternalError(e, fmt.Errorf("looking up the account of an access token: %w", err))
 		}
-		if oauthToken.SessionVersion != repo.SessionVersion {
-			return helpers.InvalidTokenError(e)
+		// A password reset, a takedown or a deletion ended the session. Where
+		// cocoon compares versions the reference deletes the token, and so has
+		// to say what it says of an unknown one: it is this answer that makes
+		// the official client refresh, or sign out if that fails.
+		if err != nil || oauthToken.SessionVersion != repo.SessionVersion {
+			return refuseOauthRequest(e, "invalid_token", "Invalid token")
 		}
 
 		// Record the proof only now that it is bound to a live token, so
@@ -345,12 +327,7 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			if errors.Is(err, dpop.ErrReplayCacheFull) {
 				return replayCacheFull(e)
 			}
-			e.Response().Header().Set("WWW-Authenticate", `DPoP error="invalid_dpop_proof", error_description="DPoP proof replayed"`)
-			e.Response().Header().Add("access-control-expose-headers", "WWW-Authenticate")
-			return e.JSON(401, map[string]string{
-				"error":             "invalid_dpop_proof",
-				"error_description": "DPoP proof replayed",
-			})
+			return refuseOauthRequest(e, "invalid_dpop_proof", "DPoP proof replayed")
 		}
 
 		e.Set("repo", repo)
@@ -361,6 +338,36 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 
 		return s.authorizeEndpoint(e, next)
 	}
+}
+
+// refuseProof answers a resource request whose DPoP proof CheckProof refused.
+func refuseProof(e echo.Context, err error) error {
+	var oe *oautherr.Error
+	switch {
+	case errors.As(err, &oe):
+		return refuseOauthRequest(e, oe.Code, oe.Description)
+	case errors.Is(err, dpop.ErrUseDpopNonce):
+		return refuseOauthRequest(e, "use_dpop_nonce", "Authorization server requires nonce in DPoP proof")
+	}
+	return refuseOauthRequest(e, "invalid_dpop_proof", "Failed to verify DPoP proof")
+}
+
+// dpopAlgs are the algorithms the reference names in its challenges.
+const dpopAlgs = "RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES256K ES384 ES512"
+
+// refuseOauthRequest answers a resource request that failed on its token or its
+// proof: an XRPC error body with the OAuth error in it, and the challenge that
+// OAuth clients go by. Like the reference it leaves a description that holds a
+// double quote out of the challenge, rather than escape it.
+func refuseOauthRequest(e echo.Context, code, description string) error {
+	challenge := fmt.Sprintf(`DPoP algs="%s", error="%s"`, dpopAlgs, code)
+	if !strings.Contains(description, `"`) {
+		challenge += fmt.Sprintf(`, error_description="%s"`, description)
+	}
+	h := e.Response().Header()
+	h.Set("WWW-Authenticate", challenge)
+	h.Add("Access-Control-Expose-Headers", "WWW-Authenticate")
+	return xrpc.Fail(e, http.StatusUnauthorized, code, description)
 }
 
 // takendownSessionAllowed lists what a taken-down account's restricted

@@ -1,6 +1,9 @@
 package server
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/identity"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -226,5 +230,59 @@ func TestServiceTokenIssuerResolution(t *testing.T) {
 		if got != want {
 			t.Errorf("a PLC directory that answers %d: got %v, want %v", tc.plc, got, want)
 		}
+	}
+}
+
+// Official OAuth clients go by the challenge: they retry with a nonce on
+// use_dpop_nonce and refresh on invalid_token, if it came in WWW-Authenticate
+// with a 401 (oauth-client's fetch-dpop.ts and oauth-session.ts).
+func TestOauthResourceErrors(t *testing.T) {
+	s := newRoutedTestServer(t)
+	attachOauthProvider(t, s)
+	account := s.createTestAccount(t, "alice.test")
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const access, expired = "a.valid.token", "an.expired.token"
+	seedResourceGrant(t, s, account.Did, access, priv)
+	seedResourceGrant(t, s, account.Did, expired, priv)
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := s.db.Exec(t.Context(), "UPDATE oauth_tokens SET expires_at = ? WHERE token = ?", nil, at, expired).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	proofBy := func(key *ecdsa.PrivateKey, token string, edit ...func(jwt.MapClaims)) string {
+		return newTestDpopProofWithKey(t, s, http.MethodGet, "https://"+testHostname+getSessionPath, &token, key, edit...)
+	}
+	proof := func(token string) string { return proofBy(priv, token) }
+	noNonce := func(claims jwt.MapClaims) { delete(claims, "nonce") }
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, token, proof, code, message string }{
+		{"no proof", access, "", "invalid_dpop_proof", "DPoP proof required"},
+		{"unknown token", "not.a.token", proof("not.a.token"), "invalid_token", "Invalid token"},
+		{"not even a JWT", "abc", proof("abc"), "invalid_token", "Malformed token"},
+		{"expired", expired, proof(expired), "invalid_token", "Token expired at 2026-01-02T03:04:05.000Z"},
+		{"another key", access, proofBy(other, access), "invalid_token", "Invalid DPoP key binding"},
+		{"no nonce", access, proofBy(priv, access, noNonce), "use_dpop_nonce", "Authorization server requires nonce in DPoP proof"},
+	} {
+		got, h := askWith(t, s, "GET", getSessionPath, "DPoP "+tc.token, "DPoP", tc.proof)
+		if want := (authAnswer{401, tc.code, tc.message}); got != want {
+			t.Errorf("%s:\n got %v\nwant %v", tc.name, got, want)
+		}
+		challenge := `DPoP algs="RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES256K ES384 ES512", error="` + tc.code + `", error_description="` + tc.message + `"`
+		if h.Get("WWW-Authenticate") != challenge {
+			t.Errorf("%s:\n got WWW-Authenticate %s\nwant %s", tc.name, h.Get("WWW-Authenticate"), challenge)
+		}
+		exposed := strings.ToLower(strings.Join(h.Values("Access-Control-Expose-Headers"), ","))
+		if h.Get("DPoP-Nonce") == "" || !strings.Contains(exposed, "dpop-nonce") || !strings.Contains(exposed, "www-authenticate") {
+			t.Errorf("%s: nonce %q, exposed headers %q", tc.name, h.Get("DPoP-Nonce"), exposed)
+		}
+	}
+	if got, _ := askWith(t, s, "GET", getSessionPath, "dpop "+access, "DPoP", proof(access)); got.status != 200 {
+		t.Errorf("scheme in lower case: %v", got)
 	}
 }
