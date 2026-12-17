@@ -12,6 +12,13 @@ import (
 	"gorm.io/gorm"
 )
 
+// sameSubjectQuery reads the records of an account and collection that have a
+// backlink key. Another account can have records under the same key, so they
+// must not count towards the limit. The index on the key is the one to use: the
+// primary key would do for did and nsid, but reads all of the account's likes.
+// Neither SQLite nor PostgreSQL uses an index for an expression like did || ”.
+const sameSubjectQuery = "SELECT did, nsid, rkey, value FROM records WHERE backlink = ? AND did || '' = ? AND nsid || '' = ? LIMIT ?"
+
 // sameSubject returns deletes for the account's records that point at what
 // create's record does: the reference PDS's getBacklinkConflicts. Call it
 // under the repository's write lock. A batch holds maxWrites ops, so it leaves
@@ -21,18 +28,16 @@ func sameSubject(ctx context.Context, database *db.DB, did string, create Op) ([
 	if subject == "" {
 		return nil, nil
 	}
-	// The key alone selects the rows: naming did or nsid here could lead the
-	// planner to read all of the account's likes through the primary key.
 	var rows []models.Record
-	if err := database.Raw(ctx, "SELECT did, nsid, rkey, value FROM records WHERE backlink = ? LIMIT ?", nil,
-		*backlinks.Key(did, create.Collection, create.prepared.cbor), maxWrites-1).Scan(&rows).Error; err != nil {
+	if err := database.Raw(ctx, sameSubjectQuery, nil,
+		*backlinks.Key(did, create.Collection, create.prepared.cbor), did, create.Collection, maxWrites-1).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	var deletes []Op
 	for _, row := range rows {
 		// The key is a hash, and a version of cocoon without it may have
 		// changed the record since.
-		if row.Did == did && row.Nsid == create.Collection && backlinks.Subject(row.Nsid, row.Value) == subject {
+		if backlinks.Subject(row.Nsid, row.Value) == subject {
 			deletes = append(deletes, Op{Type: OpTypeDelete, Collection: row.Nsid, Rkey: &row.Rkey, implied: true})
 		}
 	}

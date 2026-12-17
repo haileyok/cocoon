@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/haileyok/cocoon/internal/backlinks"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
@@ -321,6 +322,47 @@ func TestMigrateBacklinks(t *testing.T) {
 	})
 }
 
+// Half of a key comes from the account, so an account made for it can have rows
+// under another's keys. However many there are, and wherever they are in the
+// index, they hide none of the account's own duplicates.
+func TestSameSubjectBehindForeignRows(t *testing.T) {
+	backlinkDatabases(t, func(t *testing.T, gdb *gorm.DB) {
+		if err := gdb.AutoMigrate(&models.Record{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := migrateBacklinks(gdb, slog.Default()); err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := prepareRecordMap(linkRecord("app.bsky.feed.like", postA, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		insert := func(did, nsid, rkey string) {
+			t.Helper()
+			rec := models.Record{Did: did, Nsid: nsid, Rkey: rkey, Value: prepared.cbor}
+			if err := gdb.Create(&rec).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := gdb.Exec("UPDATE records SET backlink = ? WHERE did = ? AND nsid = ? AND rkey = ?",
+				*backlinks.Key(userA, "app.bsky.feed.like", prepared.cbor), did, nsid, rkey).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range maxWrites {
+			insert(userB, "app.bsky.feed.like", fmt.Sprintf("before%d", i))
+			insert(userA, "app.bsky.feed.repost", fmt.Sprintf("before%d", i))
+		}
+		insert(userA, "app.bsky.feed.like", "own")
+		for i := range maxWrites {
+			insert(userB, "app.bsky.feed.like", fmt.Sprintf("later%d", i))
+		}
+		dups, err := sameSubject(context.Background(), db.NewDB(gdb), userA, Op{Collection: "app.bsky.feed.like", prepared: prepared})
+		if err != nil || len(dups) != 1 || *dups[0].Rkey != "own" {
+			t.Fatalf("duplicates %v, %v; want the account's own", dups, err)
+		}
+	})
+}
+
 // Neither query may read an account's likes one by one.
 func TestBacklinkQueryPlans(t *testing.T) {
 	backlinkDatabases(t, func(t *testing.T, gdb *gorm.DB) {
@@ -347,8 +389,8 @@ func TestBacklinkQueryPlans(t *testing.T) {
 				}
 			}
 			for query, index := range map[string]string{
-				"SELECT did, nsid, rkey, value FROM records WHERE backlink = 5 LIMIT 199":            "idx_records_backlink",
-				"SELECT did, nsid, rkey, value FROM records WHERE " + withoutBacklink + " LIMIT 500": "idx_records_without_backlink",
+				strings.NewReplacer("backlink = ?", "backlink = 5", "LIMIT ?", "LIMIT 199", "?", "'did:plc:x'").Replace(sameSubjectQuery): "idx_records_backlink",
+				"SELECT did, nsid, rkey, value FROM records WHERE " + withoutBacklink + " LIMIT 500":                                      "idx_records_without_backlink",
 			} {
 				rows, err := gdb.Raw(explain + query).Rows()
 				if err != nil {
