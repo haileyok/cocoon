@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -342,6 +343,11 @@ func (s *Server) spaceClient() *http.Client {
 	})
 	return s.spaceHTTP
 }
+
+// uriPattern is the reference's isValidUri, the Lexicon "uri" format.
+var uriPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:(?://)?[^\s\v\p{Z}\x{feff}/][^\s\v\p{Z}\x{feff}]*$`)
+
+func isURI(s string) bool { return uriPattern.MatchString(s) }
 
 // xrpcURL is where a service serves a method. As for the reference, that is at
 // the root of the endpoint's origin: a path, query or fragment in the endpoint
