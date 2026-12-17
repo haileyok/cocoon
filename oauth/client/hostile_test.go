@@ -84,3 +84,20 @@ func TestFirstDuplicate(t *testing.T) {
 		}
 	}
 }
+
+// The requested URI comes in a request body, and is as long as that allows.
+func TestLongRedirectURIsAreCheap(t *testing.T) {
+	var registered []string
+	for word := range strings.FieldsSeq(distinctWords(hostileSize/4, " ")) {
+		registered = append(registered, "http://[::1]/"+word)
+	}
+	c := &Client{Metadata: &Metadata{RedirectURIs: registered}}
+	wantCheap(t, func() {
+		if c.IsRedirectURIAllowed("http://[::1]/" + strings.Repeat("-", hostileSize/2)) {
+			t.Error("allowed")
+		}
+	})
+	if last := registered[len(registered)-1]; !c.IsRedirectURIAllowed(strings.Replace(last, "[::1]", "[::1]:49152", 1)) {
+		t.Errorf("%s refused on another port", last)
+	}
+}

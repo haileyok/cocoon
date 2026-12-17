@@ -8,32 +8,32 @@ type Client struct {
 	Keys []Key
 }
 
-// IsRedirectURIAllowed reports whether the client registered a redirect URI that
-// matches requestedURI.
+// IsRedirectURIAllowed reports whether the client registered requestedURI. Like
+// the reference's compareRedirectUri it wants an exact match, except that a
+// loopback URI registered without a port matches any port: a native app listens on
+// one the system picks, so it can't register it (RFC 8252 §7.3).
 func (c *Client) IsRedirectURIAllowed(requestedURI string) bool {
-	return slices.ContainsFunc(c.Metadata.RedirectURIs, func(registered string) bool {
-		return redirectURIMatches(registered, requestedURI)
+	if slices.Contains(c.Metadata.RedirectURIs, requestedURI) {
+		return true
+	}
+	// Parse it once. It and the list can both be long.
+	requested, err := parseWebURL(requestedURI)
+	if err != nil || !isLoopbackHost(requested.host) {
+		return false
+	}
+	return slices.ContainsFunc(c.Metadata.RedirectURIs, func(uri string) bool {
+		registered, err := parseWebURL(uri)
+		return err == nil && sameExceptPort(registered, requested)
 	})
 }
 
-// redirectURIMatches is the reference's compareRedirectUri: an exact match, except
-// that a loopback URI registered without a port matches any port. A native app
-// listens on one the system picks, so it can't register it (RFC 8252 §7.3).
-func redirectURIMatches(registered, requested string) bool {
-	if registered == requested {
-		return true
-	}
-	a, err := parseWebURL(registered)
-	if err != nil || !isLoopbackHost(a.host) {
-		return false
-	}
-	b, err := parseWebURL(requested)
-	if err != nil {
-		return false
-	}
+// sameExceptPort reports whether requested is registered, on any port if registered
+// has none.
+func sameExceptPort(registered, requested *webURL) bool {
+	a, b := *registered, *requested
 	if a.port == "" {
 		b.port = ""
 	}
 	a.rawPath, b.rawPath = "", ""
-	return *a == *b
+	return a == b
 }
