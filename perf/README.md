@@ -11,6 +11,10 @@ cocoon binary.
 - `seed/`: creates accounts, records, blobs and spaces, and writes `state/seed.json`.
 - `loadgen/`: the workloads.
 - `baseline.sh`: runs each workload once from a fresh snapshot restore.
+- `ab.sh`: compares builds or settings with alternating runs; `abstat/`
+  summarises what it wrote.
+- `ideal/`: the same writes as one `createRecord` in SQLite and nothing else,
+  as a floor to compare the server with.
 
 ## Quick start
 
@@ -47,16 +51,36 @@ All of them use `-duration` (default 90s, so a 45s recording fits) and
 | `writes` | `createRecord` 40%, `applyWrites` of 1-10 creates/updates/deletes 25%, `putRecord` 15%, `deleteRecord` 20%. 10% of writes go to 3 hot repos, so writes to one repo contend (`-hot-frac`). 2% go to the 50k and 200k repos (`-big-frac`). |
 | `sync-reads` | Unauthenticated: `sync.getRecord`, `repo.getRecord`, paged `listRecords`, `getBlocks`, `getLatestCommit`, `describeRepo`, `getBlob`, and `getRepo`, 10% of which are of the 50k and 200k repos. |
 | `firehose` | `-consumers` subscribeRepos clients (default 32). Half replay from cursor 1 (`-replay-frac`). `-writers` goroutines (default 8) create records, optionally capped by `-write-rate`. Reports events/s, live delivery lag (receive time minus the commit's `time`), and how long replayers take to catch up. `-verify` makes consumers verify commits against the stub PLC, as a relay would. |
-| `spaces` | Mirrors pikachu's traffic: `space.listRecords` is about 60% (own repo with a session, other members' repos with a space credential), then `getDelegationToken`, `putRecord`, `authorizeSpaceSync`, `getRecord`, `listRepoOps` and `getLatestCommit`. The last three ask for a MAC, as a syncer does. |
+| `spaces` | Mirrors the production server's traffic: `space.listRecords` is about 60% (own repo with a session, other members' repos with a space credential), then `getDelegationToken`, `putRecord`, `authorizeSpaceSync`, `getRecord`, `listRepoOps` and `getLatestCommit`. The last three ask for a MAC, as a syncer does. |
 | `mixed` | 30% writes, 40% sync reads and 30% spaces, with 2 live firehose consumers. |
+| `creates` | `createRecord` only, spread evenly over the normal repos. |
+| `prod` | Production's shape: 80% spaces, 17% sync reads, 3% creates, with 20 live firehose consumers. Use it with a low `-rate`. |
+| `op:NAME` | One operation only, such as `op:createRecord` or `op:getRepo.big` (the names are in `loadgen/ops.go`). With `-concurrency 1` it gives a request's own latency. |
 
 Each run prints per-operation count, rate, p50/p90/p99/max latency, MB/s and
-errors, plus any firehose stats.
+errors, plus any firehose stats. `-warmup` leaves the start of a run out of
+them. `-rate N` starts N operations a second at random times however slow the
+server is, instead of keeping `-concurrency` workers busy; latencies then
+include the queueing a real client would see. `-server-pid` adds what the
+server used: CPU, disk writes and allocations per operation, GC share, peak
+RSS and peak WAL size.
+
+## Comparing builds
+
+```bash
+go build -o /tmp/old ./cmd/cocoon   # in a worktree at the older commit
+go build -o /tmp/new ./cmd/cocoon
+CPUS=18-21 LOAD_CPUS=12-17 perf/ab.sh mytag 5 "writes spaces" new=/tmp/new old=/tmp/old same=/tmp/new
+```
+
+`same` is `new` again: the difference between those two is the noise. A
+difference between `new` and `old` no larger than that means nothing. If the
+builds have different schemas, give each its own snapshot (`old=/tmp/old@old`).
 
 ## Settings that matter
 
 - **CPU share:** `CPUS=0-3 perf/run-cocoon.sh start` pins cocoon with
-  taskset. Go then sets GOMAXPROCS to 4. Production pikachu has 32 cores but
+  taskset. Go then sets GOMAXPROCS to 4. The production server has 32 cores but
   shares them with other containers.
 - **Disk:** `/tmp` on penguin is tmpfs, so sqlite fsyncs cost nothing. For
   write profiles closer to production, put the state on NVMe:
