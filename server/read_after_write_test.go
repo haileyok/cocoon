@@ -1,10 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -513,6 +515,43 @@ func TestReadAfterWriteBoundsGrowth(t *testing.T) {
 	}
 }
 
+// Some frameworks write array parameters with brackets.
+func TestReadAfterWriteBracketParams(t *testing.T) {
+	f := newMergeFixture(t)
+	for _, method := range []string{"app.bsky.actor.getProfiles", "app.bsky.feed.getTimeline", "app.bsky.feed.getPostThread", "app.bsky.actor.getProfile"} {
+		f.answers[method] = "{}"
+	}
+	for _, tc := range []struct{ query, forwarded, refused string }{
+		{"app.bsky.actor.getProfiles?actors[]=did:web:a.test&actors%5B1%5D=did:web:b.test&x=1", "x=1&actors=did:web:a.test&actors=did:web:b.test", ""},
+		{"app.bsky.actor.getProfiles?actors[]=a", "", `Invalid AT identifier (got "a")`},
+		{"app.bsky.actor.getProfiles?actors[x]=did:web:a.test", "", `Missing required key "actors"`},
+		{"app.bsky.actor.getProfiles?actors[][]=did:web:a.test", "", `Missing required key "actors"`},
+		{"app.bsky.feed.getTimeline?limit[]=0", "", "integer too small (minimum 1, got 0)"},
+		{"app.bsky.feed.getTimeline?limit=5&limit[]=6", "", "Expected integer value type (got [5, 6])"},
+		{"app.bsky.feed.getTimeline?limit=5&cursor=a%20b%5D", "limit=5&cursor=a%20b%5D", ""},
+		{"app.bsky.feed.getPostThread?uri[]=at://did:web:a.test/app.bsky.feed.post/a", "uri=at://did:web:a.test/app.bsky.feed.post/a", ""},
+		{"app.bsky.actor.getProfile?actor[]=did:web:a.test", "", `Missing required key "actor"`},
+	} {
+		f.up.take()
+		w := serve(f.s, "GET", "/xrpc/"+tc.query, "", f.auth)
+		if tc.refused != "" {
+			if w.Code != 400 || !strings.Contains(w.Body.String(), strings.Trim(string(quoteJSON(tc.refused)), `"`)) {
+				t.Errorf("%s: %d %s", tc.query, w.Code, w.Body)
+			}
+			continue
+		}
+		if calls := f.up.take(); w.Code != 200 || len(calls) != 1 || calls[0].query != tc.forwarded {
+			t.Errorf("%s: %d %s, forwarded %+v, want %s", tc.query, w.Code, w.Body, calls, tc.forwarded)
+		}
+	}
+	req := httptest.NewRequest("GET", "/xrpc/app.bsky.feed.getTimeline", strings.NewReader("body"))
+	req.Header.Set("Authorization", f.auth["Authorization"])
+	w := httptest.NewRecorder()
+	if f.s.echo.ServeHTTP(w, req); w.Code != 400 {
+		t.Errorf("with a body: %d %s", w.Code, w.Body)
+	}
+}
+
 // FuzzReadAfterWrite merges local records into arbitrary answers. The result is
 // nothing, or the answer with those records in it and no other change.
 func FuzzReadAfterWrite(f *testing.F) {
@@ -569,7 +608,11 @@ func FuzzReadAfterWrite(f *testing.F) {
 		}
 		return v
 	}
-	f.Fuzz(func(t *testing.T, method uint8, body []byte) {
+	f.Fuzz(func(t *testing.T, method uint8, sent []byte) {
+		body, err := readUpstreamBody(&http.Response{Body: io.NopCloser(bytes.NewReader(sent))})
+		if err != nil {
+			return
+		}
 		original := string(body)
 		merged, err := readAfterWrites[methods[int(method)%len(methods)]].merge(v, body, local)
 		if string(body) != original {

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/jcalabro/atmos"
 )
 
@@ -311,8 +312,11 @@ func (t *threadScan) replies(place *threadPlace) error {
 // missingThread makes the thread of a post that the requester just wrote. What
 // is above it comes from the AppView.
 func missingThread(v *localViewer, local *localRecords) ([]byte, error) {
-	query := v.e.QueryParams()
-	uri, err := atmos.ParseATURI(query.Get("uri"))
+	params, err := xrpc.GetParams(v.e, "app.bsky.feed.getPostThread")
+	if err != nil {
+		return nil, err
+	}
+	uri, err := atmos.ParseATURI(params.String("uri"))
 	if err != nil {
 		return nil, nil
 	}
@@ -345,11 +349,8 @@ func missingThread(v *localViewer, local *localRecords) ([]byte, error) {
 	}
 	thread := renderThreadPost(view[0], renderReplies(rest, post.uri))
 	if reply != nil && reply.Parent.URI != "" {
-		if height, err := strconv.Atoi(query.Get("parentHeight")); err != nil || height < 0 {
-			query.Set("parentHeight", "80") // the lexicon's default
-		}
 		above, err := v.query("app.bsky.feed.getPostThread", url.Values{
-			"uri": {reply.Parent.URI}, "parentHeight": {query.Get("parentHeight")}, "depth": {"0"},
+			"uri": {reply.Parent.URI}, "parentHeight": {strconv.Itoa(params.Int("parentHeight"))}, "depth": {"0"},
 		})
 		if err != nil {
 			v.s.logMergeFailure(v.e, err) // the post is better than nothing

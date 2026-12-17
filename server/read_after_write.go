@@ -7,11 +7,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/jsonscan"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
@@ -25,6 +28,8 @@ import (
 // readAfterWrite is a method whose answer the requester's own records are
 // merged into.
 type readAfterWrite struct {
+	// brackets is whether parameters can be written as bracketParams says.
+	brackets bool
 	// profile and posts say which records the answer can show.
 	profile, posts bool
 	// merge returns body, the AppView's answer, with the local records in it,
@@ -38,11 +43,52 @@ type readAfterWrite struct {
 
 var readAfterWrites = map[string]readAfterWrite{
 	"app.bsky.actor.getProfile":   {profile: true, merge: mergeProfile},
-	"app.bsky.actor.getProfiles":  {profile: true, merge: mergeProfiles},
-	"app.bsky.feed.getTimeline":   {posts: true, merge: mergeTimeline},
+	"app.bsky.actor.getProfiles":  {brackets: true, profile: true, merge: mergeProfiles},
+	"app.bsky.feed.getTimeline":   {brackets: true, posts: true, merge: mergeTimeline},
 	"app.bsky.feed.getAuthorFeed": {profile: true, posts: true, merge: mergeAuthorFeed},
 	"app.bsky.feed.getActorLikes": {profile: true, merge: mergeActorLikes},
-	"app.bsky.feed.getPostThread": {posts: true, merge: mergeThread, missing: missingThread},
+	"app.bsky.feed.getPostThread": {brackets: true, posts: true, merge: mergeThread, missing: missingThread},
+}
+
+var bracketedName = regexp.MustCompile(`^([^\[]*)\[[0-9]*\]$`)
+
+// bracketParams accepts a parameter that is written as some frameworks write
+// arrays, actors[]= or actors[0]=, for which the reference makes an exception on
+// three methods (paramsParseLoose).
+func bracketParams(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		query := e.Request().URL.RawQuery
+		if !strings.ContainsAny(query, "]%") {
+			return next(e)
+		}
+		var plain, bracketed []string
+		for pair := range strings.SplitSeq(query, "&") {
+			name, value, _ := strings.Cut(pair, "=")
+			name, _ = url.QueryUnescape(name)
+			if m := bracketedName.FindStringSubmatch(name); m != nil {
+				bracketed = append(bracketed, url.QueryEscape(m[1])+"="+value)
+			} else {
+				plain = append(plain, pair)
+			}
+		}
+		if bracketed != nil {
+			r := *e.Request()
+			u := *r.URL
+			u.RawQuery = strings.Join(append(plain, bracketed...), "&")
+			r.URL = &u
+			e.SetRequest(&r)
+		}
+		return next(e)
+	}
+}
+
+func refuseBody(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		if err := xrpc.CheckNoBody(e.Request()); err != nil {
+			return xrpc.Write(e, err)
+		}
+		return next(e)
+	}
 }
 
 func (s *Server) handleReadAfterWrite(e echo.Context) error {

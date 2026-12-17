@@ -839,8 +839,15 @@ func (s *Server) addRoutes() {
 	method("app.bsky.notification.registerPush", s.handlePushRegistration, session...)
 	method("app.bsky.notification.unregisterPush", s.handlePushRegistration, session...)
 	method("app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, session...)
-	for nsid := range readAfterWrites {
-		method(nsid, s.handleReadAfterWrite, session...)
+	for nsid, rule := range readAfterWrites {
+		if !rule.brackets {
+			method(nsid, s.handleReadAfterWrite, session...)
+			continue
+		}
+		// As method does, but with bracketParams before anything else.
+		s.echo.GET("/xrpc/"+nsid, s.handleReadAfterWrite, append(append([]echo.MiddlewareFunc{
+			bracketParams, xrpc.CheckParams(lexicon.MethodFor(nsid)),
+		}, session...), refuseBody)...)
 	}
 	// The reference has no lexicon for this one.
 	xrpc.HandleMethod(s.echo, &lexicon.Method{NSID: "app.bsky.ageassurance.getState"}, s.handleAgeAssurance, session...)
