@@ -151,7 +151,10 @@ func (lg *loadgen) credGet(ctx context.Context, r *rand.Rand, name, nsid string,
 	})
 }
 
-func (lg *loadgen) spaceOp(ctx context.Context, r *rand.Rand) {
+func (lg *loadgen) spaceOp(ctx context.Context, r *rand.Rand) { lg.spaceOpN(ctx, r, r.IntN(100)) }
+
+// spaceOpN does the operation that percentile n of the mix picks.
+func (lg *loadgen) spaceOpN(ctx context.Context, r *rand.Rand, n int) {
 	sp := lg.seed.Spaces[r.IntN(len(lg.seed.Spaces))]
 	reader := lg.byDID[sp.Members[r.IntN(len(sp.Members))]]
 	target := sp.Members[r.IntN(len(sp.Members))]
@@ -164,7 +167,7 @@ func (lg *loadgen) spaceOp(ctx context.Context, r *rand.Rand) {
 		}
 		return ks[r.IntN(len(ks))]
 	}
-	switch n := r.IntN(100); {
+	switch {
 	case n < 35:
 		lg.timed(ctx, "space.listRecords(self)", func() (int64, error) {
 			return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.space.listRecords", Token: reader.Token, Params: url.Values{

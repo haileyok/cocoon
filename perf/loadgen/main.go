@@ -9,9 +9,11 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +37,11 @@ type config struct {
 	hotFrac     float64
 	bigFrac     float64
 	verify      bool
+	warmup      time.Duration
+	rate        float64
+	serverPID   int
+	metrics     string
+	wal         string
 }
 
 func main() {
@@ -42,7 +49,7 @@ func main() {
 	flag.StringVar(&cfg.pds, "pds", "http://127.0.0.1:2583", "PDS base URL")
 	flag.StringVar(&cfg.plc, "plc", "http://127.0.0.1:2582", "stub PLC base URL (for KEM keys)")
 	flag.StringVar(&cfg.seedPath, "seed", defaultSeedPath(), "seed file written by perf/seed")
-	flag.StringVar(&cfg.workload, "workload", "mixed", "writes | sync-reads | firehose | spaces | mixed")
+	flag.StringVar(&cfg.workload, "workload", "mixed", "writes | creates | sync-reads | firehose | spaces | mixed | prod | op:NAME (see ops.go)")
 	flag.DurationVar(&cfg.duration, "duration", 90*time.Second, "how long to run (keep it longer than the microscope recording)")
 	flag.IntVar(&cfg.concurrency, "concurrency", 32, "request workers")
 	flag.StringVar(&cfg.outPath, "out", "", "JSON summary path (default /tmp/cocoon-perf/results/<workload>-<time>.json)")
@@ -53,6 +60,11 @@ func main() {
 	flag.Float64Var(&cfg.hotFrac, "hot-frac", 0.1, "writes: fraction of writes aimed at a few hot repos (concurrent same-repo writes)")
 	flag.Float64Var(&cfg.bigFrac, "big-frac", 0.02, "writes/sync-reads: fraction of operations on the very large repos")
 	flag.BoolVar(&cfg.verify, "verify", false, "firehose: consumers verify commits (signatures via the stub PLC, MST inversion), as a relay would")
+	flag.DurationVar(&cfg.warmup, "warmup", 0, "run the workload this long before measuring")
+	flag.Float64Var(&cfg.rate, "rate", 0, "start this many operations a second at random (Poisson) times, however slow the server is, instead of keeping -concurrency workers busy")
+	flag.IntVar(&cfg.serverPID, "server-pid", 0, "also report what this process used: CPU, disk writes, allocations, GC and peak RSS")
+	flag.StringVar(&cfg.metrics, "metrics", "http://127.0.0.1:2584", "server metrics listener, for -server-pid")
+	flag.StringVar(&cfg.wal, "wal", "", "SQLite WAL to report the peak size of, for -server-pid")
 	flag.Parse()
 
 	seed, err := pclient.LoadSeed(cfg.seedPath)
@@ -74,26 +86,40 @@ func main() {
 	}
 	log.Printf("workload=%s duration=%s concurrency=%d", cfg.workload, cfg.duration, cfg.concurrency)
 
-	runCtx, cancel := context.WithTimeout(ctx, cfg.duration)
-	defer cancel()
-	start := time.Now()
-	go lg.progress(runCtx, start)
-	switch cfg.workload {
-	case "writes":
-		lg.runWorkers(runCtx, lg.writeOp)
-	case "sync-reads":
-		lg.runWorkers(runCtx, lg.readOp)
-	case "spaces":
-		lg.runWorkers(runCtx, lg.spaceOp)
-	case "firehose":
-		lg.runFirehose(runCtx)
-	case "mixed":
-		lg.runMixed(runCtx)
-	default:
+	run := lg.workload(cfg.workload)
+	if run == nil {
 		log.Fatalf("unknown workload %q", cfg.workload)
 	}
+	runCtx, cancel := context.WithTimeout(ctx, cfg.warmup+cfg.duration)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		run(runCtx)
+		close(done)
+	}()
+	// The measured window starts after the warmup, on the same workers and
+	// connections.
+	select {
+	case <-time.After(cfg.warmup):
+	case <-done:
+	}
+	lg.stats.reset()
+	if lg.fh != nil && cfg.warmup > 0 {
+		lg.fh.resetWindow()
+	}
+	start := time.Now()
+	watch := startServerWatch(cfg.serverPID, cfg.metrics, cfg.wal)
+	go lg.progress(runCtx, start)
+	<-runCtx.Done()
 	elapsed := time.Since(start)
+	ok, _ := lg.stats.totals()
+	var used map[string]float64
+	if watch != nil {
+		used = watch.stop(ok)
+	}
+	<-done
 	sum := lg.stats.summary(cfg, elapsed)
+	sum.Server = used
 	lg.extra(sum)
 	sum.print()
 	b, _ := json.MarshalIndent(sum, "", " ")
@@ -147,7 +173,8 @@ func (lg *loadgen) setup(ctx context.Context) error {
 		return errors.New("seed has no accounts")
 	}
 	w := lg.cfg.workload
-	needLogin := w == "writes" || w == "spaces" || w == "mixed" || w == "firehose"
+	mix := w == "mixed" || w == "prod" || strings.HasPrefix(w, "op:")
+	needLogin := w != "sync-reads"
 	if needLogin {
 		t := time.Now()
 		if err := forEach(ctx, lg.seed.Accounts, 16, func(a *pclient.Account) error { return lg.c.Login(ctx, a) }); err != nil {
@@ -155,12 +182,12 @@ func (lg *loadgen) setup(ctx context.Context) error {
 		}
 		log.Printf("logged in %d accounts in %s", len(lg.seed.Accounts), time.Since(t).Round(time.Millisecond))
 	}
-	if w == "sync-reads" || w == "mixed" {
+	if w == "sync-reads" || mix {
 		if err := lg.setupReads(ctx); err != nil {
 			return err
 		}
 	}
-	if w == "spaces" || w == "mixed" {
+	if w == "spaces" || mix {
 		if err := lg.setupSpaces(ctx); err != nil {
 			return err
 		}
@@ -191,8 +218,23 @@ func forEach[T any](ctx context.Context, xs []T, conc int, fn func(T) error) err
 }
 
 // runWorkers runs op in a loop on cfg.concurrency workers until ctx ends.
+// With cfg.rate set it starts operations at that rate instead, each on its own
+// goroutine, so a slow response does not hold back the next request and the
+// latencies include what a client would have waited.
 func (lg *loadgen) runWorkers(ctx context.Context, op func(ctx context.Context, r *rand.Rand)) {
 	var wg sync.WaitGroup
+	if lg.cfg.rate > 0 {
+		r := rand.New(rand.NewPCG(1, uint64(time.Now().UnixNano())))
+		next := time.Now()
+		for ctx.Err() == nil {
+			next = next.Add(time.Duration(r.ExpFloat64() / lg.cfg.rate * float64(time.Second)))
+			time.Sleep(time.Until(next))
+			or := rand.New(rand.NewPCG(r.Uint64(), r.Uint64()))
+			wg.Go(func() { op(ctx, or) })
+		}
+		wg.Wait()
+		return
+	}
 	for i := range lg.cfg.concurrency {
 		wg.Go(func() {
 			r := rand.New(rand.NewPCG(uint64(i), uint64(time.Now().UnixNano())))
@@ -206,21 +248,28 @@ func (lg *loadgen) runWorkers(ctx context.Context, op func(ctx context.Context, 
 
 func (lg *loadgen) runMixed(ctx context.Context) {
 	// Two live firehose consumers ride along, as relays would.
+	lg.withConsumers(ctx, 2, func() {
+		lg.runWorkers(ctx, func(ctx context.Context, r *rand.Rand) {
+			switch n := r.IntN(100); {
+			case n < 30:
+				lg.writeOp(ctx, r)
+			case n < 70:
+				lg.readOp(ctx, r)
+			default:
+				lg.spaceOp(ctx, r)
+			}
+		})
+	})
+}
+
+// withConsumers runs fn with n live firehose consumers connected.
+func (lg *loadgen) withConsumers(ctx context.Context, n int, fn func()) {
 	lg.fh = newFirehoseStats()
 	var wg sync.WaitGroup
-	for i := range 2 {
+	for i := range n {
 		wg.Go(func() { lg.consume(ctx, i, false) })
 	}
-	lg.runWorkers(ctx, func(ctx context.Context, r *rand.Rand) {
-		switch n := r.IntN(100); {
-		case n < 30:
-			lg.writeOp(ctx, r)
-		case n < 70:
-			lg.readOp(ctx, r)
-		default:
-			lg.spaceOp(ctx, r)
-		}
-	})
+	fn()
 	wg.Wait()
 }
 
@@ -262,6 +311,7 @@ type opStats struct {
 	bytes  int64
 	errs   int
 	errMsg map[string]int
+	part   bool // not an operation of its own, so not in the totals
 }
 
 type stats struct {
@@ -298,6 +348,27 @@ func (s *stats) record(name string, d time.Duration, n int64, err error) {
 	s.ok.Add(1)
 }
 
+// recordPart records a latency inside an operation that is already counted.
+func (s *stats) recordPart(name string, d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o := s.ops[name]
+	if o == nil {
+		o = &opStats{errMsg: map[string]int{}, part: true}
+		s.ops[name] = o
+	}
+	o.lat = append(o.lat, d)
+}
+
+// reset forgets everything recorded so far, when the warmup ends.
+func (s *stats) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ops = map[string]*opStats{}
+	s.ok.Store(0)
+	s.bad.Store(0)
+}
+
 func (s *stats) totals() (int64, int64) { return s.ok.Load(), s.bad.Load() }
 
 type opSummary struct {
@@ -314,14 +385,16 @@ type opSummary struct {
 }
 
 type summary struct {
-	Workload    string         `json:"workload"`
-	Duration    string         `json:"duration"`
-	Concurrency int            `json:"concurrency"`
-	TotalOK     int64          `json:"totalOk"`
-	TotalErrors int64          `json:"totalErrors"`
-	OKPerSec    float64        `json:"okPerSec"`
-	Ops         []opSummary    `json:"ops"`
-	Extra       map[string]any `json:"extra,omitempty"`
+	Workload    string      `json:"workload"`
+	Duration    string      `json:"duration"`
+	Concurrency int         `json:"concurrency"`
+	TotalOK     int64       `json:"totalOk"`
+	TotalErrors int64       `json:"totalErrors"`
+	OKPerSec    float64     `json:"okPerSec"`
+	Ops         []opSummary `json:"ops"`
+	// Server is what the server process used, with -server-pid.
+	Server map[string]float64 `json:"server,omitempty"`
+	Extra  map[string]any     `json:"extra,omitempty"`
 }
 
 func pct(xs []time.Duration, p float64) float64 {
@@ -347,7 +420,9 @@ func (s *stats) summary(cfg config, elapsed time.Duration) *summary {
 			os.ErrorMsgs = o.errMsg
 		}
 		sum.Ops = append(sum.Ops, os)
-		sum.TotalOK += int64(len(o.lat))
+		if !o.part {
+			sum.TotalOK += int64(len(o.lat))
+		}
 		sum.TotalErrors += int64(o.errs)
 	}
 	sort.Slice(sum.Ops, func(i, j int) bool { return sum.Ops[i].Count > sum.Ops[j].Count })
@@ -364,6 +439,12 @@ func (s *summary) print() {
 	for _, o := range s.Ops {
 		for m, n := range o.ErrorMsgs {
 			fmt.Printf("  error %s x%d: %s\n", o.Op, n, strings.ReplaceAll(m, "\n", " "))
+		}
+	}
+	if len(s.Server) > 0 {
+		keys := slices.Sorted(maps.Keys(s.Server))
+		for _, k := range keys {
+			fmt.Printf("server.%s: %.3f\n", k, s.Server[k])
 		}
 	}
 	if len(s.Extra) > 0 {

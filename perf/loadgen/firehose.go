@@ -38,6 +38,16 @@ func newFirehoseStats() *firehoseStats {
 	return &firehoseStats{errMsgs: map[string]int{}, started: time.Now()}
 }
 
+// resetWindow drops the live-delivery figures gathered during the warmup.
+func (fh *firehoseStats) resetWindow() {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	fh.events.Store(0)
+	fh.commits.Store(0)
+	fh.liveLag = nil
+	fh.started = time.Now()
+}
+
 func (lg *loadgen) runFirehose(ctx context.Context) {
 	lg.fh = newFirehoseStats()
 	var wg sync.WaitGroup
