@@ -1,7 +1,9 @@
 package server
 
 import (
-	"github.com/haileyok/cocoon/internal/helpers"
+	"fmt"
+
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
 
@@ -16,18 +18,16 @@ func (s *Server) handleDeleteSession(e echo.Context) error {
 	switch kind {
 	case credentialLegacyRefresh, credentialLegacyAccess:
 		if err := s.endSession(ctx, requestSession(e)); err != nil {
-			s.logger.Error("error ending session", "error", err)
-			return helpers.ServerError(e, nil)
+			return xrpc.InternalError(e, fmt.Errorf("ending session: %w", err))
 		}
 	case credentialOAuth:
 		token, _ := e.Get("token").(string)
 		if err := s.db.Exec(ctx, "DELETE FROM oauth_tokens WHERE token = ?", nil, token).Error; err != nil {
-			s.logger.Error("error deleting oauth token from db", "error", err)
-			return helpers.ServerError(e, nil)
+			return xrpc.InternalError(e, fmt.Errorf("deleting OAuth token: %w", err))
 		}
 	default:
 		// A service token is not a session.
-		return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Not a session token"})
+		return xrpc.InvalidToken(e, "Not a session token")
 	}
 
 	return e.NoContent(200)

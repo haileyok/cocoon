@@ -2,10 +2,11 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -22,7 +23,7 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 	ctx := e.Request().Context()
 	claims, err := s.parseSessionToken(token)
 	if err != nil {
-		return sessionTokenError(e, "InvalidToken", "Token could not be verified")
+		return errUnverifiedToken(e)
 	}
 	e.Set("token", token)
 	e.Set("did", claims.Did)
@@ -40,19 +41,19 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 	}
 
 	if claims.isRefresh() != (e.Path() == refreshSessionRoute) {
-		return sessionTokenError(e, "InvalidToken", "Token could not be verified")
+		return errUnverifiedToken(e)
 	}
 	if !time.Now().Before(claims.ExpiresAt) {
-		return sessionTokenError(e, "ExpiredToken", "Token has expired")
+		return xrpc.ExpiredToken(e)
 	}
 
 	if claims.isRefresh() {
 		// The handler checks the session as it exchanges the token.
 		repo, err := s.getRepoActorByDid(ctx, claims.Did)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return sessionTokenError(e, "InvalidRequest", "Could not find user info for account: "+claims.Did)
+			return xrpc.InvalidRequest(e, "Could not find user info for account: "+claims.Did)
 		} else if err != nil {
-			return s.sessionLookupFailed(e, err)
+			return xrpc.InternalError(e, fmt.Errorf("looking up session: %w", err))
 		}
 		e.Set("repo", repo)
 		e.Set("credentialKind", credentialLegacyRefresh)
@@ -65,14 +66,14 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 	// so the restriction is enforced here, by path, rather than per route.
 	takendown := claims.Scope == takendownScope
 	if claims.Scope != accessScope && !takendown || takendown && !takendownSessionAllowed(e) {
-		return sessionTokenError(e, "InvalidToken", "Bad token scope")
+		return xrpc.InvalidToken(e, "Bad token scope")
 	}
 
 	repo, err := s.sessionAccount(ctx, claims)
 	if errors.Is(err, errSessionEnded) {
 		return s.refuseEndedSession(e, claims)
 	} else if err != nil {
-		return s.sessionLookupFailed(e, err)
+		return xrpc.InternalError(e, fmt.Errorf("looking up session: %w", err))
 	}
 
 	e.Set("repo", repo)
@@ -92,23 +93,16 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 func (s *Server) refuseEndedSession(e echo.Context, claims *sessionClaims) error {
 	repo, err := s.getRepoActorByDid(e.Request().Context(), claims.Did)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return s.sessionLookupFailed(e, err)
+		return xrpc.InternalError(e, fmt.Errorf("looking up session: %w", err))
 	}
 	if err == nil && repo.TakenDown() {
 		return accountTakedownError(e)
 	}
-	return sessionTokenError(e, "ExpiredToken", "Token has been revoked")
+	return xrpc.Fail(e, http.StatusBadRequest, "ExpiredToken", "Token has been revoked")
 }
 
-func (s *Server) sessionLookupFailed(e echo.Context, err error) error {
-	s.logger.Error("error looking up session", "error", err)
-	return helpers.ServerError(e, nil)
-}
-
-// sessionTokenError answers 400, as the reference does for a session token it
-// can't accept.
-func sessionTokenError(e echo.Context, name, message string) error {
-	return e.JSON(http.StatusBadRequest, map[string]string{"error": name, "message": message})
+func errUnverifiedToken(e echo.Context) error {
+	return xrpc.InvalidToken(e, "Token could not be verified")
 }
 
 // requestSession is the session an authenticated request belongs to.

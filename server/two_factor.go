@@ -6,12 +6,14 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/totp"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/internal/yubicloud"
 	"github.com/haileyok/cocoon/internal/yubiotp"
 	"github.com/haileyok/cocoon/models"
@@ -355,15 +357,12 @@ func (s *Server) regenerateBackupCodes(ctx context.Context, did string) ([]strin
 func secondFactorXrpcError(e echo.Context, res secondFactorResult, prompt string) error {
 	switch res {
 	case secondFactorRequired:
-		return authRequired(e, "AuthFactorTokenRequired", prompt)
+		return xrpc.Fail(e, http.StatusUnauthorized, "AuthFactorTokenRequired", prompt)
 	case secondFactorExpired:
-		return sessionTokenError(e, "ExpiredToken", "Token is expired")
+		return xrpc.Fail(e, http.StatusBadRequest, "ExpiredToken", "Token is expired")
 	case secondFactorLocked:
-		return e.JSON(429, map[string]string{
-			"error":   "RateLimitExceeded",
-			"message": "Too many incorrect codes. Try again in a few minutes.",
-		})
+		return xrpc.Fail(e, http.StatusTooManyRequests, "RateLimitExceeded", "Too many incorrect codes. Try again in a few minutes.")
 	default:
-		return sessionTokenError(e, "InvalidToken", "Token is invalid")
+		return xrpc.InvalidToken(e, "Token is invalid")
 	}
 }

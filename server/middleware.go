@@ -12,7 +12,6 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/xrpc"
-	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/space"
@@ -80,15 +79,15 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 		tokenstr := pts[1]
 		token, _, err := new(jwt.Parser).ParseUnverified(tokenstr, jwt.MapClaims{})
 		if err != nil {
-			return helpers.InvalidTokenError(e)
+			return errUnverifiedToken(e)
 		}
 		claims, ok := token.Claims.(jwt.MapClaims)
 		if !ok {
-			return helpers.InvalidTokenError(e)
+			return errUnverifiedToken(e)
 		}
 		// Nor is a space token sent as a bearer token.
 		if typ, _ := token.Header["typ"].(string); space.IsTokenTyp(typ) {
-			return helpers.InvalidTokenError(e)
+			return errUnverifiedToken(e)
 		}
 
 		// A session token has no lxm and a service token always does.
@@ -97,60 +96,53 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			return s.authenticateSession(e, next, tokenstr)
 		}
 
-		var did string
-		var repo *models.RepoActor
-		{
-			// As in the reference's service-auth verifier (xrpc-server
-			// verifyJwt): a service token is none of these.
-			if typ, _ := token.Header["typ"].(string); isRefusedServiceTokenTyp(typ) {
-				return legacyAuthRequired(e, "BadJwtType", fmt.Sprintf("Invalid jwt type %q", typ))
-			}
+		// As in the reference's service-auth verifier (xrpc-server
+		// verifyJwt): a service token is none of these.
+		if typ, _ := token.Header["typ"].(string); isRefusedServiceTokenTyp(typ) {
+			return legacyAuthRequired(e, "BadJwtType", fmt.Sprintf("Invalid jwt type %q", typ))
+		}
 
-			// Compare against the method actually routed to, not the raw URL:
-			// its query string could otherwise supply the "method".
-			method, ok := xrpcMethod(e)
-			if !ok || lxm != method {
-				logger.Error("service auth lxm incorrect", "lxm", lxm, "expected", method)
-				return helpers.InputError(e, nil)
-			}
-			if isProtectedMethod(method) {
-				return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token method"})
-			}
-			if !serviceTokenMethods[method] {
-				return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token method"})
-			}
+		// Compare against the method actually routed to, not the raw URL:
+		// its query string could otherwise supply the "method".
+		method, ok := xrpcMethod(e)
+		if !ok || lxm != method {
+			logger.Error("service auth lxm incorrect", "lxm", lxm, "expected", method)
+			return helpers.InputError(e, nil)
+		}
+		if isProtectedMethod(method) {
+			return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token method"})
+		}
+		if !serviceTokenMethods[method] {
+			return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token method"})
+		}
 
-			if aud, _ := claims["aud"].(string); aud != s.config.Did {
-				logger.Error("service auth aud incorrect", "aud", aud, "expected", s.config.Did)
-				return helpers.InputError(e, nil)
-			}
+		if aud, _ := claims["aud"].(string); aud != s.config.Did {
+			logger.Error("service auth aud incorrect", "aud", aud, "expected", s.config.Did)
+			return helpers.InputError(e, nil)
+		}
 
-			// Expiry is a claim check too: settle it before touching the db.
-			exp, ok := claims["exp"].(float64)
-			if !ok {
-				return legacyAuthRequired(e, "BadJwt", "poorly formatted jwt")
-			}
-			if exp < float64(time.Now().UTC().Unix()) {
-				return helpers.ExpiredTokenError(e)
-			}
+		// Expiry is a claim check too: settle it before touching the db.
+		exp, ok := claims["exp"].(float64)
+		if !ok {
+			return legacyAuthRequired(e, "BadJwt", "poorly formatted jwt")
+		}
+		if exp < float64(time.Now().UTC().Unix()) {
+			return helpers.ExpiredTokenError(e)
+		}
 
-			maybeDid, ok := claims["iss"].(string)
-			if !ok {
-				logger.Info("service auth token iss is missing or not a string", "iss", claims["iss"])
-				return helpers.InputError(e, nil)
-			}
-			did = maybeDid
-
-			// iss is unverified until the signature check below, so an
-			// unknown one is an authentication failure, not a server error.
-			maybeRepo, err := s.getRepoActorByDid(ctx, did)
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return legacyAuthRequired(e, "BadJwtIss", "jwt iss is not an account on this PDS")
-			} else if err != nil {
-				logger.Error("error fetching repo", "error", err)
-				return helpers.ServerError(e, nil)
-			}
-			repo = maybeRepo
+		did, ok := claims["iss"].(string)
+		if !ok {
+			logger.Info("service auth token iss is missing or not a string", "iss", claims["iss"])
+			return helpers.InputError(e, nil)
+		}
+		// iss is unverified until the signature check below, so an
+		// unknown one is an authentication failure, not a server error.
+		repo, err := s.getRepoActorByDid(ctx, did)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return legacyAuthRequired(e, "BadJwtIss", "jwt iss is not an account on this PDS")
+		} else if err != nil {
+			logger.Error("error fetching repo", "error", err)
+			return helpers.ServerError(e, nil)
 		}
 
 		if token.Header["alg"] != "ES256K" {

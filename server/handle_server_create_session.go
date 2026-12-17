@@ -7,10 +7,10 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf16"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
@@ -18,8 +18,8 @@ import (
 )
 
 type ComAtprotoServerCreateSessionRequest struct {
-	Identifier      string  `json:"identifier" validate:"required"`
-	Password        string  `json:"password" validate:"required"`
+	Identifier      string  `json:"identifier"`
+	Password        string  `json:"password"`
 	AuthFactorToken *string `json:"authFactorToken,omitempty"`
 	AllowTakendown  bool    `json:"allowTakendown,omitempty"`
 }
@@ -41,22 +41,8 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	logger := s.logger.With("name", "handleServerCreateSession")
 
 	var req ComAtprotoServerCreateSessionRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding request", "endpoint", "com.atproto.server.serverCreateSession", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := e.Validate(req); err != nil {
-		var verr ValidationError
-		if errors.As(err, &verr) {
-			if verr.Field == "Identifier" {
-				return helpers.InputError(e, to.StringPtr("InvalidRequest"))
-			}
-
-			if verr.Field == "Password" {
-				return helpers.InputError(e, to.StringPtr("InvalidRequest"))
-			}
-		}
+	if err := xrpc.Bind(e, "com.atproto.server.createSession", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
 	// No account has a longer identifier, so don't count one against the
@@ -69,8 +55,8 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 		return rateLimitExceeded(e)
 	}
 
-	if passwordLength(req.Password) > maxPasswordLength {
-		return authRequired(e, "AuthenticationRequired", "Password too long. Consider resetting your password.")
+	if password.Length(req.Password) > password.MaxLength {
+		return xrpc.Fail(e, http.StatusUnauthorized, "AuthenticationRequired", "Password too long. Consider resetting your password.")
 	}
 
 	req.Identifier = strings.ToLower(req.Identifier)
@@ -95,8 +81,7 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	}
 
 	if err != nil {
-		logger.Error("error looking up repo", "endpoint", "com.atproto.server.createSession", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("looking up repo: %w", err))
 	}
 
 	// Compare a password for an account that doesn't exist too, so that the
@@ -116,8 +101,7 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 
 	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo.Repo)
 	if err != nil {
-		logger.Error("checking second factor", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
 	}
 
 	// The Bluesky app shows its "check your email" code box for any
@@ -132,22 +116,18 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	}
 	res, err := s.checkSecondFactor(ctx, &repo, token)
 	if errors.Is(err, errYubiCloudUnavailable) {
-		return e.JSON(http.StatusServiceUnavailable, map[string]string{
-			"error":   "YubiKeyCheckUnavailable",
-			"message": "Couldn't check your YubiKey with Yubico right now. Try again shortly, or use another sign-in method.",
-		})
+		return xrpc.Fail(e, http.StatusServiceUnavailable, "YubiKeyCheckUnavailable",
+			"Couldn't check your YubiKey with Yubico right now. Try again shortly, or use another sign-in method.")
 	}
 	if err != nil {
-		logger.Error("checking second factor", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
 	}
 	if res != secondFactorOK {
 		prompt := "Enter the code from your authenticator app or security key, or a backup code"
 		if res == secondFactorRequired {
 			creds, err := s.getTwoFactorCredentials(ctx, repo.Repo.Did)
 			if err != nil {
-				logger.Error("checking second factor", "error", err)
-				return helpers.ServerError(e, nil)
+				return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
 			}
 			if len(creds) == 0 {
 				prompt = "A sign in code has been sent to your email address"
@@ -169,8 +149,7 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 
 	sess, err := s.createSessionWithScope(ctx, s.db, &repo.Repo, scope)
 	if err != nil {
-		logger.Error("error creating session", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("creating session: %w", err))
 	}
 
 	return e.JSON(200, ComAtprotoServerCreateSessionResponse{
@@ -186,36 +165,19 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	})
 }
 
-// maxPasswordLength is the longest password worth checking, counted as the
-// reference counts it, in UTF-16 code units (OLD_PASSWORD_MAX_LENGTH in
-// account-manager/helpers/scrypt.ts).
-const maxPasswordLength = 512
-
-func passwordLength(password string) int {
-	n := 0
-	for _, r := range password {
-		n += utf16.RuneLen(r)
-	}
-	return n
-}
-
 // unknownAccountHash is the hash of a random password nobody has kept.
 const unknownAccountHash = "$2a$10$pv9sg7aftxy1xG60abwUSOKQEfYivz1q3vQTKfxUybF9oBZXtjqoK"
 
 // wrongCredentials is the one answer to a sign-in that names no account and to
 // one with the wrong password.
 func wrongCredentials(e echo.Context) error {
-	return authRequired(e, "AuthenticationRequired", "Invalid identifier or password")
+	return xrpc.Fail(e, http.StatusUnauthorized, "AuthenticationRequired", "Invalid identifier or password")
 }
 
 // accountTakedownError is the reference PDS's AuthRequiredError for a
 // taken-down account.
 func accountTakedownError(e echo.Context) error {
-	return authRequired(e, "AccountTakedown", "Account has been taken down")
-}
-
-func authRequired(e echo.Context, name, message string) error {
-	return e.JSON(http.StatusUnauthorized, map[string]string{"error": name, "message": message})
+	return xrpc.Fail(e, http.StatusUnauthorized, "AccountTakedown", "Account has been taken down")
 }
 
 func (s *Server) clearTwoFactorCode(ctx context.Context, did string) error {

@@ -310,6 +310,8 @@ func TestSessionTokenErrors(t *testing.T) {
 			{"access with a refresh token", "GET", "getSession", sess.RefreshToken, 400, "InvalidToken", "Token could not be verified"},
 			{"forged access token", "GET", "getSession", forged(sess.AccessToken), 400, "InvalidToken", "Token could not be verified"},
 			{"forged refresh token", "POST", "refreshSession", forged(sess.RefreshToken), 400, "InvalidToken", "Token could not be verified"},
+			{"not a token", "GET", "getSession", "x", 400, "InvalidToken", "Token could not be verified"},
+			{"refresh with no token", "POST", "refreshSession", "x", 400, "InvalidToken", "Token could not be verified"},
 			{"sign-out with a forged token", "POST", "deleteSession", forged(sess.RefreshToken), 400, "InvalidToken", "Token could not be verified"},
 		} {
 			code, body := bearer(s, tc.verb, "com.atproto.server."+tc.method, tc.token)

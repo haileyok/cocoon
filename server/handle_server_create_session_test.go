@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -13,17 +12,18 @@ import (
 	"github.com/haileyok/cocoon/models"
 )
 
+func serveJSON(s *Server, path, body string) (int, map[string]any) {
+	w := serve(s, http.MethodPost, path, body, nil)
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out
+}
+
 // logIn calls createSession and returns the status and body. extra is more
 // members for the request, such as `"authFactorToken":"x"`.
 func logIn(s *Server, identifier, password string, extra ...string) (int, map[string]any) {
 	members := append([]string{fmt.Sprintf(`"identifier":%q,"password":%q`, identifier, password)}, extra...)
-	r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.createSession", strings.NewReader("{"+strings.Join(members, ",")+"}"))
-	r.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	s.echo.ServeHTTP(w, r)
-	var body map[string]any
-	_ = json.Unmarshal(w.Body.Bytes(), &body)
-	return w.Code, body
+	return serveJSON(s, "/xrpc/com.atproto.server.createSession", "{"+strings.Join(members, ",")+"}")
 }
 
 func expectError(t *testing.T, what string, code int, body map[string]any, wantCode int, name, message string) {
@@ -50,7 +50,11 @@ func TestCreateSessionWrongCredentials(t *testing.T) {
 			code, body := logIn(s, c[0], c[1])
 			expectError(t, what, code, body, 401, "AuthenticationRequired", "Invalid identifier or password")
 		}
-		code, body := logIn(s, acct.Handle, strings.Repeat("a", 513))
+		code, body := logIn(s, acct.Handle, "")
+		expectError(t, "an empty password", code, body, 401, "AuthenticationRequired", "Invalid identifier or password")
+		code, body = serveJSON(s, "/xrpc/com.atproto.server.createSession", `{"identifier":"x"}`)
+		expectError(t, "no password", code, body, 400, "InvalidRequest", `Missing required key "password" at $`)
+		code, body = logIn(s, acct.Handle, strings.Repeat("a", 513))
 		expectError(t, "a password no account can have", code, body, 401, "AuthenticationRequired", "Password too long. Consider resetting your password.")
 		if code, body := logIn(s, acct.Handle, acct.Password); code != 200 {
 			t.Fatalf("the right password: %d %v", code, body)

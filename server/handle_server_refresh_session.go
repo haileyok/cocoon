@@ -2,8 +2,9 @@ package server
 
 import (
 	"errors"
+	"fmt"
 
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
@@ -22,10 +23,9 @@ type ComAtprotoServerRefreshSessionResponse struct {
 
 func (s *Server) handleRefreshSession(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerRefreshSession")
 
 	if e.Get("credentialKind") != credentialLegacyRefresh {
-		return helpers.InvalidTokenError(e)
+		return errUnverifiedToken(e)
 	}
 	repo := e.Get("repo").(*models.RepoActor)
 	if repo.Repo.TakenDown() {
@@ -37,14 +37,12 @@ func (s *Server) handleRefreshSession(e echo.Context) error {
 		return s.refuseEndedSession(e, requestSession(e))
 	}
 	if err != nil {
-		logger.Error("error refreshing session", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("refreshing session: %w", err))
 	}
 
 	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo.Repo)
 	if err != nil {
-		logger.Error("checking second factor", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
 	}
 
 	return e.JSON(200, ComAtprotoServerRefreshSessionResponse{

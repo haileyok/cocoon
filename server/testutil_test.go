@@ -263,11 +263,13 @@ func TestHarnessSmoke(t *testing.T) {
 func TestRequestContextValidatorWired(t *testing.T) {
 	c, _ := newRequestContext(http.MethodPost, "/", `{}`, nil)
 
-	var req ComAtprotoServerCreateSessionRequest
+	var req struct {
+		Name string `json:"name" validate:"required"`
+	}
 	if err := c.Bind(&req); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
 	if err := c.Validate(req); err == nil {
-		t.Fatal("expected validation error for empty identifier/password")
+		t.Fatal("expected validation error for an empty name")
 	}
 }
