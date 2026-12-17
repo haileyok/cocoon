@@ -272,6 +272,11 @@ func checkWriteKeys(writes []Op) error {
 		default:
 			return invalidWriteError("Action not supported: " + string(op.Type))
 		}
+		if op.Rkey != nil {
+			if _, err := atmos.ParseRecordKey(*op.Rkey); err != nil {
+				return fmt.Errorf("%w: %q is not a valid record key", errInvalidCollection, op.Collection+"/"+*op.Rkey)
+			}
+		}
 		if op.Type == OpTypeDelete {
 			if op.Rkey == nil || !mst.IsValidMstKey(op.Collection+"/"+*op.Rkey) {
 				return fmt.Errorf("%w: %q is not a valid record key", errInvalidCollection, op.Collection+"/"+derefString(op.Rkey))
@@ -484,12 +489,6 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		entries = make([]models.Record, 0, len(writes))
 		for _, op := range writes {
 			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
-
-			// validate the record key is actually valid
-			_, err := atmos.ParseRecordKey(*op.Rkey)
-			if err != nil {
-				return cbor.CID{}, err
-			}
 
 			switch op.Type {
 			case OpTypeCreate:
