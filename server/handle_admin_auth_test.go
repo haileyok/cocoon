@@ -17,6 +17,7 @@ func TestAdminAuth(t *testing.T) {
 	call := func(method, nsid, body string, auth func(r *http.Request)) (int, string) {
 		r := httptest.NewRequest(method, "/xrpc/"+nsid, strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
+		r.RemoteAddr = nsid + ":1" // an address may send only so many wrong passwords
 		auth(r)
 		w := httptest.NewRecorder()
 		s.echo.ServeHTTP(w, r)
