@@ -45,7 +45,7 @@ func (lg *loadgen) workload(name string) func(ctx context.Context) {
 			return workers(fn)
 		}
 	}
-	return nil
+	return lg.passthroughWorkload(name)
 }
 
 // singleOp is one operation on its own, for measuring the latency and cost of

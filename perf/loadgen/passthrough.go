@@ -1,0 +1,424 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/haileyok/cocoon/perf/internal/pclient"
+	"github.com/jcalabro/atmos"
+)
+
+// The pt: workloads are the load that most of a real PDS's clients make, and
+// that the others leave out: requests passed on to an AppView, sign-ins and
+// session refreshes, OAuth, blobs, and a firehose with many consumers. They
+// run against cocoon and against the reference PDS. See perf/README.md.
+
+var pt struct {
+	stub      string
+	stubDelay time.Duration
+	limit     int
+	behind    int
+	blobBytes int
+	blobs     int
+	probeRate float64
+	sessions  int
+	stalled   int
+}
+
+func init() {
+	flag.StringVar(&pt.stub, "stub", "http://127.0.0.1:2590", "pt: control address of perf/appviewstub")
+	flag.DurationVar(&pt.stubDelay, "stub-delay", 0, "pt: how long the AppView takes to answer")
+	flag.IntVar(&pt.limit, "limit", 50, "pt:timeline: posts in an answer (50 are 75 KB, or 13 KB gzipped; 1 is 2 KB)")
+	flag.IntVar(&pt.behind, "behind", 1, "pt:timeline.merge: posts of every account that the AppView hasn't seen yet")
+	flag.IntVar(&pt.blobBytes, "blob-bytes", 500_000, "pt:upload, pt:getblob: size of a blob")
+	flag.IntVar(&pt.blobs, "blobs", 64, "pt:getblob: how many different blobs")
+	flag.Float64Var(&pt.probeRate, "probe-rate", 0, "pt: also send this many getRecord and, at a tenth of the rate, createRecord a second, to see what other clients notice")
+	flag.IntVar(&pt.sessions, "sessions", 64, "pt:oauth: OAuth sessions to open (at least -concurrency for pt:oauth.refresh)")
+	flag.IntVar(&pt.stalled, "stalled", 0, "pt:fanout: more consumers, that never read")
+}
+
+// passthroughWorkload returns a pt: workload, or nil.
+func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
+	workers := func(fn opFunc) func(context.Context) {
+		return func(ctx context.Context) { lg.withProbe(ctx, func() { lg.runWorkers(ctx, fn) }) }
+	}
+	switch name {
+	case "pt:timeline", "pt:timeline.merge":
+		return workers(lg.timelineOp)
+	case "pt:app":
+		return workers(lg.appOp)
+	case "pt:unread":
+		return workers(func(ctx context.Context, r *rand.Rand) {
+			lg.proxied(ctx, lg.anyone(r), "app.bsky.notification.getUnreadCount", nil, nil)
+		})
+	case "pt:probe": // what the probe sees of an idle server
+		return func(ctx context.Context) { lg.withProbe(ctx, func() { <-ctx.Done() }) }
+	case "pt:login":
+		return workers(lg.loginOp)
+	case "pt:refresh":
+		return workers(lg.refreshOp)
+	case "pt:oauth.par":
+		return workers(lg.parOp)
+	case "pt:oauth.refresh":
+		return workers(lg.oauthRefreshOp)
+	case "pt:oauth.getSession":
+		return workers(lg.oauthGet("com.atproto.server.getSession", ""))
+	case "pt:oauth.timeline":
+		return workers(lg.oauthGet("app.bsky.feed.getTimeline", fmt.Sprintf("limit=%d", pt.limit)))
+	case "pt:upload":
+		return workers(lg.uploadOp)
+	case "pt:post-image":
+		return workers(lg.postImageOp)
+	case "pt:getblob":
+		return workers(lg.getBlobOp)
+	case "pt:fanout":
+		return lg.runFanout
+	}
+	return nil
+}
+
+// passthroughSetup prepares a pt: workload. The accounts have sessions by now.
+func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
+	switch name {
+	case "pt:timeline", "pt:app", "pt:unread":
+		return lg.plainStub(ctx)
+	case "pt:timeline.merge":
+		return lg.fallBehind(ctx)
+	case "pt:refresh":
+		return lg.openSessions(ctx)
+	case "pt:oauth.timeline":
+		if err := lg.plainStub(ctx); err != nil {
+			return err
+		}
+		return lg.openOauth(ctx)
+	case "pt:oauth.par", "pt:oauth.refresh", "pt:oauth.getSession":
+		return lg.openOauth(ctx)
+	case "pt:getblob":
+		return lg.storeBlobs(ctx)
+	}
+	return nil
+}
+
+func (lg *loadgen) anyone(r *rand.Rand) *pclient.Account { return lg.normal[r.IntN(len(lg.normal))] }
+
+// withProbe runs fn while other clients read and write now and then.
+func (lg *loadgen) withProbe(ctx context.Context, fn func()) {
+	if pt.probeRate == 0 {
+		fn()
+		return
+	}
+	var wg sync.WaitGroup
+	every := func(rate float64, one func(r *rand.Rand)) {
+		wg.Go(func() {
+			r := rand.New(rand.NewPCG(uint64(rate), uint64(time.Now().UnixNano())))
+			for next := time.Now(); ctx.Err() == nil; {
+				next = next.Add(time.Duration(r.ExpFloat64() / rate * float64(time.Second)))
+				time.Sleep(time.Until(next))
+				or := rand.New(rand.NewPCG(r.Uint64(), r.Uint64()))
+				wg.Go(func() { one(or) })
+			}
+		})
+	}
+	probe := func(name string, req pclient.Req) {
+		start := time.Now()
+		_, err := lg.probeClient().Do(ctx, req, nil)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			lg.stats.record("probe."+name, 0, 0, err)
+			return
+		}
+		lg.stats.recordPart("probe."+name, time.Since(start))
+	}
+	every(pt.probeRate, func(r *rand.Rand) {
+		probe("getSession", pclient.Req{NSID: "com.atproto.server.getSession", Token: lg.anyone(r).Token})
+	})
+	every(pt.probeRate/10, func(r *rand.Rand) {
+		a := lg.anyone(r)
+		probe("createRecord", pclient.Req{NSID: "com.atproto.repo.createRecord", Token: a.Token, Body: post(a.DID, "probe", nil)})
+	})
+	fn()
+	wg.Wait()
+}
+
+var probeClient atomic.Pointer[pclient.Client]
+
+// probeClient has connections of its own, so that it doesn't wait for a free
+// one behind the load.
+func (lg *loadgen) probeClient() *pclient.Client {
+	if c := probeClient.Load(); c != nil {
+		return c
+	}
+	probeClient.CompareAndSwap(nil, pclient.New(lg.cfg.pds, 64))
+	return probeClient.Load()
+}
+
+func post(did, text string, embed any) map[string]any {
+	record := map[string]any{"$type": "app.bsky.feed.post", "text": text, "createdAt": time.Now().UTC().Format("2006-01-02T15:04:05.000Z")}
+	if embed != nil {
+		record["embed"] = embed
+	}
+	return map[string]any{"repo": did, "collection": "app.bsky.feed.post", "record": record}
+}
+
+// --- requests passed on ---
+
+func setStub(ctx context.Context, q url.Values) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pt.stub+"/set?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("the AppView stub: %w", err)
+	}
+	return resp.Body.Close()
+}
+
+// plainStub has the AppView say that it has seen everything, as it nearly
+// always does, so that nothing is merged.
+func (lg *loadgen) plainStub(ctx context.Context) error {
+	return setStub(ctx, url.Values{"rev": {"7zzzzzzzzzzzz"}, "delay": {pt.stubDelay.String()}})
+}
+
+// fallBehind makes posts that the AppView says it hasn't seen.
+func (lg *loadgen) fallBehind(ctx context.Context) error {
+	rev := atmos.NewTID(time.Now().UnixMicro(), 0).String()
+	time.Sleep(10 * time.Millisecond)
+	if err := setStub(ctx, url.Values{"rev": {rev}, "delay": {pt.stubDelay.String()}}); err != nil {
+		return err
+	}
+	return forEach(ctx, lg.normal, 8, func(a *pclient.Account) error {
+		for i := range pt.behind {
+			if _, err := lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.repo.createRecord", Token: a.Token, Body: post(a.DID, fmt.Sprint("just now ", i), nil)}, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (lg *loadgen) proxied(ctx context.Context, a *pclient.Account, method string, params url.Values, headers map[string]string) {
+	lg.timed(ctx, strings.TrimPrefix(method, "app.bsky."), func() (int64, error) {
+		h := map[string]string{"atproto-accept-labelers": "did:plc:ar7c4by46qjdydhdevvrndac;redact", "accept-language": "en"}
+		for k, v := range headers {
+			h[k] = v
+		}
+		if lg.cfg.gzip {
+			h["accept-encoding"] = "gzip"
+		}
+		return lg.c.Do(ctx, pclient.Req{NSID: method, Params: params, Token: a.Token, Headers: h}, nil)
+	})
+}
+
+func (lg *loadgen) timelineOp(ctx context.Context, r *rand.Rand) {
+	lg.proxied(ctx, lg.anyone(r), "app.bsky.feed.getTimeline", url.Values{"limit": {fmt.Sprint(pt.limit)}}, nil)
+}
+
+// appOp is a guess at what an open Bluesky app asks for, by how often.
+func (lg *loadgen) appOp(ctx context.Context, r *rand.Rand) {
+	a := lg.anyone(r)
+	chat := map[string]string{"atproto-proxy": "did:web:appview.zz#bsky_chat"}
+	appView := map[string]string{"atproto-proxy": "did:web:appview.zz#bsky_appview"}
+	switch n := r.IntN(100); {
+	case n < 25:
+		lg.proxied(ctx, a, "app.bsky.notification.getUnreadCount", nil, appView)
+	case n < 45:
+		lg.proxied(ctx, a, "chat.bsky.convo.getLog", url.Values{"cursor": {"2222222222222"}}, chat)
+	case n < 60:
+		lg.proxied(ctx, a, "app.bsky.feed.getTimeline", url.Values{"limit": {"1"}}, appView)
+	case n < 75:
+		lg.proxied(ctx, a, "app.bsky.feed.getTimeline", url.Values{"limit": {"50"}}, appView)
+	case n < 83:
+		lg.proxied(ctx, a, "app.bsky.feed.getFeed", url.Values{"limit": {"30"}, "feed": {"at://did:web:feedgen.zz/app.bsky.feed.generator/whats-hot"}}, appView)
+	case n < 90:
+		lg.proxied(ctx, a, "app.bsky.actor.getProfile", url.Values{"actor": {lg.anyone(r).DID}}, appView)
+	case n < 95:
+		lg.proxied(ctx, a, "app.bsky.notification.listNotifications", url.Values{"limit": {"40"}}, appView)
+	default:
+		lg.proxied(ctx, a, "chat.bsky.convo.listConvos", url.Values{"limit": {"20"}}, chat)
+	}
+}
+
+// --- password sessions ---
+
+func (lg *loadgen) loginOp(ctx context.Context, r *rand.Rand) {
+	a := lg.anyone(r)
+	lg.timed(ctx, "server.createSession", func() (int64, error) {
+		return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": a.Password}}, nil)
+	})
+}
+
+var refreshTokens chan string
+
+func (lg *loadgen) openSessions(ctx context.Context) error {
+	refreshTokens = make(chan string, len(lg.normal))
+	return forEach(ctx, lg.normal, 16, func(a *pclient.Account) error {
+		var out struct{ RefreshJwt string }
+		_, err := lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": a.Password}}, &out)
+		refreshTokens <- out.RefreshJwt
+		return err
+	})
+}
+
+// refreshOp exchanges a refresh token. Nobody else uses it meanwhile, because
+// it is good for one exchange.
+func (lg *loadgen) refreshOp(ctx context.Context, _ *rand.Rand) {
+	var token string
+	select {
+	case token = <-refreshTokens:
+	case <-ctx.Done():
+		return
+	}
+	var out struct{ RefreshJwt string }
+	if lg.timed(ctx, "server.refreshSession", func() (int64, error) {
+		return lg.c.Do(ctx, pclient.Req{Method: http.MethodPost, NSID: "com.atproto.server.refreshSession", Token: token}, &out)
+	}) == nil {
+		token = out.RefreshJwt
+	}
+	refreshTokens <- token
+}
+
+// --- blobs ---
+
+// A blob of more than maxImage bytes is a video.
+const maxImage = 900_000
+
+// blobBody is n bytes that no one has uploaded before, beginning as a JPEG or
+// an MP4 does.
+func blobBody(r *rand.Rand, n int) (body []byte, mime string) {
+	n = max(n, 64)
+	body, mime = make([]byte, n), "image/jpeg"
+	start := "\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01"
+	if n > maxImage {
+		start, mime = "\x00\x00\x00\x18ftypmp42", "video/mp4"
+	}
+	// Random bytes cost more to make than to send, so a few repeat.
+	for i := copy(body, start); i < 4096 && i < n; i++ {
+		body[i] = byte(r.Uint32())
+	}
+	for i := 4096; i < n; i *= 2 {
+		copy(body[i:], body[:i])
+	}
+	return body, mime
+}
+
+type blobRef struct {
+	Type string `json:"$type"`
+	Ref  struct {
+		Link string `json:"$link"`
+	} `json:"ref"`
+	MimeType string `json:"mimeType"`
+	Size     int    `json:"size"`
+}
+
+func (lg *loadgen) upload(ctx context.Context, a *pclient.Account, body []byte, mime string) (*blobRef, error) {
+	var out struct {
+		Blob blobRef `json:"blob"`
+	}
+	_, err := lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.repo.uploadBlob", Token: a.Token, RawBody: body, ContentType: mime}, &out)
+	return &out.Blob, err
+}
+
+func (lg *loadgen) uploadOp(ctx context.Context, r *rand.Rand) {
+	a := lg.anyone(r)
+	body, mime := blobBody(r, pt.blobBytes)
+	lg.timed(ctx, "repo.uploadBlob", func() (int64, error) {
+		_, err := lg.upload(ctx, a, body, mime)
+		return int64(len(body)), err
+	})
+}
+
+func withBlob(b *blobRef) any {
+	if b.MimeType == "video/mp4" {
+		return map[string]any{"$type": "app.bsky.embed.video", "video": b}
+	}
+	return map[string]any{"$type": "app.bsky.embed.images", "images": []any{map[string]any{"alt": "", "image": b}}}
+}
+
+// postImageOp uploads an image and makes the post that shows it. Only then do
+// both servers have the file where it stays.
+func (lg *loadgen) postImageOp(ctx context.Context, r *rand.Rand) {
+	a := lg.anyone(r)
+	body, mime := blobBody(r, pt.blobBytes)
+	var blob *blobRef
+	if lg.timed(ctx, "repo.uploadBlob", func() (n int64, err error) {
+		blob, err = lg.upload(ctx, a, body, mime)
+		return int64(len(body)), err
+	}) != nil {
+		return
+	}
+	start := time.Now()
+	_, err := lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.repo.createRecord", Token: a.Token, Body: post(a.DID, "look", withBlob(blob))}, nil)
+	if err == nil {
+		lg.stats.recordPart("repo.createRecord", time.Since(start))
+	} else if ctx.Err() == nil {
+		lg.stats.record("repo.createRecord", 0, 0, err)
+	}
+}
+
+type storedBlob struct{ did, cid string }
+
+var storedBlobs []storedBlob
+
+func (lg *loadgen) storeBlobs(ctx context.Context) error {
+	start := time.Now()
+	stored := make([]storedBlob, pt.blobs)
+	next := make([]int, pt.blobs)
+	for i := range next {
+		next[i] = i
+	}
+	err := forEach(ctx, next, 4, func(i int) error {
+		r := rand.New(rand.NewPCG(uint64(i), uint64(start.UnixNano())))
+		a := lg.normal[i%len(lg.normal)]
+		body, mime := blobBody(r, pt.blobBytes)
+		blob, err := lg.upload(ctx, a, body, mime)
+		if err != nil {
+			return err
+		}
+		stored[i] = storedBlob{a.DID, blob.Ref.Link}
+		_, err = lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.repo.createRecord", Token: a.Token, Body: post(a.DID, "look", withBlob(blob))}, nil)
+		return err
+	})
+	storedBlobs = stored
+	log.Printf("stored %d blobs of %d bytes in %s", pt.blobs, pt.blobBytes, time.Since(start).Round(time.Millisecond))
+	return err
+}
+
+func (lg *loadgen) getBlobOp(ctx context.Context, r *rand.Rand) {
+	b := storedBlobs[r.IntN(len(storedBlobs))]
+	lg.timed(ctx, "sync.getBlob", func() (int64, error) {
+		n, err := lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.sync.getBlob", Params: url.Values{"did": {b.did}, "cid": {b.cid}}}, nil)
+		if err == nil && int(n) != pt.blobBytes {
+			err = fmt.Errorf("got %d bytes", n)
+		}
+		return n, err
+	})
+}
+
+func decodeBody(resp *http.Response, out any) error {
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode/100 != 2 {
+		return &pclient.Error{Status: resp.StatusCode, Body: string(b)}
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(b, out)
+}

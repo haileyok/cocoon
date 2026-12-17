@@ -50,7 +50,7 @@ func main() {
 	flag.StringVar(&cfg.pds, "pds", "http://127.0.0.1:2583", "PDS base URL")
 	flag.StringVar(&cfg.plc, "plc", "http://127.0.0.1:2582", "stub PLC base URL (for KEM keys)")
 	flag.StringVar(&cfg.seedPath, "seed", defaultSeedPath(), "seed file written by perf/seed")
-	flag.StringVar(&cfg.workload, "workload", "mixed", "writes | creates | sync-reads | firehose | spaces | mixed | prod | op:NAME (see ops.go)")
+	flag.StringVar(&cfg.workload, "workload", "mixed", "writes | creates | sync-reads | firehose | spaces | mixed | prod | op:NAME (see ops.go) | pt:NAME (see passthrough.go)")
 	flag.DurationVar(&cfg.duration, "duration", 90*time.Second, "how long to run (keep it longer than the microscope recording)")
 	flag.IntVar(&cfg.concurrency, "concurrency", 32, "request workers")
 	flag.StringVar(&cfg.outPath, "out", "", "JSON summary path (default /tmp/cocoon-perf/results/<workload>-<time>.json)")
@@ -109,6 +109,9 @@ func main() {
 	if lg.fh != nil && cfg.warmup > 0 {
 		lg.fh.resetWindow()
 	}
+	if lg.fan != nil {
+		lg.fan.resetWindow()
+	}
 	start := time.Now()
 	watch := startServerWatch(cfg.serverPID, cfg.metrics, cfg.wal)
 	go lg.progress(runCtx, start)
@@ -153,7 +156,8 @@ type loadgen struct {
 	spaceState *spaceState
 
 	// firehose
-	fh *firehoseStats
+	fh  *firehoseStats
+	fan *fanout
 }
 
 type knownRecord struct {
@@ -194,7 +198,7 @@ func (lg *loadgen) setup(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	return lg.passthroughSetup(ctx, w)
 }
 
 func forEach[T any](ctx context.Context, xs []T, conc int, fn func(T) error) error {
@@ -464,6 +468,9 @@ func (s *summary) print() {
 func (lg *loadgen) extra(sum *summary) {
 	if lg.fh != nil {
 		lg.fh.report(sum, lg.cfg)
+	}
+	if lg.fan != nil {
+		lg.fan.report(sum, lg.cfg)
 	}
 }
 
