@@ -68,7 +68,8 @@ restore() {
 	[[ -n ${1:-} && -d $SNAPS/$1 ]] || { echo "no snapshot ${1:-} in $SNAPS" >&2; exit 2; }
 	stop
 	rm -rf "$STATE"
-	cp -a "$SNAPS/$1" "$STATE"
+	# "/.": a snapshot that is a link has to be copied, not linked and changed.
+	cp -a "$SNAPS/$1/." "$STATE"
 	# Write the copy out now, not during the run that is about to be measured.
 	sync -f "$STATE"
 	echo "restored $1"

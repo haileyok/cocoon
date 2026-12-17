@@ -40,10 +40,12 @@ type config struct {
 	warmup      time.Duration
 	rate        float64
 	n           int
+	skew        float64
 	gzip        bool
 	serverPID   int
 	metrics     string
 	wal         string
+	window      string
 }
 
 func main() {
@@ -64,11 +66,13 @@ func main() {
 	flag.BoolVar(&cfg.verify, "verify", false, "firehose: consumers verify commits (signatures via the stub PLC, MST inversion), as a relay would")
 	flag.DurationVar(&cfg.warmup, "warmup", 0, "run the workload this long before measuring")
 	flag.BoolVar(&cfg.gzip, "gzip", false, "ask for compressed answers to the read operations, as browsers and most relays do")
+	flag.Float64Var(&cfg.skew, "skew", 1, "raise the accounts' weights in the seed file to this power (0 = all equally likely)")
 	flag.IntVar(&cfg.n, "n", 0, "cold-creates: only this many accounts (0 = all)")
 	flag.Float64Var(&cfg.rate, "rate", 0, "start this many operations a second at random (Poisson) times, however slow the server is, instead of keeping -concurrency workers busy")
 	flag.IntVar(&cfg.serverPID, "server-pid", 0, "also report what this process used: CPU, disk writes, allocations, GC and peak RSS")
 	flag.StringVar(&cfg.metrics, "metrics", "http://127.0.0.1:2584", "server metrics listener, for -server-pid")
 	flag.StringVar(&cfg.wal, "wal", "", "SQLite WAL to report the peak size of, for -server-pid")
+	flag.StringVar(&cfg.window, "window", "", "when the measured time starts, write \"SERVER-PID SECONDS OUT\" to this file, for instructions.sh")
 	flag.Parse()
 
 	seed, err := pclient.LoadSeed(cfg.seedPath)
@@ -117,6 +121,12 @@ func main() {
 	}
 	start := time.Now()
 	watch := startServerWatch(cfg.serverPID, cfg.metrics, cfg.wal)
+	if cfg.window != "" {
+		line := fmt.Sprintf("%d %.1f %s\n", cfg.serverPID, cfg.duration.Seconds(), cfg.outPath)
+		if err := os.WriteFile(cfg.window+".new", []byte(line), 0o644); err == nil {
+			_ = os.Rename(cfg.window+".new", cfg.window)
+		}
+	}
 	close(lg.measuring)
 	go lg.progress(runCtx, start)
 	<-runCtx.Done()
@@ -187,7 +197,7 @@ func (lg *loadgen) setup(ctx context.Context) error {
 	if len(lg.normal) == 0 {
 		return errors.New("seed has no accounts")
 	}
-	lg.any = newPicker(lg.normal)
+	lg.any = newPicker(lg.normal, lg.cfg.skew)
 	w := lg.cfg.workload
 	mix := w == "mixed" || w == "prod" || strings.HasPrefix(w, "op:")
 	needLogin := w != "sync-reads"
@@ -196,7 +206,7 @@ func (lg *loadgen) setup(ctx context.Context) error {
 		signIn := lg.seed.Accounts
 		if strings.HasPrefix(w, "pt:") {
 			lg.normal = someAccounts(lg.normal)
-			lg.any = newPicker(lg.normal)
+			lg.any = newPicker(lg.normal, lg.cfg.skew)
 			signIn = lg.normal
 		}
 		if err := forEach(ctx, signIn, 16, func(a *pclient.Account) error {
