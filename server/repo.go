@@ -379,24 +379,27 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		return nil, err
 	}
 
-	// Open the repo, repairing a tree an older cocoon wrote that atmos
-	// refuses to load. The swap above matched the head being repaired.
+	// The swap above matched the stored head. Stage any repair in memory:
+	// a rejected write or a no-op must not change that head.
+	var repair *repoRepair
 	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *openedRepo) (cbor.CID, error) { return rootcid, nil }); err != nil {
 		if !needsRepair(err) {
 			return nil, err
 		}
-		if rootcid, _, err = rm.s.repairAndAnnounce(ctx, urepo); err != nil {
+		repair, err = rm.s.prepareRepoRepair(ctx, urepo, repairOpts{})
+		if err != nil {
 			return nil, fmt.Errorf("repairing repository: %w", err)
 		}
-		current, err := rm.s.getRepoActorByDid(ctx, urepo.Did)
-		if err != nil {
-			return nil, err
-		}
-		urepo = current.Repo
+		rootcid = repair.head
+		urepo.Rev = repair.rev
 	}
 
-	// Stage blocks in memory until the whole batch is ready to commit.
+	// Stage blocks in memory until the whole batch is ready to commit. After
+	// a repair, read through its store, which holds the repaired tree.
 	dbs := sqlite_blockstore.NewReadOnly(ctx, urepo.Did, rm.db)
+	if repair != nil {
+		dbs = repair.dbs
+	}
 	bs := recording_blockstore.New(dbs)
 
 	// Use the signed commit for both previous-state fields, as the reference PDS
@@ -420,7 +423,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	var removedCids []cbor.CID
 	noop := false
 
-	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *openedRepo) (cbor.CID, error) {
+	apply := func(r *openedRepo) (cbor.CID, error) {
 		// Authorize the entire batch under the write lock before persisting blocks.
 		// Earlier operations in the batch affect whether a later write creates or updates.
 		present := make(map[string]bool)
@@ -648,7 +651,14 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		}
 
 		return newroot, nil
-	}); err != nil {
+	}
+	if repair != nil {
+		// Keep the uncommitted tree out of the repo cache.
+		_, err = apply(repair.repo)
+	} else {
+		err = rm.withRepo(ctx, urepo.Did, rootcid, apply)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if noop {
@@ -714,12 +724,19 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	var s3Deletes []cidutil.Key
 	var carriedMissing []carriedOverMissing
 	write := func(tx *db.DB) error {
+		var drops []models.Record
+		if repair != nil {
+			if err := repair.store(ctx, tx); err != nil {
+				return err
+			}
+			drops = repair.deletes()
+		}
 		persisted := sqlite_blockstore.New(ctx, urepo.Did, tx)
 		if err := persisted.PutMany(bs.GetWriteLog()); err != nil {
 			return err
 		}
 		var err error
-		event.RepoCommit.Blobs, s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, rev, entries)
+		event.RepoCommit.Blobs, s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, rev, entries, drops)
 		if err != nil {
 			return err
 		}
@@ -731,13 +748,24 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		}
 		return persisted.DeleteMany(ctx, removedCids)
 	}
-	if urepo.Active() {
-		err = rm.s.evtpersister.persistWith(ctx, event, write)
-	} else {
+	switch {
+	case !urepo.Active():
 		err = rm.db.Transaction(ctx, write)
+	case repair != nil:
+		// Relays take the repaired head from #sync, then this #commit
+		// against it. Both are stored with the write or not at all.
+		var syncEvt *firehose.Event
+		if syncEvt, err = repair.syncEvent(); err == nil {
+			err = rm.s.evtpersister.persistWith(ctx, write, syncEvt, event)
+		}
+	default:
+		err = rm.s.evtpersister.persistWith(ctx, write, event)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if repair != nil {
+		rm.s.logRepair(repair)
 	}
 	rm.s.queueS3Deletes(urepo.Did, s3Deletes)
 	reportCarriedOverMissing(carriedMissing)
@@ -983,7 +1011,17 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record,
 	return cids, nil
 }
 
-func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries []models.Record) ([]lextypes.LexCIDLink, []cidutil.Key, []carriedOverMissing, error) {
+// indexRecords applies a commit's record changes to the records table, the
+// public blob index and blob reference counts, in one transaction, and frees
+// blobs left unreferenced. entries are the writes, in batch order (a Cid of
+// "" deletes the record). drops are records a repair removes from the tree
+// (deleted like entries, at keys no write can name). Writes and drops are
+// counted together, so a blob a write reuses keeps its reference when a drop
+// releases it. It returns the writes' blobs for #commit's blobs list (drops
+// are not ops), the blobs whose S3 objects to delete once the transaction
+// commits, and the writes' carried-over references to blobs the account does
+// not store.
+func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries, drops []models.Record) ([]lextypes.LexCIDLink, []cidutil.Key, []carriedOverMissing, error) {
 	var blobs []lextypes.LexCIDLink
 	var s3Deletes []cidutil.Key
 	var missing []carriedOverMissing
@@ -1008,7 +1046,7 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 		// path the batch ends by deleting.
 		var paths []string
 		pathMissing := make(map[string][]carriedOverMissing)
-		for _, entry := range entries {
+		for i, entry := range slices.Concat(entries, drops) {
 			if entry.Did != did {
 				return fmt.Errorf("record DID does not match repository")
 			}
@@ -1044,6 +1082,9 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			if entry.Cid == "" {
 				if err := tx.Delete(ctx, &entry, nil).Error; err != nil {
 					return err
+				}
+				if i >= len(entries) {
+					continue // a repair drop: no #commit op
 				}
 				for _, c := range previous {
 					if l, ok := blobLink(c); ok {

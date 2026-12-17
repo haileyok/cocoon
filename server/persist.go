@@ -21,7 +21,8 @@ type DbPersister struct {
 	Seq int64
 
 	Broadcast func(*firehose.Event)
-	// AfterPersist, when set, runs after each event is stored and broadcast.
+	// AfterPersist, when set, runs once after each stored batch of events
+	// has been broadcast: events stored together are one update.
 	AfterPersist func()
 
 	// how long do we actually want to keep these things around
@@ -66,12 +67,13 @@ func (p *DbPersister) SetEventBroadcaster(brc func(*firehose.Event)) {
 }
 
 func (p *DbPersister) Persist(ctx context.Context, e *firehose.Event) error {
-	return p.persistWith(ctx, e, func(*db.DB) error { return nil })
+	return p.persistWith(ctx, func(*db.DB) error { return nil }, e)
 }
 
+// persistWith runs write and stores events, in order, in one transaction.
 // Take the sequence lock before database write locks, and retain it through
 // commit and broadcast so other event writers cannot publish out of order.
-func (p *DbPersister) persistWith(ctx context.Context, e *firehose.Event, write func(*db.DB) error) error {
+func (p *DbPersister) persistWith(ctx context.Context, write func(*db.DB) error, events ...*firehose.Event) error {
 	p.Lk.Lock()
 	defer p.Lk.Unlock()
 
@@ -79,12 +81,19 @@ func (p *DbPersister) persistWith(ctx context.Context, e *firehose.Event, write 
 		if err := write(tx); err != nil {
 			return err
 		}
-		return p.insertEvent(ctx, tx, e)
+		for _, e := range events {
+			if err := p.insertEvent(ctx, tx, e); err != nil {
+				return err
+			}
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
 	if p.Broadcast != nil {
-		p.Broadcast(e)
+		for _, e := range events {
+			p.Broadcast(e)
+		}
 	}
 	if p.AfterPersist != nil {
 		p.AfterPersist()
