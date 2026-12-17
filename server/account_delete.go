@@ -214,12 +214,19 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 		}
 		n := max(accountDeletionBatch/max(stmt.share, 1), 1)
 		for {
+			start := time.Now()
 			res := conn.Exec(stmt.sql, map[string]any{"did": did, "n": n})
 			if res.Error != nil {
 				return fmt.Errorf("%s: %w", stmt.sql, res.Error)
 			}
 			if res.RowsAffected < int64(n) {
 				break
+			}
+			if conn.Name() == "sqlite" {
+				// SQLite has one write lock and no queue for it: whoever
+				// waits tries again now and then. Without a pause as long as
+				// the batch they would find it taken until this is done.
+				time.Sleep(time.Since(start))
 			}
 		}
 	}
