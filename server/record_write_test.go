@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -54,8 +55,13 @@ func (s *recordWriteServer) post(t *testing.T, method, body string) (int, map[st
 
 func (s *recordWriteServer) records(t *testing.T) []models.Record {
 	t.Helper()
+	return storedRecords(t, s.Server, s.acct.Did)
+}
+
+func storedRecords(t *testing.T, s *Server, did string) []models.Record {
+	t.Helper()
 	var records []models.Record
-	if err := s.db.Client().Where("did = ?", s.acct.Did).Order("nsid, rkey").Find(&records).Error; err != nil {
+	if err := s.db.Client().Where("did = ?", did).Order("nsid, rkey").Find(&records).Error; err != nil {
 		t.Fatal(err)
 	}
 	return records
@@ -361,5 +367,40 @@ func TestUnchangedWritesIgnoreSwaps(t *testing.T) {
 	}
 	if got := mustRepoActor(t, s.Server, s.acct.Did).Repo.Root; !bytes.Equal(got, head) {
 		t.Error("a no-op moved the head")
+	}
+}
+
+// A #commit over 2 MB is one a relay drops. Deleting big records must work
+// all the same.
+func TestCommitSizeLimit(t *testing.T) {
+	s := newSubscribeTestServer(t)
+	acct := s.createTestAccount(t, "alice.pds.test")
+	s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+	big := func(rkey string) Op {
+		return Op{Type: OpTypeCreate, Collection: "com.example.foo", Rkey: &rkey, Record: &MarshalableMap{"text": strings.Repeat(rkey, 700_000)}}
+	}
+	mustApply(t, s, acct.Did, big("a"), big("b"))
+	mustApply(t, s, acct.Did, big("c"), big("d"))
+
+	before := importState(t, s, acct.Did)
+	_, err := s.repoman.applyWrites(t.Context(), mustRepoActor(t, s, acct.Did).Repo, []Op{big("e"), big("f"), big("g")}, nil, nil)
+	if err == nil || err.Error() != "Too many writes. Max event size: 2MB" {
+		t.Fatalf("2.1 MB of records: %v", err)
+	}
+	if !reflect.DeepEqual(importState(t, s, acct.Did), before) {
+		t.Fatal("the refused batch changed the repository")
+	}
+
+	del := func(rkey string) Op { return Op{Type: OpTypeDelete, Collection: "com.example.foo", Rkey: &rkey} }
+	evt, _ := applyCapture(t, s, acct, del("a"), del("b"), del("c"), big("h"))
+	if len(evt.Ops) != 4 || len(evt.Blocks) > 2_000_000 {
+		t.Fatalf("%d ops in %d bytes", len(evt.Ops), len(evt.Blocks))
+	}
+	var left []string
+	for _, r := range storedRecords(t, s, acct.Did) {
+		left = append(left, r.Rkey)
+	}
+	if !slices.Equal(left, []string{"d", "h"}) {
+		t.Fatalf("records left: %v", left)
 	}
 }

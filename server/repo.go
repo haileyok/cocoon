@@ -250,6 +250,12 @@ type invalidWriteError string
 func (e invalidWriteError) Error() string { return string(e) }
 func (e invalidWriteError) Unwrap() error { return errInvalidCollection }
 
+// maxCommitBytes is the lexicon's limit on a #commit's blocks. Relays drop a
+// larger one, so its changes would never reach the network.
+const maxCommitBytes = 2_000_000
+
+var errCommitTooBig = invalidWriteError("Too many writes. Max event size: 2MB")
+
 var errTooManyWrites = invalidWriteError(fmt.Sprintf("Too many writes. Max: %d", maxWrites))
 
 // writeErrorMessage is the client message for a refused write, if any.
@@ -640,6 +646,21 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 
 	// create a buffer for dumping our new cbor into
 	buf, err := repocore.CommitCAR(bs, newroot, newData, ops, removedCids)
+	if err == nil && len(buf) > maxCommitBytes {
+		// The records deletes removed are extra, and the reference never
+		// sends them: without them it may fit. An op without a Prev is
+		// still given its proof.
+		lean := slices.Clone(ops)
+		for i, op := range lean {
+			if op.IsDelete() {
+				lean[i] = &repocore.Op{Path: op.Path}
+			}
+		}
+		buf, err = repocore.CommitCAR(bs, newroot, newData, lean, removedCids)
+		if err == nil && len(buf) > maxCommitBytes {
+			err = errCommitTooBig
+		}
+	}
 	if err != nil {
 		return nil, nil, err
 	}
