@@ -30,15 +30,14 @@ type ComAtprotoServerCreateInviteCodesItem struct {
 const maxInviteCodesPerRequest = 1000
 
 // validateInviteCodesRequest returns why a createInviteCodes request is
-// refused, or "" when it is acceptable.
-func validateInviteCodesRequest(codeCount, useCount, accounts int) string {
+// refused, or "" when it is acceptable. As in the reference, numbers below one
+// make no codes, or codes that can't be used.
+func validateInviteCodesRequest(codeCount, accounts int) string {
 	switch {
-	case codeCount < 1 || codeCount > maxInviteCodesPerRequest:
-		return fmt.Sprintf("codeCount must be between 1 and %d", maxInviteCodesPerRequest)
-	case useCount < 1:
-		return "useCount must be at least 1"
-	case accounts < 1 || accounts > maxInviteCodesPerRequest:
-		return fmt.Sprintf("forAccounts must hold between 1 and %d accounts", maxInviteCodesPerRequest)
+	case codeCount > maxInviteCodesPerRequest:
+		return fmt.Sprintf("codeCount must be at most %d", maxInviteCodesPerRequest)
+	case accounts > maxInviteCodesPerRequest:
+		return fmt.Sprintf("forAccounts must hold at most %d accounts", maxInviteCodesPerRequest)
 	case codeCount*accounts > maxInviteCodesPerRequest:
 		// Both factors are at most maxInviteCodesPerRequest, so this cannot overflow.
 		return fmt.Sprintf("codeCount times the number of forAccounts must be at most %d", maxInviteCodesPerRequest)
@@ -56,7 +55,7 @@ func (s *Server) handleCreateInviteCodes(e echo.Context) error {
 	if req.ForAccounts != nil {
 		accounts = *req.ForAccounts
 	}
-	if msg := validateInviteCodesRequest(req.CodeCount, req.UseCount, len(accounts)); msg != "" {
+	if msg := validateInviteCodesRequest(req.CodeCount, len(accounts)); msg != "" {
 		return xrpc.InvalidRequest(e, msg)
 	}
 	codes, err := s.storeInviteCodes(e.Request().Context(), accounts, req.CodeCount, req.UseCount)

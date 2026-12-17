@@ -32,9 +32,11 @@ func (s *Server) newInviteCode() string {
 	return strings.ReplaceAll(s.config.Hostname, ".", "-") + "-" + strings.ToLower(newEmailCode())
 }
 
-// storeInviteCodes makes count new codes for each account.
+// storeInviteCodes makes count new codes for each account, or none if count is
+// negative.
 func (s *Server) storeInviteCodes(ctx context.Context, accounts []string, count, uses int) ([]ComAtprotoServerCreateInviteCodesItem, error) {
 	now := httpclient.FormatISO8601(time.Now())
+	count = max(count, 0)
 	items := make([]ComAtprotoServerCreateInviteCodesItem, 0, len(accounts))
 	var rows []models.InviteCode
 	for _, account := range accounts {
@@ -45,6 +47,9 @@ func (s *Server) storeInviteCodes(ctx context.Context, accounts []string, count,
 			rows = append(rows, models.InviteCode{Code: code, Did: account, RemainingUseCount: uses, CreatedBy: adminInviteOwner, CreatedAt: now})
 		}
 		items = append(items, item)
+	}
+	if len(rows) == 0 {
+		return items, nil
 	}
 	if err := s.db.Client().WithContext(ctx).CreateInBatches(rows, 100).Error; err != nil {
 		return nil, fmt.Errorf("storing the invite codes: %w", err)

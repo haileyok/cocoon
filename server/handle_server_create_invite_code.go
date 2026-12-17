@@ -21,9 +21,6 @@ func (s *Server) handleCreateInviteCode(e echo.Context) error {
 	if err := xrpc.Bind(e, "com.atproto.server.createInviteCode", &req); err != nil {
 		return xrpc.Write(e, err)
 	}
-	if req.UseCount < 1 {
-		return xrpc.InvalidRequest(e, "useCount must be at least 1")
-	}
 	account := adminInviteOwner
 	if req.ForAccount != nil {
 		account = *req.ForAccount
