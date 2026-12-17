@@ -28,10 +28,11 @@ import (
 //     events, and the records and members of spaces. Then the AccountDeletion
 //     goes. Everyone else's writes would wait for this in the first step.
 //
-// Once the first is done the account doesn't exist, and nothing reads what is
-// left: a request that began before may, so getRepo looks for the account in the
-// statement that reads its blocks. If the second is interrupted, accountCleanupRoutine does it again, or
-// createAccount does if the DID comes back first.
+// Once the first is done the account doesn't exist. Only a request that began
+// before can still come upon what is left, so getRepo looks for the account in
+// the statement that reads its blocks. If the second is interrupted,
+// accountCleanupRoutine does it again, or createAccount does if the DID comes
+// back first.
 
 // deleteAccount removes an account. allowed, unless it is nil, is asked about
 // the account as it is when it is removed, and says why it can't be. Without
