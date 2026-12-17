@@ -6,9 +6,9 @@ import (
 	"io"
 	"strconv"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
@@ -17,32 +17,21 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleSyncGetBlob")
 
-	did := e.QueryParam("did")
-	if did == "" {
-		return helpers.InputError(e, nil)
+	params, err := xrpc.GetParams(e, "com.atproto.sync.getBlob")
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
-
-	cstr := e.QueryParam("cid")
-	if cstr == "" {
-		return helpers.InputError(e, nil)
-	}
-
 	// A key, so a well-formed CID cocoon can't store (a CIDv0, say) is looked
 	// up and not found, as before.
-	c, err := cidutil.ParseKey(cstr)
+	c, err := cidutil.ParseKey(params.String("cid"))
 	if err != nil {
-		return helpers.InputError(e, nil)
+		return xrpc.InvalidRequest(e, "Invalid CID")
 	}
-
-	urepo, err := s.getRepoActorByDid(ctx, did)
+	repo, err := s.repoForRead(e, params.String("did"))
 	if err != nil {
-		logger.Error("could not find user for requested blob", "error", err)
-		return helpers.InputError(e, nil)
+		return xrpc.Write(e, err)
 	}
-
-	if !urepo.Active() && e.Get("inactiveRepoRead") != urepo.Repo.Did {
-		return helpers.InputError(e, to.StringPtr("RepoDeactivated"))
-	}
+	did := repo.Did
 
 	// Use the same public references as listBlobs. An upload alone isn't public.
 	var blob models.Blob
@@ -76,14 +65,14 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 			return helpers.ServerError(e, nil)
 		}
 
-		blobKey := fmt.Sprintf("blobs/%s/%s", urepo.Repo.Did, c.String())
+		blobKey := fmt.Sprintf("blobs/%s/%s", did, c.String())
 
 		if s.s3Config.CDNUrl != "" {
 			redirectUrl := fmt.Sprintf("%s/%s", s.s3Config.CDNUrl, blobKey)
 			return e.Redirect(302, redirectUrl)
 		}
 
-		body, err := s.getS3Blob(ctx, urepo.Repo.Did, c)
+		body, err := s.getS3Blob(ctx, did, c)
 		if err != nil {
 			logger.Error("error getting blob from s3", "error", err)
 			return helpers.ServerError(e, nil)

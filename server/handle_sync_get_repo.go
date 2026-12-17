@@ -5,59 +5,48 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/carutil"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
-	"gorm.io/gorm"
 )
 
 func (s *Server) handleSyncGetRepo(e echo.Context) error {
-	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleSyncGetRepo")
-
-	did := e.QueryParam("did")
-	if did == "" {
-		return helpers.InputError(e, nil)
-	}
-
-	head := e.Request().Method == http.MethodHead
-	buf := new(bytes.Buffer)
-	ok := false
-	if !head {
-		var err error
-		if ok, err = s.writeRepoCAR(ctx, buf, did); err != nil {
-			logger.Error("error reading repo", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-	}
-	if ok {
-		return e.Stream(200, "application/vnd.ipld.car", bytes.NewReader(buf.Bytes()))
-	}
-
-	// The read found no head, or no blocks. Answer as the account stands.
-	urepo, err := s.getRepoActorByDid(ctx, did)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
-	}
+	params, err := xrpc.GetParams(e, "com.atproto.sync.getRepo")
 	if err != nil {
-		s.logger.Error("error looking up repo", "endpoint", "com.atproto.sync.getRepo", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.Write(e, err)
 	}
-	if _, err := repoRootCID(urepo.Root); err != nil {
-		return err
+	did := params.String("did")
+	repo, err := s.repoForRead(e, did)
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
-	if head {
-		// There is a repo. Its size isn't known without reading it all.
-		return e.Blob(200, "application/vnd.ipld.car", nil)
+	if _, err := repo.head(); errors.Is(err, errNoRepoRoot) {
+		return xrpc.InvalidRequest(e, "Could not find repo for DID: "+did)
+	} else if err != nil {
+		return xrpc.InternalError(e, err)
 	}
-	// A head now, but the read found none, or no blocks with it: the first
-	// commit landed after the read, or the blocks are missing.
-	logger.Error("repo has a head but no blocks were read with it", "did", did)
-	return helpers.ServerError(e, nil)
+	if e.Request().Method == http.MethodHead {
+		// The size isn't known without reading it all.
+		return e.Blob(http.StatusOK, carType, nil)
+	}
+
+	buf := new(bytes.Buffer)
+	ok, err := s.writeRepoCAR(e.Request().Context(), buf, repo.Did)
+	if err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("reading repo: %w", err))
+	}
+	if !ok {
+		// Either the account was deleted just now, or its blocks are missing.
+		if _, err := s.repoForRead(e, did); err != nil {
+			return xrpc.Write(e, err)
+		}
+		return xrpc.InternalError(e, errors.New("repo has a head but no blocks were read with it"))
+	}
+	return e.Blob(http.StatusOK, carType, buf.Bytes())
 }
 
 // writeRepoCAR writes did's repo to w as a CAR: a header naming the head

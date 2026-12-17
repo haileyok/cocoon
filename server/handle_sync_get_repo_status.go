@@ -1,12 +1,10 @@
 package server
 
 import (
-	"errors"
+	"net/http"
 
-	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
-	"gorm.io/gorm"
 )
 
 type ComAtprotoSyncGetRepoStatusResponse struct {
@@ -16,35 +14,31 @@ type ComAtprotoSyncGetRepoStatusResponse struct {
 	Rev    *string `json:"rev,omitempty"`
 }
 
-// TODO: make this actually do the right thing
+// handleSyncGetRepoStatus says whether a repo can be read, so it answers for
+// those that can't be.
 func (s *Server) handleSyncGetRepoStatus(e echo.Context) error {
-	ctx := e.Request().Context()
-
-	did := e.QueryParam("did")
-	if did == "" {
-		return helpers.InputError(e, nil)
-	}
-
-	urepo, err := s.getRepoActorByDid(ctx, did)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
-	}
+	params, err := xrpc.GetParams(e, "com.atproto.sync.getRepoStatus")
 	if err != nil {
-		s.logger.Error("error looking up repo", "endpoint", "com.atproto.sync.getRepoStatus", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.Write(e, err)
+	}
+	repo, err := s.hostedRepo(e.Request().Context(), params.String("did"))
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
 
+	status := repo.Status()
 	// As in the reference (sync/getRepoStatus.ts), rev is reported only for
-	// an active repo: an inactive one serves no repo to be at a rev of.
+	// an active repo: an inactive one serves no repo to be at a rev of. Nor
+	// does an account without a commit.
 	var rev *string
-	if urepo.Active() {
-		rev = &urepo.Rev
+	if status == nil && repo.Rev != "" {
+		rev = &repo.Rev
 	}
 
-	return e.JSON(200, ComAtprotoSyncGetRepoStatusResponse{
-		Did:    urepo.Repo.Did,
-		Active: urepo.Active(),
-		Status: urepo.Status(),
+	return e.JSON(http.StatusOK, ComAtprotoSyncGetRepoStatusResponse{
+		Did:    repo.Did,
+		Active: status == nil,
+		Status: status,
 		Rev:    rev,
 	})
 }

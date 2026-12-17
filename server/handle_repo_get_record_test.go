@@ -130,7 +130,7 @@ func TestRepoReadsResolveHandles(t *testing.T) {
 		}
 	}
 	// An empty repo is a missing one, which the lexicon refuses.
-	for repo, want := range map[string]string{"nobody.pds.test": "RecordNotFound", "": "InvalidRequest"} {
+	for repo, want := range map[string]string{"nobody.pds.test": "InvalidRequest", "": "InvalidRequest"} {
 		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.getRecord?repo="+repo+"&collection="+nsid+"&rkey=one", "", nil)
 		if w.Code != 400 || errorName(w) != want {
 			t.Fatalf("getRecord repo=%q: %d %s", repo, w.Code, w.Body.String())
@@ -191,44 +191,17 @@ func TestGetActorByHandleEmpty(t *testing.T) {
 	}
 }
 
-// TestRepoReadsUseMiddlewareResolution checks that the handlers serve the
-// account the read middleware resolved and checked, not a second lookup of
-// the handle. A handle moved between the two lookups (here, between the
-// middleware and the handler) to a deactivated account must not expose it.
-func TestRepoReadsUseMiddlewareResolution(t *testing.T) {
+// TestRepoReadsServeTheAccountTheyCheck moves a handle to a deactivated account
+// between the middleware and the handler. The handler must check the account
+// that it serves, whichever the handle names by then.
+func TestRepoReadsServeTheAccountTheyCheck(t *testing.T) {
 	const nsid = "app.bsky.feed.post"
-	for _, tc := range []struct {
-		name    string
-		target  string
-		handler func(*Server) echo.HandlerFunc
-		check   func(t *testing.T, body []byte, want string)
-	}{
-		{"getRecord", "/xrpc/com.atproto.repo.getRecord?repo=swap.pds.test&collection=" + nsid + "&rkey=one",
-			func(s *Server) echo.HandlerFunc { return s.handleRepoGetRecord },
-			func(t *testing.T, body []byte, want string) {
-				var got ComAtprotoRepoGetRecordResponse
-				if json.Unmarshal(body, &got) != nil || got.Uri != "at://"+want+"/"+nsid+"/one" {
-					t.Fatalf("served %s, want %s", body, want)
-				}
-			}},
-		{"listRecords", "/xrpc/com.atproto.repo.listRecords?repo=swap.pds.test&collection=" + nsid,
-			func(s *Server) echo.HandlerFunc { return s.handleListRecords },
-			func(t *testing.T, body []byte, want string) {
-				var got ComAtprotoRepoListRecordsResponse
-				if json.Unmarshal(body, &got) != nil || len(got.Records) != 1 || got.Records[0].Uri != "at://"+want+"/"+nsid+"/one" {
-					t.Fatalf("served %s, want %s", body, want)
-				}
-			}},
-		{"describeRepo", "/xrpc/com.atproto.repo.describeRepo?repo=swap.pds.test",
-			func(s *Server) echo.HandlerFunc { return s.handleDescribeRepo },
-			func(t *testing.T, body []byte, want string) {
-				var got ComAtprotoRepoDescribeRepoResponse
-				if json.Unmarshal(body, &got) != nil || got.Did != want {
-					t.Fatalf("served %s, want %s", body, want)
-				}
-			}},
+	for _, target := range []string{
+		"getRecord?repo=swap.pds.test&collection=" + nsid + "&rkey=one",
+		"listRecords?repo=swap.pds.test&collection=" + nsid,
+		"describeRepo?repo=swap.pds.test",
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(target, func(t *testing.T) {
 			s := newTestServer(t)
 			active := s.createTestAccount(t, "swap.pds.test")
 			hidden := s.createTestAccount(t, "hidden.pds.test")
@@ -237,16 +210,9 @@ func TestRepoReadsUseMiddlewareResolution(t *testing.T) {
 			if err := s.db.Exec(t.Context(), "UPDATE repos SET deactivated = true WHERE did = ?", nil, hidden.Did).Error; err != nil {
 				t.Fatal(err)
 			}
-			cache := identity.NewMemCache(10)
-			for _, did := range []string{active.Did, hidden.Did} {
-				if err := cache.PutDoc(did, &identity.DidDoc{Id: did}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			s.passport = identity.NewPassport(nil, cache)
-
-			// Between the middleware's check and the handler, the handle
-			// moves from the active account to the deactivated one.
+			handler := map[string]echo.HandlerFunc{
+				"getRecord": s.handleRepoGetRecord, "listRecords": s.handleListRecords, "describeRepo": s.handleDescribeRepo,
+			}[strings.Split(target, "?")[0]]
 			swap := func(e echo.Context) error {
 				for _, q := range []struct{ handle, did string }{
 					{"moved.pds.test", active.Did}, {"swap.pds.test", hidden.Did},
@@ -255,16 +221,15 @@ func TestRepoReadsUseMiddlewareResolution(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				return tc.handler(s)(e)
+				return handler(e)
 			}
-			e, rec := newRequestContext(http.MethodGet, tc.target, "", nil)
+			e, rec := newRequestContext(http.MethodGet, "/xrpc/com.atproto.repo."+target, "", nil)
 			if err := s.handleRepoReadMiddleware(swap)(e); err != nil {
 				t.Fatal(err)
 			}
-			if rec.Code != 200 {
+			if rec.Code != 400 || strings.Contains(rec.Body.String(), hidden.Did) {
 				t.Fatalf("%d %s", rec.Code, rec.Body.String())
 			}
-			tc.check(t, rec.Body.Bytes(), active.Did)
 		})
 	}
 }

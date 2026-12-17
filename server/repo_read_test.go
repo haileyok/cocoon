@@ -177,7 +177,11 @@ func TestInactiveRepoReads(t *testing.T) {
 					}
 					w := httptest.NewRecorder()
 					s.echo.ServeHTTP(w, r)
-					allowed := !inactive || (strings.HasPrefix(endpoint, "sync.") && (auth == "owner" || auth == "admin"))
+					sync := strings.HasPrefix(endpoint, "sync.")
+					allowed := !inactive || (sync && (auth == "owner" || auth == "admin"))
+					if sync && (auth == "refresh" || auth == "invalid") {
+						allowed = false // credentials have to be good even where none are needed
+					}
 					if allowed {
 						if w.Code != 200 || w.Body.Len() == 0 {
 							t.Fatalf("read: %d %s", w.Code, w.Body.String())
@@ -218,7 +222,11 @@ func TestInactiveRepoReads(t *testing.T) {
 						if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 							t.Fatal(err)
 						}
-						if body["error"] != "RepoDeactivated" {
+						want := "RepoDeactivated"
+						if strings.HasPrefix(endpoint, "repo.getRecord") || strings.HasPrefix(endpoint, "repo.listRecords") {
+							want = "InvalidRequest"
+						}
+						if body["error"] != want {
 							t.Fatalf("wrong error: %s", w.Body.String())
 						}
 					}

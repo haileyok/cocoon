@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	"github.com/multiformats/go-multibase"
 )
 
@@ -44,17 +46,17 @@ func TestGetBlocksCIDParams(t *testing.T) {
 		}
 		return rec.Code, rec.Body.String()
 	}
-	if code, body := get(z); code != 200 {
-		t.Fatalf("base58 root: %d %s", code, body)
-	}
-	// The two encodings are one CID: deduplicated, still one block.
-	if code, body := get(root.String(), z); code != 200 {
+	if code, body := get(root.String(), root.String()); code != 200 {
 		t.Fatalf("duplicate root: %d %s", code, body)
+	}
+	// A CID in another encoding isn't a CID string in a lexicon's sense.
+	if code, body := get(z); code != 400 || cidErrorName(t, []byte(body)) != "InvalidRequest" {
+		t.Fatalf("base58 root: %d %s", code, body)
 	}
 	for _, c := range []cid.Cid{v0, pb} {
 		code, body := get(c.String())
 		want := `{"error":"InvalidRequest","message":"Could not find cids: ` + c.String() + `"}`
-		if code != 400 || body != want+"\n" {
+		if code != 400 || strings.TrimSpace(body) != want {
 			t.Fatalf("%s: %d %s, want 400 %s", c, code, body, want)
 		}
 	}
@@ -89,18 +91,18 @@ func TestGetBlobCIDParams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{c.String(), z, "/ipfs/" + c.String()} {
-		if code, body := get(p); code != 200 || body != payload {
-			t.Fatalf("%s: %d %q", p, code, body)
-		}
+	if code, body := get(c.String()); code != 200 || body != payload {
+		t.Fatalf("%d %q", code, body)
 	}
 	for _, p := range []string{cid.NewCidV0(g.Hash()).String(), cid.NewCidV1(cid.DagCBOR, g.Hash()).String()} {
 		if code, body := get(p); code != 400 || cidErrorName(t, []byte(body)) != "BlobNotFound" {
 			t.Fatalf("%s: %d %s, want BlobNotFound", p, code, body)
 		}
 	}
-	if code, body := get("not-a-cid"); code != 400 || cidErrorName(t, []byte(body)) != "InvalidRequest" {
-		t.Fatalf("malformed: %d %s, want InvalidRequest", code, body)
+	for _, p := range []string{"not-a-cid", z, "/ipfs/" + c.String()} {
+		if code, body := get(p); code != 400 || cidErrorName(t, []byte(body)) != "InvalidRequest" {
+			t.Fatalf("%s: %d %s, want InvalidRequest", p, code, body)
+		}
 	}
 }
 
@@ -115,23 +117,24 @@ func TestGetRecordCIDParam(t *testing.T) {
 	if err := s.db.Client().Raw("SELECT cid FROM records WHERE did = ?", account.Did).Scan(&stored).Error; err != nil || stored.Cid == "" {
 		t.Fatalf("record cid: %v", err)
 	}
-	get := func(c string) (int, error) {
+	get := func(c string) (int, string) {
 		q := url.Values{"repo": {account.Did}, "collection": {"app.bsky.feed.post"}, "rkey": {"one"}, "cid": {c}}
 		e, w := newRequestContext("GET", "/xrpc/com.atproto.repo.getRecord?"+q.Encode(), "", nil)
-		err := s.handleRepoGetRecord(e)
-		return w.Code, err
+		if err := s.handleRepoGetRecord(e); err != nil {
+			t.Fatal(err)
+		}
+		return w.Code, errorName(w)
 	}
-	if code, err := get(stored.Cid); err != nil || code != 200 {
-		t.Fatalf("matching cid: %d %v", code, err)
+	if code, name := get(stored.Cid); code != 200 {
+		t.Fatalf("matching cid: %d %s", code, name)
 	}
-	// Syntax-valid but not this record's cid: not found, as before.
-	if code, err := get("bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err != nil || code != 400 {
-		t.Fatalf("other cid: %d %v", code, err)
+	// Syntax-valid but not this record's cid.
+	if code, name := get(cbor.ComputeCID(cbor.CodecDagCBOR, []byte("other")).String()); code != 400 || name != "RecordNotFound" {
+		t.Fatalf("other cid: %d %s", code, name)
 	}
-	// What indigo's syntax.ParseCID refused is still an error.
 	for _, bad := range []string{"short", "Qmbcdefghijklmnopqrstuvwxyz", "has-a-dash-in-it"} {
-		if _, err := get(bad); err == nil {
-			t.Fatalf("%q accepted", bad)
+		if code, name := get(bad); code != 400 || name != "InvalidRequest" {
+			t.Fatalf("%q: %d %s", bad, code, name)
 		}
 	}
 }
