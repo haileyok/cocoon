@@ -344,8 +344,8 @@ func TestJSONSerializer(t *testing.T) {
 		contentType, etag  string
 	}{
 		{"plain", "GET", "/xrpc/a.b", nil, 200, 200, charset, tag},
-		{"post", "POST", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 200, charset, ""},
-		{"error", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 400, 400, charset, ""},
+		{"post", "POST", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 200, charset, tag},
+		{"error", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 400, 400, charset, tag},
 		{"oauth", "GET", "/oauth/jwks", headers{"If-None-Match": "*"}, 200, 200, "application/json", ""},
 		{"own type", "GET", "/ld", nil, 200, 200, "application/ld+json", tag},
 		{"same tag", "GET", "/xrpc/a.b", headers{"If-None-Match": tag}, 200, 304, "", tag},
@@ -353,7 +353,7 @@ func TestJSONSerializer(t *testing.T) {
 		{"any", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 304, "", tag},
 		{"another tag", "GET", "/xrpc/a.b", headers{"If-None-Match": `W/"c-x"`}, 200, 200, charset, tag},
 		{"reload", "GET", "/xrpc/a.b", headers{"If-None-Match": tag, "Cache-Control": "max-age=0, No-Cache"}, 200, 200, charset, tag},
-		{"unencodable", "GET", "/bad", nil, 200, 500, charset, ""},
+		{"unencodable", "GET", "/bad", nil, 200, 500, charset, `W/"41-PDrLQG9BpCN547AVB5jtYl3RBt8"`},
 	} {
 		status = tc.status
 		req := httptest.NewRequest(tc.method, tc.path, nil)

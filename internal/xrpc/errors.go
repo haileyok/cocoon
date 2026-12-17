@@ -174,11 +174,18 @@ func Write(e echo.Context, err error) error {
 			e.Logger().Errorf("%s %s: %v", e.Request().Method, e.Request().URL.Path, xe.cause)
 		}
 	}
-	contentType := contentTypeJSON
+	h := e.Response().Header()
 	if IsOAuth(e.Request().URL.Path) {
-		contentType, body = echo.MIMEApplicationJSON, oauthErrorBody(status, xe.Name, xe.Message)
+		body = oauthErrorBody(status, xe.Name, xe.Message)
+		h.Set("Content-Type", echo.MIMEApplicationJSON)
+	} else {
+		h.Set("Content-Type", contentTypeJSON)
+		h.Set("ETag", etag(body))
 	}
-	return writeJSON(e.Response(), status, contentType, body)
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	e.Response().WriteHeader(status)
+	_, err = e.Response().Write(body)
+	return err
 }
 
 func errorBody(name, message string) []byte {
@@ -191,15 +198,6 @@ func errorBody(name, message string) []byte {
 }
 
 const contentTypeJSON = "application/json; charset=utf-8"
-
-func writeJSON(w http.ResponseWriter, status int, contentType string, body []byte) error {
-	h := w.Header()
-	h.Set("Content-Type", contentType)
-	h.Set("Content-Length", strconv.Itoa(len(body)))
-	w.WriteHeader(status)
-	_, err := w.Write(body)
-	return err
-}
 
 // ErrorHandler is an echo HTTPErrorHandler. It gives every error a handler or
 // echo itself returned the XRPC shape, and never shows one's text to the
