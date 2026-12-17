@@ -349,10 +349,11 @@ func (s *Server) goSpace(fn func(ctx context.Context)) {
 	}
 }
 
-// drainSpaceJobs stops accepting jobs and waits for the reserved ones.
-// After spaceJobsGrace their context is cancelled, so pending deliveries fail
-// as retryable and are queued rather than lost.
+// drainSpaceJobs stops the retry worker, stops accepting jobs and waits for the
+// reserved ones. After spaceJobsGrace their context is cancelled, so pending
+// deliveries fail as retryable and are queued rather than lost.
 func (s *Server) drainSpaceJobs() {
+	s.stopRetries()
 	j := &s.spaceJobs
 	j.mu.Lock()
 	j.closed = true

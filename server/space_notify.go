@@ -556,25 +556,26 @@ func (s *Server) handleSpaceGetRepo(e echo.Context) error {
 // The retry worker -------------------------------------------------------
 
 type spaceWorker struct {
-	once sync.Once
-	stop chan struct{}
-	done chan struct{}
-	mu   sync.Mutex // one retry pass at a time
+	once   sync.Once
+	cancel context.CancelFunc // nil until started
+	done   chan struct{}
+	mu     sync.Mutex // one retry pass at a time
 }
 
 // startSpaceWorkers starts the notification retry worker.
 func (s *Server) startSpaceWorkers() {
 	s.spaceWorker.once.Do(func() {
-		s.spaceWorker.stop = make(chan struct{})
+		var ctx context.Context
+		ctx, s.spaceWorker.cancel = context.WithCancel(context.Background())
 		s.spaceWorker.done = make(chan struct{})
 		go func() {
 			defer close(s.spaceWorker.done)
 			t := time.NewTicker(notifyRetryPollEvery)
 			defer t.Stop()
 			for {
-				s.retrySpaceNotifications(context.Background())
+				s.retrySpaceNotifications(ctx)
 				select {
-				case <-s.spaceWorker.stop:
+				case <-ctx.Done():
 					return
 				case <-t.C:
 				}
@@ -583,16 +584,19 @@ func (s *Server) startSpaceWorkers() {
 	})
 }
 
-// stopSpaceWorkers stops the retry worker and waits for background work.
-func (s *Server) stopSpaceWorkers() {
-	if s.spaceWorker.stop != nil {
-		select {
-		case <-s.spaceWorker.stop:
-		default:
-			close(s.spaceWorker.stop)
-		}
+// stopRetries stops the retry worker, if it was started, and waits until it no
+// longer uses the database. It cuts off what is being sent: that stays queued as
+// it was, and is sent again after the next start.
+func (s *Server) stopRetries() {
+	if s.spaceWorker.cancel != nil {
+		s.spaceWorker.cancel()
 		<-s.spaceWorker.done
 	}
+}
+
+// stopSpaceWorkers stops the retry worker and waits for background work.
+func (s *Server) stopSpaceWorkers() {
+	s.stopRetries()
 	s.spaceJobs.wg.Wait()
 }
 
@@ -614,10 +618,17 @@ func (s *Server) retrySpaceNotifications(ctx context.Context) {
 func retryDue[R models.SpaceNotificationRetry | models.SpaceSyncerNotificationRetry](ctx context.Context, s *Server, retry func(context.Context, R)) {
 	var due []R
 	if err := s.db.Client().WithContext(ctx).Where("retry_at <= ?", time.Now().UnixMilli()).Order("retry_at").Limit(maxRetriesPerPass).Find(&due).Error; err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.logger.Error("could not read due space notification retries", "error", err)
 		return
 	}
-	forEachLimit(due, retryConcurrency, func(r R) { retry(ctx, r) })
+	forEachLimit(due, retryConcurrency, func(r R) {
+		if ctx.Err() == nil {
+			retry(ctx, r)
+		}
+	})
 }
 
 func (s *Server) retryNotifyOne(ctx context.Context, r models.SpaceNotificationRetry) {
@@ -658,6 +669,9 @@ func (s *Server) retryNotifyOne(ctx context.Context, r models.SpaceNotificationR
 }
 
 func (s *Server) rescheduleNotify(ctx context.Context, r models.SpaceNotificationRetry) {
+	if ctx.Err() != nil {
+		return // cut off by shutdown, not refused
+	}
 	at := nextRetryAt(r.Attempts + 1).UnixMilli()
 	if at > r.ExpiresAt {
 		at = r.ExpiresAt
@@ -739,6 +753,9 @@ func (s *Server) isSyncerNoticeOwed(ctx context.Context, ref space.Ref, r models
 // window, so the last one lands after it. Once that one has failed too, the
 // notice is abandoned.
 func (s *Server) rescheduleSyncerRetry(ctx context.Context, r models.SpaceSyncerNotificationRetry, notice syncerNotice) {
+	if ctx.Err() != nil {
+		return // cut off by shutdown, not refused
+	}
 	if r.ExpiresAt <= time.Now().UnixMilli() {
 		s.clearSyncerRetry(ctx, r)
 		s.abandonSyncerNotice(ctx, r.Space, r.Endpoint, r.Token, notice)
