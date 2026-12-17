@@ -737,7 +737,6 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/xrpc/com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
 
 	// labels
-	s.echo.GET("/xrpc/com.atproto.label.queryLabels", s.handleLabelQueryLabels)
 
 	// account
 	s.echo.GET("/account", s.handleAccount)

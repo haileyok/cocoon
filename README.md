@@ -508,7 +508,7 @@ Cocoon implements the ATProto Spaces alpha. See [docs/spaces.md](docs/spaces.md)
 
 ### Other
 
-- [x] `com.atproto.label.queryLabels`
+- [x] `com.atproto.label.queryLabels` (proxied, not implemented in the PDS)
 - [x] `com.atproto.moderation.createReport` (Note: this should be handled by proxying, not actually implemented in the PDS)
 - [x] `app.bsky.actor.getPreferences`
 - [x] `app.bsky.actor.putPreferences`
