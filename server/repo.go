@@ -568,20 +568,11 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 					ValidationStatus: rec.status,
 				})
 			case OpTypeDelete:
-				// try to find the old record in the database
-				var old models.Record
-				if err := rm.db.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, urepo.Did, op.Collection, op.Rkey).Scan(&old).Error; err != nil {
-					return cbor.CID{}, err
-				}
-
-				// TODO: this is really confusing, and looking at it i have no idea why i did this. below when we are doing deletes, we
-				// check if `cid` here is nil to indicate if we should delete. that really doesn't make much sense and its super illogical
-				// when reading this code. i dont feel like fixing right now though so
+				// No Cid: indexRecords deletes the record.
 				entries = append(entries, models.Record{
-					Did:   urepo.Did,
-					Nsid:  op.Collection,
-					Rkey:  *op.Rkey,
-					Value: old.Value,
+					Did:  urepo.Did,
+					Nsid: op.Collection,
+					Rkey: *op.Rkey,
 				})
 
 				atpOp, err := repocore.ApplyOp(r.tree, path, nil)
