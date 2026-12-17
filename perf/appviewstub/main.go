@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -60,6 +61,11 @@ func main() {
 		Handler:   http.HandlerFunc(s.serve),
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
 		HTTP2:     &http.HTTP2Config{MaxConcurrentStreams: *streams},
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				s.connections.Add(1)
+			}
+		},
 	}
 	go func() { log.Fatal(http.ListenAndServe(*control, http.HandlerFunc(s.control))) }()
 	log.Printf("appviewstub: https on %s, control on %s", *addr, *control)
@@ -89,6 +95,7 @@ type stub struct {
 
 	requests, http2   atomic.Int64
 	inFlight, highest atomic.Int64
+	connections       atomic.Int64 // accepted since it started
 }
 
 func newStub() *stub {
@@ -209,6 +216,7 @@ func (s *stub) control(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, map[string]int64{
 		"requests": s.requests.Load(), "http2": s.http2.Load(), "inFlight": s.inFlight.Load(), "highest": s.highest.Load(),
+		"connections": s.connections.Load(),
 	})
 }
 
