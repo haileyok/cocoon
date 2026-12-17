@@ -185,7 +185,13 @@ func TestRepoWriteActualAction(t *testing.T) {
 			{"update cannot create", "update", "new", false, false},
 			{"update hint cannot create", "update", "new", true, false},
 			{"update hint existing", "update", "existing", true, true},
+			{"both create new", "create&action=update", "new", false, true},
+			{"both update existing", "create&action=update", "existing", false, true},
 		} {
+			if endpoint == "putRecord" {
+				// It may create or replace, so it takes both permissions.
+				tc.allowed = tc.action == "create&action=update"
+			}
 			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
 				s, account := endpointTestServer(t)
 				s.repoman = NewRepoMan(s)
@@ -225,7 +231,7 @@ func TestRepoWriteActualAction(t *testing.T) {
 				refusal := ""
 				if endpoint != "putRecord" {
 					switch tc.name {
-					case "create cannot replace":
+					case "create cannot replace", "both update existing":
 						refusal = "InvalidRequest"
 					case "update existing":
 						tc.allowed = false

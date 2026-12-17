@@ -57,9 +57,12 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 		optype = OpTypeUpdate
 	}
 
-	action := actionForOpType(optype)
-	if !s.hasRepoScope(e, req.Collection, "create") && !s.hasRepoScope(e, req.Collection, "update") {
-		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", req.Collection, action))
+	// A put may do either, so it needs both, whether or not the record exists:
+	// the answer would otherwise tell a client which records do.
+	for _, action := range []string{"create", "update"} {
+		if !s.hasRepoScope(e, req.Collection, action) {
+			return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", req.Collection, action))
+		}
 	}
 
 	results, err := s.repoman.applyWritesSkipNoop(ctx, repo.Repo, []Op{
