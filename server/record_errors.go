@@ -24,6 +24,8 @@ func recordWriteError(e echo.Context, logger *slog.Logger, err error) error {
 		return helpers.InsufficientScopeError(e, scopeErr.Error())
 	case errors.As(err, &downErr):
 		return e.JSON(401, map[string]string{"error": "AccountTakedown", "message": "Account has been taken down"})
+	case errors.Is(err, errRepoGone):
+		return repoGoneError(e)
 	case errors.As(err, &repoErr):
 		return e.JSON(repoErr.status, map[string]string{"error": repoErr.name, "message": repoErr.msg})
 	case errors.As(err, &inputErr):

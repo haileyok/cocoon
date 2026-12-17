@@ -623,22 +623,25 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 		}, func(t *testing.T, got []string) { wantSeqs(t, got, "3", "4", "5", "6") })
 	})
 
+	// A deliberate difference. From a cursor above every event, indigo takes
+	// the first live event (seq 2) as its marker, expects the second playback
+	// to deliver it, and so drops it and resumes at seq 3. Cocoon's manager
+	// delivers nothing at or below a cursor, and subscribeRepos moves a cursor
+	// like this one to the newest event before it subscribes, so its clients
+	// get seq 2 as well.
 	t.Run("future-cursor", func(t *testing.T) {
-		runScenario(t, func(t *testing.T, b broadcaster) []string {
+		sides := newSides()
+		want := [][]string{{"3"}, {}}
+		for i, b := range sides {
 			b.emit("did:plc:a", "identity")
 			since := int64(100)
 			recv, cancel := b.subscribe(&since)
 			defer cancel()
-			// Nothing replays and the stream stays live. Indigo's crossover
-			// takes the first live event (seq 2) as its marker and expects
-			// the second playback, from the cursor, to deliver it; from a
-			// future cursor that playback is empty, so seq 2 is dropped and
-			// delivery resumes at seq 3. The copy keeps that quirk.
 			out := drain(recv, 1, quiet)
 			b.emit("did:plc:a", "account")
 			b.emit("did:plc:a", "account")
-			return append(out, drain(recv, 2, quiet)...)
-		}, func(t *testing.T, got []string) { wantSeqs(t, got, "3") })
+			wantSeqs(t, append(out, drain(recv, 2, quiet)...), want[i]...)
+		}
 	})
 
 	t.Run("cursor-zero-replays-all", func(t *testing.T) {

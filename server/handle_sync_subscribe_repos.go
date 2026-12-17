@@ -306,8 +306,15 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	// started sequencing, not that the consumer's cursor is invalid.
 	if since != nil && s.evtpersister != nil {
 		if oldest, newest, ok, err := s.evtpersister.EventSeqRange(ctx); err != nil {
+			// The replay needs the same store. Let the consumer reconnect
+			// rather than guess where its cursor lies.
 			logger.Error("unable to read retained event range", "error", err)
-		} else if ok && *since <= newest {
+			return err
+		} else if !ok || *since > newest {
+			// Every event from here on is new to this consumer, whatever its
+			// seq: join at the tip (0 when the store is empty).
+			since = &newest
+		} else {
 			switch {
 			case *since+1 < oldest:
 				// The consumer asked for events we have already pruned. The

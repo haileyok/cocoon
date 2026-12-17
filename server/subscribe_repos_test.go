@@ -777,6 +777,33 @@ func TestSubscribeReposFutureCursorStaysLive(t *testing.T) {
 	}
 }
 
+// TestSubscribeReposFutureCursorKeepsFirstEvent: the first event broadcast
+// after such a consumer joins must reach it. The event manager replays up to
+// that event rather than forwarding it, and a replay from a cursor above the
+// tip finds nothing, so the event was dropped: after a database restore every
+// reconnect cost the relay one event, and that account a resync.
+func TestSubscribeReposFutureCursorKeepsFirstEvent(t *testing.T) {
+	s := newSubscribeTestServer(t)
+	_, newest := seedEvents(t, s, 3)
+
+	ahead := newest + 1_000_000
+	c := dialSubscribeRepos(t, startSubscribeReposServer(t, s), &ahead)
+	defer c.Close()
+	time.Sleep(200 * time.Millisecond) // let it join the live stream
+	emitAccountEvent(s)
+	emitAccountEvent(s)
+
+	for want := newest + 1; want <= newest+2; want++ {
+		var evt comatproto.SyncSubscribeRepos_Account
+		if err := evt.UnmarshalCBOR(bytes.NewReader(readWSFrame(t, c).body)); err != nil {
+			t.Fatal(err)
+		}
+		if evt.Seq != want {
+			t.Fatalf("got seq %d, want %d", evt.Seq, want)
+		}
+	}
+}
+
 // TestSubscribeReposCursorAtNewestIsServed asserts the ordinary caught-up case
 // stays silent. The relay sits here most of the time — its cursor equals the
 // newest seq — so warning on it would spam every healthy reconnect.
