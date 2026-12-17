@@ -330,13 +330,40 @@ func trimDIDFragment(s string) string {
 	return s
 }
 
-// spaceClient is the client for space requests to endpoints DID documents
-// name. Unless overridden it refuses private and loopback addresses.
+// spaceClient is the client for space requests to endpoints DID documents and
+// syncers name. Unless overridden it refuses cleartext http, and private and
+// loopback addresses.
 func (s *Server) spaceClient() *http.Client {
 	s.spaceHTTPOnce.Do(func() {
 		if s.spaceHTTP == nil {
-			s.spaceHTTP = outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceSpace)
+			s.spaceHTTP = outbound.WrapClient(httpsOnlyClient(helpers.NewSafeFetchClient()), outbound.ServiceSpace)
 		}
 	})
 	return s.spaceHTTP
+}
+
+var errCleartextURL = errors.New("refusing to send a space request over cleartext http")
+
+// httpsOnly refuses every request that is not https, redirects included. What
+// spaces send holds bearer tokens: service auth in a header, or a syncer's
+// registration token in the body.
+type httpsOnly struct{ next http.RoundTripper }
+
+func (t httpsOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "https" {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, errCleartextURL
+	}
+	return t.next.RoundTrip(r)
+}
+
+func httpsOnlyClient(c *http.Client) *http.Client {
+	out := *c
+	if out.Transport == nil {
+		out.Transport = http.DefaultTransport
+	}
+	out.Transport = httpsOnly{out.Transport}
+	return &out
 }

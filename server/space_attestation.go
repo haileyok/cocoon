@@ -98,7 +98,7 @@ func verifyAttestationJWT(token string, set jwk.Set, parsed *space.ParsedToken) 
 func (s *Server) fetchJSON(ctx context.Context, u string, dst any) error {
 	cli := s.spaceFetchHTTP
 	if cli == nil {
-		cli = outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceSpaceClientMetadata)
+		cli = outbound.WrapClient(httpsOnlyClient(helpers.NewSafeFetchClient()), outbound.ServiceSpaceClientMetadata)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
