@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -331,5 +332,34 @@ func TestSwapErrorsNameTheCurrentCid(t *testing.T) {
 		if code, out := s.post(t, tc.method, tc.body); code != 400 || out["error"] != "InvalidSwap" || out["message"] != tc.want {
 			t.Errorf("%s: %d %v, want 400 InvalidSwap %q", tc.name, code, out, tc.want)
 		}
+	}
+}
+
+// A put of the record that is there, or a delete of one that is not, succeeds
+// without a commit even if a swap would fail: it is what a client sees when it
+// retries a write whose answer it lost.
+func TestUnchangedWritesIgnoreSwaps(t *testing.T) {
+	s := newRecordWriteServer(t)
+	const at = `{"repo":"$DID","collection":"com.example.foo","rkey":`
+	if code, out := s.post(t, "putRecord", at+`"x","record":{"n":1}}`); code != 200 {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	head := mustRepoActor(t, s.Server, s.acct.Did).Repo.Root
+	stale := `"bafyreib2ekdbxphlgskkbpgagdgnlyf7f2bz4fnjslttpuo3tta5ijjsle"`
+	for _, swap := range []string{`"swapCommit":` + stale, `"swapRecord":` + stale, `"swapCommit":` + stale + `,"swapRecord":` + stale} {
+		for method, body := range map[string]string{
+			"putRecord":    at + `"x","record":{"n":1},` + swap + `}`,
+			"deleteRecord": at + `"absent",` + swap + `}`,
+		} {
+			if code, out := s.post(t, method, body); code != 200 || out["commit"] != nil {
+				t.Errorf("%s with %s: %d %v, want 200 without a commit", method, swap, code, out)
+			}
+		}
+	}
+	if code, out := s.post(t, "putRecord", at+`"x","record":{"n":1},"swapRecord":null}`); code != 200 || out["commit"] != nil {
+		t.Errorf("put with a null swapRecord: %d %v, want 200 without a commit", code, out)
+	}
+	if got := mustRepoActor(t, s.Server, s.acct.Did).Repo.Root; !bytes.Equal(got, head) {
+		t.Error("a no-op moved the head")
 	}
 }

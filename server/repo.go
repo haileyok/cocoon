@@ -144,6 +144,15 @@ type Op struct {
 	prepared *preparedRecord
 }
 
+// changesNothing reports whether the op leaves a record, nil if there is
+// none, as it is.
+func (op *Op) changesNothing(existing *cbor.CID) bool {
+	if op.Type == OpTypeDelete {
+		return existing == nil
+	}
+	return existing != nil && op.prepared != nil && op.prepared.cid == *existing
+}
+
 var errInvalidSwap = errors.New("InvalidSwap")
 
 // swapError is a failed swapCommit or swapRecord, worded as the reference
@@ -352,7 +361,9 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 // the writes change nothing (a record put with its current content, a
 // delete of an absent record), it commits nothing, emits no event and
 // returns results without a commit, as the reference PDS does for those
-// endpoints. applyWrites itself, like the reference's, always commits.
+// endpoints. Like the reference it then ignores the swaps, so a retry of a
+// write that went through succeeds. applyWrites itself, like the
+// reference's, always commits.
 func (rm *RepoMan) applyWritesSkipNoop(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
 	return rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, true)
 }
@@ -374,14 +385,18 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	if err != nil {
 		return nil, err
 	}
+	var swapErr error
 	if swapCommit != nil && !swapCommit.matches(swapKey(rootcid)) {
-		return nil, swapError("Commit was at " + rootcid.String())
+		swapErr = swapError("Commit was at " + rootcid.String())
+		if !skipNoop {
+			return nil, swapErr
+		}
 	}
 	if err := checkWriteKeys(writes); err != nil {
 		return nil, err
 	}
 
-	// The swap above matched the stored head. Stage any repair in memory:
+	// The swap above is against the stored head. Stage any repair in memory:
 	// a rejected write or a no-op must not change that head.
 	var repair *repoRepair
 	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *openedRepo) (cbor.CID, error) { return rootcid, nil }); err != nil {
@@ -458,18 +473,23 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 					return cbor.CID{}, err
 				}
 			}
-			if op.SwapRecord != nil {
+			if swapErr != nil || op.SwapRecord != nil {
 				existing, err := treeGet(r.tree, path)
 				if err != nil {
 					return cbor.CID{}, err
 				}
-				var current *cidutil.Key
-				at := "null"
-				if existing != nil {
-					current, at = swapKey(*existing), existing.String()
-				}
-				if !op.SwapRecord.matches(current) {
-					return cbor.CID{}, swapError("Record was at " + at)
+				if !skipNoop || !op.changesNothing(existing) {
+					if swapErr != nil {
+						return cbor.CID{}, swapErr
+					}
+					var current *cidutil.Key
+					at := "null"
+					if existing != nil {
+						current, at = swapKey(*existing), existing.String()
+					}
+					if !op.SwapRecord.matches(current) {
+						return cbor.CID{}, swapError("Record was at " + at)
+					}
 				}
 			}
 			switch {

@@ -81,12 +81,15 @@ func TestRepoSwapPreconditions(t *testing.T) {
 							body["swapRecord"] = recordCID.String()
 						}
 					}
-					wantError := ""
+					wantError, wantNoop := "", false
 					switch mode {
 					case "matching", "missing-matching":
 						body[field] = matching.String()
 						if mode == "missing-matching" {
 							wantError = "InvalidSwap"
+							if endpoint == "deleteRecord" {
+								wantError, wantNoop = "", true
+							}
 						}
 					case "other-encoding":
 						encoded, err := matching.StringOfBase(multibase.Base58BTC)
@@ -96,6 +99,9 @@ func TestRepoSwapPreconditions(t *testing.T) {
 						body[field] = encoded
 					case "stale", "unchanged-stale":
 						body[field], wantError = stale.String(), "InvalidSwap"
+						if mode == "unchanged-stale" && endpoint == "putRecord" {
+							wantError, wantNoop = "", true
+						}
 					case "null", "missing-null":
 						body[field], wantError = nil, "InvalidRequest"
 						if endpoint == "putRecord" && field == "swapRecord" {
@@ -121,19 +127,25 @@ func TestRepoSwapPreconditions(t *testing.T) {
 					before := importState(t, s, account.Did)
 					w := httptest.NewRecorder()
 					s.echo.ServeHTTP(w, repoSwapRequest(t, account.Did, session.AccessToken, endpoint, body))
-					if wantError != "" {
-						var got struct{ Error string }
+					if wantError != "" || wantNoop {
+						var got struct {
+							Error  string
+							Commit any
+						}
 						if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 							t.Fatal(err)
 						}
-						if w.Code != 400 || got.Error != wantError {
+						if wantNoop && (w.Code != 200 || got.Commit != nil) {
+							t.Fatalf("got %d %s, want 200 without a commit", w.Code, w.Body.String())
+						}
+						if !wantNoop && (w.Code != 400 || got.Error != wantError) {
 							t.Fatalf("got %d %s, want 400 %s", w.Code, w.Body.String(), wantError)
 						}
 						if !reflect.DeepEqual(before, importState(t, s, account.Did)) {
-							t.Fatal("rejected swap changed repository or blob state")
+							t.Fatal("rejected swap or no-op changed repository or blob state")
 						}
 						if _, _, ok, err := persister.EventSeqRange(context.Background()); err != nil || ok {
-							t.Fatalf("rejected swap published an event: %v", err)
+							t.Fatalf("rejected swap or no-op published an event: %v", err)
 						}
 						return
 					}
