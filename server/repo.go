@@ -500,7 +500,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 				}
 				out, err := lexdata.ParseJSON(b)
 				if err != nil {
-					return cbor.CID{}, err
+					return cbor.CID{}, invalidWriteError(err.Error())
 				}
 				mm := MarshalableMap(out)
 
@@ -569,7 +569,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 				}
 				out, err := lexdata.ParseJSON(b)
 				if err != nil {
-					return cbor.CID{}, err
+					return cbor.CID{}, invalidWriteError(err.Error())
 				}
 				mm := MarshalableMap(out)
 

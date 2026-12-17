@@ -26,15 +26,23 @@ const (
 	// storedFloats: finite float64 is kept (integral values in int64 range
 	// become int64); NaN and infinities are errors.
 	storedFloats
+	// jsonFloats is strictFloats for numbers read from JSON, and also refuses
+	// integers a float64 cannot hold exactly: they have already been rounded.
+	jsonFloats
 )
 
 const (
 	minInt64Float = -0x1p63
 	maxInt64Float = 0x1p63
+	// maxSafeInteger is JavaScript's Number.MAX_SAFE_INTEGER.
+	maxSafeInteger = 1<<53 - 1
 )
 
 func (p floatPolicy) number(f float64) (any, error) {
-	if p == strictFloats {
+	if p == jsonFloats && !(math.Abs(f) <= maxSafeInteger) {
+		return nil, fmt.Errorf("number is not a safe integer: %f", f)
+	}
+	if p != storedFloats {
 		if f != float64(int64(f)) {
 			return nil, fmt.Errorf("number is not a safe integer: %f", f)
 		}
@@ -56,7 +64,10 @@ func (p floatPolicy) integer(v any) (int64, error) {
 	case int64:
 		return n, nil
 	case float64:
-		if p == strictFloats {
+		if p == jsonFloats && !(math.Abs(n) <= maxSafeInteger) {
+			return 0, fmt.Errorf("number is not a safe integer: %f", n)
+		}
+		if p != storedFloats {
 			if n != float64(int64(n)) {
 				return 0, fmt.Errorf("number is not a safe integer: %f", n)
 			}

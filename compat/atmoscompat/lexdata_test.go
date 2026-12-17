@@ -253,10 +253,14 @@ func TestLexdataEdgeCases(t *testing.T) {
 		`{"a":1}{"b":2}`,
 		`{"a":1,"a":2}`,
 	}
-	exotic := 0
+	exotic, unsafe := 0, 0
 	for _, c := range cases {
 		im, ierr := atdata.UnmarshalJSON([]byte(c))
 		lm, lerr := lexdata.ParseJSON([]byte(c))
+		if ierr == nil && refusesUnsafeInteger(t, []byte(c), lerr) {
+			unsafe++
+			continue
+		}
 		if ierr == nil && lerr != nil && hasExoticLink(im) {
 			// Known difference: atdata stored CIDv0/other links in records.
 			if !strings.Contains(lerr.Error(), "unsupported CID in record") {
@@ -286,8 +290,31 @@ func TestLexdataEdgeCases(t *testing.T) {
 	if _, err := lexdata.DecodeStoredRecord(db); err == nil || !strings.Contains(err.Error(), "max nesting depth") {
 		t.Fatalf("deep CBOR: %v", err)
 	}
-	if exotic != 4 {
-		t.Fatalf("expected 4 exotic-link refusals, got %d", exotic)
+	if exotic != 4 || unsafe != 1 {
+		t.Fatalf("expected 4 exotic-link refusals and 1 unsafe integer, got %d and %d", exotic, unsafe)
+	}
+}
+
+// refusesUnsafeInteger reports lexdata's one known difference on numbers: it
+// refuses a JSON integer above 2^53-1, which atdata rounds to a float64 and
+// stores.
+func refusesUnsafeInteger(t *testing.T, in []byte, lerr error) bool {
+	t.Helper()
+	if lerr == nil || !strings.Contains(lerr.Error(), "number is not a safe integer") {
+		return false
+	}
+	d := json.NewDecoder(bytes.NewReader(in))
+	d.UseNumber()
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return false
+		}
+		if n, ok := tok.(json.Number); ok {
+			if f, err := n.Float64(); err == nil && math.Abs(f) > 1<<53-1 {
+				return true
+			}
+		}
 	}
 }
 
@@ -356,7 +383,7 @@ func randString(r *rand.Rand) string {
 // JSON, CBOR encoding and decoding that CBOR again.
 func TestLexdataRandomParity(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
-	var accepted, rejected int
+	var accepted, rejected, unsafe int
 	for range trials(20000, testing.Short()) {
 		top := genJSON(r, 0)
 		if r.IntN(10) > 0 {
@@ -370,6 +397,10 @@ func TestLexdataRandomParity(t *testing.T) {
 		}
 		im, ierr := atdata.UnmarshalJSON(in)
 		lm, lerr := lexdata.ParseJSON(in)
+		if ierr == nil && refusesUnsafeInteger(t, in, lerr) {
+			unsafe++
+			continue
+		}
 		assertSameParse(t, "json", in, im, ierr, lm, lerr)
 		if ierr != nil {
 			// Error text is not compared here: with several bad fields,
@@ -385,7 +416,7 @@ func TestLexdataRandomParity(t *testing.T) {
 		sc, serr := lexdata.DecodeStoredRecord(enc)
 		assertSameParse(t, "stored", enc, ic, ierr, sc, serr)
 	}
-	t.Logf("%d accepted, %d rejected", accepted, rejected)
+	t.Logf("%d accepted, %d rejected, %d refused only here for an unsafe integer", accepted, rejected, unsafe)
 	if accepted < trials(20000, testing.Short())/4 || rejected < trials(20000, testing.Short())/20 {
 		t.Fatalf("generator is lopsided: %d accepted, %d rejected", accepted, rejected)
 	}
