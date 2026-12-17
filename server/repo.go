@@ -890,8 +890,14 @@ func advancePublicBlobIndex(ctx context.Context, tx *db.DB, did string) (bool, e
 	if !state.Complete {
 		records = records[:publicBlobBackfillBatch]
 	}
+	// When these records were written is not known, but it was by now. A
+	// client that has the blobs up to a later rev has theirs.
+	var rev string
+	if err := tx.Raw(ctx, "SELECT COALESCE(rev, '') FROM repos WHERE did = ?", nil, did).Scan(&rev).Error; err != nil {
+		return false, err
+	}
 	for _, record := range records {
-		if _, err := replacePublicBlobRefs(ctx, tx, record, ""); err != nil {
+		if _, err := replacePublicBlobRefs(ctx, tx, record, rev); err != nil {
 			return false, err
 		}
 		state.Nsid, state.Rkey = record.Nsid, record.Rkey
@@ -948,6 +954,14 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 	if migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid_rev") && migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid") {
 		if err := migrator.DropIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid"); err != nil {
 			return err
+		}
+	}
+	// References indexed by older versions may have no rev: see
+	// advancePublicBlobIndex.
+	if migrator.HasColumn(&models.PublicBlobRef{}, "rev") {
+		if err := s.db.Exec(ctx, `UPDATE public_blob_refs SET rev = (SELECT COALESCE(rev, '') FROM repos WHERE repos.did = public_blob_refs.did)
+			WHERE rev = '' AND EXISTS (SELECT 1 FROM repos WHERE repos.did = public_blob_refs.did)`, nil).Error; err != nil {
+			return fmt.Errorf("dating blob references: %w", err)
 		}
 	}
 	last := ""

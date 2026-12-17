@@ -158,6 +158,8 @@ func TestSyncListBlobsSince(t *testing.T) {
 	}
 }
 
+// References from before revs were recorded get one at startup. Without it
+// every listing since a rev repeated them all.
 func TestSyncListBlobsUnknownRevisions(t *testing.T) {
 	s := newTestServer(t)
 	s.repoman = NewRepoMan(s)
@@ -209,8 +211,10 @@ func TestSyncListBlobsUnknownRevisions(t *testing.T) {
 			if migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid") || !migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid_rev") {
 				t.Fatal("upgrade must replace the old index with the covering index")
 			}
-			assertBlobsSince(t, s, account.Did, before, blob)
-			assertBlobsSince(t, s, account.Did, "3zzzzzzzzzzzz", blob)
+			// The reference counts as made at the repo's rev when it was found.
+			assertBlobsSince(t, s, account.Did, atmos.NewTIDFromInteger(atmos.TID(before).Integer()-1).String(), blob)
+			assertBlobsSince(t, s, account.Did, before)
+			assertBlobsSince(t, s, account.Did, "3zzzzzzzzzzzz")
 			// A new edit gives this reference known history again.
 			mustApply(t, s, account.Did, Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: &record})
 			_, after := publicBlobIndexRev(t, s, account.Did)
@@ -224,6 +228,30 @@ func TestSyncListBlobsUnknownRevisions(t *testing.T) {
 		}
 		legacyInsert()
 	}
+}
+
+func TestBlobReferencesWithoutRevOnEachDatabase(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		c := publishBlob(t, s, acct, "legacy reference", "text/plain")
+		empty := s.createTestAccount(t, "empty.pds.test")
+		for _, stmt := range []string{
+			"UPDATE public_blob_refs SET rev = ''",
+			"UPDATE repos SET rev = NULL WHERE did = '" + empty.Did + "'",
+			"INSERT INTO public_blob_refs (did, nsid, rkey, blob_cid, rev) VALUES ('" + empty.Did + "', 'a.b.c', 'x', 'x', ''), ('did:plc:gone', 'a.b.c', 'x', 'x', '')",
+		} {
+			if err := s.db.Exec(t.Context(), stmt, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 {
+			if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			_, rev := publicBlobIndexRev(t, s, acct.Did)
+			assertBlobsSince(t, s, acct.Did, "", c)
+			assertBlobsSince(t, s, acct.Did, rev)
+		}
+	})
 }
 
 func TestImportedBlobReferences(t *testing.T) {
@@ -620,7 +648,8 @@ func TestPublicBlobIndexRebuildsAfterRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertListedBlobs(t, s, account.Did, keptCID, addedCID)
-	assertBlobsSince(t, s, account.Did, "3zzzzzzzzzzzz", keptCID, addedCID)
+	assertBlobsSince(t, s, account.Did, "3zzzzzzzzzzzy", keptCID, addedCID)
+	assertBlobsSince(t, s, account.Did, "3zzzzzzzzzzzz")
 	if indexRev, repoRev := publicBlobIndexRev(t, s, account.Did); indexRev != repoRev {
 		t.Fatalf("rebuild left index at rev %q, repo at %q", indexRev, repoRev)
 	}

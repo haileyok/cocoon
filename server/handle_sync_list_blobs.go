@@ -30,7 +30,7 @@ func (s *Server) handleSyncListBlobs(e echo.Context) error {
 	// Startup finishes the legacy backfill before accepting requests; this
 	// read never takes a writer lock or decodes record/payload bytes.
 	cstrs := make([]string, 0, limit)
-	// Legacy/backfilled references have unknown revisions. Re-list them rather
+	// A reference without a revision is of a repo without one. List it rather
 	// than omit a blob that a migrating client may not have downloaded yet.
 	if err := s.db.Raw(e.Request().Context(), "SELECT DISTINCT blob_cid FROM public_blob_refs WHERE did = ? AND blob_cid > ? AND (rev = '' OR rev > ?) ORDER BY blob_cid LIMIT ?", nil,
 		repo.Did, params.String("cursor"), params.String("since"), limit).Scan(&cstrs).Error; err != nil {
