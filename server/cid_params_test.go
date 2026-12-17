@@ -132,6 +132,7 @@ func TestGetRecordCIDParam(t *testing.T) {
 	if code, name := get(cbor.ComputeCID(cbor.CodecDagCBOR, []byte("other")).String()); code != 400 || name != "RecordNotFound" {
 		t.Fatalf("other cid: %d %s", code, name)
 	}
+	// What indigo's syntax.ParseCID refused is the client's mistake.
 	for _, bad := range []string{"short", "Qmbcdefghijklmnopqrstuvwxyz", "has-a-dash-in-it"} {
 		if code, name := get(bad); code != 400 || name != "InvalidRequest" {
 			t.Fatalf("%q: %d %s", bad, code, name)

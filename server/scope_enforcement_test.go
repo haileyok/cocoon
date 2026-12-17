@@ -98,14 +98,14 @@ func repoActorFor(t *testing.T, s *Server, handle string) *models.RepoActor {
 func assertInsufficientScope(t *testing.T, code int, body []byte) {
 	t.Helper()
 	if code != 403 {
-		t.Fatalf("expected 403 insufficient_scope, got %d (body %s)", code, string(body))
+		t.Fatalf("expected 403 ScopeMissingError, got %d (body %s)", code, string(body))
 	}
 	var m map[string]string
 	if err := json.Unmarshal(body, &m); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
-	if m["error"] != "insufficient_scope" {
-		t.Fatalf("expected error insufficient_scope, got %q", m["error"])
+	if m["error"] != "ScopeMissingError" {
+		t.Fatalf("expected error ScopeMissingError, got %q", m["error"])
 	}
 }
 
@@ -185,7 +185,13 @@ func TestRepoWriteActualAction(t *testing.T) {
 			{"update cannot create", "update", "new", false, false},
 			{"update hint cannot create", "update", "new", true, false},
 			{"update hint existing", "update", "existing", true, true},
+			{"both create new", "create&action=update", "new", false, true},
+			{"both update existing", "create&action=update", "existing", false, true},
 		} {
+			if endpoint == "putRecord" {
+				// It may create or replace, so it takes both permissions.
+				tc.allowed = tc.action == "create&action=update"
+			}
 			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
 				s, account := endpointTestServer(t)
 				s.repoman = NewRepoMan(s)
@@ -227,7 +233,7 @@ func TestRepoWriteActualAction(t *testing.T) {
 					tc.allowed = false // it only creates, whatever swapRecord says
 				} else if endpoint != "putRecord" {
 					switch tc.name {
-					case "create cannot replace":
+					case "create cannot replace", "both update existing":
 						refusal = "InvalidRequest"
 					case "update existing":
 						tc.allowed = false

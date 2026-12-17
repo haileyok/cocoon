@@ -140,6 +140,7 @@ func TestInactiveRepoReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.config.AdminPassword = "test-admin-password"
+	s.config.FallbackProxy = ""
 	for _, inactive := range []bool{false, true} {
 		if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", account.Did).Update("deactivated", inactive).Error; err != nil {
 			t.Fatal(err)
@@ -182,7 +183,7 @@ func TestInactiveRepoReads(t *testing.T) {
 					w := httptest.NewRecorder()
 					s.echo.ServeHTTP(w, r)
 					sync := strings.HasPrefix(endpoint, "sync.")
-					allowed := !inactive || (sync && (auth == "owner" || auth == "admin"))
+					allowed := !inactive || auth == "admin" || (sync && auth == "owner")
 					if sync && (auth == "refresh" || auth == "invalid") {
 						allowed = false // credentials have to be good even where none are needed
 					}

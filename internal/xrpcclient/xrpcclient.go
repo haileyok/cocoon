@@ -1,6 +1,6 @@
-// Package xrpcclient makes the few outbound XRPC calls cocoon issues itself
-// (the getFeed generator lookup and requestCrawl) with exactly the request and
-// response handling of indigo's xrpc.Client, which cocoon used before:
+// Package xrpcclient makes the outbound XRPC call cocoon issues on its own
+// account (requestCrawl) with exactly the request and response handling of
+// indigo's xrpc.Client, which cocoon used before:
 //
 //   - only 200 is success; any other status is an *Error carrying the code;
 //   - a success body is decoded with json.Decoder (first JSON value, matched
@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 )
 
 // UserAgent is sent on every request.
@@ -48,19 +47,13 @@ type ErrorBody struct {
 
 func (xe *ErrorBody) Error() string { return fmt.Sprintf("%s: %s", xe.ErrStr, xe.Message) }
 
-// Query issues a GET to host/xrpc/nsid with params and decodes a 200 body
-// into out.
-func Query(ctx context.Context, hc *http.Client, host, nsid string, params url.Values, out any) error {
-	return do(ctx, hc, http.MethodGet, host, nsid, params, nil, out)
-}
-
 // Procedure issues a POST with in JSON-encoded as the body and decodes a 200
 // body into out, if out is non-nil.
 func Procedure(ctx context.Context, hc *http.Client, host, nsid string, in, out any) error {
-	return do(ctx, hc, http.MethodPost, host, nsid, nil, in, out)
+	return do(ctx, hc, http.MethodPost, host, nsid, in, out)
 }
 
-func do(ctx context.Context, hc *http.Client, method, host, nsid string, params url.Values, in, out any) error {
+func do(ctx context.Context, hc *http.Client, method, host, nsid string, in, out any) error {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
@@ -73,9 +66,6 @@ func do(ctx context.Context, hc *http.Client, method, host, nsid string, params 
 		body = bytes.NewReader(b)
 	}
 	u := host + "/xrpc/" + nsid
-	if len(params) > 0 {
-		u += "?" + params.Encode()
-	}
 	var req *http.Request
 	var err error
 	if body != nil {

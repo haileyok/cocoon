@@ -55,12 +55,10 @@ func newConfidentialClient(t *testing.T) *confidentialClient {
 		"token_endpoint_auth_method": "private_key_jwt", "token_endpoint_auth_signing_alg": "ES256",
 		"dpop_bound_access_tokens": true, "jwks": map[string]any{"keys": []any{pub}},
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	id := serveClientDocs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(metadata)
-	}))
-	t.Cleanup(srv.Close)
-	id := srv.URL + "/client-metadata.json"
+	})) + "/client-metadata.json"
 	metadata["client_id"] = id
 	return &confidentialClient{id: id, key: priv, jkt: base64.RawURLEncoding.EncodeToString(thumb)}
 }

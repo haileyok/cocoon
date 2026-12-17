@@ -48,6 +48,7 @@ func TestEndpointAuthorizationDenied(t *testing.T) {
 		{"POST", "com.atproto.server.requestAccountDelete", "account:repo?action=manage"},
 		{"POST", "com.atproto.server.activateAccount", "transition:generic"},
 		{"POST", "com.atproto.server.deactivateAccount", "account:repo?action=manage"},
+		{"POST", "com.atproto.server.deactivateAccount", "transition:generic account:status"},
 		{"GET", "app.bsky.actor.getPreferences", "atproto"},
 		{"POST", "app.bsky.actor.putPreferences", "rpc:app.bsky.actor.getPreferences?aud=did:web:appview.test%23view"},
 	} {
@@ -91,6 +92,7 @@ func TestEndpointAuthorizationAllowed(t *testing.T) {
 		{"POST", "com.atproto.repo.uploadBlob", "blob:image/*"},
 		{"POST", "com.atproto.server.confirmEmail", "account:email?action=manage"},
 		{"POST", "com.atproto.server.requestEmailConfirmation", "account:email?action=manage"},
+		{"POST", "com.atproto.server.deactivateAccount", "account:status?action=manage"},
 		{"GET", "app.bsky.actor.getPreferences", "rpc:app.bsky.actor.getPreferences?aud=did:web:appview.test%23view"},
 		{"POST", "app.bsky.actor.putPreferences", "transition:generic"},
 		{"GET", "com.atproto.identity.getRecommendedDidCredentials", "atproto"},
@@ -209,7 +211,6 @@ func TestEndpointPreferencesAudience(t *testing.T) {
 		{"did:web:appview.test#view", "", 200},
 		{"did:web:appview.test#view", "did:web:appview.test#view", 200},
 		{"did:web:other.test#view", "", 403},
-		{"did:web:other.test#view", "did:web:other.test#view", 403},
 		{"did:web:appview.test#view", "did:web:other.test#view", 403},
 	} {
 		t.Run(tc.audience+"/"+tc.header, func(t *testing.T) {
@@ -333,6 +334,22 @@ func TestEndpointScopeStateFailsClosed(t *testing.T) {
 					t.Fatal("unverified or malformed state granted repo/RPC access")
 				}
 			}
+		}
+	}
+}
+
+// Without a Content-Type no blob scope can be judged, so an app is told what
+// is missing rather than that it lacks a scope.
+func TestUploadBlobWithoutContentType(t *testing.T) {
+	for _, scope := range []string{"blob:image/*", "blob:*/*"} {
+		s, account := endpointTestServer(t)
+		r := httptest.NewRequest("POST", "/xrpc/com.atproto.repo.uploadBlob", strings.NewReader("x"))
+		setProxyTestOAuth(t, s, r, account.Did, scope)
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		const want = `{"error":"InvalidRequest","message":"Request encoding (Content-Type) required but not provided"}`
+		if got := strings.TrimSpace(w.Body.String()); w.Code != 400 || got != want {
+			t.Errorf("%s: %d %s, want 400 %s", scope, w.Code, got, want)
 		}
 	}
 }

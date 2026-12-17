@@ -2,18 +2,15 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
-	"github.com/jcalabro/atmos"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
@@ -105,39 +102,9 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleServerReserveSigningKey")
 
-	mediaType, _, err := mime.ParseMediaType(e.Request().Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		return e.JSON(http.StatusUnsupportedMediaType, map[string]string{"error": "InvalidRequest"})
-	}
-	const maxBodyBytes = 150 * 1024
-	if e.Request().ContentLength > maxBodyBytes {
-		if e.Request().ProtoMajor == 1 {
-			e.Response().Header().Set("Connection", "close")
-		}
-		return e.JSON(http.StatusRequestEntityTooLarge, map[string]string{"error": "InvalidRequest"})
-	}
-	// Let net/http close the body; closing here can stall on an unfinished body.
-	body := http.MaxBytesReader(e.Response(), e.Request().Body, maxBodyBytes)
-	data, err := io.ReadAll(body)
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			// Echo's response wrapper hides net/http's requestTooLarge hook.
-			if e.Request().ProtoMajor == 1 {
-				e.Response().Header().Set("Connection", "close")
-			}
-			return e.JSON(http.StatusRequestEntityTooLarge, map[string]string{"error": "InvalidRequest"})
-		}
-		return helpers.InputError(e, nil)
-	}
-	var req *ServerReserveSigningKeyRequest
-	if err := json.Unmarshal(data, &req); err != nil || req == nil {
-		return helpers.InputError(e, nil)
-	}
-	if req.Did != nil {
-		if _, err := atmos.ParseDID(*req.Did); err != nil {
-			return helpers.InputError(e, nil)
-		}
+	var req ServerReserveSigningKeyRequest
+	if err := xrpc.Bind(e, "com.atproto.server.reserveSigningKey", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 	if !s.allowKeyReservation(e, "signing") {
 		return rateLimitExceeded(e)
@@ -146,7 +113,7 @@ func (s *Server) handleServerReserveSigningKey(e echo.Context) error {
 	unlock := s.lockRepoWrite("reserved-keys")
 	defer unlock()
 	var keyDid string
-	err = s.db.Transaction(ctx, func(tx *db.DB) error {
+	err := s.db.Transaction(ctx, func(tx *db.DB) error {
 		if err := lockReservations(ctx, tx, "reserved_keys"); err != nil {
 			return err
 		}

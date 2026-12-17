@@ -45,7 +45,9 @@ type repoReader struct {
 // anyone may make. It only finds out who asks; repoForRead decides what they
 // may read. As in the reference (authorizationOrAdminTokenOptional), it is for
 // the sync methods, and credentials that are sent have to be good even where
-// none are needed. The repo methods take none and ignore any.
+// none are needed. The repo methods ignore any there. Here they take the
+// admin's, who has no other way to look at single records of an account that is
+// taken down.
 func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	session := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(func(e echo.Context) error {
 		// Only an account's own session, not a token it signed for a service.
@@ -57,29 +59,27 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 	}))
 	return func(e echo.Context) error {
 		if !strings.HasPrefix(e.Request().URL.Path, "/xrpc/com.atproto.sync.") {
+			if s.isAdminBasicAuth(e) {
+				setAuthHeaders(e)
+				e.Set(repoReaderKey, repoReader{admin: true})
+			}
 			return next(e)
 		}
-		// A cache must not give one caller's answer to another.
-		h := e.Response().Header()
-		h.Set(echo.HeaderCacheControl, "private")
-		h.Add(echo.HeaderVary, echo.HeaderAuthorization)
-
-		authorization := e.Request().Header.Get(echo.HeaderAuthorization)
-		if authorization == "" {
+		setAuthHeaders(e)
+		scheme, _, err := parseAuthorization(e.Request())
+		if err != nil {
+			return xrpc.Write(e, err)
+		}
+		switch scheme {
+		case "":
 			return next(e)
-		}
-		scheme, token, ok := strings.Cut(authorization, " ")
-		if !ok || strings.Contains(token, " ") {
-			return xrpc.InvalidToken(e, "Malformed authorization header")
-		}
-		switch {
-		case strings.EqualFold(scheme, "Basic"):
+		case schemeBasic:
 			if !s.isAdminBasicAuth(e) {
 				return xrpc.Fail(e, http.StatusUnauthorized, "", "")
 			}
 			e.Set(repoReaderKey, repoReader{admin: true})
 			return next(e)
-		case strings.EqualFold(scheme, "Bearer"), strings.EqualFold(scheme, "DPoP"):
+		case schemeBearer, schemeDPoP:
 			return session(e)
 		}
 		return xrpc.InvalidToken(e, "Unsupported authorization type: "+scheme)

@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -60,6 +62,8 @@ func TestProxyBlocksPrivateDestinations(t *testing.T) {
 			for _, host := range []string{"127.0.0.1", "localhost"} {
 				t.Run(fmt.Sprintf("%s/initialized=%t/%s", method, initialized, host), func(t *testing.T) {
 					s := newTestServer(t)
+					var log bytes.Buffer
+					s.logger = slog.New(slog.NewTextHandler(&log, nil))
 					if initialized {
 						s.proxyHTTPClient = defaultProxyHTTPClient
 					}
@@ -71,12 +75,12 @@ func TestProxyBlocksPrivateDestinations(t *testing.T) {
 					}
 					s.passport = identity.NewPassport(nil, cache)
 					s.config.FallbackProxy = "did:web:appview.test#view"
-					e, _ := newRequestContext("GET", "/xrpc/"+method+"?feed=at://did:web:owner.test/app.bsky.feed.generator/test", "", nil)
+					e, rec := newRequestContext("GET", "/xrpc/"+method+"?feed=at://did:web:owner.test/app.bsky.feed.generator/test", "", nil)
 					e.Set("credentialKind", credentialLegacyAccess)
 					if method == "app.bsky.feed.getFeed" {
 						_ = s.handleProxyBskyFeedGetFeed(e)
-					} else if err := s.handleProxy(e); !errors.Is(err, gttp.ErrBlockedByIPPolicy) {
-						t.Errorf("expected IP-policy rejection, got %v", err)
+					} else if err := s.handleProxy(e); err != nil || rec.Code != http.StatusBadGateway || !strings.Contains(log.String(), gttp.ErrBlockedByIPPolicy.Error()) {
+						t.Errorf("expected IP-policy rejection, got %v, %d %s, logged %s", err, rec.Code, rec.Body, &log)
 					}
 				})
 			}

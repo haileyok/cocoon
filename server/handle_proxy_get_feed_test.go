@@ -3,113 +3,101 @@ package server
 import (
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"testing"
-
-	"github.com/haileyok/cocoon/identity"
-	"github.com/labstack/echo/v4"
 )
 
-// A failed or unusable feed generator lookup must produce an error response
-// rather than crashing the handler.
-func TestProxyGetFeedGeneratorLookupFailure(t *testing.T) {
-	const aud = "did:web:appview.test#view"
-	const feed = "app.bsky.feed.getFeed"
-	const skeleton = "app.bsky.feed.getFeedSkeleton"
-	scope := "rpc:" + feed + "?aud=" + url.QueryEscape(aud) + " rpc:" + skeleton + "?aud=" + url.QueryEscape(aud)
+const testFeed = "at://did:web:owner.test/app.bsky.feed.generator/test"
 
+// generatorRecord is getRecord's answer for a feed generator with value's
+// members.
+func generatorRecord(value string) string {
+	return `{"uri":"` + testFeed + `","cid":"bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku","value":{` + value + `}}`
+}
+
+func getFeedPath(feed string) string {
+	return "/xrpc/app.bsky.feed.getFeed?" + url.Values{"feed": {feed}}.Encode()
+}
+
+// A failed or unusable feed generator lookup is reported, and the feed isn't
+// requested without knowing whom the token is for.
+func TestProxyGetFeedGeneratorLookupFailure(t *testing.T) {
+	const unresolved = `{"error":"InvalidRequestError","message":"could not resolve feed did"}`
 	for _, tc := range []struct {
-		name    string
-		handler http.HandlerFunc
-		want    int
-		feed    string // default: a generator AT-URI
+		name   string
+		status int
+		body   string
+		want   int
+		answer string
 	}{
-		{"upstream server error", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			io.WriteString(w, `{"error":"InternalServerError"}`)
-		}, 500, ""},
-		{"record not found", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			io.WriteString(w, `{"error":"RecordNotFound","message":"Could not locate record"}`)
-		}, 400, ""},
-		{"record is not a feed generator", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, `{"uri":"at://did:web:owner.test/app.bsky.feed.generator/test","cid":"bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku","value":{"$type":"app.bsky.feed.post","text":"hi","createdAt":"2026-09-09T00:00:00Z"}}`)
-		}, 400, ""},
-		// cocoon parses feed URIs with plain atmos.ParseATURI, which also
-		// accepts space references (indigo did not). They name no repo, so
-		// getRecord goes out with an empty repo and the AppView's 400 is
-		// passed on.
-		{"space reference feed uri", spaceRefAppView(t, "app.bsky.feed.generator", "foo"), 400,
-			"at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self/did:plc:bbbbbbbbbbbbbbbbbbbbbbbb/app.bsky.feed.generator/foo"},
-		{"short space reference feed uri", spaceRefAppView(t, "", ""), 400,
-			"at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self"},
+		{"upstream server error", 500, `{"error":"InternalServerError","message":"boom"}`, 502, `{"error":"InternalServerError","message":"boom"}`},
+		{"record not found", 400, `{"error":"RecordNotFound","message":"Could not locate record"}`, 400, `{"error":"RecordNotFound","message":"Could not locate record"}`},
+		{"not JSON", 200, `{"uri"`, 502, `{"error":"InvalidResponse","message":"Unable to parse response payload"}`},
+		{"no value", 200, `{"uri":"x"}`, 400, unresolved},
+		{"not a feed generator", 200, generatorRecord(`"$type":"app.bsky.feed.post","did":"did:web:generator.test"`), 400, unresolved},
+		{"generator without a DID", 200, generatorRecord(`"$type":"app.bsky.feed.generator"`), 400, unresolved},
+		{"DID is not a string", 200, generatorRecord(`"$type":"app.bsky.feed.generator","did":5`), 400, unresolved},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			upstream := httptest.NewTLSServer(tc.handler)
-			t.Cleanup(upstream.Close)
-
-			s := newTestServer(t)
-			s.proxyHTTPClient = upstream.Client()
-			attachOauthProvider(t, s)
-			account := s.createTestAccount(t, "feed.pds.test")
-			cache := identity.NewMemCache(10)
-			if err := cache.PutDoc("did:web:appview.test", &identity.DidDoc{
-				Id: "did:web:appview.test", Service: []identity.DidDocService{
-					{Id: "#view", ServiceEndpoint: upstream.URL},
-				},
-			}); err != nil {
-				t.Fatal(err)
+			s, _, auth, up := newUpstreamServer(t, nil, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			})
+			w := serve(s, "GET", getFeedPath(testFeed), "", auth)
+			if w.Code != tc.want || strings.TrimSpace(w.Body.String()) != tc.answer {
+				t.Errorf("got %d %s, want %d %s", w.Code, w.Body, tc.want, tc.answer)
 			}
-			s.passport = identity.NewPassport(upstream.Client(), cache)
-			s.config.FallbackProxy = aud
-			s.echo = echo.New()
-			s.echo.Validator = newTestValidator()
-			s.addRoutes()
-
-			feedURI := tc.feed
-			if feedURI == "" {
-				feedURI = "at://did:web:owner.test/app.bsky.feed.generator/test"
-			}
-			target := "/xrpc/" + feed + "?" + url.Values{"feed": {feedURI}}.Encode()
-			r := httptest.NewRequest("GET", target, strings.NewReader(""))
-			r.Header.Set("atproto-proxy", aud)
-			setProxyTestOAuth(t, s, r, account.Did, scope)
-			w := httptest.NewRecorder()
-			s.echo.ServeHTTP(w, r)
-			if w.Code != tc.want {
-				t.Fatalf("status = %d, want %d; body %s", w.Code, tc.want, w.Body.String())
-			}
-			// Space references reach the AppView and fail the lookup.
-			if tc.feed != "" && !strings.Contains(w.Body.String(), "could not find feed generator record") {
-				t.Fatalf("want the generator lookup to fail, got %s", w.Body.String())
+			if calls := up.take(); len(calls) != 1 || calls[0].path != "/xrpc/com.atproto.repo.getRecord" || calls[0].aud != "" {
+				t.Errorf("upstream saw %+v", calls)
 			}
 		})
 	}
 }
 
-// spaceRefAppView answers getRecord like an AppView does for a request
-// without a repo, after checking the request cocoon sent.
-func spaceRefAppView(t *testing.T, collection, rkey string) http.HandlerFunc {
-	var called atomic.Bool
-	t.Cleanup(func() {
-		if !called.Load() {
-			t.Errorf("AppView never asked for the space reference's record (%q/%q)", collection, rkey)
+func TestProxyGetFeedParams(t *testing.T) {
+	const unresolved = `{"error":"InvalidRequestError","message":"could not resolve feed did"}`
+	s, _, auth, up := newUpstreamServer(t, nil, answerJSON(generatorRecord(`"$type":"app.bsky.feed.generator","did":"did:web:generator.test"`)))
+	for feed, want := range map[string]string{
+		"":     `{"error":"InvalidRequest","message":"Invalid app.bsky.feed.getFeed params: Missing required key \"feed\""}`,
+		"nope": `{"error":"InvalidRequest","message":"Invalid app.bsky.feed.getFeed params: Invalid at-uri (got \"nope\")"}`,
+		// These name no record. The reference fails on them with a 500.
+		"at://did:web:owner.test":                                          unresolved,
+		"at://did:web:owner.test/app.bsky.feed.generator":                  unresolved,
+		"at:space/did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/com.example.space/self": unresolved,
+	} {
+		w := serve(s, "GET", getFeedPath(feed), "", auth)
+		if w.Code != 400 || strings.TrimSpace(w.Body.String()) != want {
+			t.Errorf("feed %q: %d %s, want %s", feed, w.Code, w.Body, want)
 		}
-	})
-	return func(w http.ResponseWriter, r *http.Request) {
-		called.Store(true)
-		q := r.URL.Query()
-		if r.URL.Path != "/xrpc/com.atproto.repo.getRecord" || q.Get("repo") != "" || q.Get("collection") != collection || q.Get("rkey") != rkey {
-			t.Errorf("unexpected AppView request: %s", r.URL)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		io.WriteString(w, `{"error":"InvalidRequest","message":"Error: Params must have the property \"repo\""}`)
+	}
+	if calls := up.take(); len(calls) != 0 {
+		t.Errorf("upstream was called: %+v", calls)
+	}
+}
+
+// The record that says whom the token is for comes from our AppView, not from
+// the one the client names, which could otherwise get a token for any service.
+func TestProxyGetFeedLooksUpGeneratorAtOwnAppView(t *testing.T) {
+	s, _, auth, up := newUpstreamServer(t, map[string]map[string]string{
+		"did:web:other.test": {"#bsky_appview": "https://203.0.113.11"},
+	}, answerJSON(generatorRecord(`"$type":"app.bsky.feed.generator","did":"did:web:generator.test"`)))
+	auth["atproto-proxy"] = "did:web:other.test#bsky_appview"
+	if w := serve(s, "GET", getFeedPath(testFeed)+"&limit=3", "", auth); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	calls := up.take()
+	if len(calls) != 2 {
+		t.Fatalf("upstream saw %+v", calls)
+	}
+	record, feed := calls[0], calls[1]
+	if record.host != "203.0.113.10" || record.path != "/xrpc/com.atproto.repo.getRecord" || record.aud != "" ||
+		record.query != "collection=app.bsky.feed.generator&repo=did%3Aweb%3Aowner.test&rkey=test" {
+		t.Errorf("generator lookup: %+v", record)
+	}
+	if feed.host != "203.0.113.11" || feed.path != "/xrpc/app.bsky.feed.getFeed" || !strings.HasSuffix(feed.query, "&limit=3") ||
+		feed.aud != "did:web:generator.test" || feed.lxm != "app.bsky.feed.getFeedSkeleton" {
+		t.Errorf("feed request: %+v", feed)
 	}
 }

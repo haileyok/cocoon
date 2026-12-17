@@ -45,6 +45,9 @@ func TestRoutesRefuseTheWrongVerb(t *testing.T) {
 		if !ok || nsid == "*" || nsid == "_health" || r.Method == http.MethodHead {
 			continue
 		}
+		if m := lexicon.MethodFor(nsid); m != nil && m.Subscription {
+			continue // see TestSubscriptionByHTTP
+		}
 		get := r.Method == http.MethodGet
 		n++
 		other, want := http.MethodPost, "Incorrect HTTP method (POST) expected GET"

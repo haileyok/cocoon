@@ -25,7 +25,7 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 
 	repo, err := s.repoForRead(e, params.String("repo"))
 	if isRepoUnavailable(err) {
-		return xrpc.InvalidRequest(e, "Could not locate record")
+		return s.getRecordElsewhere(e)
 	}
 	if err != nil {
 		return xrpc.Write(e, err)
@@ -58,4 +58,19 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 		Cid:   record.Cid,
 		Value: val,
 	})
+}
+
+// getRecordElsewhere asks an AppView for a record of a repo that isn't served
+// here: our own, or the one the client names. It goes without a service token,
+// as the request needs no session.
+func (s *Server) getRecordElsewhere(e echo.Context) error {
+	const method = "com.atproto.repo.getRecord"
+	if s.config.FallbackProxy == "" {
+		return xrpc.InvalidRequest(e, "Could not locate record")
+	}
+	target, err := s.proxyTargetFor(e.Request(), method)
+	if err != nil {
+		return s.writeProxyError(e, err)
+	}
+	return s.forward(e, target, target.did, method)
 }

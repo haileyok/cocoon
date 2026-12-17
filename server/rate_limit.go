@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
 
@@ -80,14 +81,14 @@ type loginLimiter struct {
 // client IP, and reports whether it is within the limits.
 func (l *loginLimiter) allow(e echo.Context, identifier string, now time.Time) bool {
 	ip := e.RealIP()
-	if !l.clients.allowClient(loginClientLimits, "", ip, now) {
-		return false
+	if st := l.clients.countClient(loginClientLimits, "", ip, now); !st.ok {
+		return withinLimit(e, st, now)
 	}
 	key := loginKey(identifier, ip)
 	// Count the attempt in both windows, even if one refuses it.
-	five := l.windows[0].allow(limitRule{limits: loginLimits[:1]}, key, now)
-	day := l.windows[1].allow(limitRule{limits: loginLimits[1:], hotAt: loginDayHotAt}, key, now)
-	return five && day
+	five := l.windows[0].count(limitRule{limits: loginLimits[:1]}, key, now)
+	day := l.windows[1].count(limitRule{limits: loginLimits[1:], hotAt: loginDayHotAt}, key, now)
+	return withinLimit(e, five.tighter(day), now)
 }
 
 // loginKey is the per-identifier key for identifier, trimmed and lowercased,
@@ -118,7 +119,8 @@ var deleteAccountRule = limitRule{limits: []rateLimit{{deleteAccountWindow, dele
 // allowDeleteAccount records one deleteAccount call from the request's client
 // IP and reports whether it is within the limit.
 func (s *Server) allowDeleteAccount(e echo.Context) bool {
-	return s.deleteAccountLimits.allowClient(deleteAccountRule, "", e.RealIP(), s.limitNow())
+	now := s.limitNow()
+	return withinLimit(e, s.deleteAccountLimits.countClient(deleteAccountRule, "", e.RealIP(), now), now)
 }
 
 // Space notification limits, as in the reference PDS's notifyRepoUpdate and
@@ -168,7 +170,7 @@ func errRateLimited() *xrpcError {
 }
 
 func rateLimitExceeded(e echo.Context) error {
-	return e.JSON(429, map[string]string{"error": "RateLimitExceeded", "message": "Rate Limit Exceeded"})
+	return xrpc.Fail(e, http.StatusTooManyRequests, "RateLimitExceeded", "Rate Limit Exceeded")
 }
 
 // OAuth endpoint limits, per client IP per oauthLimitWindow. A sign-in takes

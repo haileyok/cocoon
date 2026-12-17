@@ -117,6 +117,7 @@ func TestHandleRepoGetRecordNotFound(t *testing.T) {
 // account holds (or no repo at all) names nobody.
 func TestRepoReadsResolveHandles(t *testing.T) {
 	s, acct := endpointTestServer(t)
+	s.config.FallbackProxy = "" // else getRecord asks it about the others
 	other := s.createTestAccount(t, "other.pds.test")
 	const nsid = "app.bsky.feed.post"
 	insertTestRecord(t, s, other.Did, nsid, "one", map[string]any{"$type": nsid, "text": "other's"})
@@ -130,9 +131,9 @@ func TestRepoReadsResolveHandles(t *testing.T) {
 		}
 	}
 	// An empty repo is a missing one, which the lexicon refuses.
-	for repo, want := range map[string]string{"nobody.pds.test": "InvalidRequest", "": "InvalidRequest"} {
+	for _, repo := range []string{"nobody.pds.test", ""} {
 		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.getRecord?repo="+repo+"&collection="+nsid+"&rkey=one", "", nil)
-		if w.Code != 400 || errorName(w) != want {
+		if w.Code != 400 || errorName(w) != "InvalidRequest" {
 			t.Fatalf("getRecord repo=%q: %d %s", repo, w.Code, w.Body.String())
 		}
 	}

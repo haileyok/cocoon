@@ -93,7 +93,17 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 			t.Fatalf("taken-down repo read should be refused, got %d: %s", rec.Code, rec.Body.String())
 		}
 
-		// but an admin can still sync it
+		// but an admin can still read it, on repo read paths too
+		for password, want := range map[string]int{s.config.AdminPassword: http.StatusOK, "wrong": http.StatusBadRequest} {
+			c, rec = newRequestContext(http.MethodGet, "/xrpc/com.atproto.repo.listRecords?collection=app.bsky.feed.post&repo="+url.QueryEscape(acct.Did), "", nil)
+			c.Request().SetBasicAuth("admin", password)
+			if err := s.handleRepoReadMiddleware(s.handleListRecords)(c); err != nil {
+				t.Fatalf("admin read: %v", err)
+			}
+			if rec.Code != want {
+				t.Fatalf("admin listRecords with password %q: %d %s, want %d", password, rec.Code, rec.Body.String(), want)
+			}
+		}
 		for password, want := range map[string]int{s.config.AdminPassword: http.StatusOK, "wrong": http.StatusUnauthorized} {
 			c, rec = newRequestContext(http.MethodGet, "/xrpc/com.atproto.sync.listBlobs?did="+url.QueryEscape(acct.Did), "", nil)
 			c.Request().SetBasicAuth("admin", password)

@@ -1,0 +1,156 @@
+package dpop
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"slices"
+	"strings"
+
+	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/oauth/jws"
+)
+
+// proofJWT is a proof whose signature has not been checked yet.
+type proofJWT struct {
+	alg       string
+	jwk       map[string]any
+	claims    map[string]any
+	signed    string
+	signature string
+}
+
+// parseProofJWT reads raw, and checks its header. Failures are described as the
+// reference's JWT library (jose) does.
+func parseProofJWT(raw string) (*proofJWT, error) {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return nil, unverifiable("Invalid Compact JWS", nil)
+	}
+	header, err := decodeJSONPart(parts[0])
+	if err != nil || header == nil {
+		return nil, unverifiable("JWS Protected Header is invalid", err)
+	}
+	// A JWT may not be accepted without understanding what it marks critical,
+	// and no extension is understood here.
+	if v, ok := header["crit"]; ok {
+		names, _ := v.([]any)
+		if len(names) == 0 {
+			return nil, unverifiable(`"crit" (Critical) Header Parameter MUST be an array of non-empty strings when present`, nil)
+		}
+		return nil, unverifiable(fmt.Sprintf(`Extension Header Parameter "%v" is not recognized`, names[0]), nil)
+	}
+	alg, _ := header["alg"].(string)
+	if alg == "" {
+		return nil, unverifiable(`JWS "alg" (Algorithm) Header Parameter missing or invalid`, nil)
+	}
+	jwkMap, ok := header["jwk"].(map[string]any)
+	if !ok {
+		return nil, unverifiable(`"jwk" (JSON Web Key) Header Parameter must be a JSON object`, nil)
+	}
+	_, private := jwkMap["d"]
+	_, symmetric := jwkMap["k"]
+	if private || symmetric {
+		return nil, unverifiable(`"jwk" (JSON Web Key) Header Parameter must be a public key`, nil)
+	}
+	// Case and the "application/" prefix don't matter (RFC 7515 4.1.9).
+	typ, _ := header["typ"].(string)
+	if strings.TrimPrefix(strings.ToLower(typ), "application/") != "dpop+jwt" {
+		return nil, unverifiable(`unexpected "typ" JWT header value`, nil)
+	}
+	claims, err := decodeJSONPart(parts[1])
+	if err != nil || claims == nil {
+		return nil, unverifiable("JWT Claims Set must be a top-level JSON object", err)
+	}
+	return &proofJWT{alg: alg, jwk: jwkMap, claims: claims, signed: parts[0] + "." + parts[1], signature: parts[2]}, nil
+}
+
+// verify checks that the proof is signed by the key in its header, and returns
+// that key's thumbprint.
+func (p *proofJWT) verify() (jkt string, err error) {
+	return verifySignature(p.alg, p.jwk, p.signed, p.signature)
+}
+
+// decodeJSONPart decodes a base64url JSON object. It returns nil for a JSON null.
+func decodeJSONPart(part string) (map[string]any, error) {
+	b, err := base64.RawURLEncoding.DecodeString(part)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// verifySignature checks signature over signed with the key in jwkMap, and
+// returns the key's thumbprint.
+func verifySignature(alg string, jwkMap map[string]any, signed, signature string) (string, error) {
+	if kty, _ := jwkMap["kty"].(string); !slices.Contains([]string{"EC", "RSA", "OKP", "oct"}, kty) {
+		return "", unverifiable(`Unsupported "kty" (Key Type) Parameter value`, nil)
+	}
+	if strings.HasPrefix(alg, "HS") {
+		return "", unverifiable("", fmt.Errorf("symmetric alg %q", alg))
+	}
+	if alg != "EdDSA" && !slices.Contains(jws.Algs, alg) {
+		return "", unverifiable(fmt.Sprintf("alg %s is not supported either by JOSE or your javascript runtime", alg), nil)
+	}
+	jkt, err := jws.Verify(jwkMap, alg, signed, signature)
+	if errors.Is(err, jws.ErrBadSignature) {
+		return "", unverifiable(jws.ErrBadSignature.Error(), err)
+	}
+	if err != nil {
+		return "", unverifiable("", err)
+	}
+	return jkt, nil
+}
+
+// checkHtu checks that a proof's htu names the request's URL, apart from query
+// and fragment.
+func checkHtu(htu, reqURL string) error {
+	u, err := url.Parse(htu)
+	if err != nil || u.Scheme == "" {
+		return invalidProof(`DPoP "htu" is not a valid URL`, err)
+	}
+	if u.User != nil && u.User.String() != "" {
+		return invalidProof(`DPoP "htu" must not contain credentials`, nil)
+	}
+	if scheme := strings.ToLower(u.Scheme); scheme != "http" && scheme != "https" {
+		return invalidProof(`DPoP "htu" must be http or https`, nil)
+	}
+	req, err := url.Parse(reqURL)
+	if err != nil {
+		return fmt.Errorf("parsing the request's own URL: %w", err)
+	}
+	if normalizeURL(u) != normalizeURL(req) {
+		return invalidProof(`DPoP "htu" mismatch`, nil)
+	}
+	return nil
+}
+
+var encodedDot = strings.NewReplacer("%2e", ".", "%2E", ".")
+
+// normalizeURL reduces u to origin plus path, with dot segments resolved as
+// the reference's URL parser does: percent-encoded dots count as dots.
+func normalizeURL(u *url.URL) string {
+	origin := helpers.OauthNormalizeHtu(&url.URL{Scheme: u.Scheme, Host: u.Host})
+	segments := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+	var path []string
+	for i, segment := range segments {
+		switch encodedDot.Replace(segment) {
+		case "..":
+			path = path[:max(len(path)-1, 0)]
+		case ".":
+		default:
+			path = append(path, segment)
+			continue
+		}
+		if i == len(segments)-1 {
+			path = append(path, "")
+		}
+	}
+	return origin + strings.Join(path, "/")
+}

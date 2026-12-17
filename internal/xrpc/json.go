@@ -15,7 +15,7 @@ import (
 
 // JSONSerializer makes echo's Context.JSON write a body as the reference's
 // express does: UTF-8 is named in the content type, nothing follows the value,
-// the length is known, and a GET carries an ETag and may be answered 304.
+// the length is known, there is an ETag, and a GET may be answered 304.
 type JSONSerializer struct{ echo.DefaultJSONSerializer }
 
 var buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
@@ -38,19 +38,17 @@ func (JSONSerializer) Serialize(e echo.Context, v any, _ string) error {
 
 	r, w := e.Request(), e.Response()
 	h := w.Header()
-	// The reference's OAuth provider writes its own JSON, without the charset.
-	if h.Get("Content-Type") == echo.MIMEApplicationJSON && !strings.HasPrefix(r.URL.Path, "/oauth/") {
+	oauth := IsOAuth(r.URL.Path)
+	if h.Get("Content-Type") == echo.MIMEApplicationJSON && !oauth {
 		h.Set("Content-Type", contentTypeJSON)
 	}
-	if w.Status == http.StatusOK && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		if h.Get("ETag") == "" {
-			h.Set("ETag", etag(body))
-		}
-		if isFresh(r.Header, h.Get("ETag")) {
-			h.Del("Content-Type")
-			w.WriteHeader(http.StatusNotModified)
-			return nil
-		}
+	if !oauth && h.Get("ETag") == "" {
+		h.Set("ETag", etag(body))
+	}
+	if !oauth && w.Status == http.StatusOK && (r.Method == http.MethodGet || r.Method == http.MethodHead) && isFresh(r.Header, h.Get("ETag")) {
+		h.Del("Content-Type")
+		w.WriteHeader(http.StatusNotModified)
+		return nil
 	}
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(w.Status)

@@ -1,6 +1,8 @@
 package xrpc
 
 import (
+	"maps"
+
 	"github.com/haileyok/cocoon/internal/lexicon"
 	"github.com/labstack/echo/v4"
 )
@@ -47,16 +49,27 @@ func CheckParams(m *lexicon.Method) echo.MiddlewareFunc {
 				return Write(e, err)
 			}
 			e.Set(paramsKey, p)
-			r := e.Request()
-			if q := lexicon.PlainQuery(r.URL.RawQuery); q != r.URL.RawQuery {
-				if e.Get(originalURIKey) == nil {
-					e.Set(originalURIKey, r.URL.String())
-				}
-				u := *r.URL
-				u.RawQuery = q
-				r.URL = &u
+			sent := e.Request().URL.RawQuery
+			if q := lexicon.PlainQuery(sent); q != sent {
+				SetQuery(e, q)
 			}
 			return next(e)
 		}
 	}
+}
+
+// SetQuery replaces the request's query. e.QueryParam parses the query when it
+// is first called and keeps the result, so changing the URL is not enough once
+// something has called it.
+func SetQuery(e echo.Context, query string) {
+	r := e.Request()
+	if e.Get(originalURIKey) == nil {
+		e.Set(originalURIKey, r.URL.String())
+	}
+	u := *r.URL
+	u.RawQuery = query
+	r.URL = &u
+	kept := e.QueryParams()
+	clear(kept)
+	maps.Copy(kept, u.Query())
 }

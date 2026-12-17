@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/oauth/provider"
+	"github.com/labstack/echo/v4"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
@@ -182,5 +184,41 @@ func TestUploadBlobStoresTheTypeThatWasChecked(t *testing.T) {
 	}
 	if stored < 5 {
 		t.Fatalf("only %d uploads were stored", stored)
+	}
+}
+
+// Echo parses a query once, when it is first asked for a parameter. Whatever New
+// puts in front of a method may do that, before the query is rewritten.
+func TestQueryReadBeforeTheCheck(t *testing.T) {
+	for _, readFirst := range []bool{false, true} {
+		s := newServerFromArgs(t, "test")
+		if readFirst {
+			s.echo.Pre(func(next echo.HandlerFunc) echo.HandlerFunc {
+				return func(e echo.Context) error {
+					e.QueryParam("actor")
+					return next(e)
+				}
+			})
+		}
+		const nsid = "app.bsky.actor.getProfile"
+		s.handleMethod(nsid, func(e echo.Context) error {
+			p, err := xrpc.GetParams(e, nsid)
+			if err != nil {
+				return err
+			}
+			var bound struct {
+				Actor string `query:"actor"`
+			}
+			if err := bindQuery(e, &bound); err != nil {
+				return err
+			}
+			return e.JSON(200, []string{p.String("actor"), e.QueryParam("actor"), bound.Actor, e.Request().URL.Query().Get("actor")})
+		})
+		for _, q := range []string{"actor=alice.test", "actor=&actor=alice.test", "actor&%61ctor=alice.test", "actor=alice.test&actor=&x=%zz"} {
+			w := serve(s, http.MethodGet, "/xrpc/"+nsid+"?"+q, "", nil)
+			if want := `["alice.test","alice.test","alice.test","alice.test"]`; w.Body.String() != want {
+				t.Errorf("read first: %v, %s: %d %s", readFirst, q, w.Code, w.Body)
+			}
+		}
 	}
 }

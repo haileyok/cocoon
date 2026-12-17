@@ -785,6 +785,11 @@ func (w *world) read(a *mAccount, op mOp) {
 		if a.takendown {
 			want = "RepoTakendown"
 		}
+		if kind == 0 {
+			// The record of an account that isn't active is asked of an AppView.
+			// There is none here, so it can't be found.
+			want = "InvalidRequest"
+		}
 		if got.code != 400 || got.error() != want {
 			w.failf("read %d of an inactive account: %s, want %s", kind, got, want)
 		}

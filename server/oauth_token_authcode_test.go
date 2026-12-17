@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,7 @@ func attachOauthProvider(t *testing.T, s *Server) {
 	s.oauthProvider = provider.NewProvider(provider.Args{
 		Hostname: testHostname,
 		ClientManagerArgs: client.ManagerArgs{
-			Cli:    http.DefaultClient,
+			Cli:    clientDocsHTTP,
 			Logger: s.logger,
 		},
 		DpopManagerArgs: dpop.ManagerArgs{
@@ -68,7 +69,7 @@ func TestOauthTokenAuthorizationCodeMissingActor(t *testing.T) {
 			AuthenticateClientRequestBase: provider.AuthenticateClientRequestBase{ClientID: clientID},
 			ResponseType:                  "code",
 			RedirectURI:                   redirectURI,
-			State:                         "state-1",
+			State:                         to.StringPtr("state-1"),
 			Scope:                         "atproto",
 		},
 		ExpiresAt: time.Now().Add(time.Hour),
@@ -137,6 +138,14 @@ func authorizationCodeRequest(t *testing.T, s *Server, form url.Values) *http.Re
 	return r
 }
 
+// testPKCE returns a verifier of its own for each seed, and its S256 challenge.
+func testPKCE(seed string) (verifier string, challenge *string) {
+	sum := sha256.Sum256([]byte(seed))
+	verifier = base64.RawURLEncoding.EncodeToString(sum[:])
+	sum = sha256.Sum256([]byte(verifier))
+	return verifier, to.StringPtr(base64.RawURLEncoding.EncodeToString(sum[:]))
+}
+
 // seedExchangeCodes stores an authorization code for account under each of
 // codes, issued to the loopback client or, if cc is set, to that
 // confidential client. It returns a valid exchange form for a code; for a
@@ -155,6 +164,7 @@ func seedExchangeCodes(t *testing.T, s *Server, account *testAccount, cc *confid
 	for _, code := range codes {
 		seeded := auth
 		seeded.RequestId, seeded.Code = "request-"+code, to.StringPtr(code)
+		_, seeded.Parameters.CodeChallenge = testPKCE(code)
 		if err := s.db.Create(t.Context(), &seeded, nil).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -162,6 +172,8 @@ func seedExchangeCodes(t *testing.T, s *Server, account *testAccount, cc *confid
 	return func(code, assertion string) url.Values {
 		f, _ := url.ParseQuery(form.Encode())
 		f.Set("code", code)
+		verifier, _ := testPKCE(code)
+		f.Set("code_verifier", verifier)
 		if cc != nil {
 			f.Set("client_assertion", assertion)
 		}
@@ -197,12 +209,10 @@ func confidentialClientFixture(t *testing.T, s *Server, form url.Values, grantTy
 		"token_endpoint_auth_method": "private_key_jwt", "token_endpoint_auth_signing_alg": "ES256",
 		"dpop_bound_access_tokens": true, "jwks": map[string]any{"keys": []any{key}},
 	}
-	clientServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	clientID := serveClientDocs(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(metadata)
-	}))
-	t.Cleanup(clientServer.Close)
-	clientID := clientServer.URL + "/client-metadata.json"
+	})) + "/client-metadata.json"
 	metadata["client_id"] = clientID
 	exp := float64(time.Now().Add(time.Minute).Unix())
 	assertion := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
@@ -271,8 +281,14 @@ func TestOauthCodeExchangeValidation(t *testing.T) {
 			w := httptest.NewRecorder()
 			s.echo.ServeHTTP(w, r)
 			assertInvalidGrant(t, w)
-			if countAuthRequests(t, s) != 0 || countOauthTokens(t, s) != 0 {
-				t.Fatal("rejected exchange must consume the grant without issuing a token")
+			// The reference's schema refuses these two before anything looks
+			// the code up.
+			wantCodes := int64(0)
+			if name == "missing redirect" || name == "short verifier" {
+				wantCodes = 1
+			}
+			if n := countAuthRequests(t, s); n != wantCodes || countOauthTokens(t, s) != 0 {
+				t.Fatalf("rejected exchange left %d codes, want %d, and %d sessions", n, wantCodes, countOauthTokens(t, s))
 			}
 		})
 	}
@@ -287,7 +303,7 @@ func TestOauthCodeExchangeSingleUse(t *testing.T) {
 			auth, form := authorizationCodeFixture(t, s, account)
 			wantJkt := *auth.Parameters.DpopJkt
 			auth.Parameters.Scope = "atproto include:com.example.permissions"
-			wantScope := auth.Parameters.Scope + " repo:com.example.record?action=create"
+			const wantScope = "repo:com.example.record?action=create atproto"
 			s.scopeResolver = codeExchangeResolver(func(context.Context) {})
 			if name == "bound at exchange" {
 				auth.Parameters.DpopJkt = nil
@@ -394,7 +410,7 @@ func TestOauthTokenDatabaseScopes(t *testing.T) {
 	s.seedGenesisRepo(t, account.Did, account.SigningKey)
 	auth, form := authorizationCodeFixture(t, s, account)
 	auth.Parameters.Scope = "atproto include:com.example.permissions"
-	wantScope := auth.Parameters.Scope + " repo:com.example.record?action=create"
+	const wantScope = "repo:com.example.record?action=create atproto"
 	s.scopeResolver = codeExchangeResolver(func(context.Context) {})
 	if err := s.db.Create(t.Context(), &auth, nil).Error; err != nil {
 		t.Fatal(err)
@@ -583,11 +599,15 @@ func TestOauthCodeExchangeProtocolFailurePreservesGrant(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			s.echo.ServeHTTP(w, r)
-			if w.Code != 400 || countAuthRequests(t, s) != 1 {
+			wantCode := 400
+			if strings.Contains(name, "proof") {
+				wantCode = 401
+			}
+			if w.Code != wantCode || countAuthRequests(t, s) != 1 {
 				t.Fatalf("protocol failure consumed grant: %d %s", w.Code, w.Body.String())
 			}
-			if strings.HasPrefix(name, "missing proof") && decodeOauthError(t, w) != "invalid_dpop_proof" {
-				t.Fatalf("missing proof: %s, want invalid_dpop_proof", w.Body.String())
+			if wantCode == 401 && decodeOauthError(t, w) != "invalid_dpop_proof" {
+				t.Fatalf("%s: %s, want invalid_dpop_proof", name, w.Body.String())
 			}
 			w = httptest.NewRecorder()
 			s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, form))
@@ -621,15 +641,15 @@ func TestOauthCodeExchangeReplayKeepsCode(t *testing.T) {
 				t.Fatalf("first exchange: %d %s", w.Code, w.Body.String())
 			}
 			replay := authorizationCodeRequest(t, s, exchange("second-code", assertion))
-			wantError := "invalid_grant"
+			wantCode, wantError := 400, "invalid_grant"
 			if replayed == "dpop proof" {
 				replay.Header.Set("DPoP", usedProof)
-				wantError = "invalid_dpop_proof"
+				wantCode, wantError = 401, "invalid_dpop_proof"
 			}
 			w = httptest.NewRecorder()
 			s.echo.ServeHTTP(w, replay)
-			if w.Code != 400 || decodeOauthError(t, w) != wantError {
-				t.Fatalf("replayed %s: %d %s, want 400 %s", replayed, w.Code, w.Body.String(), wantError)
+			if w.Code != wantCode || decodeOauthError(t, w) != wantError {
+				t.Fatalf("replayed %s: %d %s, want %d %s", replayed, w.Code, w.Body.String(), wantCode, wantError)
 			}
 			if countAuthRequests(t, s) != 1 || countOauthTokens(t, s) != 1 {
 				t.Fatalf("replayed %s burned the code: %d codes left, %d sessions", replayed, countAuthRequests(t, s), countOauthTokens(t, s))
@@ -695,10 +715,10 @@ func TestOauthCodeExchangeFullReplayPoolKeepsCode(t *testing.T) {
 // recorded no proof.
 func TestOauthCodeExchangeFailureConsumesCode(t *testing.T) {
 	for _, tc := range []struct{ failure, description string }{
-		{"wrong client", "issued to a different client"},
-		{"wrong verifier", "invalid code_verifier"},
-		{"wrong redirect_uri", `"redirect_uri" mismatch`},
-		{"wrong dpop key", "DPoP proof does not match authorization code"},
+		{"wrong client", "Token was not issued to this client"},
+		{"wrong verifier", "Invalid code_verifier"},
+		{"wrong redirect_uri", "The redirect_uri parameter must match the one used in the authorization request"},
+		{"wrong dpop key", "DPoP proof does not match the expected JKT"},
 	} {
 		failure := tc.failure
 		t.Run(failure, func(t *testing.T) {
@@ -720,8 +740,8 @@ func TestOauthCodeExchangeFailureConsumesCode(t *testing.T) {
 			w := tokenRequest(t, s, bad, dpopHeader)
 			assertInvalidGrant(t, w)
 			var body map[string]string
-			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || !strings.Contains(body["error_description"], tc.description) {
-				t.Fatalf("%s: error_description %q, want it to contain %q", failure, body["error_description"], tc.description)
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body["error_description"] != tc.description {
+				t.Fatalf("%s: error_description %q, want %q", failure, body["error_description"], tc.description)
 			}
 			if n := countAuthRequests(t, s); n != 0 {
 				t.Fatalf("%s left the code unconsumed (%d left)", failure, n)
@@ -1148,6 +1168,10 @@ func TestOauthClientAuthBinding(t *testing.T) {
 				}
 				if !wantSuccess {
 					assertInvalidGrant(t, w)
+					if change == "refresh disabled" {
+						// Refused before the refresh token is looked up.
+						unrelatedSessions++
+					}
 					if countAuthRequests(t, s) != 0 || countOauthTokens(t, s) != unrelatedSessions {
 						t.Fatal("rejected binding must consume the code or revoke the session")
 					}
