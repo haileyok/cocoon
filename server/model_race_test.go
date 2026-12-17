@@ -36,6 +36,7 @@ type raceAck struct {
 	DID, Head, Rev string
 	Floor          string            // the newest rev acknowledged before it was sent
 	Wrote          map[string]string // path to CID, "" if deleted
+	Dedupes        bool              // older likes may be gone as well
 }
 
 // raceRead is what one read saw.
@@ -160,7 +161,7 @@ func (r *racer) writer(rnd *mrand.Rand, a *raceAccount, n int) {
 				ws[i].rkey = uri[strings.LastIndex(uri, "/")+1:]
 			}
 		}
-		ack := raceAck{DID: a.did, Head: commit["cid"].(string), Rev: commit["rev"].(string), Floor: floor, Wrote: map[string]string{}}
+		ack := raceAck{DID: a.did, Head: commit["cid"].(string), Rev: commit["rev"].(string), Floor: floor, Wrote: map[string]string{}, Dedupes: op.dedupes(ws)}
 		for _, w := range ws {
 			ack.Wrote[w.path()] = ""
 			if w.rec != nil {
@@ -181,8 +182,8 @@ const counterPath = "app.model.counter/self"
 
 // count increments a counter record by compare-and-swap, as clients do, and
 // returns how often it succeeded.
-func (r *racer) count(a *raceAccount, n int) (won int) {
-	for range n {
+func (r *racer) count(a *raceAccount, who, n int) (won int) {
+	for i := range n {
 		got := r.call(context.Background(), a, request{method: "GET", nsid: "com.atproto.repo.getRecord", query: map[string][]string{
 			"repo": {a.did}, "collection": {"app.model.counter"}, "rkey": {"self"},
 		}})
@@ -193,7 +194,8 @@ func (r *racer) count(a *raceAccount, n int) (won int) {
 		}
 		got = r.call(context.Background(), a, request{method: "POST", nsid: "com.atproto.repo.putRecord", body: map[string]any{
 			"repo": a.did, "collection": "app.model.counter", "rkey": "self", "swapRecord": swap,
-			"record": map[string]any{"$type": "app.model.counter", "n": value + 1},
+			// by, because a put that changes nothing succeeds whatever it swaps.
+			"record": map[string]any{"$type": "app.model.counter", "n": value + 1, "by": fmt.Sprintf("%d %d", who, i)},
 		}})
 		if got.code == 200 {
 			won++
@@ -423,7 +425,10 @@ func race(t *testing.T, mdb *modelDB, seed uint64) (failure string) {
 	defer srv.Close()
 	url := "ws://" + ln.Addr().String() + "/xrpc/com.atproto.sync.subscribeRepos"
 
-	return w.try(func() { r.run(url) })
+	if failure = w.try(func() { r.run(url) }); failure != "" {
+		failure += "\nthe server's last errors:\n" + w.log.errors(8)
+	}
+	return failure
 }
 
 func (r *racer) run(url string) {
@@ -438,7 +443,7 @@ func (r *racer) run(url string) {
 	}
 	for i := range 3 {
 		r.goRun(&writers, fmt.Sprintf("writer %d", i), func(rnd *mrand.Rand) { r.writer(rnd, busy, r.n) })
-		r.goRun(&writers, fmt.Sprintf("counter %d", i), func(*mrand.Rand) { won.Add(int64(r.count(busy, r.n/3))) })
+		r.goRun(&writers, fmt.Sprintf("counter %d", i), func(*mrand.Rand) { won.Add(int64(r.count(busy, i, r.n/3))) })
 	}
 	r.goRun(&writers, "second account", func(rnd *mrand.Rand) { r.writer(rnd, busy2, r.n) })
 	r.goRun(&writers, "toggled account", func(rnd *mrand.Rand) { r.writer(rnd, toggled, r.n) })
@@ -629,7 +634,8 @@ func explainAcks(w *world, acks []raceAck, history []raceCommit) {
 			}
 		}
 		for _, op := range c.ops {
-			if _, ok := ack.Wrote[op.Path]; !ok {
+			older := ack.Dedupes && op.Action == "delete" && strings.HasPrefix(op.Path, likeColl+"/")
+			if _, ok := ack.Wrote[op.Path]; !ok && !older {
 				w.failf("rev %s also changed %s", c.rev, op.Path)
 			}
 		}

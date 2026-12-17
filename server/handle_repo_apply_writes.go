@@ -2,13 +2,15 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"github.com/Azure/go-autorest/autorest/to"
+	"slices"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
 )
 
@@ -59,19 +61,17 @@ func parseRepoSwap(raw json.RawMessage, nullable bool) (*repoSwap, error) {
 }
 
 type ComAtprotoRepoApplyWritesInput struct {
-	Repo       string                          `json:"repo" validate:"required,atproto-did"`
+	Repo       string                          `json:"repo"`
 	Validate   *bool                           `json:"validate,omitempty"`
-	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes" validate:"dive"`
+	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes"`
 	SwapCommit json.RawMessage                 `json:"swapCommit,omitempty"`
 }
 
 type ComAtprotoRepoApplyWritesItem struct {
-	Type string `json:"$type"`
-	// Checked by RepoMan.applyWrites: an NSID for creates and updates, any
-	// valid MST key for deletes (older cocoon stored other collections).
-	Collection string          `json:"collection" validate:"required"`
+	Type       string          `json:"$type"`
+	Collection string          `json:"collection"`
 	Rkey       *string         `json:"rkey,omitempty"`
-	Value      *MarshalableMap `json:"value,omitempty"`
+	Value      json.RawMessage `json:"value,omitempty"`
 }
 
 type ComAtprotoRepoApplyWritesOutput struct {
@@ -84,21 +84,57 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 	logger := s.logger.With("name", "handleRepoApplyWrites")
 
 	var req ComAtprotoRepoApplyWritesInput
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := e.Validate(req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
+	if err := bindRecordWrite(e, "com.atproto.repo.applyWrites", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
 	repo := e.Get("repo").(*models.RepoActor)
 
-	if repo.Repo.Did != req.Repo {
-		logger.Warn("mismatched repo/auth")
-		return helpers.InputError(e, nil)
+	// The order of the checks is the reference's.
+	records := make([]*lexdata.Object, len(req.Writes))
+	for i, w := range req.Writes {
+		if OpType(w.Type) == OpTypeDelete {
+			continue
+		}
+		var err error
+		if records[i], err = parseRecordInput(w.Value, fmt.Sprintf("writes[%d].value", i)); err != nil {
+			return recordWriteError(e, logger, err)
+		}
+	}
+
+	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
+		return recordWriteError(e, logger, err)
+	}
+
+	if len(req.Writes) > maxWrites {
+		return recordWriteError(e, logger, errTooManyWrites)
+	}
+
+	// An empty batch still makes a commit, but no write asks for a scope. The
+	// reference lets any client do that; here it takes some repo permission.
+	if len(req.Writes) == 0 && !s.hasAnyRepoScope(e) {
+		return helpers.InsufficientScopeError(e, "repo:*")
+	}
+	for _, w := range req.Writes {
+		if action := actionForOpType(OpType(w.Type)); !s.hasRepoScope(e, w.Collection, action) {
+			return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", w.Collection, action))
+		}
+	}
+
+	ops := make([]Op, len(req.Writes))
+	for i, w := range req.Writes {
+		ops[i] = Op{Type: OpType(w.Type), Collection: w.Collection, Rkey: w.Rkey}
+		if ops[i].Type == OpTypeDelete {
+			continue
+		}
+		prepared, err := s.repoman.prepareRecord(recordInput{
+			collection: w.Collection, rkey: w.Rkey, raw: w.Value, record: records[i],
+			validate: req.Validate, path: fmt.Sprintf(".writes[%d].record", i),
+		})
+		if err != nil {
+			return recordWriteError(e, logger, err)
+		}
+		ops[i].Rkey, ops[i].prepared = &prepared.rkey, prepared
 	}
 
 	swapCommit, err := parseRepoSwap(req.SwapCommit, false)
@@ -106,81 +142,33 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	ops := make([]Op, 0, len(req.Writes))
-	for _, item := range req.Writes {
-		ops = append(ops, Op{
-			Type:       OpType(item.Type),
-			Collection: item.Collection,
-			Rkey:       item.Rkey,
-			Record:     item.Value,
-		})
-	}
-
-	// Refuse a malformed batch (empty, too large, unknown action, bad
-	// $type) before the scope check, so even a client with no repo scope
-	// gets a 400 and never a commit.
-	if err := checkWriteKeys(ops); err != nil {
-		return writeInputError(e, err)
-	}
-
-	for _, op := range ops {
-		action := actionForOpType(op.Type)
-		allowed := s.hasRepoScope(e, op.Collection, action)
-		if op.Type == OpTypeCreate || op.Type == OpTypeUpdate {
-			allowed = s.hasRepoScope(e, op.Collection, "create") || s.hasRepoScope(e, op.Collection, "update")
-		}
-		if !allowed {
-			return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", op.Collection, action))
-		}
-	}
-
-	results, err := s.repoman.applyWrites(ctx, repo.Repo, ops, swapCommit, s.repoWriteAuthorization(e))
+	results, commit, err := s.repoman.applyWritesMode(ctx, repo.Repo, ops, swapCommit, s.repoWriteAuthorization(e), false)
 	if err != nil {
-		var blobErr blobRefError
-		if errors.As(err, &blobErr) {
-			return e.JSON(400, map[string]string{"error": blobErr.name, "message": blobErr.msg})
-		}
-		var scopeErr repoScopeError
-		if errors.As(err, &scopeErr) {
-			return helpers.InsufficientScopeError(e, scopeErr.Error())
-		}
-		var downErr errAccountTakenDown
-		if errors.As(err, &downErr) {
-			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
-		}
-		if errors.Is(err, errRepoGone) {
-			return repoGoneError(e)
-		}
-		if errors.Is(err, errInvalidCollection) {
-			return writeInputError(e, err)
-		}
-		if errors.Is(err, errInvalidWrite) {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": err.Error()})
-		}
-		if errors.Is(err, errInvalidSwap) {
-			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
-		}
-		logger.Error("error applying writes", "error", err)
-		return helpers.ServerError(e, nil)
+		return recordWriteError(e, logger, err)
 	}
-
-	commit := *results[0].Commit
 
 	for i := range results {
 		results[i].Commit = nil
 	}
 
 	return e.JSON(200, ComAtprotoRepoApplyWritesOutput{
-		Commit:  commit,
+		Commit:  *commit,
 		Results: results,
 	})
 }
 
-// writeInputError answers a refused write with 400 InvalidRequest and the
-// error's client message, if it has one.
-func writeInputError(e echo.Context, err error) error {
-	if msg := writeErrorMessage(err); msg != nil {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": *msg})
+// hasAnyRepoScope reports whether the caller may make some write to some
+// collection.
+func (s *Server) hasAnyRepoScope(e echo.Context) bool {
+	if s.hasRepoScope(e, "*", "create") {
+		return true
 	}
-	return helpers.InputError(e, nil)
+	if e.Get("credentialKind") != credentialOAuth {
+		return false
+	}
+	granted, _ := e.Get("scopes").([]string)
+	return slices.ContainsFunc(granted, func(tok string) bool {
+		sc, err := scopes.Parse(tok)
+		return err == nil && sc.Resource == scopes.ResourceRepo
+	})
 }

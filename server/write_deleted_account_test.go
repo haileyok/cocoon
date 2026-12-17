@@ -21,7 +21,7 @@ func TestWriteAfterAccountDeletion(t *testing.T) {
 	if err := s.db.Client().Exec("DELETE FROM repos WHERE did = ?", acct.Did).Error; err != nil {
 		t.Fatal(err)
 	}
-	record := `"collection":"app.bsky.feed.post","rkey":"k","record":{"$type":"app.bsky.feed.post","text":"hi"}`
+	record := `"collection":"app.bsky.feed.post","rkey":"k","validate":false,"record":{"$type":"app.bsky.feed.post","text":"hi"}`
 	for _, tc := range []struct {
 		name, body string
 		handler    echo.HandlerFunc

@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -134,16 +133,41 @@ type Op struct {
 	Type       OpType    `json:"$type"`
 	Collection string    `json:"collection"`
 	Rkey       *string   `json:"rkey,omitempty"`
-	Validate   *bool     `json:"validate,omitempty"`
 	SwapRecord *repoSwap `json:"-"` // nil: unchecked
 	// Upsert makes a create or update write the key whether or not it
 	// holds a record (putRecord). Without it a create of a key that holds
 	// a record, or an update of one that holds none, is refused.
 	Upsert bool            `json:"-"`
 	Record *MarshalableMap `json:"record,omitempty"`
+	// prepared is a client's record, already checked and encoded. Writes
+	// made inside the server leave it nil and set Record.
+	prepared *preparedRecord
+	// onePerSubject makes a create, alone in its batch, also delete the
+	// account's other records in the collection with the same subject.
+	onePerSubject bool
+	// implied marks a delete added for onePerSubject. It needs no permission
+	// of its own, as on the reference PDS: the new record replaces it.
+	implied bool
+}
+
+// changesNothing reports whether the op leaves a record, nil if there is
+// none, as it is.
+func (op *Op) changesNothing(existing *cbor.CID) bool {
+	if op.Type == OpTypeDelete {
+		return existing == nil
+	}
+	return existing != nil && op.prepared != nil && op.prepared.cid == *existing
 }
 
 var errInvalidSwap = errors.New("InvalidSwap")
+
+// swapError is a failed swapCommit or swapRecord, worded as the reference
+// PDS words it. It names the current CID, so a client can retry without
+// reading it again. It matches errInvalidSwap.
+type swapError string
+
+func (e swapError) Error() string { return string(e) }
+func (e swapError) Unwrap() error { return errInvalidSwap }
 
 // errInvalidWrite marks a create of a key that holds a record, or an
 // update of a key that holds none. The reference PDS refuses both (its MST
@@ -218,18 +242,6 @@ func commitRepo(bs mst.BlockStore, r *openedRepo, signingKey []byte) (cbor.CID, 
 	return commitCid, rev, nil
 }
 
-func putRecordBlock(bs mst.BlockStore, rec *MarshalableMap) (cbor.CID, error) {
-	b, err := lexdata.EncodeCBOR(*rec)
-	if err != nil {
-		return cbor.CID{}, err
-	}
-	c := cbor.ComputeCID(cbor.CodecDagCBOR, b)
-	if err := bs.PutBlock(c, b); err != nil {
-		return cbor.CID{}, err
-	}
-	return c, nil
-}
-
 // errInvalidCollection marks a write whose collection, key or value is refused.
 var errInvalidCollection = errors.New("invalid collection")
 
@@ -243,6 +255,14 @@ type invalidWriteError string
 
 func (e invalidWriteError) Error() string { return string(e) }
 func (e invalidWriteError) Unwrap() error { return errInvalidCollection }
+
+// maxCommitBytes is the lexicon's limit on a #commit's blocks. Relays drop a
+// larger one, so its changes would never reach the network.
+const maxCommitBytes = 2_000_000
+
+var errCommitTooBig = invalidWriteError("Too many writes. Max event size: 2MB")
+
+var errTooManyWrites = invalidWriteError(fmt.Sprintf("Too many writes. Max: %d", maxWrites))
 
 // writeErrorMessage is the client message for a refused write, if any.
 func writeErrorMessage(err error) *string {
@@ -259,13 +279,10 @@ func writeErrorMessage(err error) *string {
 // like "foo" or "a_b", and their records must stay deletable.
 //
 // It also sets a missing record $type to the collection and refuses one
-// naming another collection, as the reference's prepareWrite does.
+// naming another collection, as prepareRecord does for a client's record.
 func checkWriteKeys(writes []Op) error {
-	if len(writes) == 0 {
-		return invalidWriteError("No writes")
-	}
 	if len(writes) > maxWrites {
-		return invalidWriteError(fmt.Sprintf("Too many writes. Max: %d", maxWrites))
+		return errTooManyWrites
 	}
 	for _, op := range writes {
 		switch op.Type {
@@ -290,14 +307,16 @@ func checkWriteKeys(writes []Op) error {
 		if op.Rkey == nil && op.Type != OpTypeCreate {
 			return fmt.Errorf("%w: %s requires a record key", errInvalidCollection, op.Type)
 		}
-		if op.Record == nil {
-			return fmt.Errorf("%w: %q has no record value", errInvalidCollection, op.Collection)
-		}
-		switch t, ok := (*op.Record)["$type"]; {
-		case !ok:
-			(*op.Record)["$type"] = op.Collection
-		case t != op.Collection:
-			return invalidWriteError(fmt.Sprintf("Invalid $type: expected %s, got %v", op.Collection, t))
+		if op.prepared == nil {
+			if op.Record == nil {
+				return fmt.Errorf("%w: %q has no record value", errInvalidCollection, op.Collection)
+			}
+			switch t, ok := (*op.Record)["$type"]; {
+			case !ok:
+				(*op.Record)["$type"] = op.Collection
+			case t != op.Collection:
+				return invalidWriteError(fmt.Sprintf("Invalid $type: expected %s, got %v", op.Collection, t))
+			}
 		}
 		if op.Rkey != nil && !mst.IsValidMstKey(op.Collection+"/"+*op.Rkey) {
 			return fmt.Errorf("%w: %q is not a valid record key", errInvalidCollection, op.Collection+"/"+*op.Rkey)
@@ -358,55 +377,72 @@ func blobLink(k cidutil.Key) (lextypes.LexCIDLink, bool) {
 }
 
 func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
-	return rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, false)
+	results, _, err := rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, false)
+	return results, err
 }
 
 // applyWritesSkipNoop is applyWrites for putRecord and deleteRecord: when
 // the writes change nothing (a record put with its current content, a
 // delete of an absent record), it commits nothing, emits no event and
 // returns results without a commit, as the reference PDS does for those
-// endpoints. applyWrites itself, like the reference's, always commits.
+// endpoints. Like the reference it then ignores the swaps, so a retry of a
+// write that went through succeeds. applyWrites itself, like the
+// reference's, always commits.
 func (rm *RepoMan) applyWritesSkipNoop(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
-	return rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, true)
+	results, _, err := rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, true)
+	return results, err
 }
 
-func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error, skipNoop bool) ([]ApplyWriteResult, error) {
+// applyWritesMode returns the result of each write and the commit, nil if
+// skipNoop found that there was nothing to commit.
+func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error, skipNoop bool) ([]ApplyWriteResult, *RepoCommit, error) {
 	unlock := rm.s.lockRepoWrite(urepo.Did)
 	defer unlock()
 	// A taken-down account cannot write, and writes within this process are
 	// serialized by the write lock.
 	current, err := rm.s.getRepoActorByDid(ctx, urepo.Did)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, errRepoGone
+		return nil, nil, errRepoGone
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if current.Repo.TakenDown() {
-		return nil, errAccountTakenDown{}
+		return nil, nil, errAccountTakenDown{}
 	}
 	urepo = current.Repo
 	rootcid, err := cbor.ParseCIDBytes(urepo.Root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	var swapErr error
 	if swapCommit != nil && !swapCommit.matches(swapKey(rootcid)) {
-		return nil, errInvalidSwap
+		swapErr = swapError("Commit was at " + rootcid.String())
+		if !skipNoop {
+			return nil, nil, swapErr
+		}
 	}
 	if err := checkWriteKeys(writes); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if len(writes) == 1 && writes[0].onePerSubject {
+		dups, err := sameSubject(ctx, rm.db, urepo.Did, writes[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		writes = append(dups, writes...)
 	}
 
-	// The swap above matched the stored head. Stage any repair in memory:
+	// The swap above is against the stored head. Stage any repair in memory:
 	// a rejected write or a no-op must not change that head.
 	var repair *repoRepair
 	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *openedRepo) (cbor.CID, error) { return rootcid, nil }); err != nil {
 		if !needsRepair(err) {
-			return nil, err
+			return nil, nil, err
 		}
 		repair, err = rm.s.prepareRepoRepair(ctx, urepo, repairOpts{})
 		if err != nil {
-			return nil, fmt.Errorf("repairing repository: %w", err)
+			return nil, nil, fmt.Errorf("repairing repository: %w", err)
 		}
 		rootcid = repair.head
 		urepo.Rev = repair.rev
@@ -424,7 +460,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	// does. Legacy database revisions can be malformed or stale.
 	previous, err := readRepoCommit(dbs, rootcid)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	prevDataLink := lexLink(previous.Data)
 	var since gt.Option[string]
@@ -432,7 +468,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		since = gt.Some(previous.Rev)
 	}
 
-	var results []ApplyWriteResult
+	results := make([]ApplyWriteResult, 0, len(writes))
 	var ops []*repocore.Op
 	var entries []models.Record
 	var newroot cbor.CID
@@ -469,22 +505,28 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 				}
 			}
 			action := actionForOpType(op.Type)
-			if authorize != nil {
+			if authorize != nil && !op.implied {
 				if err := authorize(op.Collection, action); err != nil {
 					return cbor.CID{}, err
 				}
 			}
-			if op.SwapRecord != nil {
+			if swapErr != nil || op.SwapRecord != nil {
 				existing, err := treeGet(r.tree, path)
 				if err != nil {
 					return cbor.CID{}, err
 				}
-				var current *cidutil.Key
-				if existing != nil {
-					current = swapKey(*existing)
-				}
-				if !op.SwapRecord.matches(current) {
-					return cbor.CID{}, errInvalidSwap
+				if !skipNoop || !op.changesNothing(existing) {
+					if swapErr != nil {
+						return cbor.CID{}, swapErr
+					}
+					var current *cidutil.Key
+					at := "null"
+					if existing != nil {
+						current, at = swapKey(*existing), existing.String()
+					}
+					if !op.SwapRecord.matches(current) {
+						return cbor.CID{}, swapError("Record was at " + at)
+					}
 				}
 			}
 			switch {
@@ -504,48 +546,37 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
 
 			switch op.Type {
-			case OpTypeCreate:
-				// HACK: this fixes some type conversions, mainly around integers
-				b, err := json.Marshal(*op.Record)
-				if err != nil {
-					return cbor.CID{}, err
+			case OpTypeCreate, OpTypeUpdate:
+				rec := op.prepared
+				if rec == nil {
+					if rec, err = prepareRecordMap(*op.Record); err != nil {
+						return cbor.CID{}, err
+					}
 				}
-				out, err := lexdata.ParseJSON(b)
-				if err != nil {
-					return cbor.CID{}, err
-				}
-				mm := MarshalableMap(out)
-
-				nc, err := putRecordBlock(bs, &mm)
-				if err != nil {
+				if err := bs.PutBlock(rec.cid, rec.cbor); err != nil {
 					return cbor.CID{}, err
 				}
 
-				atpOp, err := repocore.ApplyOp(r.tree, path, &nc)
+				atpOp, err := repocore.ApplyOp(r.tree, path, &rec.cid)
 				if err != nil {
 					return cbor.CID{}, err
 				}
 				ops = append(ops, atpOp)
-
-				d, err := lexdata.EncodeCBOR(mm)
-				if err != nil {
-					return cbor.CID{}, err
-				}
 
 				entries = append(entries, models.Record{
 					Did:       urepo.Did,
 					CreatedAt: rm.clock.Next().String(),
 					Nsid:      op.Collection,
 					Rkey:      *op.Rkey,
-					Cid:       nc.String(),
-					Value:     d,
+					Cid:       rec.cid.String(),
+					Value:     rec.cbor,
 				})
 
 				results = append(results, ApplyWriteResult{
-					Type:             to.StringPtr(OpTypeCreate.String()),
+					Type:             to.StringPtr(op.Type.String()),
 					Uri:              to.StringPtr("at://" + urepo.Did + "/" + op.Collection + "/" + *op.Rkey),
-					Cid:              to.StringPtr(nc.String()),
-					ValidationStatus: to.StringPtr("valid"), // TODO: obviously this might not be true atm lol
+					Cid:              to.StringPtr(rec.cid.String()),
+					ValidationStatus: rec.status,
 				})
 			case OpTypeDelete:
 				// try to find the old record in the database
@@ -572,49 +603,6 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 
 				results = append(results, ApplyWriteResult{
 					Type: to.StringPtr(OpTypeDelete.String()),
-				})
-			case OpTypeUpdate:
-				// HACK: same hack as above for type fixes
-				b, err := json.Marshal(*op.Record)
-				if err != nil {
-					return cbor.CID{}, err
-				}
-				out, err := lexdata.ParseJSON(b)
-				if err != nil {
-					return cbor.CID{}, err
-				}
-				mm := MarshalableMap(out)
-
-				nc, err := putRecordBlock(bs, &mm)
-				if err != nil {
-					return cbor.CID{}, err
-				}
-
-				atpOp, err := repocore.ApplyOp(r.tree, path, &nc)
-				if err != nil {
-					return cbor.CID{}, err
-				}
-				ops = append(ops, atpOp)
-
-				d, err := lexdata.EncodeCBOR(mm)
-				if err != nil {
-					return cbor.CID{}, err
-				}
-
-				entries = append(entries, models.Record{
-					Did:       urepo.Did,
-					CreatedAt: rm.clock.Next().String(),
-					Nsid:      op.Collection,
-					Rkey:      *op.Rkey,
-					Cid:       nc.String(),
-					Value:     d,
-				})
-
-				results = append(results, ApplyWriteResult{
-					Type:             to.StringPtr(OpTypeUpdate.String()),
-					Uri:              to.StringPtr("at://" + urepo.Did + "/" + op.Collection + "/" + *op.Rkey),
-					Cid:              to.StringPtr(nc.String()),
-					ValidationStatus: to.StringPtr("valid"), // TODO: obviously this might not be true atm lol
 				})
 			default:
 				// checkWriteKeys refuses these; never skip an op silently.
@@ -671,19 +659,34 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		err = rm.withRepo(ctx, urepo.Did, rootcid, apply)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if noop {
 		for i := range results {
 			results[i].Type = to.StringPtr(*results[i].Type + "Result")
 		}
-		return results, nil
+		return results, nil, nil
 	}
 
 	// create a buffer for dumping our new cbor into
 	buf, err := repocore.CommitCAR(bs, newroot, newData, ops, removedCids)
+	if err == nil && len(buf) > maxCommitBytes {
+		// The records deletes removed are extra, and the reference never
+		// sends them: without them it may fit. An op without a Prev is
+		// still given its proof.
+		lean := slices.Clone(ops)
+		for i, op := range lean {
+			if op.IsDelete() {
+				lean[i] = &repocore.Op{Path: op.Path}
+			}
+		}
+		buf, err = repocore.CommitCAR(bs, newroot, newData, lean, removedCids)
+		if err == nil && len(buf) > maxCommitBytes {
+			err = errCommitTooBig
+		}
+	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// create the repo ops for the firehose from the tracked operations
@@ -774,7 +777,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		err = rm.s.evtpersister.persistWith(ctx, write, event)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if repair != nil {
 		rm.s.logRepair(repair)
@@ -788,15 +791,13 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		}
 	}
 
+	commit := &RepoCommit{Cid: newroot.String(), Rev: rev}
 	for i := range results {
 		results[i].Type = to.StringPtr(*results[i].Type + "Result")
-		results[i].Commit = &RepoCommit{
-			Cid: newroot.String(),
-			Rev: rev,
-		}
+		results[i].Commit = commit
 	}
 
-	return results, nil
+	return results, commit, nil
 }
 
 // Each record contributes at most one reference to a given blob.

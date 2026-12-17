@@ -4,7 +4,10 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -162,7 +165,9 @@ func (a *mAccount) refCount(c repomodel.CID) int {
 
 // The pools operands come from. They are small, so sequences overwrite,
 // delete and re-create the same keys and share record and blob contents.
-var modelColls = []string{"app.bsky.feed.post", "app.bsky.feed.like", "com.example.thing"}
+var modelColls = []string{"app.bsky.feed.post", likeColl, "com.example.thing"}
+
+const likeColl = "app.bsky.feed.like"
 
 // modelKeys are record keys chosen so their paths cover MST layers 0 to 5:
 // random short keys would nearly always build a tree two layers high.
@@ -172,6 +177,9 @@ var modelKeys = sync.OnceValue(func() map[string][]string {
 		want := map[int]int{0: 8, 1: 5, 2: 3, 3: 2, 4: 1, 5: 1}
 		for i := 0; len(want) > 0; i++ {
 			key := "k" + strconv.FormatInt(int64(i), 36)
+			if coll == likeColl { // its lexicon wants a TID
+				key = repomodel.TID(1_700_000_000_000_000+uint64(i)*1_000_003, uint64(i))
+			}
 			layer := repomodel.KeyHeight(coll + "/" + key)
 			if want[layer] == 0 {
 				continue
@@ -180,6 +188,9 @@ var modelKeys = sync.OnceValue(func() map[string][]string {
 			if want[layer]--; want[layer] == 0 {
 				delete(want, layer)
 			}
+		}
+		if coll == likeColl {
+			continue
 		}
 		// Keys whose order depends on the collation in use.
 		out[coll] = append(out[coll], "self", "Self", "a-b", "a_b", "a.b", "aB", "~x")
@@ -323,9 +334,17 @@ func genWrite(r *mrand.Rand, action string) mWrite {
 	return w
 }
 
-// modelValue is record contents number n for coll, naming blobs.
+// modelValue is record contents number n for coll, naming blobs. Likes are
+// valid, the others need not be. Likes n and n+3 have the same subject.
 func modelValue(coll string, n int, blobs []any) map[string]any {
 	v := map[string]any{"$type": coll, "text": fmt.Sprintf("value %d é🥥", n)}
+	if coll == likeColl {
+		v["subject"] = map[string]any{
+			"uri": fmt.Sprintf("at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/3jzfcijpj2z2%c", 'a'+n%3),
+			"cid": repomodel.SumCID([]byte("a post")).String(),
+		}
+		v["createdAt"] = fmt.Sprintf("2026-01-%02dT00:00:00.000Z", n+1)
+	}
 	switch n {
 	case 1:
 		v["n"] = int64(-9007199254740991)
@@ -342,6 +361,24 @@ func modelValue(coll string, n int, blobs []any) map[string]any {
 		v["embed"] = map[string]any{"images": blobs}
 	}
 	return v
+}
+
+// subject is what a like points at, "" for any other record.
+func (r *mRecord) subject() string {
+	if s, ok := r.value["subject"].(map[string]any); ok && r.value["$type"] == likeColl {
+		return s["uri"].(string)
+	}
+	return ""
+}
+
+// backlink is the records.backlink column of r in account did.
+func (r *mRecord) backlink(did string) sql.NullInt64 {
+	out := sql.NullInt64{Valid: r.value["$type"] == likeColl}
+	if s := r.subject(); s != "" {
+		sum := sha256.Sum256([]byte(did + "\x00" + likeColl + "\x00" + s))
+		out.Int64 = int64(binary.BigEndian.Uint64(sum[:8]))
+	}
+	return out
 }
 
 func newMRecord(value map[string]any) *mRecord {
@@ -519,26 +556,58 @@ type writeOutcome struct {
 	events []mEvent
 }
 
-// evalWrites applies ws to a's model, sequentially and all or nothing.
-func (a *mAccount) evalWrites(ws []resolvedWrite, swapCommit int, single bool) writeOutcome {
+// validates reports whether op asks the server to check its records against
+// their lexicons. Posts here would not pass.
+func (op mOp) validates(ws []resolvedWrite) bool {
+	return op.A%4 > 0 && !slices.ContainsFunc(ws, func(w resolvedWrite) bool { return w.coll == modelColls[0] })
+}
+
+// dedupes reports whether op is a create that deletes the older likes of the
+// same subject: only createRecord does that, and only if it validates.
+func (op mOp) dedupes(ws []resolvedWrite) bool {
+	return op.Kind == "create" && op.validates(ws) && ws[0].coll == likeColl
+}
+
+// evalWrites applies op's writes ws to a's model, sequentially and all or
+// nothing.
+func (a *mAccount) evalWrites(op mOp, ws []resolvedWrite) writeOutcome {
 	var out writeOutcome
+	// putRecord and deleteRecord do nothing if nothing changes, whatever the
+	// request says to swap.
+	single := op.Kind == "put" || op.Kind == "delete"
+	if single && ws[0].BadKey == 0 {
+		cur := a.recs[ws[0].path()]
+		if rec := ws[0].rec; rec == nil && cur == nil || rec != nil && cur != nil && cur.cid == rec.cid {
+			out.noop = true
+			return out
+		}
+	}
 	fail := func(name string) {
 		if !slices.Contains(out.errs, name) {
 			out.errs = append(out.errs, name)
 		}
 	}
-	if swapCommit == 2 {
+	if op.Swap == 2 {
 		fail("InvalidSwap")
 	}
 	after := maps.Clone(a.recs)
 	keep := map[repomodel.CID]bool{}
 	touched := map[repomodel.CID]bool{}
-	changed := false
 	for _, w := range ws {
 		path := w.path()
 		if w.BadKey > 0 {
 			fail("InvalidRequest")
 			continue
+		}
+		if op.dedupes(ws) {
+			for p, r := range a.recs {
+				if r.subject() == w.rec.subject() {
+					for _, c := range r.blobs {
+						touched[c] = true
+					}
+					delete(after, p)
+				}
+			}
 		}
 		cur := after[path]
 		if w.swapSet {
@@ -567,27 +636,23 @@ func (a *mAccount) evalWrites(ws []resolvedWrite, swapCommit int, single bool) w
 			}
 		}
 		if w.Action == "delete" {
-			changed = changed || cur != nil
 			delete(after, path)
 			continue
 		}
-		changed = changed || cur == nil || cur.cid != w.rec.cid
 		committed := a.recs[path]
-		if !single || changed {
-			for _, ref := range blobRefsOf(w.rec) {
-				c := ref["ref"].(repomodel.CID)
-				if committed != nil && slices.Contains(committed.blobs, c) {
-					continue // carried over, never checked
-				}
-				b := a.blobs[c]
-				switch {
-				case b == nil:
-					fail("BlobNotFound")
-				case b.untethered && ref["mimeType"] != b.mime:
-					fail("InvalidMimeType")
-				case b.untethered && ref["size"] != int64(len(b.data)):
-					fail("InvalidSize")
-				}
+		for _, ref := range blobRefsOf(w.rec) {
+			c := ref["ref"].(repomodel.CID)
+			if committed != nil && slices.Contains(committed.blobs, c) {
+				continue // carried over, never checked
+			}
+			b := a.blobs[c]
+			switch {
+			case b == nil:
+				fail("BlobNotFound")
+			case b.untethered && ref["mimeType"] != b.mime:
+				fail("InvalidMimeType")
+			case b.untethered && ref["size"] != int64(len(b.data)):
+				fail("InvalidSize")
 			}
 		}
 		for _, c := range w.rec.blobs {
@@ -596,10 +661,6 @@ func (a *mAccount) evalWrites(ws []resolvedWrite, swapCommit int, single bool) w
 		after[path] = w.rec
 	}
 	if len(out.errs) > 0 {
-		return out
-	}
-	if single && !changed {
-		out.noop = true
 		return out
 	}
 	out.after = after

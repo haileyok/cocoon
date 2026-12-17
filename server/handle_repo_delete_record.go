@@ -2,19 +2,18 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"github.com/Azure/go-autorest/autorest/to"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
 type ComAtprotoRepoDeleteRecordInput struct {
-	Repo       string          `json:"repo" validate:"required,atproto-did"`
-	Collection string          `json:"collection" validate:"required,atproto-nsid"`
-	Rkey       string          `json:"rkey" validate:"required,atproto-rkey"`
+	Repo       string          `json:"repo"`
+	Collection string          `json:"collection"`
+	Rkey       string          `json:"rkey"`
 	SwapRecord json.RawMessage `json:"swapRecord,omitempty"`
 	SwapCommit json.RawMessage `json:"swapCommit,omitempty"`
 }
@@ -26,19 +25,12 @@ func (s *Server) handleDeleteRecord(e echo.Context) error {
 	repo := e.Get("repo").(*models.RepoActor)
 
 	var req ComAtprotoRepoDeleteRecordInput
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := xrpc.Bind(e, "com.atproto.repo.deleteRecord", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
-	if err := e.Validate(req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
-	}
-
-	if repo.Repo.Did != req.Repo {
-		logger.Warn("mismatched repo/auth")
-		return helpers.InputError(e, nil)
+	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
+		return recordWriteError(e, logger, err)
 	}
 
 	if !s.hasRepoScope(e, req.Collection, "delete") {
@@ -63,22 +55,7 @@ func (s *Server) handleDeleteRecord(e echo.Context) error {
 		},
 	}, swapCommit, s.repoWriteAuthorization(e))
 	if err != nil {
-		var scopeErr repoScopeError
-		if errors.As(err, &scopeErr) {
-			return helpers.InsufficientScopeError(e, scopeErr.Error())
-		}
-		var downErr errAccountTakenDown
-		if errors.As(err, &downErr) {
-			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
-		}
-		if errors.Is(err, errRepoGone) {
-			return repoGoneError(e)
-		}
-		if errors.Is(err, errInvalidSwap) {
-			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
-		}
-		logger.Error("error applying writes", "error", err)
-		return helpers.ServerError(e, nil)
+		return recordWriteError(e, logger, err)
 	}
 
 	results[0].Type = nil

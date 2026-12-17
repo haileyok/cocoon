@@ -110,8 +110,17 @@ func (i *AtprotoIdentity) GetPublicKey(id string) (atcrypto.PublicKey, error) {
 	return k.PublicKey()
 }
 
-// PublicKey parses a declared key by its type.
+// maxMultibaseKeyLen is well over the 90 characters of an uncompressed P-256 or
+// secp256k1 key, the longest there is.
+const maxMultibaseKeyLen = 128
+
+// PublicKey parses a declared key by its type. Decoding base58 takes time that
+// grows with the square of the length, and anyone can serve a did:web document
+// with a key of megabytes, so a key that cannot be valid is not decoded.
 func (k VerificationMethod) PublicKey() (atcrypto.PublicKey, error) {
+	if len(k.PublicKeyMultibase) > maxMultibaseKeyLen {
+		return nil, fmt.Errorf("identity key is too long: %d characters", len(k.PublicKeyMultibase))
+	}
 	switch k.Type {
 	case "Multikey":
 		return atcrypto.ParsePublicMultibase(k.PublicKeyMultibase)

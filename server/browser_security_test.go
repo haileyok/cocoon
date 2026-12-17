@@ -19,7 +19,6 @@ import (
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/provider"
 	atcrypto "github.com/jcalabro/atmos/crypto"
-	"github.com/labstack/echo/v4/middleware"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -264,16 +263,14 @@ func TestBrowserSecurityHeadersOnProductionRoutes(t *testing.T) {
 func TestBrowserSecurityDoesNotChangeProtocolCORS(t *testing.T) {
 	s, _ := recoveryServer(t)
 	s.echo.Use(browserSecurityHeaders)
-	s.echo.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins: []string{"*"}, AllowHeaders: []string{"*"}, AllowMethods: []string{"*"}, AllowCredentials: true,
-	}))
+	s.echo.Use(cors)
 	for _, path := range []string{"/oauth/token", "/oauth/par", "/oauth/revoke", "/oauth/jwks", "/xrpc/com.atproto.server.describeServer", "/accounts"} {
 		r := httptest.NewRequest("OPTIONS", path, nil)
 		r.Header.Set("Origin", "https://app.example")
 		r.Header.Set("Access-Control-Request-Method", "POST")
 		w := httptest.NewRecorder()
 		s.echo.ServeHTTP(w, r)
-		if w.Code != 204 || w.Header().Get("Access-Control-Allow-Origin") != "*" {
+		if w.Code >= 300 || w.Header().Get("Access-Control-Allow-Origin") != "*" {
 			t.Fatalf("%s CORS changed: %d %v", path, w.Code, w.Header())
 		}
 		for _, name := range []string{"Content-Security-Policy", "X-Frame-Options", "Referrer-Policy", "Cache-Control"} {

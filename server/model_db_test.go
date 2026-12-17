@@ -280,6 +280,9 @@ func migrateModelDB(g *gorm.DB) error {
 	if err := g.AutoMigrate(modelTables()...); err != nil {
 		return err
 	}
+	if err := migrateBacklinks(g, discardLogger()); err != nil {
+		return err
+	}
 	return migrateSpaceTables(g, discardLogger())
 }
 

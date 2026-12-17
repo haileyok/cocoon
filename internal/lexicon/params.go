@@ -3,9 +3,11 @@ package lexicon
 import (
 	"errors"
 	"fmt"
-	"github.com/haileyok/cocoon/internal/jsonscan"
+	"net/url"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/haileyok/cocoon/internal/jsonscan"
 )
 
 // Params holds a request's query parameters after they were checked against
@@ -261,6 +263,63 @@ func (p *Params) Strings(name string) []string {
 		return nil
 	}
 	return append([]string{v.s}, v.rest...)
+}
+
+// PlainQuery returns query with only what ParseParams sees in it, written so
+// that net/url reads the same: without pairs that have no name or no value, and
+// with a stray "%" or ";" escaped. (net/url takes an empty value for a value and
+// drops a pair it cannot decode.) A query that is plain already is returned as
+// it is.
+func PlainQuery(query string) string {
+	if isPlainQuery(query) {
+		return query
+	}
+	var b strings.Builder
+	for query != "" {
+		var pair string
+		pair, query, _ = strings.Cut(query, "&")
+		name, value, _ := strings.Cut(pair, "=")
+		if value == "" || name == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte('&')
+		}
+		b.WriteString(url.QueryEscape(unescapeQuery(name)))
+		b.WriteByte('=')
+		b.WriteString(url.QueryEscape(unescapeQuery(value)))
+	}
+	return b.String()
+}
+
+func isPlainQuery(query string) bool {
+	for query != "" {
+		var pair string
+		pair, query, _ = strings.Cut(query, "&")
+		name, value, _ := strings.Cut(pair, "=")
+		if value == "" || name == "" {
+			return false
+		}
+		escaped := false
+		for i := 0; i < len(pair); i++ {
+			switch c := pair[i]; {
+			case c == ';' || c >= utf8.RuneSelf:
+				return false
+			case c == '%':
+				if i+2 >= len(pair) || !isHex(pair[i+1]) || !isHex(pair[i+2]) {
+					return false
+				}
+				escaped = escaped || pair[i+1] >= '8'
+			}
+		}
+		// Escapes may spell something that is not UTF-8.
+		if escaped {
+			if n, err := url.QueryUnescape(pair); err != nil || !utf8.ValidString(n) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // unescapeQuery decodes a name or value as URLSearchParams does: a malformed

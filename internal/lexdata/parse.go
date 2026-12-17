@@ -26,15 +26,23 @@ const (
 	// storedFloats: finite float64 is kept (integral values in int64 range
 	// become int64); NaN and infinities are errors.
 	storedFloats
+	// jsonFloats is strictFloats for numbers read from JSON, and also refuses
+	// integers a float64 cannot hold exactly: they have already been rounded.
+	jsonFloats
 )
 
 const (
 	minInt64Float = -0x1p63
 	maxInt64Float = 0x1p63
+	// maxSafeInteger is JavaScript's Number.MAX_SAFE_INTEGER.
+	maxSafeInteger = 1<<53 - 1
 )
 
 func (p floatPolicy) number(f float64) (any, error) {
-	if p == strictFloats {
+	if p == jsonFloats && !(math.Abs(f) <= maxSafeInteger) {
+		return nil, fmt.Errorf("number is not a safe integer: %f", f)
+	}
+	if p != storedFloats {
 		if f != float64(int64(f)) {
 			return nil, fmt.Errorf("number is not a safe integer: %f", f)
 		}
@@ -56,7 +64,10 @@ func (p floatPolicy) integer(v any) (int64, error) {
 	case int64:
 		return n, nil
 	case float64:
-		if p == strictFloats {
+		if p == jsonFloats && !(math.Abs(n) <= maxSafeInteger) {
+			return 0, fmt.Errorf("number is not a safe integer: %f", n)
+		}
+		if p != storedFloats {
 			if n != float64(int64(n)) {
 				return 0, fmt.Errorf("number is not a safe integer: %f", n)
 			}
@@ -138,7 +149,12 @@ func (p floatPolicy) object(obj map[string]any) (any, error) {
 	if len(obj) == 2 {
 		if _, ok := obj["mimeType"]; ok {
 			if _, ok := obj["cid"]; ok {
-				return parseLegacyBlob(obj)
+				b, err := parseLegacyBlob(obj)
+				if err == nil || p != storedFloats || cidutil.IsUnsupported(err) {
+					return b, err
+				}
+				// Not a CID, or not a media type: an ordinary object that
+				// happens to have these two keys.
 			}
 		}
 	}
@@ -258,12 +274,20 @@ func parseLegacyBlob(obj map[string]any) (Blob, error) {
 // atdata accepted them and wrote them into records.
 // The message names the CID in go-cid's canonical text, as before.
 func unsupportedCID(err error) error {
-	var u *cidutil.UnsupportedError
-	if errors.As(err, &u) {
-		return fmt.Errorf("unsupported CID in record: %s", u.String())
-	}
-	return fmt.Errorf("unsupported CID in record: %w", err)
+	return &unsupportedCIDError{err}
 }
+
+type unsupportedCIDError struct{ err error }
+
+func (e *unsupportedCIDError) Error() string {
+	var u *cidutil.UnsupportedError
+	if errors.As(e.err, &u) {
+		return "unsupported CID in record: " + u.String()
+	}
+	return "unsupported CID in record: " + e.err.Error()
+}
+
+func (e *unsupportedCIDError) Unwrap() error { return e.err }
 
 // parseAnyCID takes what go-cid's cid.Parse took: a string, raw CID bytes or
 // an already-decoded link.

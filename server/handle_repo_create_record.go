@@ -2,22 +2,20 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"github.com/Azure/go-autorest/autorest/to"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
 type ComAtprotoRepoCreateRecordInput struct {
-	Repo       string          `json:"repo" validate:"required,atproto-did"`
-	Collection string          `json:"collection" validate:"required,atproto-nsid"`
+	Repo       string          `json:"repo"`
+	Collection string          `json:"collection"`
 	Rkey       *string         `json:"rkey,omitempty"`
 	Validate   *bool           `json:"validate,omitempty"`
-	Record     MarshalableMap  `json:"record" validate:"required"`
-	SwapRecord json.RawMessage `json:"swapRecord,omitempty"`
+	Record     json.RawMessage `json:"record"`
 	SwapCommit json.RawMessage `json:"swapCommit,omitempty"`
 }
 
@@ -28,80 +26,52 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 	repo := e.Get("repo").(*models.RepoActor)
 
 	var req ComAtprotoRepoCreateRecordInput
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := bindRecordWrite(e, "com.atproto.repo.createRecord", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
-	if err := e.Validate(req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
+	record, err := parseRecordInput(req.Record, "record")
+	if err != nil {
+		return recordWriteError(e, logger, err)
 	}
 
-	if repo.Repo.Did != req.Repo {
-		logger.Warn("mismatched repo/auth")
-		return helpers.InputError(e, nil)
+	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
+		return recordWriteError(e, logger, err)
 	}
 
 	swapCommit, err := parseRepoSwap(req.SwapCommit, false)
 	if err != nil {
 		return helpers.InputError(e, nil)
 	}
-	swapRecord, err := parseRepoSwap(req.SwapRecord, false)
+
+	if !s.hasRepoScope(e, req.Collection, "create") {
+		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=create", req.Collection))
+	}
+
+	prepared, err := s.repoman.prepareRecord(recordInput{
+		collection: req.Collection, rkey: req.Rkey, raw: req.Record, record: record, validate: req.Validate, path: ".record",
+	})
 	if err != nil {
-		return helpers.InputError(e, nil)
-	}
-
-	optype := OpTypeCreate
-	if swapRecord != nil {
-		optype = OpTypeUpdate
-	}
-
-	action := actionForOpType(optype)
-	if !s.hasRepoScope(e, req.Collection, "create") && !s.hasRepoScope(e, req.Collection, "update") {
-		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", req.Collection, action))
+		return recordWriteError(e, logger, err)
 	}
 
 	results, err := s.repoman.applyWrites(ctx, repo.Repo, []Op{
 		{
-			Type:       optype,
+			Type:       OpTypeCreate,
 			Collection: req.Collection,
-			Rkey:       req.Rkey,
-			Validate:   req.Validate,
-			Record:     &req.Record,
-			SwapRecord: swapRecord,
+			Rkey:       &prepared.rkey,
+			prepared:   prepared,
+			// As in the reference, the only place where duplicates go.
+			onePerSubject: req.Validate == nil || *req.Validate,
 		},
 	}, swapCommit, s.repoWriteAuthorization(e))
 	if err != nil {
-		var blobErr blobRefError
-		if errors.As(err, &blobErr) {
-			return e.JSON(400, map[string]string{"error": blobErr.name, "message": blobErr.msg})
-		}
-		var scopeErr repoScopeError
-		if errors.As(err, &scopeErr) {
-			return helpers.InsufficientScopeError(e, scopeErr.Error())
-		}
-		var downErr errAccountTakenDown
-		if errors.As(err, &downErr) {
-			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
-		}
-		if errors.Is(err, errRepoGone) {
-			return repoGoneError(e)
-		}
-		if errors.Is(err, errInvalidWrite) {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": err.Error()})
-		}
-		if errors.Is(err, errInvalidSwap) {
-			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
-		}
-		if errors.Is(err, errInvalidCollection) {
-			return writeInputError(e, err)
-		}
-		logger.Error("error applying writes", "error", err)
-		return helpers.ServerError(e, nil)
+		return recordWriteError(e, logger, err)
 	}
 
-	results[0].Type = nil
+	// The deletes of duplicates come first.
+	created := results[len(results)-1]
+	created.Type = nil
 
-	return e.JSON(200, results[0])
+	return e.JSON(200, created)
 }
