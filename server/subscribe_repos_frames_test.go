@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"errors"
 	"net/http"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/haileyok/cocoon/internal/firehose"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"gorm.io/gorm"
 )
 
 // A subscriber has nothing to say, and anyone may subscribe. What one sends is
@@ -173,6 +175,35 @@ func TestSubscribeReposNeedsAWebsocket(t *testing.T) {
 		}
 		if tc.status == http.StatusUpgradeRequired && resp.Header.Get("Upgrade") != "websocket" {
 			t.Errorf("a 426 has to name the protocol, got %v", resp.Header)
+		}
+	}
+}
+
+// Every connection with a cursor asks for the range of stored events. That must
+// not read them all.
+func TestEventSeqRangeReadsTheEndsOnly(t *testing.T) {
+	s := newSubscribeTestServer(t)
+	seedEvents(t, s, 5)
+	gdb := s.evtpersister.Db
+	var query string
+	capture := func(tx *gorm.DB) { query = tx.Statement.SQL.String() }
+	for _, p := range []interface {
+		Register(string, func(*gorm.DB)) error
+	}{gdb.Callback().Row().After("gorm:row"), gdb.Callback().Query().After("gorm:query"), gdb.Callback().Raw().After("gorm:raw")} {
+		if err := p.Register("test:capture", capture); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, _, err := s.evtpersister.EventSeqRange(t.Context()); err != nil || query == "" {
+		t.Fatalf("captured %q, %v", query, err)
+	}
+	var plan []struct{ Detail sql.NullString }
+	if err := gdb.Raw("EXPLAIN QUERY PLAN " + query).Scan(&plan).Error; err != nil || len(plan) == 0 {
+		t.Fatalf("plan %v, %v", plan, err)
+	}
+	for _, step := range plan {
+		if strings.HasPrefix(step.Detail.String, "SCAN event_records") {
+			t.Errorf("%s reads every event: %s", query, step.Detail.String)
 		}
 	}
 }

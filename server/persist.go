@@ -223,11 +223,11 @@ func (p *DbPersister) EventSeqRange(ctx context.Context) (oldest, newest int64, 
 		Newest sql.NullInt64
 	}
 
-	// MIN/MAX over an empty table yields NULL, hence the nullable scan.
-	if err := p.Db.WithContext(ctx).
-		Model(&models.EventRecord{}).
-		Select("MIN(seq) AS oldest, MAX(seq) AS newest").
-		Scan(&row).Error; err != nil {
+	// One subquery each: either end of the primary key is a single step, but
+	// SQLite reads the whole table for both in one SELECT. Both are NULL if the
+	// table is empty, hence the nullable scan.
+	if err := p.Db.WithContext(ctx).Raw(`SELECT (SELECT MIN(seq) FROM event_records) AS oldest,
+		(SELECT MAX(seq) FROM event_records) AS newest`).Scan(&row).Error; err != nil {
 		return 0, 0, false, fmt.Errorf("querying retained event seq range: %w", err)
 	}
 
