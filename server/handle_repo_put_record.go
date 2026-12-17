@@ -86,6 +86,9 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 		if errors.As(err, &downErr) {
 			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
 		}
+		if errors.Is(err, errRepoGone) {
+			return repoGoneError(e)
+		}
 		if errors.Is(err, errInvalidSwap) {
 			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
 		}

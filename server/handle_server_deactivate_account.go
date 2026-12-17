@@ -1,11 +1,13 @@
 package server
 
 import (
+	"errors"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 type ComAtprotoServerDeactivateAccountRequest struct {
@@ -29,7 +31,11 @@ func (s *Server) handleServerDeactivateAccount(e echo.Context) error {
 
 	// A taken-down account may deactivate too; the event reports the stored
 	// status, which keeps the takedown.
-	if err := s.storeDeactivated(ctx, urepo.Repo.Did, true); err != nil {
+	err := s.storeDeactivated(ctx, urepo.Repo.Did, true)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return repoGoneError(e) // deleted since the request was authenticated
+	}
+	if err != nil {
 		logger.Error("error deactivating account", "error", err)
 		return helpers.ServerError(e, nil)
 	}

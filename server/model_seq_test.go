@@ -464,9 +464,14 @@ func (w *world) setActive(a *mAccount, active bool) {
 	w.expectEvents(want)
 }
 
+// admin sends an updateSubjectStatus request about did.
+func (w *world) admin(did string, change map[string]any) *reply {
+	change["subject"] = map[string]any{"$type": "com.atproto.admin.defs#repoRef", "did": did}
+	return w.do(context.Background(), request{method: "POST", nsid: "com.atproto.admin.updateSubjectStatus", body: change, auth: adminAuth})
+}
+
 func (w *world) adminStatus(a *mAccount, change map[string]any, apply func()) {
-	change["subject"] = map[string]any{"$type": "com.atproto.admin.defs#repoRef", "did": a.did}
-	got := w.do(context.Background(), request{method: "POST", nsid: "com.atproto.admin.updateSubjectStatus", body: change, auth: adminAuth})
+	got := w.admin(a.did, change)
 	if got.code != 200 {
 		w.failf("updateSubjectStatus: %s", got)
 	}
