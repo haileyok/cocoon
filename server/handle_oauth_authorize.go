@@ -288,6 +288,7 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 		"ActiveDid":    repo.Repo.Did,
 		"HasLoginHint": hasLoginHint,
 		"Hostname":     s.config.Hostname,
+		"flashes":      getFlashesFromSession(e, sess),
 	}
 
 	return e.Render(200, "authorize.html", data)
@@ -321,6 +322,8 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 	if refusal := authorizationRefusal(authReq, nil, oauthDevice(e)); refusal != "" {
 		return s.denyAuthorization(e, logger, authReq, refusal)
 	}
+	// This is for no account in particular, so it doesn't matter which is
+	// active, or whether one is.
 	if req.AcceptOrRejct == "reject" {
 		return s.denyAuthorization(e, logger, authReq, "The user rejected the request")
 	}
@@ -329,15 +332,20 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 	if err != nil && !errors.Is(err, ErrSessionUnauthenticated) {
 		return s.authorizeFailed(e, logger, "reading signed-in account", err)
 	}
+	// Keep the OAuth request so that the user returns to it.
+	q := url.Values{"client_id": {authReq.ClientId}, "request_uri": {req.RequestUri}}
+	if authReq.Parameters.Prompt != nil && slices.Contains(accountPrompts, *authReq.Parameters.Prompt) {
+		q.Set(promptedParam, "1")
+	}
 	// The form may be from before the user changed accounts, or made by hand,
 	// so check again that this account will do.
 	if err != nil || !canContinueAs(sess, authReq, repo.Repo.Did) {
-		// Keep the OAuth request so signing in again returns to it.
-		q := url.Values{"client_id": {authReq.ClientId}, "request_uri": {req.RequestUri}}
-		if authReq.Parameters.Prompt != nil && slices.Contains(accountPrompts, *authReq.Parameters.Prompt) {
-			q.Set(promptedParam, "1")
-		}
 		return e.Redirect(303, "/account/signin?"+q.Encode())
+	}
+	// The user agreed as the account that the page named. The reference's page
+	// sends that account too.
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/oauth/authorize?"+q.Encode())
 	}
 
 	if repo.Repo.Deactivated {

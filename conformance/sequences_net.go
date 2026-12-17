@@ -694,7 +694,7 @@ func (r *Run) browser(i int, s *Side, c *oauthClient, account string, accept boo
 		return "", fmt.Errorf("consent page: %d %s", page.Status, clip(string(page.Raw), 300))
 	}
 	answer := map[bool]string{true: "accept", false: "reject"}[accept]
-	out := do("POST", "/oauth/authorize", form, url.Values{"request_uri": {v["request_uri"]}, "accept_or_reject": {answer}}.Encode(), map[string]string{"Origin": origin})
+	out := do("POST", "/oauth/authorize", form, url.Values{"request_uri": {v["request_uri"]}, "did": {v[account+".did"]}, "accept_or_reject": {answer}}.Encode(), map[string]string{"Origin": origin})
 	return out.Headers.Get("Location"), out.Err
 }
 

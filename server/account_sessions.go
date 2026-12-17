@@ -12,6 +12,7 @@ import (
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/jcalabro/atmos"
+	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
 
@@ -169,6 +170,23 @@ func removeSessionDid(sess *sessions.Session, did string) {
 		}
 	}
 	setSessionDids(sess, next)
+}
+
+// formIsFor reports whether the page that a form was sent from was shown for
+// repo, the account that is active now. Another account may have become active
+// since: the user switched in another tab, or the session of the page's account
+// ended. A form must not do to that one what its page said about the first.
+// Check this after getSessionRepoOrErr, which is what picks another account.
+func formIsFor(e echo.Context, repo *models.RepoActor) bool {
+	return e.FormValue("did") == repo.Repo.Did
+}
+
+// outdatedForm answers a form that isn't for repo, the active account. It sends
+// the user to next, a page for that account, and says that nothing was done.
+func (s *Server) outdatedForm(e echo.Context, sess *sessions.Session, repo *models.RepoActor, next string) error {
+	sess.AddFlash("That page was out of date, so nothing was done. You're using "+repo.Handle+" now.", "error")
+	sess.Save(e.Request(), e.Response())
+	return e.Redirect(303, next)
 }
 
 func (s *Server) getSessionAccountActors(ctx context.Context, sess *sessions.Session) ([]models.RepoActor, bool, error) {

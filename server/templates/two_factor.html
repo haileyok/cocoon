@@ -45,6 +45,7 @@
             <details class="inline" style="flex-basis:100%">
               <summary class="button small danger">Remove</summary>
               <form class="inline-form" action="/account/2fa/remove" method="post">
+                <input type="hidden" name="did" value="{{ $.Repo.Repo.Did }}" />
                 <input type="hidden" name="id" value="{{ .ID }}" />
                 <label>Password</label>
                 <input name="password" type="password" placeholder="Password" autocomplete="current-password" />
@@ -70,6 +71,7 @@
         <details class="inline" style="margin-top:1rem">
           <summary class="button small">Create new backup codes</summary>
           <form class="inline-form" action="/account/2fa/backup-codes" method="post">
+            <input type="hidden" name="did" value="{{ .Repo.Repo.Did }}" />
             <p class="muted small">This replaces every existing backup code.</p>
             <label>Password</label>
             <input name="password" type="password" placeholder="Password" autocomplete="current-password" />

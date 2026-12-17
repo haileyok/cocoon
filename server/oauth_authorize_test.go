@@ -66,7 +66,7 @@ func TestAuthorizeTellsClientWhyItRefuses(t *testing.T) {
 
 // Only the browser that opened a request first can answer it.
 func TestAuthorizeBindsRequestToBrowser(t *testing.T) {
-	s, _, session := manageServer(t)
+	s, acct, session := manageServer(t)
 	attachOauthProvider(t, s)
 	const clientID = "http://localhost"
 	path := authorizePath(clientID, "req-1")
@@ -100,7 +100,7 @@ func TestAuthorizeBindsRequestToBrowser(t *testing.T) {
 		t.Fatalf("no device cookie: %d %v %s", w.Code, w.Header(), w.Body.String())
 		return nil
 	}
-	accept := url.Values{"request_uri": {oauth.EncodeRequestUri("req-1")}, "accept_or_reject": {"accept"}}
+	accept := url.Values{"request_uri": {oauth.EncodeRequestUri("req-1")}, "did": {acct.Did}, "accept_or_reject": {"accept"}}
 
 	device := open()
 	// The browser keeps its id for other requests.
@@ -234,7 +234,7 @@ func TestAuthorizeRefusesDeactivatedAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	insertAuthRequest(t, s, "req-1")
-	w := sameOriginPost(s, cookie, "/oauth/authorize", url.Values{"request_uri": {oauth.EncodeRequestUri("req-1")}, "accept_or_reject": {"accept"}})
+	w := sameOriginPost(s, cookie, "/oauth/authorize", url.Values{"request_uri": {oauth.EncodeRequestUri("req-1")}, "did": {acct.Did}, "accept_or_reject": {"accept"}})
 	assertDenied(t, w, "This account has been deactivated")
 	if n := countAuthRequests(t, s); n != 0 {
 		t.Error("the refused request was kept")

@@ -76,7 +76,7 @@ func TestYubiCloudRegisterByTapping(t *testing.T) {
 	}
 
 	otp := factoryOTP(t, factoryPublicID, 1)
-	w := browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"name": {"Blue key"}, "otp": {otp}, "password": {acct.Password}})
+	w := browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"did": {acct.Did}, "name": {"Blue key"}, "otp": {otp}, "password": {acct.Password}})
 	if w.Code != 200 {
 		t.Fatalf("register: %d %s", w.Code, w.Body.String())
 	}
@@ -160,7 +160,7 @@ func TestYubiCloudRejectedAtRegistration(t *testing.T) {
 	s, acct, cookie := manageServer(t)
 	fake := withYubiCloud(t, s)
 	fake.ForceStatus = "REPLAYED_OTP"
-	w := browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"otp": {factoryOTP(t, factoryPublicID, 1)}, "password": {acct.Password}})
+	w := browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"did": {acct.Did}, "otp": {factoryOTP(t, factoryPublicID, 1)}, "password": {acct.Password}})
 	if w.Code != 400 || s.countCreds(t, acct.Did) != 0 {
 		t.Fatalf("rejected OTP registered a key: %d", w.Code)
 	}
@@ -170,7 +170,7 @@ func TestYubiCloudRegistrationChecks(t *testing.T) {
 	s, acct, cookie := manageServer(t)
 	fake := withYubiCloud(t, s)
 
-	w := browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"otp": {factoryOTP(t, factoryPublicID, 1)}, "password": {"wrong"}})
+	w := browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"did": {acct.Did}, "otp": {factoryOTP(t, factoryPublicID, 1)}, "password": {"wrong"}})
 	if w.Code != 400 || s.countCreds(t, acct.Did) != 0 {
 		t.Fatalf("wrong password registered a key: %d", w.Code)
 	}
@@ -180,14 +180,14 @@ func TestYubiCloudRegistrationChecks(t *testing.T) {
 
 	// No public ID: can't tell keys apart at sign-in.
 	bare := factoryOTP(t, "", 2)
-	w = browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"otp": {bare}, "password": {acct.Password}})
+	w = browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"did": {acct.Did}, "otp": {bare}, "password": {acct.Password}})
 	if w.Code != 400 || s.countCreds(t, acct.Did) != 0 {
 		t.Fatalf("OTP without a public ID registered: %d", w.Code)
 	}
 
 	for _, bad := range []string{"", "123456", "not a yubikey"} {
 		before := fake.Requests
-		w = browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"otp": {bad}, "password": {acct.Password}})
+		w = browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"did": {acct.Did}, "otp": {bad}, "password": {acct.Password}})
 		if w.Code != 400 || fake.Requests != before {
 			t.Fatalf("%q: %d, requests %d->%d", bad, w.Code, before, fake.Requests)
 		}
@@ -198,7 +198,7 @@ func TestYubiCloudRegistrationChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	w = browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{
-		"otp": {factoryOTP(t, factoryPublicID, 3)}, "password": {acct.Password}, "current_code": {factoryOTP(t, factoryPublicID, 4)},
+		"did": {acct.Did}, "otp": {factoryOTP(t, factoryPublicID, 3)}, "password": {acct.Password}, "current_code": {factoryOTP(t, factoryPublicID, 4)},
 	})
 	if w.Code != 400 || s.countCreds(t, acct.Did) != 1 || !strings.Contains(w.Body.String(), "already") {
 		t.Fatalf("same key registered twice: %d", w.Code)
@@ -211,7 +211,7 @@ func TestYubiKeyWithoutYubiCloudConfigured(t *testing.T) {
 	if !strings.Contains(page, "ykman") || !strings.Contains(page, `name="aes_key"`) {
 		t.Fatal("without YubiCloud, setup should fall back to programming a slot")
 	}
-	w := browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"otp": {factoryOTP(t, factoryPublicID, 1)}, "password": {acct.Password}})
+	w := browserDo(s, cookie, "POST", "/account/2fa/yubikey", url.Values{"did": {acct.Did}, "otp": {factoryOTP(t, factoryPublicID, 1)}, "password": {acct.Password}})
 	if w.Code != 400 || s.countCreds(t, acct.Did) != 0 {
 		t.Fatalf("tap-only registration without YubiCloud: %d", w.Code)
 	}

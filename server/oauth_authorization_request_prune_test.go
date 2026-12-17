@@ -374,7 +374,7 @@ func TestPruneKeepsIssuedCodeExchangeable(t *testing.T) {
 
 	prune(time.Now())
 	w := sameOriginPost(s, cookie, "/oauth/authorize", url.Values{
-		"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "accept_or_reject": {"accept"},
+		"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "did": {account.Did}, "accept_or_reject": {"accept"},
 	})
 	if w.Code != 303 {
 		t.Fatalf("accept: %d %s", w.Code, w.Body.String())

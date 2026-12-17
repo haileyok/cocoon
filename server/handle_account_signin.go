@@ -458,6 +458,7 @@ func (s *Server) handleAccountSigninVerifyGet(e echo.Context) error {
 	return e.Render(200, "signin_verify.html", map[string]any{
 		"flashes":    getFlashesFromSession(e, sess),
 		"Handle":     repo.Handle,
+		"Did":        repo.Repo.Did,
 		"EmailCode":  len(creds) == 0,
 		"HasTOTP":    hasTOTP,
 		"HasYubiKey": hasYubiKey,
@@ -490,6 +491,11 @@ func (s *Server) handleAccountSigninVerifyPost(e echo.Context) error {
 		sess.AddFlash(msg, kind)
 		sess.Save(e.Request(), e.Response())
 		return e.Redirect(303, "/account/signin/verify")
+	}
+	// A browser has one sign-in waiting for a code. Another tab may have begun
+	// one to another account since this page was shown.
+	if !formIsFor(e, repo) {
+		return again("That page was out of date, so nothing was done. You're signing in as "+repo.Handle+" now.", "error")
 	}
 
 	res, err := s.checkSecondFactor(ctx, repo, req.Token)

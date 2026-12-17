@@ -91,9 +91,10 @@ func (b *testBrowser) signIn(page testPage, username, password string) testPage 
 	return b.post("/account/signin", url.Values{"username": {username}, "password": {password}, "query_params": {html.UnescapeString(query[1])}})
 }
 
-func (b *testBrowser) accept(requestID string) testPage {
+// accept sends the form of the consent page shown for who.
+func (b *testBrowser) accept(requestID string, who *testAccount) testPage {
 	b.t.Helper()
-	return b.post("/oauth/authorize", url.Values{"request_uri": {oauth.EncodeRequestUri(requestID)}, "accept_or_reject": {"accept"}})
+	return b.post("/oauth/authorize", url.Values{"request_uri": {oauth.EncodeRequestUri(requestID)}, "did": {who.Did}, "accept_or_reject": {"accept"}})
 }
 
 // editSession changes the browser's session as only the server can.
@@ -163,7 +164,7 @@ func (p *promptLogin) switchTo(who *testAccount) testPage {
 
 func (p *promptLogin) verify(code string) testPage {
 	p.t.Helper()
-	return p.post("/account/signin/verify", url.Values{"token": {code}})
+	return p.post("/account/signin/verify", url.Values{"did": {p.acct.Did}, "token": {code}})
 }
 
 var restartLink = regexp.MustCompile(`href="(/account/signin\?[^"]*)"`)
@@ -182,13 +183,16 @@ func (p *promptLogin) restart(page testPage) testPage {
 // usernameField may be filled in with the app's login_hint, which can be a DID.
 var usernameField = regexp.MustCompile(`id="username"\s+value="[^"]*"`)
 
+// The code page names the account whose password was just entered.
+var codeFormDid = regexp.MustCompile(`(<form action="/account/signin/verify"[^>]*>\s*)<input type="hidden" name="did" value="[^"]*" />`)
+
 // offersNobody checks that a page doesn't let the user go on as an account.
 func (p *promptLogin) offersNobody(page testPage) {
 	p.t.Helper()
 	if page.status != 200 {
 		p.t.Fatalf("got %d %s %s", page.status, page.location, page.body)
 	}
-	body := usernameField.ReplaceAllString(page.body, "")
+	body := codeFormDid.ReplaceAllString(usernameField.ReplaceAllString(page.body, ""), "$1")
 	for _, s := range []string{"<title>Allow", "Continue as", "/account/switch", p.acct.Did, p.other.Did} {
 		if strings.Contains(body, s) {
 			p.t.Errorf("the page %s has %q", page.location, s)
@@ -221,7 +225,7 @@ func (p *promptLogin) consentsAs(page testPage, who *testAccount) {
 // finishesAs accepts and checks that the code is for who.
 func (p *promptLogin) finishesAs(who *testAccount) {
 	p.t.Helper()
-	if page := p.accept("req-1"); !strings.Contains(page.location, "code=") {
+	if page := p.accept("req-1", who); !strings.Contains(page.location, "code=") {
 		p.t.Fatalf("accept: %d %s %s", page.status, page.location, page.body)
 	}
 	req, err := p.s.findAuthorizationRequest(p.t.Context(), oauth.EncodeRequestUri("req-1"))
@@ -317,7 +321,7 @@ func TestPromptLoginNeedsNewSignin(t *testing.T) {
 		{name: "signed out of one account", try: func(p *promptLogin) testPage {
 			p.get(p.path)
 			_, query, _ := strings.Cut(p.path, "?")
-			return p.post("/account/signout?"+query+"&prompted=1", url.Values{})
+			return p.post("/account/signout?"+query+"&prompted=1", url.Values{"did": {p.acct.Did}})
 		}},
 		{name: "signed in to another app", try: func(p *promptLogin) testPage {
 			p.get(p.path)
@@ -343,7 +347,7 @@ func TestPromptLoginNeedsNewSignin(t *testing.T) {
 
 			p.asksToSignIn(tt.try(p))
 
-			page := p.accept("req-1")
+			page := p.accept("req-1", who)
 			if strings.Contains(page.location, "code=") {
 				t.Fatalf("accepted without a new sign-in: %s", page.location)
 			}
@@ -369,7 +373,7 @@ func TestPromptLoginAfterSigninToAnotherAccount(t *testing.T) {
 
 	for name, page := range map[string]testPage{
 		"after switching": p.switchTo(p.acct),
-		"accepting":       p.accept("req-1"),
+		"accepting":       p.accept("req-1", p.acct),
 	} {
 		if strings.Contains(page.location, "code=") || !strings.Contains(page.body, "<title>Sign in") || strings.Contains(page.body, p.acct.Did) {
 			t.Errorf("%s: %s %s", name, page.location, page.body)
@@ -389,8 +393,8 @@ func TestPromptLoginSigninNamesTwoRequests(t *testing.T) {
 	p.request("req-2", "login", "")
 	query := url.Values{"client_id": {promptLoginClient}, "request_uri": {oauth.EncodeRequestUri("req-2"), oauth.EncodeRequestUri("req-1")}}
 	p.consentsAs(p.post("/account/signin", url.Values{"username": {p.acct.Handle}, "password": {p.acct.Password}, "query_params": {query.Encode()}}), p.acct)
-	p.asksToSignIn(p.accept("req-1"))
-	if page := p.accept("req-2"); !strings.Contains(page.location, "code=") {
+	p.asksToSignIn(p.accept("req-1", p.acct))
+	if page := p.accept("req-2", p.acct); !strings.Contains(page.location, "code=") {
 		t.Errorf("accepting the request signed in for: %+v", page)
 	}
 }

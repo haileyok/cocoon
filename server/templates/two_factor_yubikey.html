@@ -9,7 +9,8 @@
     <main class="page-narrow" style="max-width:560px">
       <a class="back" href="/account/2fa">&larr; Back</a>
       <section class="card">
-        <h1 style="font-size:1.35rem;margin-bottom:1rem">Add a YubiKey</h1>
+        <h1 style="font-size:1.35rem">Add a YubiKey</h1>
+        <p class="muted" style="margin-bottom:1rem">For {{ .Repo.Handle }}</p>
         {{ if .Error }}
         <div class="alert alert-danger" role="alert"><p>{{ .Error }}</p></div>
         {{ end }}
@@ -23,6 +24,7 @@
               replaces them, so first confirm you can read your email.
             </p>
             <form action="/account/2fa/email-code" method="post" style="margin-top:0.6rem">
+              <input type="hidden" name="did" value="{{ .Repo.Repo.Did }}" />
               <input type="hidden" name="next" value="/account/2fa/yubikey" />
               <button class="small" type="submit">Email me a code</button>
             </form>
@@ -37,6 +39,7 @@
           way: touch your key in the box that asks for a code.
         </p>
         <form action="/account/2fa/yubikey" method="post">
+          <input type="hidden" name="did" value="{{ .Repo.Repo.Did }}" />
           <label for="name">Name</label>
           <input id="name" name="name" placeholder="Name (e.g. Blue YubiKey)" maxlength="64" />
           <label for="password">Password</label>
@@ -71,6 +74,7 @@
           touching it.
         </p>
         <form action="/account/2fa/yubikey" method="post">
+          <input type="hidden" name="did" value="{{ .Repo.Repo.Did }}" />
           <label for="name">Name</label>
           <input id="name" name="name" placeholder="Name (e.g. Blue YubiKey)" maxlength="64" />
           <label for="aes_key">Secret key</label>
