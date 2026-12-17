@@ -118,6 +118,7 @@ func echoServer(t testing.TB, vs []vector) *echo.Echo {
 			return c.JSON(200, out)
 		})
 	}
+	CompleteRoutes(e)
 	return e
 }
 

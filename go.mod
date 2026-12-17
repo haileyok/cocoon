@@ -15,6 +15,7 @@ require (
 	github.com/bluesky-social/gttp v0.1.0
 	github.com/bluesky-social/indigo v0.0.0-20260308004230-c55a189a51a9
 	github.com/btcsuite/websocket v0.0.0-20150119174127-31079b680792
+	github.com/clipperhouse/uax29/v2 v2.7.0
 	github.com/domodwyer/mailyak/v3 v3.6.2
 	github.com/go-pkgz/expirable-cache/v3 v3.1.0
 	github.com/go-playground/validator v9.31.0+incompatible
@@ -48,7 +49,6 @@ require (
 	github.com/multiformats/go-varint v0.1.0
 	github.com/prometheus/client_golang v1.23.2
 	github.com/prometheus/client_model v0.6.2
-	github.com/rivo/uniseg v0.4.7
 	github.com/samber/slog-echo v1.21.0
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/urfave/cli/v2 v2.27.7

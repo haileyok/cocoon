@@ -134,6 +134,7 @@ func TestHandleOrder(t *testing.T) {
 	Handle(e, "com.atproto.repo.listMissingBlobs", ok, deny)
 	Handle(e, "com.atproto.server.activateAccount", ok, deny)
 	e.Any("/xrpc/*", func(c echo.Context) error { return c.String(200, "proxied") })
+	CompleteRoutes(e)
 	for _, tc := range []struct {
 		method, path, body string
 		auth               bool
@@ -240,5 +241,48 @@ func TestBindLimit(t *testing.T) {
 	e, _ = newContext("POST", "/", body)
 	if err := Bind(e, "com.atproto.server.createSession", &in, Limit(int64(len(body)))); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestPaths checks which paths name a method, and that a name in another case
+// reaches the method with its canonical path but the URI the client signed.
+func TestPaths(t *testing.T) {
+	e := echo.New()
+	e.HTTPErrorHandler = ErrorHandler
+	e.GET("/xrpc/_health", func(c echo.Context) error { return c.String(200, "healthy") })
+	Handle(e, "com.atproto.server.describeServer", func(c echo.Context) error {
+		return c.String(200, c.Request().URL.Path+" "+OriginalURI(c))
+	})
+	e.GET("/xrpc/*", func(c echo.Context) error { return c.String(200, "proxied "+c.Request().URL.Path) })
+	CompleteRoutes(e)
+	const bad = `{"error":"InvalidRequest","message":"invalid xrpc path"}`
+	for _, tc := range []struct {
+		method, path string
+		status       int
+		want         string
+	}{
+		{"GET", "/xrpc/com.atproto.server.describeServer", 200, "/xrpc/com.atproto.server.describeServer /xrpc/com.atproto.server.describeServer"},
+		{"GET", "/xrpc/com.atproto.server.DescribeServer?a=1", 200, "/xrpc/com.atproto.server.describeServer /xrpc/com.atproto.server.DescribeServer?a=1"},
+		{"POST", "/xrpc/com.atproto.server.DESCRIBESERVER", 400, `{"error":"InvalidRequest","message":"Incorrect HTTP method (POST) expected GET"}`},
+		{"GET", "/xrpc/app.bsky.feed.getTimeline", 200, "proxied /xrpc/app.bsky.feed.getTimeline"},
+		{"HEAD", "/xrpc/app.bsky.feed.getTimeline", 200, "proxied /xrpc/app.bsky.feed.getTimeline"},
+		{"GET", "/xrpc/app.Bsky.feed.getTimeline", 200, "proxied /xrpc/app.Bsky.feed.getTimeline"},
+		{"PUT", "/xrpc/app.bsky.feed.getTimeline", 400, `{"error":"InvalidRequest","message":"XRPC requests only supports GET and POST"}`},
+		{"GET", "/xrpc/_health", 200, "healthy"},
+		{"HEAD", "/xrpc/_health", 200, "healthy"},
+		{"GET", "/xrpc/", 400, bad},
+		{"GET", "/xrpc", 400, bad},
+		{"GET", "/xrpc/a", 400, bad},
+		{"GET", "/xrpc/com.atproto.server.describeServer/x", 400, bad},
+		{"GET", "/xrpc/com.atproto.server%2edescribeServer", 400, bad},
+		{"GET", "/xrpc/com.atproto.server.describeServer.", 400, bad},
+		{"GET", "/xrpc/com..atproto", 400, bad},
+		{"GET", "/xrpc/com.atproto.%C5%BFerver.describeServer", 400, bad},
+	} {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.status || rec.Body.String() != tc.want {
+			t.Errorf("%s %s: got %d %s, want %d %s", tc.method, tc.path, rec.Code, rec.Body, tc.status, tc.want)
+		}
 	}
 }
