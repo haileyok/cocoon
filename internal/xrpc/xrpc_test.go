@@ -391,3 +391,26 @@ func TestQueryParamAgreesWithGetParams(t *testing.T) {
 		}
 	}
 }
+
+// What is outside a handler knows only echo's errors. An *Error has to be an
+// answer by the time it gets there.
+func TestReturnedErrorIsAnswered(t *testing.T) {
+	const nsid = "com.atproto.server.describeServer"
+	for want, returned := range map[int]error{400: ErrInvalidRequest("no"), 404: fmt.Errorf("wrapped: %w", NewError(404, "", "")), 0: errors.New("plain")} {
+		e := echo.New()
+		var status int
+		e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+			return func(c echo.Context) error {
+				if err := next(c); err == nil {
+					status = c.Response().Status
+				}
+				return nil
+			}
+		})
+		Handle(e, nsid, func(echo.Context) error { return returned })
+		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/xrpc/"+nsid, nil))
+		if status != want {
+			t.Errorf("%v: answered %d, want %d", returned, status, want)
+		}
+	}
+}

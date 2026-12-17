@@ -1,6 +1,7 @@
 package xrpc
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -35,12 +36,27 @@ func HandleMethod(e *echo.Echo, m *lexicon.Method, h echo.HandlerFunc, auth ...e
 	if m.Encoding == "" {
 		h = refuseBody(h)
 	}
+	h = writeErrors(h)
 	mws := append([]echo.MiddlewareFunc{CheckParams(m)}, auth...)
 	verb := http.MethodGet
 	if m.Procedure {
 		verb = http.MethodPost
 	}
 	e.Add(verb, pathPrefix+m.NSID, h, mws...)
+}
+
+// writeErrors answers with the *Error a handler returns. Left to echo's error
+// handler it would get the same answer, but the request log and the metrics,
+// which know only echo's errors, would count it as a 500.
+func writeErrors(h echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		err := h(e)
+		var xe *Error
+		if err != nil && !e.Response().Committed && errors.As(err, &xe) {
+			return Write(e, err)
+		}
+		return err
+	}
 }
 
 func refuseBody(h echo.HandlerFunc) echo.HandlerFunc {
