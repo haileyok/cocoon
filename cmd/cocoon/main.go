@@ -19,6 +19,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/logging"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/server"
 	"github.com/jcalabro/atmos"
@@ -26,7 +27,6 @@ import (
 	_ "github.com/joho/godotenv/autoload"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/urfave/cli/v2"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -496,12 +496,12 @@ var runResetPassword = &cli.Command{
 		}
 
 		newPass := fmt.Sprintf("%s-%s", helpers.RandomVarchar(12), helpers.RandomVarchar(12))
-		hashed, err := bcrypt.GenerateFromPassword([]byte(newPass), 10)
+		hashed, err := password.Hash(newPass)
 		if err != nil {
 			return err
 		}
 
-		if err := db.NewDB(database).ResetPassword(cmd.Context, did.String(), string(hashed), nil); err != nil {
+		if err := db.NewDB(database).ResetPassword(cmd.Context, did.String(), hashed, nil); err != nil {
 			return err
 		}
 

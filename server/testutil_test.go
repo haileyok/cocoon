@@ -20,7 +20,9 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
+	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
@@ -70,6 +72,7 @@ func newTestServer(t *testing.T) *Server {
 	if err := dbw.AutoMigrate(
 		&models.Actor{},
 		&models.Repo{},
+		&models.PendingSignup{},
 		&models.InviteCode{},
 		&models.Token{},
 		&models.RefreshToken{},
@@ -271,4 +274,26 @@ func TestRequestContextValidatorWired(t *testing.T) {
 	if err := c.Validate(req); err == nil {
 		t.Fatal("expected validation error for empty identifier/password")
 	}
+}
+
+// initializeGenesisRepo gives an account a test stored by itself the empty
+// repo that signing up gives it.
+func (s *Server) initializeGenesisRepo(ctx context.Context, did string, signingKey []byte) (cbor.CID, string, error) {
+	genesis, err := newGenesisRepo(did, signingKey)
+	if err != nil {
+		return cbor.CID{}, "", err
+	}
+	if err := sqlite_blockstore.New(ctx, did, s.db).PutMany(genesis.blocks); err != nil {
+		return cbor.CID{}, "", err
+	}
+	return genesis.root, genesis.rev, s.UpdateRepo(ctx, did, genesis.root, genesis.rev)
+}
+
+// registerSpacesMigration and consumeInviteCode outside a transaction.
+func (s *Server) registerSpacesMigration(ctx context.Context, did string, deactivated bool) error {
+	return registerSpacesMigration(ctx, s.db, did, deactivated)
+}
+
+func (s *Server) consumeInviteCode(ctx context.Context, code string) (bool, error) {
+	return consumeInviteCode(ctx, s.db, code)
 }

@@ -101,6 +101,6 @@ func (s *Server) getReservedKemKey(ctx context.Context, keyDidOrDid string) (*mo
 	return &rows[0], nil
 }
 
-func (s *Server) deleteReservedKemKey(ctx context.Context, reserved *models.ReservedKemKey) error {
-	return s.db.Client().WithContext(ctx).Where("key_did = ?", reserved.KeyDid).Delete(&models.ReservedKemKey{}).Error
+func deleteReservedKemKey(ctx context.Context, tx *db.DB, reserved *models.ReservedKemKey) error {
+	return tx.Client().WithContext(ctx).Where("key_did = ?", reserved.KeyDid).Delete(&models.ReservedKemKey{}).Error
 }

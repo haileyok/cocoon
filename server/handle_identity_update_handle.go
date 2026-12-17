@@ -17,6 +17,7 @@ import (
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/jcalabro/atmos"
@@ -199,9 +200,9 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 
 	ctx := context.WithValue(e.Request().Context(), "skip-cache", true)
 
-	handle, herr := s.normalizeAndValidateHandle(ctx, req.Handle, repo.Repo.Did)
-	if herr != nil {
-		return herr.respond(e)
+	handle, err := s.normalizeAndValidateHandle(ctx, req.Handle, repo.Repo.Did, repo.Handle)
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
 	req.Handle = handle
 

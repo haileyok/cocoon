@@ -54,6 +54,24 @@ func init() {
 	})
 }
 
+// optionalServiceToken returns the token of a request that may carry a service
+// token, or "" if it has no Authorization header. Any other kind of header is
+// refused even where none is needed, as in the reference.
+func optionalServiceToken(e echo.Context) (string, error) {
+	scheme, token, err := parseAuthorization(e.Request())
+	if err != nil {
+		return "", err
+	}
+	setAuthHeaders(e)
+	switch {
+	case scheme != "" && scheme != schemeBearer:
+		return "", errServiceAuth("", "Invalid authorization header")
+	case scheme == schemeBearer && token == "":
+		return "", errServiceAuth("MissingJwt", "missing jwt")
+	}
+	return token, nil
+}
+
 // validateServiceAuth verifies an inbound service-auth JWT for the method nsid
 // against the issuer's #atproto signing key and returns the issuer. As in the
 // reference PDS, the header alg must be the one for that key's curve (ES256 for

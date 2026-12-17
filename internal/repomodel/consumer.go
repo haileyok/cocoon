@@ -323,14 +323,20 @@ func (c *Consumer) applyCommit(r *Replica, e *Event) error {
 	if b["commit"] != head {
 		return fmt.Errorf("commit %v is not the CAR root %s", b["commit"], head)
 	}
-	// The chain: this commit follows the one the consumer has.
-	if b["since"] != r.Rev {
+	// The chain: this commit follows the one the consumer has. An account's
+	// first commit says it follows none, and leaves prevData out.
+	if prevData, has := b["prevData"]; r.Rev == "" && (b["since"] != nil || has) {
+		return fmt.Errorf("first commit with since %v, prevData %v", b["since"], prevData)
+	} else if r.Rev == "" {
+		r.Data, r.Records = EmptyTree, map[string]CID{}
+		_, r.Blocks = BuildTree(nil)
+	} else if b["since"] != r.Rev {
 		return fmt.Errorf("since %v, last rev %s", b["since"], r.Rev)
 	}
 	if commit.Rev <= r.Rev {
 		return fmt.Errorf("rev %s after %s", commit.Rev, r.Rev)
 	}
-	if b["prevData"] != r.Data {
+	if r.Rev != "" && b["prevData"] != r.Data {
 		return fmt.Errorf("prevData %v, last data %s", b["prevData"], r.Data)
 	}
 	ops, err := parseOps(b["ops"].([]any))

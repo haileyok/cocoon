@@ -351,3 +351,26 @@ func TestSubscriptionByHTTP(t *testing.T) {
 		}
 	}
 }
+
+// Signing up is the one method that may carry a service token. As in the
+// reference, its answers are kept out of shared caches unless the header can't
+// be read at all.
+func TestSignupAnswersArePrivate(t *testing.T) {
+	s := newRoutedTestServer(t)
+	for _, tc := range []struct {
+		auth, message string
+		private       bool
+	}{
+		{"", "", true},
+		{"Bearer ", "missing jwt", true},
+		{"bearer a.b.c", "poorly formatted jwt", true},
+		{"Basic YTpi", "Invalid authorization header", true},
+		{"Token x", "Unsupported authorization type: Token", false},
+	} {
+		got, h := askWith(t, s, "POST", "/xrpc/"+createAccountNSID, tc.auth)
+		private := h.Get("Cache-Control") == "private" && strings.Contains(strings.Join(h.Values("Vary"), ","), "Authorization")
+		if private != tc.private || tc.message != "" && got.Message != tc.message {
+			t.Errorf("%q: %v, private %t, want %q, private %t", tc.auth, got, private, tc.message, tc.private)
+		}
+	}
+}

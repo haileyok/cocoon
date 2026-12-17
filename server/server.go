@@ -128,7 +128,9 @@ type Server struct {
 	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
 	// handleUpdateLocks: DID -> *sync.Mutex; one handle update per account.
 	handleUpdateLocks sync.Map
-	relayStreams      relayStreams
+	// signupLocks: one signup at a time per handle.
+	signupLocks  keyedLocks
+	relayStreams relayStreams
 
 	// spaceJobs tracks notification fan-out and post-commit S3 cleanup.
 	spaceJobs spaceJobs
@@ -870,6 +872,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := gdb.AutoMigrate(
 		&models.Actor{},
 		&models.Repo{},
+		&models.PendingSignup{},
 		&models.InviteCode{},
 		&models.Token{},
 		&models.RefreshToken{},
@@ -1084,12 +1087,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.httpd.Serve(ln) }()
 
-	backupCtx, stopBackups := context.WithCancel(ctx)
-	var backups sync.WaitGroup
-	backups.Go(func() { s.backupRoutine(backupCtx) })
+	routinesCtx, stopRoutines := context.WithCancel(ctx)
+	var routines sync.WaitGroup
+	routines.Go(func() { s.backupRoutine(routinesCtx) })
+	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
+	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.pendingSignupRoutine(routinesCtx) })
 	s.startSpaceWorkers()
-	go s.spacesMigrationRoutine(ctx)
-	go s.oauthTokenCleanupRoutine(ctx)
 
 	s.notifyRelays(crawlTriggerStartup)
 
@@ -1102,8 +1106,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "error", httpErr)
 	}
 
-	// Stop backups even if HTTP failed while the parent context was still live.
-	stopBackups()
+	// Stop the routines even if HTTP failed while the parent context was still
+	// live.
+	stopRoutines()
 	// Drain HTTP and hijacked relay streams within the same budget. Leave the
 	// database open for handlers that outlive the deadline.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)
@@ -1128,7 +1133,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	<-streamsDone
 	// SQLite can finish a disk sync after cancellation. Let it release the
 	// snapshot and journal before the process exits, even after HTTP drains.
-	backups.Wait()
+	routines.Wait()
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}
