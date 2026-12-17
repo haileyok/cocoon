@@ -264,6 +264,7 @@ func TestGetRepoFailureMidwayBreaksTheTransfer(t *testing.T) {
 		} else if err := s.db.Exec(t.Context(), "DELETE FROM blocks WHERE cid = (SELECT root FROM repos WHERE did = ?)", nil, acct.Did).Error; err != nil {
 			t.Fatal(err)
 		}
+		s.echo.Use(compress) // as in the server; what it has to send, it must not finish
 		srv := httptest.NewServer(s.echo)
 		defer srv.Close()
 		res, err := http.Get(srv.URL + "/xrpc/com.atproto.sync.getRepo?did=" + acct.Did)
@@ -271,6 +272,9 @@ func TestGetRepoFailureMidwayBreaksTheTransfer(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer res.Body.Close()
+		if !res.Uncompressed {
+			t.Fatal("the CAR was not sent compressed")
+		}
 		n, err := io.Copy(io.Discard, res.Body)
 		if res.StatusCode != http.StatusOK || n == 0 || err == nil {
 			t.Fatalf("status %d, %d bytes, then %v; want a transfer that breaks", res.StatusCode, n, err)
