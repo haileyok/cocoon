@@ -392,7 +392,7 @@ func init() {
 
 // NewGormLogger returns a gorm logger that emits through the given slog logger,
 // so database logs are structured like the rest of the server's output. It
-// logs failed queries and queries slower than 200ms. Record not found is
+// logs failed queries and queries slower than db.SlowQuery. Record not found is
 // left to callers, which treat it as an ordinary result. SQL is logged with
 // placeholders, never bound values: those can be DIDs, emails, tokens or codes.
 //
@@ -400,7 +400,7 @@ func init() {
 // ParameterizedQueries. See init.
 func NewGormLogger(logger *slog.Logger) gormlogger.Interface {
 	return gormlogger.NewSlogLogger(logger.With("component", "gorm"), gormlogger.Config{
-		SlowThreshold:             200 * time.Millisecond,
+		SlowThreshold:             db.SlowQuery,
 		LogLevel:                  gormlogger.Warn,
 		IgnoreRecordNotFoundError: true,
 		ParameterizedQueries:      true,
@@ -1590,11 +1590,11 @@ func (sqliteConn) CheckNamedValue(arg *driver.NamedValue) error {
 // SQLiteDialector opens the database name with the settings cocoon relies on;
 // see sqliteDSN. Anything that writes to cocoon's database has to use it.
 func SQLiteDialector(name string, syncFull bool) gorm.Dialector {
-	pool, err := sql.Open(SQLiteDriverName, sqliteDSN(name, syncFull))
+	pool, err := db.OpenSQLitePool(SQLiteDriverName, sqliteDSN(name, syncFull))
 	if err != nil {
 		panic(err) // only for a driver that isn't registered
 	}
-	return sqlite.New(sqlite.Config{Conn: db.NewSQLitePool(pool)})
+	return sqlite.New(sqlite.Config{Conn: pool})
 }
 
 // sqliteDSN adds cocoon's connection settings to the SQLite database name.
