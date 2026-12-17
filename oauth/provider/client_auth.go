@@ -28,20 +28,21 @@ type AuthenticateClientOptions struct {
 // ValidateBinding compares an already-authenticated client with the saved
 // session binding. Public or absent bindings may upgrade to confidential auth;
 // a confidential binding must retain its key identity, not its assertion nonce.
+// The errors are sent to the client as they are, worded like the reference's.
 func (initial ClientAuth) ValidateBinding(current ClientAuth) error {
 	switch initial.Method {
 	case "", "none":
 		return nil
 	case "private_key_jwt", constants.ClientAssertionTypeJwtBearer:
 		if current.Method != "private_key_jwt" {
-			return errors.New("client authentication method mismatch")
+			return fmt.Errorf("Client authentication method mismatch (expected %s)", initial.Method)
 		}
 		if current.Kid != initial.Kid || current.Alg != initial.Alg || current.Jkt != initial.Jkt {
-			return errors.New("session was initiated with a different client key")
+			return errors.New("The session was initiated with a different key than the client assertion currently used")
 		}
 		return nil
 	default:
-		return fmt.Errorf("unsupported saved client authentication method %q", initial.Method)
+		return fmt.Errorf("Invalid method %q", initial.Method)
 	}
 }
 
