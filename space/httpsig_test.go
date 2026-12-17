@@ -289,21 +289,26 @@ func TestHTTPSigVectors(t *testing.T) {
 	}
 }
 
-// Whoever sends a credential may choose the key it is bound to, and decoding
-// base58 takes time that grows with the square of its length.
-func TestLongDIDKeyIsCheap(t *testing.T) {
-	long := "did:key:z" + strings.Repeat("9", 450_000)
+// Whoever sends a token or publishes a DID document chooses the key in it, and
+// decoding base58 takes time that grows with the square of its length.
+func TestLongDIDKeyIsNotDecoded(t *testing.T) {
+	// "0" is not in the base58 alphabet, so decoding it would fail with another
+	// error, and at once.
+	long := "did:key:z" + strings.Repeat("0", maxDIDKeyLen)
+	_, parsed := ParseDIDKey(long)
+	_, encapsulated := Encapsulate(long)
+	_, verified := matchesSignature(long, &ParsedToken{})
+	for name, err := range map[string]error{"ParseDIDKey": parsed, "Encapsulate": errors.Unwrap(encapsulated), "matchesSignature": verified} {
+		if err == nil || !strings.Contains(err.Error(), "too long") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// IsP256DIDKey doesn't say why not. Decoding this takes seconds.
 	start := time.Now()
-	if IsP256DIDKey(long) {
-		t.Error("accepted as a credential key")
+	if IsP256DIDKey("did:key:z" + strings.Repeat("9", 900_000)) {
+		t.Error("IsP256DIDKey accepted it")
 	}
-	if _, err := Encapsulate(long); err == nil {
-		t.Error("accepted as a KEM key")
-	}
-	if _, err := matchesSignature(long, &ParsedToken{}); err == nil {
-		t.Error("accepted as a signing key")
-	}
-	if took := time.Since(start); took > 100*time.Millisecond {
-		t.Errorf("took %v", took)
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Errorf("IsP256DIDKey took %v", took)
 	}
 }

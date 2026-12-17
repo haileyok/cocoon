@@ -122,17 +122,18 @@ func TestSpaceTokenIssuerDidDocIdMismatch(t *testing.T) {
 }
 
 // Anyone can publish a DID document, and decoding base58 takes time that grows
-// with the square of its length.
+// with the square of its length: seconds for this one. didDocKey doesn't say why
+// it refuses a key, so only the time shows whether it was decoded.
 func TestDidDocKeyLongKeyIsCheap(t *testing.T) {
 	const did = "did:web:long.example"
 	doc := &identity.DidDoc{Id: did, VerificationMethods: []identity.DidDocVerificationMethod{{
-		Id: did + "#atproto", Type: "Multikey", Controller: did, PublicKeyMultibase: "z" + strings.Repeat("9", 450_000),
+		Id: did + "#atproto", Type: "Multikey", Controller: did, PublicKeyMultibase: "z" + strings.Repeat("9", 900_000),
 	}}}
 	start := time.Now()
 	if _, ok := didDocKey(doc, "atproto"); ok {
 		t.Error("accepted")
 	}
-	if took := time.Since(start); took > 100*time.Millisecond {
+	if took := time.Since(start); took > 500*time.Millisecond {
 		t.Errorf("took %v", took)
 	}
 }
