@@ -179,17 +179,10 @@ func (w *lockWatch) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func (w *lockWatch) held() string {
 	for _, p := range w.n.pdses {
-		held := ""
-		p.s.repoWriteLocks.Range(func(did, lock any) bool {
-			if mu := lock.(*sync.Mutex); mu.TryLock() {
-				mu.Unlock()
-				return true
+		for _, did := range p.s.repoWriteLocks.keys() {
+			if p.s.repoWriteLocks.locked(did) {
+				return "the write lock of " + did
 			}
-			held = fmt.Sprint("the write lock of ", did)
-			return false
-		})
-		if held != "" {
-			return held
 		}
 		if db, err := p.s.db.Client().DB(); err != nil || db.Stats().InUse > 0 {
 			return "a database connection"

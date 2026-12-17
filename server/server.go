@@ -127,10 +127,10 @@ type Server struct {
 	// registered by tapping them. Nil when no Yubico API key is configured.
 	yubiCloud *yubicloud.Client
 
-	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
+	repoWriteLocks keyedMutexes // by DID; shared by writes and imports
 	repoGates      repoGates
-	// handleUpdateLocks: DID -> *sync.Mutex; one handle update per account.
-	handleUpdateLocks sync.Map
+	// handleUpdateLocks, by DID: one handle update per account.
+	handleUpdateLocks keyedMutexes
 	// handleLocks: one signup or update at a time that claims a handle, so
 	// that none publishes in PLC a handle another is about to take.
 	handleLocks keyedLocks

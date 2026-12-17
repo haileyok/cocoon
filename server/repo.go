@@ -349,10 +349,7 @@ func repoGoneError(e echo.Context) error {
 
 // Serializes repository mutations within this server process.
 func (s *Server) lockRepoWrite(did string) func() {
-	value, _ := s.repoWriteLocks.LoadOrStore(did, &sync.Mutex{})
-	mu := value.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	return s.repoWriteLocks.lock(did)
 }
 
 // waitForRepoWrite is lockRepoWrite with a wait that ends with ctx. It costs a
