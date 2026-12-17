@@ -712,6 +712,17 @@ func (s *Server) handleMethod(nsid string, h echo.HandlerFunc, auth ...echo.Midd
 	xrpc.Handle(s.echo, nsid, limitBody(h), auth...)
 }
 
+// forWebsockets serves a subscription. In the reference one isn't an HTTP route
+// at all, so other requests for it go where those for an unknown method go.
+func forWebsockets(h, others echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		if e.IsWebSocket() {
+			return h(e)
+		}
+		return others(e)
+	}
+}
+
 func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
 	// with addRoutes get the same limits and errors as production.
@@ -739,6 +750,8 @@ func (s *Server) addRoutes() {
 
 	method := s.handleMethod
 	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
+	// what the server does with a request for a method it doesn't have
+	proxy := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(s.handleProxy))
 
 	// public
 	method("com.atproto.identity.resolveHandle", s.handleResolveHandle)
@@ -757,7 +770,7 @@ func (s *Server) addRoutes() {
 	method("com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
 	method("com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
-	method("com.atproto.sync.subscribeRepos", s.handleSyncSubscribeRepos)
+	method("com.atproto.sync.subscribeRepos", forWebsockets(s.handleSyncSubscribeRepos, proxy))
 	method("com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
 
@@ -840,8 +853,8 @@ func (s *Server) addRoutes() {
 	s.addSpaceRoutes()
 
 	// are there any routes that we should be allowing without auth? i dont think so but idk
-	s.echo.GET("/xrpc/*", s.handleProxy, session...)
-	s.echo.POST("/xrpc/*", s.handleProxy, session...)
+	s.echo.GET("/xrpc/*", proxy)
+	s.echo.POST("/xrpc/*", proxy)
 
 	xrpc.CompleteRoutes(s.echo)
 }

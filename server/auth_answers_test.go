@@ -286,3 +286,39 @@ func TestOauthResourceErrors(t *testing.T) {
 		t.Errorf("scheme in lower case: %v", got)
 	}
 }
+
+// TestSubscriptionByHTTP checks that a request for a subscription that does not
+// ask for a websocket gets the same answers as one for a method the server does
+// not have.
+func TestSubscriptionByHTTP(t *testing.T) {
+	s := newRoutedTestServer(t)
+	account := s.createTestAccount(t, "alice.test")
+	repo, err := s.getRepoActorByDid(t.Context(), account.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := s.createSession(t.Context(), &repo.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := authAnswer{401, "AuthMissing", "Authentication Required"}
+	for _, tc := range []struct {
+		method, auth string
+		want         authAnswer
+	}{
+		{"GET", "", missing},
+		{"HEAD", "", missing},
+		{"POST", "", missing},
+		{"PUT", "", authAnswer{400, "InvalidRequest", "XRPC requests only supports GET and POST"}},
+		// The proxy refuses the header below before it looks anything up.
+		{"GET", "Bearer " + session.AccessToken, authAnswer{400, "InvalidRequest", "invalid service header"}},
+		{"POST", "Bearer " + session.AccessToken, authAnswer{400, "InvalidRequest", "invalid service header"}},
+	} {
+		for _, name := range []string{"com.atproto.sync.subscribeRepos", "com.atproto.sync.noSuchMethod"} {
+			got, _ := askWith(t, s, tc.method, "/xrpc/"+name, tc.auth, "atproto-proxy", "nonsense")
+			if got != tc.want {
+				t.Errorf("%s %s, signed in %t: %s, want %s", tc.method, name, tc.auth != "", got, tc.want)
+			}
+		}
+	}
+}

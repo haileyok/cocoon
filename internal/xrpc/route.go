@@ -90,7 +90,8 @@ func CompleteRoutes(e *echo.Echo) {
 		}
 		key := strings.ToLower(r.Path)
 		if methods[key] == nil {
-			methods[key] = &route{path: r.Path}
+			m := lexicon.MethodFor(nsid)
+			methods[key] = &route{path: r.Path, subscription: m != nil && m.Subscription}
 		}
 		if r.Method == http.MethodGet {
 			methods[key].get = true
@@ -112,8 +113,9 @@ func CompleteRoutes(e *echo.Echo) {
 }
 
 type route struct {
-	path      string
-	get, post bool
+	path         string
+	get, post    bool
+	subscription bool // served to websockets only
 }
 
 const refusalKey = "xrpc.refusal"
@@ -136,21 +138,23 @@ func judgePath(methods map[string]*route) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(e echo.Context) error {
 			r := e.Request()
-			path := strings.TrimSuffix(r.URL.EscapedPath(), "/") // one may follow a name
+			path := r.URL.EscapedPath()
 			name, ok := strings.CutPrefix(path, pathPrefix)
-			if path+"/" != pathPrefix && !ok {
+			if !ok {
 				return next(e)
 			}
+			name = strings.TrimSuffix(name, "/") // one may follow a name
+			path = pathPrefix + name
 			m := methods[strings.ToLower(path)]
 			if m != nil {
 				path = m.path
 			}
 			verb := r.Method
 			switch {
-			case name == "_health":
+			case name == "_health" && (verb == http.MethodGet || verb == http.MethodHead):
 			case !ValidName(name):
 				e.Set(refusalKey, "invalid xrpc path")
-			case m == nil:
+			case m == nil || m.subscription:
 			case verb == http.MethodPost && !m.post:
 				e.Set(refusalKey, "Incorrect HTTP method (POST) expected GET")
 			case (verb == http.MethodGet || verb == http.MethodHead) && !m.get:
