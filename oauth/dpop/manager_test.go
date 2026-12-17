@@ -139,11 +139,21 @@ func (s *testProofSigner) header(t *testing.T, dm *Manager, iat time.Time) http.
 
 func (s *testProofSigner) headerFor(t *testing.T, dm *Manager, iat time.Time, htu string) http.Header {
 	t.Helper()
+	return s.sign(t, dm, "dpop+jwt", iat, htu)
+}
+
+func (s *testProofSigner) headerWithTyp(t *testing.T, dm *Manager, typ string) http.Header {
+	t.Helper()
+	return s.sign(t, dm, typ, time.Now(), "https://pds.example.com/oauth/par")
+}
+
+func (s *testProofSigner) sign(t *testing.T, dm *Manager, typ string, iat time.Time, htu string) http.Header {
+	t.Helper()
 	tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
 		"jti": uuid.NewString(), "htm": http.MethodPost, "htu": htu,
 		"iat": iat.Unix(), "nonce": dm.NextNonce(),
 	})
-	tok.Header["typ"] = "dpop+jwt"
+	tok.Header["typ"] = typ
 	tok.Header["jwk"] = s.pubMap
 	proof, err := tok.SignedString(s.priv)
 	if err != nil {
@@ -271,6 +281,13 @@ func TestCheckProofHtuPath(t *testing.T) {
 		{"https://pds.example.com/oauth/par", "/oauth/par", true},
 		{"https://PDS.example.com:443/oauth/par", "/oauth/par", true},
 		{"https://pds.example.com/oauth/par", "/oauth/par?x=1", true},
+		{"https://pds.example.com/oauth/par?x=1#y", "/oauth/par", true},
+		{"https://pds.example.com/oauth/./x/../par", "/oauth/par", true},
+		{"https://pds.example.com/../oauth/par", "/oauth/par", true},
+		{"https://pds.example.com/oauth/%2e%2E/oauth/par", "/oauth/par", true},
+		{"https://pds.example.com/oauth/par/..", "/oauth/par", false},
+		{"https://pds.example.com/oauth/par/.", "/oauth/par", false},
+		{"https://pds.example.com/oauth%2Fpar", "/oauth/par", false},
 		{"https://pds.example.com/oauth/token", "/oauth/par", false},
 		{"https://pds.example.com/", "/oauth/par", false},
 		{"https://pds.example.com/xrpc/com.atproto.server.getSession", "/xrpc/com.atproto.repo.createRecord", false},
@@ -395,5 +412,21 @@ func assertProofError(t *testing.T, dm *Manager, h http.Header, token *string, c
 	}
 	if errors.Is(err, ErrUseDpopNonce) != (code == "use_dpop_nonce") {
 		t.Errorf("errors.Is(%v, ErrUseDpopNonce) is wrong", err)
+	}
+}
+
+// As in the reference, typ is compared without case and without its optional
+// "application/" prefix (RFC 7515 4.1.9).
+func TestCheckProofTyp(t *testing.T) {
+	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	s := newTestProofSigner(t)
+	for typ, ok := range map[string]bool{
+		"dpop+jwt": true, "application/dpop+jwt": true, "DPoP+JWT": true,
+		"JWT": false, "": false, "application/application/dpop+jwt": false, "text/dpop+jwt": false,
+	} {
+		_, err := dm.CheckProof(http.MethodPost, "/oauth/par", s.headerWithTyp(t, dm, typ), nil)
+		if (err == nil) != ok {
+			t.Errorf("typ %q: %v", typ, err)
+		}
 	}
 }

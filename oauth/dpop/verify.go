@@ -55,7 +55,9 @@ func verifyProofJWT(raw string) (claims map[string]any, jkt string, err error) {
 		return nil, "", err
 	}
 
-	if typ, _ := header["typ"].(string); typ != "dpop+jwt" {
+	// Case and the "application/" prefix don't matter (RFC 7515 4.1.9).
+	typ, _ := header["typ"].(string)
+	if strings.TrimPrefix(strings.ToLower(typ), "application/") != "dpop+jwt" {
 		return nil, "", unverifiable(`unexpected "typ" JWT header value`, nil)
 	}
 	claims, err = decodeJSONPart(parts[1])
@@ -138,8 +140,32 @@ func checkHtu(htu, reqURL string) error {
 	if err != nil {
 		return fmt.Errorf("parsing the request's own URL: %w", err)
 	}
-	if helpers.OauthNormalizeHtu(u) != helpers.OauthNormalizeHtu(req) {
+	if normalizeURL(u) != normalizeURL(req) {
 		return invalidProof(`DPoP "htu" mismatch`, nil)
 	}
 	return nil
+}
+
+var encodedDot = strings.NewReplacer("%2e", ".", "%2E", ".")
+
+// normalizeURL reduces u to origin plus path, with dot segments resolved as
+// the reference's URL parser does: percent-encoded dots count as dots.
+func normalizeURL(u *url.URL) string {
+	origin := helpers.OauthNormalizeHtu(&url.URL{Scheme: u.Scheme, Host: u.Host})
+	segments := strings.Split(strings.TrimPrefix(u.EscapedPath(), "/"), "/")
+	var path []string
+	for i, segment := range segments {
+		switch encodedDot.Replace(segment) {
+		case "..":
+			path = path[:max(len(path)-1, 0)]
+		case ".":
+		default:
+			path = append(path, segment)
+			continue
+		}
+		if i == len(segments)-1 {
+			path = append(path, "")
+		}
+	}
+	return origin + strings.Join(path, "/")
 }
