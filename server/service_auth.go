@@ -223,17 +223,17 @@ func validateServiceAuthTyp(header, claims map[string]any) error {
 }
 
 // sessionTokenType is the type the reference gives session tokens, for a token
-// with the claims of one, and "" for any other. Cocoon's own don't have a type
-// in the header.
+// with the claims of one, and "" for any other. Cocoon's own have no such type
+// in the header. They name an account in sub and, unlike a service token, no
+// issuer.
 func sessionTokenType(claims map[string]any) string {
-	scope, _ := claims["scope"].(string)
 	switch {
-	case scope == refreshScope:
+	case claims["iss"] != nil || claims["sub"] == nil:
+		return ""
+	case claims["scope"] == refreshScope:
 		return "refresh+jwt"
-	case strings.HasPrefix(scope, "com.atproto."), claims["cnf"] != nil: // cnf: an OAuth token, bound to a key
-		return "at+jwt"
 	}
-	return ""
+	return "at+jwt"
 }
 
 // verifyServiceAuthSignature resolves the issuer and verifies the token's

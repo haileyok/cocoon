@@ -75,7 +75,8 @@ func TestServiceAuthLooksAtTheTypeFirst(t *testing.T) {
 			{"not a token", "garbage", malformed},
 			{"an access token", session.AccessToken, typ("at+jwt")},
 			{"a refresh token", session.RefreshToken, typ("refresh+jwt")},
-			{"an OAuth access token", sign(nil, object{"iss": nil, "lxm": nil, "scope": "atproto", "cnf": object{"jkt": "x"}}), typ("at+jwt")},
+			{"an OAuth access token", sign(nil, object{"iss": nil, "lxm": nil, "sub": account.Did, "scope": "atproto", "cnf": object{"jkt": "x"}}), typ("at+jwt")},
+			{"an access token without a scope", sign(nil, object{"iss": nil, "lxm": nil, "sub": account.Did}), typ("at+jwt")},
 			{"another server's access token", sign(object{"typ": "at+jwt"}, nil), typ("at+jwt")},
 			{"a DPoP proof", sign(object{"typ": "dpop+jwt"}, nil), typ("dpop+jwt")},
 			{"an expired access token", sign(object{"typ": "at+jwt"}, object{"exp": 1}), typ("at+jwt")},
@@ -89,6 +90,7 @@ func TestServiceAuthLooksAtTheTypeFirst(t *testing.T) {
 			{"another key", signJWTWithHeader(t, other, object{"alg": "ES256K"}, object{"iss": account.Did, "aud": s.config.Did, "lxm": m.nsid, "exp": time.Now().Add(time.Minute).Unix()}), badSignature(m.good, "jwt signature does not match jwt issuer")},
 			{"another kind of key", sign(object{"alg": "ES256"}, nil), badSignature(m.good, "could not verify jwt signature")},
 			{"good", sign(nil, nil), m.good},
+			{"good, with a subject", sign(nil, object{"sub": account.Did, "scope": "x"}), m.good},
 		} {
 			if got, _ := askWith(t, s, m.method, "/xrpc/"+m.nsid, "Bearer "+tc.token); got != tc.want {
 				t.Errorf("%s, %s:\n got %v\nwant %v", m.nsid, tc.name, got, tc.want)
