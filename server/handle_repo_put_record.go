@@ -64,6 +64,9 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", req.Collection, action))
 	}
 
+	if err := s.upgradeProfileBlobs(ctx, repo.Repo.Did, req.Collection, req.Rkey, record); err != nil {
+		return recordWriteError(e, logger, err)
+	}
 	prepared, err := prepareRecord(req.Collection, &req.Rkey, record)
 	if err != nil {
 		return recordWriteError(e, logger, err)
