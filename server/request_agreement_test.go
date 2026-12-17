@@ -93,7 +93,7 @@ func TestServiceAuthIsForWhatWasChecked(t *testing.T) {
 	issued := 0
 	for _, a := range ways("aud", aud, otherAud) {
 		for _, l := range ways("lxm", lxm, otherLxm) {
-			for _, e := range []string{"", fmt.Sprintf("&exp=%d", exp), fmt.Sprintf("&exp=%d&aud=%%zz&lxm=;&exp=", exp)} {
+			for _, e := range []string{"", fmt.Sprintf("&exp=%d.5", exp), fmt.Sprintf("&exp=%d.5&aud=%%zz&lxm=;&exp=", exp)} {
 				target := "/xrpc/com.atproto.server.getServiceAuth?" + a + "&" + l + e
 				w := send(http.MethodGet, target, "")
 				var res struct{ Token string }

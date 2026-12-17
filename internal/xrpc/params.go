@@ -51,17 +51,17 @@ func CheckParams(m *lexicon.Method) echo.MiddlewareFunc {
 			e.Set(paramsKey, p)
 			sent := e.Request().URL.RawQuery
 			if q := lexicon.PlainQuery(sent); q != sent {
-				setQuery(e, q)
+				SetQuery(e, q)
 			}
 			return next(e)
 		}
 	}
 }
 
-// setQuery replaces the request's query. e.QueryParam parses the query when it
+// SetQuery replaces the request's query. e.QueryParam parses the query when it
 // is first called and keeps the result, so changing the URL is not enough once
 // something has called it.
-func setQuery(e echo.Context, query string) {
+func SetQuery(e echo.Context, query string) {
 	r := e.Request()
 	if e.Get(originalURIKey) == nil {
 		e.Set(originalURIKey, r.URL.String())

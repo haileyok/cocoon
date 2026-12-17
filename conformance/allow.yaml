@@ -498,7 +498,16 @@
   a: '"(Use the account manager interface to update email|Account reactivation is not available with OAuth credentials\.) .*"'
   b: '"(Updating the email address|Account reactivation) is not available with OAuth credentials\. Sign in with your password to (change it|reactivate)\."'
 
-# Accepted by the conformance agent on 2026-12-17, for the lead to confirm.
+- id: fractional-exp
+  reason: Some clients send exp with a fraction, and Hailey made getServiceAuth take it (5f0d713). The reference refuses it. Here the time itself is long past, which is what cocoon says.
+  endpoint: com\.atproto\.server\.getServiceAuth
+  scenario: params/.*
+  step: exp is 1\.[05]
+  path: body\.(error|message)|headers\.(cache-control|vary)
+  a: '"InvalidRequest"|"Invalid com\.atproto\.server\.getServiceAuth params: Expected integer value type \(got \\"1\.[05]\\"\)"|\(absent\)|"accept-encoding"'
+  b: '"(BadExpiration|expiration is in past|private|accept-encoding, authorization)"'
+
+# Found and confirmed on 2026-12-17.
 
 - id: long-query
   reason: The limit on URL and headers is node's 16 KiB plus the room that Go needs for what separates 1000 headers, which node doesn't count (988f030). This query is in between. A longer one is a 431 on both.

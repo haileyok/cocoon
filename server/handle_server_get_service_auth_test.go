@@ -221,8 +221,6 @@ func TestServiceAuthRefusals(t *testing.T) {
 		{name: "within the minute, without a method", in: 50 * time.Second, want: ok},
 		{name: "after it, without a method", in: 70 * time.Second, want: authAnswer{400, "BadExpiration", "cannot request a method-less token with an expiration more than a minute in the future"}},
 		{name: "not a number", exp: "soon", want: authAnswer{400, "InvalidRequest", `Invalid com.atproto.server.getServiceAuth params: Expected integer value type (got "soon")`}},
-		{name: "a fraction", exp: "1800000000.5", want: authAnswer{400, "InvalidRequest", `Invalid com.atproto.server.getServiceAuth params: Expected integer value type (got "1800000000.5")`}},
-		{name: "a whole number with a point", exp: "1800000000.0", want: authAnswer{400, "InvalidRequest", `Invalid com.atproto.server.getServiceAuth params: Expected integer value type (got "1800000000.0")`}},
 		{name: "not a method", lxm: "timeline", want: authAnswer{400, "InvalidRequest", `Invalid com.atproto.server.getServiceAuth params: Invalid NSID (got "timeline")`}},
 		{name: "protected", lxm: "com.atproto.server.updateEmail", want: authAnswer{400, "InvalidRequest", "cannot request a service auth token for the following protected method: com.atproto.server.updateEmail"}},
 		{name: "protected, and too late", exp: "1", lxm: "com.atproto.server.updateEmail", want: authAnswer{400, "BadExpiration", "expiration is in past"}},

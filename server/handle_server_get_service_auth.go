@@ -14,6 +14,20 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
+// wholeServiceAuthExp drops the fraction from getServiceAuth's exp. The lexicon
+// says it is an integer and the reference refuses a fraction, but some clients
+// send one, so cocoon has taken it since 5f0d713.
+func wholeServiceAuthExp(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		q := e.Request().URL.Query()
+		if whole, fraction, ok := strings.Cut(q.Get("exp"), "."); ok && strings.Trim(fraction, "0123456789") == "" {
+			q.Set("exp", whole)
+			xrpc.SetQuery(e, q.Encode())
+		}
+		return next(e)
+	}
+}
+
 func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 	params, err := xrpc.GetParams(e, "com.atproto.server.getServiceAuth")
 	if err != nil {
