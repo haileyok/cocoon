@@ -16,6 +16,7 @@ import (
 
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
@@ -147,7 +148,10 @@ func (l *legacyCocoon) apply(writes ...legacyWrite) {
 	if err := lrepoPersist(ctx, l.db, res); err != nil {
 		l.t.Fatal(err)
 	}
-	if _, _, err := indexRecords(ctx, l.s.db, l.did, res.Signed.Rev, entries, nil); err != nil {
+	if err := l.s.db.Transaction(ctx, func(tx *db.DB) error {
+		_, _, err := indexRecords(ctx, tx, l.did, res.Signed.Rev, entries, nil)
+		return err
+	}); err != nil {
 		l.t.Fatal(err)
 	}
 	l.setHead(res.Commit, res.Signed.Rev)

@@ -137,7 +137,8 @@ func (bs *SqliteBlockstore) PutMany(blocks []carutil.Block) error {
 	return nil
 }
 
-// DeleteMany removes blocks from the database in one transaction.
+// DeleteMany removes blocks from the database. Call it in a transaction: if it
+// fails, some of them may be gone.
 func (bs *SqliteBlockstore) DeleteMany(ctx context.Context, cids []cbor.CID) error {
 	if len(cids) == 0 {
 		return nil
@@ -146,7 +147,7 @@ func (bs *SqliteBlockstore) DeleteMany(ctx context.Context, cids []cbor.CID) err
 	for i, c := range cids {
 		raw[i] = c.Bytes()
 	}
-	if err := bs.DeleteRaw(ctx, raw); err != nil {
+	if err := bs.deleteRaw(ctx, bs.db, raw); err != nil {
 		return err
 	}
 	for _, c := range cids {
@@ -161,16 +162,17 @@ func (bs *SqliteBlockstore) DeleteRaw(ctx context.Context, raw [][]byte) error {
 	if len(raw) == 0 {
 		return nil
 	}
+	return bs.db.Transaction(ctx, func(tx *db.DB) error { return bs.deleteRaw(ctx, tx, raw) })
+}
+
+func (bs *SqliteBlockstore) deleteRaw(ctx context.Context, tx *db.DB, raw [][]byte) error {
 	if bs.readonly {
 		return fmt.Errorf("cannot delete from readonly blockstore")
 	}
-	did := bs.did
-	return bs.db.Transaction(ctx, func(tx *db.DB) error {
-		for _, c := range raw {
-			if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid = ?", nil, did, c).Error; err != nil {
-				return err
-			}
+	for _, c := range raw {
+		if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid = ?", nil, bs.did, c).Error; err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
