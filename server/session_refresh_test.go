@@ -326,7 +326,7 @@ func TestSessionOfAccountInSpecialState(t *testing.T) {
 		"POST com.atproto.server.createAppPassword":  {},
 		"GET com.atproto.space.getSpace":             {deleted: answer{400, "NotFound", "Repo not found"}},
 		"GET com.atproto.space.listSpaces":           {deleted: answer{400, "NotFound", "Repo not found"}},
-		"GET com.atproto.space.getRecord":            {deleted: answer{400, "RepoNotFound", "Could not find repo for DID: %s"}},
+		"GET com.atproto.space.getRecord":            {deleted: answer{400, "RepoNotFound", "Could not find repo for DID: did:plc:other"}},
 		"GET com.atproto.space.getRepo":              {deleted: answer{400, "RepoNotFound", "Could not find repo for DID: %s"}},
 		"POST com.atproto.space.createRecord":        {},
 		"GET com.atproto.memberspace.listMembers":    {deleted: answer{400, "NotFound", "Repo not found"}},
@@ -357,7 +357,7 @@ func TestSessionOfAccountInSpecialState(t *testing.T) {
 				}
 				switch nsid {
 				case "com.atproto.space.getRecord":
-					target += "&repo=" + acct.Did + "&collection=com.example.r&rkey=self"
+					target += "&repo=did:plc:other&collection=com.example.r&rkey=self"
 				case "com.atproto.space.getRepo":
 					target += "&repo=" + acct.Did
 				}

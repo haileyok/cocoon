@@ -121,7 +121,7 @@ func (s *Server) refuseEndedSession(e echo.Context, claims *sessionClaims) error
 	method := strings.TrimPrefix(e.Path(), "/xrpc/")
 	switch {
 	case deleted:
-		return xrpc.Write(e, deletedAccountError(method, claims.Did))
+		return xrpc.Write(e, deletedAccountError(e, method, claims.Did))
 	case !repo.TakenDown():
 		return xrpc.Fail(e, http.StatusBadRequest, "ExpiredToken", "Token has been revoked")
 	case method == "com.atproto.server.getSession":
@@ -136,7 +136,7 @@ func (s *Server) refuseEndedSession(e echo.Context, claims *sessionClaims) error
 // whose account is gone. Most look the account up first (AuthVerifier's
 // findAccount), and the rest fail where they need it. What fails there with a
 // server error, as getServiceAuth does, gets the first answer here.
-func deletedAccountError(method, did string) error {
+func deletedAccountError(e echo.Context, method, did string) error {
 	switch method {
 	case "com.atproto.server.getSession", "com.atproto.server.refreshSession":
 		return errNoAccountInfo(did)
@@ -159,7 +159,11 @@ func deletedAccountError(method, did string) error {
 		"com.atproto.space.listBlobs",
 		"com.atproto.space.listRecords",
 		"com.atproto.space.listRepoOps":
-		return xrpc.NewError(http.StatusBadRequest, "RepoNotFound", "Could not find repo for DID: "+did)
+		params, err := xrpc.GetParams(e, method)
+		if err != nil {
+			return err
+		}
+		return xrpc.NewError(http.StatusBadRequest, "RepoNotFound", "Could not find repo for DID: "+params.String("repo"))
 	}
 	return xrpc.NewError(http.StatusForbidden, "AccountNotFound", "Account not found")
 }
