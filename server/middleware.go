@@ -232,7 +232,9 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 
 	if repo == nil {
 		maybeRepo, err := s.getRepoActorByDid(ctx, claims["sub"].(string))
-		if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return helpers.InvalidTokenError(e) // deleted since the check above
+		} else if err != nil {
 			logger.Error("error fetching repo", "error", err)
 			return helpers.ServerError(e, nil)
 		}

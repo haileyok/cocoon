@@ -14,8 +14,10 @@ import (
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
+	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
@@ -228,7 +230,7 @@ func (s *Server) setRepoTakedown(ctx context.Context, did string, applied bool, 
 		// Like the reference PDS's takedownAccount, a takedown also ends every
 		// session in the same transaction: legacy, OAuth, and pending OAuth
 		// authorizations. Bumping session_version invalidates browser cookies.
-		err := s.db.Transaction(ctx, func(tx *db.DB) error {
+		return s.setAccountStatus(ctx, did, false, func(tx *db.DB) error {
 			if err := tx.Exec(ctx, "UPDATE repos SET takedown_ref = ?, session_version = session_version + 1 WHERE did = ?", nil, r, did).Error; err != nil {
 				return err
 			}
@@ -244,52 +246,80 @@ func (s *Server) setRepoTakedown(ctx context.Context, did string, applied bool, 
 			}
 			return nil
 		})
-		if err != nil {
-			return err
-		}
-	} else {
-		if err := s.db.Exec(ctx, "UPDATE repos SET takedown_ref = NULL WHERE did = ?", nil, did).Error; err != nil {
-			return err
-		}
 	}
-
-	// Announce the resulting status either way, so relays and AppViews stop
-	// (or resume) serving the account.
-	return s.emitAccountStatus(ctx, did)
+	return s.setAccountStatus(ctx, did, false, func(tx *db.DB) error {
+		return tx.Exec(ctx, "UPDATE repos SET takedown_ref = NULL WHERE did = ?", nil, did).Error
+	})
 }
 
-// emitAccountStatus sends an #account event with the account's stored
-// status. Reading it back, rather than deriving it from the change just made,
-// keeps a takedown reported while deactivation is toggled underneath it.
-func (s *Server) emitAccountStatus(ctx context.Context, did string) error {
-	var repo models.Repo
-	if err := s.db.First(ctx, &repo, "did = ?", did).Error; err != nil {
-		return err
-	}
-	s.evtman.AddEvent(context.TODO(), &firehose.Event{
-		RepoAccount: &comatproto.SyncSubscribeRepos_Account{
-			Active: repo.Active(),
-			DID:    did,
-			Status: optString(repo.Status()),
-			Seq:    time.Now().UnixMicro(),
-			Time:   httpclient.FormatISO8601(time.Now()),
-		},
+// setAccountStatus runs change, which updates did's status, and stores the
+// events announcing the result in the same transaction: a status relays were
+// never told of would stay wrong there until the next change. The #account
+// event carries the stored status, read back after the change, so a takedown
+// is still reported while deactivation is toggled underneath it.
+//
+// With reactivate, an account that ends up active also has its handle and
+// head announced, as the reference's sequenceAccountActivation does. Writes
+// made while it was inactive sent no events, so relays need the current head
+// to verify the next #commit against. The caller holds the repo write lock.
+func (s *Server) setAccountStatus(ctx context.Context, did string, reactivate bool, change func(tx *db.DB) error) error {
+	return s.evtpersister.persistEvents(ctx, func(tx *db.DB) ([]*firehose.Event, error) {
+		if err := change(tx); err != nil {
+			return nil, err
+		}
+		var repo models.RepoActor
+		if err := tx.Raw(ctx, "SELECT r.*, a.* FROM repos r LEFT JOIN actors a ON r.did = a.did WHERE r.did = ?", nil, did).Scan(&repo).Error; err != nil {
+			return nil, err
+		}
+		if repo.Repo.Did == "" {
+			return nil, gorm.ErrRecordNotFound
+		}
+		now := httpclient.FormatISO8601(time.Now())
+		events := []*firehose.Event{{
+			RepoAccount: &comatproto.SyncSubscribeRepos_Account{Active: repo.Active(), DID: did, Status: optString(repo.Status()), Time: now},
+		}}
+		if !reactivate || !repo.Active() {
+			return events, nil
+		}
+		events = append(events, &firehose.Event{
+			RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did, Handle: gt.Some(repo.Handle), Time: now},
+		})
+		if len(repo.Root) == 0 {
+			return events, nil
+		}
+		root, err := cbor.ParseCIDBytes(repo.Root)
+		if err != nil {
+			return nil, fmt.Errorf("casting repo root for sync event: %w", err)
+		}
+		commit, err := sqlite_blockstore.NewReadOnly(ctx, did, tx).GetBlock(root)
+		if err != nil {
+			return nil, fmt.Errorf("reading head for sync event: %w", err)
+		}
+		blocks, err := syncCar(root, commit)
+		if err != nil {
+			return nil, err
+		}
+		return append(events, &firehose.Event{
+			RepoSync: &comatproto.SyncSubscribeRepos_Sync{DID: did, Rev: repo.Rev, Blocks: blocks, Time: time.Now().Format(time.RFC3339Nano)},
+		}), nil
 	})
-	return nil
 }
 
 // setRepoDeactivated applies or clears account deactivation, matching what
-// com.atproto.server.deactivateAccount (and activateAccount) do, and emits the
-// matching #account firehose event.
+// com.atproto.server.deactivateAccount and activateAccount do, and emits the
+// matching firehose events.
 func (s *Server) setRepoDeactivated(ctx context.Context, did string, applied bool) error {
 	unlock := s.lockRepoWrite(did)
 	defer unlock()
+	return s.storeDeactivated(ctx, did, applied)
+}
 
-	if err := s.db.Exec(ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, applied, did).Error; err != nil {
-		return err
-	}
-
-	return s.emitAccountStatus(ctx, did)
+// storeDeactivated is setRepoDeactivated for a caller that holds the repo
+// write lock.
+func (s *Server) storeDeactivated(ctx context.Context, did string, applied bool) error {
+	return s.setAccountStatus(ctx, did, !applied, func(tx *db.DB) error {
+		return tx.Exec(ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, applied, did).Error
+	})
 }
 
 // optString converts a nullable string to an atmos option.

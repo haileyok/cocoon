@@ -298,7 +298,10 @@ func (p *spacePDS) newOAuthSession(a *actor, scope string) *dpopSession {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok := "oauth-" + uuid.NewString()
+	// Shaped as the endpoint's: once it is deleted, the shape decides how it is
+	// refused.
+	part := base64.RawURLEncoding.EncodeToString
+	tok := part([]byte(`{"alg":"ES256","typ":"at+jwt"}`)) + "." + part([]byte(`{"cnf":{"jkt":"`+jkt+`"},"jti":"`+uuid.NewString()+`"}`)) + "." + part([]byte("signature"))
 	row := provider.OauthToken{
 		ClientId:       "http://localhost",
 		Parameters:     provider.ParRequest{Scope: p.s.expandScopes(context.Background(), scope, a.did), DpopJkt: &jkt},
