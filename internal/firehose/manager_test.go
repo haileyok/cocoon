@@ -123,3 +123,48 @@ func TestSubscribeBatchIsNotRepeatedAtCrossover(t *testing.T) {
 		t.Fatalf("delivered seqs %v, want each of 1 to 3 once", got)
 	}
 }
+
+// A consumer that disconnects while its replay runs must not disturb the
+// others: it used to join the live stream after its queue was closed, and the
+// send on that closed queue aborted the broadcast for everyone behind it.
+func TestSubscribeGoneDuringReplayDoesNotCostOthersEvents(t *testing.T) {
+	p := &memPersister{}
+	em := NewEventManager(p)
+	replaying, resume, second := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	p.onPlayback = func(n int) {
+		switch n {
+		case 1:
+			close(replaying)
+			<-resume
+		case 2:
+			<-second // hold the window between joining and noticing open
+		}
+	}
+	defer once.Do(func() { close(second) })
+
+	since := int64(0)
+	_, gone, err := em.Subscribe(context.Background(), "gone", nil, &since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-replaying
+	gone()
+	close(resume)
+	time.Sleep(50 * time.Millisecond) // let it join, if it is going to
+
+	ch, cancel, err := em.Subscribe(context.Background(), "live", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	const n = 32
+	var want []int64
+	for i := range n {
+		_ = p.Persist(context.Background(), accountEvent())
+		want = append(want, int64(i+1))
+	}
+	if got := readSeqs(t, ch, n); !slices.Equal(got, want) {
+		t.Fatalf("delivered seqs %v, want 1 to %d", got, n)
+	}
+}
