@@ -227,6 +227,13 @@ func (s *Server) handleAccountSigninGet(e echo.Context) error {
 
 	queryParams := oauthReturnQuery(e.QueryParams().Encode())
 	appName, appHost, authReq := s.oauthRequestApp(ctx, queryParams)
+	switch {
+	case authReq != nil:
+		accounts = accountsFor(sess, authReq, accounts)
+	case queryParams != "":
+		// What can't be read may ask for a new sign-in.
+		accounts = nil
+	}
 	username := e.QueryParam("login_hint")
 	if username == "" && authReq != nil && authReq.Parameters.LoginHint != nil {
 		username = *authReq.Parameters.LoginHint
@@ -279,6 +286,7 @@ func (s *Server) finishSignin(e echo.Context, sess *sessions.Session, repo *mode
 	s.applyAccountSessionOptions(sess, int(AccountSessionMaxAge.Seconds()))
 	setActiveSessionDid(sess, repo.Repo.Did)
 	sess.Values["version:"+repo.Repo.Did] = repo.SessionVersion
+	recordSigninRequest(sess, repo.Repo.Did, returnQuery)
 	if err := sess.Save(e.Request(), e.Response()); err != nil {
 		return err
 	}

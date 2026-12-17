@@ -3,11 +3,14 @@ package server
 import (
 	"context"
 	"errors"
+	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/gorilla/sessions"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/oauth"
+	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/jcalabro/atmos"
 	"gorm.io/gorm"
 )
@@ -15,6 +18,11 @@ import (
 const (
 	sessionDidKey  = "did"
 	sessionDidsKey = "dids"
+
+	// The authorization request that the latest sign-in with one was made
+	// for, and the account signed in to.
+	signinRequestKey    = "signin_request"
+	signinRequestDidKey = "signin_request_did"
 )
 
 func normalizeSessionDids(dids []string) []string {
@@ -106,6 +114,47 @@ func setActiveSessionDid(sess *sessions.Session, did string) bool {
 	}
 	sess.Values[sessionDidKey] = did
 	return true
+}
+
+// recordSigninRequest remembers that the user signed in to did for the
+// authorization request in query, if there is one.
+func recordSigninRequest(sess *sessions.Session, did, query string) {
+	q, err := url.ParseQuery(query)
+	if err != nil {
+		return
+	}
+	id, err := oauth.DecodeRequestUri(q.Get("request_uri"))
+	if err != nil || len(id) > maxSigninRequestBytes {
+		return
+	}
+	sess.Values[signinRequestKey] = id
+	sess.Values[signinRequestDidKey] = did
+}
+
+// maxSigninRequestBytes leaves room for any id that PAR returns, and keeps
+// one made up by the browser from outgrowing the session's cookie.
+const maxSigninRequestBytes = 64
+
+// canContinueAs reports whether the user may answer req as did, an account in
+// the session. With prompt=login that takes a sign-in made for this request,
+// so one made before it began doesn't count. The reference binds the token it
+// gives out at sign-in to the request in the same way.
+func canContinueAs(sess *sessions.Session, req *provider.OauthAuthorizationRequest, did string) bool {
+	if req.Parameters.Prompt == nil || *req.Parameters.Prompt != "login" {
+		return true
+	}
+	return sess.Values[signinRequestKey] == req.RequestId && sess.Values[signinRequestDidKey] == did
+}
+
+// accountsFor returns the accounts as which the user may answer req.
+func accountsFor(sess *sessions.Session, req *provider.OauthAuthorizationRequest, accounts []models.RepoActor) []models.RepoActor {
+	var out []models.RepoActor
+	for _, a := range accounts {
+		if canContinueAs(sess, req, a.Repo.Did) {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func removeSessionDid(sess *sessions.Session, did string) {
