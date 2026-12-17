@@ -23,6 +23,17 @@ func (s *Server) handleSyncGetRepo(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
+	buf := new(bytes.Buffer)
+	ok, err := s.writeRepoCAR(ctx, buf, did)
+	if err != nil {
+		logger.Error("error reading repo", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+	if ok {
+		return e.Stream(200, "application/vnd.ipld.car", bytes.NewReader(buf.Bytes()))
+	}
+
+	// The read found no head, or no blocks. Answer as the account stands.
 	urepo, err := s.getRepoActorByDid(ctx, did)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
@@ -31,51 +42,68 @@ func (s *Server) handleSyncGetRepo(e echo.Context) error {
 		s.logger.Error("error looking up repo", "endpoint", "com.atproto.sync.getRepo", "error", err)
 		return helpers.ServerError(e, nil)
 	}
-
-	rc, err := repoRootCID(urepo.Root)
-	if err != nil {
+	if _, err := repoRootCID(urepo.Root); err != nil {
 		return err
 	}
-
-	hb, err := carutil.Header(rc)
-	if err != nil {
-		logger.Error("error encoding car header", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	buf := new(bytes.Buffer)
-
-	if _, err := buf.Write(hb); err != nil {
-		logger.Error("error writing to car", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := s.writeRepoBlocks(ctx, buf, urepo.Repo.Did); err != nil {
-		logger.Error("error reading repo blocks", "error", err)
-		return err
-	}
-
-	return e.Stream(200, "application/vnd.ipld.car", bytes.NewReader(buf.Bytes()))
+	// A head now, but the read found none, or no blocks with it: the first
+	// commit landed after the read, or the blocks are missing.
+	logger.Error("repo has a head but no blocks were read with it", "did", did)
+	return helpers.ServerError(e, nil)
 }
 
-// writeRepoBlocks appends every stored block of did to w as CAR block
-// sections, oldest rev first. It reads rows directly rather than through
-// gorm structs: for a large repo, decoding hundreds of thousands of rows into
-// models.Block dominated getRepo's time.
-func (s *Server) writeRepoBlocks(ctx context.Context, w io.Writer, did string) error {
-	rows, err := s.db.Raw(ctx, "SELECT cid, value FROM blocks WHERE did = ? ORDER BY rev ASC", nil, did).Rows()
+// writeRepoCAR writes did's repo to w as a CAR: a header naming the head
+// commit, then every stored block of did, oldest rev first. It reports false,
+// having written nothing, when it finds no head or no blocks.
+//
+// The head and the blocks come from one statement, so from one snapshot, on
+// SQLite and on Postgres. A write commits its new head and deletes the
+// blocks the old head no longer shares in one transaction, so a head read
+// in a statement of its own could be paired with blocks from after it was
+// replaced: a CAR missing its own commit. The head is an uncorrelated scalar
+// subquery, which both databases evaluate once, so the blocks are still read
+// in order straight off idx_blocks_by_rev. A join from repos to blocks reads
+// one snapshot too, but sorts every block: on Postgres always, and on SQLite
+// once ANALYZE has seen a repos table of one row.
+//
+// It reads rows directly rather than through gorm structs: for a large repo,
+// decoding hundreds of thousands of rows into models.Block dominated
+// getRepo's time.
+func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did string) (bool, error) {
+	rows, err := s.db.Raw(ctx, repoCARQuery, nil, did, did).Rows()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer rows.Close()
-	var cid, value sql.RawBytes
+	var root, cid, value sql.RawBytes
+	headed := false
 	for rows.Next() {
-		if err := rows.Scan(&cid, &value); err != nil {
-			return err
+		if err := rows.Scan(&root, &cid, &value); err != nil {
+			return false, err
+		}
+		if !headed {
+			rc, err := repoRootCID(root)
+			if err != nil {
+				// No repo row, or no head: the caller tells which.
+				return false, nil
+			}
+			hb, err := carutil.Header(rc)
+			if err != nil {
+				return false, err
+			}
+			if _, err := w.Write(hb); err != nil {
+				return false, err
+			}
+			headed = true
 		}
 		if err := carutil.WriteBlock(w, cid, value); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return headed, nil
 }
+
+// repoCARQuery is writeRepoCAR's one statement. It takes did twice.
+const repoCARQuery = "SELECT (SELECT root FROM repos WHERE did = ?) AS root, cid, value FROM blocks WHERE did = ? ORDER BY rev ASC"
