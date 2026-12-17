@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -405,38 +406,48 @@ func TestLoginLimiterKeyCap(t *testing.T) {
 	}
 }
 
+// loginDayCount is identifier's count from ip in l's day window at now: what
+// the attackers in these tests are assumed to know, so as to play their
+// best.
+func loginDayCount(l *loginLimiter, identifier, ip string, now time.Time) int {
+	p := &l.windows[1]
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.keys.entries[loginKey(identifier, ip)]
+	if e == nil || now.Sub(e.starts[0]) >= loginLimits[1].window {
+		return 0
+	}
+	return e.counts[0]
+}
+
 // loginFlushAttack runs, for one day, the attack review measured against
-// plain LRU eviction: k IPv4 hosts each guess at one account until refused,
-// then together send the pools' cap of fresh identifiers, perKey attempts
-// each, so that under LRU their keys for the account are evicted and counted
-// afresh; and repeat. Time moves in five-minute steps, at the limits'
-// pace. It returns the fewest and most guesses any host got.
-func loginFlushAttack(l *loginLimiter, k, perKey int) (fewest, most int) {
+// plain LRU eviction: k IPv4 hosts each guess at one account until the day's
+// guesses are spent, then together send the pools' cap of fresh
+// identifiers, perKey attempts each, so that under LRU their keys for the
+// account are evicted and counted afresh; and repeat. Time moves in
+// five-minute steps, at the limits' pace. It returns each host's guesses.
+func loginFlushAttack(l *loginLimiter, k, perKey int) []int {
 	attempt := loginFrom(l)
 	host := func(h int) string { return fmt.Sprintf("198.18.%d.%d", h>>8, h&255) }
 	fiveLimit, dayLimit := loginLimits[0].limit, loginLimits[1].limit
 	start := time.Unix(1_000_000, 0)
 	guesses := make([]int, k)
-	cycle := make([]int, k) // guesses since the last flush
 	fresh, flushed, flushing := 0, 0, false
 	for step := time.Duration(0); step < loginLimits[1].window; step += loginLimits[0].window {
 		now := start.Add(step)
 		if !flushing {
 			done := 0
 			for h := range k {
-				// A new step is a new five-minute window. A refusal on the
-				// step's first guess means the day's guesses are spent.
-				for n := 0; n < fiveLimit && cycle[h] < dayLimit; n++ {
+				// A new step is a new five-minute window. A refusal here is
+				// the host's own client limit, which flushing may have
+				// spent: wait for the next step.
+				for n := 0; n < fiveLimit && loginDayCount(l, "victim.test", host(h), now) < dayLimit; n++ {
 					if !attempt(host(h), "victim.test", now) {
-						if n == 0 {
-							cycle[h] = dayLimit
-						}
 						break
 					}
 					guesses[h]++
-					cycle[h]++
 				}
-				if cycle[h] >= dayLimit {
+				if loginDayCount(l, "victim.test", host(h), now) >= dayLimit {
 					done++
 				}
 			}
@@ -461,41 +472,38 @@ func loginFlushAttack(l *loginLimiter, k, perKey int) (fewest, most int) {
 			}
 			if flushed >= defaultPoolKeys {
 				flushing = false
-				clear(cycle)
 			}
 		}
 	}
-	fewest, most = guesses[0], guesses[0]
-	for _, g := range guesses {
-		fewest, most = min(fewest, g), max(most, g)
-	}
-	return fewest, most
+	return guesses
 }
 
 // The day pool evicts hot keys last, so hosts working together can't flush a
 // guesser's key out with fresh identifiers and start its day's count again.
-// Under plain LRU the same attack gets several times the day's guesses. Nor
-// can they with two attempts per identifier, which a low hotAt would make
-// hot.
+// Under plain LRU the same attack gets every host several times the day's
+// guesses. Nor can they with two attempts per identifier, which a low hotAt
+// would make hot.
 func TestLoginDayPoolResistsFlushing(t *testing.T) {
 	const hosts = 10
 	dayLimit := loginLimits[1].limit
 
-	var lru int
+	var lru []int
 	func() {
 		defer func(hotAt int) { loginDayHotAt = hotAt }(loginDayHotAt)
 		loginDayHotAt = 0
-		_, lru = loginFlushAttack(&loginLimiter{}, hosts, 1)
+		lru = loginFlushAttack(&loginLimiter{}, hosts, 1)
 	}()
-	if lru < 2*dayLimit {
-		t.Fatalf("under plain LRU, the attack got %d guesses for its best host, want at least %d: the attack is not testing anything", lru, 2*dayLimit)
+	if slices.Min(lru) < 2*dayLimit {
+		t.Fatalf("under plain LRU, the attack got %v guesses for its hosts, want at least %d each: the attack is not testing anything", lru, 2*dayLimit)
 	}
 
 	for _, perKey := range []int{1, 2} {
-		fewest, most := loginFlushAttack(&loginLimiter{}, hosts, perKey)
-		if fewest != dayLimit || most != dayLimit {
-			t.Fatalf("%d hosts flushing the pools, %d attempts per fresh identifier, got %d to %d guesses each at one account in a day, want exactly %d (plain LRU, one attempt each: up to %d)",
-				hosts, perKey, fewest, most, dayLimit, lru)
+		got := loginFlushAttack(&loginLimiter{}, hosts, perKey)
+		for h, n := range got {
+			if n != dayLimit {
+				t.Fatalf("%d hosts flushing the pools, %d attempts per fresh identifier: host %d got %d guesses at one account in a day (all: %v), want exactly %d (plain LRU, one attempt each: %d to %d)",
+					hosts, perKey, h, n, got, dayLimit, slices.Min(lru), slices.Max(lru))
+			}
 		}
 	}
 }

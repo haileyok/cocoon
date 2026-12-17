@@ -49,10 +49,11 @@ const loginKeyBytes = 16
 // key hot: the five-minute limit. The day pool evicts hot keys only when no
 // cold key is left. Under plain LRU, hosts working together could push a
 // guesser's key out with fresh identifiers, one attempt each, and get the
-// day's 300 guesses again each time (ten hosts got 900 a day each). Now that
-// takes filling the pool with hot keys, 30 attempts each, or guessing fewer
-// than 30 times per key. A lower bar makes flushing cheap again: at two, ten
-// hosts sending two attempts per fresh identifier got 600 a day each.
+// day's 300 guesses again each time (ten hosts got 1380 to 1500 a day each).
+// Now that takes filling the pool with hot keys, 30 attempts each, or
+// guessing fewer than 30 times per key. A lower bar makes flushing cheap
+// again: at two, ten hosts sending two attempts per fresh identifier got 900
+// a day each.
 var loginDayHotAt = loginLimits[0].limit
 
 // loginLimiter applies loginClientLimits per client, then loginLimits per
