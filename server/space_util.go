@@ -2,11 +2,9 @@ package server
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -16,6 +14,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
@@ -23,52 +22,31 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// xrpcError is an XRPC error response.
-type xrpcError struct {
-	Status  int
-	Name    string
-	Message string
-	// Header is set on the response, e.g. WWW-Authenticate.
-	Header map[string]string
+func errInvalid(name, format string, args ...any) *xrpc.Error {
+	return xrpc.NewError(http.StatusBadRequest, name, fmt.Sprintf(format, args...))
 }
 
-func (e *xrpcError) Error() string { return e.Name + ": " + e.Message }
-
-func errInvalid(name, format string, args ...any) *xrpcError {
-	if name == "" {
-		name = "InvalidRequest"
-	}
-	return &xrpcError{Status: 400, Name: name, Message: fmt.Sprintf(format, args...)}
+func errForbidden(format string, args ...any) *xrpc.Error {
+	return xrpc.NewError(http.StatusForbidden, "Forbidden", fmt.Sprintf(format, args...))
 }
 
-func errForbidden(format string, args ...any) *xrpcError {
-	return &xrpcError{Status: 403, Name: "Forbidden", Message: fmt.Sprintf(format, args...)}
-}
-
-func errAuthRequired(name, format string, args ...any) *xrpcError {
-	if name == "" {
-		name = "AuthenticationRequired"
-	}
-	return &xrpcError{Status: 401, Name: name, Message: fmt.Sprintf(format, args...)}
+func errAuthRequired(name, format string, args ...any) *xrpc.Error {
+	return xrpc.NewError(http.StatusUnauthorized, name, fmt.Sprintf(format, args...))
 }
 
 var (
-	errSpaceNotFound = func() *xrpcError { return errInvalid("SpaceNotFound", "Space not found") }
+	errSpaceNotFound = func() *xrpc.Error { return errInvalid("SpaceNotFound", "Space not found") }
 )
 
-// writeSpaceResult writes a handler's result: an *xrpcError, another error
-// (500), a nil body (an empty 200), or a JSON body.
+// writeSpaceResult writes a handler's result: an error, a nil body (an empty
+// 200), or a JSON body.
 func writeSpaceResult(e echo.Context, body any, err error) error {
 	if err != nil {
-		var xe *xrpcError
-		if errors.As(err, &xe) {
-			for k, v := range xe.Header {
-				e.Response().Header().Set(k, v)
-			}
-			return e.JSON(xe.Status, map[string]string{"error": xe.Name, "message": xe.Message})
+		var scope *insufficientScopeError
+		if errors.As(err, &scope) {
+			e.Response().Header().Set("WWW-Authenticate", fmt.Sprintf(`DPoP error="insufficient_scope", error_description="Missing required scope %s"`, scope.needed))
 		}
-		slog.Error("space request failed", "path", e.Request().URL.Path, "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.Write(e, err)
 	}
 	if body == nil {
 		return e.NoContent(http.StatusOK)
@@ -76,98 +54,14 @@ func writeSpaceResult(e echo.Context, body any, err error) error {
 	return e.JSON(http.StatusOK, body)
 }
 
-// bindSpaceJSON decodes a JSON request body.
-func bindSpaceJSON(e echo.Context, dst any) error {
-	b, err := io.ReadAll(io.LimitReader(e.Request().Body, 2<<20))
-	if err != nil {
-		return errInvalid("", "could not read the request body")
-	}
-	if err := json.Unmarshal(b, dst); err != nil {
-		return errInvalid("", "Invalid request body: %v", err)
-	}
-	return nil
-}
-
-// parseSpaceParam validates a space-ref param.
-func parseSpaceParam(name, v string) (space.Ref, error) {
-	if v == "" {
-		return space.Ref{}, errInvalid("", "Params must have the property %q", name)
-	}
+// toSpaceRef parses a space-ref that a lexicon has checked. The lexicon lets one
+// carry a fragment, which names no space.
+func toSpaceRef(v string) (space.Ref, error) {
 	ref, err := space.ParseRef(v)
 	if err != nil {
-		return space.Ref{}, errInvalid("", "%s must be a valid space reference", name)
+		return space.Ref{}, errInvalid("InvalidSpaceUri", "Not a space uri: %s", v)
 	}
 	return ref, nil
-}
-
-func parseDIDParam(name, v string) (string, error) {
-	if v == "" {
-		return "", errInvalid("", "Params must have the property %q", name)
-	}
-	if _, err := atmos.ParseDID(v); err != nil {
-		return "", errInvalid("", "%s must be a valid did", name)
-	}
-	return v, nil
-}
-
-func parseNSIDParam(name, v string, required bool) (string, error) {
-	if v == "" {
-		if required {
-			return "", errInvalid("", "Params must have the property %q", name)
-		}
-		return "", nil
-	}
-	if _, err := atmos.ParseNSID(v); err != nil {
-		return "", errInvalid("", "%s must be a valid nsid", name)
-	}
-	return v, nil
-}
-
-func parseRkeyParam(name, v string, required bool) (string, error) {
-	if v == "" {
-		if required {
-			return "", errInvalid("", "Params must have the property %q", name)
-		}
-		return "", nil
-	}
-	if _, err := atmos.ParseRecordKey(v); err != nil {
-		return "", errInvalid("", "%s must be a valid record key", name)
-	}
-	return v, nil
-}
-
-func parseTIDParam(name, v string) (string, error) {
-	if v == "" {
-		return "", nil
-	}
-	if _, err := atmos.ParseTID(v); err != nil {
-		return "", errInvalid("", "%s must be a valid tid", name)
-	}
-	return v, nil
-}
-
-func parseLimitParam(v string, def, min, max int) (int, error) {
-	if v == "" {
-		return def, nil
-	}
-	var n int
-	if _, err := fmt.Sscanf(v, "%d", &n); err != nil || fmt.Sprint(n) != v {
-		return 0, errInvalid("", "limit must be an integer")
-	}
-	if n < min || n > max {
-		return 0, errInvalid("", "limit must be between %d and %d", min, max)
-	}
-	return n, nil
-}
-
-func parseBoolParam(v string) (bool, error) {
-	switch v {
-	case "", "false":
-		return false, nil
-	case "true":
-		return true, nil
-	}
-	return false, errInvalid("", "expected a boolean")
 }
 
 var tidClock struct {
@@ -265,13 +159,17 @@ func (a *spaceAuth) assertSpace(m scopes.SpaceMatch) error {
 			return nil
 		}
 	}
-	needed := scopes.SpaceScopeNeededFor(m)
-	return &xrpcError{
-		Status:  403,
-		Name:    "InsufficientScope",
-		Message: "Missing required scope " + needed,
-		Header:  map[string]string{"WWW-Authenticate": fmt.Sprintf(`DPoP error="insufficient_scope", error_description="Missing required scope %s"`, needed)},
-	}
+	return &insufficientScopeError{scopes.SpaceScopeNeededFor(m)}
+}
+
+// insufficientScopeError refuses an OAuth session that lacks a grant. Its
+// response also names the grant in a WWW-Authenticate header.
+type insufficientScopeError struct{ needed string }
+
+func (e *insufficientScopeError) Error() string { return e.Unwrap().Error() }
+
+func (e *insufficientScopeError) Unwrap() error {
+	return xrpc.NewError(http.StatusForbidden, "InsufficientScope", "Missing required scope "+e.needed)
 }
 
 // assertSpaceRef checks a grant for an operation on a space.

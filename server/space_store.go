@@ -7,6 +7,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos/cbor"
@@ -61,7 +62,7 @@ func (s *Server) spaceTx(ctx context.Context, did string, deactivatedOK bool, fn
 		err := tx.Select("deactivated", "takedown_ref").Where("did = ?", did).Take(&account).Error
 		switch {
 		case notFound(err):
-			return &xrpcError{Status: 403, Name: "AccountNotFound", Message: "Account not found"}
+			return xrpc.NewError(403, "AccountNotFound", "Account not found")
 		case err != nil:
 			return err
 		}

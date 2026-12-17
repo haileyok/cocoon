@@ -3,10 +3,10 @@ package server
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
+	"regexp"
 
 	"github.com/haileyok/cocoon/internal/lexsyntax"
-	"github.com/jcalabro/atmos"
+	"github.com/haileyok/cocoon/internal/xrpc"
 )
 
 // Space policies, following the reference PDS's space-policy/policy.ts at
@@ -116,7 +116,7 @@ func buildPolicy(raw map[string]any, strict bool) (*spacePolicy, error) {
 		if p.PublishMembers, err = policyBool(raw, "publishMembers"); err != nil {
 			return nil, err
 		}
-		if v, present := raw["allowedApps"]; present && v != nil {
+		if v, present := raw["allowedApps"]; present {
 			list, ok := v.([]any)
 			if !ok {
 				return nil, errInvalid("", "policy/allowedApps must be an array")
@@ -154,7 +154,7 @@ func buildPolicy(raw map[string]any, strict bool) (*spacePolicy, error) {
 
 func policyBool(raw map[string]any, key string) (bool, error) {
 	v, present := raw[key]
-	if !present || v == nil {
+	if !present {
 		return false, nil
 	}
 	b, ok := v.(bool)
@@ -164,23 +164,20 @@ func policyBool(raw map[string]any, key string) (bool, error) {
 	return b, nil
 }
 
-// isDIDServiceRef reports whether s is an absolute DID reference: a DID
-// followed by #serviceId.
-func isDIDServiceRef(s string) bool {
-	did, frag, ok := strings.Cut(s, "#")
-	if !ok || frag == "" || strings.ContainsAny(frag, "# \t\r\n") {
-		return false
-	}
-	_, err := atmos.ParseDID(did)
-	return err == nil
-}
+// didServiceRef is an absolute reference to a service in the document of a DID
+// that atproto supports: did:plc, or did:web with only a hostname (and for
+// localhost a port).
+var didServiceRef = regexp.MustCompile(`^did:(plc:[a-z2-7]{24}|web:([a-zA-Z0-9._-]+|localhost%3A[0-9]{1,5}))` +
+	`#([a-zA-Z0-9._~!$&'()*+,;=:@/?-]|%[0-9a-fA-F]{2})+$`)
+
+func isDIDServiceRef(s string) bool { return didServiceRef.MatchString(s) }
 
 // parseArchivedPolicy validates a policy from a space meta archive, which no
 // lexicon has checked yet, then normalizes it as normalizePolicy does.
 func parseArchivedPolicy(raw map[string]any) (*spacePolicy, error) {
 	p, err := normalizePolicy(raw)
 	if err != nil {
-		if xe, ok := err.(*xrpcError); ok && xe.Name == "InvalidRequest" {
+		if xe, ok := err.(*xrpc.Error); ok && xe.Name == "InvalidRequest" {
 			return nil, errInvalid("InvalidSpaceMeta", "Invalid policy: %s", xe.Message)
 		}
 		return nil, err

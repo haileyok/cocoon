@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/lexicon"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
@@ -20,6 +22,9 @@ import (
 
 const spaceMaxWrites = 200
 
+// applyWritesPrefix starts the $type of each write and result of applyWrites.
+const applyWritesPrefix = "com.atproto.space.applyWrites#"
+
 func (s *Server) accountSigner(repo models.Repo) (atcrypto.PrivateKey, error) {
 	return atcrypto.ParsePrivateK256(repo.SigningKey)
 }
@@ -31,9 +36,6 @@ func (s *Server) accountSigner(repo models.Repo) (atcrypto.PrivateKey, error) {
 // "unknown", or fails when validation is demanded.
 func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey string, raw json.RawMessage, validate *bool) (spaceWrite, error) {
 	w := spaceWrite{Action: action, Collection: collection, Rkey: rkey}
-	if len(raw) == 0 || string(raw) == "null" {
-		return w, errInvalid("", "Input must have the property \"record\"")
-	}
 	rec, err := lexdata.ParseJSON(raw)
 	if err != nil {
 		return w, errInvalid("InvalidRequest", "Invalid record: %v", err)
@@ -50,9 +52,6 @@ func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey strin
 	}
 	if w.Rkey == "" {
 		w.Rkey = nextTID("")
-	}
-	if _, err := parseRkeyParam("rkey", w.Rkey, true); err != nil {
-		return w, err
 	}
 	if validate == nil || *validate {
 		if validate != nil && *validate {
@@ -118,30 +117,16 @@ func writeResult(w spaceWrite) map[string]any {
 	return out
 }
 
+// spaceWriteInputLimit is the largest body of a method that carries records.
+const spaceWriteInputLimit = 1_000_000
+
 type spaceRecordInput struct {
 	Space      string          `json:"space"`
 	Repo       string          `json:"repo"`
 	Collection string          `json:"collection"`
-	Rkey       string          `json:"rkey"`
+	Rkey       string          `json:"rkey"` // empty if absent
 	Validate   *bool           `json:"validate"`
 	Record     json.RawMessage `json:"record"`
-}
-
-func (in *spaceRecordInput) check(rkeyRequired bool) (space.Ref, error) {
-	ref, err := parseSpaceParam("space", in.Space)
-	if err != nil {
-		return ref, err
-	}
-	if _, err := parseDIDParam("repo", in.Repo); err != nil {
-		return ref, err
-	}
-	if _, err := parseNSIDParam("collection", in.Collection, true); err != nil {
-		return ref, err
-	}
-	if _, err := parseRkeyParam("rkey", in.Rkey, rkeyRequired); err != nil {
-		return ref, err
-	}
-	return ref, nil
 }
 
 func (s *Server) handleSpaceCreateRecord(e echo.Context) error {
@@ -150,18 +135,18 @@ func (s *Server) handleSpaceCreateRecord(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		var in spaceRecordInput
-		if err := bindSpaceJSON(e, &in); err != nil {
-			return nil, err
-		}
-		ref, err := in.check(false)
-		if err != nil {
-			return nil, err
-		}
 		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
+		var in spaceRecordInput
+		if err := xrpc.Bind(e, "com.atproto.space.createRecord", &in, xrpc.Limit(spaceWriteInputLimit)); err != nil {
+			return nil, err
+		}
 		if err := s.spendSpaceWritePoints(e, a.did, 3); err != nil {
+			return nil, err
+		}
+		ref, err := toSpaceRef(in.Space)
+		if err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
@@ -191,18 +176,18 @@ func (s *Server) handleSpacePutRecord(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		var in spaceRecordInput
-		if err := bindSpaceJSON(e, &in); err != nil {
-			return nil, err
-		}
-		ref, err := in.check(true)
-		if err != nil {
-			return nil, err
-		}
 		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
+		var in spaceRecordInput
+		if err := xrpc.Bind(e, "com.atproto.space.putRecord", &in, xrpc.Limit(spaceWriteInputLimit)); err != nil {
+			return nil, err
+		}
 		if err := s.spendSpaceWritePoints(e, a.did, 2); err != nil {
+			return nil, err
+		}
+		ref, err := toSpaceRef(in.Space)
+		if err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
@@ -246,18 +231,18 @@ func (s *Server) handleSpaceDeleteRecord(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		var in spaceRecordInput
-		if err := bindSpaceJSON(e, &in); err != nil {
-			return nil, err
-		}
-		ref, err := in.check(true)
-		if err != nil {
-			return nil, err
-		}
 		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
+		var in spaceRecordInput
+		if err := xrpc.Bind(e, "com.atproto.space.deleteRecord", &in); err != nil {
+			return nil, err
+		}
 		if err := s.spendSpaceWritePoints(e, a.did, 1); err != nil {
+			return nil, err
+		}
+		ref, err := toSpaceRef(in.Space)
+		if err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
@@ -292,72 +277,50 @@ func (s *Server) handleSpaceApplyWrites(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		var in struct {
-			Space    string            `json:"space"`
-			Repo     string            `json:"repo"`
-			Validate *bool             `json:"validate"`
-			Writes   []json.RawMessage `json:"writes"`
-		}
-		if err := bindSpaceJSON(e, &in); err != nil {
-			return nil, err
-		}
-		ref, err := parseSpaceParam("space", in.Space)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := parseDIDParam("repo", in.Repo); err != nil {
-			return nil, err
-		}
-		if in.Writes == nil {
-			return nil, errInvalid("", "Input must have the property \"writes\"")
-		}
-		type rawWrite struct {
-			Type       string          `json:"$type"`
-			Collection string          `json:"collection"`
-			Rkey       string          `json:"rkey"`
-			Value      json.RawMessage `json:"value"`
-		}
-		parsed := make([]rawWrite, len(in.Writes))
-		points := 0
-		for i, raw := range in.Writes {
-			var w rawWrite
-			if err := json.Unmarshal(raw, &w); err != nil {
-				return nil, errInvalid("", "Input/writes/%d must be an object", i)
-			}
-			switch w.Type {
-			case "com.atproto.space.applyWrites#create":
-				points += 3
-			case "com.atproto.space.applyWrites#update":
-				points += 2
-			case "com.atproto.space.applyWrites#delete":
-				points++
-			default:
-				return nil, errInvalid("", "Input/writes/%d must be an object which includes the \"$type\" property. Expected one of com.atproto.space.applyWrites#create, com.atproto.space.applyWrites#update, com.atproto.space.applyWrites#delete at $.writes[%d]", i, i)
-			}
-			if _, err := parseNSIDParam(fmt.Sprintf("writes[%d].collection", i), w.Collection, true); err != nil {
-				return nil, err
-			}
-			rkeyRequired := w.Type != "com.atproto.space.applyWrites#create"
-			if _, err := parseRkeyParam(fmt.Sprintf("writes[%d].rkey", i), w.Rkey, rkeyRequired); err != nil {
-				return nil, err
-			}
-			parsed[i] = w
-		}
 		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
+		var in struct {
+			Space    string `json:"space"`
+			Repo     string `json:"repo"`
+			Validate *bool  `json:"validate"`
+			Writes   []struct {
+				Type       string          `json:"$type"`
+				Collection string          `json:"collection"`
+				Rkey       string          `json:"rkey"` // empty if absent
+				Value      json.RawMessage `json:"value"`
+			} `json:"writes"`
+		}
+		if err := xrpc.Bind(e, "com.atproto.space.applyWrites", &in, xrpc.Limit(spaceWriteInputLimit)); err != nil {
+			return nil, err
+		}
+		points := 0
+		for _, w := range in.Writes {
+			switch strings.TrimPrefix(w.Type, applyWritesPrefix) {
+			case "create":
+				points += 3
+			case "update":
+				points += 2
+			case "delete":
+				points++
+			}
+		}
 		if err := s.spendSpaceWritePoints(e, a.did, points); err != nil {
+			return nil, err
+		}
+		ref, err := toSpaceRef(in.Space)
+		if err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
 			return nil, errForbidden("repo must match authenticated user")
 		}
-		if len(parsed) > spaceMaxWrites {
+		if len(in.Writes) > spaceMaxWrites {
 			return nil, errInvalid("", "Too many writes. Max: %d", spaceMaxWrites)
 		}
-		prepared := make([]spaceWrite, len(parsed))
-		for i, w := range parsed {
-			action := strings.TrimPrefix(w.Type, "com.atproto.space.applyWrites#")
+		prepared := make([]spaceWrite, len(in.Writes))
+		for i, w := range in.Writes {
+			action := strings.TrimPrefix(w.Type, applyWritesPrefix)
 			if action == "delete" {
 				prepared[i] = prepareSpaceDelete(a.did, ref, w.Collection, w.Rkey)
 			} else {
@@ -383,10 +346,10 @@ func (s *Server) handleSpaceApplyWrites(e echo.Context) error {
 		for i, w := range prepared {
 			switch w.Action {
 			case "delete":
-				results[i] = map[string]any{"$type": "com.atproto.space.applyWrites#deleteResult"}
+				results[i] = map[string]any{"$type": applyWritesPrefix + "deleteResult"}
 			default:
 				r := writeResult(w)
-				r["$type"] = "com.atproto.space.applyWrites#" + w.Action + "Result"
+				r["$type"] = applyWritesPrefix + w.Action + "Result"
 				results[i] = r
 			}
 		}
@@ -436,9 +399,10 @@ func (s *Server) assertRepoAvailability(e echo.Context, did string, isSelf bool)
 }
 
 type spaceReadParams struct {
-	auth *spaceAuth
-	ref  space.Ref
-	repo string
+	auth  *spaceAuth
+	ref   space.Ref
+	repo  string
+	query *lexicon.Params
 }
 
 // exportSelf marks a request from a space export method (getRepo, listBlobs,
@@ -450,34 +414,34 @@ func exportSelf(e echo.Context) bool {
 }
 
 // spaceExportAuth is spaceReadAuth for the export methods.
-func (s *Server) spaceExportAuth(e echo.Context) (*spaceReadParams, error) {
+func (s *Server) spaceExportAuth(e echo.Context, nsid string) (*spaceReadParams, error) {
 	e.Set("spaceExport", true)
-	return s.spaceReadAuth(e)
+	return s.spaceReadAuth(e, nsid)
 }
 
 // spaceReadAuth authenticates a space read (an account session or a space
 // credential) and checks the caller may read the repo it names.
-func (s *Server) spaceReadAuth(e echo.Context) (*spaceReadParams, error) {
+func (s *Server) spaceReadAuth(e echo.Context, nsid string) (*spaceReadParams, error) {
 	a, err := s.spaceAuthFromRequest(e)
 	if err != nil {
 		return nil, err
 	}
-	q := e.QueryParams()
-	ref, err := parseSpaceParam("space", q.Get("space"))
+	q, err := xrpc.GetParams(e, nsid)
 	if err != nil {
 		return nil, err
 	}
-	repo, err := parseDIDParam("repo", q.Get("repo"))
+	ref, err := toSpaceRef(q.String("space"))
 	if err != nil {
 		return nil, err
 	}
+	repo := q.String("repo")
 	if err := assertSpaceRead(a, ref, repo); err != nil {
 		return nil, err
 	}
 	if _, err := s.assertRepoAvailability(e, repo, isSpaceSelfRead(a, repo)); err != nil {
 		return nil, err
 	}
-	return &spaceReadParams{auth: a, ref: ref, repo: repo}, nil
+	return &spaceReadParams{auth: a, ref: ref, repo: repo, query: q}, nil
 }
 
 func decodeSpaceValue(b []byte) (map[string]any, error) {
@@ -486,16 +450,7 @@ func decodeSpaceValue(b []byte) (map[string]any, error) {
 
 func (s *Server) handleSpaceGetRecord(e echo.Context) error {
 	body, err := func() (any, error) {
-		p, err := s.spaceReadAuth(e)
-		if err != nil {
-			return nil, err
-		}
-		q := e.QueryParams()
-		collection, err := parseNSIDParam("collection", q.Get("collection"), true)
-		if err != nil {
-			return nil, err
-		}
-		rkey, err := parseRkeyParam("rkey", q.Get("rkey"), true)
+		p, err := s.spaceReadAuth(e, "com.atproto.space.getRecord")
 		if err != nil {
 			return nil, err
 		}
@@ -503,7 +458,7 @@ func (s *Server) handleSpaceGetRecord(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		uri := p.ref.RecordURI(p.repo, collection, rkey)
+		uri := p.ref.RecordURI(p.repo, p.query.String("collection"), p.query.String("rkey"))
 		rec, err := s.spaceStore(nil, p.repo).getRecord(uri)
 		if err != nil {
 			return nil, err
@@ -527,27 +482,15 @@ func (s *Server) handleSpaceGetRecord(e echo.Context) error {
 
 func (s *Server) handleSpaceListRecords(e echo.Context) error {
 	body, err := func() (any, error) {
-		p, err := s.spaceReadAuth(e)
+		p, err := s.spaceReadAuth(e, "com.atproto.space.listRecords")
 		if err != nil {
 			return nil, err
 		}
-		q := e.QueryParams()
-		collection, err := parseNSIDParam("collection", q.Get("collection"), false)
-		if err != nil {
-			return nil, err
-		}
-		limit, err := parseLimitParam(q.Get("limit"), 50, 1, 1000)
-		if err != nil {
-			return nil, err
-		}
-		excludeValues, err := parseBoolParam(q.Get("excludeValues"))
-		if err != nil {
-			return nil, err
-		}
-		if c := q.Get("cursor"); c != "" && !validAtURI(c) {
+		limit, cursor, excludeValues := p.query.Int("limit"), p.query.String("cursor"), p.query.Bool("excludeValues")
+		if cursor != "" && !validAtURI(cursor) {
 			return nil, errInvalid("InvalidCursor", "Malformed cursor")
 		}
-		rows, err := s.spaceStore(nil, p.repo).listRecords(p.ref.String(), limit, q.Get("cursor"), collection)
+		rows, err := s.spaceStore(nil, p.repo).listRecords(p.ref.String(), limit, cursor, p.query.String("collection"))
 		if err != nil {
 			return nil, err
 		}
@@ -577,23 +520,11 @@ func (s *Server) handleSpaceListRecords(e echo.Context) error {
 
 func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 	body, err := func() (any, error) {
-		p, err := s.spaceReadAuth(e)
+		p, err := s.spaceReadAuth(e, "com.atproto.space.listRepoOps")
 		if err != nil {
 			return nil, err
 		}
-		q := e.QueryParams()
-		since, err := parseTIDParam("since", q.Get("since"))
-		if err != nil {
-			return nil, err
-		}
-		limit, err := parseLimitParam(q.Get("limit"), 100, 1, 1000)
-		if err != nil {
-			return nil, err
-		}
-		excludeValues, err := parseBoolParam(q.Get("excludeValues"))
-		if err != nil {
-			return nil, err
-		}
+		limit, excludeValues := p.query.Int("limit"), p.query.Bool("excludeValues")
 		mac, err := s.spaceMacRequest(e, p, space.CommitMacProfile)
 		if err != nil {
 			return nil, err
@@ -601,7 +532,7 @@ func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 		var cursorRev string
 		var cursorIdx int
 		hasCursor := false
-		if c := q.Get("cursor"); c != "" {
+		if c := p.query.String("cursor"); c != "" {
 			rev, idxStr, _ := strings.Cut(c, "/")
 			if _, err := fmt.Sscanf(idxStr, "%d", &cursorIdx); err != nil {
 				return nil, errInvalid("InvalidCursor", "Malformed cursor")
@@ -609,7 +540,7 @@ func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 			cursorRev, hasCursor = rev, true
 		}
 		st := s.spaceStore(nil, p.repo)
-		ops, err := st.listRepoOps(p.ref.String(), limit, since, cursorRev, cursorIdx, hasCursor)
+		ops, err := st.listRepoOps(p.ref.String(), limit, p.query.String("since"), cursorRev, cursorIdx, hasCursor)
 		if err != nil {
 			return nil, err
 		}
@@ -655,7 +586,7 @@ func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 
 func (s *Server) handleSpaceGetLatestCommit(e echo.Context) error {
 	body, err := func() (any, error) {
-		p, err := s.spaceReadAuth(e)
+		p, err := s.spaceReadAuth(e, "com.atproto.space.getLatestCommit")
 		if err != nil {
 			return nil, err
 		}
@@ -686,22 +617,12 @@ func (s *Server) handleSpaceListSpaces(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		q := e.QueryParams()
-		spaceType, err := parseNSIDParam("spaceType", q.Get("spaceType"), false)
+		q, err := xrpc.GetParams(e, "com.atproto.space.listSpaces")
 		if err != nil {
 			return nil, err
 		}
-		authority := q.Get("spaceDid")
-		if authority != "" {
-			if _, err := parseDIDParam("spaceDid", authority); err != nil {
-				return nil, err
-			}
-		}
-		limit, err := parseLimitParam(q.Get("limit"), 50, 1, 100)
-		if err != nil {
-			return nil, err
-		}
-		cursor := q.Get("cursor")
+		spaceType, authority := q.String("spaceType"), q.String("spaceDid")
+		limit, cursor := q.Int("limit"), q.String("cursor")
 		if cursor != "" {
 			if _, err := space.ParseRef(cursor); err != nil {
 				return nil, errInvalid("InvalidCursor", "Malformed cursor")

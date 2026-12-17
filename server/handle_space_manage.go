@@ -7,8 +7,8 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"strconv"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
@@ -20,9 +20,6 @@ import (
 // com.atproto.memberspace.*: the lifecycle of the spaces an account governs
 // and the member list of its memberspaces, following the reference PDS
 // (api/com/atproto/{space,memberspace}) at bluesky-social/atproto d4def6e9.
-
-// maxMemberBatch is how many entries putMembers and removeMembers take.
-const maxMemberBatch = 100
 
 func (s *Server) handleSpaceCreateSpace(e echo.Context) error {
 	body, err := func() (any, error) {
@@ -38,20 +35,11 @@ func (s *Server) handleSpaceCreateSpace(e echo.Context) error {
 			Skey      string         `json:"skey"`
 			Policy    map[string]any `json:"policy"`
 		}
-		if err := bindSpaceJSON(e, &in); err != nil {
+		if err := xrpc.Bind(e, "com.atproto.space.createSpace", &in); err != nil {
 			return nil, err
 		}
-		if _, err := parseNSIDParam("spaceType", in.SpaceType, true); err != nil {
-			return nil, err
-		}
-		if in.Skey == "" {
+		if in.Skey == "" { // absent
 			in.Skey = nextTID("")
-		}
-		if _, err := parseRkeyParam("skey", in.Skey, true); err != nil {
-			return nil, err
-		}
-		if in.Policy == nil {
-			return nil, errInvalid("", "Input must have the property \"policy\"")
 		}
 		ref := space.Ref{Authority: a.did, Type: in.SpaceType, Skey: in.Skey}
 		if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Manage: "create"}); err != nil {
@@ -82,15 +70,12 @@ func (s *Server) handleSpaceUpdateSpace(e echo.Context) error {
 			Space  string         `json:"space"`
 			Policy map[string]any `json:"policy"`
 		}
-		if err := bindSpaceJSON(e, &in); err != nil {
+		if err := xrpc.Bind(e, "com.atproto.space.updateSpace", &in); err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", in.Space)
+		ref, err := toSpaceRef(in.Space)
 		if err != nil {
 			return nil, err
-		}
-		if in.Policy == nil {
-			return nil, errInvalid("", "Input must have the property \"policy\"")
 		}
 		if err := assertSpaceAuthority(a, ref, scopes.SpaceMatch{Manage: "update"}); err != nil {
 			return nil, err
@@ -113,7 +98,11 @@ func (s *Server) handleSpaceGetSpace(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", e.QueryParam("space"))
+		q, err := xrpc.GetParams(e, "com.atproto.space.getSpace")
+		if err != nil {
+			return nil, err
+		}
+		ref, err := toSpaceRef(q.String("space"))
 		if err != nil {
 			return nil, err
 		}
@@ -141,10 +130,10 @@ func (s *Server) handleSpaceDeleteSpace(e echo.Context) error {
 		var in struct {
 			Space string `json:"space"`
 		}
-		if err := bindSpaceJSON(e, &in); err != nil {
+		if err := xrpc.Bind(e, "com.atproto.space.deleteSpace", &in); err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", in.Space)
+		ref, err := toSpaceRef(in.Space)
 		if err != nil {
 			return nil, err
 		}
@@ -186,14 +175,11 @@ func (s *Server) handleSpaceRemoveWriter(e echo.Context) error {
 			Space string `json:"space"`
 			Repo  string `json:"repo"`
 		}
-		if err := bindSpaceJSON(e, &in); err != nil {
+		if err := xrpc.Bind(e, "com.atproto.space.removeWriter", &in); err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", in.Space)
+		ref, err := toSpaceRef(in.Space)
 		if err != nil {
-			return nil, err
-		}
-		if _, err := parseDIDParam("repo", in.Repo); err != nil {
 			return nil, err
 		}
 		if err := s.spendSpaceWritePoints(e, a.did, 1); err != nil {
@@ -227,14 +213,11 @@ func (s *Server) handleSpaceClearRecords(e echo.Context) error {
 			Space string `json:"space"`
 			Repo  string `json:"repo"`
 		}
-		if err := bindSpaceJSON(e, &in); err != nil {
+		if err := xrpc.Bind(e, "com.atproto.space.clearRecords", &in); err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", in.Space)
+		ref, err := toSpaceRef(in.Space)
 		if err != nil {
-			return nil, err
-		}
-		if _, err := parseDIDParam("repo", in.Repo); err != nil {
 			return nil, err
 		}
 		if err := s.spendSpaceWritePoints(e, a.did, 1); err != nil {
@@ -288,7 +271,7 @@ func (s *Server) readImportBody(e echo.Context) (io.Reader, error) {
 	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
-			return nil, &xrpcError{Status: http.StatusRequestEntityTooLarge, Name: "RequestEntityTooLarge", Message: "imported archive exceeds the size limit"}
+			return nil, xrpc.NewError(http.StatusRequestEntityTooLarge, "RequestEntityTooLarge", "imported archive exceeds the size limit")
 		}
 		return nil, errInvalid("", "could not read the request body")
 	}
@@ -399,7 +382,11 @@ func (s *Server) handleSpaceExportSpaceMeta(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", e.QueryParam("space"))
+		q, err := xrpc.GetParams(e, "com.atproto.space.exportSpaceMeta")
+		if err != nil {
+			return nil, err
+		}
+		ref, err := toSpaceRef(q.String("space"))
 		if err != nil {
 			return nil, err
 		}
@@ -471,12 +458,6 @@ func checkImportContentType(e echo.Context) error {
 
 // com.atproto.memberspace.*
 
-type memberInput struct {
-	Did   string `json:"did"`
-	Read  *bool  `json:"read"`
-	Write *bool  `json:"write"`
-}
-
 func (s *Server) handleMemberspacePutMembers(e echo.Context) error {
 	body, err := func() (any, error) {
 		a, err := accountAuth(e)
@@ -487,31 +468,23 @@ func (s *Server) handleMemberspacePutMembers(e echo.Context) error {
 			return nil, err
 		}
 		var in struct {
-			Space   string        `json:"space"`
-			Members []memberInput `json:"members"`
+			Space   string `json:"space"`
+			Members []struct {
+				Did   string `json:"did"`
+				Read  bool   `json:"read"`
+				Write bool   `json:"write"`
+			} `json:"members"`
 		}
-		if err := bindSpaceJSON(e, &in); err != nil {
+		if err := xrpc.Bind(e, "com.atproto.memberspace.putMembers", &in); err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", in.Space)
+		ref, err := toSpaceRef(in.Space)
 		if err != nil {
 			return nil, err
 		}
-		if in.Members == nil {
-			return nil, errInvalid("", "Input must have the property \"members\"")
-		}
-		if len(in.Members) > maxMemberBatch {
-			return nil, errInvalid("", "Input/members must not have more than %d elements", maxMemberBatch)
-		}
 		members := make([]memberEntry, len(in.Members))
 		for i, m := range in.Members {
-			if _, err := parseDIDParam("members/"+strconv.Itoa(i)+"/did", m.Did); err != nil {
-				return nil, err
-			}
-			if m.Read == nil || m.Write == nil {
-				return nil, errInvalid("", "Input/members/%d must have the properties \"read\" and \"write\"", i)
-			}
-			members[i] = memberEntry{Did: m.Did, Read: *m.Read, Write: *m.Write}
+			members[i] = memberEntry{Did: m.Did, Read: m.Read, Write: m.Write}
 		}
 		if err := s.spendSpaceWritePoints(e, a.did, 2*len(members)); err != nil {
 			return nil, err
@@ -544,23 +517,12 @@ func (s *Server) handleMemberspaceRemoveMembers(e echo.Context) error {
 			Space string   `json:"space"`
 			Dids  []string `json:"dids"`
 		}
-		if err := bindSpaceJSON(e, &in); err != nil {
+		if err := xrpc.Bind(e, "com.atproto.memberspace.removeMembers", &in); err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", in.Space)
+		ref, err := toSpaceRef(in.Space)
 		if err != nil {
 			return nil, err
-		}
-		if in.Dids == nil {
-			return nil, errInvalid("", "Input must have the property \"dids\"")
-		}
-		if len(in.Dids) > maxMemberBatch {
-			return nil, errInvalid("", "Input/dids must not have more than %d elements", maxMemberBatch)
-		}
-		for i, d := range in.Dids {
-			if _, err := parseDIDParam("dids/"+strconv.Itoa(i), d); err != nil {
-				return nil, err
-			}
 		}
 		if err := s.spendSpaceWritePoints(e, a.did, len(in.Dids)); err != nil {
 			return nil, err
@@ -588,16 +550,15 @@ func (s *Server) handleMemberspaceListMembers(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		q := e.QueryParams()
-		ref, err := parseSpaceParam("space", q.Get("space"))
+		q, err := xrpc.GetParams(e, "com.atproto.memberspace.listMembers")
 		if err != nil {
 			return nil, err
 		}
-		limit, err := parseLimitParam(q.Get("limit"), 100, 1, 1000)
+		ref, err := toSpaceRef(q.String("space"))
 		if err != nil {
 			return nil, err
 		}
-		cursor := q.Get("cursor")
+		cursor := q.String("cursor")
 		if err := assertSpaceAuthority(a, ref, scopes.SpaceMatch{Action: "read_self"}); err != nil {
 			return nil, err
 		}
@@ -612,7 +573,7 @@ func (s *Server) handleMemberspaceListMembers(e echo.Context) error {
 		if err := policy.assertMemberspace(); err != nil {
 			return nil, err
 		}
-		rows, err := st.listMembers(ref.String(), limit, cursor)
+		rows, err := st.listMembers(ref.String(), q.Int("limit"), cursor)
 		if err != nil {
 			return nil, err
 		}

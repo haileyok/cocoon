@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/space"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -101,7 +102,7 @@ func TestSpaceTokenIssuerDidDocIdMismatch(t *testing.T) {
 	s.passport = mismatchedDidDocPassport(t)
 
 	_, err = s.verifySpaceToken(context.Background(), space.TokenCredential, credential)
-	var xe *xrpcError
+	var xe *xrpc.Error
 	if !errors.As(err, &xe) || xe.Status != 401 || xe.Name != "BadJwt" || !strings.HasPrefix(xe.Message, "Invalid credential token: ") {
 		t.Fatalf("credential: %#v", err)
 	}

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
@@ -133,7 +134,7 @@ func isRetryableNotify(err error) bool {
 	if errors.As(err, &ce) {
 		return retryableStatus[ce.Status]
 	}
-	var xe *xrpcError
+	var xe *xrpc.Error
 	if errors.As(err, &xe) {
 		return retryableStatus[xe.Status]
 	}
@@ -448,34 +449,20 @@ func nextSyncerRetryAt(attempts int) time.Time {
 
 func (s *Server) handleSpaceNotifyRepoUpdate(e echo.Context) error {
 	body, err := func() (any, error) {
-		var in notifyRepoUpdateBody
-		raw, err := readBody(e)
-		if err != nil {
-			return nil, err
-		}
-		// A repoRev that is not a TID is refused before any auth check.
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return nil, errInvalid("", "Invalid request body: %v", err)
-		}
-		ref, err := parseSpaceParam("space", in.Space)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := parseDIDParam("repo", in.Repo); err != nil {
-			return nil, err
-		}
-		if _, err := atmos.ParseTID(in.RepoRev); err != nil {
-			return nil, errInvalid("", "Input/repoRev must be a valid TID")
-		}
-		if in.Data == nil {
-			return nil, errInvalid("", "Input must have the property \"data\"")
-		}
 		claims, err := s.verifyServiceAuth(e, lxmNotifyRepoUpdate)
 		if err != nil {
 			return nil, err
 		}
+		var in notifyRepoUpdateBody
+		if err := xrpc.Bind(e, lxmNotifyRepoUpdate, &in); err != nil {
+			return nil, err
+		}
 		if !s.notifyRepoUpdateLimits.allow(claims.Iss, time.Now()) {
 			return nil, errRateLimited()
+		}
+		ref, err := toSpaceRef(in.Space)
+		if err != nil {
+			return nil, err
 		}
 		// iss is the signer, so requiring it to match keeps a PDS from
 		// notifying on another account's behalf.
@@ -490,14 +477,6 @@ func (s *Server) handleSpaceNotifyRepoUpdate(e echo.Context) error {
 		return nil, s.processNotifyRepoUpdate(e.Request().Context(), in)
 	}()
 	return writeSpaceResult(e, body, err)
-}
-
-func readBody(e echo.Context) ([]byte, error) {
-	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(http.MaxBytesReader(e.Response(), e.Request().Body, 1<<20)); err != nil {
-		return nil, errInvalid("", "could not read the request body")
-	}
-	return buf.Bytes(), nil
 }
 
 // credentialAuth requires a space credential for the request's space,
@@ -521,16 +500,14 @@ func (s *Server) credentialAuth(e echo.Context, ref space.Ref) (*spaceCredential
 
 func (s *Server) handleSpaceListWriters(e echo.Context) error {
 	body, err := func() (any, error) {
-		q := e.QueryParams()
-		ref, err := parseSpaceParam("space", q.Get("space"))
+		q, err := xrpc.GetParams(e, "com.atproto.space.listWriters")
 		if err != nil {
 			return nil, err
 		}
-		limit, err := parseLimitParam(q.Get("limit"), 100, 1, 1000)
+		ref, err := toSpaceRef(q.String("space"))
 		if err != nil {
 			return nil, err
 		}
-		cursor := q.Get("cursor")
 		if _, err := s.credentialAuth(e, ref); err != nil {
 			return nil, err
 		}
@@ -541,7 +518,7 @@ func (s *Server) handleSpaceListWriters(e echo.Context) error {
 		if _, err := st.getActiveSpacePolicy(ref.String()); err != nil {
 			return nil, err
 		}
-		rows, err := st.listWriters(ref.String(), limit, cursor)
+		rows, err := st.listWriters(ref.String(), q.Int("limit"), q.String("cursor"))
 		if err != nil {
 			return nil, err
 		}
@@ -563,7 +540,7 @@ func (s *Server) handleSpaceListWriters(e echo.Context) error {
 }
 
 func (s *Server) handleSpaceGetRepo(e echo.Context) error {
-	p, err := s.spaceExportAuth(e)
+	p, err := s.spaceExportAuth(e, "com.atproto.space.getRepo")
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}

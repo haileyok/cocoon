@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
@@ -564,7 +565,7 @@ const lxmCheckAccess = "com.atproto.managedspace.checkAccess"
 func (s *Server) checkManagingApp(ctx context.Context, ref space.Ref, app, repo, clientID string) (read, write bool, err error) {
 	fail := func(cause error) (bool, bool, error) {
 		s.logger.Warn("managing app check failed", "space", ref.String(), "managingApp", app, "repo", repo, "error", cause)
-		return false, false, &xrpcError{Status: http.StatusBadGateway, Name: "UpstreamFailure", Message: "Managing app did not answer"}
+		return false, false, xrpc.NewError(http.StatusBadGateway, "UpstreamFailure", "Managing app did not answer")
 	}
 	target, err := s.resolveNotifyTarget(ctx, ref.Authority, app, lxmCheckAccess)
 	if err != nil {

@@ -202,11 +202,11 @@ func (st *spaceStore) isBlobInSpace(uri, blobCid string) (bool, error) {
 }
 
 func (s *Server) handleSpaceGetBlob(e echo.Context) error {
-	p, err := s.spaceExportAuth(e)
+	p, err := s.spaceExportAuth(e, "com.atproto.space.getBlob")
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
-	c, err := cidutil.DecodeKey(e.QueryParam("cid"))
+	c, err := cidutil.DecodeKey(p.query.String("cid"))
 	if err != nil {
 		return writeSpaceResult(e, nil, errInvalid("", "cid must be a valid cid"))
 	}
@@ -237,16 +237,12 @@ func (s *Server) handleSpaceGetBlob(e echo.Context) error {
 
 func (s *Server) handleSpaceListBlobs(e echo.Context) error {
 	body, err := func() (any, error) {
-		p, err := s.spaceExportAuth(e)
+		p, err := s.spaceExportAuth(e, "com.atproto.space.listBlobs")
 		if err != nil {
 			return nil, err
 		}
-		q := e.QueryParams()
-		limit, err := parseLimitParam(q.Get("limit"), 500, 1, 1000)
-		if err != nil {
-			return nil, err
-		}
-		cids, err := s.spaceStore(nil, p.repo).listBlobs(p.ref.String(), limit, q.Get("cursor"))
+		limit := p.query.Int("limit")
+		cids, err := s.spaceStore(nil, p.repo).listBlobs(p.ref.String(), limit, p.query.String("cursor"))
 		if err != nil {
 			return nil, err
 		}

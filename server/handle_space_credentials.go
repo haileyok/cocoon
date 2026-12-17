@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
@@ -33,11 +33,15 @@ func (s *Server) handleSpaceGetDelegationToken(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", e.QueryParam("space"))
+		if err := assertSpaceWriter(a); err != nil {
+			return nil, err
+		}
+		q, err := xrpc.GetParams(e, "com.atproto.space.getDelegationToken")
 		if err != nil {
 			return nil, err
 		}
-		if err := assertSpaceWriter(a); err != nil {
+		ref, err := toSpaceRef(q.String("space"))
+		if err != nil {
 			return nil, err
 		}
 		if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Action: "read"}); err != nil {
@@ -103,25 +107,14 @@ func (s *Server) handleSpaceAuthorizeSpaceSync(e echo.Context) error {
 			ClientAttestation string       `json:"clientAttestation"`
 			Notify            *notifyInput `json:"notify"`
 		}
-		if err := bindSpaceJSON(e, &in); err != nil {
+		if err := xrpc.Bind(e, "com.atproto.space.authorizeSpaceSync", &in); err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", in.Space)
+		ref, err := toSpaceRef(in.Space)
 		if err != nil {
 			return nil, err
 		}
-		if in.CredentialKey == "" {
-			return nil, errInvalid("", "Input must have the property \"credentialKey\"")
-		}
 		notify := in.Notify
-		if notify != nil {
-			if u, err := url.Parse(notify.Endpoint); err != nil || notify.Endpoint == "" || u.Scheme == "" || u.Host == "" {
-				return nil, errInvalid("", "Input/notify/endpoint must be a valid URI")
-			}
-			if notify.Token == "" || len(notify.Token) > 512 {
-				return nil, errInvalid("", "Input/notify/token must be 1 to 512 characters")
-			}
-		}
 		if !space.IsP256DIDKey(in.CredentialKey) {
 			return nil, errInvalid("", "credentialKey must be a P-256 did:key")
 		}
@@ -171,7 +164,7 @@ func (s *Server) handleSpaceAuthorizeSpaceSync(e echo.Context) error {
 			// syncer that has lost access to the space stops being notified.
 			// A failure to decide, such as an unreachable managing app, is not
 			// a refusal, so it leaves the registration in place.
-			if xe, ok := err.(*xrpcError); ok && notify != nil && xe.Status == http.StatusBadRequest {
+			if xe, ok := err.(*xrpc.Error); ok && notify != nil && xe.Status == http.StatusBadRequest {
 				if rerr := st.removeNotifyRegistration(uri, notify.Endpoint, notify.Token); rerr != nil {
 					return nil, rerr
 				}
@@ -266,27 +259,19 @@ func (s *Server) handleSpaceNotifyCredentialsRevoked(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if !s.notifyRevokedLimits.allow(claims.Iss, time.Now()) {
-			return nil, errRateLimited()
-		}
 		var in struct {
 			Space       string   `json:"space"`
 			Credentials []string `json:"credentials"`
 		}
-		if err := bindSpaceJSON(e, &in); err != nil {
+		if err := xrpc.Bind(e, "com.atproto.space.notifyCredentialsRevoked", &in); err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", in.Space)
+		if !s.notifyRevokedLimits.allow(claims.Iss, time.Now()) {
+			return nil, errRateLimited()
+		}
+		ref, err := toSpaceRef(in.Space)
 		if err != nil {
 			return nil, err
-		}
-		if len(in.Credentials) < 1 || len(in.Credentials) > 100 {
-			return nil, errInvalid("", "credentials must hold 1 to 100 items")
-		}
-		for _, c := range in.Credentials {
-			if c == "" {
-				return nil, errInvalid("", "credentials must not be empty")
-			}
 		}
 		if claims.Iss != ref.Authority {
 			return nil, errForbidden("Revocation issuer is not the space authority")
@@ -324,8 +309,8 @@ type spaceJob struct {
 }
 
 // errShuttingDown refuses work whose notices could no longer be sent.
-func errShuttingDown() *xrpcError {
-	return &xrpcError{Status: http.StatusServiceUnavailable, Name: "ServiceUnavailable", Message: "Server is shutting down; try again shortly"}
+func errShuttingDown() *xrpc.Error {
+	return xrpc.NewError(http.StatusServiceUnavailable, "ServiceUnavailable", "Server is shutting down; try again shortly")
 }
 
 // reserveSpaceJob reserves a slot for background work, or returns nil

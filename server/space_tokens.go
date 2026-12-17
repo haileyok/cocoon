@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
@@ -93,7 +94,7 @@ func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 func (s *Server) verifySpaceToken(ctx context.Context, typ space.TokenType, jwt string) (*space.Token, error) {
 	tok, err := space.VerifySpaceToken(typ, jwt, space.VerifyTokenOpts{GetSigningKey: s.resolveSpaceKey(ctx)})
 	if err != nil {
-		var xe *xrpcError
+		var xe *xrpc.Error
 		if errors.As(err, &xe) {
 			return nil, xe
 		}
@@ -206,7 +207,7 @@ func (s *Server) verifyDelegationToken(ctx context.Context, jwt string) (*delega
 		}
 		return &delegationAuth{userDid: tok.Payload.Iss, space: ref.String()}, nil
 	}()
-	var xe *xrpcError
+	var xe *xrpc.Error
 	if errors.As(err, &xe) && xe.Status == 401 {
 		return nil, errInvalid("InvalidDelegationToken", "%s", xe.Message)
 	}
