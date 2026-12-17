@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/jsonscan"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/jcalabro/atmos/cbor"
 )
@@ -12,12 +14,12 @@ import (
 // to be replaced today's blob form, if they have the old {"cid", "mimeType"}
 // one. Profiles from 2023 still hold it, and clients send it back when they
 // edit such a profile. Any other new record with an old blob is refused.
-func (s *Server) upgradeProfileBlobs(ctx context.Context, did, collection, rkey string, record *lexdata.Object) error {
-	if collection != "app.bsky.actor.profile" {
+func (s *Server) upgradeProfileBlobs(ctx context.Context, did string, in *recordInput) error {
+	if in.collection != "app.bsky.actor.profile" {
 		return nil
 	}
 	for _, field := range []string{"avatar", "banner"} {
-		v, _ := record.Get(field)
+		v, _ := in.record.Get(field)
 		blob, _ := v.(*lexdata.Object)
 		if blob == nil || len(blob.Fields) != 2 {
 			continue
@@ -25,7 +27,8 @@ func (s *Server) upgradeProfileBlobs(ctx context.Context, did, collection, rkey 
 		text, _ := blob.Get("cid")
 		mime, _ := blob.Get("mimeType")
 		str, ok := text.(string)
-		if _, isText := mime.(string); !ok || !isText || !lexdata.ValidCIDString(str) {
+		mimeType, isText := mime.(string)
+		if !ok || !isText || !lexdata.ValidCIDString(str) {
 			continue
 		}
 		c, err := cbor.ParseCIDString(str)
@@ -33,7 +36,7 @@ func (s *Server) upgradeProfileBlobs(ctx context.Context, did, collection, rkey 
 			continue
 		}
 		var n int64
-		if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, collection, rkey).Scan(&n).Error; err != nil {
+		if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, in.collection, *in.rkey).Scan(&n).Error; err != nil {
 			return err
 		}
 		if n == 0 {
@@ -43,9 +46,11 @@ func (s *Server) upgradeProfileBlobs(ctx context.Context, did, collection, rkey 
 		if err != nil {
 			return err
 		}
-		record.Set(field, &lexdata.Object{Fields: []lexdata.Field{
-			{Key: "$type", Value: "blob"}, {Key: "mimeType", Value: mime}, {Key: "ref", Value: lexdata.CIDLink(c)}, {Key: "size", Value: size},
+		in.record.Set(field, &lexdata.Object{Fields: []lexdata.Field{
+			{Key: "$type", Value: "blob"}, {Key: "mimeType", Value: mimeType}, {Key: "ref", Value: lexdata.CIDLink(c)}, {Key: "size", Value: size},
 		}})
+		in.raw = withMember(in.raw, fmt.Sprintf(`"%s":{"$type":"blob","mimeType":%s,"ref":{"$link":"%s"},"size":%d}`,
+			field, jsonscan.AppendString(nil, mimeType), c, size))
 	}
 	return nil
 }

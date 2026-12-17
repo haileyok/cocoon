@@ -197,7 +197,7 @@ func TestRepoWriteActualAction(t *testing.T) {
 				uploadTestBlob(t, s, account, "original media")
 				s.evtman = s.newTestEvtman(t)
 				before := importState(t, s, account.Did)
-				body := map[string]any{"repo": account.Did, "collection": "app.bsky.feed.post", "rkey": tc.key, "record": postRecord("replacement")}
+				body := map[string]any{"repo": account.Did, "collection": "app.bsky.feed.post", "rkey": tc.key, "record": postRecord("replacement"), "validate": false}
 				if tc.swap {
 					body["swapRecord"] = walkMstLeaves(t, s, account.Did)["app.bsky.feed.post/existing"].String()
 				}
@@ -206,7 +206,7 @@ func TestRepoWriteActualAction(t *testing.T) {
 					if tc.swap {
 						op = OpTypeUpdate
 					}
-					body = map[string]any{"repo": account.Did, "writes": []any{map[string]any{
+					body = map[string]any{"repo": account.Did, "validate": false, "writes": []any{map[string]any{
 						"$type": op, "collection": "app.bsky.feed.post", "rkey": tc.key, "value": postRecord("replacement"),
 					}}}
 				}
@@ -301,7 +301,7 @@ func TestRepoWriteBatchAuthorization(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := importState(t, s, account.Did)
-			body := ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
+			body := ComAtprotoRepoApplyWritesInput{Repo: account.Did, Validate: new(bool), Writes: []ComAtprotoRepoApplyWritesItem{
 				{Type: tc.first.String(), Collection: "app.bsky.feed.post", Rkey: strPtr(tc.firstKey), Value: recordJSON(t, *rmPostRecord("first"))},
 				{Type: tc.second.String(), Collection: "app.bsky.feed.post", Rkey: strPtr(tc.secondKey), Value: recordJSON(t, *rmPostRecord("second"))},
 			}}

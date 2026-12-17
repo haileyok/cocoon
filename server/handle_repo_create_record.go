@@ -48,7 +48,9 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=create", req.Collection))
 	}
 
-	prepared, err := prepareRecord(req.Collection, req.Rkey, record)
+	prepared, err := s.repoman.prepareRecord(recordInput{
+		collection: req.Collection, rkey: req.Rkey, raw: req.Record, record: record, validate: req.Validate, path: ".record",
+	})
 	if err != nil {
 		return recordWriteError(e, logger, err)
 	}
@@ -57,8 +59,7 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 		{
 			Type:       OpTypeCreate,
 			Collection: req.Collection,
-			Rkey:       req.Rkey,
-			Validate:   req.Validate,
+			Rkey:       &prepared.rkey,
 			prepared:   prepared,
 			// As in the reference, the only place where duplicates go.
 			onePerSubject: req.Validate == nil || *req.Validate,

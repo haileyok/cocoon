@@ -13,7 +13,7 @@ import (
 func TestPutProfileUpgradesLegacyBlobs(t *testing.T) {
 	s := newRecordWriteServer(t)
 	upload := func(content string) string {
-		uploadTestBlob(t, s.Server, s.acct, content)
+		uploadAs(t, s.Server, s.acct, content, "image/png")
 		return cbor.ComputeCID(cbor.CodecRaw, []byte(content)).String()
 	}
 	avatar, banner := upload("an avatar"), upload("some banner")
@@ -22,13 +22,13 @@ func TestPutProfileUpgradesLegacyBlobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	missing := cbor.ComputeCID(cbor.CodecRaw, []byte("never uploaded")).String()
-	legacy := func(cid string) string { return `{"cid":"` + cid + `","mimeType":"text/plain"}` }
+	legacy := func(cid string) string { return `{"cid":"` + cid + `","mimeType":"image/png"}` }
 	put := func(collection, rkey, record string) (int, map[string]any) {
 		return s.post(t, "putRecord", `{"repo":"$DID","collection":"`+collection+`","rkey":"`+rkey+`","record":`+record+`}`)
 	}
 	old := `{"displayName":"a","avatar":` + legacy(avatar) + `,"banner":` + legacy(banner) + `}`
 
-	if code, out := put("app.bsky.actor.profile", "self", old); code != 400 || out["message"] != "Legacy blobs are not allowed ("+banner+")" {
+	if code, out := put("app.bsky.actor.profile", "self", old); code != 400 || out["message"] != `Invalid app.bsky.actor.profile record: Expected blob value type (got {"cid": ..., "mimeType": ...}) at $.record.avatar` {
 		t.Fatalf("new profile: %d %v", code, out)
 	}
 	if code, out := put("app.bsky.actor.profile", "self", `{"displayName":"b"}`); code != 200 {
@@ -42,8 +42,8 @@ func TestPutProfileUpgradesLegacyBlobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	for field, want := range map[string]lexdata.Blob{
-		"avatar": {MimeType: "text/plain", Size: 9, Ref: lexdata.CIDLink(cbor.ComputeCID(cbor.CodecRaw, []byte("an avatar")))},
-		"banner": {MimeType: "text/plain", Size: 11, Ref: lexdata.CIDLink(cbor.ComputeCID(cbor.CodecRaw, []byte("some banner")))},
+		"avatar": {MimeType: "image/png", Size: 9, Ref: lexdata.CIDLink(cbor.ComputeCID(cbor.CodecRaw, []byte("an avatar")))},
+		"banner": {MimeType: "image/png", Size: 11, Ref: lexdata.CIDLink(cbor.ComputeCID(cbor.CodecRaw, []byte("some banner")))},
 	} {
 		if v[field] != want {
 			t.Errorf("%s stored as %#v", field, v[field])

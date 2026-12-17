@@ -59,10 +59,13 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", req.Collection, action))
 	}
 
-	if err := s.upgradeProfileBlobs(ctx, repo.Repo.Did, req.Collection, req.Rkey, record); err != nil {
+	in := recordInput{
+		collection: req.Collection, rkey: &req.Rkey, raw: req.Record, record: record, validate: req.Validate, path: ".record",
+	}
+	if err := s.upgradeProfileBlobs(ctx, repo.Repo.Did, &in); err != nil {
 		return recordWriteError(e, logger, err)
 	}
-	prepared, err := prepareRecord(req.Collection, &req.Rkey, record)
+	prepared, err := s.repoman.prepareRecord(in)
 	if err != nil {
 		return recordWriteError(e, logger, err)
 	}
@@ -72,7 +75,6 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 			Type:       optype,
 			Collection: req.Collection,
 			Rkey:       &req.Rkey,
-			Validate:   req.Validate,
 			prepared:   prepared,
 			SwapRecord: swapRecord,
 			Upsert:     true,

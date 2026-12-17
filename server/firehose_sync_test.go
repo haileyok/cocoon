@@ -327,7 +327,7 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 		}
 		return got
 	}
-	write := ComAtprotoRepoPutRecordInput{Repo: account.Did, Collection: "app.bsky.feed.post", Rkey: "kept", Record: recordJSON(t, postRecord("draft"))}
+	write := ComAtprotoRepoPutRecordInput{Repo: account.Did, Collection: "app.bsky.feed.post", Rkey: "kept", Record: recordJSON(t, postRecord("draft")), Validate: new(bool)}
 	request("repo.createRecord", write)
 	write.Record = recordJSON(t, postRecord("staged"))
 	w := request("repo.putRecord", write)
@@ -335,7 +335,7 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil {
 		t.Fatal(err)
 	}
-	request("repo.applyWrites", ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
+	request("repo.applyWrites", ComAtprotoRepoApplyWritesInput{Repo: account.Did, Validate: new(bool), Writes: []ComAtprotoRepoApplyWritesItem{
 		{Type: OpTypeCreate.String(), Collection: write.Collection, Rkey: strPtr("removed"), Value: recordJSON(t, *rmPostRecord("temporary"))},
 	}})
 	request("repo.deleteRecord", ComAtprotoRepoDeleteRecordInput{Repo: account.Did, Collection: write.Collection, Rkey: "removed"})

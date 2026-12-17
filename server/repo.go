@@ -132,7 +132,6 @@ type Op struct {
 	Type       OpType    `json:"$type"`
 	Collection string    `json:"collection"`
 	Rkey       *string   `json:"rkey,omitempty"`
-	Validate   *bool     `json:"validate,omitempty"`
 	SwapRecord *repoSwap `json:"-"` // nil: unchecked
 	// Upsert makes a create or update write the key whether or not it
 	// holds a record (putRecord). Without it a create of a key that holds
@@ -565,7 +564,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 					Type:             to.StringPtr(op.Type.String()),
 					Uri:              to.StringPtr("at://" + urepo.Did + "/" + op.Collection + "/" + *op.Rkey),
 					Cid:              to.StringPtr(rec.cid.String()),
-					ValidationStatus: to.StringPtr("valid"), // TODO: obviously this might not be true atm lol
+					ValidationStatus: rec.status,
 				})
 			case OpTypeDelete:
 				// try to find the old record in the database

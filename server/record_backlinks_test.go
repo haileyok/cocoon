@@ -29,6 +29,9 @@ func linkRecord(collection, subject string, n int) MarshalableMap {
 	return rec
 }
 
+// tid is a record key that likes and the rest can have, one for each letter.
+func tid(letter string) string { return "3k2yihcrlxs2" + letter }
+
 func storedKeys(t *testing.T, s *Server, did string) []string {
 	t.Helper()
 	var keys []string
@@ -58,8 +61,9 @@ func TestCreateRecordReplacesSameSubject(t *testing.T) {
 			s := newRecordWriteServer(t)
 			name := collection[strings.LastIndex(collection, ".")+1:]
 			n := 0
-			create := func(rkey, subject, extra string) map[string]any {
+			create := func(key, subject, extra string) map[string]any {
 				t.Helper()
+				rkey := tid(key)
 				n++
 				code, out := s.post(t, "createRecord", `{"repo":"$DID","collection":"`+collection+`","rkey":"`+rkey+`","record":`+string(recordJSON(t, linkRecord(collection, subject, n)))+extra+`}`)
 				if code != 200 {
@@ -73,7 +77,7 @@ func TestCreateRecordReplacesSameSubject(t *testing.T) {
 			want := func(rkeys ...string) {
 				t.Helper()
 				for i := range rkeys {
-					rkeys[i] = name + "/" + rkeys[i]
+					rkeys[i] = name + "/" + tid(rkeys[i])
 				}
 				if got := storedKeys(t, s.Server, s.acct.Did); !slices.Equal(got, rkeys) {
 					t.Fatalf("records %v, want %v", got, rkeys)
@@ -95,15 +99,15 @@ func TestCreateRecordReplacesSameSubject(t *testing.T) {
 			create("e", subjects[0], "")
 			want("b", "e")
 			// Another key cannot be overwritten.
-			code, out := s.post(t, "createRecord", `{"repo":"$DID","collection":"`+collection+`","rkey":"b","record":`+string(recordJSON(t, linkRecord(collection, subjects[0], 50)))+`}`)
+			code, out := s.post(t, "createRecord", `{"repo":"$DID","collection":"`+collection+`","rkey":"`+tid("b")+`","record":`+string(recordJSON(t, linkRecord(collection, subjects[0], 50)))+`}`)
 			if code != 400 {
 				t.Fatalf("create over another subject's record: %d %v", code, out)
 			}
 			want("b", "e")
 			// Only createRecord replaces.
 			for method, body := range map[string]string{
-				"putRecord":   `{"repo":"$DID","collection":"` + collection + `","rkey":"f","record":` + string(recordJSON(t, linkRecord(collection, subjects[0], 51))) + `}`,
-				"applyWrites": `{"repo":"$DID","writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"` + collection + `","rkey":"g","value":` + string(recordJSON(t, linkRecord(collection, subjects[0], 52))) + `}]}`,
+				"putRecord":   `{"repo":"$DID","collection":"` + collection + `","rkey":"` + tid("f") + `","record":` + string(recordJSON(t, linkRecord(collection, subjects[0], 51))) + `}`,
+				"applyWrites": `{"repo":"$DID","writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"` + collection + `","rkey":"` + tid("g") + `","value":` + string(recordJSON(t, linkRecord(collection, subjects[0], 52))) + `}]}`,
 			} {
 				if code, out := s.post(t, method, body); code != 200 {
 					t.Fatalf("%s: %d %v", method, code, out)
@@ -111,7 +115,7 @@ func TestCreateRecordReplacesSameSubject(t *testing.T) {
 			}
 			want("b", "e", "f", "g")
 			// Changing a record's subject moves it.
-			if code, out := s.post(t, "putRecord", `{"repo":"$DID","collection":"`+collection+`","rkey":"f","record":`+string(recordJSON(t, linkRecord(collection, subjects[1], 53)))+`}`); code != 200 {
+			if code, out := s.post(t, "putRecord", `{"repo":"$DID","collection":"`+collection+`","rkey":"`+tid("f")+`","record":`+string(recordJSON(t, linkRecord(collection, subjects[1], 53)))+`}`); code != 200 {
 				t.Fatalf("put: %d %v", code, out)
 			}
 			create("h", subjects[0], "")
@@ -131,7 +135,7 @@ func TestSameSubjectScope(t *testing.T) {
 	like := linkRecord("app.bsky.feed.like", postA, 1)
 	mustApply(t, s.Server, other.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.like", Rkey: strPtr("x"), Record: &like})
 	for i, collection := range []string{"app.bsky.feed.like", "app.bsky.feed.repost", "com.example.like", "com.example.like"} {
-		body := fmt.Sprintf(`{"repo":"$DID","collection":%q,"rkey":"k%d","record":%s}`, collection, i, recordJSON(t, linkRecord(collection, postA, i)))
+		body := fmt.Sprintf(`{"repo":"$DID","collection":%q,"rkey":%q,"record":%s}`, collection, tid(string(rune('a'+i))), recordJSON(t, linkRecord(collection, postA, i)))
 		if code, out := s.post(t, "createRecord", body); code != 200 {
 			t.Fatalf("%s: %d %v", collection, code, out)
 		}
@@ -151,15 +155,15 @@ func TestReplaceSameSubjectNeedsCreateOnly(t *testing.T) {
 	body := func(rkey string) string {
 		return `{"repo":"` + s.acct.Did + `","collection":"app.bsky.feed.like","rkey":"` + rkey + `","record":` + string(recordJSON(t, linkRecord("app.bsky.feed.like", postA, 1))) + `}`
 	}
-	if code, out := s.post(t, "createRecord", body("a")); code != 200 {
+	if code, out := s.post(t, "createRecord", body(tid("a"))); code != 200 {
 		t.Fatalf("create: %d %v", code, out)
 	}
-	r := httptest.NewRequest("POST", "/xrpc/com.atproto.repo.createRecord", strings.NewReader(body("b")))
+	r := httptest.NewRequest("POST", "/xrpc/com.atproto.repo.createRecord", strings.NewReader(body(tid("b"))))
 	r.Header.Set("Content-Type", "application/json")
 	setProxyTestOAuth(t, s.Server, r, s.acct.Did, "atproto repo:app.bsky.feed.like?action=create")
 	w := httptest.NewRecorder()
 	s.echo.ServeHTTP(w, r)
-	if got := storedKeys(t, s.Server, s.acct.Did); w.Code != http.StatusOK || !slices.Equal(got, []string{"like/b"}) {
+	if got := storedKeys(t, s.Server, s.acct.Did); w.Code != http.StatusOK || !slices.Equal(got, []string{"like/" + tid("b")}) {
 		t.Fatalf("%d %s, records %v", w.Code, w.Body, got)
 	}
 }
@@ -204,10 +208,10 @@ func TestImportIndexesSubjects(t *testing.T) {
 	if code, msg := callImportRepo(t, s.Server, s.acct, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
 		t.Fatalf("import: %d %s", code, msg)
 	}
-	if code, out := s.post(t, "createRecord", `{"repo":"$DID","collection":"app.bsky.feed.like","rkey":"new","record":`+string(recordJSON(t, linkRecord("app.bsky.feed.like", postA, 2)))+`}`); code != 200 {
+	if code, out := s.post(t, "createRecord", `{"repo":"$DID","collection":"app.bsky.feed.like","rkey":"`+tid("a")+`","record":`+string(recordJSON(t, linkRecord("app.bsky.feed.like", postA, 2)))+`}`); code != 200 {
 		t.Fatalf("create: %d %v", code, out)
 	}
-	if got := storedKeys(t, s.Server, s.acct.Did); !slices.Equal(got, []string{"like/new"}) {
+	if got := storedKeys(t, s.Server, s.acct.Did); !slices.Equal(got, []string{"like/" + tid("a")}) {
 		t.Fatalf("records left: %v", got)
 	}
 }

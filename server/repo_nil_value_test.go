@@ -233,7 +233,7 @@ func TestApplyWritesTooManyWrites(t *testing.T) {
 	expectRejected(t, s, did, "Too many writes. Max: 200", func() *httptest.ResponseRecorder {
 		return applyWritesReq(t, s, did, mustJSON(t, map[string]any{"repo": did, "writes": createOps(201, nil)}))
 	})
-	rec := applyWritesReq(t, s, did, mustJSON(t, map[string]any{"repo": did, "writes": createOps(200, nil)}))
+	rec := applyWritesReq(t, s, did, mustJSON(t, map[string]any{"repo": did, "validate": false, "writes": createOps(200, nil)}))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("200 writes: got %d %s", rec.Code, rec.Body.String())
 	}

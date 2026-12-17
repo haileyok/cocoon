@@ -64,10 +64,6 @@ func patchLegacyDeletes(raw []byte) []byte {
 	if !ok || writes[0] != '[' {
 		return nil
 	}
-	// Of two members with one name, the last counts.
-	with := func(object []byte, member string) []byte {
-		return append(object[:len(object)-1:len(object)-1], ","+member+"}"...)
-	}
 	found := false
 	var list []byte
 	for it := jsonscan.Array(writes); ; {
@@ -77,14 +73,14 @@ func patchLegacyDeletes(raw []byte) []byte {
 		}
 		if isLegacyDelete(write) {
 			found = true
-			write = with(write, `"collection":"com.example.legacy"`)
+			write = withMember(write, `"collection":"com.example.legacy"`)
 		}
 		list = append(append(list, ','), write...)
 	}
 	if !found {
 		return nil
 	}
-	return with(raw, `"writes":[`+string(list[1:])+`]`)
+	return withMember(raw, `"writes":[`+string(list[1:])+`]`)
 }
 
 // isLegacyDelete reports whether a raw write deletes from a collection that an

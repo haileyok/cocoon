@@ -16,6 +16,11 @@ import (
 func repoSwapRequest(t *testing.T, did, token, endpoint string, body map[string]any) *http.Request {
 	t.Helper()
 	body["repo"] = did
+	// These tests write posts at keys such as "existing", which the post
+	// lexicon refuses, and are not about that.
+	if endpoint != "deleteRecord" {
+		body["validate"] = false
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)

@@ -7,6 +7,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
@@ -89,53 +90,56 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 
 	repo := e.Get("repo").(*models.RepoActor)
 
-	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
-		return recordWriteError(e, logger, err)
+	// The order of the checks is the reference's.
+	records := make([]*lexdata.Object, len(req.Writes))
+	for i, w := range req.Writes {
+		if OpType(w.Type) == OpTypeDelete {
+			continue
+		}
+		var err error
+		if records[i], err = parseRecordInput(w.Value, fmt.Sprintf("writes[%d].value", i)); err != nil {
+			return recordWriteError(e, logger, err)
+		}
 	}
 
-	swapCommit, err := parseRepoSwap(req.SwapCommit, false)
-	if err != nil {
-		return helpers.InputError(e, nil)
+	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
+		return recordWriteError(e, logger, err)
 	}
 
 	if len(req.Writes) > maxWrites {
 		return recordWriteError(e, logger, errTooManyWrites)
 	}
-	ops := make([]Op, 0, len(req.Writes))
-	for i, item := range req.Writes {
-		op := Op{Type: OpType(item.Type), Collection: item.Collection, Rkey: item.Rkey}
-		if op.Type != OpTypeDelete && len(item.Value) > 0 {
-			record, err := parseRecordInput(item.Value, fmt.Sprintf("writes[%d].value", i))
-			if err != nil {
-				return recordWriteError(e, logger, err)
-			}
-			if op.prepared, err = prepareRecord(op.Collection, op.Rkey, record); err != nil {
-				return recordWriteError(e, logger, err)
-			}
-		}
-		ops = append(ops, op)
-	}
-
-	// Refuse a malformed batch (unknown action, bad key) before the scope
-	// check, so even a client with no repo scope gets a 400.
-	if err := checkWriteKeys(ops); err != nil {
-		return recordWriteError(e, logger, err)
-	}
 
 	// An empty batch still makes a commit, but no write asks for a scope. The
 	// reference lets any client do that; here it takes some repo permission.
-	if len(ops) == 0 && !s.hasAnyRepoScope(e) {
+	if len(req.Writes) == 0 && !s.hasAnyRepoScope(e) {
 		return helpers.InsufficientScopeError(e, "repo:*")
 	}
-	for _, op := range ops {
-		action := actionForOpType(op.Type)
-		allowed := s.hasRepoScope(e, op.Collection, action)
-		if op.Type == OpTypeCreate || op.Type == OpTypeUpdate {
-			allowed = s.hasRepoScope(e, op.Collection, "create") || s.hasRepoScope(e, op.Collection, "update")
+	for _, w := range req.Writes {
+		if action := actionForOpType(OpType(w.Type)); !s.hasRepoScope(e, w.Collection, action) {
+			return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", w.Collection, action))
 		}
-		if !allowed {
-			return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", op.Collection, action))
+	}
+
+	ops := make([]Op, len(req.Writes))
+	for i, w := range req.Writes {
+		ops[i] = Op{Type: OpType(w.Type), Collection: w.Collection, Rkey: w.Rkey}
+		if ops[i].Type == OpTypeDelete {
+			continue
 		}
+		prepared, err := s.repoman.prepareRecord(recordInput{
+			collection: w.Collection, rkey: w.Rkey, raw: w.Value, record: records[i],
+			validate: req.Validate, path: fmt.Sprintf(".writes[%d].record", i),
+		})
+		if err != nil {
+			return recordWriteError(e, logger, err)
+		}
+		ops[i].Rkey, ops[i].prepared = &prepared.rkey, prepared
+	}
+
+	swapCommit, err := parseRepoSwap(req.SwapCommit, false)
+	if err != nil {
+		return helpers.InputError(e, nil)
 	}
 
 	results, commit, err := s.repoman.applyWritesMode(ctx, repo.Repo, ops, swapCommit, s.repoWriteAuthorization(e), false)
