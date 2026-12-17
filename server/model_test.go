@@ -376,12 +376,13 @@ func (r *mRecord) subject() string {
 	return ""
 }
 
-// backlink is the records.backlink column of r in account did.
+// backlink is the records.backlink column of r in account did: 32 bits of the
+// account's hash, then 32 of the link's.
 func (r *mRecord) backlink(did string) sql.NullInt64 {
 	out := sql.NullInt64{Valid: r.value["$type"] == likeColl}
 	if s := r.subject(); s != "" {
-		sum := sha256.Sum256([]byte(did + "\x00" + likeColl + "\x00" + s))
-		out.Int64 = int64(binary.BigEndian.Uint64(sum[:8]))
+		account, link := sha256.Sum256([]byte(did)), sha256.Sum256([]byte(did+"\x00"+likeColl+"\x00"+s))
+		out.Int64 = int64(binary.BigEndian.Uint64(append(account[:4:4], link[:4]...)))
 	}
 	return out
 }
