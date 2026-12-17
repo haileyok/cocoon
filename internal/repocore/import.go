@@ -28,13 +28,6 @@ type Import struct {
 	blocks *carBlocks
 }
 
-// ImportRecord is one record of an imported repository.
-type ImportRecord struct {
-	NSID, RKey string
-	CID        cbor.CID
-	Data       []byte // part of the CAR
-}
-
 // ErrRootCount means that a CAR names no root, or several.
 var ErrRootCount = errors.New("expected one root")
 
@@ -85,17 +78,25 @@ func ReadImport(ctx context.Context, body []byte, did string) (*Import, error) {
 	}
 	// This rejects a missing node (an incomplete tree), a non-canonical one and
 	// a missing record.
-	err = im.Records(func(rec ImportRecord) error {
+	err = im.Leaves(func(key string, c cbor.CID) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, err := atmos.ParseNSID(rec.NSID); err != nil {
+		nsid, rkey, ok := strings.Cut(key, "/")
+		if !ok {
+			return fmt.Errorf("invalid record path")
+		}
+		if _, err := atmos.ParseNSID(nsid); err != nil {
 			return err
 		}
-		if _, err := atmos.ParseRecordKey(rec.RKey); err != nil {
+		if _, err := atmos.ParseRecordKey(rkey); err != nil {
 			return err
 		}
-		_, err := lexdata.DecodeStoredRecord(rec.Data)
+		data, err := im.blocks.GetBlock(c)
+		if err != nil {
+			return err
+		}
+		_, err = lexdata.DecodeStoredRecord(data)
 		return err
 	})
 	if err != nil {
@@ -104,20 +105,13 @@ func ReadImport(ctx context.Context, body []byte, did string) (*Import, error) {
 	return im, nil
 }
 
-// Records calls fn for each record, in key order.
-func (im *Import) Records(fn func(ImportRecord) error) error {
-	return walkTree(im.blocks, im.Commit.Data, func(key string, c cbor.CID) error {
-		nsid, rkey, ok := strings.Cut(key, "/")
-		if !ok {
-			return fmt.Errorf("invalid record path")
-		}
-		data, err := im.blocks.GetBlock(c)
-		if err != nil {
-			return err
-		}
-		return fn(ImportRecord{NSID: nsid, RKey: rkey, CID: c, Data: data})
-	})
+// Leaves calls fn for each record's key and CID, in key order.
+func (im *Import) Leaves(fn func(key string, c cbor.CID) error) error {
+	return walkTree(im.blocks, im.Commit.Data, fn)
 }
+
+// GetBlock returns a block of the CAR.
+func (im *Import) GetBlock(c cbor.CID) ([]byte, error) { return im.blocks.GetBlock(c) }
 
 // Blocks returns the blocks of the tree and its records, each once and in the
 // CAR's order. The commit is not among them, as a new one takes its place, nor
@@ -125,14 +119,19 @@ func (im *Import) Records(fn func(ImportRecord) error) error {
 func (im *Import) Blocks() iter.Seq[carutil.Block] {
 	return func(yield func(carutil.Block) bool) {
 		for at, b := range im.blocks.all() {
-			if slot, ok := im.blocks.find(b.CID); !ok || im.blocks.slots[slot] != at|blockRead || b.CID == im.root {
-				continue
-			}
-			if !yield(b) {
+			slot, _ := im.blocks.find(b.CID)
+			repeated := im.blocks.slots[slot]&^blockRead != at
+			if !repeated && im.Has(b.CID) && !yield(b) {
 				return
 			}
 		}
 	}
+}
+
+// Has tells whether c is one of Blocks.
+func (im *Import) Has(c cbor.CID) bool {
+	slot, ok := im.blocks.find(c)
+	return ok && im.blocks.slots[slot]&blockRead != 0 && c != im.root
 }
 
 // carBlocks finds the blocks of a CAR in its bytes. It is a hash table with

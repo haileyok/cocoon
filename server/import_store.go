@@ -1,0 +1,707 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"hash/maphash"
+	"strings"
+	"time"
+
+	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/sqlite_blockstore"
+	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
+	"github.com/jcalabro/atmos/mst"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// On SQLite every account's writes wait for the transaction that has the write
+// lock, and an import can change millions of rows. So it makes many short ones:
+//
+//  1. Note in unfinished_imports that the import has begun, and remove the
+//     account's row in public_blob_indices, so that its references count as
+//     incomplete and no blob is freed by them.
+//  2. Add the imported blocks to the old ones.
+//  3. Make the records, the references to blobs and their counts those of the
+//     imported repo.
+//  4. Make the imported commit the repo's head. With this one transaction the
+//     import has happened.
+//  5. Remove the blocks that only the old repo had, and the note.
+//
+// All that time the import holds the repo's write lock, and repoGates keep
+// readers away. If it stops before the fourth step, settleImport goes back to
+// the old repo. It needs only the head for that: its blocks are all still there,
+// and the rest follows from them.
+
+// importBatchRows and importBatchBytes are how much an import changes in one
+// transaction. The bytes are those that reach the database, roughly: a key
+// counts once for the table and once for each index it is in. Variables, so that
+// tests can make them small.
+var (
+	importBatchRows  = 500
+	importBatchBytes = 512 << 10
+)
+
+// importPageRows is how many rows are read at a time where reading all of them
+// would take too much memory.
+var importPageRows = 500
+
+// storeImport makes im the repo of did, whose write lock the caller holds and
+// whose rev is oldRev. root is the new head, the commit of im's tree, which has
+// the rev rev.
+func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repocore.Import, root cbor.CID, commit []byte, rev string) error {
+	// Half an import has to be undone, so from here on it doesn't stop when the
+	// client leaves.
+	ctx, release := s.imports.detach(ctx)
+	defer release()
+	s.repoGates.shut(did)
+	r := &repoRows{s: s, ctx: ctx, did: did}
+	err := func() error {
+		if err := s.db.Transaction(ctx, func(tx *db.DB) error {
+			// There can be a note of an import that could not be undone. This one
+			// is how the owner gets out of that.
+			if err := tx.Save(ctx, &models.UnfinishedImport{Did: did, CreatedAt: time.Now()}, nil).Error; err != nil {
+				return err
+			}
+			return tx.Exec(ctx, "DELETE FROM public_blob_indices WHERE did = ?", nil, did).Error
+		}); err != nil {
+			return err
+		}
+		if err := r.addBlocks(im, carutil.Block{CID: root, Data: commit}, rev); err != nil {
+			return fmt.Errorf("adding blocks: %w", err)
+		}
+		if err := r.replaceRecords(importTree{im}, rev); err != nil {
+			return err
+		}
+		return s.db.Transaction(ctx, func(tx *db.DB) error {
+			// Blocks that both repos have keep the rev they were written with, so
+			// since can't tell what is new to a client with an older rev than this.
+			res := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ?, since_floor = ? WHERE did = ? AND rev = ?", nil, root.Bytes(), rev, rev, did, oldRev)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				return errImportConflict
+			}
+			if err := tx.Save(ctx, &models.PublicBlobIndex{Did: did, Complete: true, Rev: rev}, nil).Error; err != nil {
+				return err
+			}
+			return tx.Exec(ctx, "UPDATE unfinished_imports SET switched = ? WHERE did = ?", nil, true, did).Error
+		})
+	}()
+	if err != nil {
+		if ctx.Err() != nil {
+			// The next start goes back, or finds that the head has changed.
+			s.repoGates.settle(did, errRepoUnsettled)
+			return errImportStopped
+		}
+		// A COMMIT can take effect and still report an error.
+		switched, undoErr := s.settleImport(ctx, did)
+		if switched {
+			s.logger.Warn("a repo was imported although its transaction reported an error", "did", did, "error", err)
+			return nil
+		}
+		return errors.Join(err, undoErr)
+	}
+
+	err = r.removeBlocks(func(c cbor.CID) bool { return c == root || im.Has(c) })
+	if err == nil {
+		err = r.finish()
+	}
+	if err != nil {
+		s.logger.Warn("the blocks of an imported repo's predecessor are left; will try again", "did", did, "error", err)
+	}
+	s.repoGates.settle(did, nil)
+	return nil
+}
+
+// settleImport finishes or undoes an import of did that stopped halfway, if there
+// is one. The caller holds the repo's write lock. switched tells that the head
+// is the imported repo's; what may be left then does no harm.
+func (s *Server) settleImport(ctx context.Context, did string) (switched bool, err error) {
+	var note models.UnfinishedImport
+	if err := s.db.Raw(ctx, "SELECT * FROM unfinished_imports WHERE did = ?", nil, did).Scan(&note).Error; err != nil {
+		s.repoGates.settle(did, errRepoUnsettled)
+		return false, fmt.Errorf("looking for an unfinished import: %w", err)
+	}
+	if note.Did == "" {
+		s.repoGates.settle(did, nil)
+		return false, nil
+	}
+	if !note.Switched {
+		s.repoGates.shut(did)
+	}
+	err = s.followHead(ctx, did, note.Switched)
+	if err != nil && !note.Switched {
+		s.repoGates.settle(did, errRepoUnsettled)
+		return false, fmt.Errorf("undoing an import of %s: %w", did, err)
+	}
+	s.repoGates.settle(did, nil)
+	if err != nil {
+		return true, fmt.Errorf("removing what an import of %s replaced: %w", did, err)
+	}
+	return note.Switched, nil
+}
+
+// followHead makes the rows of did's repo those of its head. If blocksOnly is
+// set, the records are known to be.
+func (s *Server) followHead(ctx context.Context, did string, blocksOnly bool) error {
+	var repo models.Repo
+	if err := s.db.Raw(ctx, "SELECT did, root, rev FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
+		return fmt.Errorf("reading the head: %w", err)
+	}
+	r := &repoRows{s: s, ctx: ctx, did: did}
+	if repo.Did == "" {
+		return r.finish() // the account is gone, and its deletion removes the rows
+	}
+	head := &headTree{repoRows: r, store: sqlite_blockstore.NewReadOnly(ctx, did, s.db)}
+	rev := ""
+	live := map[cbor.CID]bool{} // every stored block; true once the head is known to need it
+	if len(repo.Root) > 0 {
+		if err := r.eachBlock(func(raw []byte, _ int) {
+			if c, err := cbor.ParseCIDBytes(raw); err == nil {
+				live[c] = false
+			}
+		}); err != nil {
+			return err
+		}
+		root, err := repoRootCID(repo.Root)
+		if err != nil {
+			return fmt.Errorf("parsing the head: %w", err)
+		}
+		commit, err := readRepoCommit(head.store, root)
+		if err != nil {
+			return fmt.Errorf("reading the head: %w", err)
+		}
+		live[root], head.data, rev = true, &commit.Data, commit.Rev
+		// Before anything is removed. If the repo was broken before the import,
+		// there is no way back, and its rows are all that is left of it.
+		missing := 0
+		if err := repocore.WalkNodes(head.store, commit.Data, func(c cbor.CID) { live[c] = true }, func(_ string, c cbor.CID) {
+			if _, ok := live[c]; !ok {
+				missing++
+				return
+			}
+			live[c] = true
+		}); err != nil {
+			return fmt.Errorf("reading the tree: %w", err)
+		}
+		if missing > 0 {
+			return fmt.Errorf("%d records have no block", missing)
+		}
+	}
+	if err := r.removeBlocks(func(c cbor.CID) bool { return live[c] }); err != nil {
+		return err
+	}
+	if blocksOnly {
+		return r.finish()
+	}
+	live = nil
+	if err := s.db.Exec(ctx, "DELETE FROM public_blob_indices WHERE did = ?", nil, did).Error; err != nil {
+		return err
+	}
+	if err := r.replaceRecords(head, rev); err != nil {
+		return err
+	}
+	return s.db.Transaction(ctx, func(tx *db.DB) error {
+		if err := tx.Save(ctx, &models.PublicBlobIndex{Did: did, Complete: true, Rev: repo.Rev}, nil).Error; err != nil {
+			return err
+		}
+		return tx.Exec(ctx, "DELETE FROM unfinished_imports WHERE did = ?", nil, did).Error
+	})
+}
+
+// repoTree is the records that a repo is to have.
+type repoTree interface {
+	Leaves(fn func(key string, c cbor.CID) error) error
+	// Record returns a record's value and the TID of when it was written, which
+	// is empty for now.
+	Record(c cbor.CID) (value []byte, written string, err error)
+}
+
+type importTree struct{ *repocore.Import }
+
+func (t importTree) Record(c cbor.CID) ([]byte, string, error) {
+	value, err := t.GetBlock(c)
+	return value, "", err
+}
+
+// headTree is the tree of a stored commit. It takes every tree that cocoon ever
+// wrote, also those that a write would repair first.
+type headTree struct {
+	*repoRows
+	store *sqlite_blockstore.SqliteBlockstore
+	data  *cbor.CID // nil if there is no commit
+}
+
+func (h *headTree) Leaves(fn func(key string, c cbor.CID) error) error {
+	if h.data == nil {
+		return nil
+	}
+	var err error
+	walkErr := repocore.WalkNodes(h.store, *h.data, nil, func(key string, c cbor.CID) {
+		if err == nil {
+			err = fn(key, c)
+		}
+	})
+	return errors.Join(walkErr, err)
+}
+
+func (h *headTree) Record(c cbor.CID) ([]byte, string, error) {
+	var block models.Block
+	if err := h.s.db.Raw(h.ctx, "SELECT rev, value FROM blocks WHERE did = ? AND cid = ?", nil, h.did, c.Bytes()).Scan(&block).Error; err != nil {
+		return nil, "", err
+	}
+	if block.Value == nil {
+		return nil, "", fmt.Errorf("%w: %s", mst.ErrBlockNotFound, c)
+	}
+	return block.Value, block.Rev, nil
+}
+
+// closeUnfinishedImports closes each repo whose import was interrupted to readers
+// and writers, until settleImport has gone back. It runs before the server takes
+// requests. Going back can take as long as the import did, so the other accounts
+// don't wait for that: accountCleanupRoutine does it.
+func (s *Server) closeUnfinishedImports(ctx context.Context) error {
+	var dids []string
+	if err := s.db.Raw(ctx, "SELECT did FROM unfinished_imports WHERE NOT switched", nil).Scan(&dids).Error; err != nil {
+		return err
+	}
+	for _, did := range dids {
+		s.repoGates.settle(did, errRepoUnsettled)
+	}
+	return nil
+}
+
+// settleImports finishes or undoes what is left of imports, as far as possible.
+func (s *Server) settleImports(ctx context.Context) error {
+	var dids []string
+	if err := s.db.Raw(ctx, "SELECT did FROM unfinished_imports ORDER BY did", nil).Scan(&dids).Error; err != nil {
+		return err
+	}
+	// A repo may also be closed because its note could not be read.
+	for _, did := range append(dids, s.repoGates.allBroken()...) {
+		unlock, err := s.waitForRepoWrite(ctx, did)
+		if err != nil {
+			return err
+		}
+		_, err = s.settleImport(ctx, did)
+		unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			s.logger.Error("an unfinished import could not be settled; will try again", "did", did, "error", err)
+		}
+	}
+	return nil
+}
+
+// lockRepo takes the write lock for a change to the repo's rows, and first goes
+// back if an import was left halfway.
+func (s *Server) lockRepo(ctx context.Context, did string) (func(), error) {
+	unlock := s.lockRepoWrite(did)
+	if s.repoGates.broken(did) {
+		if _, err := s.settleImport(ctx, did); err != nil {
+			unlock()
+			s.logger.Error("an unfinished import could not be settled", "did", did, "error", err)
+			return nil, errRepoUnsettled
+		}
+	}
+	return unlock, nil
+}
+
+// repoRows changes the rows of did's repo, a few in each transaction. The caller
+// holds the repo's write lock.
+type repoRows struct {
+	s   *Server
+	ctx context.Context
+	did string
+}
+
+// transact changes some rows, and then leaves the database to others for as long
+// as that took: see finishAccountDeletion.
+func (r *repoRows) transact(change func(tx *db.DB) error) error {
+	start := time.Now()
+	if err := r.s.db.Transaction(r.ctx, change); err != nil {
+		return err
+	}
+	if r.s.db.Client().Name() == "sqlite" {
+		select {
+		case <-time.After(time.Since(start)):
+		case <-r.ctx.Done():
+		}
+	}
+	return nil
+}
+
+// rowBatch collects rows until there are enough for a transaction.
+type rowBatch[T any] struct {
+	rows  []T
+	bytes int
+	store func([]T) error
+}
+
+func (b *rowBatch[T]) add(row T, bytes int) error {
+	b.rows = append(b.rows, row)
+	b.bytes += bytes
+	if len(b.rows) < importBatchRows && b.bytes < importBatchBytes {
+		return nil
+	}
+	return b.flush()
+}
+
+func (b *rowBatch[T]) flush() error {
+	if len(b.rows) == 0 {
+		return nil
+	}
+	err := b.store(b.rows)
+	clear(b.rows)
+	b.rows, b.bytes = b.rows[:0], 0
+	return err
+}
+
+// keyBytes is how much a row takes besides its value: its key is in the table, in
+// the primary key's index and, or most of it, in another one.
+func keyBytes(parts ...string) int {
+	n := 0
+	for _, part := range parts {
+		n += len(part)
+	}
+	return 3 * (n + 16)
+}
+
+// addBlocks stores the commit and im's blocks with the rev rev. Those that are
+// there already stay as they are, unless their bytes are wrong.
+func (r *repoRows) addBlocks(im *repocore.Import, commit carutil.Block, rev string) error {
+	batch := rowBatch[models.Block]{store: func(rows []models.Block) error {
+		return r.transact(func(tx *db.DB) error {
+			return tx.Client().WithContext(r.ctx).Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "did"}, {Name: "cid"}},
+				DoUpdates: clause.AssignmentColumns([]string{"rev", "value"}),
+				Where:     clause.Where{Exprs: []clause.Expression{gorm.Expr("blocks.value <> excluded.value")}},
+			}).CreateInBatches(rows, 100).Error
+		})
+	}}
+	add := func(b carutil.Block) error {
+		return batch.add(models.Block{Did: r.did, Cid: b.CID.Bytes(), Rev: rev, Value: b.Data}, len(b.Data)+keyBytes(r.did, rev)+3*cidBytes)
+	}
+	if err := add(commit); err != nil {
+		return err
+	}
+	for b := range im.Blocks() {
+		if err := add(b); err != nil {
+			return err
+		}
+	}
+	return batch.flush()
+}
+
+// cidBytes is the size of a CID, and cidChars that of its text.
+const (
+	cidBytes = 36
+	cidChars = 59
+)
+
+// removeBlocks removes the blocks that keep doesn't want.
+func (r *repoRows) removeBlocks(keep func(cbor.CID) bool) error {
+	type block struct {
+		cid  []byte
+		size int
+	}
+	var unwanted []block
+	if err := r.eachBlock(func(raw []byte, size int) {
+		if c, err := cbor.ParseCIDBytes(raw); err != nil || !keep(c) {
+			unwanted = append(unwanted, block{bytes.Clone(raw), size})
+		}
+	}); err != nil {
+		return err
+	}
+	batch := rowBatch[[]byte]{store: func(cids [][]byte) error {
+		return r.transact(func(tx *db.DB) error {
+			return sqlite_blockstore.New(r.ctx, r.did, tx).DeleteRaw(r.ctx, cids)
+		})
+	}}
+	for _, b := range unwanted {
+		if err := batch.add(b.cid, b.size); err != nil {
+			return fmt.Errorf("removing blocks: %w", err)
+		}
+	}
+	if err := batch.flush(); err != nil {
+		return fmt.Errorf("removing blocks: %w", err)
+	}
+	return nil
+}
+
+// eachBlock calls fn for every stored block. cid is only valid until it returns.
+func (r *repoRows) eachBlock(fn func(cid []byte, size int)) error {
+	rows, err := r.s.db.Raw(r.ctx, "SELECT cid, length(value) FROM blocks WHERE did = ?", nil, r.did).Rows()
+	if err != nil {
+		return fmt.Errorf("listing blocks: %w", err)
+	}
+	defer rows.Close()
+	var cid sql.RawBytes
+	var size int
+	for rows.Next() {
+		if err := rows.Scan(&cid, &size); err != nil {
+			return fmt.Errorf("listing blocks: %w", err)
+		}
+		fn(cid, size)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("listing blocks: %w", err)
+	}
+	return nil
+}
+
+// replaceRecords makes the records those of tree, and the references to blobs and
+// their counts what follows from them. The references get the rev rev.
+func (r *repoRows) replaceRecords(tree repoTree, rev string) error {
+	if err := r.writeRecords(tree); err != nil {
+		return fmt.Errorf("replacing records: %w", err)
+	}
+	if err := r.writeBlobRefs(rev); err != nil {
+		return fmt.Errorf("replacing blob references: %w", err)
+	}
+	if err := r.countBlobRefs(); err != nil {
+		return fmt.Errorf("counting blob references: %w", err)
+	}
+	return nil
+}
+
+// writeRecords makes the records those of tree. A record that is the same in both
+// repos keeps its time of creation.
+func (r *repoRows) writeRecords(tree repoTree) error {
+	// Hashes of the keys and CIDs, since a million keys can take 800 MB. The seed
+	// is random, so nobody can make two of them equal, and by chance it happens
+	// once in 10 million imports of a million records. The count at the end
+	// would tell.
+	seed := maphash.MakeSeed()
+	type key struct{ nsid, rkey string }
+	const stored = 1 // in the hash of the CID: the record is there already
+	wanted := map[uint64]uint64{}
+	if err := tree.Leaves(func(path string, c cbor.CID) error {
+		nsid, rkey, _ := strings.Cut(path, "/")
+		wanted[maphash.Comparable(seed, key{nsid, rkey})] = maphash.Comparable(seed, c) &^ stored
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	unwanted := rowBatch[key]{store: func(keys []key) error {
+		return r.transact(func(tx *db.DB) error {
+			for _, k := range keys {
+				if err := tx.Exec(r.ctx, "DELETE FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, r.did, k.nsid, k.rkey).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}}
+	if err := r.eachRecord(func(rec models.Record) error {
+		h := maphash.Comparable(seed, key{rec.Nsid, rec.Rkey})
+		cid, ok := wanted[h]
+		if !ok {
+			return unwanted.add(key{rec.Nsid, rec.Rkey}, keyBytes(r.did, rec.Nsid, rec.Rkey)+len(rec.Value))
+		}
+		if c, err := cbor.ParseCIDString(rec.Cid); err == nil && maphash.Comparable(seed, c)&^stored == cid && cbor.ComputeCID(c.Codec(), rec.Value) == c {
+			wanted[h] = cid | stored
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := unwanted.flush(); err != nil {
+		return err
+	}
+
+	clock := atmos.NewTIDClock(0)
+	missing := rowBatch[models.Record]{store: func(rows []models.Record) error {
+		return r.transact(func(tx *db.DB) error {
+			return tx.Client().WithContext(r.ctx).Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "did"}, {Name: "nsid"}, {Name: "rkey"}}, UpdateAll: true,
+			}).CreateInBatches(rows, 100).Error
+		})
+	}}
+	if err := tree.Leaves(func(path string, c cbor.CID) error {
+		nsid, rkey, _ := strings.Cut(path, "/")
+		if wanted[maphash.Comparable(seed, key{nsid, rkey})]&stored != 0 {
+			return nil
+		}
+		value, written, err := tree.Record(c)
+		if err != nil {
+			return err
+		}
+		if !isValidRev(written) {
+			written = clock.Next().String()
+		}
+		return missing.add(models.Record{
+			Did: r.did, CreatedAt: written, Nsid: nsid, Rkey: rkey, Cid: c.String(), Value: value,
+		}, keyBytes(r.did, nsid, rkey)+cidChars+len(value))
+	}); err != nil {
+		return err
+	}
+	if err := missing.flush(); err != nil {
+		return err
+	}
+
+	var got int
+	if err := r.s.db.Raw(r.ctx, "SELECT COUNT(*) FROM records WHERE did = ?", nil, r.did).Scan(&got).Error; err != nil {
+		return err
+	}
+	if got != len(wanted) {
+		return fmt.Errorf("there are %d records, not %d", got, len(wanted))
+	}
+	return nil
+}
+
+// eachRecord calls fn for every stored record. It doesn't keep a read open
+// while fn writes: SQLite couldn't reuse its WAL until the end then.
+func (r *repoRows) eachRecord(fn func(models.Record) error) error {
+	nsid, rkey := "", ""
+	for {
+		page, err := r.recordsAfter(nsid, rkey)
+		if err != nil {
+			return fmt.Errorf("reading records: %w", err)
+		}
+		if len(page) == 0 {
+			return nil
+		}
+		for _, rec := range page {
+			if err := fn(rec); err != nil {
+				return err
+			}
+		}
+		last := page[len(page)-1]
+		nsid, rkey = last.Nsid, last.Rkey
+	}
+}
+
+func (r *repoRows) recordsAfter(nsid, rkey string) ([]models.Record, error) {
+	rows, err := r.s.db.Raw(r.ctx, "SELECT nsid, rkey, cid, value FROM records WHERE did = ? AND (nsid, rkey) > (?, ?) ORDER BY nsid, rkey LIMIT ?", nil,
+		r.did, nsid, rkey, importPageRows).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var page []models.Record
+	for size := 0; size < importBatchBytes && rows.Next(); {
+		rec := models.Record{Did: r.did}
+		if err := rows.Scan(&rec.Nsid, &rec.Rkey, &rec.Cid, &rec.Value); err != nil {
+			return nil, err
+		}
+		size += len(rec.Value) + len(rec.Nsid) + len(rec.Rkey)
+		page = append(page, rec)
+	}
+	return page, rows.Err()
+}
+
+// writeBlobRefs replaces all references to blobs by those of the stored records.
+func (r *repoRows) writeBlobRefs(rev string) error {
+	for {
+		removed := int64(0)
+		if err := r.transact(func(tx *db.DB) error {
+			res := tx.Exec(r.ctx, "DELETE FROM public_blob_refs WHERE did = ? AND (nsid, rkey, blob_cid) IN (SELECT nsid, rkey, blob_cid FROM public_blob_refs WHERE did = ? LIMIT ?)", nil, r.did, r.did, importBatchRows)
+			removed = res.RowsAffected
+			return res.Error
+		}); err != nil {
+			return err
+		}
+		if removed < int64(importBatchRows) {
+			break
+		}
+	}
+	batch := rowBatch[models.PublicBlobRef]{store: func(rows []models.PublicBlobRef) error {
+		return r.transact(func(tx *db.DB) error {
+			return tx.Client().WithContext(r.ctx).CreateInBatches(rows, 100).Error
+		})
+	}}
+	if err := r.eachRecord(func(rec models.Record) error {
+		cids, err := storedBlobCids(rec)
+		if err != nil {
+			return err
+		}
+		for _, c := range cids {
+			if err := batch.add(models.PublicBlobRef{Did: r.did, Nsid: rec.Nsid, Rkey: rec.Rkey, BlobCid: c.String(), Rev: rev},
+				keyBytes(r.did, rec.Nsid, rec.Rkey, rev)+3*cidChars); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return batch.flush()
+}
+
+// countBlobRefs sets how often each uploaded blob is referred to.
+func (r *repoRows) countBlobRefs() error {
+	last := uint(0)
+	for {
+		var blobs []models.Blob
+		if err := r.s.db.Raw(r.ctx, "SELECT id, cid, ref_count FROM blobs WHERE did = ? AND id > ? ORDER BY id LIMIT ?", nil, r.did, last, importPageRows).Scan(&blobs).Error; err != nil {
+			return err
+		}
+		if len(blobs) == 0 {
+			return nil
+		}
+		last = blobs[len(blobs)-1].ID
+		texts := make([]string, len(blobs))
+		for i, b := range blobs {
+			if c, err := cidutil.CastKey(b.Cid); err == nil {
+				texts[i] = c.String()
+			}
+		}
+		var counted []struct {
+			BlobCid string
+			N       int
+		}
+		if err := r.s.db.Raw(r.ctx, "SELECT blob_cid, COUNT(*) AS n FROM public_blob_refs WHERE did = ? AND blob_cid IN ? GROUP BY blob_cid", nil, r.did, texts).Scan(&counted).Error; err != nil {
+			return err
+		}
+		counts := make(map[string]int, len(counted))
+		for _, c := range counted {
+			counts[c.BlobCid] = c.N
+		}
+		if err := r.transact(func(tx *db.DB) error {
+			for i, b := range blobs {
+				if n := counts[texts[i]]; n != b.RefCount {
+					if err := tx.Exec(r.ctx, "UPDATE blobs SET ref_count = ? WHERE id = ?", nil, n, b.ID).Error; err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+// finish is the end of an import that has happened. An upload made before it that
+// one of its records names is permanent now, as one made after it is: the
+// imported records' declared types stand.
+func (r *repoRows) finish() error {
+	for {
+		changed := int64(0)
+		if err := r.transact(func(tx *db.DB) error {
+			res := tx.Exec(r.ctx, "UPDATE blobs SET untethered = ? WHERE id IN (SELECT id FROM blobs WHERE did = ? AND untethered AND ref_count > 0 LIMIT ?)", nil, false, r.did, importBatchRows)
+			changed = res.RowsAffected
+			return res.Error
+		}); err != nil {
+			return fmt.Errorf("keeping uploads: %w", err)
+		}
+		if changed < int64(importBatchRows) {
+			break
+		}
+	}
+	return r.s.db.Exec(r.ctx, "DELETE FROM unfinished_imports WHERE did = ?", nil, r.did).Error
+}

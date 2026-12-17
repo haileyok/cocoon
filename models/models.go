@@ -192,6 +192,17 @@ type AccountDeletion struct {
 	CreatedAt time.Time `gorm:"index"`
 }
 
+// UnfinishedImport is an import that has begun to change the rows of an
+// account's repo and has not come to its end. See server/import_store.go.
+type UnfinishedImport struct {
+	Did string `gorm:"primaryKey"`
+	// Switched means that the imported repo is the account's. All that is left
+	// to do is to remove what only the old one had. Until then the account has
+	// the old one, and its rows can be a mix of both.
+	Switched  bool
+	CreatedAt time.Time
+}
+
 // Takedown hides one public record or one blob of an account. It is about the
 // record's path and not a version of it, and it outlives the record: neither
 // writing it again nor importing the repo brings it back, only the operator.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 
 	"github.com/haileyok/cocoon/internal/xrpc"
@@ -29,6 +30,7 @@ var (
 	errImportTakenDown = xrpc.NewError(http.StatusBadRequest, "AccountTakedown", "")
 	errImportGone      = xrpc.NewError(http.StatusBadRequest, "NotFound", errRepoGone.Error())
 	errImportTooLarge  = xrpc.NewError(http.StatusRequestEntityTooLarge, "RequestEntityTooLarge", "imported repo CAR exceeds the 100 MB limit")
+	errImportStopped   = xrpc.NewError(http.StatusServiceUnavailable, "ServiceUnavailable", "the server is shutting down, import the repo again later")
 	errImportsFull     = xrpc.NewError(http.StatusServiceUnavailable, "TooManyImports", "the server is receiving too many repositories, try again later")
 )
 
@@ -45,6 +47,33 @@ type importQueue struct {
 	// and end its wait.
 	turn     keyedLocks
 	received atomic.Int64
+
+	mu      sync.Mutex
+	stopped bool
+	cancel  context.CancelFunc // ends what the import with the turn is storing
+}
+
+// detach returns a context for an import that goes on without its client. It ends
+// when the server stops.
+func (q *importQueue) detach(ctx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stopped {
+		cancel()
+	}
+	q.cancel = cancel
+	return ctx, cancel
+}
+
+// stop ends the import that is being stored, and lets no other begin.
+func (q *importQueue) stop() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.stopped = true
+	if q.cancel != nil {
+		q.cancel()
+	}
 }
 
 func (q *importQueue) waitForTurn(ctx context.Context) (func(), error) {

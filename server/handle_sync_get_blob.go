@@ -146,14 +146,17 @@ func (b *publicBlob) contentType() string {
 // that anyone may read. It goes by the same references as listBlobs: an upload
 // alone isn't public. The caller has to look at TakenDown.
 func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key) (*publicBlob, error) {
-	var blob publicBlob
-	if err := s.db.Raw(ctx, `SELECT id, storage, mime_type,
+	blob, err := readRepo(ctx, s, did, func() (blob publicBlob, err error) {
+		err = s.db.Raw(ctx, `SELECT id, storage, mime_type,
 			COALESCE(size, (SELECT SUM(LENGTH(data)) FROM blob_parts WHERE blob_id = blobs.id)) AS size,
 			t.did IS NOT NULL AS taken_down, COALESCE(t.s3_key, '') AS hidden_key
 		FROM blobs LEFT JOIN takedowns t ON t.did = blobs.did AND t.subject = ?
 		WHERE blobs.did = ? AND cid = ? AND EXISTS (
 			SELECT 1 FROM public_blob_refs WHERE did = blobs.did AND blob_cid = ?
-		) ORDER BY id LIMIT 1`, nil, c.String(), did, c.Bytes(), c.String()).Scan(&blob).Error; err != nil {
+		) ORDER BY id LIMIT 1`, nil, c.String(), did, c.Bytes(), c.String()).Scan(&blob).Error
+		return blob, err
+	})
+	if err != nil {
 		return nil, fmt.Errorf("looking up blob: %w", err)
 	}
 	if blob.ID == 0 {

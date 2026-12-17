@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -268,17 +269,19 @@ func TestStoredRevisionCompatibility(t *testing.T) {
 	}
 }
 
-func importState(t *testing.T, s *Server, did string) any {
+type storedRepo struct {
+	Repo    *models.RepoActor
+	Blocks  []models.Block
+	Records []models.Record
+	Blobs   []models.Blob
+	Parts   []models.BlobPart
+	Refs    []models.PublicBlobRef
+	Index   []models.PublicBlobIndex
+}
+
+func importState(t *testing.T, s *Server, did string) storedRepo {
 	t.Helper()
-	state := struct {
-		Repo    *models.RepoActor
-		Blocks  []models.Block
-		Records []models.Record
-		Blobs   []models.Blob
-		Parts   []models.BlobPart
-		Refs    []models.PublicBlobRef
-		Index   []models.PublicBlobIndex
-	}{}
+	var state storedRepo
 	var err error
 	state.Repo, err = s.getRepoActorByDid(context.Background(), did)
 	if err != nil {
@@ -415,6 +418,9 @@ func TestImportRollback(t *testing.T) {
 			s := newTestServer(t)
 			account := s.createTestAccount(t, "rollback-import.pds.test")
 			s.seedGenesisRepo(t, account.Did, account.SigningKey)
+			if err := s.preparePublicBlobIndex(t.Context(), account.Did); err != nil {
+				t.Fatal(err)
+			}
 			before := importState(t, s, account.Did)
 			operation := "INSERT"
 			if table == "repos" {
@@ -536,7 +542,7 @@ func TestImportStaleHeadAndCancellation(t *testing.T) {
 			body := importCAR(t, []cid.Cid{root}, all)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			want := helpers.StatusClientClosedRequest
+			want, changes := helpers.StatusClientClosedRequest, false
 			switch mode {
 			case "stale-head":
 				status, _ := callImportRepo(t, s, account, bytes.NewReader(body))
@@ -546,7 +552,8 @@ func TestImportStaleHeadAndCancellation(t *testing.T) {
 				want = 409
 			case "cancel-before":
 				cancel()
-			case "cancel-during":
+			case "cancel-during": // too late: the rows are changing, and it finishes
+				want, changes = http.StatusOK, true
 				if err := s.db.Client().Callback().Create().After("gorm:create").Register("cancel-import", func(tx *gorm.DB) {
 					if tx.Statement.Table == "records" {
 						cancel()
@@ -566,8 +573,8 @@ func TestImportStaleHeadAndCancellation(t *testing.T) {
 			if w.Code != want {
 				t.Fatalf("status = %d, want %d", w.Code, want)
 			}
-			if !reflect.DeepEqual(before, importState(t, s, account.Did)) {
-				t.Fatal("interrupted import changed state")
+			if after := importState(t, s, account.Did); reflect.DeepEqual(before, after) == changes || changes && len(after.Records) != 1 {
+				t.Fatalf("after the import there are %d records", len(after.Records))
 			}
 		})
 	}

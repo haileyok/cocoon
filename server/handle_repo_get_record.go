@@ -42,9 +42,13 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	if !operator {
 		query, args = query+" AND "+notTakenDown, append(args, repo.Did, collection+"/"+rkey)
 	}
-	var record models.Record
-	if err := s.db.Raw(e.Request().Context(), query, nil, args...).Scan(&record).Error; err != nil {
-		return xrpc.InternalError(e, fmt.Errorf("reading record: %w", err))
+	ctx := e.Request().Context()
+	record, err := readRepo(ctx, s, repo.Did, func() (record models.Record, err error) {
+		err = s.db.Raw(ctx, query, nil, args...).Scan(&record).Error
+		return record, err
+	})
+	if err != nil {
+		return xrpc.Write(e, fmt.Errorf("reading record: %w", err))
 	}
 
 	// A zero-row Scan leaves record zero-valued without an error, so an empty

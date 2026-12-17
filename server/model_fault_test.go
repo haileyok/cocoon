@@ -110,6 +110,9 @@ func TestModelFaults(t *testing.T) {
 				if backend == "postgres" {
 					modes = append(modes, faultLostAck)
 				}
+				if fc.op.Kind == "import" {
+					modes = append(modes, faultStop)
+				}
 				fired := 0
 				for _, mode := range modes {
 					fired += runner.faults(t, fc, mode)
@@ -197,6 +200,9 @@ func (w *world) interrupted(op mOp, at int, mode faultMode) (hit, how, violation
 	// client may make in five minutes.
 	w.s.deleteAccountLimits = limitPool{}
 	w.intercept = func(r request) *reply {
+		if mode == faultStop {
+			cancel = w.s.imports.stop // which an import follows, and not its client's leaving
+		}
 		w.mdb.faults.arm(at, mode, cancel)
 		got = w.send(ctx, r)
 		w.stmts, hit = w.mdb.faults.disarm()
@@ -212,6 +218,17 @@ func (w *world) interrupted(op mOp, at int, mode faultMode) (hit, how, violation
 		w.apply(op, map[string]int{})
 	}()
 	w.collect()
+	if mode == faultStop && hit != "" {
+		w.restart()
+	}
+	for _, a := range w.accts {
+		if w.s.repoGates.isShut(a.did) {
+			return hit, "", "the repo was left closed"
+		}
+	}
+	// An import may have left blocks that nothing reaches, for
+	// accountCleanupRoutine to remove.
+	w.must(w.s.settleImports(context.Background()), "settle imports")
 	before := w.save()
 	// A deletion may have left rows that nothing reads, for
 	// accountCleanupRoutine to remove.

@@ -1,0 +1,648 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	mrand "math/rand/v2"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/haileyok/cocoon/internal/repomodel"
+	"github.com/haileyok/cocoon/models"
+)
+
+var usualBatchRows, usualPageRows = importBatchRows, importPageRows
+
+// Small, so that the repos of the tests take several transactions and pages.
+func init() { importBatchRows, importPageRows = 7, 5 }
+
+// importBatches sets how much an import changes at a time, until t ends.
+func importBatches(t *testing.T, rows, bytes, page int) {
+	oldRows, oldBytes, oldPage := importBatchRows, importBatchBytes, importPageRows
+	importBatchRows, importBatchBytes, importPageRows = rows, bytes, page
+	t.Cleanup(func() { importBatchRows, importBatchBytes, importPageRows = oldRows, oldBytes, oldPage })
+}
+
+// importWorld is a world with one active account that has uploaded the blobs
+// that the records of importCAR name.
+func importWorld(t *testing.T, mdb *modelDB) (*world, *mAccount) {
+	w := newWorld(t, mdb, 1)
+	for i := range modelBlobs() {
+		w.apply(mOp{Kind: "upload", A: i}, map[string]int{})
+	}
+	for i := range 6 {
+		w.quiet("put", mWrite{Action: "put", Coll: i % 3, Key: i + 6, Val: i % 4, Blobs: []int{i % 3}})
+	}
+	return w, w.accts[0]
+}
+
+// repoReads are the public reads of a repo, each reduced to what depends on the
+// records alone.
+func repoReads(w *world, a *mAccount) map[string]func() (*reply, string) {
+	reads := map[string]func() (*reply, string){
+		"getRepo": func() (*reply, string) {
+			got := w.get("com.atproto.sync.getRepo", "did", a.did)
+			if got.code != 200 {
+				return got, ""
+			}
+			car, err := repomodel.ParseCAR(got.body)
+			if err != nil {
+				return got, err.Error()
+			}
+			// Blocks of the old repo can be left if an import fails at its end.
+			_, records, reachable, err := repomodel.LoadRepo(car.Map(), car.Roots[0], a.key)
+			if err != nil {
+				return got, err.Error()
+			}
+			return got, fmt.Sprint(len(reachable), records)
+		},
+		"checkAccountStatus": func() (*reply, string) {
+			got := w.send(context.Background(), request{method: "GET", nsid: "com.atproto.server.checkAccountStatus", auth: "Bearer " + a.token})
+			delete(got.json, "repoCommit")
+			delete(got.json, "repoRev")
+			delete(got.json, "repoBlocks")
+			return got, fmt.Sprint(got.json)
+		},
+	}
+	read := func(name, nsid string, query ...string) {
+		reads[name] = func() (*reply, string) {
+			got := w.get(nsid, query...)
+			return got, string(got.body)
+		}
+	}
+	for _, coll := range modelColls {
+		read("listRecords "+coll, "com.atproto.repo.listRecords", "repo", a.did, "collection", coll, "limit", "100")
+	}
+	read("listBlobs", "com.atproto.sync.listBlobs", "did", a.did)
+	reads["listMissingBlobs"] = func() (*reply, string) {
+		got := w.send(context.Background(), request{method: "GET", nsid: "com.atproto.repo.listMissingBlobs", auth: "Bearer " + a.token})
+		return got, string(got.body)
+	}
+	return reads
+}
+
+// TestReadersDuringImports: whoever reads a repo while it is imported sees the
+// old one or the new one. Some imports fail at a random statement, and some of
+// their clients leave.
+func TestReadersDuringImports(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, backend).open()
+		defer done()
+		w, a := importWorld(t, mdb)
+		defer func() { w.stopEvts() }()
+		reads := repoReads(w, a)
+
+		var cars [2][]byte
+		var recs [2]map[string]*mRecord
+		states := map[string][]string{} // by read, the two answers
+		for i := range cars {
+			cars[i], recs[i] = w.importCAR(a, mOp{A: 1, Seed: uint64(i) + 11})
+			if got := w.session(t.Context(), a, importRequest(cars[i])); got.code != 200 {
+				t.Fatalf("import: %s", got)
+			}
+			w.imported(a, recs[i])
+			w.checkAll()
+			for name, read := range reads {
+				got, state := read()
+				if got.code != 200 {
+					t.Fatalf("%s: %s", name, got)
+				}
+				states[name] = append(states[name], state)
+			}
+		}
+		for name, state := range states {
+			if state[0] == state[1] && name != "listMissingBlobs" { // none is missing
+				t.Errorf("%s can't tell the repos apart: %s", name, state[0])
+			}
+		}
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		var faults atomic.Int64 // odd while one is armed
+		var seen [2]atomic.Int64
+		for name, read := range reads {
+			wg.Go(func() {
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					before := faults.Load()
+					got, state := read()
+					switch i := slices.Index(states[name], state); {
+					case got.code != 200 && (before%2 == 1 || faults.Load() != before):
+						// The failure can have hit the read.
+					case got.code != 200 || i < 0:
+						t.Errorf("%s during an import: %.300s\n%.1000s", name, got, state)
+						return
+					default:
+						seen[i].Add(1)
+					}
+				}
+			})
+		}
+		rnd := mrand.New(mrand.NewPCG(1, 2))
+		now := 1
+		for n := range 40 {
+			ctx, cancel := context.WithCancel(t.Context())
+			failing := n%2 == 1
+			if failing {
+				faults.Add(1)
+				mdb.faults.arm(rnd.IntN(120), []faultMode{faultError, faultCancel}[rnd.IntN(2)], cancel)
+			}
+			got := w.session(ctx, a, importRequest(cars[1-now]))
+			mdb.faults.disarm()
+			cancel()
+			if got.code == 200 {
+				now = 1 - now
+			} else if !failing {
+				t.Errorf("import %d: %s", n, got)
+			}
+			for name, read := range reads {
+				// A statement that failed is out of the way now, but not
+				// one's client that left while it was running.
+				if got, state := read(); got.code != 200 || state != states[name][now] {
+					t.Errorf("%s after import %d: %.300s", name, n, got)
+				}
+			}
+			if failing {
+				faults.Add(1)
+			}
+			if t.Failed() {
+				break
+			}
+		}
+		close(stop)
+		wg.Wait()
+		if seen[0].Load() == 0 || seen[1].Load() == 0 {
+			t.Errorf("the readers saw the repos %d and %d times", seen[0].Load(), seen[1].Load())
+		}
+		if n := len(w.s.repoGates.gates); n != 0 {
+			t.Errorf("%d gates are kept", n)
+		}
+		w.must(w.s.settleImports(t.Context()), "settle imports")
+		w.imported(a, recs[now])
+		w.checkAll()
+	})
+}
+
+// TestImportStopsWithTheServer stops an import before every statement, and then
+// the return to the old repo at the next start as often as it takes statements.
+func TestImportStopsWithTheServer(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, backend).open()
+		defer done()
+		w, a := importWorld(t, mdb)
+		defer func() { w.stopEvts() }()
+		step := 1
+		if backend == "postgres" && !soaking() {
+			step = 7
+		}
+		undone, kept := 0, 0
+		for at := 0; ; at += step {
+			car, recs := w.importCAR(a, mOp{A: 1, Seed: uint64(at)%2 + 11})
+			mdb.faults.arm(at, faultStop, w.s.imports.stop)
+			got := w.session(t.Context(), a, importRequest(car))
+			_, hit := mdb.faults.disarm()
+			where := fmt.Sprintf("stopped at statement %d (%.90s)", at, hit)
+			switch {
+			case got.code == http.StatusOK:
+				w.imported(a, recs)
+				kept++
+			case got.code == http.StatusServiceUnavailable && got.error() == "ServiceUnavailable":
+				undone++
+			default:
+				t.Fatalf("%s: %s", where, got)
+			}
+			if hit == "" {
+				break
+			}
+			for i := 0; ; i += 3 {
+				ctx, cancel := context.WithCancel(t.Context())
+				mdb.faults.arm(i, faultCancel, cancel)
+				err := w.s.settleImports(ctx)
+				_, hit := mdb.faults.disarm()
+				cancel()
+				if hit == "" {
+					if err != nil {
+						t.Fatalf("%s: going back: %v", where, err)
+					}
+					break
+				}
+			}
+			w.restart()
+			if n := len(w.s.repoGates.gates); n != 0 {
+				t.Fatalf("%s: %d repos are closed after the next start", where, n)
+			}
+			w.must(w.s.settleImports(t.Context()), "settle imports")
+			if n := countWhere(t, w.s, "unfinished_imports", "did = ?", a.did); n != 0 {
+				t.Fatalf("%s: the import is still noted", where)
+			}
+			if msg := w.try(w.checkAll); msg != "" {
+				t.Fatalf("%s, then answered %s, and after the next start: %s", where, got, msg)
+			}
+		}
+		if undone == 0 || kept < 2 {
+			t.Errorf("%d imports were undone, %d happened", undone, kept)
+		}
+	})
+}
+
+// TestImportAnswersWhatHappened: the connection to the database can break after a
+// COMMIT took effect. An import succeeds or fails by what is stored then.
+func TestImportAnswersWhatHappened(t *testing.T) {
+	defer fatalFailure(t)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w, a := importWorld(t, mdb)
+	defer func() { w.stopEvts() }()
+	failed, succeeded := 0, 0
+	for at := 0; ; at++ {
+		car, recs := w.importCAR(a, mOp{A: 1, Seed: uint64(at)%2 + 11})
+		mdb.faults.arm(at, faultLostAck, nil)
+		got := w.session(t.Context(), a, importRequest(car))
+		_, hit := mdb.faults.disarm()
+		if got.code == 200 {
+			succeeded++
+			w.imported(a, recs)
+		} else {
+			failed++
+		}
+		w.must(w.s.settleImports(t.Context()), "settle imports")
+		if msg := w.try(w.checkAll); msg != "" {
+			t.Fatalf("no answer to statement %d (%.90s), then answered %s: %s", at, hit, got, msg)
+		}
+		if hit == "" {
+			break
+		}
+	}
+	if failed == 0 || succeeded < 2 {
+		t.Errorf("%d imports failed, %d succeeded", failed, succeeded)
+	}
+}
+
+// TestImportThatCannotBeUndone: an import fails over a repo that had lost a
+// block, so there is no way back. Nobody may read the mix or write to it.
+// Importing again repairs it, and the account can still be taken down or
+// deleted.
+func TestImportThatCannotBeUndone(t *testing.T) {
+	setUp := func(t *testing.T) (*world, *mAccount, mOp) {
+		mdb, done := newSeqRunner(t, "sqlite").open()
+		t.Cleanup(done)
+		w, a := importWorld(t, mdb)
+		t.Cleanup(func() { w.stopEvts() })
+		ctx, op := t.Context(), mOp{A: 1, Seed: 11}
+		blocks := countWhere(t, w.s, "blocks", "did = ?", a.did)
+		for _, r := range a.recs {
+			w.must(w.s.db.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid = ?", nil, a.did, []byte(r.cid)).Error, "lose a block")
+			break
+		}
+		w.must(w.s.db.Exec(ctx, "CREATE TRIGGER fail_import BEFORE UPDATE OF root ON repos BEGIN SELECT RAISE(ABORT, 'test failure'); END", nil).Error, "create trigger")
+		car, _ := w.importCAR(a, op)
+		if got := w.session(ctx, a, importRequest(car)); got.code != 500 {
+			t.Fatalf("import: %s", got)
+		}
+		if n := countWhere(t, w.s, "blocks", "did = ?", a.did); n < blocks {
+			t.Errorf("of %d blocks %d are left, though there is no way back", blocks, n)
+		}
+		w.must(w.s.db.Exec(ctx, "DROP TRIGGER fail_import", nil).Error, "drop trigger")
+		return w, a, op
+	}
+	closed := func(t *testing.T, w *world, a *mAccount) {
+		t.Helper()
+		write, _ := w.writeRequest(a, mOp{Kind: "create", Writes: single("create", 1, 1)})
+		upload := request{method: "POST", nsid: "com.atproto.repo.uploadBlob", body: []byte("new"), mime: modelMimes[0]}
+		for name, got := range map[string]*reply{
+			"createRecord": w.session(t.Context(), a, write),
+			"uploadBlob":   w.session(t.Context(), a, upload),
+			"getRepo":      w.get("com.atproto.sync.getRepo", "did", a.did),
+			"listRecords":  w.get("com.atproto.repo.listRecords", "repo", a.did, "collection", likeColl),
+		} {
+			if got.code != 503 || got.error() != "RepoUnavailable" {
+				t.Errorf("%s: %s", name, got)
+			}
+		}
+		// With one, deleting a record in a space could free a blob that the
+		// old repo has.
+		if n := countWhere(t, w.s, "public_blob_indices", "did = ?", a.did); n != 0 {
+			t.Error("the references to blobs count as complete")
+		}
+	}
+
+	t.Run("import again", func(t *testing.T) {
+		defer fatalFailure(t)
+		w, a, op := setUp(t)
+		closed(t, w, a)
+		w.restart()
+		closed(t, w, a)
+		w.must(w.s.settleImports(t.Context()), "settle imports")
+		closed(t, w, a)
+		w.importRepo(a, op, map[string]int{})
+		w.checkAll()
+		w.setActive(a, true)
+		w.quiet("put", single("put", 1, 2, 1)...)
+		w.checkAll()
+	})
+	t.Run("take down", func(t *testing.T) {
+		defer fatalFailure(t)
+		w, a, _ := setUp(t)
+		for _, applied := range []bool{true, false} {
+			if got := w.admin(a.did, map[string]any{"takedown": map[string]any{"applied": applied}}); got.code != 200 {
+				t.Errorf("takedown %v: %s", applied, got)
+			}
+		}
+		if got := w.get("com.atproto.sync.getRepo", "did", a.did); got.code != 503 {
+			t.Errorf("getRepo: %s", got)
+		}
+	})
+	t.Run("delete", func(t *testing.T) {
+		defer fatalFailure(t)
+		w, a, _ := setUp(t)
+		w.addAccount("")
+		w.quiet("delete-account")
+		w.checkAll()
+		for _, table := range []string{"records", "blocks", "public_blob_refs", "public_blob_indices", "unfinished_imports"} {
+			if n := countWhere(t, w.s, table, "did = ?", a.did); n != 0 {
+				t.Errorf("%d %s are left", n, table)
+			}
+		}
+		if n := len(w.s.repoGates.gates); n != 0 {
+			t.Errorf("%d gates are kept", n)
+		}
+	})
+}
+
+// TestImportTransactionsAreSmall: on SQLite every other write on the server
+// waits for an import's transaction. It was one for all, which took seconds for
+// a large repo, and past the busy timeout of 10 s the others failed.
+func TestImportTransactionsAreSmall(t *testing.T) {
+	defer fatalFailure(t)
+	importBatches(t, 100, 64<<10, 100)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w := newWorld(t, mdb, 1)
+	defer func() { w.stopEvts() }()
+	a := w.accts[0]
+	rec := recordSQL(t, mdb.gdb, sqliteDSN(mdb.path, false))
+
+	// Many small records, few large ones, and references to blobs.
+	image := func(i int) map[string]any {
+		return map[string]any{"$type": "blob", "ref": repomodel.SumRawCID([]byte(fmt.Sprint("image", i))), "mimeType": "image/png", "size": int64(5)}
+	}
+	for round := range 2 {
+		cids, data := map[string]repomodel.CID{}, repomodel.Blocks{}
+		recs := map[string]*mRecord{}
+		add := func(path string, value map[string]any) {
+			r := newMRecord(value)
+			recs[path], cids[path], data[r.cid] = r, r.cid, r.cbor
+		}
+		for i := range 1000 {
+			add(fmt.Sprintf("app.bsky.feed.like/k%d%05d", round, i), map[string]any{"$type": "app.bsky.feed.like", "n": int64(i + round)})
+		}
+		for i := range 20 {
+			images := make([]any, 60)
+			for j := range images {
+				images[j] = image(round*10_000 + i*100 + j)
+			}
+			add(fmt.Sprintf("com.example.thing/large%d%d", round, i), map[string]any{"$type": "com.example.thing", "text": strings.Repeat("x", 20_000), "images": images, "n": int64(i)})
+		}
+		root, nodes := repomodel.BuildTree(cids)
+		maps.Copy(data, nodes)
+		head, commit, err := repomodel.SignCommit(a.did, nextRev(a.rev), root, a.priv)
+		w.must(err, "sign")
+		blocks := []repomodel.Block{{CID: head, Data: commit}}
+		for _, c := range slices.Sorted(maps.Keys(data)) {
+			blocks = append(blocks, repomodel.Block{CID: c, Data: data[c]})
+		}
+		rec.take()
+		if got := w.session(t.Context(), a, importRequest(repomodel.WriteCAR([]repomodel.CID{head}, blocks))); got.code != 200 {
+			t.Fatalf("import: %s", got)
+		}
+		stmts := rec.take()
+
+		type size struct{ rows, bytes int64 }
+		txs, loose := map[int64]*size{}, int64(0)
+		for _, s := range stmts {
+			if !s.isWrite() {
+				continue
+			}
+			if s.Tx == 0 {
+				loose++ // a transaction of its own
+				txs[-loose] = &size{s.Rows, s.ArgBytes}
+				continue
+			}
+			tx := txs[s.Tx]
+			if tx == nil {
+				tx = &size{}
+				txs[s.Tx] = tx
+			}
+			tx.rows += s.Rows
+			tx.bytes += s.ArgBytes
+		}
+		for _, tx := range txs {
+			// One more row may be large.
+			if tx.rows > int64(importBatchRows) || tx.bytes > int64(importBatchBytes)+25_000 {
+				t.Errorf("a transaction changed %d rows with %d bytes", tx.rows, tx.bytes)
+			}
+		}
+		// 3,600 rows at most are added and as many removed, 100 at a time.
+		if len(txs) > 100 || len(stmts) > 1600 {
+			t.Errorf("an import of %d records took %d transactions and %d statements", len(recs), len(txs), len(stmts))
+		}
+		w.imported(a, recs)
+	}
+	var refs []models.PublicBlobRef
+	w.must(mdb.gdb.Find(&refs, "did = ?", a.did).Error, "read references")
+	if len(refs) != 1200 {
+		t.Errorf("%d references to blobs, want 1200", len(refs))
+	}
+	if got := w.get("com.atproto.sync.getRepo", "did", a.did); got.code != 200 {
+		t.Errorf("getRepo: %s", got)
+	}
+}
+
+// TestReadersWaitWithoutAConnection: the readers of a repo that is being
+// imported could take all the connections that the import, or others, need.
+func TestReadersWaitWithoutAConnection(t *testing.T) {
+	defer fatalFailure(t)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w, a := importWorld(t, mdb)
+	defer func() { w.stopEvts() }()
+	w.s.repoGates.shut(a.did)
+	var wg sync.WaitGroup
+	for range 5 {
+		for _, read := range repoReads(w, a) {
+			wg.Go(func() {
+				if got, _ := read(); got.code != 200 {
+					t.Errorf("after the import: %s", got)
+				}
+			})
+		}
+	}
+	waiting := func() int {
+		w.s.repoGates.mu.Lock()
+		defer w.s.repoGates.mu.Unlock()
+		return w.s.repoGates.gates[a.did].users - 1
+	}
+	for deadline := time.Now().Add(10 * time.Second); waiting() < 5*len(repoReads(w, a)) && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	if n, inUse := waiting(), mdb.pool.Stats().InUse; n != 5*len(repoReads(w, a)) || inUse != 0 {
+		t.Errorf("%d readers wait, with %d connections", n, inUse)
+	}
+	if got := w.get("com.atproto.sync.getLatestCommit", "did", a.did); got.code != 200 {
+		t.Errorf("getLatestCommit: %s", got)
+	}
+	w.s.repoGates.settle(a.did, nil)
+	wg.Wait()
+}
+
+// TestImportRepairsTheRepo: an import keeps what the old repo has too, but only
+// if it is right.
+func TestImportRepairsTheRepo(t *testing.T) {
+	defer fatalFailure(t)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w, a := importWorld(t, mdb)
+	defer func() { w.stopEvts() }()
+	op := mOp{A: 3, Seed: 11} // with the records it has
+	car, _ := w.importCAR(a, op)
+	for _, damage := range []string{"UPDATE blocks SET value = x'a0' WHERE did = ?", "UPDATE records SET value = x'a0' WHERE did = ?"} {
+		w.must(w.s.db.Exec(t.Context(), damage, nil, a.did).Error, damage)
+	}
+	if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+		t.Fatalf("import: %s", got)
+	}
+	_, recs := w.importCAR(a, op)
+	w.imported(a, recs)
+	w.checkAll()
+}
+
+// TestGetRepoSinceAfterAnImport: blocks that the old repo had too keep their
+// revs, but whoever asks for what is new since an older rev still gets them all,
+// also if the import comes between the two things that getRepo reads.
+func TestGetRepoSinceAfterAnImport(t *testing.T) {
+	defer fatalFailure(t)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w, a := importWorld(t, mdb)
+	defer func() { w.stopEvts() }()
+	since := a.rev
+	car, recs := w.importCAR(a, mOp{A: 3, Seed: 11}) // with the records it has
+	var earlier string
+	w.must(mdb.gdb.Raw("SELECT MAX(rev) FROM blocks WHERE did = ? AND rev < ?", a.did, since).Scan(&earlier).Error, "find an earlier rev")
+	var once sync.Once
+	mdb.faults.mu.Lock()
+	mdb.faults.hook = func(query string) {
+		if strings.Contains(query, "ORDER BY rev DESC") {
+			once.Do(func() {
+				if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+					t.Errorf("import: %s", got)
+				}
+			})
+		}
+	}
+	mdb.faults.mu.Unlock()
+	during := w.get("com.atproto.sync.getRepo", "did", a.did, "since", earlier)
+	w.imported(a, recs)
+	if n := countWhere(t, w.s, "blocks", "did = ? AND rev <= ?", a.did, since); n == 0 {
+		t.Error("no block kept its rev")
+	}
+	all, after := w.get("com.atproto.sync.getRepo", "did", a.did), w.get("com.atproto.sync.getRepo", "did", a.did, "since", since)
+	if all.code != 200 || string(all.body) != string(during.body) || string(all.body) != string(after.body) {
+		t.Errorf("getRepo sends %d bytes, %d since %s, and %d since %s during the import", len(all.body), len(after.body), since, len(during.body), earlier)
+	}
+}
+
+// TestServeAfterAShutdownDuringAnImport: the server doesn't wait for an import
+// to end. The next start opens the repo only once it is the old one again, and
+// doesn't index it before.
+func TestServeAfterAShutdownDuringAnImport(t *testing.T) {
+	defer fatalFailure(t)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w, a := importWorld(t, mdb)
+	getRepo := repoReads(w, a)["getRepo"]
+	_, before := getRepo()
+	w.drain()
+	w.stopEvts()
+
+	serve := func(listening func()) (stop func(), stopped chan error) {
+		w.build()
+		s := w.s
+		s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
+		s.listen = func(ctx context.Context, addr string) (net.Listener, error) {
+			listening()
+			return serveListener(ctx, addr)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		stopped = make(chan error, 1)
+		go func() { stopped <- s.Serve(ctx) }()
+		waitForStatus(t, "http://"+s.httpd.Addr+"/xrpc/_health", nil)
+		return cancel, stopped
+	}
+
+	stop, stopped := serve(func() {})
+	var once sync.Once
+	var stoppedAt time.Time
+	mdb.faults.mu.Lock()
+	mdb.faults.hook = func(query string) {
+		if strings.HasPrefix(query, "INSERT INTO `records`") {
+			once.Do(func() {
+				stoppedAt = time.Now()
+				stop()
+				for isStopped := false; !isStopped && time.Since(stoppedAt) < 5*time.Second; time.Sleep(time.Millisecond) {
+					w.s.imports.mu.Lock()
+					isStopped = w.s.imports.stopped
+					w.s.imports.mu.Unlock()
+				}
+			})
+		}
+	}
+	mdb.faults.mu.Unlock()
+	car, _ := w.importCAR(a, mOp{A: 1, Seed: 11})
+	if got := w.session(t.Context(), a, importRequest(car)); got.code != http.StatusServiceUnavailable || got.error() != "ServiceUnavailable" {
+		t.Errorf("the import answered %s", got)
+	}
+	if err := <-stopped; err != nil {
+		t.Errorf("Serve: %v", err)
+	}
+	if took := time.Since(stoppedAt); took > 3*time.Second {
+		t.Errorf("it took %v to stop", took)
+	}
+
+	listened := false
+	stop, stopped = serve(func() {
+		listened = true
+		if got, _ := getRepo(); got.code != http.StatusServiceUnavailable || got.error() != "RepoUnavailable" {
+			t.Errorf("getRepo in the middle of an import: %s", got)
+		}
+		if n := countWhere(t, w.s, "public_blob_indices", "did = ?", a.did); n != 0 {
+			t.Error("the start indexed half an import")
+		}
+	})
+	for deadline := time.Now().Add(10 * time.Second); w.s.repoGates.isShut(a.did) && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	if got, after := getRepo(); !listened || after != before {
+		t.Errorf("after the next start getRepo answers %.200s", got)
+	}
+	stop()
+	if err := <-stopped; err != nil {
+		t.Errorf("Serve: %v", err)
+	}
+	w.start()
+	defer func() { w.stopEvts() }()
+	w.checkAll()
+}
