@@ -122,8 +122,12 @@ COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # Optional: fsync on every commit (SQLite synchronous=FULL). The default,
 # NORMAL, is what the reference PDS runs; with it a power loss or OS crash
 # can roll back the last few commits, but never corrupts the database.
+# With FULL the write-ahead log is not checkpointed in the background: now and
+# then a commit does it, and writers wait for that (seconds on a slow disk).
 COCOON_SQLITE_SYNCHRONOUS_FULL=true
 ```
+
+> **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB, and while a backup runs it grows by everything that is written meanwhile. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
 
 > **Note**: When using PostgreSQL, database backups to S3 are not handled by Cocoon. Use `pg_dump` or your database provider's backup solution instead.
 

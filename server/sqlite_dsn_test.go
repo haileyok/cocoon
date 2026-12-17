@@ -21,7 +21,8 @@ func TestSqliteDSNSetsEveryConnection(t *testing.T) {
 	for _, tc := range []struct {
 		full bool
 		want int // PRAGMA synchronous: 1 NORMAL, 2 FULL
-	}{{false, 1}, {true, 2}} {
+		ckpt int // with FULL nothing checkpoints between commits
+	}{{false, 1, 100000}, {true, 2, 10000}} {
 		gdb, err := gorm.Open(SQLiteDialector(filepath.Join(t.TempDir(), "c.db"), tc.full), &gorm.Config{})
 		if err != nil {
 			t.Fatal(err)
@@ -44,8 +45,8 @@ func TestSqliteDSNSetsEveryConnection(t *testing.T) {
 			if err := c.QueryRowContext(ctx, "PRAGMA wal_autocheckpoint").Scan(&ckpt); err != nil {
 				t.Fatal(err)
 			}
-			if ckpt != sqliteWalAutocheckpoint {
-				t.Fatalf("connection %d: wal_autocheckpoint=%d, want %d", i, ckpt, sqliteWalAutocheckpoint)
+			if ckpt != tc.ckpt {
+				t.Fatalf("full=%v connection %d: wal_autocheckpoint=%d, want %d", tc.full, i, ckpt, tc.ckpt)
 			}
 			if err := c.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busy); err != nil {
 				t.Fatal(err)

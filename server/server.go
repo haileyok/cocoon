@@ -1150,6 +1150,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
+	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
 	s.startSpaceWorkers()
 
 	s.notifyRelays(crawlTriggerStartup)
@@ -1457,7 +1458,62 @@ func configureSQLitePool(db *sql.DB) {
 // commit that crossed the line and while it held the write lock, and copied
 // the same hot pages again each time. 10000 pages (40 MB) cut disk writes per
 // record write by about 40%.
-const sqliteWalAutocheckpoint = 10000
+//
+// Where checkpointRoutine runs, that does the regular work, and the limit is
+// sqliteWalSafetyLimit (400 MB). Commits still have to keep the WAL from growing
+// without end: under constant load the routine finds no gap to finish in. But
+// with the lower limit, after a long read (a backup) the next commit would get
+// to copy everything that had waited for it, before the routine does: at 10
+// creates a second on a simulated slow disk, writers waited for 3.4 s.
+const (
+	sqliteWalAutocheckpoint = 10000
+	sqliteWalSafetyLimit    = 100000
+)
+
+// checkpointRoutine checkpoints SQLite's WAL outside of commits. It leaves that
+// to them with synchronous=FULL: then each commit syncs the WAL, and on a disk
+// that does one thing at a time it would wait for the sync of a checkpoint. A
+// few long waits would become many shorter ones.
+func (s *Server) checkpointRoutine(ctx context.Context) {
+	pool, ok := s.db.Client().ConnPool.(*db.SQLitePool)
+	if !ok {
+		return
+	}
+	var sync int // 2 is FULL; every connection has the same
+	if err := pool.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&sync); err != nil || sync >= 2 {
+		if err != nil && ctx.Err() == nil {
+			s.logger.Error("reading SQLite's synchronous setting; only commits will checkpoint", "error", err)
+		}
+		return
+	}
+	for {
+		err := pool.KeepCheckpointed(ctx, db.CheckpointPages)
+		if ctx.Err() != nil {
+			return
+		}
+		logCheckpointFailure(ctx, s.logger, pool, err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(checkpointRetry): // from sqliteWalSafetyLimit on commits try too, but say nothing
+		}
+	}
+}
+
+// checkpointRetry is how long checkpointRoutine waits after a failure.
+const checkpointRetry = time.Minute
+
+// logCheckpointFailure says what a failed checkpoint means. Writes still succeed,
+// so nothing else would tell that the disk is filling up.
+func logCheckpointFailure(ctx context.Context, logger *slog.Logger, pool *db.SQLitePool, failure error) {
+	attrs := []any{"error", failure, "retryIn", checkpointRetry.String()}
+	if size, waiting, err := pool.WALSize(ctx); err != nil {
+		attrs = append(attrs, "walSizeError", err)
+	} else {
+		attrs = append(attrs, "walMB", size/1e6, "notCopiedMB", waiting/1e6)
+	}
+	logger.Error("could not copy SQLite's write-ahead log (WAL) into the database file: the WAL keeps growing until that works. Check the disk's free space and health", attrs...)
+}
 
 // SQLiteDriverName is mattn/go-sqlite3 with cocoon's per-connection setup and
 // times in UTC. Everything that opens cocoon's database has to use it.
@@ -1468,10 +1524,36 @@ func init() {
 		// Settings the DSN has no parameter for. The hook runs on every
 		// connection the pool opens.
 		ConnectHook: func(c *sqlite3.SQLiteConn) error {
-			_, err := c.Exec("PRAGMA wal_autocheckpoint="+strconv.Itoa(sqliteWalAutocheckpoint), nil)
+			full, err := syncsEveryCommit(c)
+			if err != nil {
+				return err
+			}
+			limit := sqliteWalSafetyLimit
+			if full { // checkpointRoutine doesn't run
+				limit = sqliteWalAutocheckpoint
+			}
+			_, err = c.Exec("PRAGMA wal_autocheckpoint="+strconv.Itoa(limit), nil)
 			return err
 		},
 	}})
+}
+
+// syncsEveryCommit tells if c runs with synchronous=FULL, or with EXTRA.
+func syncsEveryCommit(c *sqlite3.SQLiteConn) (bool, error) {
+	rows, err := c.Query("PRAGMA synchronous", nil)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	row := make([]driver.Value, 1)
+	if err := rows.Next(row); err != nil {
+		return false, err
+	}
+	level, ok := row[0].(int64)
+	if !ok {
+		return false, fmt.Errorf("PRAGMA synchronous returned %v", row[0])
+	}
+	return level >= 2, nil
 }
 
 // sqliteDriver opens connections that take times in UTC.
