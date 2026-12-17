@@ -6,6 +6,9 @@ cocoon binary.
 
 - `run-cocoon.sh`: builds and runs cocoon with sqlite, blobs in the database
   (no S3), no relays, and `plcstub` as its PLC directory.
+- `run-ref.sh`: the same for the reference PDS (bluesky-social/atproto), to
+  compare with. Both scripts share `lib.sh`.
+- `net.sh`: runs a command where only its own loopback can be reached.
 - `plcstub/`: an in-memory, unauthenticated PLC directory. It persists operations to
   `state/plc-ops.jsonl` so snapshots keep DIDs resolvable.
 - `seed/`: creates accounts, records, blobs and spaces, and writes `state/seed.json`.
@@ -76,6 +79,25 @@ CPUS=18-21 LOAD_CPUS=12-17 perf/ab.sh mytag 5 "writes spaces" new=/tmp/new old=/
 `same` is `new` again: the difference between those two is the noise. A
 difference between `new` and `old` no larger than that means nothing. If the
 builds have different schemas, give each its own snapshot (`old=/tmp/old@old`).
+
+## Comparing with the reference
+
+`conformance/pair/build-ref.sh` builds the reference once, into
+`~/cocoon-perf/conformance/atproto`. It starts only under `net.sh`, with the same
+commands as cocoon. Seed each server through its API: `seed` uses fixed random
+numbers, so the accounts and records have the same sizes (DIDs, keys, TIDs and
+blob contents differ).
+
+```bash
+perf/net.sh perf/run-ref.sh start
+perf/net.sh $PERF_DIR/bin/seed -pds http://127.0.0.1:$PORT -out $PERF_DIR/state/seed.json
+perf/net.sh perf/run-ref.sh save ref
+perf/net.sh perf/ab.sh ratio 3 "creates sync-reads" ref=ref@ref new=$PERF_DIR/bin/cocoon@base ref2=ref@ref
+```
+
+`REF_ENV` adds to its environment as `COCOON_ENV` does. Its answers to
+`-metrics` questions (allocations, GC) are missing; CPU, disk and memory come
+from /proc for both.
 
 ## Settings that matter
 
