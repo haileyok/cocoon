@@ -19,5 +19,5 @@ func TestSpaceHarnessCredentialAndOAuth(t *testing.T) {
 	app := pds2.createOAuthActor("carol", "atproto space:"+testSpaceType+"?authority=*&collection=*")
 	mustOK(t, doWrite(app, sp, writeOpts{rkey: "c"}))
 	narrow := pds2.createOAuthActor("dave", "atproto space:"+testSpaceType+"?authority=*&action=read")
-	expectErr(t, doWrite(narrow, sp, writeOpts{rkey: "d"}), 403, "InsufficientScope")
+	expectErr(t, doWrite(narrow, sp, writeOpts{rkey: "d"}), 403, "ScopeMissingError")
 }

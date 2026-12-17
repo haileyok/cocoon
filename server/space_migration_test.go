@@ -718,7 +718,7 @@ func TestSpaceMigrationImportScopes(t *testing.T) {
 	// creates the space here and sets its configuration.
 	onlyCreate := scoped(grant(collections + "&manage=create"))
 	res := migrationImportSpaceMeta(t, onlyCreate, meta)
-	expectErr(t, res, 403, "InsufficientScope")
+	expectErr(t, res, 403, "ScopeMissingError")
 	if !bytes.Contains([]byte(res.message()), []byte("manage=update")) {
 		t.Fatalf("message = %q, want it to name manage=update", res.message())
 	}
@@ -731,7 +731,7 @@ func TestSpaceMigrationImportScopes(t *testing.T) {
 	// every collection.
 	expectMsg := func(res xres, want string) {
 		t.Helper()
-		expectErr(t, res, 403, "InsufficientScope")
+		expectErr(t, res, 403, "ScopeMissingError")
 		if !bytes.Contains([]byte(res.message()), []byte(want)) {
 			t.Fatalf("message = %q, want it to name %s", res.message(), want)
 		}

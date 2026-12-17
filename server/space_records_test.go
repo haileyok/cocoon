@@ -516,10 +516,10 @@ func TestSpaceRecordsClearRecords(t *testing.T) {
 		bothCollections := "collection=" + testCollection + "&collection=" + testCollectionAlt
 		for _, action := range []string{"create", "update"} {
 			wrongAction := asOAuth(bothCollections, action)
-			expectErr(t, clearRecords(wrongAction, sp), 403, "InsufficientScope")
+			expectErr(t, clearRecords(wrongAction, sp), 403, "ScopeMissingError")
 		}
 		limited := asOAuth("collection="+testCollection, "delete")
-		expectErr(t, clearRecords(limited, sp), 403, "InsufficientScope")
+		expectErr(t, clearRecords(limited, sp), 403, "ScopeMissingError")
 		kept := mustOK(t, r.alice.get("com.atproto.space.listRecords", map[string]string{
 			"space": sp, "repo": r.alice.did,
 		})).list("records")

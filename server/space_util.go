@@ -42,10 +42,6 @@ var (
 // 200), or a JSON body.
 func writeSpaceResult(e echo.Context, body any, err error) error {
 	if err != nil {
-		var scope *insufficientScopeError
-		if errors.As(err, &scope) {
-			e.Response().Header().Set("WWW-Authenticate", fmt.Sprintf(`DPoP error="insufficient_scope", error_description="Missing required scope %s"`, scope.needed))
-		}
 		return xrpc.Write(e, err)
 	}
 	if body == nil {
@@ -159,17 +155,7 @@ func (a *spaceAuth) assertSpace(m scopes.SpaceMatch) error {
 			return nil
 		}
 	}
-	return &insufficientScopeError{scopes.SpaceScopeNeededFor(m)}
-}
-
-// insufficientScopeError refuses an OAuth session that lacks a grant. Its
-// response also names the grant in a WWW-Authenticate header.
-type insufficientScopeError struct{ needed string }
-
-func (e *insufficientScopeError) Error() string { return e.Unwrap().Error() }
-
-func (e *insufficientScopeError) Unwrap() error {
-	return xrpc.NewError(http.StatusForbidden, "InsufficientScope", "Missing required scope "+e.needed)
+	return xrpc.NewError(http.StatusForbidden, "ScopeMissingError", `Missing required scope "`+scopes.SpaceScopeNeededFor(m)+`"`)
 }
 
 // assertSpaceRef checks a grant for an operation on a space.

@@ -196,6 +196,21 @@ func TestSpaceRegistrationInput(t *testing.T) {
 	expectMessage(t, register(&notifyReg{"nope", "t"}), 400, "InvalidRequest", `Invalid uri (got "nope") at $.notify.endpoint`)
 }
 
+func TestSpaceMissingScope(t *testing.T) {
+	alice := newSpaceNet(t).newPDS().createActor("alice")
+	sp := createSpace(t, alice, spaceOpts{})
+	r := doWrite(authOAuth(alice, "atproto"), sp, writeOpts{})
+	expectErr(t, r, 403, "ScopeMissingError")
+	ref := notifMustParseRef(t, sp)
+	if want := `Missing required scope "space:com.example.group?authority=` + alice.did + "&skey=" + ref.Skey + `&collection=` + testCollection + `&action=create"`; r.message() != want {
+		t.Errorf("message %s, want %s", r.message(), want)
+	}
+	// This is no reason to sign in again, as a challenge would say.
+	if h := r.header.Get("WWW-Authenticate"); h != "" {
+		t.Errorf("WWW-Authenticate: %s", h)
+	}
+}
+
 func TestSpaceImportContentType(t *testing.T) {
 	alice := newSpaceNet(t).newPDS().createActor("alice")
 	q := "?" + url.Values{"space": {"at:space/" + alice.did + "/com.example.group/a"}}.Encode()

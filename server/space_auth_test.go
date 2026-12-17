@@ -851,7 +851,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		mustOK(t, doWrite(oa, sp, writeOpts{collection: allowed, rkey: "ok"}))
 
 		// Same space, same action, a collection the grant doesn't name.
-		expectErr(t, doWrite(oa, sp, writeOpts{collection: forbidden, rkey: "no"}), 403, "InsufficientScope")
+		expectErr(t, doWrite(oa, sp, writeOpts{collection: forbidden, rkey: "no"}), 403, "ScopeMissingError")
 	})
 
 	t.Run("enforces the action a grant names", func(t *testing.T) {
@@ -861,7 +861,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		mustOK(t, doWrite(alice, sp, writeOpts{collection: collection, rkey: "seeded"}))
 
 		oa := authOAuth(alice, grant("collection="+collection+"&action=create"))
-		expectErr(t, doDel(oa, sp, collection, "seeded"), 403, "InsufficientScope")
+		expectErr(t, doDel(oa, sp, collection, "seeded"), 403, "ScopeMissingError")
 	})
 
 	t.Run("requires delete on every collection a clear removes", func(t *testing.T) {
@@ -873,7 +873,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		// A grant that covers one of the two collections is not enough: a
 		// clear removes records from every collection, so it needs delete on
 		// all of them.
-		expectErr(t, clearRecords(authOAuth(alice, grant("collection="+first+"&action=delete")), sp), 403, "InsufficientScope")
+		expectErr(t, clearRecords(authOAuth(alice, grant("collection="+first+"&action=delete")), sp), 403, "ScopeMissingError")
 		kept := mustOK(t, alice.get("com.atproto.space.listRecords", map[string]string{"space": sp, "repo": alice.did}))
 		if len(kept.list("records")) != 2 {
 			t.Fatalf("%s", kept.raw)
@@ -894,14 +894,14 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		mustOK(t, doPut(oa, sp, writeOpts{collection: collection, rkey: "self", text: "second"}))
 
 		// ...but not create one that doesn't exist yet.
-		expectErr(t, doPut(oa, sp, writeOpts{collection: collection, rkey: "fresh"}), 403, "InsufficientScope")
+		expectErr(t, doPut(oa, sp, writeOpts{collection: collection, rkey: "fresh"}), 403, "ScopeMissingError")
 	})
 
 	t.Run("refuses a space of a type the grant does not name", func(t *testing.T) {
 		sp := createSpace(t, alice, spaceOpts{spaceType: "com.example.otherGroup"})
 
 		oa := authOAuth(alice, grant("collection=*&action=create"))
-		expectErr(t, doWrite(oa, sp, writeOpts{rkey: "wrong-type"}), 403, "InsufficientScope")
+		expectErr(t, doWrite(oa, sp, writeOpts{rkey: "wrong-type"}), 403, "ScopeMissingError")
 	})
 
 	t.Run("refuses a space under an authority the grant does not name", func(t *testing.T) {
@@ -910,7 +910,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		// so this isolates the authority check from any cross-PDS concern.
 		danSpace := createSpace(t, dan, spaceOpts{skey: "dan-governed"})
 		oa := authOAuth(dan, grant("collection=*&action=create"))
-		expectErr(t, doWrite(oa, danSpace, writeOpts{rkey: "other-authority"}), 403, "InsufficientScope")
+		expectErr(t, doWrite(oa, danSpace, writeOpts{rkey: "other-authority"}), 403, "ScopeMissingError")
 	})
 
 	t.Run("reads own repo on read_self, and refuses whole-space read", func(t *testing.T) {
@@ -925,7 +925,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 
 		// read_self buys no delegation token: that is the whole-space read
 		// grant.
-		expectErr(t, oa.get("com.atproto.space.getDelegationToken", map[string]string{"space": sp}), 403, "InsufficientScope")
+		expectErr(t, oa.get("com.atproto.space.getDelegationToken", map[string]string{"space": sp}), 403, "ScopeMissingError")
 	})
 
 	t.Run("exchanges a whole-space read grant for a delegation token", func(t *testing.T) {
@@ -942,7 +942,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		// listSpaces has no one space to check against, so the filters are
 		// the target: an unfiltered listing is a request to see everything.
 		oa := authOAuth(alice, grant("action=read_self"))
-		expectErr(t, oa.get("com.atproto.space.listSpaces", nil), 403, "InsufficientScope")
+		expectErr(t, oa.get("com.atproto.space.listSpaces", nil), 403, "ScopeMissingError")
 
 		// Narrowed to what the grant covers, it is allowed.
 		listed := mustOK(t, oa.get("com.atproto.space.listSpaces", map[string]string{"spaceType": testSpaceType, "spaceDid": alice.did}))
@@ -954,7 +954,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 			t.Fatalf("listing misses %s: %s", sp, listed.raw)
 		}
 
-		expectErr(t, oa.get("com.atproto.space.listSpaces", map[string]string{"spaceType": "com.example.otherGroup", "spaceDid": alice.did}), 403, "InsufficientScope")
+		expectErr(t, oa.get("com.atproto.space.listSpaces", map[string]string{"spaceType": "com.example.otherGroup", "spaceDid": alice.did}), 403, "ScopeMissingError")
 	})
 
 	t.Run("materializes the space type declared collections into a bare grant", func(t *testing.T) {
@@ -980,6 +980,6 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 			mustOK(t, doWrite(oa, sp, writeOpts{collection: collection, rkey: "decl-" + lastSegment(collection)}))
 		}
 		// A collection the space type never declared stays out of reach.
-		expectErr(t, doWrite(oa, sp, writeOpts{rkey: "undeclared"}), 403, "InsufficientScope")
+		expectErr(t, doWrite(oa, sp, writeOpts{rkey: "undeclared"}), 403, "ScopeMissingError")
 	})
 }
