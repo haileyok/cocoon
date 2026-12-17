@@ -305,3 +305,31 @@ func TestCreateRecordIgnoresSwapRecord(t *testing.T) {
 		t.Errorf("create with a swapRecord: %d %v, want 200", code, out)
 	}
 }
+
+// A failed swap says where the repository or record is now.
+func TestSwapErrorsNameTheCurrentCid(t *testing.T) {
+	s := newRecordWriteServer(t)
+	code, out := s.post(t, "putRecord", `{"repo":"$DID","collection":"com.example.foo","rkey":"x","record":{"n":1}}`)
+	if code != 200 {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	record := out["cid"].(string)
+	head := out["commit"].(map[string]any)["cid"].(string)
+	stale := "bafyreib2ekdbxphlgskkbpgagdgnlyf7f2bz4fnjslttpuo3tta5ijjsle"
+	const at = `{"repo":"$DID","collection":"com.example.foo","rkey":`
+	for _, tc := range []struct{ name, method, body, want string }{
+		{"put commit", "putRecord", at + `"x","record":{"n":2},"swapCommit":"` + stale + `"}`, "Commit was at " + head},
+		{"put record", "putRecord", at + `"x","record":{"n":2},"swapRecord":"` + stale + `"}`, "Record was at " + record},
+		{"put record expected none", "putRecord", at + `"x","record":{"n":2},"swapRecord":null}`, "Record was at " + record},
+		{"put no record", "putRecord", at + `"y","record":{"n":2},"swapRecord":"` + stale + `"}`, "Record was at null"},
+		{"put both", "putRecord", at + `"x","record":{"n":2},"swapRecord":"` + stale + `","swapCommit":"` + stale + `"}`, "Commit was at " + head},
+		{"delete commit", "deleteRecord", at + `"x","swapCommit":"` + stale + `"}`, "Commit was at " + head},
+		{"delete record", "deleteRecord", at + `"x","swapRecord":"` + stale + `"}`, "Record was at " + record},
+		{"create commit", "createRecord", at + `"y","record":{},"swapCommit":"` + stale + `"}`, "Commit was at " + head},
+		{"batch commit", "applyWrites", `{"repo":"$DID","writes":[{"$type":"com.atproto.repo.applyWrites#delete","collection":"com.example.foo","rkey":"x"}],"swapCommit":"` + stale + `"}`, "Commit was at " + head},
+	} {
+		if code, out := s.post(t, tc.method, tc.body); code != 400 || out["error"] != "InvalidSwap" || out["message"] != tc.want {
+			t.Errorf("%s: %d %v, want 400 InvalidSwap %q", tc.name, code, out, tc.want)
+		}
+	}
+}

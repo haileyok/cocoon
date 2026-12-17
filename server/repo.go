@@ -146,6 +146,14 @@ type Op struct {
 
 var errInvalidSwap = errors.New("InvalidSwap")
 
+// swapError is a failed swapCommit or swapRecord, worded as the reference
+// PDS words it. It names the current CID, so a client can retry without
+// reading it again. It matches errInvalidSwap.
+type swapError string
+
+func (e swapError) Error() string { return string(e) }
+func (e swapError) Unwrap() error { return errInvalidSwap }
+
 // errInvalidWrite marks a create of a key that holds a record, or an
 // update of a key that holds none. The reference PDS refuses both (its MST
 // add and update throw), as a 500; cocoon answers 400 InvalidRequest.
@@ -367,7 +375,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		return nil, err
 	}
 	if swapCommit != nil && !swapCommit.matches(swapKey(rootcid)) {
-		return nil, errInvalidSwap
+		return nil, swapError("Commit was at " + rootcid.String())
 	}
 	if err := checkWriteKeys(writes); err != nil {
 		return nil, err
@@ -456,11 +464,12 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 					return cbor.CID{}, err
 				}
 				var current *cidutil.Key
+				at := "null"
 				if existing != nil {
-					current = swapKey(*existing)
+					current, at = swapKey(*existing), existing.String()
 				}
 				if !op.SwapRecord.matches(current) {
-					return cbor.CID{}, errInvalidSwap
+					return cbor.CID{}, swapError("Record was at " + at)
 				}
 			}
 			switch {

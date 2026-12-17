@@ -36,7 +36,7 @@ func recordWriteError(e echo.Context, logger *slog.Logger, err error) error {
 	case errors.Is(err, errInvalidWrite):
 		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": err.Error()})
 	case errors.Is(err, errInvalidSwap):
-		return e.JSON(400, map[string]string{"error": "InvalidSwap"})
+		return e.JSON(400, map[string]string{"error": "InvalidSwap", "message": err.Error()})
 	}
 	logger.Error("error applying writes", "error", err)
 	return helpers.ServerError(e, nil)
