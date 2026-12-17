@@ -576,11 +576,12 @@ func (w *world) settle(gone string) {
 		for _, b := range rows {
 			stored[repomodel.CID(b.Cid)] = b
 		}
-		// Unreferenced uploads may remain; every referenced blob must.
+		// Unreferenced uploads may remain, also ones a batch named and then
+		// dropped, which count as tethered. Every referenced blob must.
 		for _, data := range modelBlobs() {
 			c := repomodel.SumRawCID(data)
-			if _, ok := stored[c]; ok || a.refCount(c) > 0 {
-				a.blobs[c] = &mBlob{data: data, mime: modelMimes[0], untethered: a.refCount(c) == 0}
+			if row, ok := stored[c]; ok || a.refCount(c) > 0 {
+				a.blobs[c] = &mBlob{data: data, mime: modelMimes[0], untethered: row.Untethered && a.refCount(c) == 0}
 			}
 		}
 	}
