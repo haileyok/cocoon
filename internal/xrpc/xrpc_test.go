@@ -354,3 +354,40 @@ func TestJSONSerializer(t *testing.T) {
 		}
 	}
 }
+
+// Whoever reads the query after the parameters were checked sees what
+// GetParams returns, in the middleware behind the check as in the handler.
+func TestQueryParamAgreesWithGetParams(t *testing.T) {
+	const nsid, did = "com.atproto.sync.getLatestCommit", "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
+	var checked, served string
+	e := echo.New()
+	Handle(e, nsid, func(c echo.Context) error {
+		p, err := GetParams(c, nsid)
+		if err != nil {
+			return Write(c, err)
+		}
+		served = p.String("did")
+		return c.String(200, OriginalURI(c))
+	}, func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			checked = c.QueryParam("did")
+			return next(c)
+		}
+	})
+	CompleteRoutes(e)
+	for _, q := range []string{
+		"did=" + did, "did=&did=" + did, "did&did=" + did, "did=" + did + "&did=", "&&did=" + did + "&",
+		"%64id=" + did, "did=&%64id=" + did, "=x&did=" + did, "did=" + did + "&other=a;b",
+	} {
+		checked, served = "", ""
+		w := httptest.NewRecorder()
+		target := "/xrpc/" + nsid + "?" + q
+		e.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+		if w.Code != 200 || checked != did || served != did {
+			t.Errorf("%s: %d, checked %q, served %q", q, w.Code, checked, served)
+		}
+		if got := w.Body.String(); got != target {
+			t.Errorf("the client asked for %s, not %s", target, got)
+		}
+	}
+}
