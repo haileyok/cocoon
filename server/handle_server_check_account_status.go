@@ -2,10 +2,11 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
@@ -25,56 +26,43 @@ type ComAtprotoServerCheckAccountStatusResponse struct {
 
 func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerCheckAccountStatus")
-
 	urepo := e.Get("repo").(*models.RepoActor)
+	did := urepo.Repo.Did
 
-	resp := ComAtprotoServerCheckAccountStatusResponse{
-		Activated: urepo.Repo.Active(),
-		ValidDid:  s.validAccountDID(ctx, urepo),
-		RepoRev:   urepo.Rev,
+	if err := s.indexPublicBlobs(ctx, did); err != nil {
+		return xrpc.InternalError(e, err)
 	}
-
-	rootcid, err := repoRootCID(urepo.Root)
+	// One statement, so that the counts are those of the commit.
+	var repo struct {
+		Root           []byte
+		Rev            string
+		RepoBlocks     int64
+		IndexedRecords int64
+		ExpectedBlobs  int64
+		ImportedBlobs  int64
+	}
+	if err := s.db.Raw(ctx, `SELECT root, rev,
+		(SELECT COUNT(*) FROM blocks WHERE blocks.did = repos.did) AS repo_blocks,
+		(SELECT COUNT(*) FROM records WHERE records.did = repos.did) AS indexed_records,
+		(SELECT COUNT(DISTINCT blob_cid) FROM public_blob_refs WHERE public_blob_refs.did = repos.did) AS expected_blobs,
+		(SELECT COUNT(DISTINCT cid) FROM blobs WHERE blobs.did = repos.did AND LENGTH(cid) > 0) AS imported_blobs
+		FROM repos WHERE did = ?`, nil, did).Scan(&repo).Error; err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("counting what %s has: %w", did, err))
+	}
+	root, err := repoRootCID(repo.Root)
 	if err != nil {
-		logger.Error("error casting cid", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("reading the root of %s: %w", did, err))
 	}
-	resp.RepoCommit = rootcid.String()
-
-	type CountResp struct {
-		Ct int64
-	}
-
-	var blockCtResp CountResp
-	if err := s.db.Raw(ctx, "SELECT COUNT(*) AS ct FROM blocks WHERE did = ?", nil, urepo.Repo.Did).Scan(&blockCtResp).Error; err != nil {
-		logger.Error("error getting block count", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	resp.RepoBlocks = blockCtResp.Ct
-
-	var records []models.Record
-	if err := s.db.Raw(ctx, "SELECT did, nsid, rkey, value FROM records WHERE did = ?", nil, urepo.Repo.Did).Scan(&records).Error; err != nil {
-		logger.Error("error getting records", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	refs, err := countBlobRefs(records)
-	if err != nil {
-		logger.Error("error counting blob references", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	resp.IndexedRecords = int64(len(records))
-	resp.ExpectedBlobs = int64(len(refs))
-
-	var blobCtResp CountResp
-	// Uploads publish their CID only once complete; retries may create duplicate rows.
-	if err := s.db.Raw(ctx, "SELECT COUNT(DISTINCT cid) AS ct FROM blobs WHERE did = ? AND LENGTH(cid) > 0", nil, urepo.Repo.Did).Scan(&blobCtResp).Error; err != nil {
-		logger.Error("error getting blob count", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	resp.ImportedBlobs = blobCtResp.Ct
-
-	return e.JSON(200, resp)
+	return e.JSON(200, ComAtprotoServerCheckAccountStatusResponse{
+		Activated:      urepo.Repo.Active(),
+		ValidDid:       s.validAccountDID(ctx, urepo),
+		RepoCommit:     root.String(),
+		RepoRev:        repo.Rev,
+		RepoBlocks:     repo.RepoBlocks,
+		IndexedRecords: repo.IndexedRecords,
+		ExpectedBlobs:  repo.ExpectedBlobs,
+		ImportedBlobs:  repo.ImportedBlobs,
+	})
 }
 
 func (s *Server) validAccountDID(ctx context.Context, repo *models.RepoActor) bool {
