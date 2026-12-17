@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +33,18 @@ const (
 	testHostname = "pds.test"
 	testDid      = "did:web:pds.test"
 )
+
+// testServerHooks holds, by test name, a function newTestServer runs on the
+// migrated database of each server it builds in that test's subtests.
+var testServerHooks sync.Map
+
+// onSubtestServers runs hook on the database of every server newTestServer
+// builds in t's subtests, until t ends.
+func onSubtestServers(t *testing.T, hook func(*testing.T, *gorm.DB)) {
+	t.Helper()
+	testServerHooks.Store(t.Name(), hook)
+	t.Cleanup(func() { testServerHooks.Delete(t.Name()) })
+}
 
 // newTestServer builds a minimal, white-box *Server backed by a fresh on-disk
 // SQLite database (the same driver and migrations as production). Only the
@@ -78,6 +91,12 @@ func newTestServer(t *testing.T) *Server {
 	if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
 		t.Fatalf("migrate spaces: %v", err)
 	}
+	testServerHooks.Range(func(name, hook any) bool {
+		if strings.HasPrefix(t.Name(), name.(string)+"/") {
+			hook.(func(*testing.T, *gorm.DB))(t, gdb)
+		}
+		return true
+	})
 
 	t.Cleanup(func() {
 		if sqlDB, err := gdb.DB(); err == nil {
