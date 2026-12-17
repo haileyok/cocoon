@@ -38,10 +38,14 @@ var (
 	})
 )
 
-// Default buffer sizes, as in indigo's EventManager.
+// Default buffer sizes. The first is as in indigo's EventManager. The second,
+// for events on their way from a replay to its consumer, is 512 there. A replay
+// can wait in the store instead: anybody can ask for one, and an event can have
+// 2 MB. More places make it faster only if a whole page of DbPersister.Playback
+// fits.
 const (
 	DefaultBufferSize          = 16 << 10
-	DefaultCrossoverBufferSize = 512
+	DefaultCrossoverBufferSize = 4
 )
 
 // ErrPlaybackShutdown and ErrCaughtUp end a playback early.

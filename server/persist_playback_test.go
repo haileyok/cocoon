@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -43,6 +44,47 @@ func storeEvent(t *testing.T, s *Server, seq int64, size int) {
 	if err := s.db.Client().Create(&models.EventRecord{Seq: seq, CreatedAt: time.Now(), Did: did, Type: typ, Data: data}).Error; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// heapMB is what is in use after a collection.
+func heapMB() float64 {
+	runtime.GC()
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return float64(m.HeapAlloc) / (1 << 20)
+}
+
+// subscribeRepos needs no login, and an event can have 2 MB. So what a replay
+// keeps in memory can't depend on how many events there are, or how large.
+func TestReplayToAConsumerThatDoesNotReadHoldsLittle(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, _ *testAccount) {
+		sizes := make([]int, 60)
+		for i := range sizes {
+			sizes[i] = 1 << 20
+		}
+		seqs := storeSized(t, s, sizes...)
+		s.evtman = firehose.NewEventManager(s.evtpersister)
+		before := heapMB()
+		since := int64(0)
+		evts, cancel, err := s.evtman.Subscribe(t.Context(), "test", nil, &since)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cancel()
+		<-evts // it has begun
+		time.Sleep(300 * time.Millisecond)
+		// A page or an event larger than one, and a few events on their way,
+		// each of them twice: parts of it point into what was read.
+		if held := heapMB() - before; held > 16 {
+			t.Errorf("a consumer that reads nothing holds %.0f MB of the %d MB stored", held, len(sizes))
+		}
+		for _, want := range seqs[1:] {
+			if got := (<-evts).Sequence(); got != want {
+				t.Fatalf("got event %d, want %d", got, want)
+			}
+		}
+	})
 }
 
 // Every stored event comes once and in order, wherever the pages end.
