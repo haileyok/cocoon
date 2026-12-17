@@ -528,8 +528,8 @@ func TestImportReplacesRecords(t *testing.T) {
 	}
 }
 
-func TestImportStaleHeadAndCancellation(t *testing.T) {
-	for _, mode := range []string{"stale-head", "cancel-before", "cancel-during"} {
+func TestImportCancellation(t *testing.T) {
+	for _, mode := range []string{"cancel-before", "cancel-during"} {
 		t.Run(mode, func(t *testing.T) {
 			s := newTestServer(t)
 			account := s.createTestAccount(t, "interrupted-import.pds.test")
@@ -544,12 +544,6 @@ func TestImportStaleHeadAndCancellation(t *testing.T) {
 			defer cancel()
 			want, changes := helpers.StatusClientClosedRequest, false
 			switch mode {
-			case "stale-head":
-				status, _ := callImportRepo(t, s, account, bytes.NewReader(body))
-				if status != 200 {
-					t.Fatalf("first import: %d", status)
-				}
-				want = 409
 			case "cancel-before":
 				cancel()
 			case "cancel-during": // too late: the rows are changing, and it finishes

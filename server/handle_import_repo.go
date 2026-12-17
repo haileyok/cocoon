@@ -42,7 +42,10 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 		return xrpc.Write(e, err)
 	}
 	defer unlock()
-	if _, err := s.importTarget(ctx, urepo); err != nil {
+	// What the account has now is what this replaces, also if that is the repo of
+	// an import it waited for: the last one wins, as in the reference. A record
+	// written from here on is not to be lost like that.
+	if urepo, err = s.importTarget(ctx, urepo.Repo.Did); err != nil {
 		return refuseImport(e, err)
 	}
 	car, err := s.imports.receive(e.Response(), e.Request().Body)
@@ -56,7 +59,7 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 		return xrpc.Write(e, err)
 	}
 	defer done()
-	if _, err := s.importTarget(ctx, urepo); err != nil {
+	if _, err := s.sameImportTarget(ctx, urepo); err != nil {
 		return xrpc.Write(e, err)
 	}
 	body, err := car.bytes()
@@ -70,8 +73,8 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 	return e.NoContent(http.StatusOK)
 }
 
-// importRepo replaces the repo of urepo, as it was when its owner asked for
-// that, by the one in a CAR.
+// importRepo replaces the repo of urepo by the one in a CAR, unless it has changed
+// since urepo was read.
 func (s *Server) importRepo(ctx context.Context, urepo *models.RepoActor, b []byte) error {
 	logger := s.logger.With("name", "handleImportRepo")
 	did := urepo.Repo.Did
@@ -106,7 +109,7 @@ func (s *Server) importRepo(ctx context.Context, urepo *models.RepoActor, b []by
 	}
 	defer unlock()
 	// Anything may have changed while this waited.
-	if urepo, err = s.importTarget(ctx, urepo); err != nil {
+	if urepo, err = s.sameImportTarget(ctx, urepo); err != nil {
 		return err
 	}
 	// Preserve Cocoon's policy of re-signing with the destination key. The

@@ -37,7 +37,7 @@ var (
 // importQueue decides which import may go on. The zero value is ready.
 type importQueue struct {
 	// accounts, by DID: an account's imports wait here before their bodies are
-	// read. Each changes the repo, so of those sent at once one succeeds.
+	// read. Each replaces what the one before it stored.
 	accounts keyedLocks
 	// turn has one key. An import holds it while its CAR is in memory, which
 	// takes a multiple of the CAR's size, and while it is stored: on SQLite two
@@ -118,8 +118,8 @@ func (c *receivedCAR) Close() {
 
 // importTarget reads the importing account again. A request can wait for long,
 // and whatever happened meanwhile is told now, before any work.
-func (s *Server) importTarget(ctx context.Context, asked *models.RepoActor) (*models.RepoActor, error) {
-	urepo, err := s.getRepoActorByDid(ctx, asked.Repo.Did)
+func (s *Server) importTarget(ctx context.Context, did string) (*models.RepoActor, error) {
+	urepo, err := s.getRepoActorByDid(ctx, did)
 	switch {
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		return nil, errImportGone
@@ -127,10 +127,18 @@ func (s *Server) importTarget(ctx context.Context, asked *models.RepoActor) (*mo
 		return nil, fmt.Errorf("reading the importing account: %w", err)
 	case urepo.Repo.TakenDown():
 		return nil, errImportTakenDown
-	case urepo.Rev != asked.Rev:
-		return nil, errImportConflict
 	}
 	return urepo, nil
+}
+
+// sameImportTarget is importTarget, and fails if the repo has changed since was
+// read.
+func (s *Server) sameImportTarget(ctx context.Context, was *models.RepoActor) (*models.RepoActor, error) {
+	urepo, err := s.importTarget(ctx, was.Repo.Did)
+	if err == nil && urepo.Rev != was.Rev {
+		return nil, errImportConflict
+	}
+	return urepo, err
 }
 
 // refuseImport answers an import whose body may not have been read.

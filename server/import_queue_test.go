@@ -103,8 +103,8 @@ func importBody(t *testing.T, did, rkey string) []byte {
 	return importCAR(t, []cid.Cid{root}, all)
 }
 
-// Four imports sent at once by one account each took their CAR to memory and
-// three then failed at the last statement of their transactions.
+// Four imports sent at once by one account each took their CAR to memory. Now
+// each begins to read its body when the one before it is done.
 func TestImportsOfOneAccountTakeTurns(t *testing.T) {
 	s := newTestServer(t)
 	account := s.createTestAccount(t, "turns.pds.test")
@@ -123,22 +123,19 @@ func TestImportsOfOneAccountTakeTurns(t *testing.T) {
 		bodies = append(bodies, r)
 		later = append(later, sendImport(t, s, account, r))
 	}
-	for _, i := range later {
-		i.waits(t)
+	for i := range later {
+		later[i].waits(t)
+		if n := bodies[i].n.Load(); n != 0 {
+			t.Errorf("%d bytes of a waiting import were read", n)
+		}
 	}
 	if _, err := send.Write(body[10:]); err != nil {
 		t.Fatal(err)
 	}
 	send.Close()
 	first.want(t, http.StatusOK)
-	for i := range later {
-		w := later[i].want(t, http.StatusConflict, `"InvalidSwap"`, "repository changed during import")
-		if w.Header().Get("Connection") != "close" {
-			t.Error("the connection of a request with an unread body stays open")
-		}
-		if n := bodies[i].n.Load(); n != 0 {
-			t.Errorf("%d bytes of a refused import were read", n)
-		}
+	for _, i := range later {
+		i.want(t, http.StatusOK)
 	}
 }
 
@@ -239,21 +236,30 @@ func TestImportLooksAtTheAccountAgain(t *testing.T) {
 		{"taken down", "UPDATE repos SET takedown_ref = '1' WHERE did = ?", http.StatusBadRequest, `{"error":"AccountTakedown","message":"Invalid Request"}`},
 		{"written to", "UPDATE repos SET rev = '3zzzzzzzzzz22' WHERE did = ?", http.StatusConflict, `{"error":"InvalidSwap","message":"repository changed during import"}`},
 	} {
-		for _, where := range []string{"turn", "repo lock"} {
+		for _, where := range []string{"account's other import", "turn", "repo lock"} {
 			t.Run(tc.name+" before its "+where, func(t *testing.T) {
 				s := newTestServer(t)
 				account := s.createTestAccount(t, "changes.pds.test")
 				s.seedGenesisRepo(t, account.Did, account.SigningKey)
 				writes := countWrites(t, s)
 				body := importBody(t, account.Did, "imported")
-				release := s.lockRepoWrite(account.Did)
-				if where == "turn" {
-					release()
+				var release func()
+				var err error
+				code := tc.code
+				switch where {
+				case "repo lock":
+					release = s.lockRepoWrite(account.Did)
+				case "turn":
 					body = []byte("not a CAR") // which it doesn't get to find out
-					var err error
-					if release, err = s.imports.waitForTurn(t.Context()); err != nil {
-						t.Fatal(err)
+					release, err = s.imports.waitForTurn(t.Context())
+				default:
+					release, err = s.imports.accounts.lock(t.Context(), account.Did)
+					if code == http.StatusConflict {
+						code = http.StatusOK // it replaces what it finds after that
 					}
+				}
+				if err != nil {
+					t.Fatal(err)
 				}
 				sent := sendImport(t, s, account, bytes.NewReader(body))
 				sent.waits(t)
@@ -262,9 +268,15 @@ func TestImportLooksAtTheAccountAgain(t *testing.T) {
 				}
 				writes.Store(0)
 				release()
-				w := sent.want(t, tc.code)
+				w := sent.want(t, code)
+				if code == http.StatusOK {
+					return
+				}
 				if got := strings.TrimSpace(w.Body.String()); got != tc.want {
 					t.Errorf("answer %s, want %s", got, tc.want)
+				}
+				if where == "account's other import" && w.Header().Get("Connection") != "close" {
+					t.Error("the connection of a request with an unread body stays open")
 				}
 				if n := writes.Load(); n != 0 {
 					t.Errorf("a refused import made %d statements that write", n)

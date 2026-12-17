@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	mrand "math/rand/v2"
 	"net"
@@ -290,6 +291,112 @@ func TestImportAnswersWhatHappened(t *testing.T) {
 	if failed == 0 || succeeded < 2 {
 		t.Errorf("%d imports failed, %d succeeded", failed, succeeded)
 	}
+}
+
+// waitForImports returns once n imports of did hold or wait for its place.
+func waitForImports(t *testing.T, s *Server, did string, n int) {
+	t.Helper()
+	eventually(t, fmt.Sprintf("%d imports of the account wait", n), func() bool {
+		l := &s.imports.accounts
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.held[did] != nil && l.held[did].users == n
+	})
+}
+
+// A client that gives up on an import can't know that it goes on, and sends it
+// again. It used to get a 409 then, although its repo had been imported.
+func TestImportSentAgain(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, backend).open()
+		defer done()
+		w, a := importWorld(t, mdb)
+		defer func() { w.stopEvts() }()
+		car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
+
+		ctx, leave := context.WithCancel(t.Context())
+		defer leave()
+		again := make(chan *reply, 1)
+		var left atomic.Bool
+		mdb.faults.mu.Lock()
+		mdb.faults.hook = func(query string) { // the first is at its third step
+			if strings.HasPrefix(query, "SELECT nsid, rkey, cid, value FROM records") && left.CompareAndSwap(false, true) {
+				leave()
+				go func() { again <- w.session(t.Context(), a, importRequest(car)) }()
+				waitForImports(t, w.s, a.did, 2)
+			}
+		}
+		mdb.faults.mu.Unlock()
+		if got := w.session(ctx, a, importRequest(car)); got.code != 200 {
+			t.Errorf("the import whose client left: %s", got)
+		}
+		if got := <-again; got.code != 200 {
+			t.Errorf("sent again: %s", got)
+		}
+		w.imported(a, recs)
+		w.checkAll()
+	})
+}
+
+// Of two imports at once the later one replaces the earlier, as in the reference.
+func TestImportsAtOnce(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, backend).open()
+		defer done()
+		w, a := importWorld(t, mdb)
+		defer func() { w.stopEvts() }()
+
+		release, err := w.s.imports.waitForTurn(t.Context())
+		w.must(err, "take the turn")
+		var answers [2]chan *reply
+		var recs [2]map[string]*mRecord
+		for i := range answers {
+			var car []byte
+			car, recs[i] = w.importCAR(a, mOp{A: 1, Seed: uint64(i) + 11})
+			answers[i] = make(chan *reply, 1)
+			go func() { answers[i] <- w.session(t.Context(), a, importRequest(car)) }()
+			waitForImports(t, w.s, a.did, i+1)
+		}
+		release()
+		for i := range answers {
+			if got := <-answers[i]; got.code != 200 {
+				t.Errorf("import %d: %s", i, got)
+			}
+			// Both make the uploads permanent that their records name.
+			a.recs = recs[i]
+			for c, b := range a.blobs {
+				b.untethered = b.untethered && a.refCount(c) == 0
+			}
+		}
+		w.imported(a, recs[1])
+		w.checkAll()
+	})
+}
+
+// A record written while an import's body arrives would be lost without a word.
+// The reference loses it; here the import is refused.
+func TestWriteWhileAnImportArrives(t *testing.T) {
+	defer fatalFailure(t)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w, a := importWorld(t, mdb)
+	defer func() { w.stopEvts() }()
+	car, _ := w.importCAR(a, mOp{A: 1, Seed: 11})
+
+	arriving, send := io.Pipe()
+	sent := sendImport(t, w.s, &testAccount{Did: a.did}, arriving)
+	if _, err := send.Write(car[:10]); err != nil { // it is reading
+		t.Fatal(err)
+	}
+	w.quiet("put", mWrite{Action: "put", Coll: 1, Key: 20, Val: 3, Blobs: []int{1}})
+	if _, err := send.Write(car[10:]); err != nil {
+		t.Fatal(err)
+	}
+	send.Close()
+	sent.want(t, http.StatusConflict, `"InvalidSwap"`, "repository changed during import")
+	w.checkAll()
 }
 
 // Reading all records in pages must not read all of them for each page, also when
