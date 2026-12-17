@@ -8,6 +8,7 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/sigmemo"
 	"github.com/haileyok/cocoon/models"
 	"gorm.io/gorm"
 )
@@ -273,18 +274,30 @@ func (s *Server) signSessionToken(claims jwt.MapClaims) (string, error) {
 // been set back since.
 func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 	parser := jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}, SkipClaimsValidation: true}
-	token, err := parser.Parse(tokenstr, func(*jwt.Token) (any, error) { return s.privateKey.Public(), nil })
+	signature, claims := s.sessionSignature(tokenstr), jwt.MapClaims{}
+	good := s.signatures.Has(signature)
+	var err error
+	if good {
+		_, _, err = parser.ParseUnverified(tokenstr, claims)
+	} else {
+		_, err = parser.ParseWithClaims(tokenstr, claims, func(*jwt.Token) (any, error) { return s.privateKey.Public(), nil })
+	}
 	if err != nil {
 		return nil, err
-	}
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok {
-		return nil, errNotSessionToken
 	}
 	if claims["aud"] != s.config.Did {
 		return nil, errors.New("a session token for another server")
 	}
-	return sessionClaimsFrom(claims)
+	c, err := sessionClaimsFrom(claims)
+	if err == nil && !good && !c.isRefresh() { // a refresh token is used once
+		s.signatures.Add(signature)
+	}
+	return c, err
+}
+
+// sessionSignature stands for the signature of a session token by this server.
+func (s *Server) sessionSignature(tokenstr string) sigmemo.Key {
+	return sigmemo.KeyOf("session token", s.publicKid, tokenstr)
 }
 
 // errNotSessionToken is for tokens this server signed for something else.

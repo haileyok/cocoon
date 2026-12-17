@@ -35,6 +35,7 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexicon"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/sigmemo"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
@@ -73,6 +74,10 @@ type S3Config struct {
 	SecretKey        string
 	CDNUrl           string
 }
+
+// signatureMemory is what the signatures remembered may take. 8 MB are 260,000:
+// half of 500,000 accounts may use their access token within its two hours.
+const signatureMemory = 8 << 20
 
 type Server struct {
 	// jtiSweptAt is when useSpaceTokenOnce last deleted expired jtis (unix s).
@@ -113,6 +118,7 @@ type Server struct {
 	privateKey       *ecdsa.PrivateKey
 	publicJwk        jwk.Key
 	publicKid        string
+	signatures       *sigmemo.Set // of access tokens and space credentials
 	repoman          *RepoMan
 	oauthProvider    *provider.Provider
 	evtman           *firehose.EventManager
@@ -625,6 +631,7 @@ func New(args *Args) (*Server, error) {
 		privateKey: &pkey,
 		publicJwk:  publicJwk,
 		publicKid:  publicKid,
+		signatures: sigmemo.New(signatureMemory),
 		config: &config{
 			Version:           args.Version,
 			Did:               args.Did,

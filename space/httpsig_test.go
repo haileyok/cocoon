@@ -297,7 +297,7 @@ func TestLongDIDKeyIsNotDecoded(t *testing.T) {
 	long := "did:key:z" + strings.Repeat("0", maxDIDKeyLen)
 	_, parsed := ParseDIDKey(long)
 	_, encapsulated := Encapsulate(long)
-	_, verified := matchesSignature(long, &ParsedToken{})
+	_, verified := matchesSignature(long, &ParsedToken{}, nil)
 	for name, err := range map[string]error{"ParseDIDKey": parsed, "Encapsulate": errors.Unwrap(encapsulated), "matchesSignature": verified} {
 		if err == nil || !strings.Contains(err.Error(), "too long") {
 			t.Errorf("%s: %v", name, err)

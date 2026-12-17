@@ -93,7 +93,11 @@ func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 
 // verifySpaceToken verifies a space token, mapping every failure to a 401.
 func (s *Server) verifySpaceToken(ctx context.Context, typ space.TokenType, jwt string) (*space.Token, error) {
-	tok, err := space.VerifySpaceToken(typ, jwt, space.VerifyTokenOpts{GetSigningKey: s.resolveSpaceKey(ctx)})
+	opts := space.VerifyTokenOpts{GetSigningKey: s.resolveSpaceKey(ctx)}
+	if !space.TokenSpecs[typ].SingleUse {
+		opts.Good = s.signatures
+	}
+	tok, err := space.VerifySpaceToken(typ, jwt, opts)
 	if err != nil {
 		var xe *xrpc.Error
 		if errors.As(err, &xe) {

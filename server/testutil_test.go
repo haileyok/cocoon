@@ -19,6 +19,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/internal/sigmemo"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
@@ -139,6 +140,7 @@ func newTestServer(t *testing.T) *Server {
 		privateKey:   pkey,
 		publicJwk:    publicJwk,
 		publicKid:    publicKid,
+		signatures:   sigmemo.New(1 << 20),
 		config: &config{
 			Version:          "test",
 			Did:              testDid,
