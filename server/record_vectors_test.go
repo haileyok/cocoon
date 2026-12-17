@@ -277,3 +277,26 @@ func TestRepeatedKeysAreJudgedAsStored(t *testing.T) {
 		}
 	}
 }
+
+func TestWithMember(t *testing.T) {
+	for object, want := range map[string]string{
+		"{}":            `{"b":2}`,
+		"{ \n\t }":      `{"b":2}`,
+		`{"a":1}`:       `{"a":1,"b":2}`,
+		"{ \"a\" : 1 }": `{ "a" : 1,"b":2}`,
+	} {
+		in := []byte(object)
+		if got := string(withMember(in, `"b":2`)); got != want || string(in) != object {
+			t.Errorf("withMember(%q) = %q, want %q", object, got, want)
+		}
+	}
+
+	// An empty profile is valid, however it is written.
+	s := newRecordWriteServer(t)
+	for _, record := range []string{"{}", "{ }", "{\n}"} {
+		code, out := s.post(t, "putRecord", `{"repo":"$DID","collection":"app.bsky.actor.profile","rkey":"self","record":`+record+`}`)
+		if code != 200 || out["validationStatus"] != "valid" {
+			t.Errorf("profile %q: %d %v", record, code, out)
+		}
+	}
+}

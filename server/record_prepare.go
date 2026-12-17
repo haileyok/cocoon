@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -113,7 +114,8 @@ func validateRecord(in recordInput, rkey string) (status *string, err error) {
 // withMember adds a member to a raw JSON object. If the object has one of that
 // name, the new one counts: it is the last.
 func withMember(object []byte, member string) []byte {
-	out := append(make([]byte, 0, len(object)+len(member)+1), object[:len(object)-1]...)
+	object = bytes.TrimRight(object[:len(object)-1], " \t\r\n")
+	out := append(make([]byte, 0, len(object)+len(member)+2), object...)
 	if len(out) > 1 {
 		out = append(out, ',')
 	}
