@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
 )
 
@@ -152,6 +154,33 @@ func TestRecordTakedown(t *testing.T) {
 		status("restored", cid, `{"applied":false}`)
 		change(cid, `{"applied":true}`)
 		status("without a reference", cid, `{"applied":true,"ref":"T"}`)
+	})
+}
+
+// TestRecordTakedownHidesALexicon: permission sets published here are read from
+// the database, not through getRecord. A taken-down one can't be used.
+func TestRecordTakedownHidesALexicon(t *testing.T) {
+	eachAdminWorld(t, func(t *testing.T, w *signupWorld, did, token string) {
+		ctx := context.Background()
+		const collection, nsid = "com.atproto.lexicon.schema", "com.example.thing"
+		code, res := w.post(ctx, "com.atproto.repo.createRecord", token, map[string]any{
+			"repo": did, "collection": collection, "rkey": nsid, "validate": false,
+			"record": map[string]any{"$type": collection, "lexicon": 1, "id": nsid, "defs": map[string]any{"main": map[string]any{"type": "token"}}},
+		})
+		if code != 200 {
+			t.Fatalf("createRecord: %d %v", code, res)
+		}
+		for _, down := range []bool{false, true, false} {
+			rec := w.adminPost("com.atproto.admin.updateSubjectStatus", fmt.Sprintf(
+				`{"subject":{"$type":"com.atproto.repo.strongRef","uri":"at://%s/%s/%s","cid":"%s"},"takedown":{"applied":%t}}`, did, collection, nsid, res["cid"], down))
+			if rec.Code != 200 {
+				t.Fatalf("updateSubjectStatus: %d %s", rec.Code, rec.Body)
+			}
+			raw, hosted, err := w.s.readLocalLexicon(ctx, atmos.DID(did), nsid)
+			if !hosted || (err != nil) != down || (len(raw) == 0) != down {
+				t.Errorf("taken down: %t; read %d bytes, hosted %t, %v", down, len(raw), hosted, err)
+			}
+		}
 	})
 }
 

@@ -41,8 +41,9 @@ func (s *Server) readLocalLexicon(ctx context.Context, did atmos.DID, nsid atmos
 		if !account.Active() || account.TakenDown() {
 			return fmt.Errorf("local lexicon repo is unavailable")
 		}
+		const collection = "com.atproto.lexicon.schema"
 		var indexed models.Record
-		if err := tx.First(ctx, &indexed, "did = ? AND nsid = ? AND rkey = ?", did.String(), "com.atproto.lexicon.schema", nsid.String()).Error; err != nil {
+		if err := tx.First(ctx, &indexed, "did = ? AND nsid = ? AND rkey = ? AND "+notTakenDown, did.String(), collection, nsid.String(), did.String(), collection+"/"+nsid.String()).Error; err != nil {
 			return fmt.Errorf("local lexicon record: %w", err)
 		}
 		root, err := cbor.ParseCIDBytes(account.Root)
@@ -54,7 +55,7 @@ func (s *Server) readLocalLexicon(ctx context.Context, did atmos.DID, nsid atmos
 		if err != nil {
 			return err
 		}
-		_, recordCID, err := repocore.PathNodes(bs, commit.Data, "com.atproto.lexicon.schema/"+nsid.String())
+		_, recordCID, err := repocore.PathNodes(bs, commit.Data, collection+"/"+nsid.String())
 		if err != nil {
 			return err
 		}

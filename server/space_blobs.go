@@ -24,7 +24,7 @@ import (
 // taken-down blob is missing.
 func (s *Server) readBlob(ctx context.Context, did string, c cidutil.Key) (data []byte, mimeType string, found bool, err error) {
 	var blobs []models.Blob
-	if err := s.db.Raw(ctx, "SELECT * FROM blobs WHERE did = ? AND cid = ? AND "+blobNotTakenDown, nil, did, c.Bytes(), did, c.String()).Scan(&blobs).Error; err != nil {
+	if err := s.db.Raw(ctx, "SELECT * FROM blobs WHERE did = ? AND cid = ? AND "+notTakenDown, nil, did, c.Bytes(), did, c.String()).Scan(&blobs).Error; err != nil {
 		return nil, "", false, err
 	}
 	if len(blobs) == 0 {

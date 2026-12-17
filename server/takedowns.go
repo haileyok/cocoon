@@ -19,15 +19,17 @@ import (
 // (setRepoTakedown).
 //
 // As in the reference, a taken-down record is missing from getRecord and
-// listRecords, and a taken-down blob can't be read, uploaded again or put in
-// another record. The repo doesn't change: exports, sync.getRecord and the
-// firehose still have the record.
+// listRecords and isn't used as a lexicon, and a taken-down blob can't be read,
+// uploaded again or put in another record. The repo doesn't change: exports,
+// sync.getRecord and the firehose still have the record.
 
-// Conditions for a query on blobs or records of one account. Both are one
-// lookup a query, whatever it returns, and both take the account's DID; the
-// first also takes the blob's CID as text, since blobs.cid is binary.
+// Conditions for a query on an account's blobs or records. Both are one lookup
+// a query, whatever it returns.
 const (
-	blobNotTakenDown   = "NOT EXISTS (SELECT 1 FROM takedowns WHERE did = ? AND subject = ?)"
+	// for one blob or record. It takes the account's DID and the subject (see
+	// models.Takedown): the blob's CID as text, or the record's path.
+	notTakenDown = "NOT EXISTS (SELECT 1 FROM takedowns WHERE did = ? AND subject = ?)"
+	// for any number of records. It takes the account's DID.
 	recordNotTakenDown = "nsid || '/' || rkey NOT IN (SELECT subject FROM takedowns WHERE did = ?)"
 )
 
