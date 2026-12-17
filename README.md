@@ -137,6 +137,30 @@ COCOON_ADDR="unix:/run/cocoon/cocoon.sock"
 
 The socket's parent directory must exist and be writable, and the reverse proxy must have permission to connect to the socket. A stale socket left behind by an unclean shutdown is replaced on startup. A socket that is still in use and an existing regular file at the path are errors.
 
+A process connecting over the socket has no IP address, so Cocoon treats whatever connects as a trusted reverse proxy and takes each request's client address from `X-Forwarded-For`. It reads the header from the right and uses the first entry that isn't a loopback, link-local or private address, the same rule it applies to a proxy that connects over TCP from such an address. Anything that can connect to the socket can therefore claim any client IP, so the socket's file permissions are the trust boundary: only the reverse proxy should be able to connect. Cocoon logs a warning saying this at startup.
+
+The proxy must set `X-Forwarded-For` or append to it. A proxy that passes a client's header through unchanged lets each request choose its own client IP, which defeats the per-IP rate limits, including the limit on password guesses. `X-Real-IP` is not used.
+
+- Caddy's `reverse_proxy` sets the header by default.
+- HAProxy's `option forwardfor` appends to it, but not with `if-none`, which keeps a header the client sent.
+- nginx passes the client's header through unless told otherwise. Add `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. nginx only inherits `proxy_set_header` lines into a block that sets none of its own, so repeat this line in every `location` that has its own `proxy_set_header` lines.
+
+Some requests have no client IP:
+
+- requests that reach the socket without `X-Forwarded-For`;
+- requests where, reading from the right, the first entry that isn't a proxy address isn't an IP address at all. Unusable entries further left don't matter: `junk, 203.0.113.7` gives `203.0.113.7`, but `203.0.113.7, junk` gives no client IP.
+
+All such requests share one key in every per-IP rate limit. For them, those limits (password sign-in attempts per account, OAuth requests, password resets, account deletion, key reservations) apply to the whole server rather than to each client, and an OAuth sign-in made that way shows its IP address as unknown.
+
+Cocoon counts these requests in `cocoon_unix_socket_no_client_ip_total`, by `reason`:
+
+- `header_absent`: no header. A health check that connects to the socket directly shows up here.
+- `header_unusable`: an unusable entry, which points at the proxy setup.
+
+It also logs a warning for each reason at most every ten minutes, with the number of such requests since the last warning.
+
+> **Upgrading with `unix:` from v0.16.0 or later**: those versions gave every request on the socket the same, empty client IP, so the per-IP limits applied to the whole server whatever the proxy sent. Cocoon now trusts the proxy's `X-Forwarded-For`, so check the proxy configuration before upgrading. A proxy that passes a client's header through unchanged now lets each request choose its own client IP.
+
 > **Note**: The bundled Docker Compose files set `COCOON_ADDR` to `:8080` and proxy and health-check over TCP. To use a socket there, override `COCOON_ADDR`, share a socket directory between the Cocoon and Caddy containers, point Caddy at `unix//path/to/socket`, and change the health check.
 
 #### Handle Domains
