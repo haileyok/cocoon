@@ -237,14 +237,6 @@ type sessionClaims struct {
 
 func (c *sessionClaims) isRefresh() bool { return c.Scope == refreshScope }
 
-func (c *sessionClaims) isAccess() bool {
-	switch c.Scope {
-	case accessScope, takendownScope, appPassScope, appPassPrivilegedScope:
-		return true
-	}
-	return false
-}
-
 func (s *Server) signSessionTokens(sess *models.Session, refreshID string, now time.Time) (*Session, error) {
 	access, err := s.signSessionToken(jwt.MapClaims{
 		"scope": sess.Scope,

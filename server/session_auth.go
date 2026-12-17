@@ -18,8 +18,8 @@ const (
 )
 
 // authenticateSession authenticates a request by its session token, as the
-// reference PDS's AuthVerifier does: refreshSession takes a refresh token, and
-// every other method an access token whose scope allows it.
+// reference PDS's AuthVerifier does: refreshSession and deleteSession take a
+// refresh token, and every other method an access token whose scope allows it.
 func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, token string) error {
 	ctx := e.Request().Context()
 	claims, err := s.parseSessionToken(token)
@@ -32,22 +32,15 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 	e.Set("did", claims.Did)
 	e.Set("session", claims)
 
-	// Signing out takes any token that names a session. Clients send the
-	// refresh token, and may well do it late, so as in the reference neither
-	// an expired token nor a session that is already over is an error.
-	if e.Path() == deleteSessionRoute {
-		if !claims.isRefresh() && !claims.isAccess() {
-			return errUnverifiedToken(e)
-		}
-		e.Set("credentialKind", credentialLegacyAccess)
-		if claims.isRefresh() {
-			e.Set("credentialKind", credentialLegacyRefresh)
-		}
-		return next(e)
-	}
-
-	if claims.isRefresh() != (e.Path() == refreshSessionRoute) {
+	signOut := e.Path() == deleteSessionRoute
+	if claims.isRefresh() != (signOut || e.Path() == refreshSessionRoute) {
 		return errUnverifiedToken(e)
+	}
+	// Clients may well sign out late, so as in the reference neither an expired
+	// token nor a session that is already over is an error there.
+	if signOut {
+		e.Set("credentialKind", credentialLegacyRefresh)
+		return next(e)
 	}
 	if !time.Now().Before(claims.ExpiresAt) {
 		return xrpc.ExpiredToken(e)

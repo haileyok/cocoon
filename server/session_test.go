@@ -306,7 +306,7 @@ func TestUpgradeRollbackUpgrade(t *testing.T) {
 		bob := s.createTestAccount(t, "bob.pds.test")
 		carol := s.createTestAccount(t, "carol.pds.test")
 		signIn := func() *Session { return old.signIn(t, acct.Did, accessScope, time.Now()) }
-		idle, refreshedNew, outNew, outNewByAccess := signIn(), signIn(), signIn(), signIn()
+		idle, refreshedNew, outNew := signIn(), signIn(), signIn()
 		outOld, refreshedOld := signIn(), signIn()
 		bobs := old.signIn(t, bob.Did, accessScope, time.Now())
 		carols := old.signIn(t, carol.Did, accessScope, time.Now())
@@ -317,10 +317,8 @@ func TestUpgradeRollbackUpgrade(t *testing.T) {
 		begunNew := mustCreateSession(t, s, acct.Did)
 		addAppPassword(t, s, acct.Did, "app", false)
 		carolsNew := mustCreateSession(t, s, carol.Did)
-		for _, token := range []string{outNew.RefreshToken, outNewByAccess.AccessToken} {
-			if code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", token); code != 200 {
-				t.Fatalf("deleteSession: %d %v", code, body)
-			}
+		if code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", outNew.RefreshToken); code != 200 {
+			t.Fatalf("deleteSession: %d %v", code, body)
 		}
 		if err := s.db.ResetPassword(context.Background(), bob.Did, "hash", nil); err != nil {
 			t.Fatal(err)
@@ -328,7 +326,7 @@ func TestUpgradeRollbackUpgrade(t *testing.T) {
 
 		// Restarting without a rollback changes nothing.
 		mustMigrate(t, s)
-		expectEnded(t, s, "ExpiredToken", outNew, outNewByAccess, bobs)
+		expectEnded(t, s, "ExpiredToken", outNew, bobs)
 		if code, body := getSession(s, idle.AccessToken); code != 200 {
 			t.Fatalf("idle session after a restart: %d %v", code, body)
 		}
@@ -342,7 +340,6 @@ func TestUpgradeRollbackUpgrade(t *testing.T) {
 			{"idle", idle, true}, {"to be signed out", outOld, true}, {"to be refreshed", refreshedOld, true},
 			{"refreshed by the new version", refreshedNew, false},
 			{"signed out by the new version", outNew, false},
-			{"signed out by the new version with the access token", outNewByAccess, false},
 			{"ended by a password reset", bobs, false},
 		} {
 			if access, refresh := old.accepts(t, tc.sess); access != tc.want || refresh != tc.want {
@@ -363,7 +360,7 @@ func TestUpgradeRollbackUpgrade(t *testing.T) {
 
 		// Upgrade again.
 		mustMigrate(t, s)
-		expectEnded(t, s, "ExpiredToken", outNew, outNewByAccess, bobs, outOld, refreshedOld, carols, carolsNew)
+		expectEnded(t, s, "ExpiredToken", outNew, bobs, outOld, refreshedOld, carols, carolsNew)
 		if n := countRows(t, s, "SELECT COUNT(*) FROM app_passwords"); n != 1 {
 			t.Errorf("%d app passwords, want only that of the account that is left", n)
 		}
@@ -396,10 +393,9 @@ func TestEndedSessionsFromBeforeTheUpgradeStayEnded(t *testing.T) {
 				signOut(expectLive(t, s, "the owner's", sess).RefreshToken)
 			},
 			"signed out with the other form of its refresh token": func(sess *Session) { signOut(otherForm(t, s, sess.RefreshToken)) },
-			"signed out with the other form of its access token":  func(sess *Session) { signOut(otherForm(t, s, sess.AccessToken)) },
-			"signed out with an access token whose row was pruned": func(sess *Session) {
+			"signed out after its access token's row was pruned": func(sess *Session) {
 				mustExec(t, s, "DELETE FROM tokens WHERE token = ?", sess.AccessToken)
-				signOut(sess.AccessToken)
+				signOut(sess.RefreshToken)
 			},
 			"used up, two hours ago, by the other form of its token": func(sess *Session) {
 				_, next, _ := refresh(s, otherForm(t, s, sess.RefreshToken))

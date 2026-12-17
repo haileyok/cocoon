@@ -183,20 +183,17 @@ func TestConcurrentRefreshesAgree(t *testing.T) {
 	})
 }
 
-// Signing out ends every token of the session, whichever of them is used for
-// it, and however often it was refreshed.
+// Signing out ends every token of the session, whichever refresh token is used
+// for it, and however often it was refreshed.
 func TestSignOutEndsWholeSession(t *testing.T) {
 	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
-		for _, with := range []string{"first refresh", "last refresh", "first access", "last access"} {
+		for _, with := range []string{"first", "last"} {
 			t.Run(with, func(t *testing.T) {
 				other := mustCreateSession(t, s, acct.Did)
 				first := mustCreateSession(t, s, acct.Did)
 				_, second, _ := refresh(s, first.RefreshToken)
 				_, last, _ := refresh(s, second.RefreshToken)
-				token := map[string]string{
-					"first refresh": first.RefreshToken, "last refresh": last.RefreshToken,
-					"first access": first.AccessToken, "last access": last.AccessToken,
-				}[with]
+				token := map[string]string{"first": first.RefreshToken, "last": last.RefreshToken}[with]
 				for range 2 { // a second time changes nothing
 					if code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", token); code != 200 {
 						t.Fatalf("deleteSession: %d %v", code, body)
@@ -210,6 +207,26 @@ func TestSignOutEndsWholeSession(t *testing.T) {
 					t.Fatalf("another session's refresh after signing out: %d %v", code, body)
 				}
 			})
+		}
+	})
+}
+
+// An access token is no more than leave to call methods for two hours. As in
+// the reference PDS it can't end the session.
+func TestSignOutNeedsRefreshToken(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		addAppPassword(t, s, acct.Did, "app", false)
+		for what, sess := range map[string]*Session{
+			"a session":                     mustCreateSession(t, s, acct.Did),
+			"one from before the upgrade":   legacy{s}.signIn(t, acct.Did, accessScope, time.Now()),
+			"one that ended, as it happens": legacy{s}.signIn(t, acct.Did, accessScope, time.Now().Add(-8*24*time.Hour)),
+		} {
+			mustMigrate(t, s)
+			code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", sess.AccessToken)
+			expectError(t, what, code, body, 400, "InvalidToken", "Token could not be verified")
+			if !strings.Contains(what, "ended") {
+				expectLive(t, s, what, sess)
+			}
 		}
 	})
 }

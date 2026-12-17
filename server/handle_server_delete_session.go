@@ -7,16 +7,15 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// handleDeleteSession ends the session the presented credential belongs to, with
-// every token issued for it. The reference PDS takes only a refresh token here
-// and leaves access tokens to expire; an access token or an OAuth token is
-// taken as well.
+// handleDeleteSession ends the session that a refresh token belongs to, with
+// every token issued for it. The reference PDS leaves the access tokens to
+// expire. Unlike there, an OAuth access token ends its session too.
 func (s *Server) handleDeleteSession(e echo.Context) error {
 	ctx := e.Request().Context()
 
 	kind, _ := e.Get("credentialKind").(credentialKind)
 	switch kind {
-	case credentialLegacyRefresh, credentialLegacyAccess:
+	case credentialLegacyRefresh:
 		if err := s.endSession(ctx, requestSession(e)); err != nil {
 			return xrpc.InternalError(e, fmt.Errorf("ending session: %w", err))
 		}
