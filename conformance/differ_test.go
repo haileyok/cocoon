@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -293,5 +295,29 @@ func TestCocoonRoutes(t *testing.T) {
 	}
 	if len((&routes{}).missed()) != len(endpoints()) {
 		t.Error("a scan that found nothing was believed")
+	}
+}
+
+// Two records with the same content are one block. Its name must not depend on
+// which of the nodes that link to it comes first.
+func TestSharedBlockName(t *testing.T) {
+	rec := map[string]any{"$type": "com.example.note"}
+	raw, _ := cidOf(cborMust(rec))
+	node := func(key string) any {
+		return map[string]any{"l": nil, "e": []any{map[string]any{
+			"p": json.Number("0"), "k": map[string]any{"$bytes": base64.RawStdEncoding.EncodeToString([]byte(key))},
+			"t": nil, "v": map[string]any{"$link": cidString(raw)},
+		}}}
+	}
+	for _, keys := range [][]string{{"c/a", "c/b"}, {"c/b", "c/a"}} {
+		c := newCAR(raw)
+		for _, k := range keys {
+			c.block(node(k))
+		}
+		c.block(rec)
+		blocks := decodeCAR(c.buf, false, nil).(map[string]any)["blocks"].(map[string]any)
+		if blocks["record c/a"] == nil {
+			t.Errorf("nodes in order %v: the record is named differently: %v", keys, slices.Sorted(maps.Keys(blocks)))
+		}
 	}
 }

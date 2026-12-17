@@ -414,7 +414,9 @@ func subscribe(r *Run) {
 	r.Subscribe("float cursor", "cursor=1.5", 1)
 	r.Subscribe("negative cursor", "cursor=-1", 1)
 	r.Subscribe("empty cursor", "cursor=", 1)
-	r.Subscribe("cursor in the future", "cursor=999999999", 1)
+	// Ahead of both: the reference counts events, cocoon uses microseconds.
+	r.Subscribe("cursor in the future", "cursor=9007199254740991", 1)
+	r.Subscribe("cursor 0", "cursor=0", 1)
 	r.Subscribe("unknown parameter", "bogus=1", 1)
 	r.Subscribe("no cursor", "", 1)
 	r.Do("plain GET", Req{NSID: hoseNSID, Want: -1})
