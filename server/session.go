@@ -157,7 +157,10 @@ func (s *Server) refreshSession(ctx context.Context, claims *sessionClaims) (*Se
 		}, nil).Error; err != nil {
 			return err
 		}
-		return deleteLegacyTokens(ctx, tx, claims)
+		if !claims.legacy {
+			return nil
+		}
+		return deleteLegacyTokens(ctx, tx, sess.Did, sess.ID)
 	})
 	if err != nil {
 		return nil, err
@@ -175,24 +178,34 @@ func (s *Server) endSession(ctx context.Context, claims *sessionClaims) error {
 		if err := tx.Exec(ctx, "DELETE FROM session_refresh_tokens WHERE did = ? AND session_id = ?", nil, claims.Did, claims.SessionID).Error; err != nil {
 			return err
 		}
-		return deleteLegacyTokens(ctx, tx, claims)
+		return deleteLegacyTokens(ctx, tx, claims.Did, claims.SessionID)
 	})
 }
 
-// deleteLegacyTokens removes the rows an earlier version keeps for a token it
-// issued, and for the other of its pair, when this version has ended or
-// refreshed their session. That version would have done the same, so a
-// rollback doesn't bring either token back.
-func deleteLegacyTokens(ctx context.Context, tx *db.DB, claims *sessionClaims) error {
-	if !claims.legacy {
-		return nil
+// deleteLegacyTokens removes the rows an earlier version keeps for a session,
+// when this version has ended or first refreshed it. Left behind, they would
+// bring it back: at the next start, which copies what is there (see
+// migrateSessions), or after a rollback.
+//
+// It goes by the ID in the stored tokens. The token in the request may have
+// another text than the stored one and still be genuine, because an ECDSA
+// signature has two forms, and it may be one whose own row is gone.
+func deleteLegacyTokens(ctx context.Context, tx *db.DB, did, sessionID string) error {
+	for _, table := range []string{"refresh_tokens", "tokens"} {
+		var tokens []string
+		if err := tx.Raw(ctx, "SELECT token FROM "+table+" WHERE did = ?", nil, did).Scan(&tokens).Error; err != nil {
+			return err
+		}
+		for _, token := range tokens {
+			if id, _ := legacyTokenClaims(token); id != sessionID {
+				continue
+			}
+			if err := tx.Exec(ctx, "DELETE FROM "+table+" WHERE token = ?", nil, token).Error; err != nil {
+				return err
+			}
+		}
 	}
-	// The refresh tokens first: an access token's row is what names its pair's.
-	if err := tx.Exec(ctx, "DELETE FROM refresh_tokens WHERE token = ? OR token IN (SELECT refresh_token FROM tokens WHERE token = ?)",
-		nil, claims.raw, claims.raw).Error; err != nil {
-		return err
-	}
-	return tx.Exec(ctx, "DELETE FROM tokens WHERE token = ? OR refresh_token = ?", nil, claims.raw, claims.raw).Error
+	return nil
 }
 
 // sessionAccount returns the account an access token acts for, or
@@ -219,8 +232,7 @@ type sessionClaims struct {
 	TokenID   string // refresh tokens only
 	ExpiresAt time.Time
 
-	raw    string // the token itself
-	legacy bool   // an earlier version issued it
+	legacy bool // an earlier version issued it
 }
 
 func (c *sessionClaims) isRefresh() bool { return c.Scope == refreshScope }
@@ -285,12 +297,7 @@ func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 	if claims["aud"] != s.config.Did {
 		return nil, errors.New("a session token for another server")
 	}
-	c, err := sessionClaimsFrom(claims)
-	if err != nil {
-		return nil, err
-	}
-	c.raw = tokenstr
-	return c, nil
+	return sessionClaimsFrom(claims)
 }
 
 // errNotSessionToken is for tokens this server signed for something else.

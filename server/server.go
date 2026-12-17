@@ -843,7 +843,8 @@ func (s *Server) addRoutes() {
 }
 
 // Migrate runs the database migrations Serve applies at startup, so offline
-// commands (like create-agent) operate on an up-to-date schema. The space
+// commands (like create-agent) operate on an up-to-date schema. It leaves
+// sessions alone: copying them is for Serve only (see migrateSessions). The space
 // tables are migrated even if the main migration fails, as Serve always has.
 // Cancelling ctx interrupts the running statement and stops the rest.
 func (s *Server) Migrate(ctx context.Context) error {
@@ -877,9 +878,6 @@ func (s *Server) Migrate(ctx context.Context) error {
 	// fail, and a failed probe can read as "table absent".
 	if ctx.Err() != nil {
 		return errors.Join(append(errs, ctx.Err())...)
-	}
-	if err := migrateSessions(gdb, time.Now()); err != nil {
-		errs = append(errs, fmt.Errorf("copying the sessions of an earlier version failed; people will have to sign in again: %w", err))
 	}
 	if err := dropUnusedRecordIndexes(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
@@ -1018,6 +1016,17 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	if err != nil {
 		logger.Error("migrations failed", "error", err)
+	}
+	err = migrateSessions(s.db.Client().WithContext(ctx), time.Now())
+	switch {
+	case err != nil && ctx.Err() != nil:
+		logger.Info("startup stopped; the sessions of an earlier version will be copied on next start")
+		return nil
+	case errors.Is(err, errSessionsNotCopied):
+		logger.Error("migrating sessions failed", "error", err)
+	case err != nil:
+		// Some may have been ended by that version since.
+		return fmt.Errorf("forgetting the sessions of an earlier version: %w", err)
 	}
 	// Preserve unrelated migration handling, but never serve an incomplete
 	// public blob index for an existing account.

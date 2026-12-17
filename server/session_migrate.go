@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -15,23 +16,35 @@ import (
 // signed out by the upgrade. Tokens issued together shared one jti, which
 // becomes the session's ID. A copy keeps its expiry until its first refresh.
 //
-// It runs at every start and is all or nothing. The old rows stay, in case of a
-// rollback, and they decide: a copy that is still marked Legacy is made afresh,
-// so a session that the earlier version ended or refreshed while it was back
-// is not revived by the next upgrade. Sessions begun or refreshed by this
-// version have no rows there and are left alone.
+// The old rows stay, in case of a rollback, and they decide. Nothing tells
+// whether the earlier version has been back since the last start, so every
+// start forgets the copies that are still marked Legacy and makes them afresh.
+// That picks up sessions begun during a rollback, and drops those that ended
+// then. It is safe because this version leaves no row behind for a session
+// that it has ended or refreshed (see deleteLegacyTokens).
+//
+// Forgetting comes first, and by itself: if copying fails people have to sign in
+// again, but no session outlives its end. That error is errSessionsNotCopied.
+// After any other a server must not start.
+//
+// Only a server that is about to serve may run this. Beside one that is serving
+// it would undo sign-outs.
 func migrateSessions(gdb *gorm.DB, now time.Time) error {
-	return gdb.Transaction(func(tx *gorm.DB) error {
+	err := gdb.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("DELETE FROM session_refresh_tokens WHERE session_id IN (SELECT id FROM sessions WHERE legacy = ?)", true).Error; err != nil {
 			return err
 		}
 		if err := tx.Exec("DELETE FROM sessions WHERE legacy = ?", true).Error; err != nil {
 			return err
 		}
-		// Nor does it know of app passwords, if it deleted an account.
-		if err := tx.Exec("DELETE FROM app_passwords WHERE NOT EXISTS (SELECT 1 FROM repos r WHERE r.did = app_passwords.did)").Error; err != nil {
-			return err
-		}
+		// Nor does the earlier version know of app passwords, if it deleted an
+		// account.
+		return tx.Exec("DELETE FROM app_passwords WHERE NOT EXISTS (SELECT 1 FROM repos r WHERE r.did = app_passwords.did)").Error
+	})
+	if err != nil {
+		return err
+	}
+	err = gdb.Transaction(func(tx *gorm.DB) error {
 		// Refresh tokens first: a session that has one lasts longer than its
 		// access token.
 		if err := copyLegacyRefreshTokens(tx, now); err != nil {
@@ -42,7 +55,13 @@ func migrateSessions(gdb *gorm.DB, now time.Time) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return fmt.Errorf("%w: %w", errSessionsNotCopied, err)
+	}
+	return nil
 }
+
+var errSessionsNotCopied = errors.New("the sessions of an earlier version were not copied, so people have to sign in again")
 
 const legacyTokenPage = 1000
 

@@ -268,6 +268,35 @@ func TestSignOutBeatsConcurrentRefresh(t *testing.T) {
 	})
 }
 
+// A sign-in has read the account before it begins the session. If the account is
+// taken down in between, or its password changed, the session is over before it
+// begins, and stays so when the takedown is lifted.
+func TestRevocationBeatsSignInUnderWay(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		ctx := context.Background()
+		for what, revoke := range map[string]func() error{
+			"a password reset": func() error { return s.db.ResetPassword(ctx, acct.Did, "hash", nil) },
+			"a takedown that was lifted": func() error {
+				if err := s.setRepoTakedown(ctx, acct.Did, true, nil); err != nil {
+					return err
+				}
+				return s.setRepoTakedown(ctx, acct.Did, false, nil)
+			},
+		} {
+			before := mustRepoActor(t, s, acct.Did)
+			if err := revoke(); err != nil {
+				t.Fatal(err)
+			}
+			sess, err := s.createSession(ctx, &before.Repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Log(what)
+			expectEnded(t, s, "ExpiredToken", sess)
+		}
+	})
+}
+
 // A password reset and a takedown end access at once, not when the access
 // tokens expire.
 func TestRevocationIsImmediate(t *testing.T) {

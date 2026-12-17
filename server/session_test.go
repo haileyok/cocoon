@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
+	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
 
@@ -189,11 +193,29 @@ func (s legacy) accepts(t *testing.T, sess *Session) (access, refresh bool) {
 		countRows(t, s.Server, fmt.Sprintf(query, "refresh_tokens"), sess.RefreshToken) == 1
 }
 
+// mustMigrate does to the database what starting the server does.
 func mustMigrate(t *testing.T, s *Server) {
 	t.Helper()
 	if err := s.Migrate(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if err := migrateSessions(s.db.Client(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// otherForm is an ES256 token with its signature in the other of its two
+// forms, which is as good: (r, n-s) for (r, s).
+func otherForm(t *testing.T, s *Server, token string) string {
+	t.Helper()
+	i := strings.LastIndexByte(token, '.') + 1
+	sig, err := base64.RawURLEncoding.DecodeString(token[i:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := s.privateKey.Params().N
+	new(big.Int).Sub(n, new(big.Int).SetBytes(sig[32:])).FillBytes(sig[32:])
+	return token[:i] + base64.RawURLEncoding.EncodeToString(sig)
 }
 
 func expectLive(t *testing.T, s *Server, what string, sess *Session) *Session {
@@ -217,6 +239,11 @@ func TestUpgradeKeepsSessions(t *testing.T) {
 		sess := old.signIn(t, acct.Did, accessScope, signedIn)
 		staleAccess := old.signIn(t, acct.Did, accessScope, time.Now().Add(-5*24*time.Hour))
 		stale := old.signIn(t, acct.Did, accessScope, time.Now().Add(-8*24*time.Hour))
+		// Within a day of its expiry a row may still be read, because of how
+		// SQLite compares times.
+		justExpired := old.signIn(t, acct.Did, accessScope, time.Now().Add(-7*24*time.Hour-time.Hour))
+		justExpiredAccess := old.signIn(t, acct.Did, accessScope, time.Now().Add(-4*time.Hour))
+		mustExec(t, s, "DELETE FROM refresh_tokens WHERE token = ?", justExpiredAccess.RefreshToken)
 		mustMigrate(t, s)
 
 		var row models.Session
@@ -242,8 +269,11 @@ func TestUpgradeKeepsSessions(t *testing.T) {
 		if code, _, body := refresh(s, stale.RefreshToken); code != 400 || body["error"] != "ExpiredToken" {
 			t.Errorf("expired refresh token: %d %v", code, body)
 		}
-		if n := countRows(t, s, "SELECT COUNT(*) FROM sessions WHERE id = ?", tokenClaims(t, stale.RefreshToken)["jti"]); n != 0 {
-			t.Errorf("an expired session was copied")
+		for what, sess := range map[string]*Session{"refresh token long": stale, "refresh token just": justExpired, "only access token just": justExpiredAccess} {
+			id := tokenClaims(t, sess.RefreshToken)["jti"]
+			if n := countRows(t, s, "SELECT (SELECT COUNT(*) FROM sessions WHERE id = ?) + (SELECT COUNT(*) FROM session_refresh_tokens WHERE session_id = ?)", id, id); n != 0 {
+				t.Errorf("a session whose %s expired was copied", what)
+			}
 		}
 	})
 }
@@ -344,6 +374,141 @@ func TestUpgradeRollbackUpgrade(t *testing.T) {
 			expectLive(t, s, what, sess)
 		}
 	})
+}
+
+// However a session from before the upgrade ends, and whatever is left of it in
+// either version's tables by then, nothing brings it back: not a restart, and
+// not a rollback.
+func TestEndedSessionsFromBeforeTheUpgradeStayEnded(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		old := legacy{s}
+		signOut := func(token string) {
+			t.Helper()
+			if code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", token); code != 200 {
+				t.Fatalf("deleteSession: %d %v", code, body)
+			}
+		}
+		for what, end := range map[string]func(sess *Session){
+			"signed out after a thief refreshed with the other form of its token": func(sess *Session) {
+				if code, _, body := refresh(s, otherForm(t, s, sess.RefreshToken)); code != 200 {
+					t.Fatalf("the other form isn't accepted, so this tests nothing: %d %v", code, body)
+				}
+				signOut(expectLive(t, s, "the owner's", sess).RefreshToken)
+			},
+			"signed out with the other form of its refresh token": func(sess *Session) { signOut(otherForm(t, s, sess.RefreshToken)) },
+			"signed out with the other form of its access token":  func(sess *Session) { signOut(otherForm(t, s, sess.AccessToken)) },
+			"signed out with an access token whose row was pruned": func(sess *Session) {
+				mustExec(t, s, "DELETE FROM tokens WHERE token = ?", sess.AccessToken)
+				signOut(sess.AccessToken)
+			},
+			"used up, two hours ago, by the other form of its token": func(sess *Session) {
+				_, next, _ := refresh(s, otherForm(t, s, sess.RefreshToken))
+				mustExec(t, s, "UPDATE session_refresh_tokens SET expires_at = ? WHERE id = ?", time.Now().UTC().Add(-time.Second), tokenClaims(t, sess.RefreshToken)["jti"])
+				if _, err := s.pruneSessions(context.Background(), time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				expectLive(t, s, "the next token", next)
+				sess.AccessToken = "the session goes on, so this would still work"
+			},
+		} {
+			sess := old.signIn(t, acct.Did, accessScope, time.Now())
+			other := old.signIn(t, acct.Did, accessScope, time.Now())
+			mustMigrate(t, s)
+			end(sess)
+			for _, when := range []string{"at once", "after a restart"} {
+				if code, _, body := refresh(s, sess.RefreshToken); code != 400 || body["error"] != "ExpiredToken" {
+					t.Errorf("%s, %s: refresh: %d %v", what, when, code, body)
+				}
+				if code, body := getSession(s, sess.AccessToken); code == 200 {
+					t.Errorf("%s, %s: getSession: %d %v", what, when, code, body)
+				}
+				mustMigrate(t, s)
+			}
+			if access, refresh := old.accepts(t, sess); access || refresh {
+				t.Errorf("%s: after a rollback: access %v, refresh %v", what, access, refresh)
+			}
+			expectLive(t, s, what+": the account's other session", other)
+		}
+	})
+}
+
+// Commands run Migrate, perhaps beside a server, and must not touch sessions
+// there. Serve takes over those of an earlier version, before it listens.
+func TestOnlyServeCopiesSessions(t *testing.T) {
+	s, acct := serveTestServer(t)
+	old := legacy{s}
+	old.signIn(t, acct.Did, accessScope, time.Now())
+	if err := s.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, s, "SELECT COUNT(*) FROM sessions"); n != 0 {
+		t.Fatal("Migrate copied a session")
+	}
+	if err := s.Serve(context.Background()); !errors.Is(err, errTestListen) {
+		t.Fatalf("Serve: %v", err)
+	}
+	if n := countRows(t, s, "SELECT COUNT(*) FROM sessions WHERE legacy = ?", true); n != 1 {
+		t.Fatal("Serve didn't copy the session")
+	}
+	// A session that ended while a command was at it.
+	mustExec(t, s, "DELETE FROM sessions")
+	if err := s.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, s, "SELECT COUNT(*) FROM sessions"); n != 0 {
+		t.Fatal("Migrate brought a session back")
+	}
+}
+
+var errTestListen = errors.New("the test doesn't listen")
+
+// serveTestServer is a server whose Serve returns errTestListen when it has
+// done all it does before it listens.
+func serveTestServer(t *testing.T) (*Server, *testAccount) {
+	s := newTestServer(t)
+	s.echo = echo.New()
+	s.echo.Validator = newTestValidator()
+	s.httpd = &http.Server{Addr: "127.0.0.1:0"}
+	s.listen = func(context.Context, string) (net.Listener, error) { return nil, errTestListen }
+	return s, s.createTestAccount(t, "serve.pds.test")
+}
+
+// If the sessions can't be copied after a rollback, people have to sign in
+// again. Those that ended during the rollback don't live on as they were copied
+// the time before, and if even that can't be made sure of, nothing is served.
+func TestServeWhenSessionsCannotBeCopied(t *testing.T) {
+	for _, tc := range []struct {
+		what, trigger string
+		want          error
+	}{
+		{"copying fails", "BEFORE INSERT ON sessions WHEN NEW.legacy", errTestListen},
+		{"forgetting the old copies fails", "BEFORE DELETE ON sessions WHEN OLD.legacy", nil},
+	} {
+		t.Run(tc.what, func(t *testing.T) {
+			s, acct := serveTestServer(t)
+			old := legacy{s}
+			out, begunNew := old.signIn(t, acct.Did, accessScope, time.Now()), mustCreateSession(t, s, acct.Did)
+			mustMigrate(t, s)
+			old.signOut(t, out) // rolled back
+			mustExec(t, s, "CREATE TRIGGER broken "+tc.trigger+" BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+			if tc.want != nil {
+				old.signIn(t, acct.Did, accessScope, time.Now())
+			}
+
+			err := s.Serve(context.Background())
+			if tc.want == nil {
+				if err == nil || errors.Is(err, errTestListen) || !strings.Contains(err.Error(), "disk full") {
+					t.Fatalf("Serve: %v, want it to stop before it listens", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Serve: %v", err)
+			}
+			expectEnded(t, s, "ExpiredToken", out)
+			expectLive(t, s, "session begun by the new version", begunNew)
+		})
+	}
 }
 
 // Databases have as many rows as people signed in during the last week, more
@@ -480,16 +645,19 @@ func TestSessionQueriesDontLogTokens(t *testing.T) {
 		{"a client that hung up", "getSession", gone, ""},
 		{"a broken table", "getSession", context.Background(), "sessions"},
 		{"a broken table", "refreshSession", context.Background(), "session_refresh_tokens"},
-		{"a broken table", "refreshSession", context.Background(), "refresh_tokens"},
-		{"a broken table", "deleteSession", context.Background(), "refresh_tokens"},
+		{"a table it can't delete from", "refreshSession", context.Background(), "refresh_tokens"},
+		{"a table it can't delete from", "deleteSession", context.Background(), "refresh_tokens"},
 	} {
 		t.Run(strings.TrimSpace(tc.method+" with "+tc.what+" "+tc.broken), func(t *testing.T) {
 			s, _ := setupRefreshTest(t)
 			acct := s.createTestAccount(t, "log.pds.test")
 			sess := legacy{s}.signIn(t, acct.Did, accessScope, time.Now())
 			mustMigrate(t, s)
-			if tc.broken != "" {
+			switch tc.what {
+			case "a broken table":
 				mustExec(t, s, "DROP TABLE "+tc.broken)
+			case "a table it can't delete from": // so that the statement with the token fails
+				mustExec(t, s, "CREATE TRIGGER broken BEFORE DELETE ON "+tc.broken+" BEGIN SELECT RAISE(ABORT, 'disk full'); END")
 			}
 			var logs bytes.Buffer
 			s.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
