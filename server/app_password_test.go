@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -189,8 +190,8 @@ func TestAppPasswordsOutliveTheAccounts(t *testing.T) {
 	})
 }
 
-// An app password stands in for both the password and the code. Sending a code
-// with it doesn't help, or get around anything: it has to be right.
+// An app password needs no code. One that is sent along is refused whatever it
+// is, and leaves alone the account's lockout and the code in its owner's mail.
 func TestAppPasswordSecondFactor(t *testing.T) {
 	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
 		app := addAppPassword(t, s, acct.Did, "app", false)
@@ -199,13 +200,32 @@ func TestAppPasswordSecondFactor(t *testing.T) {
 
 		mustExec(t, s, "UPDATE repos SET two_factor_type = ? WHERE did = ?", models.TwoFactorTypeEmail, acct.Did)
 		logInSession(t, s, acct.Handle, app)
+		code, body = logIn(s, acct.Handle, app, `"authFactorToken":" "`)
+		expectError(t, "a blank code", code, body, 400, "InvalidToken", "Token is invalid")
 		if s.twoFactorCode(t, acct.Did) != nil {
 			t.Error("signing in with an app password sent a code")
 		}
 		code, body = logIn(s, acct.Handle, acct.Password)
 		expectError(t, "the account's password", code, body, 401, "AuthFactorTokenRequired", "A sign in code has been sent to your email address")
-		code, body = logIn(s, acct.Handle, app, `"authFactorToken":"KKKKK-KKKKK"`)
-		expectError(t, "a wrong code", code, body, 400, "InvalidToken", "Token is invalid")
+
+		mailed := *s.twoFactorCode(t, acct.Did)
+		for _, sent := range append(slices.Repeat([]string{"KKKKK-KKKKK"}, maxSecondFactorAttempts+1), " ", "", mailed) {
+			code, body = logIn(s, acct.Handle, app, fmt.Sprintf(`"authFactorToken":%q`, sent))
+			if sent == "" {
+				if code != 200 {
+					t.Errorf("an empty code, which is none: %d %v", code, body)
+				}
+				continue
+			}
+			expectError(t, fmt.Sprintf("code %q with an app password", sent), code, body, 400, "InvalidToken", "Token is invalid")
+		}
+		repo := mustRepoActor(t, s, acct.Did).Repo
+		if repo.TwoFactorFailedAttempts != 0 || repo.TwoFactorLockedUntil != nil {
+			t.Errorf("%d failed attempts, locked until %v", repo.TwoFactorFailedAttempts, repo.TwoFactorLockedUntil)
+		}
+		if code, body := logIn(s, acct.Handle, acct.Password, fmt.Sprintf(`"authFactorToken":%q`, mailed)); code != 200 {
+			t.Errorf("the owner, with the code from their mail: %d %v", code, body)
+		}
 	})
 }
 
@@ -229,25 +249,92 @@ func TestAppPasswordSignInIsLimited(t *testing.T) {
 	t.Fatal("guessing app passwords is not limited")
 }
 
-// Signing in compares one slow hash more for an app password, not one for each
-// the account has.
-func TestAppPasswordTagNarrowsTheSearch(t *testing.T) {
-	s, _ := setupRefreshTest(t)
-	acct := s.createTestAccount(t, "many.pds.test")
-	for i := range 8 {
-		addAppPassword(t, s, acct.Did, fmt.Sprint(i), false)
-	}
-	var rows []models.AppPassword
-	if err := s.db.Client().Where("did = ?", acct.Did).Find(&rows).Error; err != nil {
-		t.Fatal(err)
-	}
-	tags := map[int]bool{}
-	for _, r := range rows {
-		tags[r.Tag] = true
-	}
-	if len(tags) < 7 { // two may share one, once in some 2,000 runs
-		t.Fatalf("8 app passwords have %d tags", len(tags))
-	}
+// A wrong password costs one slow comparison, not one more for each app
+// password: only what has the form of one is looked up, in its own account, and
+// only those with the same tag are compared.
+func TestAppPasswordLookup(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		ctx := context.Background()
+		other := s.createTestAccount(t, "other.pds.test")
+		if a, b := appPasswordTag(acct.Did, "abcd-efgh-ijkl-mnop"), appPasswordTag(acct.Did, "bbcd-efgh-ijkl-mnop"); a == b {
+			t.Errorf("two app passwords have the tag %d", a)
+		}
+		// What each row would match if it were compared.
+		for _, tc := range []struct {
+			what, name, did, secret string
+			tag                     int
+			want                    bool
+		}{
+			{"an app password", "a", acct.Did, "abcd-efgh-ijkl-mnop", appPasswordTag(acct.Did, "abcd-efgh-ijkl-mnop"), true},
+			{"another tag", "b", acct.Did, "bbcd-efgh-ijkl-mnop", appPasswordTag(acct.Did, "bbcd-efgh-ijkl-mnop") ^ 1, false},
+			// A tag has 16 bits, so one that collides is easily found.
+			{"another account's, whose tag is the same", "c", other.Did, "cbcd-efgh-ijkl-mnop", appPasswordTag(acct.Did, "cbcd-efgh-ijkl-mnop"), false},
+			{"upper case", "d", acct.Did, "DBCD-EFGH-IJKL-MNOP", appPasswordTag(acct.Did, "DBCD-EFGH-IJKL-MNOP"), false},
+			{"no dashes", "e", acct.Did, "ebcdxefghxijklxmnop", appPasswordTag(acct.Did, "ebcdxefghxijklxmnop"), false},
+			{"too long", "f", acct.Did, "fbcd-efgh-ijkl-mnopq", appPasswordTag(acct.Did, "fbcd-efgh-ijkl-mnopq"), false},
+			{"digits that base32 hasn't", "g", acct.Did, "0189-efgh-ijkl-mnop", appPasswordTag(acct.Did, "0189-efgh-ijkl-mnop"), false},
+		} {
+			hash, err := bcrypt.GenerateFromPassword([]byte(tc.secret), bcrypt.MinCost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.db.Create(ctx, &models.AppPassword{Did: tc.did, Name: tc.name, PasswordHash: string(hash), Tag: tc.tag, CreatedAt: time.Now().UTC()}, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			want := http.StatusUnauthorized
+			if tc.want {
+				want = http.StatusOK
+			}
+			if code, body := logIn(s, acct.Handle, tc.secret); code != want {
+				t.Errorf("%s: %d %v, want %d", tc.what, code, body, want)
+			}
+		}
+	})
+}
+
+// Hashing the new app password takes a while. If the session ends meanwhile,
+// nothing is stored.
+func TestCreateAppPasswordInAnEndedSession(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		ctx := context.Background()
+		for _, tc := range []struct {
+			what, name string
+			end        func(sess *Session)
+		}{
+			{"signed out", "ExpiredToken", func(sess *Session) { mustEndSession(t, s, sess) }},
+			{"new password", "ExpiredToken", func(*Session) {
+				if err := s.db.ResetPassword(ctx, acct.Did, "hash", nil); err != nil {
+					t.Fatal(err)
+				}
+			}},
+			{"taken down", "AccountTakedown", func(*Session) {
+				if err := s.setRepoTakedown(ctx, acct.Did, true, nil); err != nil {
+					t.Fatal(err)
+				}
+			}},
+			{"account deleted", "ExpiredToken", func(*Session) { mustExec(t, s, "DELETE FROM repos WHERE did = ?", acct.Did) }},
+		} {
+			sess := mustCreateSession(t, s, acct.Did)
+			const route = "/xrpc/com.atproto.server.createAppPassword"
+			c, rec := newRequestContext(http.MethodPost, route, `{"name":"late"}`, map[string]string{"Authorization": "Bearer " + sess.AccessToken})
+			c.SetPath(route)
+			h := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(func(e echo.Context) error {
+				tc.end(sess)
+				return s.handleCreateAppPassword(e)
+			}))
+			if err := h(c); err != nil {
+				t.Fatal(err)
+			}
+			var body map[string]any
+			_ = json.Unmarshal(rec.Body.Bytes(), &body)
+			if rec.Code < 400 || body["error"] != tc.name {
+				t.Errorf("%s: %d %v, want %s", tc.what, rec.Code, body, tc.name)
+			}
+			if n := countRows(t, s, "SELECT COUNT(*) FROM app_passwords"); n != 0 {
+				t.Fatalf("%s: an app password was stored", tc.what)
+			}
+		}
+	})
 }
 
 // A sign-in that races the revocation of its app password may win or lose, but

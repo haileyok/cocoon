@@ -17,7 +17,6 @@ import (
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
-	"gorm.io/gorm/clause"
 )
 
 // App passwords are the reference PDS's: a password for one app, that its
@@ -94,27 +93,31 @@ func (s *Server) handleCreateAppPassword(e echo.Context) error {
 	if err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("hashing app password: %w", err))
 	}
-	row := models.AppPassword{
-		Did:          e.Get("did").(string),
-		Name:         req.Name,
-		PasswordHash: hash,
-		Tag:          appPasswordTag(e.Get("did").(string), secret),
-		Privileged:   req.Privileged,
-		CreatedAt:    time.Now().UTC().Truncate(time.Millisecond),
-	}
-	res := s.db.Create(ctx, &row, []clause.Expression{clause.OnConflict{DoNothing: true}})
+	sess := requestSession(e)
+	createdAt := time.Now().UTC().Truncate(time.Millisecond)
+	// Hashing takes a while. The session may have been ended meanwhile, perhaps
+	// because it was a thief's.
+	res := s.db.Exec(ctx, `INSERT INTO app_passwords (did, name, password_hash, tag, privileged, created_at)
+		SELECT r.did, ?, ?, ?, ?, ? FROM sessions s JOIN repos r ON r.did = s.did AND r.session_version = s.session_version
+		WHERE s.id = ? AND s.did = ? ON CONFLICT DO NOTHING`, nil,
+		req.Name, hash, appPasswordTag(sess.Did, secret), req.Privileged, createdAt, sess.SessionID, sess.Did)
 	if res.Error != nil {
 		return xrpc.InternalError(e, fmt.Errorf("storing app password: %w", res.Error))
 	}
 	if res.RowsAffected == 0 {
+		if _, err := s.sessionAccount(ctx, sess); errors.Is(err, errSessionEnded) {
+			return s.refuseEndedSession(e, sess)
+		} else if err != nil {
+			return xrpc.InternalError(e, fmt.Errorf("looking up session: %w", err))
+		}
 		// The reference PDS answers 500 here.
 		return xrpc.InvalidRequest(e, "there is already an app password with this name")
 	}
 	return e.JSON(http.StatusOK, AppPasswordResponse{
-		Name:       row.Name,
+		Name:       req.Name,
 		Password:   secret,
-		CreatedAt:  httpclient.FormatISO8601(row.CreatedAt),
-		Privileged: row.Privileged,
+		CreatedAt:  httpclient.FormatISO8601(createdAt),
+		Privileged: req.Privileged,
 	})
 }
 

@@ -124,12 +124,14 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 		token = *req.AuthFactorToken
 	}
 	// An app password needs no code. It is for apps that can't ask for one, and
-	// only a session that has been past this check can make one. As in the
-	// reference PDS, a code that is sent all the same has to be right.
+	// only a session that has been past this check can make one. The reference
+	// PDS checks a code that is sent all the same. Here it is refused, right or
+	// wrong: checking it would let an app lock the account's owner out with
+	// wrong ones, or replace the code in their mail.
 	res := secondFactorOK
-	if token != "" && !hasSecondFactor {
+	if token != "" && (app != nil || !hasSecondFactor) {
 		res = secondFactorInvalid
-	} else if token != "" || app == nil {
+	} else if app == nil {
 		res, err = s.checkSecondFactor(ctx, &repo, token)
 	}
 	if errors.Is(err, errYubiCloudUnavailable) {
