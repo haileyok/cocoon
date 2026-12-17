@@ -63,7 +63,9 @@ func ReadBody(e echo.Context, nsid string, opts ...Option) (*Body, error) {
 	if raw, err = m.ParseInput(raw); err != nil {
 		return nil, ErrInvalidRequest(err.Error())
 	}
-	return &Body{raw: raw}, nil
+	b := &Body{raw: raw}
+	e.Set(bodyKey, b)
+	return b, nil
 }
 
 // JSON returns the whole body, as UTF-8 with no byte order mark and no space

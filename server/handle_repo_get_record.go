@@ -35,7 +35,11 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	if cid != "" {
 		query, args = query+" AND cid = ?", append(args, cid)
 	}
-	if !readerIsOperator(e) {
+	operator, err := s.readerIsOperator(e)
+	if err != nil {
+		return xrpc.Write(e, err)
+	}
+	if !operator {
 		query, args = query+" AND "+notTakenDown, append(args, repo.Did, collection+"/"+rkey)
 	}
 	var record models.Record

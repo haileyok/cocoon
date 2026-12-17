@@ -37,8 +37,12 @@ record in the same account also references the blob, anyone can fetch it through
   `com.atproto.space.createRecord`, `putRecord`, `deleteRecord`, `applyWrites`
   and `clearRecords`, and reads its own repo with `getRecord`, `listRecords`,
   `listRepoOps`, `getLatestCommit`, `getRepo`, `getBlob` and `listBlobs`.
-  Reading another member's repo takes a space credential. After each commit
-  the PDS sends `notifyRepoUpdate` to the space authority.
+  Reading another member's repo takes a space credential. The server's admin
+  reads any space repo here with the admin password, also that of a taken-down
+  or deactivated account, through `getRecord`, `listRecords`, `listRepoOps`,
+  `getLatestCommit`, `getRepo`, `listBlobs` and `getBlob`. No other space method
+  accepts that password. After each commit the PDS sends `notifyRepoUpdate` to
+  the space authority.
 - **Space host**: spaces an account governs, anchored on its own DID. The
   lifecycle methods are `com.atproto.space.createSpace`, `getSpace`,
   `updateSpace`, `deleteSpace` and `removeWriter`. A space is governed by one
@@ -144,8 +148,7 @@ the reference.
   keeps accepting repo update notifications. A takedown ends the account's
   sessions. It can still export its spaces: a session created with
   `allowTakendown` may call `listSpaces`, `exportSpaceMeta`, `getRepo`,
-  `listBlobs` and `getBlob` for its own repos. Cocoon does not accept its
-  admin password on the space read methods, which the reference does.
+  `listBlobs` and `getBlob` for its own repos.
 - **One retry worker.** The reference elects a notification retry worker and
   leases spaces migration rows to several publishers. Cocoon runs each once in
   process. The worker also resends syncer notices (deletion and registration
@@ -237,7 +240,7 @@ the reference case it ports.
 | `packages/space` unit tests (set hash, commits, MACs, KEM, tokens, HTTP signatures, STAR, space meta archives) | `space/*_test.go`, plus reference-generated vectors, an exported repo and space meta archive in `space/testdata`, and the DASL-STAR interop fixtures |
 | `oauth-scopes` `space-permission.test.ts` | `oauth/scopes/space_test.go` |
 | `pds/tests/space/records.test.ts` | `server/space_records_test.go`, `server/space_blobs_test.go` |
-| `pds/tests/space/auth.test.ts` | `server/space_auth_test.go` |
+| `pds/tests/space/auth.test.ts` | `server/space_auth_test.go`, `server/space_admin_read_test.go` |
 | `pds/tests/space/policy.test.ts` (policies, members, publishing, managed spaces, deletion) | `server/space_policy_test.go` |
 | `pds/tests/space/policy.test.ts` (notify registration), `notifications.test.ts` | `server/space_notifications_test.go` |
 | `pds/tests/space/sync.test.ts` | `server/space_sync_test.go` |
@@ -255,5 +258,4 @@ simplespace configs.
 
 Cases that don't apply, each noted in its test file: the app-password cases,
 the cases that mock the clock or a background queue, the retry-worker and
-publisher leases, the admin-token case, and the upstream `it.todo` for oplog
-pruning.
+publisher leases, and the upstream `it.todo` for oplog pruning.

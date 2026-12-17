@@ -97,6 +97,37 @@ func TestLimitPoolRefusalChargesNothing(t *testing.T) {
 	}
 }
 
+// Peeking says what countClient would, for the host and its /48, and records
+// nothing.
+func TestLimitPoolPeek(t *testing.T) {
+	var p limitPool
+	rule := limitRule{limits: []rateLimit{{time.Minute, 2}}}
+	now := time.Unix(1_700_000_000, 0)
+	const ip = "2001:db8:1:1::1"
+	for range 10 {
+		if !p.peekClient(rule, "", ip, now).ok {
+			t.Fatal("peeking used up the limit")
+		}
+	}
+	if n := p.len(); n != 0 {
+		t.Fatalf("peeking left %d keys", n)
+	}
+	for i := range siteLimitFactor {
+		for range 2 {
+			p.countClient(rule, "", fmt.Sprintf("2001:db8:1:%x::1", i+1), now)
+		}
+	}
+	for what, ip := range map[string]string{"the host": ip, "the /48": "2001:db8:1:ff::1"} {
+		peeked := p.peekClient(rule, "", ip, now)
+		if counted := p.countClient(rule, "", ip, now); peeked.ok || peeked != counted {
+			t.Errorf("%s is over the limit: peeked %+v, counted %+v", what, peeked, counted)
+		}
+	}
+	if !p.peekClient(rule, "", ip, now.Add(time.Minute)).ok {
+		t.Error("still refused in the next window")
+	}
+}
+
 // Keys idle for longer than the longest window are dropped.
 func TestLimitPoolDropsIdleKeys(t *testing.T) {
 	var p limitPool

@@ -22,8 +22,8 @@ package server
 //     addRevokedSpaceCredentials; neither the clock nor the prune is
 //     injectable, and asserting on direct storage writes would test the
 //     assertion rather than the PDS.
-//   - 'lets an admin read any space repo, including a taken-down one': no admin
-//     credential reaches a space read in Cocoon (the reference's admin_token).
+//
+// 'lets an admin read a taken-down repo' is in space_admin_read_test.go.
 
 import (
 	"context"

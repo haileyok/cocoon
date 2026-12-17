@@ -83,6 +83,8 @@ type Server struct {
 	// loginLimits counts password attempts per client, and per identifier
 	// and client.
 	loginLimits loginLimiter
+	// adminGuesses counts wrong admin passwords per client (admin_login.go).
+	adminGuesses adminGuesses
 	// serviceAuthRefresh bounds forced DID refetches after a failed
 	// service-auth signature.
 	serviceAuthRefresh refreshLimiter
@@ -725,6 +727,7 @@ func (s *Server) addRoutes() {
 	s.echo.JSONSerializer = xrpc.JSONSerializer{}
 	s.limitedAfterAuth = map[string]bool{}
 	s.echo.Use(s.requestBodyLimit)
+	s.echo.Use(s.logAdminUse)
 
 	// static
 	if s.config.Version == "dev" {

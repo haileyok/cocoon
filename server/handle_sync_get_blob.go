@@ -36,7 +36,11 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
-	blob, err := s.getPublicBlob(ctx, repo.Did, c, readerIsOperator(e))
+	operator, err := s.readerIsOperator(e)
+	if err != nil {
+		return xrpc.Write(e, err)
+	}
+	blob, err := s.getPublicBlob(ctx, repo.Did, c, operator)
 	if err != nil {
 		return xrpc.Write(e, err)
 	}

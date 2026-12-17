@@ -397,8 +397,8 @@ func assertAccountWrites(account *models.Repo, deactivatedOK bool) error {
 }
 
 // assertRepoAvailability checks the repo being read exists and is available.
-// The owner may read their own deactivated repo.
-func (s *Server) assertRepoAvailability(e echo.Context, did string, isSelf bool) (*models.RepoActor, error) {
+// The admin may read any repo, and the owner their own deactivated one.
+func (s *Server) assertRepoAvailability(e echo.Context, a *spaceAuth, did string) (*models.RepoActor, error) {
 	repo, err := s.getRepoActorByDid(e.Request().Context(), did)
 	if err != nil {
 		if notFound(err) {
@@ -406,6 +406,10 @@ func (s *Server) assertRepoAvailability(e echo.Context, did string, isSelf bool)
 		}
 		return nil, err
 	}
+	if a.admin {
+		return repo, nil
+	}
+	isSelf := isSpaceSelfRead(a, did)
 	if takenDown, err := s.isTakenDown(did); err != nil {
 		return nil, err
 	} else if takenDown && !(isSelf && exportSelf(e)) {
@@ -438,8 +442,9 @@ func (s *Server) spaceExportAuth(e echo.Context, nsid string) (*spaceReadParams,
 	return s.spaceReadAuth(e, nsid)
 }
 
-// spaceReadAuth authenticates a space read (an account session or a space
-// credential) and checks the caller may read the repo it names.
+// spaceReadAuth authenticates a space read (an account session, a space
+// credential or the admin password) and checks the caller may read the repo it
+// names.
 func (s *Server) spaceReadAuth(e echo.Context, nsid string) (*spaceReadParams, error) {
 	a, err := s.spaceAuthFromRequest(e)
 	if err != nil {
@@ -457,7 +462,7 @@ func (s *Server) spaceReadAuth(e echo.Context, nsid string) (*spaceReadParams, e
 	if err := assertSpaceRead(a, ref, repo); err != nil {
 		return nil, err
 	}
-	if _, err := s.assertRepoAvailability(e, repo, isSpaceSelfRead(a, repo)); err != nil {
+	if _, err := s.assertRepoAvailability(e, a, repo); err != nil {
 		return nil, err
 	}
 	return &spaceReadParams{auth: a, ref: ref, repo: repo, query: q}, nil

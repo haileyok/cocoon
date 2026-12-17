@@ -150,7 +150,7 @@ Some requests have no client IP:
 - requests that reach the socket without `X-Forwarded-For`;
 - requests where, reading from the right, the first entry that isn't a proxy address isn't an IP address at all. Unusable entries further left don't matter: `junk, 203.0.113.7` gives `203.0.113.7`, but `203.0.113.7, junk` gives no client IP.
 
-All such requests share one key in every per-IP rate limit. For them, those limits (password sign-in attempts per account, OAuth requests, password resets, account deletion, key reservations) apply to the whole server rather than to each client, and an OAuth sign-in made that way shows its IP address as unknown.
+All such requests share one key in every per-IP rate limit. For them, those limits (password sign-in attempts per account, wrong admin passwords, OAuth requests, password resets, account deletion, key reservations) apply to the whole server rather than to each client, and an OAuth sign-in made that way shows its IP address as unknown.
 
 Cocoon counts these requests in `cocoon_unix_socket_no_client_ip_total`, by `reason`:
 
@@ -158,6 +158,10 @@ Cocoon counts these requests in `cocoon_unix_socket_no_client_ip_total`, by `rea
 - `header_unusable`: an unusable entry, which points at the proxy setup.
 
 It also logs a warning for each reason at most every ten minutes, with the number of such requests since the last warning.
+
+An address that sends 30 wrong admin passwords within five minutes, or 300 within a day, gets a `429` until that time is over, even for the right password. Requests with the right password are never counted. The addresses are kept in memory, so a restart forgets them. If your proxy doesn't pass on client addresses, anyone can lock you out this way.
+
+Each request that the admin password was accepted for is logged as `admin password used`, with its `method`, the `accounts` it named, the client's `ip` and the response's `status`.
 
 > **Upgrading with `unix:` from v0.16.0 or later**: those versions gave every request on the socket the same, empty client IP, so the per-IP limits applied to the whole server whatever the proxy sent. Cocoon now trusts the proxy's `X-Forwarded-For`, so check the proxy configuration before upgrading. A proxy that passes a client's header through unchanged now lets each request choose its own client IP.
 

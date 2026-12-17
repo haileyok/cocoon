@@ -26,8 +26,8 @@ import (
 func (s *Server) handleAdminMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
 		setAuthHeaders(e)
-		if !s.isAdminBasicAuth(e) {
-			return xrpc.Fail(e, http.StatusUnauthorized, "AuthenticationRequired", "Authentication Required")
+		if err := s.requireAdmin(e); err != nil {
+			return xrpc.Write(e, err)
 		}
 
 		if err := next(e); err != nil {

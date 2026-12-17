@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,35 +17,23 @@ import (
 // carType is the media type of a CAR.
 const carType = "application/vnd.ipld.car"
 
-// isAdminBasicAuth reports whether the request carries the admin's basic
-// auth credentials. The password is compared in constant time, over SHA-256
-// digests so that its length doesn't show either.
-func (s *Server) isAdminBasicAuth(e echo.Context) bool {
-	username, password, ok := e.Request().BasicAuth()
-	if !ok || s.config.AdminPassword == "" {
-		return false
-	}
-	got, want := sha256.Sum256([]byte(password)), sha256.Sum256([]byte(s.config.AdminPassword))
-	passwordOK := subtle.ConstantTimeCompare(got[:], want[:]) == 1
-	return passwordOK && username == "admin"
-}
-
 // repoReaderKey is the echo context key of the request's repoReader.
 const repoReaderKey = "repoReader"
 
-// repoReader is who a read is for, if it says.
-type repoReader struct {
-	admin     bool
-	moderator bool   // the admin, where only taken-down accounts are open to them
-	did       string // the account signed in, if any
+// repoReader is the account that a sync read is signed in as.
+type repoReader struct{ did string }
+
+// isSyncRead tells the reads of com.atproto.sync from those of com.atproto.repo.
+func isSyncRead(e echo.Context) bool {
+	return strings.HasPrefix(e.Request().URL.Path, "/xrpc/com.atproto.sync.")
 }
 
 // handleRepoReadMiddleware is the optional authentication of the reads that
 // anyone may make. It only finds out who asks; repoForRead decides what they
 // may read. As in the reference (authorizationOrAdminTokenOptional), it is for
 // the sync methods, and credentials that are sent have to be good even where
-// none are needed. The repo methods ignore any there. Here the admin's open an
-// account that is taken down, so that its records can be reviewed.
+// none are needed. The repo methods ignore any there. Here repoForRead looks at
+// the admin's.
 func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	session := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(func(e echo.Context) error {
 		// Only an account's own session, not a token it signed for a service.
@@ -58,11 +44,7 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 		return next(e)
 	}))
 	return func(e echo.Context) error {
-		if !strings.HasPrefix(e.Request().URL.Path, "/xrpc/com.atproto.sync.") {
-			if s.isAdminBasicAuth(e) {
-				setAuthHeaders(e)
-				e.Set(repoReaderKey, repoReader{moderator: true})
-			}
+		if !isSyncRead(e) {
 			return next(e)
 		}
 		setAuthHeaders(e)
@@ -74,10 +56,9 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 		case "":
 			return next(e)
 		case schemeBasic:
-			if !s.isAdminBasicAuth(e) {
-				return xrpc.Fail(e, http.StatusUnauthorized, "", "")
+			if err := s.requireAdmin(e); err != nil {
+				return xrpc.Write(e, err)
 			}
-			e.Set(repoReaderKey, repoReader{admin: true})
 			return next(e)
 		case schemeBearer, schemeDPoP:
 			return session(e)
@@ -86,12 +67,20 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 	}
 }
 
-// readerIsOperator reports whether a request is the admin's. The operator may
-// look at a single record or blob that is taken down, in getRecord and getBlob,
-// to review it. The reference shows those to nobody.
-func readerIsOperator(e echo.Context) bool {
-	reader, _ := e.Get(repoReaderKey).(repoReader)
-	return reader.admin || reader.moderator
+// readerIsOperator reports whether a request is the admin's, and keeps the
+// answer to one out of shared caches. The error is the 429 for an address that
+// has guessed at the password too often. The operator may look at a single
+// record or blob that is taken down, in getRecord and getBlob, to review it. The
+// reference shows those to nobody.
+func (s *Server) readerIsOperator(e echo.Context) (bool, error) {
+	switch s.adminLogin(e) {
+	case adminAccepted:
+		setAuthHeaders(e)
+		return true, nil
+	case adminBlocked:
+		return false, errRateLimited()
+	}
+	return false, nil
 }
 
 // servedRepo is what the read handlers need to know about an account.
@@ -160,23 +149,31 @@ func (s *Server) hostedRepo(ctx context.Context, ident string) (*servedRepo, err
 // the one place that decides whether it may: an inactive account is hidden from
 // everyone but the admin and, on sync reads, itself, so that its owner can
 // still export it to move elsewhere (the reference's assertRepoAvailability).
+//
+// Through the repo methods the admin reads only an account that is taken down,
+// so that its records can be reviewed. The reference has no admin there.
 func (s *Server) repoForRead(e echo.Context, ident string) (*servedRepo, error) {
 	repo, err := s.hostedRepo(e.Request().Context(), ident)
 	if err != nil {
 		return nil, err
 	}
-	if reader, ok := e.Get(repoReaderKey).(repoReader); ok {
-		if reader.admin || reader.did == repo.Did || (reader.moderator && repo.TakedownRef != nil) {
+	takenDown := repo.TakedownRef != nil
+	if !takenDown && !repo.Deactivated || e.Get(repoReaderKey) == (repoReader{did: repo.Did}) {
+		return repo, nil
+	}
+	if takenDown || isSyncRead(e) {
+		operator, err := s.readerIsOperator(e)
+		if err != nil {
+			return nil, err
+		}
+		if operator {
 			return repo, nil
 		}
 	}
-	switch {
-	case repo.TakedownRef != nil:
+	if takenDown {
 		return nil, xrpc.NewError(http.StatusBadRequest, "RepoTakendown", "Repo has been takendown: "+ident)
-	case repo.Deactivated:
-		return nil, xrpc.NewError(http.StatusBadRequest, "RepoDeactivated", "Repo has been deactivated: "+ident)
 	}
-	return repo, nil
+	return nil, xrpc.NewError(http.StatusBadRequest, "RepoDeactivated", "Repo has been deactivated: "+ident)
 }
 
 // isRepoUnavailable reports whether err is repoForRead's refusal, rather than
