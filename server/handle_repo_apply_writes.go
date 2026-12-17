@@ -3,10 +3,12 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
 )
 
@@ -87,7 +89,7 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	if err := e.Validate(req); err != nil {
+	if err := e.Validate(req); err != nil || req.Writes == nil {
 		logger.Error("error validating", "error", err)
 		return helpers.InputError(e, nil)
 	}
@@ -121,13 +123,17 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		ops = append(ops, op)
 	}
 
-	// Refuse a malformed batch (empty, too large, unknown action, bad
-	// $type) before the scope check, so even a client with no repo scope
-	// gets a 400 and never a commit.
+	// Refuse a malformed batch (unknown action, bad key) before the scope
+	// check, so even a client with no repo scope gets a 400.
 	if err := checkWriteKeys(ops); err != nil {
 		return recordWriteError(e, logger, err)
 	}
 
+	// An empty batch still makes a commit, but no write asks for a scope. The
+	// reference lets any client do that; here it takes some repo permission.
+	if len(ops) == 0 && !s.hasAnyRepoScope(e) {
+		return helpers.InsufficientScopeError(e, "repo:*")
+	}
 	for _, op := range ops {
 		action := actionForOpType(op.Type)
 		allowed := s.hasRepoScope(e, op.Collection, action)
@@ -139,19 +145,33 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		}
 	}
 
-	results, err := s.repoman.applyWrites(ctx, repo.Repo, ops, swapCommit, s.repoWriteAuthorization(e))
+	results, commit, err := s.repoman.applyWritesMode(ctx, repo.Repo, ops, swapCommit, s.repoWriteAuthorization(e), false)
 	if err != nil {
 		return recordWriteError(e, logger, err)
 	}
-
-	commit := *results[0].Commit
 
 	for i := range results {
 		results[i].Commit = nil
 	}
 
 	return e.JSON(200, ComAtprotoRepoApplyWritesOutput{
-		Commit:  commit,
+		Commit:  *commit,
 		Results: results,
+	})
+}
+
+// hasAnyRepoScope reports whether the caller may make some write to some
+// collection.
+func (s *Server) hasAnyRepoScope(e echo.Context) bool {
+	if s.hasRepoScope(e, "*", "create") {
+		return true
+	}
+	if e.Get("credentialKind") != credentialOAuth {
+		return false
+	}
+	granted, _ := e.Get("scopes").([]string)
+	return slices.ContainsFunc(granted, func(tok string) bool {
+		sc, err := scopes.Parse(tok)
+		return err == nil && sc.Resource == scopes.ResourceRepo
 	})
 }

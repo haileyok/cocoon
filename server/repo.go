@@ -269,9 +269,6 @@ func writeErrorMessage(err error) *string {
 // It also sets a missing record $type to the collection and refuses one
 // naming another collection, as prepareRecord does for a client's record.
 func checkWriteKeys(writes []Op) error {
-	if len(writes) == 0 {
-		return invalidWriteError("No writes")
-	}
 	if len(writes) > maxWrites {
 		return errTooManyWrites
 	}
@@ -354,7 +351,8 @@ func blobLink(k cidutil.Key) (lextypes.LexCIDLink, bool) {
 }
 
 func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
-	return rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, false)
+	results, _, err := rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, false)
+	return results, err
 }
 
 // applyWritesSkipNoop is applyWrites for putRecord and deleteRecord: when
@@ -365,35 +363,38 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 // write that went through succeeds. applyWrites itself, like the
 // reference's, always commits.
 func (rm *RepoMan) applyWritesSkipNoop(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
-	return rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, true)
+	results, _, err := rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, true)
+	return results, err
 }
 
-func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error, skipNoop bool) ([]ApplyWriteResult, error) {
+// applyWritesMode returns the result of each write and the commit, nil if
+// skipNoop found that there was nothing to commit.
+func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error, skipNoop bool) ([]ApplyWriteResult, *RepoCommit, error) {
 	unlock := rm.s.lockRepoWrite(urepo.Did)
 	defer unlock()
 	// A taken-down account cannot write, and writes within this process are
 	// serialized by the write lock.
 	current, err := rm.s.getRepoActorByDid(ctx, urepo.Did)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if current.Repo.TakenDown() {
-		return nil, errAccountTakenDown{}
+		return nil, nil, errAccountTakenDown{}
 	}
 	urepo = current.Repo
 	rootcid, err := cbor.ParseCIDBytes(urepo.Root)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var swapErr error
 	if swapCommit != nil && !swapCommit.matches(swapKey(rootcid)) {
 		swapErr = swapError("Commit was at " + rootcid.String())
 		if !skipNoop {
-			return nil, swapErr
+			return nil, nil, swapErr
 		}
 	}
 	if err := checkWriteKeys(writes); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// The swap above is against the stored head. Stage any repair in memory:
@@ -401,11 +402,11 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	var repair *repoRepair
 	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *openedRepo) (cbor.CID, error) { return rootcid, nil }); err != nil {
 		if !needsRepair(err) {
-			return nil, err
+			return nil, nil, err
 		}
 		repair, err = rm.s.prepareRepoRepair(ctx, urepo, repairOpts{})
 		if err != nil {
-			return nil, fmt.Errorf("repairing repository: %w", err)
+			return nil, nil, fmt.Errorf("repairing repository: %w", err)
 		}
 		rootcid = repair.head
 		urepo.Rev = repair.rev
@@ -423,7 +424,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	// does. Legacy database revisions can be malformed or stale.
 	previous, err := readRepoCommit(dbs, rootcid)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	prevDataLink := lexLink(previous.Data)
 	var since gt.Option[string]
@@ -431,7 +432,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		since = gt.Some(previous.Rev)
 	}
 
-	var results []ApplyWriteResult
+	results := make([]ApplyWriteResult, 0, len(writes))
 	var ops []*repocore.Op
 	var entries []models.Record
 	var newroot cbor.CID
@@ -628,19 +629,19 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		err = rm.withRepo(ctx, urepo.Did, rootcid, apply)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if noop {
 		for i := range results {
 			results[i].Type = to.StringPtr(*results[i].Type + "Result")
 		}
-		return results, nil
+		return results, nil, nil
 	}
 
 	// create a buffer for dumping our new cbor into
 	buf, err := repocore.CommitCAR(bs, newroot, newData, ops, removedCids)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// create the repo ops for the firehose from the tracked operations
@@ -731,7 +732,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		err = rm.s.evtpersister.persistWith(ctx, write, event)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if repair != nil {
 		rm.s.logRepair(repair)
@@ -745,15 +746,13 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		}
 	}
 
+	commit := &RepoCommit{Cid: newroot.String(), Rev: rev}
 	for i := range results {
 		results[i].Type = to.StringPtr(*results[i].Type + "Result")
-		results[i].Commit = &RepoCommit{
-			Cid: newroot.String(),
-			Rev: rev,
-		}
+		results[i].Commit = commit
 	}
 
-	return results, nil
+	return results, commit, nil
 }
 
 // Each record contributes at most one reference to a given blob.
