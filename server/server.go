@@ -38,7 +38,6 @@ import (
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/client"
-	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/oauth/scopes"
@@ -644,8 +643,7 @@ func New(args *Args) (*Server, error) {
 				Logger: args.Logger.With("component", "oauth-client-manager"),
 			},
 			DpopManagerArgs: dpop.ManagerArgs{
-				NonceSecret:           nonceSecret,
-				NonceRotationInterval: constants.NonceMaxRotationInterval / 3,
+				NonceSecret: nonceSecret,
 				OnNonceSecretCreated: func(newNonce []byte) {
 					if err := os.WriteFile("nonce.secret", newNonce, 0644); err != nil {
 						logger.Error("error writing new nonce secret", "error", err)

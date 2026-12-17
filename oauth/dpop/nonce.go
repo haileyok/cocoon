@@ -31,11 +31,7 @@ type NonceArgs struct {
 }
 
 func NewNonce(args NonceArgs) *Nonce {
-	if args.RotationInterval == 0 {
-		args.RotationInterval = constants.NonceMaxRotationInterval / 3
-	}
-
-	if args.RotationInterval > constants.NonceMaxRotationInterval {
+	if args.RotationInterval == 0 || args.RotationInterval > constants.NonceMaxRotationInterval {
 		args.RotationInterval = constants.NonceMaxRotationInterval
 	}
 
