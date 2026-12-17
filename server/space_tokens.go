@@ -95,7 +95,7 @@ func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 func (s *Server) verifySpaceToken(ctx context.Context, typ space.TokenType, jwt string) (*space.Token, error) {
 	opts := space.VerifyTokenOpts{GetSigningKey: s.resolveSpaceKey(ctx)}
 	if !space.TokenSpecs[typ].SingleUse {
-		opts.Good = s.signatures
+		opts.Good = s.credentialSigs
 	}
 	tok, err := space.VerifySpaceToken(typ, jwt, opts)
 	if err != nil {

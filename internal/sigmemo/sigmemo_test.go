@@ -55,6 +55,29 @@ func TestSet(t *testing.T) {
 	}
 }
 
+// However many signatures come, the table keeps its size and the latest stay.
+func TestSetFlood(t *testing.T) {
+	const bytes = 1 << 16
+	s := New(bytes)
+	key := func(i int) Key { return KeyOf(fmt.Sprint(i)) }
+	const n = 10 * bytes / 32
+	for i := range n {
+		s.Add(key(i))
+	}
+	if got := len(s.rows) * rowBytes; got > bytes {
+		t.Errorf("%d bytes, want at most %d", got, bytes)
+	}
+	held := 0
+	for i := range n {
+		if s.Has(key(i)) {
+			held++
+		}
+	}
+	if held != bytes/32 || !s.Has(key(n-1)) {
+		t.Errorf("%d are held, want %d with the last one", held, bytes/32)
+	}
+}
+
 func TestSetManyAtOnce(t *testing.T) {
 	s := New(1 << 20)
 	var wg sync.WaitGroup

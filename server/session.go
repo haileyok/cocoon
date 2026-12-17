@@ -275,7 +275,7 @@ func (s *Server) signSessionToken(claims jwt.MapClaims) (string, error) {
 func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 	parser := jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}, SkipClaimsValidation: true}
 	signature, claims := s.sessionSignature(tokenstr), jwt.MapClaims{}
-	good := s.signatures.Has(signature)
+	good := s.sessionSigs.Has(signature)
 	var err error
 	if good {
 		_, _, err = parser.ParseUnverified(tokenstr, claims)
@@ -290,7 +290,7 @@ func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 	}
 	c, err := sessionClaimsFrom(claims)
 	if err == nil && !good && !c.isRefresh() { // a refresh token is used once
-		s.signatures.Add(signature)
+		s.sessionSigs.Add(signature)
 	}
 	return c, err
 }

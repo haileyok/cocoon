@@ -75,9 +75,14 @@ type S3Config struct {
 	CDNUrl           string
 }
 
-// signatureMemory is what the signatures remembered may take. 8 MB are 260,000:
-// half of 500,000 accounts may use their access token within its two hours.
-const signatureMemory = 8 << 20
+// What the signatures remembered may take. 8 MB are 260,000 access tokens: half
+// of 500,000 accounts may use theirs within its two hours. Space credentials
+// have a table of their own, since anyone can make good ones, for a space of
+// their own, and push out others.
+const (
+	sessionSignatureMemory    = 8 << 20
+	credentialSignatureMemory = 4 << 20
+)
 
 type Server struct {
 	// jtiSweptAt is when useSpaceTokenOnce last deleted expired jtis (unix s).
@@ -118,7 +123,8 @@ type Server struct {
 	privateKey       *ecdsa.PrivateKey
 	publicJwk        jwk.Key
 	publicKid        string
-	signatures       *sigmemo.Set // of access tokens and space credentials
+	sessionSigs      *sigmemo.Set // of access tokens
+	credentialSigs   *sigmemo.Set // of space credentials
 	repoman          *RepoMan
 	oauthProvider    *provider.Provider
 	evtman           *firehose.EventManager
@@ -622,16 +628,17 @@ func New(args *Args) (*Server, error) {
 	}
 
 	s := &Server{
-		http:       h,
-		httpd:      httpd,
-		echo:       e,
-		logger:     args.Logger,
-		db:         dbw,
-		plcClient:  plcClient,
-		privateKey: &pkey,
-		publicJwk:  publicJwk,
-		publicKid:  publicKid,
-		signatures: sigmemo.New(signatureMemory),
+		http:           h,
+		httpd:          httpd,
+		echo:           e,
+		logger:         args.Logger,
+		db:             dbw,
+		plcClient:      plcClient,
+		privateKey:     &pkey,
+		publicJwk:      publicJwk,
+		publicKid:      publicKid,
+		sessionSigs:    sigmemo.New(sessionSignatureMemory),
+		credentialSigs: sigmemo.New(credentialSignatureMemory),
 		config: &config{
 			Version:           args.Version,
 			Did:               args.Did,

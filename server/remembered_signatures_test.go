@@ -2,12 +2,14 @@ package server
 
 import (
 	"encoding/base64"
+	"fmt"
+	"maps"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
-	"github.com/haileyok/cocoon/internal/sigmemo"
 	"github.com/haileyok/cocoon/space"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -16,24 +18,14 @@ import (
 // signature. It returns the answer.
 func answersWithout(t *testing.T, s *Server, call func() xres) xres {
 	t.Helper()
-	with, memory := call(), s.signatures
-	s.signatures = nil
+	with, sessions, credentials := call(), s.sessionSigs, s.credentialSigs
+	s.sessionSigs, s.credentialSigs = nil, nil
 	without := call()
-	s.signatures = memory
+	s.sessionSigs, s.credentialSigs = sessions, credentials
 	if with.status != without.status || string(with.raw) != string(without.raw) {
 		t.Errorf("%d %s, want %d %s as with no signature remembered", with.status, with.raw, without.status, without.raw)
 	}
 	return with
-}
-
-// remembered counts the signatures that s remembers.
-func remembered(s *Server, keys ...sigmemo.Key) (n int) {
-	for _, k := range keys {
-		if s.signatures.Has(k) {
-			n++
-		}
-	}
-	return n
 }
 
 // What ends a session token's use ends it at once, also when its signature is
@@ -41,6 +33,7 @@ func remembered(s *Server, keys ...sigmemo.Key) (n int) {
 func TestRememberedSessionToken(t *testing.T) {
 	pds := newSpaceNet(t).newPDS()
 	s := pds.s
+	var n atomic.Int32
 	for name, end := range map[string]func(t *testing.T, a *actor){
 		"signed out": func(t *testing.T, a *actor) {
 			if err := s.db.Exec(t.Context(), "DELETE FROM sessions WHERE did = ?", nil, a.did).Error; err != nil {
@@ -65,6 +58,11 @@ func TestRememberedSessionToken(t *testing.T) {
 				}
 			}
 		},
+		"the server has another DID, so the token another audience": func(t *testing.T, a *actor) {
+			did := s.config.Did
+			t.Cleanup(func() { s.config.Did = did })
+			s.config.Did = "did:web:another.test"
+		},
 		"the server has another key": func(t *testing.T, a *actor) {
 			key, kid := s.privateKey, s.publicKid
 			t.Cleanup(func() { s.privateKey, s.publicKid = key, kid })
@@ -77,10 +75,10 @@ func TestRememberedSessionToken(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			a := pds.createActor("a" + strings.ReplaceAll(name[len(name)-5:], " ", ""))
+			a := pds.createActor(fmt.Sprint("user", n.Add(1)))
 			call := func() xres { return a.get("com.atproto.server.getSession", nil) }
 			mustOK(t, call())
-			if remembered(s, s.sessionSignature(a.access)) != 1 {
+			if !s.sessionSigs.Has(s.sessionSignature(a.access)) {
 				t.Fatal("the signature is not remembered")
 			}
 			mustOK(t, answersWithout(t, s, call))
@@ -110,11 +108,32 @@ func TestRememberedSessionToken(t *testing.T) {
 			t.Fatal(err)
 		}
 		mustOK(t, get(token)())
-		if remembered(s, s.sessionSignature(token)) != 1 {
+		if !s.sessionSigs.Has(s.sessionSignature(token)) {
 			t.Fatal("the signature is not remembered")
 		}
 		time.Sleep(time.Until(exp))
 		expectErr(t, answersWithout(t, s, get(token)), 400, "ExpiredToken")
+	})
+
+	// This server's signature doesn't make a token a session of it.
+	t.Run("signed for something else", func(t *testing.T) {
+		good := jwt.MapClaims{"scope": claims.Scope, "aud": s.config.Did, "sub": a.did, "iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(), "jti": claims.TokenID, "sid": claims.SessionID}
+		for name, value := range map[string]any{"aud": "did:web:another.test", "cnf": map[string]any{"jkt": "x"}, "lxm": "x.y.z", "scope": refreshScope} {
+			other := maps.Clone(good)
+			other[name] = value
+			token, err := s.signSessionToken(other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if got := answersWithout(t, s, get(token)); got.status == 200 {
+					t.Errorf("%s: %s", name, got.raw)
+				}
+			}
+			if s.sessionSigs.Has(s.sessionSignature(token)) {
+				t.Errorf("%s: remembered", name)
+			}
+		}
 	})
 
 	t.Run("changed", func(t *testing.T) {
@@ -146,7 +165,7 @@ func TestRememberedSessionToken(t *testing.T) {
 					t.Errorf("%s: %s", name, got.raw)
 				}
 			}
-			if remembered(s, s.sessionSignature(token)) != 0 {
+			if s.sessionSigs.Has(s.sessionSignature(token)) {
 				t.Errorf("%s: remembered", name)
 			}
 		}
@@ -195,7 +214,7 @@ func TestRememberedSpaceCredential(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if remembered(r.pds2.s, tok.Signature(r.alice.key.PublicKey().DIDKey())) != 1 {
+			if !r.pds2.s.credentialSigs.Has(tok.Signature(r.alice.key.PublicKey().DIDKey())) {
 				t.Fatal("the signature is not remembered")
 			}
 			mustOK(t, answersWithout(t, r.pds2.s, call))
