@@ -6,8 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/internal/yubicloud"
 	"github.com/haileyok/cocoon/internal/yubicloud/yubicloudtest"
+	"github.com/haileyok/cocoon/metrics"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 const otp = "cccccccccccbdvgtiblfkbgturecfllberrvkinnctnn"
@@ -164,5 +167,21 @@ func TestVerifyTimeout(t *testing.T) {
 	time.Sleep(time.Millisecond)
 	if ok, err := c.Verify(ctx, otp); ok || err == nil {
 		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+}
+
+func TestVerifyIsCountedInOutboundMetrics(t *testing.T) {
+	fake := yubicloudtest.New(t)
+	c := client(t, fake)
+	host := outbound.HostLabel(fake.URL)
+	count := func() float64 {
+		return testutil.ToFloat64(metrics.OutboundRequests.WithLabelValues(outbound.ServiceYubiCloud, host, "GET", "2xx"))
+	}
+	before := count()
+	if _, err := c.Verify(context.Background(), otp); err != nil {
+		t.Fatal(err)
+	}
+	if d := count() - before; d != 1 {
+		t.Fatalf("yubicloud requests moved by %v, want 1", d)
 	}
 }

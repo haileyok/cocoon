@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/internal/yubiotp"
 )
 
@@ -53,6 +54,7 @@ func New(clientID, apiKey string, opts ...Option) (*Client, error) {
 	for _, o := range opts {
 		o(c)
 	}
+	c.http.Transport = outbound.NewTransport(c.http.Transport, outbound.ServiceYubiCloud, outbound.TrustHosts(c.url))
 	return c, nil
 }
 

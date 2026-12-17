@@ -14,6 +14,7 @@ import (
 
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
@@ -64,7 +65,7 @@ func writeSpaceResult(e echo.Context, body any, err error) error {
 			}
 			return e.JSON(xe.Status, map[string]string{"error": xe.Name, "message": xe.Message})
 		}
-		slog.Error("space request failed", "path", e.Request().URL.Path, "err", err)
+		slog.Error("space request failed", "path", e.Request().URL.Path, "error", err)
 		return helpers.ServerError(e, nil)
 	}
 	if body == nil {
@@ -334,7 +335,7 @@ func trimDIDFragment(s string) string {
 func (s *Server) spaceClient() *http.Client {
 	s.spaceHTTPOnce.Do(func() {
 		if s.spaceHTTP == nil {
-			s.spaceHTTP = helpers.NewSafeFetchClient()
+			s.spaceHTTP = outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceSpace)
 		}
 	})
 	return s.spaceHTTP

@@ -53,9 +53,9 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 		resolvedDid, err := s.passport.ResolveHandle(e.Request().Context(), repo.Handle)
 		if err != nil {
 			if errors.Is(err, identity.ErrHandleNotFound) {
-				logger.Debug("handle does not resolve", "handle", repo.Handle, "error", err)
+				logger.Debug("handle does not resolve", "did", repo.Repo.Did, "handle", repo.Handle, "error", err)
 			} else {
-				logger.Error("error resolving handle", "handle", repo.Handle, "error", err)
+				logger.Error("error resolving handle", "did", repo.Repo.Did, "handle", repo.Handle, "error", err)
 			}
 			handleIsCorrect = false
 		} else if resolvedDid != repo.Repo.Did {

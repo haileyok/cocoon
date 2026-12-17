@@ -17,6 +17,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/lexicon"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/outbound"
 )
 
 // PermissionSetResolver resolves an `include:<nsid>` scope to its permission-set
@@ -108,7 +109,13 @@ func newLexiconHTTPClient(plcURL string, opts ...gttp.Option) *http.Client {
 		transport.plc = gttp.New(gttp.WithNoRedirects(), gttp.WithNoProxy(), gttp.WithNoRetries(),
 			gttp.WithTimeout(10*time.Second), gttp.WithMaxResponseBodyBytes(helpers.SafeFetchClientMaxBodyBytes))
 	}
-	client.Transport = transport
+	// Only the configured PLC directory is a trusted host label: other
+	// lexicon and DID hosts come from DNS records and DID documents.
+	trusted := plcURL
+	if trusted == "" {
+		trusted = identity.DefaultPLCURL
+	}
+	client.Transport = outbound.NewTransport(transport, outbound.ServiceLexicon, outbound.TrustHosts(trusted))
 	return client
 }
 
