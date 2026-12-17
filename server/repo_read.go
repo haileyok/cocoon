@@ -25,9 +25,15 @@ func (s *Server) isAdminBasicAuth(e echo.Context) bool {
 	return passwordOK && username == "admin"
 }
 
+// repoNotServedKey is the echo context key that the read middleware sets for a
+// getRecord whose repo is not here, or is hidden because it is inactive. The
+// handler asks the AppView then, as the reference's does.
+const repoNotServedKey = "repoNotServed"
+
 func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
 		ctx := e.Request().Context()
+		getRecord := e.Path() == "/xrpc/com.atproto.repo.getRecord"
 		syncRead := strings.HasPrefix(e.Request().URL.Path, "/xrpc/com.atproto.sync.")
 		did := e.QueryParam("did")
 		if !syncRead {
@@ -52,6 +58,7 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 		}
 		repo, err := s.getRepoActorByDid(ctx, did)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			e.Set(repoNotServedKey, true)
 			return next(e)
 		}
 		if err != nil {
@@ -76,6 +83,10 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 				return allow(e)
 			}
 			deny = func() error { return helpers.InputError(e, to.StringPtr("RepoTakendown")) }
+		}
+		if getRecord {
+			e.Set(repoNotServedKey, true)
+			return next(e)
 		}
 		if !syncRead || e.Request().Header.Get("Authorization") == "" {
 			return deny()

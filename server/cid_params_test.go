@@ -128,10 +128,10 @@ func TestGetRecordCIDParam(t *testing.T) {
 	if code, err := get("bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err != nil || code != 400 {
 		t.Fatalf("other cid: %d %v", code, err)
 	}
-	// What indigo's syntax.ParseCID refused is still an error.
+	// What indigo's syntax.ParseCID refused is the client's mistake.
 	for _, bad := range []string{"short", "Qmbcdefghijklmnopqrstuvwxyz", "has-a-dash-in-it"} {
-		if _, err := get(bad); err == nil {
-			t.Fatalf("%q accepted", bad)
+		if code, err := get(bad); err != nil || code != 400 {
+			t.Fatalf("%q: %d %v, want a 400", bad, code, err)
 		}
 	}
 }

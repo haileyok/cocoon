@@ -136,6 +136,7 @@ func TestInactiveRepoReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.config.AdminPassword = "test-admin-password"
+	s.config.FallbackProxy = ""
 	for _, inactive := range []bool{false, true} {
 		if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", account.Did).Update("deactivated", inactive).Error; err != nil {
 			t.Fatal(err)
@@ -218,7 +219,11 @@ func TestInactiveRepoReads(t *testing.T) {
 						if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 							t.Fatal(err)
 						}
-						if body["error"] != "RepoDeactivated" {
+						want := "RepoDeactivated"
+						if strings.HasPrefix(endpoint, "repo.getRecord?") {
+							want = "InvalidRequest" // there is no AppView to ask for it
+						}
+						if body["error"] != want {
 							t.Fatalf("wrong error: %s", w.Body.String())
 						}
 					}

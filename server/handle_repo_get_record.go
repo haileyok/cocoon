@@ -2,6 +2,8 @@ package server
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
 
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
@@ -26,22 +28,28 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	rkey := e.QueryParam("rkey")
 	cidstr := e.QueryParam("cid")
 
-	// repo may be a handle. One no account here holds finds no record.
+	if cidstr != "" {
+		if err := lexsyntax.ValidCID(cidstr); err != nil {
+			return writeInvalidRequest(e, fmt.Sprintf("Invalid com.atproto.repo.getRecord params: Invalid CID string (got %q)", cidstr))
+		}
+	}
+
+	// repo may be a handle.
 	did, err := s.repoParamDid(e, repo)
-	if errors.Is(err, errInvalidRepoIdent) {
+	if repo == "" || errors.Is(err, errInvalidRepoIdent) {
 		return helpers.InputError(e, nil)
 	}
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return helpers.ServerError(e, nil)
+	}
+	if err != nil || e.Get(repoNotServedKey) != nil {
+		return s.getRecordElsewhere(e)
 	}
 
 	params := []any{did, collection, rkey}
 	cidquery := ""
 
 	if cidstr != "" {
-		if err := lexsyntax.ValidCID(cidstr); err != nil {
-			return err
-		}
 		params = append(params, cidstr)
 		cidquery = " AND cid = ?"
 	}
@@ -54,11 +62,8 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	// A zero-row Scan leaves record zero-valued without an error, so an empty
 	// Did means the record is not stored on this PDS.
 	if record.Did == "" {
-		uri := "at://" + repo + "/" + collection + "/" + rkey
-		return e.JSON(400, map[string]string{
-			"error":   "RecordNotFound",
-			"message": "Could not locate record: " + uri,
-		})
+		return writeXRPCError(e, http.StatusBadRequest, "RecordNotFound",
+			"Could not locate record: at://"+did+"/"+collection+"/"+rkey)
 	}
 
 	val, err := lexdata.DecodeStoredRecord(record.Value)
@@ -72,4 +77,19 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 		Cid:   record.Cid,
 		Value: val,
 	})
+}
+
+// getRecordElsewhere asks an AppView for a record of a repo that isn't served
+// here: our own, or the one the client names. It goes without a service token,
+// as the request needs no session.
+func (s *Server) getRecordElsewhere(e echo.Context) error {
+	const method = "com.atproto.repo.getRecord"
+	if s.config.FallbackProxy == "" {
+		return writeInvalidRequest(e, "Could not locate record")
+	}
+	target, err := s.proxyTargetFor(e.Request(), method)
+	if err != nil {
+		return s.writeProxyError(e, err)
+	}
+	return s.forward(e, target, target.did, method)
 }
