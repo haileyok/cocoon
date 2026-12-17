@@ -32,9 +32,9 @@ type raceCommit struct {
 
 // raceAck is an acknowledged write.
 type raceAck struct {
-	head, rev string
-	floor     string // the newest rev acknowledged before it was sent
-	writes    []resolvedWrite
+	DID, Head, Rev string
+	Floor          string            // the newest rev acknowledged before it was sent
+	Wrote          map[string]string // path to CID, "" if deleted
 }
 
 // raceRead is what one read saw.
@@ -72,6 +72,7 @@ type racer struct {
 	accts []*raceAccount
 	fail  atomic.Pointer[string]
 	stop  chan struct{}
+	onAck func(raceAck)
 	seed  uint64
 	n     int
 }
@@ -158,11 +159,20 @@ func (r *racer) writer(rnd *mrand.Rand, a *raceAccount, n int) {
 				ws[i].rkey = uri[strings.LastIndex(uri, "/")+1:]
 			}
 		}
-		ack := raceAck{head: commit["cid"].(string), rev: commit["rev"].(string), floor: floor, writes: ws}
+		ack := raceAck{DID: a.did, Head: commit["cid"].(string), Rev: commit["rev"].(string), Floor: floor, Wrote: map[string]string{}}
+		for _, w := range ws {
+			ack.Wrote[w.path()] = ""
+			if w.rec != nil {
+				ack.Wrote[w.path()] = w.rec.cid.String()
+			}
+		}
 		a.mu.Lock()
 		a.acks = append(a.acks, ack)
-		a.floor = max(a.floor, ack.rev)
+		a.floor = max(a.floor, ack.Rev)
 		a.mu.Unlock()
+		if r.onAck != nil {
+			r.onAck(ack)
+		}
 	}
 }
 
@@ -544,25 +554,25 @@ func (r *racer) history(gone string) map[string][]raceCommit {
 
 // settle makes the model what the stream says the repos are now, so that
 // checkAll compares the database with that.
-func (r *racer) settle(gone string) {
-	r.world.accts = slices.DeleteFunc(r.world.accts, func(a *mAccount) bool { return a.did == gone })
-	for _, a := range r.world.accts {
-		rep := r.live.Repos[a.did]
+func (w *world) settle(gone string) {
+	w.accts = slices.DeleteFunc(w.accts, func(a *mAccount) bool { return a.did == gone })
+	for _, a := range w.accts {
+		rep := w.live.Repos[a.did]
 		a.root, a.rev = rep.Head, rep.Rev
 		if rep.Records == nil {
-			car, err := repomodel.ParseCAR(r.get("com.atproto.sync.getRepo", "did", a.did).body)
-			r.must(err, "getRepo")
-			r.must(r.live.Resync(a.did, car), "resync")
+			car, err := repomodel.ParseCAR(w.get("com.atproto.sync.getRepo", "did", a.did).body)
+			w.must(err, "getRepo")
+			w.must(w.live.Resync(a.did, car), "resync")
 		}
 		a.recs, a.blobs = map[string]*mRecord{}, map[repomodel.CID]*mBlob{}
 		for path, c := range rep.Records {
 			v, err := repomodel.DecodeCBOR(rep.Blocks[c])
-			r.must(err, "decode record")
+			w.must(err, "decode record")
 			a.recs[path] = newMRecord(v.(map[string]any))
 		}
 		stored := map[repomodel.CID]models.Blob{}
 		var rows []models.Blob
-		r.must(r.mdb.gdb.Find(&rows, "did = ?", a.did).Error, "load blobs")
+		w.must(w.mdb.gdb.Find(&rows, "did = ?", a.did).Error, "load blobs")
 		for _, b := range rows {
 			stored[repomodel.CID(b.Cid)] = b
 		}
@@ -576,48 +586,48 @@ func (r *racer) settle(gone string) {
 	}
 }
 
+// explainAcks checks acknowledged writes of one account against its history:
+// each is one commit on the stream, after all acknowledged before it was
+// sent, and wrote what was asked and nothing else.
+func explainAcks(w *world, acks []raceAck, history []raceCommit) {
+	heads := map[string]int{}
+	for i, c := range history {
+		heads[c.head.String()] = i
+	}
+	claimed := map[string]bool{}
+	for _, ack := range acks {
+		i, ok := heads[ack.Head]
+		if !ok {
+			w.failf("commit %s was acknowledged, but is not on the stream", ack.Head)
+		}
+		if claimed[ack.Head] {
+			w.failf("commit %s was acknowledged to two requests", ack.Head)
+		}
+		claimed[ack.Head] = true
+		c := history[i]
+		if c.rev != ack.Rev || ack.Rev <= ack.Floor {
+			w.failf("acknowledged rev %s, on the stream %s, after %s", ack.Rev, c.rev, ack.Floor)
+		}
+		for path, cid := range ack.Wrote {
+			if got := c.recs[path]; got != "" && got.String() != cid || got == "" && cid != "" {
+				w.failf("rev %s was acknowledged as writing %s = %s, it has %s", c.rev, path, cid, got)
+			}
+		}
+		for _, op := range c.ops {
+			if _, ok := ack.Wrote[op.Path]; !ok {
+				w.failf("rev %s also changed %s", c.rev, op.Path)
+			}
+		}
+	}
+}
+
 // explain checks every answer about a against its history.
 func (r *racer) explain(a *raceAccount, history []raceCommit) {
 	at := map[repomodel.CID]int{}
 	for i, c := range history {
 		at[c.head] = i
 	}
-	heads := map[string]int{}
-	for c, i := range at {
-		heads[c.String()] = i
-	}
-	claimed := map[string]bool{}
-	for _, ack := range a.acks {
-		i, ok := heads[ack.head]
-		if !ok {
-			r.failf("commit %s was acknowledged, but is not on the stream", ack.head)
-		}
-		if claimed[ack.head] {
-			r.failf("commit %s was acknowledged to two requests", ack.head)
-		}
-		claimed[ack.head] = true
-		c := history[i]
-		if c.rev != ack.rev || ack.rev <= ack.floor {
-			r.failf("acknowledged rev %s, on the stream %s, after %s", ack.rev, c.rev, ack.floor)
-		}
-		want := map[string]repomodel.CID{}
-		for _, w := range ack.writes {
-			want[w.path()] = ""
-			if w.rec != nil {
-				want[w.path()] = w.rec.cid
-			}
-		}
-		for path, cid := range want {
-			if c.recs[path] != cid {
-				r.failf("rev %s was acknowledged as writing %s = %s, it has %s", c.rev, path, cid, c.recs[path])
-			}
-		}
-		for _, op := range c.ops {
-			if _, ok := want[op.Path]; !ok {
-				r.failf("rev %s also changed %s", c.rev, op.Path)
-			}
-		}
-	}
+	explainAcks(r.world, a.acks, history)
 	if len(a.acks) == 0 || len(a.reads) == 0 {
 		r.failf("%d writes and %d reads of %s: nothing was tested", len(a.acks), len(a.reads), a.did)
 	}

@@ -290,7 +290,7 @@ func modelGormConfig() *gorm.Config {
 // modelDB is one test database and its fault injector.
 type modelDB struct {
 	backend string
-	path    string // SQLite file
+	path    string // SQLite file, or Postgres schema
 	gdb     *gorm.DB
 	pool    *sql.DB
 	faults  *dbFaults
@@ -384,6 +384,23 @@ func newModelPostgres(t testing.TB) (*modelDB, error) {
 	if _, err := admin.Exec("CREATE SCHEMA " + schema); err != nil {
 		return nil, err
 	}
+	m, err := openModelPostgres(schema)
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(func() {
+		m.close()
+		if _, err := admin.Exec("DROP SCHEMA " + schema + " CASCADE"); err != nil {
+			t.Errorf("drop schema: %v", err)
+		}
+		_ = admin.Close()
+	})
+	return m, migrateModelDB(m.gdb)
+}
+
+// openModelPostgres connects to an existing schema through the fault
+// injector.
+func openModelPostgres(schema string) (*modelDB, error) {
 	dsn, err := pgURL(schema)
 	if err != nil {
 		return nil, err
@@ -392,21 +409,13 @@ func newModelPostgres(t testing.TB) (*modelDB, error) {
 	if err != nil {
 		return nil, err
 	}
+	config.RuntimeParams["application_name"] = fmt.Sprintf("%s_%d", schema, os.Getpid())
 	inner := stdlib.GetConnector(*config)
-	m := &modelDB{backend: "postgres", faults: &dbFaults{}}
+	m := &modelDB{backend: "postgres", path: schema, faults: &dbFaults{}}
 	m.pool = sql.OpenDB(&faultConnector{open: inner.Connect, drv: inner.Driver(), faults: m.faults})
 	m.pool.SetMaxOpenConns(32)
-	t.Cleanup(func() {
-		m.close()
-		if _, err := admin.Exec("DROP SCHEMA " + schema + " CASCADE"); err != nil {
-			t.Errorf("drop schema: %v", err)
-		}
-		_ = admin.Close()
-	})
-	if m.gdb, err = gorm.Open(postgres.New(postgres.Config{Conn: m.pool}), modelGormConfig()); err != nil {
-		return nil, err
-	}
-	return m, migrateModelDB(m.gdb)
+	m.gdb, err = gorm.Open(postgres.New(postgres.Config{Conn: m.pool}), modelGormConfig())
+	return m, err
 }
 
 // empty removes every row, so worlds can share one Postgres schema.
