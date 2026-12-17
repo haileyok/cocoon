@@ -42,7 +42,6 @@ var as oauthServer
 const (
 	oauthRedirect = "http://127.0.0.1/"
 	oauthScope    = "atproto transition:generic transition:chat.bsky"
-	oauthVerifier = "perf-verifier-perf-verifier-perf-verifier-perf-verifier"
 )
 
 // A client on the user's own machine needs no document that the server would
@@ -98,6 +97,7 @@ func (s *oauthSession) do(ctx context.Context, lg *loadgen, method, uri, token s
 			req.Header.Set("Authorization", "DPoP "+token)
 		}
 		req.Header.Set("DPoP", s.proof(method, uri, token))
+		req.Header.Set("X-Forwarded-For", pclient.AnyIP())
 		if lg.cfg.gzip {
 			req.Header.Set("Accept-Encoding", "gzip")
 		}
@@ -118,10 +118,14 @@ func (s *oauthSession) do(ctx context.Context, lg *loadgen, method, uri, token s
 	}
 }
 
-func parForm() url.Values {
-	sum := sha256.Sum256([]byte(oauthVerifier))
+// parForm begins an authorization. Servers accept a code challenge only once.
+func parForm() (form url.Values, verifier string) {
+	var secret [32]byte
+	_, _ = crand.Read(secret[:])
+	verifier = b64(secret[:])
+	sum := sha256.Sum256([]byte(verifier))
 	return url.Values{"client_id": {oauthClientID}, "redirect_uri": {oauthRedirect}, "response_type": {"code"}, "scope": {oauthScope},
-		"state": {"st"}, "code_challenge": {b64(sum[:])}, "code_challenge_method": {"S256"}}
+		"state": {"st"}, "code_challenge": {b64(sum[:])}, "code_challenge_method": {"S256"}}, verifier
 }
 
 // openOauth signs accounts in to an app.
@@ -167,7 +171,8 @@ func (lg *loadgen) signIn(ctx context.Context, a *pclient.Account) (*oauthSessio
 	var par struct {
 		RequestURI string `json:"request_uri"`
 	}
-	if err := s.do(ctx, lg, http.MethodPost, "/oauth/par", "", parForm(), &par); err != nil {
+	form, verifier := parForm()
+	if err := s.do(ctx, lg, http.MethodPost, "/oauth/par", "", form, &par); err != nil {
 		return nil, fmt.Errorf("PAR: %w", err)
 	}
 	b := browser{base: lg.c.Base, origin: as.issuer, jar: map[string]string{}}
@@ -175,7 +180,7 @@ func (lg *loadgen) signIn(ctx context.Context, a *pclient.Account) (*oauthSessio
 	if err != nil {
 		return nil, fmt.Errorf("signing in: %w", err)
 	}
-	if err := s.token(ctx, lg, url.Values{"grant_type": {"authorization_code"}, "redirect_uri": {oauthRedirect}, "code": {code}, "code_verifier": {oauthVerifier}}); err != nil {
+	if err := s.token(ctx, lg, url.Values{"grant_type": {"authorization_code"}, "redirect_uri": {oauthRedirect}, "code": {code}, "code_verifier": {verifier}}); err != nil {
 		return nil, fmt.Errorf("exchanging the code: %w", err)
 	}
 	return s, nil
@@ -212,6 +217,7 @@ func (b *browser) do(ctx context.Context, method, uri, contentType, body string,
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
 	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-For", pclient.AnyIP())
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
@@ -330,7 +336,8 @@ func (b *browser) approveOnCocoon(ctx context.Context, a *pclient.Account, query
 func (lg *loadgen) parOp(ctx context.Context, r *rand.Rand) {
 	s := as.sessions[r.IntN(len(as.sessions))]
 	lg.timed(ctx, "oauth.par", func() (int64, error) {
-		return 0, s.do(ctx, lg, http.MethodPost, "/oauth/par", "", parForm(), nil)
+		form, _ := parForm()
+		return 0, s.do(ctx, lg, http.MethodPost, "/oauth/par", "", form, nil)
 	})
 }
 

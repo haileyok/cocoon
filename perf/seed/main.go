@@ -232,8 +232,9 @@ func parallel(n, conc int, fn func(i int) error) {
 
 func createAccount(ctx context.Context, c *pclient.Client, a *pclient.Account) error {
 	var out struct {
-		AccessJwt string `json:"accessJwt"`
-		Did       string `json:"did"`
+		AccessJwt  string `json:"accessJwt"`
+		RefreshJwt string `json:"refreshJwt"`
+		Did        string `json:"did"`
 	}
 	_, err := c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createAccount", Body: map[string]string{
 		"handle": a.Handle, "email": strings.ReplaceAll(a.Handle, ".", "-") + "@perf.test", "password": password,
@@ -241,7 +242,7 @@ func createAccount(ctx context.Context, c *pclient.Client, a *pclient.Account) e
 	if err != nil {
 		return fmt.Errorf("createAccount %s: %w", a.Handle, err)
 	}
-	a.DID, a.Token, a.Password = out.Did, out.AccessJwt, password
+	a.DID, a.Token, a.Refresh, a.Password = out.Did, out.AccessJwt, out.RefreshJwt, password
 	return nil
 }
 

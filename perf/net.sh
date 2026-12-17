@@ -57,7 +57,7 @@ start() {
 env=()
 while read -r v; do
 	case $v in
-	PERF_DIR | RUN_DIR | PORT | PLC_PORT | METRICS_PORT | CPUS | LOAD_CPUS | COCOON_* | REF_* | ENV_* | LOADGEN_FLAGS | DUR | WARMUP | GOMAXPROCS | GOGC | LOG_LEVEL | NODE_DIR)
+	PERF_DIR | RUN_DIR | PORT | STUB_PORT | S3 | S3_DELAY | PLC_PORT | METRICS_PORT | CPUS | LOAD_CPUS | COCOON_* | REF_* | ENV_* | LOADGEN_FLAGS | DUR | WARMUP | GOMAXPROCS | GOGC | LOG_LEVEL | NODE_DIR)
 		env+=(-e "$v") ;;
 	esac
 done < <(compgen -e)

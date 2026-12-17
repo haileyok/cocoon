@@ -34,6 +34,9 @@ var pt struct {
 	probeRate float64
 	sessions  int
 	stalled   int
+	active    int
+	idleConns int
+	within    time.Duration
 }
 
 func init() {
@@ -43,8 +46,11 @@ func init() {
 	flag.IntVar(&pt.behind, "behind", 1, "pt:timeline.merge: posts of every account that the AppView hasn't seen yet")
 	flag.IntVar(&pt.blobBytes, "blob-bytes", 500_000, "pt:upload, pt:getblob: size of a blob")
 	flag.IntVar(&pt.blobs, "blobs", 64, "pt:getblob: how many different blobs")
-	flag.Float64Var(&pt.probeRate, "probe-rate", 0, "pt: also send this many getRecord and, at a tenth of the rate, createRecord a second, to see what other clients notice")
+	flag.Float64Var(&pt.probeRate, "probe-rate", 0, "pt: also send this many getSession and, at a tenth of the rate, createRecord a second, to see what other clients notice")
 	flag.IntVar(&pt.sessions, "sessions", 64, "pt:oauth: OAuth sessions to open (at least -concurrency for pt:oauth.refresh)")
+	flag.IntVar(&pt.active, "active", 0, "pt: how many accounts, picked at random, the load comes from (0 = all normal ones)")
+	flag.IntVar(&pt.idleConns, "idle-conns", 0, "pt: client connections that stay open beside the load, each after one request")
+	flag.DurationVar(&pt.within, "within", time.Minute, "pt:comeback: the time in which all clients come back")
 	flag.IntVar(&pt.stalled, "stalled", 0, "pt:fanout: more consumers, that never read")
 }
 
@@ -76,6 +82,8 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 		return workers(lg.oauthGet("com.atproto.server.getSession", ""))
 	case "pt:oauth.timeline":
 		return workers(lg.oauthGet("app.bsky.feed.getTimeline", fmt.Sprintf("limit=%d", pt.limit)))
+	case "pt:comeback":
+		return func(ctx context.Context) { lg.withProbe(ctx, func() { lg.runComeback(ctx) }) }
 	case "pt:upload":
 		return workers(lg.uploadOp)
 	case "pt:post-image":
@@ -90,13 +98,16 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 
 // passthroughSetup prepares a pt: workload. The accounts have sessions by now.
 func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
+	if err := lg.openIdle(ctx); err != nil {
+		return err
+	}
 	switch name {
-	case "pt:timeline", "pt:app", "pt:unread":
+	case "pt:timeline", "pt:app", "pt:unread", "pt:comeback":
 		return lg.plainStub(ctx)
 	case "pt:timeline.merge":
 		return lg.fallBehind(ctx)
 	case "pt:refresh":
-		return lg.openSessions(ctx)
+		lg.openSessions()
 	case "pt:oauth.timeline":
 		if err := lg.plainStub(ctx); err != nil {
 			return err
@@ -263,14 +274,11 @@ func (lg *loadgen) loginOp(ctx context.Context, r *rand.Rand) {
 
 var refreshTokens chan string
 
-func (lg *loadgen) openSessions(ctx context.Context) error {
+func (lg *loadgen) openSessions() {
 	refreshTokens = make(chan string, len(lg.normal))
-	return forEach(ctx, lg.normal, 16, func(a *pclient.Account) error {
-		var out struct{ RefreshJwt string }
-		_, err := lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": a.Password}}, &out)
-		refreshTokens <- out.RefreshJwt
-		return err
-	})
+	for _, a := range lg.normal {
+		refreshTokens <- a.Refresh
+	}
 }
 
 // refreshOp exchanges a refresh token. Nobody else uses it meanwhile, because

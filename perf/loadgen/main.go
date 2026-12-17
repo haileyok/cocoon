@@ -156,8 +156,9 @@ type loadgen struct {
 	spaceState *spaceState
 
 	// firehose
-	fh  *firehoseStats
-	fan *fanout
+	fh   *firehoseStats
+	fan  *fanout
+	back *comeback
 }
 
 type knownRecord struct {
@@ -183,10 +184,15 @@ func (lg *loadgen) setup(ctx context.Context) error {
 	needLogin := w != "sync-reads"
 	if needLogin {
 		t := time.Now()
-		if err := forEach(ctx, lg.seed.Accounts, 16, func(a *pclient.Account) error { return lg.c.Login(ctx, a) }); err != nil {
+		signIn := lg.seed.Accounts
+		if strings.HasPrefix(w, "pt:") {
+			lg.normal = someAccounts(lg.normal)
+			signIn = lg.normal
+		}
+		if err := forEach(ctx, signIn, 16, func(a *pclient.Account) error { return lg.c.Login(ctx, a) }); err != nil {
 			return err
 		}
-		log.Printf("logged in %d accounts in %s", len(lg.seed.Accounts), time.Since(t).Round(time.Millisecond))
+		log.Printf("logged in %d accounts in %s", len(signIn), time.Since(t).Round(time.Millisecond))
 	}
 	if w == "sync-reads" || mix {
 		if err := lg.setupReads(ctx); err != nil {
@@ -471,6 +477,12 @@ func (lg *loadgen) extra(sum *summary) {
 	}
 	if lg.fan != nil {
 		lg.fan.report(sum, lg.cfg)
+	}
+	if lg.back != nil {
+		lg.back.report(sum)
+	}
+	if n := len(idle.conns); n > 0 {
+		sum.Extra["idleConns.open"] = int64(n) - idle.closed.Load()
 	}
 }
 
