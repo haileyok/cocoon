@@ -19,6 +19,24 @@ import (
 	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
 
+// wholeServiceAuthExp drops the fraction from getServiceAuth's exp. The lexicon
+// says it is an integer and the reference refuses a fraction, but cocoon has
+// accepted one since 5f0d713, for clients that send it.
+func wholeServiceAuthExp(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		q := e.Request().URL.Query()
+		if whole, fraction, ok := strings.Cut(q.Get("exp"), "."); ok && strings.Trim(fraction, "0123456789") == "" {
+			q.Set("exp", whole)
+			r := *e.Request()
+			u := *r.URL
+			u.RawQuery = q.Encode()
+			r.URL = &u
+			e.SetRequest(&r)
+		}
+		return next(e)
+	}
+}
+
 type ServerGetServiceAuthRequest struct {
 	Aud string `query:"aud" validate:"required"`
 	// exp should be a float, as some clients will send a non-integer expiration

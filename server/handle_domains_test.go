@@ -252,7 +252,7 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
 			},
 			wantCode: http.StatusInternalServerError,
-			wantSub:  "Internal server error",
+			wantSub:  "InternalServerError",
 		},
 		{
 			name:   "transient HTTP 421 misdirected request returns 500",
@@ -261,7 +261,7 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusMisdirectedRequest, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
 			},
 			wantCode: http.StatusInternalServerError,
-			wantSub:  "Internal server error",
+			wantSub:  "InternalServerError",
 		},
 		{
 			name:   "transient HTTP 425 too early returns 500",
@@ -270,7 +270,7 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusTooEarly, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
 			},
 			wantCode: http.StatusInternalServerError,
-			wantSub:  "Internal server error",
+			wantSub:  "InternalServerError",
 		},
 		{
 			name:   "transient HTTP 503 returns 500",
@@ -279,7 +279,7 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("boom")), Header: make(http.Header)}, nil
 			},
 			wantCode: http.StatusInternalServerError,
-			wantSub:  "Internal server error",
+			wantSub:  "InternalServerError",
 		},
 		{
 			name:   "transient HTTP transport timeout returns 500",
@@ -288,7 +288,7 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 				return nil, http.ErrHandlerTimeout
 			},
 			wantCode: http.StatusInternalServerError,
-			wantSub:  "Internal server error",
+			wantSub:  "InternalServerError",
 		},
 		{
 			name:   "well-known succeeds despite broken DNS",
@@ -435,7 +435,8 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
 			},
 			wantCode:     http.StatusInternalServerError,
-			wantErr:      "Internal server error",
+			wantErr:      "InternalServerError",
+			wantMsg:      "Internal Server Error",
 			wantLogLevel: "level=ERROR",
 		},
 		{
@@ -444,7 +445,8 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
 			},
 			wantCode:     http.StatusInternalServerError,
-			wantErr:      "Internal server error",
+			wantErr:      "InternalServerError",
+			wantMsg:      "Internal Server Error",
 			wantLogLevel: "level=ERROR",
 		},
 		{
@@ -454,7 +456,8 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 				return nil, r.Context().Err()
 			},
 			wantCode:     http.StatusInternalServerError,
-			wantErr:      "Internal server error",
+			wantErr:      "InternalServerError",
+			wantMsg:      "Internal Server Error",
 			wantLogLevel: "level=ERROR",
 		},
 	}
@@ -509,10 +512,7 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 				t.Fatalf("unmarshal response %q: %v", rec.Body.String(), err)
 			}
-			wantBody := map[string]string{"error": tc.wantErr}
-			if tc.wantMsg != "" {
-				wantBody["message"] = tc.wantMsg
-			}
+			wantBody := map[string]string{"error": tc.wantErr, "message": tc.wantMsg}
 			if !reflect.DeepEqual(body, wantBody) {
 				t.Fatalf("respond body = %v, want %v", body, wantBody)
 			}
@@ -547,7 +547,7 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Fatalf("unmarshal response %q: %v", rec.Body.String(), err)
 		}
-		wantBody := map[string]string{"error": "Internal server error"}
+		wantBody := map[string]string{"error": "InternalServerError", "message": "Internal Server Error"}
 		if !reflect.DeepEqual(body, wantBody) {
 			t.Fatalf("updateHandle body = %v, want %v", body, wantBody)
 		}

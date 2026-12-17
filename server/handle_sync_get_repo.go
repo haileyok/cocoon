@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"net/http"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/carutil"
@@ -23,11 +24,15 @@ func (s *Server) handleSyncGetRepo(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
+	head := e.Request().Method == http.MethodHead
 	buf := new(bytes.Buffer)
-	ok, err := s.writeRepoCAR(ctx, buf, did)
-	if err != nil {
-		logger.Error("error reading repo", "error", err)
-		return helpers.ServerError(e, nil)
+	ok := false
+	if !head {
+		var err error
+		if ok, err = s.writeRepoCAR(ctx, buf, did); err != nil {
+			logger.Error("error reading repo", "error", err)
+			return helpers.ServerError(e, nil)
+		}
 	}
 	if ok {
 		return e.Stream(200, "application/vnd.ipld.car", bytes.NewReader(buf.Bytes()))
@@ -44,6 +49,10 @@ func (s *Server) handleSyncGetRepo(e echo.Context) error {
 	}
 	if _, err := repoRootCID(urepo.Root); err != nil {
 		return err
+	}
+	if head {
+		// There is a repo. Its size isn't known without reading it all.
+		return e.Blob(200, "application/vnd.ipld.car", nil)
 	}
 	// A head now, but the read found none, or no blocks with it: the first
 	// commit landed after the read, or the blocks are missing.
