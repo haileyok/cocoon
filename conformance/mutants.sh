@@ -37,6 +37,9 @@ handle_server_resolve_handle.go | s/"Unable to resolve handle"/"Unable to resolv
 handle_sync_list_blobs.go | s/ORDER BY blob_cid LIMIT/ORDER BY blob_cid DESC LIMIT/ | body\.cids\[\d+\]$ | a list is in the wrong order
 handle_repo_describe_repo.go | s/HandleIsCorrect: [^\n]+,/HandleIsCorrect: true,/ | body\.handleIsCorrect$ | a check always says yes
 handle_repo_delete_record.go | s/repo\.Repo\.Did != req\.Repo/false/; s/s\.checkWriteRepo\(ctx, req\.Repo, repo\)/error(nil)/ | deleteRecord.* status$|another account.* status$ | any account may delete in any other
+method_limits.go | s/("com\.atproto\.identity\.updateHandle":\s*\{\{5 \* time\.Minute, )10\}/${1}11}/ | updateHandle.* headers\.ratelimit-limit$ | an accepted limit has another number
+handle_server_describe_server.go | s/PhoneVerificationRequired: false/PhoneVerificationRequired: true/ | body\.phoneVerificationRequired$ | an accepted field has another value
+middleware.go | s/(\n\t\trepo = maybeRepo\n\t\tdid = repo\.Repo\.Did\n\t\}\n)/$1\tif strings.HasSuffix(e.Path(), "checkAccountStatus") && !repo.Repo.Active() {\n\t\treturn helpers.InvalidTokenError(e)\n\t}\n/ | checkAccountStatus/deactivated status$ | a deactivated account is refused as a taken-down one is
 END
 )
 
@@ -53,11 +56,15 @@ done <<<"$mutants"
 (cd "$work" && CGO_ENABLED=1 taskset -c "$CPUS" go build -ldflags "-X main.Version=conformance" -o "$work/mutant" ./cmd/cocoon)
 
 log="$home/state/$CONF_NAME-mutants.log"
-CONF_NAME="$CONF_NAME-mutants" CONF_PORT=$((${CONF_PORT:-27100} + 20)) COCOON_BIN="$work/mutant" ./run.sh -compare "$base" >"$log" 2>&1 || [ $? -eq 1 ] || {
+status=0
+CONF_NAME="$CONF_NAME-mutants" CONF_PORT=$((${CONF_PORT:-27100} + 20)) COCOON_BIN="$work/mutant" ./run.sh -compare "$base" >"$log" 2>&1 || status=$?
+# 2 is also what an unused allow.yaml entry gives, and a fault in what an entry
+# accepts leaves it unused.
+if [ "$status" -gt 2 ] || ! grep -q '^details: ' "$log" || grep -q 'HARNESS ERRORS' "$log"; then
 	tail -30 "$log"
 	echo "mutants.sh: the run itself failed" >&2
 	exit 2
-}
+fi
 CONF_NAME="$CONF_NAME-mutants" ./pair.sh stop >/dev/null
 rm -rf "${work:?}"
 
