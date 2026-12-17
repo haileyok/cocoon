@@ -603,6 +603,26 @@ func TestAppPasswordLimits(t *testing.T) {
 		t.Errorf("getSession: %d %v", code, body)
 	}
 
+	// The birth date is for the account's own session, to see and to change.
+	const birthDate = `{"$type":"app.bsky.actor.defs#personalDetailsPref","birthDate":"2000-01-01T00:00:00.000Z"}`
+	const tags = `{"$type":"app.bsky.actor.defs#interestsPref","tags":["birds"]}`
+	if code, body := callJSON(s, "app.bsky.actor.putPreferences", main.AccessToken, `{"preferences":[`+birthDate+`]}`); code != 200 {
+		t.Fatalf("putPreferences: %d %v", code, body)
+	}
+	if code, body := callJSON(s, "app.bsky.actor.putPreferences", app, `{"preferences":[`+birthDate+`]}`); code != 400 {
+		t.Errorf("putPreferences with a birth date: %d %v", code, body)
+	}
+	if code, body := callJSON(s, "app.bsky.actor.putPreferences", app, `{"preferences":[`+tags+`]}`); code != 200 {
+		t.Errorf("putPreferences without one: %d %v", code, body)
+	}
+	for what, token := range map[string]string{"app": app, "privileged": privileged, "account": main.AccessToken} {
+		code, body := get("app.bsky.actor.getPreferences", token, nil)
+		got := fmt.Sprint(body)
+		if code != 200 || !strings.Contains(got, "birds") || strings.Contains(got, "2000-01-01") != (what == "account") {
+			t.Errorf("getPreferences with the %s session: %d %s", what, code, got)
+		}
+	}
+
 	code, body := callJSON(s, "com.atproto.server.createAppPassword", privileged, `{"name":"x"}`)
 	expectError(t, "createAppPassword", code, body, 400, "InvalidToken", "Bad token scope")
 	code, body = get("com.atproto.space.listSpaces", privileged, nil)
