@@ -3,12 +3,14 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
 	atcrypto "github.com/jcalabro/atmos/crypto"
@@ -49,6 +51,39 @@ func init() {
 	})
 }
 
+// optionalServiceToken returns the bearer token of a request that may carry a
+// service token, or "" if it has no Authorization header. Any other kind of
+// header is refused even where none is needed, as in the reference.
+func optionalServiceToken(h http.Header) (string, error) {
+	authorization := h.Get("Authorization")
+	if authorization == "" {
+		return "", nil
+	}
+	scheme, token, ok := strings.Cut(authorization, " ")
+	if !ok || strings.Contains(token, " ") {
+		return "", xrpc.ErrInvalidToken("Malformed authorization header")
+	}
+	switch strings.ToUpper(scheme) {
+	case "BEARER":
+		if token == "" {
+			return "", serviceAuthError("MissingJwt", "missing jwt")
+		}
+		return token, nil
+	case "BASIC", "DPOP", "ATPROTO-SPACE-CREDENTIAL":
+		return "", serviceAuthError("", "Invalid authorization header")
+	}
+	return "", xrpc.ErrInvalidToken("Unsupported authorization type: " + scheme)
+}
+
+// serviceAuthError is the refusal of a service token, with the names and texts
+// of the reference's verifyJwt (packages/xrpc-server/src/auth.ts). Migration
+// tools show them to say what went wrong.
+func serviceAuthError(name, message string) *xrpc.Error {
+	return xrpc.NewError(http.StatusUnauthorized, name, message)
+}
+
+var errBadJwt = serviceAuthError("BadJwt", "poorly formatted jwt")
+
 // validateServiceAuth verifies an inbound service-auth JWT against the
 // issuer's #atproto signing key. As in the reference PDS, the header alg must
 // be the one for that key's curve (ES256 for P-256, ES256K for secp256k1), so
@@ -64,7 +99,7 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 
 	parsedToken, parts, err := new(jwt.Parser).ParseUnverified(token, jwt.MapClaims{})
 	if err != nil {
-		return "", fmt.Errorf("invalid token: %s", err)
+		return "", errBadJwt.Wrap(err)
 	}
 	if err := validateServiceAuthTyp(parsedToken.Header); err != nil {
 		return "", err
@@ -72,7 +107,7 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 	// The signature check pins alg to the issuer key's curve; refusing every
 	// other alg here keeps "none", HS256 and the like from causing a fetch.
 	if alg, _ := parsedToken.Header["alg"].(string); alg != "ES256" && alg != "ES256K" {
-		return "", fmt.Errorf("invalid jwt alg %q", parsedToken.Header["alg"])
+		return "", serviceAuthError("BadJwtSignature", "could not verify jwt signature").Wrap(fmt.Errorf("jwt alg %q", parsedToken.Header["alg"]))
 	}
 	claims := parsedToken.Claims.(jwt.MapClaims)
 	// Like the reference, iat and nbf are not checked: with no leeway they
@@ -82,7 +117,7 @@ func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid 
 	}
 	iss := claims["iss"].(string)
 	if err := s.verifyServiceAuthSignature(ctx, iss, parsedToken, parts); err != nil {
-		return "", fmt.Errorf("invalid token: %s", err)
+		return "", err
 	}
 	return iss, nil
 }
@@ -94,7 +129,7 @@ func validateServiceAuthTyp(header map[string]any) error {
 	typ, _ := header["typ"].(string)
 	switch {
 	case typ == "at+jwt", typ == "refresh+jwt", typ == "dpop+jwt", space.IsTokenTyp(typ):
-		return fmt.Errorf("invalid jwt type %q", typ)
+		return serviceAuthError("BadJwtType", fmt.Sprintf("Invalid jwt type %q", typ))
 	}
 	return nil
 }
@@ -107,7 +142,7 @@ func validateServiceAuthTyp(header map[string]any) error {
 func (s *Server) verifyServiceAuthSignature(ctx context.Context, iss string, token *jwt.Token, parts []string) error {
 	sig, err := jwt.DecodeSegment(parts[2])
 	if err != nil {
-		return err
+		return serviceAuthError("BadJwtSignature", "could not verify jwt signature").Wrap(err)
 	}
 	input := []byte(parts[0] + "." + parts[1])
 	alg, _ := token.Header["alg"].(string)
@@ -115,18 +150,27 @@ func (s *Server) verifyServiceAuthSignature(ctx context.Context, iss string, tok
 	if err != nil {
 		return err
 	}
+	badSignature := func(err error) error {
+		return serviceAuthError("BadJwtSignature", "jwt signature does not match jwt issuer").Wrap(err)
+	}
 	err = verifyServiceAuthWithKey(pub, alg, input, sig)
-	if err == nil || !s.serviceAuthRefresh.take(iss, time.Now()) {
-		return err
+	if err == nil {
+		return nil
+	}
+	if !s.serviceAuthRefresh.take(iss, time.Now()) {
+		return badSignature(err)
 	}
 	fresh, ferr := s.serviceAuthKey(ctx, iss, true)
 	if ferr != nil {
 		return ferr
 	}
 	if fresh.Equal(pub) {
-		return err
+		return badSignature(err)
 	}
-	return verifyServiceAuthWithKey(fresh, alg, input, sig)
+	if err := verifyServiceAuthWithKey(fresh, alg, input, sig); err != nil {
+		return badSignature(err)
+	}
+	return nil
 }
 
 // serviceAuthKey resolves did's #atproto key, bypassing the identity cache
@@ -137,11 +181,11 @@ func (s *Server) serviceAuthKey(ctx context.Context, did string, fresh bool) (at
 	}
 	didDoc, err := s.passport.FetchDoc(ctx, did)
 	if err != nil {
-		return nil, fmt.Errorf("unable to resolve did %s: %s", did, err)
+		return nil, serviceAuthError("", "could not resolve iss did").Wrap(err)
 	}
 	pub, err := identity.AtprotoSigningKey(did, didDoc.VerificationMethods)
 	if err != nil {
-		return nil, fmt.Errorf("signing key not found for did %s: %s", did, err)
+		return nil, serviceAuthError("", "missing or bad key in did doc").Wrap(err)
 	}
 	return pub, nil
 }
@@ -233,27 +277,29 @@ func (l *refreshLimiter) take(did string, now time.Time) bool {
 // expected lexicon method (lxm). Without the aud check a token a user minted
 // for another service could be replayed here.
 func validateServiceAuthClaims(claims jwt.MapClaims, expectedAud, expectedLxm string) error {
-	iss, ok := claims["iss"].(string)
-	if !ok {
-		return fmt.Errorf("poorly formatted jwt: missing iss")
-	}
-	if err := validServiceAuthIssuer(iss); err != nil {
-		return err
-	}
+	iss, issOK := claims["iss"].(string)
+	aud, audOK := claims["aud"].(string)
 	// As in the reference PDS, exp is required and compared with now directly.
 	// MapClaims.Valid is not enough: it treats an exp of 0 as no exp at all.
 	exp, ok := claims["exp"].(float64)
-	if !ok || exp <= 0 {
-		return fmt.Errorf("poorly formatted jwt: missing exp")
+	if !ok || !issOK || !audOK {
+		return errBadJwt
 	}
 	if float64(time.Now().UnixMilli())/1000 > exp {
-		return fmt.Errorf("jwt expired")
+		return serviceAuthError("JwtExpired", "jwt expired")
 	}
 	if lxm, _ := claims["lxm"].(string); lxm != expectedLxm {
-		return fmt.Errorf("bad jwt lexicon method (\"lxm\"). must match: %s", expectedLxm)
+		problem := "bad"
+		if claims["lxm"] == nil {
+			problem = "missing"
+		}
+		return serviceAuthError("BadJwtLexiconMethod", fmt.Sprintf("%s jwt lexicon method (\"lxm\"). must match: %s", problem, expectedLxm))
 	}
-	if aud, _ := claims["aud"].(string); aud != expectedAud {
-		return fmt.Errorf("bad jwt audience (\"aud\"). must match: %s", expectedAud)
+	if err := validServiceAuthIssuer(iss); err != nil {
+		return serviceAuthError("BadJwtIss", err.Error())
+	}
+	if aud != expectedAud {
+		return serviceAuthError("BadJwtAudience", "jwt audience does not match service did")
 	}
 	return nil
 }

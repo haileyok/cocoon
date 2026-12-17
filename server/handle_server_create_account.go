@@ -2,15 +2,17 @@ package server
 
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/identity"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/emailaddr"
 	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
@@ -20,216 +22,286 @@ import (
 	"gorm.io/gorm"
 )
 
+const createAccountNSID = "com.atproto.server.createAccount"
+
 type ComAtprotoServerCreateAccountRequest struct {
-	Email      string  `json:"email" validate:"required,email"`
-	Handle     string  `json:"handle" validate:"required,atproto-handle"`
-	Did        *string `json:"did" validate:"omitempty,atproto-did"`
-	Password   string  `json:"password" validate:"required"`
-	InviteCode string  `json:"inviteCode" validate:"omitempty"`
+	Email      string          `json:"email"`
+	Handle     string          `json:"handle"`
+	Did        string          `json:"did"`
+	Password   string          `json:"password"`
+	InviteCode string          `json:"inviteCode"`
+	PlcOp      json.RawMessage `json:"plcOp"`
 	// RecoveryKey is an optional did:key that is placed FIRST in the genesis
 	// PLC operation's rotationKeys, before the PDS's own rotation key, so its
 	// holder outranks the PDS for identity recovery.
-	RecoveryKey string `json:"recoveryKey" validate:"omitempty"`
+	RecoveryKey string `json:"recoveryKey"`
 	// AlsoKnownAs are extra https URIs published in the genesis PLC
 	// operation after the at:// handle, such as an ident.link declaration
 	// that the account is an agent of a principal
 	// (https://ident.link/agent-of/<did>). Only for a new did:plc: an
-	// account bringing its own DID publishes its own document.
-	AlsoKnownAs []string `json:"alsoKnownAs" validate:"omitempty"`
+	// account bringing its own DID publishes its own document. The lexicon
+	// doesn't have it.
+	AlsoKnownAs []string `json:"alsoKnownAs"`
 }
 
 type ComAtprotoServerCreateAccountResponse struct {
-	AccessJwt  string `json:"accessJwt"`
-	RefreshJwt string `json:"refreshJwt"`
-	Handle     string `json:"handle"`
-	Did        string `json:"did"`
+	AccessJwt  string           `json:"accessJwt"`
+	RefreshJwt string           `json:"refreshJwt"`
+	Handle     string           `json:"handle"`
+	Did        string           `json:"did"`
+	DidDoc     *identity.DidDoc `json:"didDoc,omitempty"`
+}
+
+// The reference's refusals (createAccount.ts and the helpers it calls).
+func errHandleAlreadyTaken(handle string) error {
+	return xrpc.ErrInvalidRequest("Handle already taken: " + handle)
+}
+
+func errEmailAlreadyTaken(email string) error {
+	return xrpc.ErrInvalidRequest("Email already taken: " + email)
+}
+
+func errInviteCode(message string) error {
+	return xrpc.NewError(http.StatusBadRequest, "InvalidInviteCode", message)
+}
+
+// errDidHasAccount is cocoon's own. The reference says the handle is taken,
+// or fails.
+func errDidHasAccount() error {
+	return xrpc.NewError(http.StatusBadRequest, "AlreadyExists", "an account with this did already exists on this server")
 }
 
 func (s *Server) handleCreateAccount(e echo.Context) error {
+	res, err := s.createAccount(e)
+	if err != nil {
+		return xrpc.Write(e, err)
+	}
+	return e.JSON(http.StatusOK, res)
+}
+
+// createAccount checks a signup in the reference's order, so that a request
+// with several faults is told of the same one, and creates the account.
+func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountResponse, error) {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerCreateAccount")
+	logger := s.logger.With("name", "createAccount")
+
+	token, err := optionalServiceToken(e.Request().Header)
+	if err != nil {
+		return nil, err
+	}
+	requester := ""
+	if token != "" {
+		if requester, err = s.validateServiceAuth(ctx, token, createAccountNSID); err != nil {
+			logger.Warn("refused a service token", "error", err)
+			return nil, err
+		}
+	}
 
 	var request ComAtprotoServerCreateAccountRequest
-
-	if err := e.Bind(&request); err != nil {
-		logger.Error("error receiving request", "endpoint", "com.atproto.server.createAccount", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := xrpc.Bind(e, createAccountNSID, &request); err != nil {
+		return nil, err
 	}
-
-	request.Handle = strings.ToLower(request.Handle)
-	request.Email = normalizeEmail(request.Email)
-
-	// The validator's email rule has no length bound, and no mailbox has an
-	// address longer than maxEmailBytes.
-	if len(request.Email) > maxEmailBytes {
-		return helpers.InputError(e, to.StringPtr("InvalidEmail"))
+	if len(request.PlcOp) > 0 {
+		return nil, xrpc.ErrInvalidRequest(`Unsupported input: "plcOp"`)
 	}
-
-	if err := e.Validate(request); err != nil {
-		logger.Error("error validating request", "endpoint", "com.atproto.server.createAccount", "error", err)
-
-		var verr ValidationError
-		if errors.As(err, &verr) {
-			if verr.Field == "Email" {
-				// TODO: what is this supposed to be? `InvalidEmail` isn't listed in doc
-				return helpers.InputError(e, to.StringPtr("InvalidEmail"))
-			}
-
-			if verr.Field == "Handle" {
-				return helpers.InputError(e, to.StringPtr("InvalidHandle"))
-			}
-
-			if verr.Field == "Password" {
-				return helpers.InputError(e, to.StringPtr("InvalidPassword"))
-			}
-
-			if verr.Field == "InviteCode" {
-				return helpers.InputError(e, to.StringPtr("InvalidInviteCode"))
-			}
-		}
-		return helpers.InputError(e, nil)
-	}
-
-	// Check the extra aliases before anything is claimed (an invite use, a
-	// handle), so a bad request costs nothing.
 	extraAka, err := plc.ValidateExtraAlsoKnownAs(request.AlsoKnownAs)
 	if err != nil {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": err.Error()})
+		return nil, xrpc.ErrInvalidRequest(err.Error())
 	}
-	if request.Did != nil && len(extraAka) > 0 {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "alsoKnownAs applies only to a new did:plc"})
+	if request.Did != "" && len(extraAka) > 0 {
+		return nil, xrpc.ErrInvalidRequest("alsoKnownAs applies only to a new did:plc")
+	}
+	if password.Length(request.Password) > password.MaxNewLength {
+		return nil, xrpc.ErrInvalidRequest(fmt.Sprintf("Password too long. Maximum length is %d characters.", password.MaxNewLength))
+	}
+	if s.config.RequireInvite && request.InviteCode == "" {
+		return nil, errInviteCode("No invite code provided")
+	}
+	if request.Email == "" {
+		return nil, xrpc.ErrInvalidRequest("Email is required")
+	}
+	// No mailbox has an address longer than maxEmailBytes, and the mail limits
+	// refuse one.
+	if len(request.Email) > maxEmailBytes || !emailaddr.Valid(request.Email) || emailaddr.Disposable(request.Email) {
+		return nil, xrpc.ErrInvalidRequest("This email address is not supported, please use a different email.")
+	}
+	if isAgentEmail(request.Email) {
+		return nil, xrpc.ErrInvalidRequest("this email domain is reserved")
+	}
+	email := normalizeEmail(request.Email)
+
+	// The answer to someone who can't sign as the DID waits for the checks
+	// below, as in the reference, except that nobody unknown gets this server
+	// to look up a handle elsewhere.
+	errMissingAuth := xrpc.NewError(http.StatusUnauthorized, "", "Missing auth to create account with did: "+request.Did)
+	authorized := request.Did == "" || request.Did == requester
+	if !authorized && !s.isServiceSubdomain(strings.ToLower(request.Handle)) {
+		return nil, errMissingAuth
+	}
+	// An external handle has to resolve to the DID now, not per a cached answer.
+	handle, err := s.normalizeAndValidateHandle(context.WithValue(ctx, "skip-cache", true), request.Handle, request.Did, "")
+	if err != nil {
+		return nil, err
 	}
 
-	var signupDid string
-	if request.Did != nil {
-		signupDid = *request.Did
-
-		token := strings.TrimSpace(strings.Replace(e.Request().Header.Get("authorization"), "Bearer ", "", 1))
-		if token == "" {
-			return helpers.UnauthorizedError(e, to.StringPtr("must authenticate to use an existing did"))
+	// The account uses the code when it is stored. This only spares a signup
+	// that can't succeed from publishing a DID. A code that isn't required is
+	// used all the same.
+	if request.InviteCode != "" {
+		var usable int64
+		if err := s.db.Client().WithContext(ctx).Model(&models.InviteCode{}).Where("code = ? AND remaining_use_count > 0", request.InviteCode).Count(&usable).Error; err != nil {
+			return nil, fmt.Errorf("looking up the invite code: %w", err)
 		}
-		authDid, err := s.validateServiceAuth(e.Request().Context(), token, "com.atproto.server.createAccount")
-
-		if err != nil {
-			logger.Warn("error validating authorization token", "endpoint", "com.atproto.server.createAccount", "error", err)
-			return helpers.UnauthorizedError(e, to.StringPtr("invalid authorization token"))
+		if usable == 0 {
+			return nil, errInviteCode("Provided invite code not available")
 		}
+	}
 
-		if authDid != signupDid {
-			return helpers.ForbiddenError(e, to.StringPtr("auth did did not match signup did"))
-		}
+	// One signup at a time for a handle, so that one sent again while the
+	// first still runs waits for its outcome, and one sent after it failed
+	// can continue it.
+	unlock, err := s.signupLocks.lock(ctx, handle)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
+	if request.Did != "" && authorized {
 		// Bringing a DID creates its account here; it never re-creates one.
 		// The service token only proves the caller can sign as the DID, and
 		// this PDS signs such tokens for its own accounts on request, so
 		// letting it through would hand out a fresh session and overwrite the
 		// existing repo.
-		exists, err := s.accountExists(ctx, signupDid)
-		if err != nil {
-			logger.Error("error looking up existing account", "endpoint", "com.atproto.server.createAccount", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-		if exists {
-			return e.JSON(400, map[string]string{"error": "AlreadyExists", "message": "an account with this did already exists on this server"})
+		if exists, err := s.accountExists(ctx, request.Did); err != nil {
+			return nil, fmt.Errorf("looking up the account of %s: %w", request.Did, err)
+		} else if exists {
+			return nil, errDidHasAccount()
 		}
 	}
+	if _, err := s.getActorByHandle(ctx, handle); err == nil {
+		return nil, errHandleAlreadyTaken(handle)
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("looking up the handle: %w", err)
+	}
+	if _, err := s.getRepoByEmail(ctx, email); err == nil {
+		return nil, errEmailAlreadyTaken(request.Email)
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, fmt.Errorf("looking up the email address: %w", err)
+	}
+	if !authorized {
+		return nil, errMissingAuth
+	}
+	// A free handle can still name someone in DNS.
+	if did, err := s.passport.ResolveHandle(ctx, handle); err == nil && did != request.Did {
+		return nil, errHandleAlreadyTaken(handle)
+	}
 
-	// An external handle has to resolve to the DID now, not per a cached answer.
-	handle, err := s.normalizeAndValidateHandle(context.WithValue(ctx, "skip-cache", true), request.Handle, signupDid, "")
+	in := &signup{
+		handle:           handle,
+		email:            email,
+		inviteCode:       request.InviteCode,
+		verificationCode: newEmailCode(),
+		recoveryKey:      request.RecoveryKey,
+		alsoKnownAs:      extraAka,
+		did:              request.Did,
+	}
+	if in.did != "" {
+		if err := s.useReservedKeys(ctx, in); err != nil {
+			return nil, err
+		}
+	} else if in.recoveryKey != "" {
+		if _, err := atcrypto.ParsePublicDIDKey(in.recoveryKey); err != nil {
+			return nil, xrpc.ErrInvalidRequest("Invalid recovery key")
+		}
+	}
+	pw := request.Password
+	if pw == "" {
+		// The password is optional. Without one nothing signs in until it is
+		// reset by email, so what is stored must match no password.
+		pw = crand.Text()
+	}
+	if in.passwordHash, err = password.Hash(pw); err != nil {
+		return nil, fmt.Errorf("hashing the password: %w", err)
+	}
+
+	urepo, sess, err := s.signUp(ctx, in)
+	switch {
+	case errors.Is(err, errSignupHandleTaken):
+		return nil, errHandleAlreadyTaken(handle)
+	case errors.Is(err, errSignupEmailTaken):
+		return nil, errEmailAlreadyTaken(request.Email)
+	case errors.Is(err, errSignupDidTaken):
+		return nil, errDidHasAccount()
+	case errors.Is(err, errSignupInviteSpent):
+		return nil, errInviteCode("Provided invite code not available")
+	case err != nil:
+		return nil, fmt.Errorf("creating the account: %w", err)
+	}
+
+	go func() {
+		if err := s.sendEmailVerification(urepo.Email, handle, in.verificationCode); err != nil {
+			logger.Error("error sending email verification email", "error", err)
+		}
+		if err := s.sendWelcomeMail(urepo.Email, handle); err != nil {
+			logger.Error("error sending welcome email", "error", err)
+		}
+	}()
+
+	return &ComAtprotoServerCreateAccountResponse{
+		AccessJwt:  sess.AccessToken,
+		RefreshJwt: sess.RefreshToken,
+		Handle:     handle,
+		Did:        urepo.Did,
+		DidDoc:     s.didDocForSignup(ctx, urepo.Did),
+	}, nil
+}
+
+// didDocForSignup fetches a new account's DID document afresh. It returns nil
+// if that fails: the account exists all the same, and its client can look the
+// document up itself.
+func (s *Server) didDocForSignup(ctx context.Context, did string) *identity.DidDoc {
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, "skip-cache", true), 3*time.Second)
+	defer cancel()
+	doc, err := s.passport.FetchDoc(ctx, did)
 	if err != nil {
-		return xrpc.Write(e, err)
+		s.logger.Warn("no did document for a new account", "did", did, "error", err)
+		return nil
 	}
-	request.Handle = handle
+	return doc
+}
 
-	// One signup at a time for a handle, so that one sent again while the
-	// first still runs waits for its outcome, and one sent after it failed
-	// can continue it.
-	unlock, err := s.signupLocks.lock(ctx, request.Handle)
+// useReservedKeys sets the keys of an account that brings its DID: those
+// reserved for the DID, or new ones.
+func (s *Server) useReservedKeys(ctx context.Context, in *signup) error {
+	reserved, err := s.getReservedKey(ctx, in.did)
 	if err != nil {
-		return helpers.ServerError(e, nil)
+		return fmt.Errorf("looking up the reserved key: %w", err)
 	}
-	defer unlock()
-
-	// see if the handle is already taken
-	_, err = s.getActorByHandle(ctx, request.Handle)
-	if err != nil && err != gorm.ErrRecordNotFound {
-		logger.Error("error looking up handle in db", "endpoint", "com.atproto.server.createAccount", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	if err == nil {
-		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
-	}
-
-	if did, err := s.passport.ResolveHandle(e.Request().Context(), request.Handle); err == nil && did != signupDid {
-		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
-	}
-
-	if s.config.RequireInvite && strings.TrimSpace(request.InviteCode) == "" {
-		return helpers.InputError(e, to.StringPtr("InvalidInviteCode"))
-	}
-
-	if isAgentEmail(request.Email) {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "this email domain is reserved"})
-	}
-
-	// see if the email is already taken
-	_, err = s.getRepoByEmail(ctx, request.Email)
-	if err != nil && err != gorm.ErrRecordNotFound {
-		logger.Error("error looking up email in db", "endpoint", "com.atproto.server.createAccount", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	if err == nil {
-		return helpers.InputError(e, to.StringPtr("EmailNotAvailable"))
-	}
-
-	var k *atcrypto.K256PrivateKey
-	var reservedKey *models.ReservedKey
-
-	if signupDid != "" {
-		var err error
-		reservedKey, err = s.getReservedKey(ctx, signupDid)
-		if err != nil {
-			logger.Error("error looking up reserved key", "error", err)
-			return helpers.ServerError(e, nil)
+	if reserved != nil {
+		if in.signingKey, err = atcrypto.ParsePrivateK256(reserved.PrivateKey); err != nil {
+			return fmt.Errorf("parsing the reserved key: %w", err)
 		}
-		if reservedKey != nil {
-			k, err = atcrypto.ParsePrivateK256(reservedKey.PrivateKey)
-			if err != nil {
-				logger.Error("error parsing reserved key", "error", err)
-				return helpers.ServerError(e, nil)
-			}
-		}
-		// With no reservation the account gets a new key, which its DID
-		// document can't name yet. That is the usual migration, which updates
-		// the document afterwards. But a document that already names this PDS
-		// expects the key it names to be held here: anything else, a new key
-		// or a reservation someone else made for the DID, would sign commits
-		// the document doesn't vouch for.
-		here, docKey, err := s.didDocForThisPDS(ctx, signupDid)
-		if err != nil {
-			logger.Error("error resolving did document", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-		if here && k == nil {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "reserved signing key does not exist"})
-		}
-		if here && k.PublicKey().DIDKey() != docKey {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "reserved signing key does not match the DID document"})
-		}
+		in.reservedKey = reserved
 	}
-
-	// The account uses one up when it is stored; this only spares a signup
-	// that can't succeed from publishing a DID.
-	inviteCode := ""
-	if s.config.RequireInvite {
-		inviteCode = request.InviteCode
-		var usable int64
-		if err := s.db.Client().WithContext(ctx).Model(&models.InviteCode{}).Where("code = ? AND remaining_use_count > 0", inviteCode).Count(&usable).Error; err != nil {
-			logger.Error("error looking up invite code", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-		if usable == 0 {
-			return helpers.InputError(e, to.StringPtr("InvalidInviteCode"))
+	// With no reservation the account gets a new key, which its DID document
+	// can't name yet. That is the usual migration, which updates the document
+	// afterwards. But a document that already names this PDS expects the key
+	// it names to be held here: anything else, a new key or a reservation
+	// someone else made for the DID, would sign commits the document doesn't
+	// vouch for.
+	here, docKey, err := s.didDocForThisPDS(ctx, in.did)
+	if err != nil {
+		return fmt.Errorf("resolving the did document: %w", err)
+	}
+	if here && in.signingKey == nil {
+		return xrpc.ErrInvalidRequest("reserved signing key does not exist")
+	}
+	if here && in.signingKey.PublicKey().DIDKey() != docKey {
+		return xrpc.ErrInvalidRequest("reserved signing key does not match the DID document")
+	}
+	if in.signingKey == nil {
+		if in.signingKey, err = atcrypto.GenerateK256(); err != nil {
+			return fmt.Errorf("generating the signing key: %w", err)
 		}
 	}
 
@@ -237,93 +309,21 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	// new DID publishes it in its genesis op. An account bringing its DID uses
 	// the key it reserved, if any, and the spaces migration publishes it once
 	// the account is activated.
-	var kemKey *atcrypto.P256PrivateKey
-	var reservedKem *models.ReservedKemKey
-	if signupDid != "" {
-		if k == nil {
-			if k, err = atcrypto.GenerateK256(); err != nil {
-				logger.Error("error creating signing key", "error", err)
-				return helpers.ServerError(e, nil)
-			}
-		}
-		reserved, err := s.getReservedKemKey(ctx, signupDid)
-		if err != nil {
-			logger.Error("error looking up reserved kem key", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-		if reserved != nil {
-			if kemKey, err = atcrypto.ParsePrivateP256(reserved.PrivateKey); err != nil {
-				logger.Error("error parsing reserved kem key", "error", err)
-				kemKey = nil
-			} else {
-				reservedKem = reserved
-			}
-		}
-		if kemKey == nil {
-			if kemKey, _, err = newKemKey(); err != nil {
-				logger.Error("error creating kem key", "error", err)
-				return helpers.ServerError(e, nil)
-			}
-		}
-	} else if request.RecoveryKey != "" {
-		if _, err := atcrypto.ParsePublicDIDKey(request.RecoveryKey); err != nil {
-			return helpers.InputError(e, to.StringPtr("InvalidRequest"))
-		}
-	}
-
-	hashed, err := password.Hash(request.Password)
-	if errors.Is(err, password.ErrTooLong) {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": fmt.Sprintf("Password too long. Maximum length is %d characters.", password.MaxNewLength)})
-	}
+	reservedKem, err := s.getReservedKemKey(ctx, in.did)
 	if err != nil {
-		logger.Error("error hashing password", "error", err)
-		return helpers.ServerError(e, nil)
+		return fmt.Errorf("looking up the reserved kem key: %w", err)
 	}
-
-	verificationCode := fmt.Sprintf("%s-%s", helpers.RandomVarchar(6), helpers.RandomVarchar(6))
-	urepo, sess, err := s.signUp(ctx, &signup{
-		handle:           request.Handle,
-		email:            request.Email,
-		passwordHash:     hashed,
-		inviteCode:       inviteCode,
-		verificationCode: verificationCode,
-		recoveryKey:      request.RecoveryKey,
-		alsoKnownAs:      extraAka,
-		did:              signupDid,
-		signingKey:       k,
-		kemKey:           kemKey,
-		reservedKey:      reservedKey,
-		reservedKem:      reservedKem,
-	})
-	switch {
-	case errors.Is(err, errSignupHandleTaken):
-		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
-	case errors.Is(err, errSignupEmailTaken):
-		return helpers.InputError(e, to.StringPtr("EmailNotAvailable"))
-	case errors.Is(err, errSignupDidTaken):
-		return e.JSON(400, map[string]string{"error": "AlreadyExists", "message": "an account with this did already exists on this server"})
-	case errors.Is(err, errSignupInviteSpent):
-		return helpers.InputError(e, to.StringPtr("InvalidInviteCode"))
-	case err != nil:
-		logger.Error("error creating account", "error", err)
-		return helpers.ServerError(e, nil)
+	if reservedKem != nil {
+		if in.kemKey, err = atcrypto.ParsePrivateP256(reservedKem.PrivateKey); err == nil {
+			in.reservedKem = reservedKem
+			return nil
+		}
+		s.logger.Error("error parsing reserved kem key", "did", in.did, "error", err)
 	}
-
-	go func() {
-		if err := s.sendEmailVerification(urepo.Email, request.Handle, verificationCode); err != nil {
-			logger.Error("error sending email verification email", "error", err)
-		}
-		if err := s.sendWelcomeMail(urepo.Email, request.Handle); err != nil {
-			logger.Error("error sending welcome email", "error", err)
-		}
-	}()
-
-	return e.JSON(200, ComAtprotoServerCreateAccountResponse{
-		AccessJwt:  sess.AccessToken,
-		RefreshJwt: sess.RefreshToken,
-		Handle:     request.Handle,
-		Did:        urepo.Did,
-	})
+	if in.kemKey, _, err = newKemKey(); err != nil {
+		return fmt.Errorf("generating the kem key: %w", err)
+	}
+	return nil
 }
 
 // initialSessionVersion is a new account's session_version. Browser cookies,

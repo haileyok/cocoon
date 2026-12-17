@@ -715,6 +715,9 @@ func TestCreateAccountKeepsKemReservationOnFailure(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("reserve kem: %d %s", code, resp)
 	}
+	if err := s.db.Exec(t.Context(), "INSERT INTO invite_codes (code, did, remaining_use_count) VALUES ('mover-invite', 'admin', 1)", nil).Error; err != nil {
+		t.Fatal(err)
+	}
 	// The database refuses the account, after the keys are chosen.
 	if err := s.db.Client().Exec("CREATE TRIGGER refuse BEFORE INSERT ON repos BEGIN SELECT RAISE(ABORT, 'disk full'); END").Error; err != nil {
 		t.Fatal(err)

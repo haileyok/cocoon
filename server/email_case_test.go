@@ -39,7 +39,7 @@ func TestEmailsAreCaseInsensitive(t *testing.T) {
 	// The same address in another case is the same address.
 	if _, code, body := createAccountWithRecoveryKey(t, s, map[string]any{
 		"handle": "another.pds.test", "email": "MIXED.case@example.com", "password": "correct-horse-battery-staple",
-	}); code != http.StatusBadRequest || bodyErrorName(body) != "EmailNotAvailable" {
+	}); code != http.StatusBadRequest || !strings.Contains(body, `"message":"Email already taken: MIXED.case@example.com"`) {
 		t.Fatalf("second account with the same email: %d %s", code, body)
 	}
 	for _, email := range []string{"mixed.case@example.com", "MIXED.CASE@EXAMPLE.COM"} {
@@ -115,17 +115,19 @@ func TestEmailLengthIsBounded(t *testing.T) {
 	s := newTestServer(t)
 	s.attachPlcClient(t, newPlcTestServer(t))
 	email := func(c string, n int) string { return strings.Repeat(c, n-len("@example.com")) + "@example.com" }
-	long, atBound := email("a", maxEmailBytes+1), email("a", maxEmailBytes)
+	// What precedes the @ has a limit of its own, 64 bytes.
+	domain := strings.Repeat("a", 64) + "@" + strings.Repeat(strings.Repeat("b", 60)+".", 3)
+	domain += strings.Repeat("c", maxEmailBytes-len(domain))
 
 	if _, code, body := createAccountWithRecoveryKey(t, s, map[string]any{
-		"handle": "long.pds.test", "email": long, "password": "correct-horse-battery-staple",
-	}); code != http.StatusBadRequest || bodyErrorName(body) != "InvalidEmail" {
-		t.Fatalf("createAccount with a %d-byte email: %d %s, want 400 InvalidEmail", len(long), code, body)
+		"handle": "long.pds.test", "email": domain + "x", "password": "correct-horse-battery-staple",
+	}); code != http.StatusBadRequest || !strings.Contains(body, "This email address is not supported") {
+		t.Fatalf("createAccount with a %d-byte email: %d %s, want 400", len(domain)+1, code, body)
 	}
 	if _, code, body := createAccountWithRecoveryKey(t, s, map[string]any{
-		"handle": "bound.pds.test", "email": atBound, "password": "correct-horse-battery-staple",
+		"handle": "bound.pds.test", "email": domain, "password": "correct-horse-battery-staple",
 	}); code != http.StatusOK {
-		t.Fatalf("createAccount with a %d-byte email: %d %s, want 200", len(atBound), code, body)
+		t.Fatalf("createAccount with a %d-byte email: %d %s, want 200", len(domain), code, body)
 	}
 
 	acct := s.createTestAccount(t, "change.pds.test")
@@ -139,7 +141,7 @@ func TestEmailLengthIsBounded(t *testing.T) {
 		}
 		return rec
 	}
-	long, atBound = email("b", maxEmailBytes+1), email("b", maxEmailBytes)
+	long, atBound := email("b", maxEmailBytes+1), email("b", maxEmailBytes)
 	if w := update(long); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "This email address is not supported") {
 		t.Fatalf("updateEmail to a %d-byte email: %d %s, want 400 and the invalid-address message", len(long), w.Code, w.Body.String())
 	}

@@ -99,6 +99,10 @@ func (p *signupPLC) RoundTrip(r *http.Request) (*http.Response, error) {
 	did, rest, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	log := p.logs[did]
 	if r.Method == http.MethodGet {
+		if len(log) > 0 && rest == "" {
+			last := log[len(log)-1]
+			return respond(200, map[string]any{"@context": []string{"https://www.w3.org/ns/did/v1"}, "id": did, "alsoKnownAs": last["alsoKnownAs"]})
+		}
 		if len(log) == 0 || rest != "log/audit" {
 			return respond(404, map[string]string{"message": "DID not registered: " + did})
 		}
@@ -149,6 +153,11 @@ const (
 	signupPassword = "correct-horse-battery-staple"
 	signupInvite   = "signup-invite"
 	broughtDid     = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+
+	// What a signup is told when one of these is taken.
+	signupHandleTaken = "400 Handle already taken: " + signupHandle
+	signupEmailTaken  = "400 Email already taken: " + signupEmail
+	signupInviteTaken = "400 Provided invite code not available"
 )
 
 var signupKinds = []string{"new", "brought", "agent"}
@@ -265,9 +274,12 @@ func (w *signupWorld) start(replay bool) {
 }
 
 func (w *signupWorld) post(ctx context.Context, nsid, auth string, body any) (int, map[string]any) {
-	b, _ := json.Marshal(body)
-	r := httptest.NewRequest("POST", "/xrpc/"+nsid, bytes.NewReader(b)).WithContext(ctx)
-	r.Header.Set("Content-Type", "application/json")
+	r := httptest.NewRequest("POST", "/xrpc/"+nsid, nil).WithContext(ctx)
+	if body != nil {
+		b, _ := json.Marshal(body)
+		r = httptest.NewRequest("POST", "/xrpc/"+nsid, bytes.NewReader(b)).WithContext(ctx)
+		r.Header.Set("Content-Type", "application/json")
+	}
 	if auth != "" {
 		r.Header.Set("Authorization", "Bearer "+auth)
 	}
@@ -279,7 +291,7 @@ func (w *signupWorld) post(ctx context.Context, nsid, auth string, body any) (in
 }
 
 // signUp asks for the account, with changes made to the request. It returns
-// the DID, or the error's name.
+// the DID, or the error.
 func (w *signupWorld) signUp(ctx context.Context, changes map[string]any) (did, failure string) {
 	w.t.Helper()
 	if w.kind == "agent" {
@@ -298,7 +310,7 @@ func (w *signupWorld) signUp(ctx context.Context, changes map[string]any) (did, 
 	maps.Copy(body, changes)
 	code, res := w.post(ctx, "com.atproto.server.createAccount", token, body)
 	if code != 200 {
-		return "", fmt.Sprint(code, " ", res["error"])
+		return "", fmt.Sprint(code, " ", res["message"])
 	}
 	w.refreshJwt = res["refreshJwt"].(string)
 	return res["did"].(string), ""
@@ -408,7 +420,7 @@ func (w *signupWorld) again(existing string) {
 	ctx := context.Background()
 	did, failure := w.signUp(ctx, nil)
 	if existing != "" {
-		want := map[string]string{"new": "400 HandleNotAvailable", "brought": "400 AlreadyExists", "agent": "handle not available: " + signupHandle}[w.kind]
+		want := map[string]string{"new": signupHandleTaken, "brought": "400 an account with this did already exists on this server", "agent": "handle not available: " + signupHandle}[w.kind]
 		if failure != want {
 			w.t.Errorf("trying again with an account there: %q %q, want %q", did, failure, want)
 		}
@@ -731,17 +743,17 @@ func TestSignupPLCOutcomes(t *testing.T) {
 func TestSignupOvertaken(t *testing.T) {
 	ctx := context.Background()
 	take := map[string]func(w *signupWorld){
-		"400 HandleNotAvailable": func(w *signupWorld) {
+		signupHandleTaken: func(w *signupWorld) {
 			if err := w.s.db.Exec(ctx, "INSERT INTO actors (did, handle) VALUES ('did:plc:other', ?)", nil, signupHandle).Error; err != nil {
 				w.t.Error(err)
 			}
 		},
-		"400 EmailNotAvailable": func(w *signupWorld) {
+		signupEmailTaken: func(w *signupWorld) {
 			if err := w.s.db.Create(ctx, &models.Repo{Did: "did:plc:other", Email: signupEmail}, nil).Error; err != nil {
 				w.t.Error(err)
 			}
 		},
-		"400 InvalidInviteCode": func(w *signupWorld) {
+		signupInviteTaken: func(w *signupWorld) {
 			if err := w.s.db.Exec(ctx, "UPDATE invite_codes SET remaining_use_count = 0", nil).Error; err != nil {
 				w.t.Error(err)
 			}
@@ -765,7 +777,7 @@ func TestSignupOvertaken(t *testing.T) {
 				if len(live) != 1 || w.count("pending_signups", "did = ?", live[0]) != 1 {
 					t.Fatalf("the keys of %v are not stored", live)
 				}
-				if want == "400 EmailNotAvailable" {
+				if want == signupEmailTaken {
 					// Another address: the same DID serves.
 					did, failure := w.signUp(ctx, map[string]any{"email": "second@test.invalid"})
 					if failure != "" || did != live[0] {
@@ -931,7 +943,7 @@ func TestSignupConcurrent(t *testing.T) {
 			w := newSignupWorld(t, next(), "new")
 			defer w.stopRelay()
 			got := race(w, func(i int) map[string]any { return map[string]any{"email": fmt.Sprintf("n%d@test.invalid", i)} })
-			if got[""] != 1 || got["400 HandleNotAvailable"] != 5 {
+			if got[""] != 1 || got[signupHandleTaken] != 5 {
 				t.Errorf("answers %v", got)
 			}
 			w.check()
@@ -951,7 +963,7 @@ func TestSignupConcurrent(t *testing.T) {
 			got := race(w, func(i int) map[string]any {
 				return map[string]any{"email": fmt.Sprintf("n%d@test.invalid", i), "handle": fmt.Sprintf("racer%d.pds.test", i)}
 			})
-			if got[""] != 1 || got["400 InvalidInviteCode"] != 5 {
+			if got[""] != 1 || got[signupInviteTaken] != 5 {
 				t.Errorf("answers %v", got)
 			}
 			if n := w.s.inviteRemaining(t, signupInvite); n != 0 {
