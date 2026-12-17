@@ -1270,6 +1270,41 @@ func TestSpaceNotificationsAtShutdown(t *testing.T) {
 		}
 	})
 
+	t.Run("stops a retry pass and keeps what it was sending", func(t *testing.T) {
+		pds, _, syncer, sp := setup(t, time.Now().Add(time.Hour))
+		delivered, _, restore := syncer.hold(func(mockCall) bool { return true })
+		defer restore()
+		notice, err := json.Marshal(syncerNotice{deleted: true}.update())
+		if err != nil {
+			t.Fatal(err)
+		}
+		retry := models.SpaceSyncerNotificationRetry{
+			Space: sp, Endpoint: syncer.url, Token: token, NoticeJson: string(notice),
+			Attempts: 3, RetryAt: time.Now().Add(-time.Minute).UnixMilli(), ExpiresAt: time.Now().Add(time.Hour).UnixMilli(),
+		}
+		if err := pds.s.db.Client().Model(&models.Space{}).Where("uri = ?", sp).Update("deleted_at", nowISO()).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := pds.s.db.Client().Create(&retry).Error; err != nil {
+			t.Fatal(err)
+		}
+		pds.s.startSpaceWorkers()
+		delivered()
+		start := time.Now()
+		pds.s.drainSpaceJobs()
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("drain took %v", took)
+		}
+		// What runs a pass holds this.
+		if !pds.s.spaceWorker.mu.TryLock() {
+			t.Fatal("the pass is still running after the drain, and using the database")
+		}
+		pds.s.spaceWorker.mu.Unlock()
+		if rows := notifSyncerRetries(t, pds); len(rows) != 1 || rows[0] != retry {
+			t.Fatalf("queued %+v, want %+v", rows, retry)
+		}
+	})
+
 	t.Run("cancels a job waiting on the database", func(t *testing.T) {
 		pds, _, _, sp := setup(t, time.Now().Add(time.Hour))
 		pool, err := pds.s.db.Client().DB()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
@@ -108,14 +109,18 @@ func ParseRepoStarMeta(m map[string]any) (Commit, error) {
 }
 
 // SerializeRepo writes a space repo archive. Records must be in strict path
-// order, as the archive requires; it fails at the first that isn't.
-func SerializeRepo(w io.Writer, commit Commit, records []SerializedRecord) error {
+// order, as the archive requires; it fails at the first that isn't, or that
+// comes with an error. It keeps none of them, and ignores their CIDs.
+func SerializeRepo(w io.Writer, commit Commit, records iter.Seq2[SerializedRecord, error]) error {
 	sw, err := WriteStar(w, RepoStarMeta(commit))
 	if err != nil {
 		return err
 	}
 	var prev []byte
-	for _, r := range records {
+	for r, err := range records {
+		if err != nil {
+			return err
+		}
 		key := []byte(FormatRecordPath(r.Collection, r.Rkey))
 		if prev != nil && bytes.Compare(key, prev) <= 0 {
 			return fmt.Errorf("records out of order at %s", key)

@@ -15,6 +15,9 @@ import (
 	"testing"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 // memoryS3 is a bucket that objects can be put in, copied, listed and deleted.
@@ -123,7 +126,7 @@ func TestRecordTakedown(t *testing.T) {
 			t.Helper()
 			body := `{"subject":{"$type":"com.atproto.repo.strongRef","uri":"` + uri + `","cid":"` + cid + `"},"takedown":` + takedown + `}`
 			rec := w.adminPost("com.atproto.admin.updateSubjectStatus", body)
-			if rec.Code != 200 || !sameJSON(rec.Body.String(), body) {
+			if rec.Code != 200 || !sameBody(rec.Body.String(), body) {
 				t.Fatalf("updateSubjectStatus: %d %s", rec.Code, rec.Body)
 			}
 		}
@@ -217,9 +220,24 @@ func TestBlobTakedown(t *testing.T) {
 			code, body := w.admin("com.atproto.admin.getSubjectStatus?did="+did+"&blob="+c.String(), nil)
 			w.expect(what, did, code, body, 200, `{"subject":{"$type":"com.atproto.admin.defs#repoBlobRef","did":"DID","cid":"`+c.String()+`"},"takedown":`+takedown+`}`)
 		}
+		// inSpace writes a space record with the blob and one that stays up.
+		another := cbor.ComputeCID(cbor.CodecRaw, []byte("another picture"))
+		if err := w.s.db.Client().Create(&models.Blob{Did: did, Cid: another.Bytes(), CreatedAt: "now", Storage: "sqlite"}).Error; err != nil {
+			t.Fatal(err)
+		}
+		inSpace := func() error {
+			taken, _ := c.CID()
+			return w.s.spaceStore(nil, did).claimBlobs([]spaceWrite{{Blobs: []lexdata.Blob{
+				{Ref: lexdata.CIDLink(another)},
+				{Ref: lexdata.CIDLink(taken), MimeType: "text/plain", Size: 9},
+			}}})
+		}
 		hidden := func(what string) {
 			t.Helper()
-			if _, found, err := w.s.readBlobBytes(ctx, did, c); err != nil || found {
+			if err := inSpace(); err == nil || err.Error() != "BlobNotFound: Could not find blob: "+c.String() {
+				t.Errorf("%s: a space record with the blob: %v", what, err)
+			}
+			if _, _, found, err := w.s.readBlob(ctx, did, c); err != nil || found {
 				t.Errorf("%s: the blob is readable (%v)", what, err)
 			}
 			if code, res := use("two", blob); code != 400 || res["error"] != "BlobNotFound" || res["message"] != "Could not find blob: "+c.String() {
@@ -247,11 +265,14 @@ func TestBlobTakedown(t *testing.T) {
 		if keys := bucket.keys(); !slices.Equal(keys, []string{public}) {
 			t.Errorf("restored, the bucket has %v", keys)
 		}
-		if data, found, err := w.s.readBlobBytes(ctx, did, c); err != nil || !found || string(data) != "a picture" {
+		if data, _, found, err := w.s.readBlob(ctx, did, c); err != nil || !found || string(data) != "a picture" {
 			t.Errorf("restored, the blob is %q, %t, %v", data, found, err)
 		}
 		if code, res := use("two", blob); code != 200 {
 			t.Errorf("a new record with the restored blob: %d %v", code, res)
+		}
+		if err := inSpace(); err != nil {
+			t.Errorf("a space record with the restored blob: %v", err)
 		}
 		change(`{"applied":false}`, 200)
 

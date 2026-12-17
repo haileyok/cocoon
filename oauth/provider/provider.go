@@ -1,6 +1,9 @@
 package provider
 
 import (
+	"sync"
+
+	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
@@ -17,6 +20,9 @@ type Provider struct {
 	// jti is single-use across PAR and token, but each has its own pool, so
 	// a flood of assertions at PAR cannot refuse refreshes.
 	clientAuthReplay *dpop.ReplayCache
+
+	codeChallengesMu sync.Mutex
+	codeChallenges   cache.Cache[string, struct{}]
 }
 
 type Args struct {
@@ -49,7 +55,23 @@ func NewProvider(args Args) *Provider {
 		hostname:      args.Hostname,
 
 		clientAuthReplay: dpop.NewReplayCache(args.ParAssertionLimits, args.TokenAssertionLimits),
+		codeChallenges:   cache.NewCache[string, struct{}]().WithLRU().WithMaxKeys(constants.CodeChallengeReplayMax).WithTTL(constants.CodeChallengeReplayTTL),
 	}
+}
+
+// UseCodeChallenge records the PKCE challenge of a code being exchanged, and
+// reports whether it is new. A client that uses a verifier twice gives
+// whoever saw the first one the means to exchange a code stolen later. Only a
+// completed sign-in records a challenge, so the cap is hard to reach, and the
+// oldest then goes first: this is a second line of defence.
+func (p *Provider) UseCodeChallenge(challenge string) bool {
+	p.codeChallengesMu.Lock()
+	defer p.codeChallengesMu.Unlock()
+	if _, used := p.codeChallenges.Get(challenge); used {
+		return false
+	}
+	p.codeChallenges.Set(challenge, struct{}{}, 0)
+	return true
 }
 
 // Issuer is this authorization server's issuer identifier, as published in

@@ -62,12 +62,12 @@ func (w *signupWorld) get(nsid, token string) (int, string) {
 func (w *signupWorld) expect(what, did string, code int, body string, wantCode int, want string) {
 	w.t.Helper()
 	body = strings.ReplaceAll(body, did, "DID")
-	if code != wantCode || !sameJSON(body, want) {
+	if code != wantCode || !sameBody(body, want) {
 		w.t.Errorf("%s:\n got %d %s\nwant %d %s", what, code, body, wantCode, want)
 	}
 }
 
-func sameJSON(a, b string) bool {
+func sameBody(a, b string) bool {
 	var x, y any
 	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil {
 		return a == b
@@ -280,7 +280,7 @@ func TestAdminAccountMethods(t *testing.T) {
 		code, body := w.admin("com.atproto.admin.getAccountInfo?did="+nobody, nil)
 		w.expect("no account", did, code, body, 400, `{"error":"NotFound","message":"Account not found"}`)
 		code, body = w.admin("com.atproto.admin.getAccountInfos?dids="+nobody+"&dids="+did, nil)
-		if acct := mustRepoActor(t, w.s, did); code != 200 || !sameJSON(strings.ReplaceAll(body, did, "DID"), `{"infos":[{"did":"DID","handle":"`+acct.Handle+`","email":"`+acct.Email+`","indexedAt":"T","invitesDisabled":false}]}`) {
+		if acct := mustRepoActor(t, w.s, did); code != 200 || !sameBody(strings.ReplaceAll(body, did, "DID"), `{"infos":[{"did":"DID","handle":"`+acct.Handle+`","email":"`+acct.Email+`","indexedAt":"T","invitesDisabled":false}]}`) {
 			t.Errorf("getAccountInfos: %d %s", code, body)
 		}
 		ok("com.atproto.admin.disableAccountInvites", map[string]any{"account": did})

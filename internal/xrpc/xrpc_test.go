@@ -77,6 +77,8 @@ func TestErrorHandler(t *testing.T) {
 		var v struct{ N int }
 		return c.Bind(&v)
 	})
+	oauthErr := error(nil)
+	e.POST("/oauth/token", func(echo.Context) error { return oauthErr })
 	e.GET("/xrpc/a.b.written", func(c echo.Context) error {
 		c.String(200, "fine")
 		return errors.New("late")
@@ -103,6 +105,26 @@ func TestErrorHandler(t *testing.T) {
 		e.ServeHTTP(rec, r)
 		if rec.Code != tc.status || rec.Body.String() != tc.want {
 			t.Errorf("%s %s: got %d %s, want %d %s", tc.method, tc.path, rec.Code, rec.Body, tc.status, tc.want)
+		}
+	}
+
+	// The OAuth provider's endpoints have errors of their own form.
+	for _, tc := range []struct {
+		err    error
+		status int
+		want   string
+	}{
+		{errors.New("pq: secret table"), 500, `{"error":"server_error","error_description":"Server error"}`},
+		{NewError(503, "", "secret host"), 503, `{"error":"server_error","error_description":"Server error"}`},
+		{NewError(413, "PayloadTooLargeError", "request entity too large"), 413, `{"error":"invalid_request","error_description":"request entity too large"}`},
+		{NewError(400, "invalid_grant", "Invalid code"), 400, `{"error":"invalid_grant","error_description":"Invalid code"}`},
+		{echo.NewHTTPError(http.StatusForbidden, "go away"), 403, `{"error":"invalid_request","error_description":"go away"}`},
+	} {
+		oauthErr = tc.err
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest("POST", "/oauth/token", nil))
+		if rec.Code != tc.status || rec.Body.String() != tc.want || rec.Header().Get("Content-Type") != "application/json" {
+			t.Errorf("OAuth, %v: got %d %s %v, want %d %s", tc.err, rec.Code, rec.Body, rec.Header(), tc.status, tc.want)
 		}
 	}
 }
@@ -272,9 +294,12 @@ func TestPaths(t *testing.T) {
 		{"GET", "/xrpc/_health", 200, "healthy"},
 		{"HEAD", "/xrpc/_health", 200, "healthy"},
 		{"GET", "/xrpc/", 400, bad},
-		{"GET", "/xrpc", 400, bad},
+		{"GET", "/xrpc", 404, `{"error":"NotFound","message":"Not Found"}`},
+		{"POST", "/xrpc?a=1", 404, `{"error":"NotFound","message":"Not Found"}`},
 		{"GET", "/xrpc//", 400, bad},
 		{"GET", "/xrpc/_health/", 200, "healthy"},
+		{"POST", "/xrpc/_health", 400, bad},
+		{"PUT", "/xrpc/_health", 400, bad},
 		{"GET", "/xrpc/com.atproto.server.describeServer/?a=1", 200, "/xrpc/com.atproto.server.describeServer /xrpc/com.atproto.server.describeServer/?a=1"},
 		{"GET", "/xrpc/com.atproto.server.describeServer//", 400, bad},
 		{"GET", "/xrpc/app.bsky.feed.getTimeline/", 200, "proxied /xrpc/app.bsky.feed.getTimeline"},
@@ -304,7 +329,7 @@ func TestJSONSerializer(t *testing.T) {
 	h := func(c echo.Context) error { return c.JSON(status, map[string]string{"a": "<b>&"}) }
 	e.GET("/xrpc/a.b", h)
 	e.POST("/xrpc/a.b", h)
-	e.GET("/oauth/x", h)
+	e.GET("/oauth/jwks", h)
 	e.GET("/ld", func(c echo.Context) error {
 		c.Response().Header().Set("Content-Type", "application/ld+json")
 		return h(c)
@@ -319,16 +344,16 @@ func TestJSONSerializer(t *testing.T) {
 		contentType, etag  string
 	}{
 		{"plain", "GET", "/xrpc/a.b", nil, 200, 200, charset, tag},
-		{"post", "POST", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 200, charset, ""},
-		{"error", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 400, 400, charset, ""},
-		{"oauth", "GET", "/oauth/x", nil, 200, 200, "application/json", tag},
+		{"post", "POST", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 200, charset, tag},
+		{"error", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 400, 400, charset, tag},
+		{"oauth", "GET", "/oauth/jwks", headers{"If-None-Match": "*"}, 200, 200, "application/json", ""},
 		{"own type", "GET", "/ld", nil, 200, 200, "application/ld+json", tag},
 		{"same tag", "GET", "/xrpc/a.b", headers{"If-None-Match": tag}, 200, 304, "", tag},
 		{"one of several, strong", "GET", "/xrpc/a.b", headers{"If-None-Match": `"x", ` + tag[2:]}, 200, 304, "", tag},
 		{"any", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 304, "", tag},
 		{"another tag", "GET", "/xrpc/a.b", headers{"If-None-Match": `W/"c-x"`}, 200, 200, charset, tag},
 		{"reload", "GET", "/xrpc/a.b", headers{"If-None-Match": tag, "Cache-Control": "max-age=0, No-Cache"}, 200, 200, charset, tag},
-		{"unencodable", "GET", "/bad", nil, 200, 500, charset, ""},
+		{"unencodable", "GET", "/bad", nil, 200, 500, charset, `W/"41-PDrLQG9BpCN547AVB5jtYl3RBt8"`},
 	} {
 		status = tc.status
 		req := httptest.NewRequest(tc.method, tc.path, nil)
@@ -388,6 +413,29 @@ func TestQueryParamAgreesWithGetParams(t *testing.T) {
 		}
 		if got := w.Body.String(); got != target {
 			t.Errorf("the client asked for %s, not %s", target, got)
+		}
+	}
+}
+
+// What is outside a handler knows only echo's errors. An *Error has to be an
+// answer by the time it gets there.
+func TestReturnedErrorIsAnswered(t *testing.T) {
+	const nsid = "com.atproto.server.describeServer"
+	for want, returned := range map[int]error{400: ErrInvalidRequest("no"), 404: fmt.Errorf("wrapped: %w", NewError(404, "", "")), 0: errors.New("plain")} {
+		e := echo.New()
+		var status int
+		e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+			return func(c echo.Context) error {
+				if err := next(c); err == nil {
+					status = c.Response().Status
+				}
+				return nil
+			}
+		})
+		Handle(e, nsid, func(echo.Context) error { return returned })
+		e.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/xrpc/"+nsid, nil))
+		if status != want {
+			t.Errorf("%v: answered %d, want %d", returned, status, want)
 		}
 	}
 }

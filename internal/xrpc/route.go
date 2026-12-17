@@ -1,6 +1,7 @@
 package xrpc
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -35,12 +36,27 @@ func HandleMethod(e *echo.Echo, m *lexicon.Method, h echo.HandlerFunc, auth ...e
 	if m.Encoding == "" {
 		h = refuseBody(h)
 	}
+	h = writeErrors(h)
 	mws := append([]echo.MiddlewareFunc{CheckParams(m)}, auth...)
 	verb := http.MethodGet
 	if m.Procedure {
 		verb = http.MethodPost
 	}
 	e.Add(verb, pathPrefix+m.NSID, h, mws...)
+}
+
+// writeErrors answers with the *Error a handler returns. Left to echo's error
+// handler it would get the same answer, but the request log and the metrics,
+// which know only echo's errors, would count it as a 500.
+func writeErrors(h echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		err := h(e)
+		var xe *Error
+		if err != nil && !e.Response().Committed && errors.As(err, &xe) {
+			return Write(e, err)
+		}
+		return err
+	}
 }
 
 func refuseBody(h echo.HandlerFunc) echo.HandlerFunc {
@@ -74,7 +90,8 @@ func CompleteRoutes(e *echo.Echo) {
 		}
 		key := strings.ToLower(r.Path)
 		if methods[key] == nil {
-			methods[key] = &route{path: r.Path}
+			m := lexicon.MethodFor(nsid)
+			methods[key] = &route{path: r.Path, subscription: m != nil && m.Subscription}
 		}
 		if r.Method == http.MethodGet {
 			methods[key].get = true
@@ -96,8 +113,9 @@ func CompleteRoutes(e *echo.Echo) {
 }
 
 type route struct {
-	path      string
-	get, post bool
+	path         string
+	get, post    bool
+	subscription bool // served to websockets only
 }
 
 const refusalKey = "xrpc.refusal"
@@ -120,21 +138,23 @@ func judgePath(methods map[string]*route) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(e echo.Context) error {
 			r := e.Request()
-			path := strings.TrimSuffix(r.URL.EscapedPath(), "/") // one may follow a name
+			path := r.URL.EscapedPath()
 			name, ok := strings.CutPrefix(path, pathPrefix)
-			if path+"/" != pathPrefix && !ok {
+			if !ok {
 				return next(e)
 			}
+			name = strings.TrimSuffix(name, "/") // one may follow a name
+			path = pathPrefix + name
 			m := methods[strings.ToLower(path)]
 			if m != nil {
 				path = m.path
 			}
 			verb := r.Method
 			switch {
-			case name == "_health":
+			case name == "_health" && (verb == http.MethodGet || verb == http.MethodHead):
 			case !ValidName(name):
 				e.Set(refusalKey, "invalid xrpc path")
-			case m == nil:
+			case m == nil || m.subscription:
 			case verb == http.MethodPost && !m.post:
 				e.Set(refusalKey, "Incorrect HTTP method (POST) expected GET")
 			case (verb == http.MethodGet || verb == http.MethodHead) && !m.get:

@@ -6,6 +6,8 @@ import (
 	"slices"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos/cbor"
@@ -29,12 +31,44 @@ func (s *Server) spaceStore(tx *gorm.DB, did string) *spaceStore {
 	return &spaceStore{db: tx, did: did}
 }
 
-// The caller holds the account write lock. Only queue files collected by a
-// successful transaction, including when an import makes several writes.
+// spaceWriteTx runs fn in a transaction on an account's space store, under the
+// account's write lock, and has released both when it returns. fn must do
+// nothing slow, above all no network request: the lock holds up everything else
+// the account does, an admin takedown included, and on SQLite the transaction
+// holds up every other account's writes. Send what fn commits afterwards.
+//
+// It refuses an account that was taken down, deactivated or deleted since the
+// request was authenticated: those changes take the same lock.
+//
+// S3 deletes are queued under the lock too, so a new upload of the same blob
+// sees them, and only for a transaction that committed.
 func (s *Server) spaceWriteTx(ctx context.Context, did string, fn func(*spaceStore) error) error {
+	return s.spaceTx(ctx, did, false, fn)
+}
+
+// spaceImportTx is spaceWriteTx for the import methods, which an account uses
+// while it is deactivated, before its migration here is complete.
+func (s *Server) spaceImportTx(ctx context.Context, did string, fn func(*spaceStore) error) error {
+	return s.spaceTx(ctx, did, true, fn)
+}
+
+func (s *Server) spaceTx(ctx context.Context, did string, deactivatedOK bool, fn func(*spaceStore) error) error {
+	unlock := s.lockRepoWrite(did)
+	defer unlock()
 	var st *spaceStore
 	err := s.db.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		st = s.spaceStore(tx, did)
+		var account models.Repo
+		err := tx.Select("deactivated", "takedown_ref").Where("did = ?", did).Take(&account).Error
+		switch {
+		case notFound(err):
+			return xrpc.NewError(403, "AccountNotFound", "Account not found")
+		case err != nil:
+			return err
+		}
+		if err := assertAccountWrites(&account, deactivatedOK); err != nil {
+			return err
+		}
 		return fn(st)
 	})
 	if err == nil {
@@ -114,6 +148,17 @@ func (st *spaceStore) putSpacePolicy(uri string, policy *spacePolicy) error {
 	}).Create(&models.SpacePolicy{Did: st.did, Uri: uri, PolicyJson: j}).Error
 }
 
+// byBytes is a text column ordered and compared by its bytes, as SQLite does.
+// Postgres otherwise goes by the locale the database was created with, and
+// en_US sorts punctuation and case differently. Revs and CIDs, of one case and
+// without punctuation, sort the same either way.
+func (st *spaceStore) byBytes(column string) string {
+	if st.db.Dialector.Name() == "postgres" {
+		return column + ` COLLATE "C"`
+	}
+	return column
+}
+
 // listedSpace is a space the account holds a repo in or governs, with the
 // state of its repo in it. SpaceRev is the latest revision in the space's
 // writer set, which is only kept for the spaces the account governs.
@@ -129,7 +174,7 @@ func (st *spaceStore) listSpaces(limit int, cursor, typ, authority string) ([]li
 		Select("s.uri AS uri, r.rev AS repo_rev, r.set_hash AS set_hash, "+
 			"(SELECT MAX(w.space_rev) FROM space_writers w WHERE w.did = s.did AND w.space = s.uri) AS space_rev").
 		Joins("LEFT JOIN space_repos r ON r.did = s.did AND r.space = s.uri").
-		Where("s.did = ? AND s.deleted_at IS NULL", st.did).Order("s.uri asc").Limit(limit)
+		Where("s.did = ? AND s.deleted_at IS NULL", st.did).Order(st.byBytes("s.uri") + " asc").Limit(limit)
 	if authority != "" {
 		q = q.Where("s.authority = ?", authority)
 	}
@@ -137,7 +182,7 @@ func (st *spaceStore) listSpaces(limit int, cursor, typ, authority string) ([]li
 		q = q.Where("s.type = ?", typ)
 	}
 	if cursor != "" {
-		q = q.Where("s.uri > ?", cursor)
+		q = q.Where(st.byBytes("s.uri")+" > ?", cursor)
 	}
 	var rows []listedSpace
 	qerr := q.Scan(&rows).Error
@@ -163,8 +208,12 @@ func (st *spaceStore) getRecord(uri string) (*models.SpaceRecord, error) {
 }
 
 func (st *spaceStore) getRecordCid(uri string) (*cbor.CID, error) {
-	rec, err := st.getRecord(uri)
-	if err != nil || rec == nil {
+	var rec models.SpaceRecord
+	err := st.db.Select("cid").Where("did = ? AND uri = ?", st.did, uri).Take(&rec).Error
+	if notFound(err) {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, err
 	}
 	c, err := cbor.ParseCIDString(rec.Cid)
@@ -174,13 +223,18 @@ func (st *spaceStore) getRecordCid(uri string) (*cbor.CID, error) {
 	return &c, nil
 }
 
-func (st *spaceStore) listRecords(uri string, limit int, cursor string, collection string) ([]models.SpaceRecord, error) {
-	q := st.db.Where("did = ? AND space = ?", st.did, uri).Order("uri desc").Limit(limit)
+// listRecords pages a repo's records, newest rkey first. With excludeValues
+// their values are not read.
+func (st *spaceStore) listRecords(uri string, limit int, cursor string, collection string, excludeValues bool) ([]models.SpaceRecord, error) {
+	q := st.db.Where("did = ? AND space = ?", st.did, uri).Order(st.byBytes("uri") + " desc").Limit(limit)
+	if excludeValues {
+		q = q.Omit("value")
+	}
 	if collection != "" {
 		q = q.Where("collection = ?", collection)
 	}
 	if cursor != "" {
-		q = q.Where("uri < ?", cursor)
+		q = q.Where(st.byBytes("uri")+" < ?", cursor)
 	}
 	var rows []models.SpaceRecord
 	qerr := q.Find(&rows).Error
@@ -195,14 +249,6 @@ func (st *spaceStore) listCollections(uri string) ([]string, error) {
 	return cols, qerr
 }
 
-// allRecords returns every record of this account's repo in a space, ordered
-// by uri.
-func (st *spaceStore) allRecords(uri string) ([]models.SpaceRecord, error) {
-	var rows []models.SpaceRecord
-	qerr := st.db.Where("did = ? AND space = ?", st.did, uri).Order("uri asc").Find(&rows).Error
-	return rows, qerr
-}
-
 type oplogRow struct {
 	models.SpaceRecordOplog
 	Value []byte
@@ -210,12 +256,14 @@ type oplogRow struct {
 
 // listRepoOps pages the oplog. Joining on the op's cid as well as its uri
 // leaves out the values of ops a later one superseded.
-func (st *spaceStore) listRepoOps(uri string, limit int, since string, cursorRev string, cursorIdx int, hasCursor bool) ([]oplogRow, error) {
-	q := st.db.Table("space_record_oplogs AS o").
-		Select("o.*, r.value AS value").
-		Joins("LEFT JOIN space_records r ON r.uri = o.uri AND r.cid = o.cid AND r.did = o.did").
+func (st *spaceStore) listRepoOps(uri string, limit int, since string, cursorRev string, cursorIdx int, hasCursor, excludeValues bool) ([]oplogRow, error) {
+	q := st.db.Table("space_record_oplogs AS o").Select("o.*").
 		Where("o.did = ? AND o.space = ?", st.did, uri).
 		Order("o.rev asc").Order("o.idx asc").Limit(limit)
+	if !excludeValues {
+		q = q.Select("o.*, r.value AS value").
+			Joins("LEFT JOIN space_records r ON r.uri = o.uri AND r.cid = o.cid AND r.did = o.did")
+	}
 	if since != "" {
 		q = q.Where("o.rev > ?", since)
 	}
@@ -258,12 +306,12 @@ func (st *spaceStore) removeAllMembers(uri string) error {
 
 // listMembers pages the member list. A limit of 0 lists every member.
 func (st *spaceStore) listMembers(uri string, limit int, cursor string) ([]models.MemberspaceMember, error) {
-	q := st.db.Where("did = ? AND space = ?", st.did, uri).Order("member_did asc")
+	q := st.db.Where("did = ? AND space = ?", st.did, uri).Order(st.byBytes("member_did") + " asc")
 	if limit > 0 {
 		q = q.Limit(limit)
 	}
 	if cursor != "" {
-		q = q.Where("member_did > ?", cursor)
+		q = q.Where(st.byBytes("member_did")+" > ?", cursor)
 	}
 	var rows []models.MemberspaceMember
 	qerr := q.Find(&rows).Error
@@ -278,7 +326,7 @@ type spaceWrite struct {
 	Uri        string
 	Record     *space.SerializedRecord
 	Status     string // validationStatus, empty when not validated
-	Blobs      []cbor.CID
+	Blobs      []lexdata.Blob
 }
 
 type spaceCommit struct {
@@ -313,9 +361,6 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 		return nil, err
 	}
 	rev := nextTID(prevRev)
-	if err := st.assertBlobsUploaded(writes); err != nil {
-		return nil, err
-	}
 	var ops []models.SpaceRecordOplog
 	var dropped []string
 	keep := make(map[string]bool)
@@ -366,7 +411,7 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 				return nil, err
 			}
 			for _, b := range w.Blobs {
-				keep[b.String()] = true
+				keep[b.Ref.String()] = true
 			}
 		}
 		repo.ApplyOp(space.RepoOp{Collection: w.Collection, Rkey: w.Rkey, Cid: cur, Prev: prev})
@@ -386,6 +431,9 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 		return nil, err
 	}
 	if err := st.db.Create(&ops).Error; err != nil {
+		return nil, err
+	}
+	if err := st.claimBlobs(writes); err != nil {
 		return nil, err
 	}
 	// Preserve uploads even when a later write in the batch removes the link.
@@ -415,12 +463,12 @@ func (st *spaceStore) ensureRepo(ref space.Ref) error {
 }
 
 // setRecordBlobs replaces the blobs a space record references.
-func (st *spaceStore) setRecordBlobs(recordURI string, blobs []cbor.CID) error {
+func (st *spaceStore) setRecordBlobs(recordURI string, blobs []lexdata.Blob) error {
 	if err := st.db.Where("record_uri = ?", recordURI).Delete(&models.SpaceRecordBlob{}).Error; err != nil {
 		return err
 	}
 	for _, b := range blobs {
-		if err := st.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.SpaceRecordBlob{Did: st.did, BlobCid: b.String(), RecordUri: recordURI}).Error; err != nil {
+		if err := st.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.SpaceRecordBlob{Did: st.did, BlobCid: b.Ref.String(), RecordUri: recordURI}).Error; err != nil {
 			return err
 		}
 	}

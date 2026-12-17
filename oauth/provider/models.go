@@ -30,17 +30,23 @@ func (ca ClientAuth) Value() (driver.Value, error) {
 	return json.Marshal(ca)
 }
 
+// ParRequest is the parameters of an authorization request, as stored with the
+// request and then with the session. Fields added later are absent from rows
+// written before them.
 type ParRequest struct {
 	AuthenticateClientRequestBase
-	ResponseType        string  `form:"response_type" json:"response_type" query:"response_type" validate:"required"`
-	CodeChallenge       *string `form:"code_challenge" json:"code_challenge" query:"code_challenge" validate:"required"`
-	CodeChallengeMethod string  `form:"code_challenge_method" json:"code_challenge_method" query:"code_challenge_method" validate:"required"`
-	State               string  `form:"state" json:"state" query:"state" validate:"required"`
-	RedirectURI         string  `form:"redirect_uri" json:"redirect_uri" query:"redirect_uri" validate:"required"`
-	Scope               string  `form:"scope" json:"scope" query:"scope" validate:"required"`
-	LoginHint           *string `form:"login_hint" query:"login_hint" json:"login_hint,omitempty"`
-	DpopJkt             *string `form:"dpop_jkt" query:"dpop_jkt" json:"dpop_jkt,omitempty"`
-	ResponseMode        *string `form:"response_mode" json:"response_mode,omitempty" query:"response_mode"`
+	ResponseType        string  `json:"response_type"`
+	CodeChallenge       *string `json:"code_challenge"`
+	CodeChallengeMethod string  `json:"code_challenge_method"`
+	// State is nil when the client sent none, and then goes unmentioned in
+	// the redirect back.
+	State        *string `json:"state,omitempty"`
+	RedirectURI  string  `json:"redirect_uri"`
+	Scope        string  `json:"scope"`
+	LoginHint    *string `json:"login_hint,omitempty"`
+	DpopJkt      *string `json:"dpop_jkt,omitempty"`
+	ResponseMode *string `json:"response_mode,omitempty"`
+	Prompt       *string `json:"prompt,omitempty"`
 }
 
 func (opr *ParRequest) Scan(value any) error {

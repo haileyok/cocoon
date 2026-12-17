@@ -273,7 +273,7 @@ func TestAdminUpdateSubjectStatusUnknownDid(t *testing.T) {
 				wantCode, want = 200, "{"+subject+status+"}"
 			}
 			code, resp := adminCall(t, s, http.MethodPost, "/xrpc/com.atproto.admin.updateSubjectStatus", "{"+subject+status+"}")
-			if code != wantCode || !sameJSON(resp, want) {
+			if code != wantCode || !sameBody(resp, want) {
 				t.Fatalf("got %d %s, want %d %s", code, resp, wantCode, want)
 			}
 			if types := eventTypesFor(t, s, "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"); len(types) != 0 {

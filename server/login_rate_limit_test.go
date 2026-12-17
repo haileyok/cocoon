@@ -142,7 +142,7 @@ func TestDeleteAccountLimitGroupsIPv6(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.deleteAccount", nil)
 	call := func(ip string) bool {
 		r.RemoteAddr = net.JoinHostPort(ip, "1234")
-		return s.allowDeleteAccount(e.NewContext(r, nil))
+		return s.allowDeleteAccount(e.NewContext(r, httptest.NewRecorder()))
 	}
 	for i := range deleteAccountLimit {
 		if !call(fmt.Sprintf("2001:db8:1:0::%x", i+1)) {
@@ -176,7 +176,7 @@ func TestDeleteAccountLimitGroupsIPv6(t *testing.T) {
 // loginFrom sends l attempts from a client address.
 func loginFrom(l *loginLimiter) func(ip, identifier string, now time.Time) bool {
 	r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.createSession", nil)
-	c := echo.New().NewContext(r, nil)
+	c := echo.New().NewContext(r, httptest.NewRecorder())
 	return func(ip, identifier string, now time.Time) bool {
 		r.RemoteAddr = net.JoinHostPort(ip, "1234")
 		return l.allow(c, identifier, now)

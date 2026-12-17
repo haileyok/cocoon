@@ -16,6 +16,7 @@ import (
 // and that the same failures with the client still there stay 500.
 func TestClientClosedRequest(t *testing.T) {
 	e := echo.New()
+	e.Use(compress)
 	e.Use(clientClosedRequest)
 	e.GET("/written", func(c echo.Context) error { return helpers.ServerError(c, nil) })
 	e.GET("/returned", func(c echo.Context) error { return errors.New("context canceled") })

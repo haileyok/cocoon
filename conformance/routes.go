@@ -25,7 +25,7 @@ var (
 	reRefRouter  = regexp.MustCompile(`(?:router|route)\.(get|post|options|put|delete|use)\(\s*'(/[^']*)'`)
 	reRefEntry   = regexp.MustCompile(`'(/(?:oauth|\.well-known|account)[^']*)'`)
 	reEcho       = regexp.MustCompile(`s\.echo\.(GET|POST|PUT|DELETE)\("([^"]+)"(?:\+([A-Za-z]+))?`)
-	reEchoQuery  = regexp.MustCompile(`(?:\b(?:query|procedure|method)\(|NSID: *)"([a-zA-Z.]+)"`)
+	reEchoQuery  = regexp.MustCompile(`(?:\b(?:query|procedure|method|handleMethod)\(|NSID: *)"([a-zA-Z.]+)"`)
 	reCreateNSID = regexp.MustCompile(`createAgentNSID\s*=\s*"([^"]+)"`)
 )
 

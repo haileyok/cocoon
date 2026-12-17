@@ -142,6 +142,11 @@ func main() {
 				EnvVars: []string{"COCOON_SPACES_MIGRATION_JITTER_WINDOW"},
 				Value:   24 * time.Hour,
 			},
+			&cli.BoolFlag{
+				Name:    "space-write-limits",
+				Usage:   "limit each account's space writes to 5,000 points an hour and 35,000 a day (a create costs 3, a put 2, a delete 1)",
+				EnvVars: []string{"COCOON_SPACE_WRITE_LIMITS"},
+			},
 			&cli.StringFlag{
 				Name:    "smtp-user",
 				EnvVars: []string{"COCOON_SMTP_USER"},
@@ -215,7 +220,23 @@ func main() {
 			},
 			&cli.StringFlag{
 				Name:    "fallback-proxy",
+				Usage:   "AppView that requests go to when they name no service, as did#service_id (e.g. did:web:api.bsky.app#bsky_appview)",
 				EnvVars: []string{"COCOON_FALLBACK_PROXY"},
+			},
+			&cli.StringFlag{
+				Name:    "mod-proxy",
+				Usage:   "moderation service that tools.ozone.* requests go to when they name none, as did#service_id",
+				EnvVars: []string{"COCOON_MOD_PROXY"},
+			},
+			&cli.StringFlag{
+				Name:    "report-proxy",
+				Usage:   "moderation service that reports go to when they name none, as did#service_id (default: the mod-proxy)",
+				EnvVars: []string{"COCOON_REPORT_PROXY"},
+			},
+			&cli.StringFlag{
+				Name:    "appview-cdn-url-pattern",
+				Usage:   "where the AppView's CDN has an account's images, with %s for the preset, the DID and the CID",
+				EnvVars: []string{"COCOON_APPVIEW_CDN_URL_PATTERN"},
 			},
 			&cli.StringFlag{
 				Name:    "plc-url",
@@ -313,9 +334,13 @@ var runServe = &cli.Command{
 			BlobUploadLimit:   cmd.Int64("blob-upload-limit"),
 			BlockstoreVariant: server.MustReturnBlockstoreVariant(cmd.String("blockstore-variant")),
 			FallbackProxy:     cmd.String("fallback-proxy"),
+			ModProxy:          cmd.String("mod-proxy"),
+			ReportProxy:       cmd.String("report-proxy"),
+			AppViewCDNPattern: cmd.String("appview-cdn-url-pattern"),
 			PlcURL:            cmd.String("plc-url"),
 			YubicoClientID:    cmd.String("yubico-client-id"),
 			YubicoAPIKey:      cmd.String("yubico-api-key"),
+			SpaceWriteLimits:  cmd.Bool("space-write-limits"),
 			SpacesMigration: server.SpacesMigrationConfig{
 				State:           cmd.String("spaces-migration"),
 				PublishInterval: cmd.Duration("spaces-migration-publish-interval"),

@@ -99,10 +99,14 @@ func TestIssueScopeLimitsIncludeToNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertNoOutOfNamespaceGrant(t, got)
-	for _, want := range []string{"atproto", "include:com.evilapp.auth", "repo:com.evilapp.thing", "rpc:com.evilapp.getThing?aud=*"} {
-		if !hasScope(got, want) {
-			t.Errorf("legitimate grant %q missing from %q", want, got)
-		}
+	// As in the reference, the set's permissions take the place of the
+	// include: scope, ahead of the others.
+	if want := "repo:com.evilapp.thing rpc:com.evilapp.getThing?aud=* atproto"; got != want {
+		t.Errorf("issued %q, want %q", got, want)
+	}
+	// The consent screen also names the set.
+	if got := s.expandScopes(context.Background(), "atproto include:com.evilapp.auth", "did:plc:alice"); got != "include:com.evilapp.auth repo:com.evilapp.thing rpc:com.evilapp.getThing?aud=* atproto" {
+		t.Errorf("for display: %q", got)
 	}
 }
 
@@ -261,7 +265,7 @@ func TestRefreshShrinksLegacyIncludeGrant(t *testing.T) {
 			for _, scope := range []string{resp.Scope, stored.Parameters.Scope, stored.RequestedScope} {
 				assertNoOutOfNamespaceGrant(t, scope)
 			}
-			if !hasScope(resp.Scope, "repo:com.evilapp.thing") || !hasScope(resp.Scope, "include:com.evilapp.auth") {
+			if !hasScope(resp.Scope, "repo:com.evilapp.thing") {
 				t.Errorf("legitimate grant lost: %q", resp.Scope)
 			}
 			if stored.RequestedScope != "atproto include:com.evilapp.auth" {
@@ -431,7 +435,7 @@ func TestRefreshLegacyUnparseableInclude(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := postToken(t, s, url.Values{"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {"legacy-refresh"}})
-	const want = "atproto include:com.other.auth repo:com.other.thing include:com.evilapp.auth?aud=did:web:example.com"
+	const want = "repo:com.other.thing atproto include:com.evilapp.auth?aud=did:web:example.com"
 	if got.Scope != want {
 		t.Fatalf("scope = %q, want %q", got.Scope, want)
 	}

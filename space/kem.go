@@ -91,7 +91,7 @@ func Decapsulate(authorKem *atcrypto.P256PrivateKey, keyShare string) ([]byte, e
 
 // p256DIDKey parses a P-256 did:key as an ECDH public key.
 func p256DIDKey(didKey string) (*ecdh.PublicKey, error) {
-	pub, err := atcrypto.ParsePublicDIDKey(didKey)
+	pub, err := ParseDIDKey(didKey)
 	if err != nil {
 		return nil, &KemError{Message: "invalid KEM key", Cause: err}
 	}

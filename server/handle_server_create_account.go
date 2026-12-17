@@ -84,7 +84,7 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "createAccount")
 
-	token, err := optionalServiceToken(e.Request().Header)
+	token, err := optionalServiceToken(e)
 	if err != nil {
 		return nil, err
 	}

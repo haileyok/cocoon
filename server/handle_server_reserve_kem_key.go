@@ -8,8 +8,8 @@ import (
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
-	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
 
@@ -33,16 +33,8 @@ func (s *Server) handleServerReserveKemKey(e echo.Context) error {
 	logger := s.logger.With("name", "handleServerReserveKemKey")
 
 	var req ServerReserveKemKeyRequest
-	if err := e.Bind(&req); err != nil {
-		return helpers.InputError(e, nil)
-	}
-	if req.Did != nil && *req.Did == "" {
-		req.Did = nil
-	}
-	if req.Did != nil {
-		if _, err := atmos.ParseDID(*req.Did); err != nil {
-			return helpers.InputError(e, nil)
-		}
+	if err := xrpc.Bind(e, "com.atproto.server.reserveKemKey", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 	if !s.allowKeyReservation(e, "kem") {
 		return rateLimitExceeded(e)

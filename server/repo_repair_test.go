@@ -639,7 +639,7 @@ func TestRepairRequiresCommittedWrite(t *testing.T) {
 		failCommit bool
 	}{
 		{name: "stale record", code: 400, want: "InvalidSwap", staleSwap: true},
-		{name: "create permission only", code: 403, want: "insufficient_scope", scopes: []string{"repo:app.bsky.feed.post?action=create"}},
+		{name: "create permission only", code: 403, want: "ScopeMissingError", scopes: []string{"repo:app.bsky.feed.post?action=create"}},
 		{name: "no change", code: 200, record: post("old")},
 		{name: "commit event fails", code: 500, failCommit: true},
 		// Refused by blob verification in indexRecords, inside the write's

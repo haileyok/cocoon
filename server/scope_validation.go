@@ -8,27 +8,32 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/scopes"
 )
 
-// validateRequestedScopes parses the requested scope string and rejects any
-// syntactically-invalid scope. Each `include:<nsid>` is resolved against the
-// permission-set resolver; an include that does not resolve to a real
-// permission-set lexicon is rejected. When no resolver is configured, include
-// resolution is skipped (parsing/syntactic validation still applies).
+// unresolvedLexicon refuses a scope that names a lexicon that could not be
+// used. The cause stays in the logs: it can name internal addresses.
+func unresolvedLexicon(code, nsid string, cause error) error {
+	return oautherr.New(code, "Unable to resolve Lexicon schema "+nsid, cause)
+}
+
+// validateRequestedScopes checks that what the requested scopes refer to
+// exists. Each `include:<nsid>` must resolve to a real permission-set lexicon.
+// When no resolver is configured there is nothing to check against. Scopes
+// must already have been filtered by scopes.FilterSupported.
 //
 // Every concrete space type a scope names, directly or through an include:
 // set, must resolve to a valid space type declaration, as the reference
 // requires before it shows the consent screen: the declaration's name is what
 // the user is asked to approve, and a bare grant takes its collections from it.
 func (s *Server) validateRequestedScopes(ctx context.Context, scope string) error {
-	parsed, err := scopes.ParseList(scope)
-	if err != nil {
-		return err
-	}
-
 	spaceTypes := map[string]bool{}
-	for _, sc := range parsed {
+	for _, raw := range strings.Fields(scope) {
+		sc, err := scopes.Parse(raw)
+		if err != nil {
+			continue // it grants nothing
+		}
 		switch sc.Resource {
 		case scopes.ResourceSpace:
 			if sc.Space != nil {
@@ -43,14 +48,14 @@ func (s *Server) validateRequestedScopes(ctx context.Context, scope string) erro
 				err = errors.New("empty permission set")
 			}
 			if err != nil {
-				return fmt.Errorf("include scope %q could not be resolved: %w", sc.Raw, err)
+				return unresolvedLexicon(invalidScope, sc.Nsid, err)
 			}
 			if sr, ok := s.scopeResolver.(scopes.SpacePermissionSetResolver); ok {
 				// Issuance fails on this too, after the code is consumed;
 				// fail here instead, before the user is sent to consent.
 				perms, err := sr.ResolveSpacePermissions(ctx, sc.Nsid)
 				if err != nil {
-					return fmt.Errorf("include scope %q space permissions could not be resolved: %w", sc.Raw, err)
+					return unresolvedLexicon(invalidScope, sc.Nsid, err)
 				}
 				for _, p := range perms {
 					spaceTypes[p.Type] = true
@@ -79,7 +84,7 @@ func (s *Server) validateSpaceTypes(ctx context.Context, types map[string]bool) 
 	sort.Strings(names)
 	for _, t := range names {
 		if _, err := r.ResolveSpaceCollections(ctx, t); err != nil {
-			return fmt.Errorf("space type %q declaration could not be retrieved: %w", t, err)
+			return unresolvedLexicon(invalidScope, t, err)
 		}
 	}
 	return nil
@@ -92,12 +97,12 @@ func (s *Server) validateSpaceTypes(ctx context.Context, types map[string]bool) 
 // list.
 func checkDeclaredScopes(requested, declared string) error {
 	if declared == "" {
-		return errors.New("client has no declared scopes in its metadata")
+		return oautherr.New(invalidScope, "Client has no declared scopes in its metadata", nil)
 	}
 	declaredScopes := strings.Split(declared, " ")
 	for _, sc := range strings.Split(requested, " ") {
 		if !slices.Contains(declaredScopes, sc) {
-			return fmt.Errorf("scope %q is not declared in the client metadata", sc)
+			return oautherr.New(invalidScope, fmt.Sprintf("Scope %q is not declared in the client metadata", sc), nil)
 		}
 	}
 	return nil

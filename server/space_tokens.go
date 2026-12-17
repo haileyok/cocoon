@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
@@ -39,7 +40,7 @@ func (s *Server) fetchDidDoc(ctx context.Context, did string, fresh bool) (*iden
 func didDocKey(doc *identity.DidDoc, keyID string) (string, bool) {
 	for _, vm := range doc.VerificationMethods {
 		if (vm.Id == "#"+keyID || vm.Id == doc.Id+"#"+keyID) && vm.Controller == doc.Id {
-			pub, err := atcrypto.ParsePublicMultibase(vm.PublicKeyMultibase)
+			pub, err := space.ParseDIDKey("did:key:" + vm.PublicKeyMultibase)
 			if err != nil {
 				return "", false
 			}
@@ -93,7 +94,7 @@ func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 func (s *Server) verifySpaceToken(ctx context.Context, typ space.TokenType, jwt string) (*space.Token, error) {
 	tok, err := space.VerifySpaceToken(typ, jwt, space.VerifyTokenOpts{GetSigningKey: s.resolveSpaceKey(ctx)})
 	if err != nil {
-		var xe *xrpcError
+		var xe *xrpc.Error
 		if errors.As(err, &xe) {
 			return nil, xe
 		}
@@ -115,29 +116,17 @@ func verifyRequestSignature(e echo.Context, keyID string) error {
 	return nil
 }
 
-// authorizationToken splits an Authorization header into scheme and token.
-func authorizationToken(e echo.Context) (string, string, error) {
-	v := e.Request().Header.Get("Authorization")
-	if v == "" {
-		return "", "", nil
-	}
-	parts := strings.Split(v, " ")
-	if len(parts) != 2 {
-		return "", "", errInvalid("InvalidToken", "Malformed authorization header")
-	}
-	return parts[0], parts[1], nil
-}
-
 // verifySpaceCredentialRequest verifies a request presenting a space
 // credential: the credential, the request signature by its bound key, and
 // that it has not been revoked. Handlers check the space and audience.
 func (s *Server) verifySpaceCredentialRequest(e echo.Context) (*spaceCredentialAuth, error) {
+	setAuthHeaders(e)
 	ctx := e.Request().Context()
-	scheme, jwt, err := authorizationToken(e)
+	scheme, jwt, err := parseAuthorization(e.Request())
 	if err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(scheme, space.CredentialScheme) || jwt == "" {
+	if scheme != space.CredentialScheme || jwt == "" {
 		return nil, errAuthRequired("MissingJwt", "missing space credential")
 	}
 	tok, err := s.verifySpaceToken(ctx, space.TokenCredential, jwt)
@@ -206,7 +195,7 @@ func (s *Server) verifyDelegationToken(ctx context.Context, jwt string) (*delega
 		}
 		return &delegationAuth{userDid: tok.Payload.Iss, space: ref.String()}, nil
 	}()
-	var xe *xrpcError
+	var xe *xrpc.Error
 	if errors.As(err, &xe) && xe.Status == 401 {
 		return nil, errInvalid("InvalidDelegationToken", "%s", xe.Message)
 	}
@@ -282,15 +271,35 @@ type serviceAuthClaims struct {
 	Lxm string `json:"lxm"`
 }
 
+// spaceServiceAuth is the auth middleware of a method that takes service auth.
+// Its handler gets the claims from serviceAuthOf, and has to check the audience.
+func (s *Server) spaceServiceAuth(lxm string) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(e echo.Context) error {
+			claims, err := s.verifyServiceAuth(e, lxm)
+			if err != nil {
+				return xrpc.Write(e, err)
+			}
+			e.Set("serviceAuth", claims)
+			return next(e)
+		}
+	}
+}
+
+func serviceAuthOf(e echo.Context) *serviceAuthClaims {
+	return e.Get("serviceAuth").(*serviceAuthClaims)
+}
+
 // verifyServiceAuth verifies a service auth JWT for a method, leaving the
 // audience to the caller. The issuer may carry a service fragment.
 func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClaims, error) {
+	setAuthHeaders(e)
 	ctx := e.Request().Context()
-	scheme, jwt, err := authorizationToken(e)
+	scheme, jwt, err := parseAuthorization(e.Request())
 	if err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(scheme, "Bearer") || jwt == "" {
+	if scheme != schemeBearer || jwt == "" {
 		return nil, errAuthRequired("MissingJwt", "missing jwt")
 	}
 	parts := strings.Split(jwt, ".")
@@ -344,7 +353,7 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 		if !ok {
 			return nil, errAuthRequired("", "missing or bad key in did doc")
 		}
-		pub, err := atcrypto.ParsePublicDIDKey(didKey)
+		pub, err := space.ParseDIDKey(didKey)
 		if err != nil {
 			return nil, errAuthRequired("", "missing or bad key in did doc")
 		}
@@ -414,7 +423,7 @@ func (s *Server) resolveNotifyTarget(ctx context.Context, iss, service, lxm stri
 	if err != nil {
 		return nil, err
 	}
-	return &notifyTarget{endpoint: strings.TrimRight(ep, "/"), headers: map[string]string{"Authorization": "Bearer " + tok}}, nil
+	return &notifyTarget{endpoint: ep, headers: map[string]string{"Authorization": "Bearer " + tok}}, nil
 }
 
 var errNoTarget = fmt.Errorf("could not resolve target")

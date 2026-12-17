@@ -53,7 +53,3 @@
   endpoint: GET /xrpc/_health
   path: body\.version
 
-- id: account-count
-  reason: The counters cover every account on the server, and the two servers accept different signups during a run.
-  endpoint: GET /xrpc/_health
-  path: body\.spacesMigration\.(total|storesMigrated|keysPublished)
