@@ -38,6 +38,10 @@ func bodyLimitForRoute(path string) int64 {
 }
 
 func payloadTooLarge(e echo.Context) error {
+	if e.Request().ProtoMajor == 1 {
+		// Otherwise net/http waits for the rest of the body before it answers.
+		e.Response().Header().Set("Connection", "close")
+	}
 	return xrpc.Fail(e, http.StatusRequestEntityTooLarge, "PayloadTooLargeError", "request entity too large")
 }
 
