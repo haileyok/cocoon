@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -198,6 +199,41 @@ func TestWriterThatNeverPauses(t *testing.T) {
 	// One turn of the other and a millisecond, with room for a busy machine.
 	if longest > 500*time.Millisecond {
 		t.Errorf("a writer waited %v", longest)
+	}
+}
+
+// A writer whose request ends just as its turn comes passes the turn on.
+func TestGivingUpPassesTheTurnOn(t *testing.T) {
+	woken := 0
+	for range 500 {
+		lock := turn{maxWait: 2 * time.Second}
+		if err := lock.take(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		queued := func(n int) {
+			for waiting := -1; waiting != n; runtime.Gosched() {
+				_, waiting = lock.state()
+			}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- lock.take(ctx) }()
+		queued(1)
+		go func() { second <- lock.take(t.Context()) }()
+		queued(2)
+		lock.end()
+		cancel()
+		if <-first == nil {
+			woken++
+			lock.end()
+		}
+		if err := <-second; err != nil {
+			t.Fatalf("the writer behind it: %v", err)
+		}
+		lock.end()
+	}
+	if woken == 0 {
+		t.Error("the first writer never got its turn: the test shows nothing")
 	}
 }
 
