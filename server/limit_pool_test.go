@@ -407,3 +407,24 @@ func TestLimitPoolRefusesOtherWindows(t *testing.T) {
 	}()
 	p.allow(limitRule{limits: []rateLimit{{time.Hour, 5}}}, "c", time.Now())
 }
+
+// A rule with a hotAt has one limit, as a key's heat is only updated when it
+// is charged (see checkRule). The check holds on every call, not only the one
+// that fixes a pool's windows.
+func TestLimitPoolHotAtNeedsOneWindow(t *testing.T) {
+	two := []rateLimit{{time.Minute, 5}, {time.Hour, 50}}
+	for _, used := range []bool{false, true} {
+		var p limitPool
+		if used {
+			p.allow(limitRule{limits: two}, "a", time.Now())
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("a rule with a hotAt and two limits did not panic (pool already used: %v)", used)
+				}
+			}()
+			p.allow(limitRule{limits: two, hotAt: 3}, "b", time.Now())
+		}()
+	}
+}

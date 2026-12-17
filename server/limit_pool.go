@@ -18,10 +18,11 @@ type rateLimit struct {
 type limitRule struct {
 	limits  []rateLimit // one or two (maxLimitWindows)
 	maxKeys int         // 0 means defaultPoolKeys; noKeyCap means no cap
-	// hotAt, if positive, makes a key hot once one of its live windows has
-	// counted hotAt events. Eviction takes hot keys only when no other key
-	// is left, so pushing a hot key out takes filling the tier with hot
-	// keys, hotAt events each, rather than one event per key.
+	// hotAt, if positive, makes a key hot once its live window has counted
+	// hotAt events. Eviction takes hot keys only when no other key is left,
+	// so pushing a hot key out takes filling the tier with hot keys, hotAt
+	// events each, rather than one event per key. A rule with a hotAt has
+	// one limit (see checkRule).
 	hotAt int
 }
 
@@ -163,7 +164,7 @@ func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite 
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.fixWindows(r.limits)
+	p.checkRule(r)
 	type count struct {
 		tier    *limitTier
 		key     string
@@ -211,10 +212,22 @@ func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite 
 	return true
 }
 
-// fixWindows records the pool's windows on its first call and panics if a
+// checkRule panics if r can't be used with the pool. A rule with a hotAt
+// has one limit: heat runs only when a key is charged, so a key's place in
+// the hot list is as of its last charge. With one window that is exact, as a
+// key whose window has finished is dropped (dropFinished) before anything is
+// evicted, or restarted and reheated if charged. With two, a key hot in its
+// shorter window would stay hot after that window finished, and be evicted
+// last, for as long as its longer window ran.
+//
+// It also records the pool's windows on its first call and panics if a
 // later call's differ: the live lists are only in finishing order if every
 // key's window i has the same length.
-func (p *limitPool) fixWindows(limits []rateLimit) {
+func (p *limitPool) checkRule(r limitRule) {
+	if r.hotAt > 0 && len(r.limits) > 1 {
+		panic(fmt.Sprintf("limitPool: hotAt %d with %d limits, want one", r.hotAt, len(r.limits)))
+	}
+	limits := r.limits
 	if p.nwin == 0 {
 		if len(limits) == 0 || len(limits) > maxLimitWindows {
 			panic(fmt.Sprintf("limitPool: %d limits, want 1 to %d", len(limits), maxLimitWindows))
