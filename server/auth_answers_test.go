@@ -88,6 +88,8 @@ func TestAuthorizationHeader(t *testing.T) {
 		{"GET", getSessionPath, "Basic YWRtaW46Y29ycmVjdA==", unexpected},
 		{"GET", getSessionPath, "Atproto-Space-Credential abc", unexpected},
 		{"GET", getSessionPath, "Bearer abc", authAnswer{400, "InvalidToken", "Token could not be verified"}},
+		{"GET", "/xrpc/app.bsky.actor.getPreferences", "Bearer", malformed},
+		{"GET", "/xrpc/app.bsky.actor.getPreferences", "Token abc", authAnswer{400, "InvalidToken", "Unsupported authorization type: Token"}},
 		{"POST", "/xrpc/com.atproto.server.refreshSession", "", missing},
 		{"POST", "/xrpc/com.atproto.server.refreshSession", "Basic YWRtaW46Y29ycmVjdA==", missing},
 		{"POST", "/xrpc/com.atproto.server.refreshSession", "Bearer", malformed},
@@ -109,9 +111,10 @@ func TestAuthorizationHeader(t *testing.T) {
 			t.Errorf("%s with %.40q:\n got %v\nwant %v", tc.path, tc.header, got, tc.want)
 		}
 		// As in the reference, a header that can't be read is refused before
-		// these are set, except where a refresh token is wanted. No cache keeps
-		// a 400 unasked.
-		unread := (got == malformed || strings.HasPrefix(got.Message, "Unsupported")) && tc.path != "/xrpc/com.atproto.server.refreshSession"
+		// these are set, except where a refresh token is wanted or a moderation
+		// service may ask. No cache keeps a 400 unasked.
+		unread := (got == malformed || strings.HasPrefix(got.Message, "Unsupported")) &&
+			tc.path != "/xrpc/com.atproto.server.refreshSession" && tc.path != "/xrpc/app.bsky.actor.getPreferences"
 		private := h.Get("Cache-Control") == "private" && strings.Contains(strings.Join(h.Values("Vary"), ", "), "Authorization")
 		if private == unread {
 			t.Errorf("%s with %.40q: Cache-Control %q, Vary %q", tc.path, tc.header, h.Get("Cache-Control"), h.Values("Vary"))

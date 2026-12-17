@@ -65,7 +65,8 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 		isRefresh := e.Path() == "/xrpc/com.atproto.server.refreshSession"
 		isDelete := e.Path() == "/xrpc/com.atproto.server.deleteSession"
 		scheme, token, err := parseAuthorization(e.Request())
-		if err == nil || isRefresh || isDelete {
+		// The reference sets them before it reads the header on these three.
+		if err == nil || isRefresh || isDelete || e.Path() == "/xrpc/app.bsky.actor.getPreferences" {
 			setAuthHeaders(e)
 		}
 		if err != nil {
