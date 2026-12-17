@@ -14,6 +14,9 @@ func keepCheckpointed(t *testing.T, p *SQLitePool, pages int) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- p.KeepCheckpointed(ctx, pages) }()
+	for !p.kept.Load() {
+		time.Sleep(time.Millisecond)
+	}
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -141,8 +144,8 @@ func TestWaitForCheckpoint(t *testing.T) {
 		}
 		return err != nil
 	}
-	if waits(1000) || !waits(50) {
-		t.Error("does not wait exactly for a WAL that is too long")
+	if waits(50) {
+		t.Error("waits although nobody copies the WAL")
 	}
 	rows, err := p.QueryContext(t.Context(), "SELECT v FROM big")
 	if err != nil {
@@ -156,6 +159,9 @@ func TestWaitForCheckpoint(t *testing.T) {
 	keepCheckpointed(t, p, 50)
 	if !waits(50) {
 		t.Error("did not wait for the pages after an open read")
+	}
+	if waits(1000) {
+		t.Error("waits although the WAL is short enough")
 	}
 	rows.Close()
 	if waits(50) {

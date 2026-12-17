@@ -23,6 +23,7 @@ const checkpointPause = 50 * time.Millisecond
 // But they can't finish while writers leave no gap, and they can't copy what is
 // newer than the oldest open read. So the limit has to stay, well above pages.
 func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
+	p.kept.Store(true)
 	for {
 		select {
 		case <-ctx.Done():
@@ -60,7 +61,13 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 // writer starts it over. Who writes much in many transactions calls it before each:
 // a slow disk can take minutes to copy the WAL, and once that is over the limit for
 // commits, one of them copies all of it while every writer waits.
+//
+// It doesn't wait where KeepCheckpointed isn't used: only commits copy the WAL
+// then, perhaps only those of the caller.
 func (p *SQLitePool) WaitForCheckpoint(ctx context.Context, pages int) error {
+	if !p.kept.Load() {
+		return nil
+	}
 	for {
 		total, copied, err := p.checkpoint(ctx, "NOOP")
 		if err != nil || total < pages || copied == total {

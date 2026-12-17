@@ -28,6 +28,7 @@ type SQLitePool struct {
 	turn    chan struct{} // holds one while someone has the turn
 	maxWait time.Duration
 	wrote   chan struct{} // holds one: there may be something for KeepCheckpointed to do
+	kept    atomic.Bool   // KeepCheckpointed was called
 }
 
 // NewSQLitePool returns a pool of db's connections.
