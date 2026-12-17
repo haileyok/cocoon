@@ -84,7 +84,7 @@ func TestCreateSessionTOTPRequiredWithoutEmail(t *testing.T) {
 	s.setTwoFactor(t, acct.Did, "EMAIL-CODES", time.Now().Add(time.Hour))
 
 	rec := createSessionWith(t, s, acct, nil)
-	if rec.Code != http.StatusBadRequest || errorName(rec) != "AuthFactorTokenRequired" {
+	if rec.Code != http.StatusUnauthorized || errorName(rec) != "AuthFactorTokenRequired" {
 		t.Fatalf("expected AuthFactorTokenRequired, got %d %s", rec.Code, rec.Body.String())
 	}
 

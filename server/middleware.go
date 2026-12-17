@@ -1,7 +1,6 @@
 package server
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -9,17 +8,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v4"
-	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/xrpc"
-	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/space"
 	"github.com/labstack/echo/v4"
 	"gitlab.com/yawning/secp256k1-voi"
-	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 	"gorm.io/gorm"
 )
 
@@ -92,172 +87,6 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 		}
 		return s.authenticateSession(e, next, token)
 	}
-}
-
-// authenticateSession authenticates a request by its session token.
-func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, tokenstr string) error {
-	ctx := e.Request().Context()
-	logger := s.logger.With("name", "authenticateSession")
-	isRefresh := e.Path() == "/xrpc/com.atproto.server.refreshSession"
-	token, _, err := new(jwt.Parser).ParseUnverified(tokenstr, jwt.MapClaims{})
-	if err != nil {
-		return helpers.InvalidTokenError(e)
-	}
-	claims := token.Claims.(jwt.MapClaims)
-	var did string
-	var repo *models.RepoActor
-
-	if token.Header["alg"] != "ES256K" {
-		token, err = new(jwt.Parser).Parse(tokenstr, func(t *jwt.Token) (any, error) {
-			if _, ok := t.Method.(*jwt.SigningMethodECDSA); !ok {
-				return nil, fmt.Errorf("unsupported signing method: %v", t.Header["alg"])
-			}
-			return s.privateKey.Public(), nil
-		})
-		if err != nil {
-			logger.Error("error parsing jwt", "error", err)
-			return helpers.ExpiredTokenError(e)
-		}
-
-		if !token.Valid {
-			return helpers.InvalidTokenError(e)
-		}
-	} else {
-		// A bad signature is the caller's failure, never a server error.
-		badSignature := func() error { return helpers.InvalidTokenError(e) }
-
-		// ParseUnverified has already split the token into three parts.
-		kpts := strings.Split(tokenstr, ".")
-		signingInput := kpts[0] + "." + kpts[1]
-		hash := sha256.Sum256([]byte(signingInput))
-		rr, ss, err := parseES256KSignature(kpts[2])
-		if err != nil {
-			logger.Info("bad ES256K signature encoding", "error", err)
-			return badSignature()
-		}
-
-		if repo == nil {
-			sub, ok := claims["sub"].(string)
-			if !ok {
-				s.logger.Error("no sub claim in ES256K token and repo not set")
-				return helpers.InvalidTokenError(e)
-			}
-			maybeRepo, err := s.getRepoActorByDid(ctx, sub)
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return helpers.InvalidTokenError(e)
-			} else if err != nil {
-				s.logger.Error("error fetching repo for ES256K verification", "error", err)
-				return helpers.ServerError(e, nil)
-			}
-			repo = maybeRepo
-			did = sub
-		}
-
-		sk, err := secp256k1secec.NewPrivateKey(repo.SigningKey)
-		if err != nil {
-			// The key comes from our own db, so only bad stored data
-			// gets here: a server fault, not the caller's.
-			logger.Error("can't load repo signing key", "did", did, "error", err)
-			return helpers.ServerError(e, nil)
-		}
-
-		pubKey, ok := sk.Public().(*secp256k1secec.PublicKey)
-		if !ok {
-			logger.Error("error getting public key from sk")
-			return helpers.ServerError(e, nil)
-		}
-
-		if !pubKey.VerifyRaw(hash[:], rr, ss) {
-			logger.Info("ES256K signature does not verify", "did", did)
-			return badSignature()
-		}
-	}
-
-	scope, _ := claims["scope"].(string)
-
-	// deleteSession revokes the session a refresh token belongs to, as in
-	// the reference PDS, which is what official clients send there. Access
-	// tokens are still accepted on it, and revoke their own session.
-	if scope == "com.atproto.refresh" && e.Request().URL.Path == "/xrpc/com.atproto.server.deleteSession" {
-		isRefresh = true
-	}
-
-	// A taken-down account signed in with allowTakendown holds a restricted
-	// session, accepted only on the methods the reference PDS opens to its
-	// com.atproto.takendown scope. Endpoint policy is permissive by default,
-	// so the restriction is enforced here, by path, rather than per route.
-	takendown := !isRefresh && scope == takendownScope
-	if isRefresh && scope != "com.atproto.refresh" {
-		return helpers.InvalidTokenError(e)
-	} else if !isRefresh && scope != "com.atproto.access" && !takendown {
-		return helpers.InvalidTokenError(e)
-	}
-	if takendown && !takendownSessionAllowed(e) {
-		return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
-	}
-
-	table := "tokens"
-	if isRefresh {
-		table = "refresh_tokens"
-	}
-
-	// session tokens (access and refresh) must still exist in the db, so that
-	// signout and refresh rotation actually revoke them.
-	type Result struct {
-		Found bool
-	}
-	var result Result
-	if err := s.db.Raw(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+" t JOIN repos r ON r.did = t.did WHERE t.token = ? AND t.session_version = r.session_version) AS found", nil, tokenstr).Scan(&result).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return helpers.InvalidTokenError(e)
-		}
-
-		logger.Error("error getting token from db", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if !result.Found {
-		return helpers.InvalidTokenError(e)
-	}
-
-	exp, ok := claims["exp"].(float64)
-	if !ok {
-		logger.Error("error getting iat from token")
-		return helpers.ServerError(e, nil)
-	}
-
-	if exp < float64(time.Now().UTC().Unix()) {
-		return helpers.ExpiredTokenError(e)
-	}
-
-	if repo == nil {
-		maybeRepo, err := s.getRepoActorByDid(ctx, claims["sub"].(string))
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return helpers.InvalidTokenError(e) // deleted since the check above
-		} else if err != nil {
-			logger.Error("error fetching repo", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-		repo = maybeRepo
-		did = repo.Repo.Did
-	}
-
-	e.Set("repo", repo)
-	e.Set("did", did)
-	e.Set("token", tokenstr)
-	e.Set("legacyRefresh", isRefresh)
-	kind := credentialLegacyAccess
-	if isRefresh {
-		kind = credentialLegacyRefresh
-	}
-	e.Set("credentialKind", kind)
-	// On the methods it may reach, a takendown session acts as an access
-	// session; getServiceAuth narrows what it may mint.
-	e.Set("takendownSession", takendown)
-
-	// The credential is valid by now, so an error from here on is the
-	// handler's own. Return it as is so echo logs and reports it.
-	return next(e)
 }
 
 // handleOauthSessionMiddleware authenticates a request that carries a DPoP

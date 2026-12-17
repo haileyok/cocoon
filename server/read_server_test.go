@@ -22,6 +22,7 @@ func eachReadServer(t *testing.T, fn func(t *testing.T, s *Server, acct *testAcc
 				s.db = db.NewDB(pg)
 				if err := s.db.AutoMigrate(
 					&models.Actor{}, &models.Repo{}, &models.InviteCode{}, &models.Token{}, &models.RefreshToken{},
+					&models.Session{}, &models.SessionRefreshToken{}, &models.AppPassword{},
 					&models.Block{}, &models.Record{}, &models.PublicBlobRef{}, &models.PublicBlobIndex{},
 					&models.Blob{}, &models.BlobPart{}, &models.Takedown{}, &models.ReservedKey{},
 					&models.TwoFactorCredential{}, &models.TwoFactorBackupCode{},

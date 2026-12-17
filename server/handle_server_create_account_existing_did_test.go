@@ -99,7 +99,7 @@ func TestCreateAccountRefusesExistingDid(t *testing.T) {
 				t.Fatalf("account changed: email %q handle %q", after.Email, after.Handle)
 			}
 			var sessions int64
-			if err := s.db.Client().Model(&models.Token{}).Where("did = ?", victim.Did).Count(&sessions).Error; err != nil {
+			if err := s.db.Client().Model(&models.Session{}).Where("did = ?", victim.Did).Count(&sessions).Error; err != nil {
 				t.Fatal(err)
 			}
 			if sessions != 0 {

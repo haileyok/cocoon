@@ -74,6 +74,13 @@ var serviceTokenMethods = map[string]bool{
 	"com.atproto.repo.uploadBlob": true,
 }
 
+// isPrivilegedMethod reports whether an app password has to be a privileged
+// one for a method to be proxied, or a service token made for it. Copied from
+// the reference PDS (pipethrough.ts isPrivilegedMethod).
+func isPrivilegedMethod(lxm string) bool {
+	return isChatMethod(lxm) || strings.EqualFold(lxm, "com.atproto.server.createAccount")
+}
+
 // isChatMethod matches the chat.bsky namespace case-insensitively, as the
 // reference PDS does, so a case-mutated name can't slip past transition:generic.
 func isChatMethod(lxm string) bool {

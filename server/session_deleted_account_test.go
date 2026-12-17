@@ -2,18 +2,22 @@ package server
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/haileyok/cocoon/internal/db"
 	"gorm.io/gorm"
 )
 
-// Authentication looks a token up and then its account, in two statements. A
+// Authentication looks an OAuth token up and then its account, and a refresh
+// looks the account up and then exchanges its token, in two statements. A
 // request whose account is deleted between them is refused as any request
-// after the deletion is, not with a server error.
+// after the deletion is, not with a server error. (A password session's access
+// token and its account are looked up in one.)
 func TestAccountDeletedDuringAuthentication(t *testing.T) {
 	for _, oauth := range []bool{false, true} {
-		t.Run(map[bool]string{false: "session", true: "OAuth"}[oauth], func(t *testing.T) {
+		t.Run(map[bool]string{false: "refresh", true: "OAuth"}[oauth], func(t *testing.T) {
 			pds := newSpaceNet(t).newPDS()
 			a := pds.createOAuthActor("alice", "atproto transition:generic")
 			repo, err := pds.s.getRepoActorByDid(context.Background(), a.did)
@@ -28,7 +32,7 @@ func TestAccountDeletedDuringAuthentication(t *testing.T) {
 				if oauth {
 					return a.doOAuth("GET", "com.atproto.server.getSession", nil, nil)
 				}
-				return pds.net.do("GET", pds.url, "com.atproto.server.getSession", nil, nil, map[string]string{"Authorization": "Bearer " + sess.AccessToken})
+				return pds.net.do("POST", pds.url, "com.atproto.server.refreshSession", nil, nil, map[string]string{"Authorization": "Bearer " + sess.RefreshToken})
 			}
 			if got := call(); got.status != 200 {
 				t.Fatalf("before: %d %s", got.status, got.raw)
@@ -40,7 +44,7 @@ func TestAccountDeletedDuringAuthentication(t *testing.T) {
 					return
 				}
 				deleted = true
-				for _, q := range []string{"DELETE FROM tokens WHERE did = ?", "DELETE FROM oauth_tokens WHERE sub = ?", "DELETE FROM repos WHERE did = ?", "DELETE FROM actors WHERE did = ?"} {
+				for _, q := range append(slices.Clone(db.EndPasswordSessionsSQL), "DELETE FROM oauth_tokens WHERE sub = ?", "DELETE FROM repos WHERE did = ?", "DELETE FROM actors WHERE did = ?") {
 					if err := gdb.Exec(q, a.did).Error; err != nil {
 						t.Error(err)
 					}

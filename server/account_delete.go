@@ -259,7 +259,7 @@ func (s *Server) finishAccountDeletions(ctx context.Context) error {
 
 // deleteAccountState removes the account's sessions, grants and space data.
 func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
-	if err := execAll(tx, did, "DELETE FROM tokens WHERE did = ?", "DELETE FROM refresh_tokens WHERE did = ?"); err != nil {
+	if err := execAll(tx, did, db.EndPasswordSessionsSQL...); err != nil {
 		return err
 	}
 	if err := deleteAccountGrants(tx, did); err != nil {
@@ -268,12 +268,13 @@ func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
 	return s.deleteAccountSpaces(tx, did)
 }
 
-// deleteAccountGrants removes the account's OAuth state. Grants are checked
-// against the account's session_version; a recreated DID gets a fresh one
+// deleteAccountGrants removes the account's app passwords and OAuth state.
+// Grants are checked against the account's session_version; a recreated DID gets a fresh one
 // (initialSessionVersion), but nothing issued to the deleted account should
 // outlive it either way.
 func deleteAccountGrants(tx *gorm.DB, did string) error {
 	return execAll(tx, did,
+		"DELETE FROM app_passwords WHERE did = ?",
 		"DELETE FROM oauth_used_refresh_tokens WHERE oauth_token_id IN (SELECT id FROM oauth_tokens WHERE sub = ?)",
 		"DELETE FROM oauth_tokens WHERE sub = ?",
 		"DELETE FROM oauth_authorization_requests WHERE sub = ?",

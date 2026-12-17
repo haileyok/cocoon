@@ -43,38 +43,31 @@
   a: (401 .*AuthMissing|200 ).*
   b: (200|401 .*invalid_token).*
 
-- id: token-of-gone-account
-  reason: Cocoon answers InvalidToken to every call with the token of an account that is gone or taken down, also after the takedown is lifted. The reference answers differently from method to method, and some still work.
-  scenario: server/lifecycle|(auth|status)/.*
-  step: 'unknown account|takendown(, as the owner)?|deleted|(taken down|deleted): .*|a session from before the takedown'
+- id: token-from-before-a-takedown
+  reason: A takedown ends the account's sessions, so cocoon refuses their tokens everywhere. In the reference some methods still take them, and a few refuse them for another reason.
+  scenario: server/lifecycle|status/.*
+  step: 'takendown(, as the owner)?|taken down: .*'
   path: status
-  a: 200 .*|401 .*"(AccountTakedown|AuthenticationRequired)".*|403 .*"AccountNotFound".*|500 .*
-  b: &token 400 \{"error":"InvalidToken","message":"Token is invalid"\}
+  a: 200 .*|400 .*"(Token is invalid|Invalid operation|Blob not found)".*
+  b: 401 \{"error":"AccountTakedown","message":"Account has been taken down"\}
 
-- id: token-of-gone-account-error
-  reason: The same, where both answer 400.
-  scenario: server/lifecycle|(auth|status)/.*
-  step: &gone 'unknown account|takendown|deleted|(taken down|deleted): .*'
-  path: body\.error
-  a: '"(InvalidRequest|NotFound|RepoNotFound|BlobNotFound|AccountNotFound|NotAuthorized)"'
-  b: '"InvalidToken"'
-
-- id: token-of-gone-account-message
-  reason: The same, where both answer 400.
-  scenario: server/lifecycle|(auth|status)/.*
-  step: *gone
-  path: body\.message
-  a: '"(Could not find (user info|repo) for .*|Repo not found|Blob not found|[Aa]ccount not found|user not found|DID not registered: .*|Invalid operation|Not the space authority)"'
-  b: '"Token is invalid"'
-
-- id: token-from-before-a-reset
-  reason: resetPassword revokes the access tokens that were given out before it.
+- id: token-of-ended-session
+  reason: Access tokens stop working with their session, after signing out, a password reset, and a takedown even once it is lifted.
   endpoint: com\.atproto\.server\.getSession
-  scenario: server/password reset
-  step: an access token from before
+  scenario: server/.*
+  step: the access token after deletion|an access token from before|a session from before the takedown
   path: status
   a: 200 .*
-  b: *token
+  b: 400 \{"error":"ExpiredToken","message":"Token has been revoked"\}
+
+- id: token-of-deleted-account
+  reason: Both refuse it. Where the reference fails with a 500, or looks at the request before the account, cocoon names the account.
+  endpoint: com\.atproto\.(repo\.(createRecord|putRecord|deleteRecord|applyWrites)|identity\.(getRecommendedDidCredentials|signPlcOperation|submitPlcOperation)|server\.(activateAccount|getServiceAuth))
+  scenario: server/lifecycle|(auth|status)/.*
+  step: 'unknown account|deleted|deleted: .*'
+  path: status
+  a: '500 .*|401 .*"AuthenticationRequired".*|400 .*"(Token is invalid|Invalid operation|DID not registered: .*)".*'
+  b: 403 \{"error":"AccountNotFound","message":"Account not found"\}
 
 - id: token-alg
   reason: Cocoon signs session tokens with ES256. The lifetimes are not part of that.

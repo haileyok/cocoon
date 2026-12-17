@@ -18,7 +18,6 @@ import (
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/gorilla/sessions"
-	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo-contrib/session"
@@ -366,18 +365,13 @@ func TestPasswordRecoveryRollback(t *testing.T) {
 	if !reflect.DeepEqual(before, after) {
 		t.Fatal("failed reset changed account")
 	}
-	for _, token := range []string{legacy.AccessToken, legacy.RefreshToken} {
-		var count int64
-		table := "tokens"
-		if token == legacy.RefreshToken {
-			table = "refresh_tokens"
+	for _, table := range []string{"sessions", "session_refresh_tokens"} {
+		if countRows(t, s, "SELECT COUNT(*) FROM "+table) != 1 {
+			t.Fatalf("failed reset deleted from %s", table)
 		}
-		if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM "+table+" WHERE token = ?", nil, token).Scan(&count).Error; err != nil {
-			t.Fatal(err)
-		}
-		if count != 1 {
-			t.Fatal("failed reset deleted legacy credential")
-		}
+	}
+	if code, body := getSession(s, legacy.AccessToken); code != 200 {
+		t.Fatalf("failed reset ended the password session: %d %v", code, body)
 	}
 	w = httptest.NewRecorder()
 	s.echo.ServeHTTP(w, r)
@@ -561,14 +555,7 @@ func TestPasswordRecoveryOAuthExchange(t *testing.T) {
 func TestPasswordRecoverySchemaUpgrade(t *testing.T) {
 	s, account := recoveryServer(t)
 	ctx := context.Background()
-	repo, err := s.getRepoActorByDid(ctx, account.Did)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy, err := s.createSession(ctx, &repo.Repo)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sess := legacy{s}.signIn(t, account.Did, accessScope, time.Now())
 	r := httptest.NewRequest("GET", "/xrpc/com.atproto.server.getSession", nil)
 	setProxyTestOAuth(t, s, r, account.Did, "atproto")
 	code := "old-consent"
@@ -580,9 +567,7 @@ func TestPasswordRecoverySchemaUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := s.db.AutoMigrate(&models.Repo{}, &models.Token{}, &models.RefreshToken{}, &provider.OauthToken{}, &provider.OauthAuthorizationRequest{}); err != nil {
-		t.Fatal(err)
-	}
+	mustMigrate(t, s)
 	for _, table := range []string{"repos", "tokens", "refresh_tokens", "oauth_tokens", "oauth_authorization_requests"} {
 		var count int64
 		if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM "+table+" WHERE session_version = 0", nil).Scan(&count).Error; err != nil {
@@ -598,7 +583,7 @@ func TestPasswordRecoverySchemaUpgrade(t *testing.T) {
 		t.Fatalf("migrated OAuth session: %d", w.Code)
 	}
 	r = httptest.NewRequest("POST", "/xrpc/com.atproto.server.refreshSession", nil)
-	r.Header.Set("Authorization", "Bearer "+legacy.RefreshToken)
+	r.Header.Set("Authorization", "Bearer "+sess.RefreshToken)
 	w = httptest.NewRecorder()
 	s.echo.ServeHTTP(w, r)
 	if w.Code != 200 {

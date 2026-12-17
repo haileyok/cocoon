@@ -824,6 +824,9 @@ func (r *Run) everyMethod(prefix string, c *oauthClient, token string) {
 		{NSID: nsServer + "requestEmailConfirmation", Method: "POST"}, {NSID: nsServer + "confirmEmail", JSON: jsonBody("email", "${alice.email}", "token", "AAAAA-AAAAA")},
 		{NSID: nsServer + "requestAccountDelete", Method: "POST"}, {NSID: nsServer + "refreshSession", Method: "POST"},
 		{NSID: nsServer + "activateAccount", Method: "POST"}, {NSID: nsSpace + "listSpaces"},
+		{NSID: nsServer + "listAppPasswords"}, {NSID: nsServer + "createAppPassword", JSON: jsonBody("name", "by oauth")},
+		{NSID: nsServer + "revokeAppPassword", JSON: jsonBody("name", "by oauth")},
+		{NSID: nsServer + "getAccountInviteCodes"}, {NSID: "com.atproto.temp.checkSignupQueue"},
 		{NSID: nsRepo + "getRecord", Query: "repo=${alice.did}&collection=" + post + "&rkey=3kaaaaaaaaa2c"},
 		{NSID: nsAdmin + "getSubjectStatus", Query: "did=${alice.did}"},
 	} {

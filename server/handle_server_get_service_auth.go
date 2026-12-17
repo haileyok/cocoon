@@ -62,6 +62,10 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 		return xrpc.ErrInvalidToken("Bad token scope")
 	}
 
+	if e.Get("credentialKind") == credentialAppPassword && isPrivilegedMethod(lxm) && requestSession(e).Scope != appPassPrivilegedScope {
+		return xrpc.ErrInvalidRequest("insufficient access to request a service auth token for the following method: " + lxm)
+	}
+
 	now := time.Now().Unix()
 	badExpiration := func(message string) error {
 		return xrpc.NewError(http.StatusBadRequest, "BadExpiration", message)

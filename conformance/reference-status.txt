@@ -319,16 +319,21 @@
 403 oauth / atproto scope only: com.atproto.server.activateAccount
 200 oauth / atproto scope only: com.atproto.server.checkAccountStatus
 403 oauth / atproto scope only: com.atproto.server.confirmEmail
+403 oauth / atproto scope only: com.atproto.server.createAppPassword
+403 oauth / atproto scope only: com.atproto.server.getAccountInviteCodes
 403 oauth / atproto scope only: com.atproto.server.getServiceAuth
 403 oauth / atproto scope only: com.atproto.server.getServiceAuth#2
 403 oauth / atproto scope only: com.atproto.server.getServiceAuth#3
 200 oauth / atproto scope only: com.atproto.server.getSession
+403 oauth / atproto scope only: com.atproto.server.listAppPasswords
 401 oauth / atproto scope only: com.atproto.server.refreshSession
 403 oauth / atproto scope only: com.atproto.server.requestAccountDelete
 403 oauth / atproto scope only: com.atproto.server.requestEmailConfirmation
 403 oauth / atproto scope only: com.atproto.server.requestEmailUpdate
+403 oauth / atproto scope only: com.atproto.server.revokeAppPassword
 403 oauth / atproto scope only: com.atproto.server.updateEmail
 403 oauth / atproto scope only: com.atproto.space.listSpaces
+403 oauth / atproto scope only: com.atproto.temp.checkSignupQueue
 401 oauth / deleteSession with an OAuth token
 200 oauth / full access: app.bsky.actor.getPreferences
 200 oauth / full access: app.bsky.actor.putPreferences
@@ -353,16 +358,21 @@
 403 oauth / full access: com.atproto.server.activateAccount
 200 oauth / full access: com.atproto.server.checkAccountStatus
 403 oauth / full access: com.atproto.server.confirmEmail
+403 oauth / full access: com.atproto.server.createAppPassword
+403 oauth / full access: com.atproto.server.getAccountInviteCodes
 200 oauth / full access: com.atproto.server.getServiceAuth
 200 oauth / full access: com.atproto.server.getServiceAuth#2
 200 oauth / full access: com.atproto.server.getServiceAuth#3
 200 oauth / full access: com.atproto.server.getSession
+403 oauth / full access: com.atproto.server.listAppPasswords
 401 oauth / full access: com.atproto.server.refreshSession
 403 oauth / full access: com.atproto.server.requestAccountDelete
 403 oauth / full access: com.atproto.server.requestEmailConfirmation
 403 oauth / full access: com.atproto.server.requestEmailUpdate
+403 oauth / full access: com.atproto.server.revokeAppPassword
 403 oauth / full access: com.atproto.server.updateEmail
 403 oauth / full access: com.atproto.space.listSpaces
+403 oauth / full access: com.atproto.temp.checkSignupQueue
 201 oauth / granular login: PAR
 302 oauth / granular login: authorize
 201 oauth / granular login: first nonce
@@ -390,16 +400,21 @@
 403 oauth / granular scopes: com.atproto.server.activateAccount
 200 oauth / granular scopes: com.atproto.server.checkAccountStatus
 403 oauth / granular scopes: com.atproto.server.confirmEmail
+403 oauth / granular scopes: com.atproto.server.createAppPassword
+403 oauth / granular scopes: com.atproto.server.getAccountInviteCodes
 200 oauth / granular scopes: com.atproto.server.getServiceAuth
 403 oauth / granular scopes: com.atproto.server.getServiceAuth#2
 403 oauth / granular scopes: com.atproto.server.getServiceAuth#3
 200 oauth / granular scopes: com.atproto.server.getSession
+403 oauth / granular scopes: com.atproto.server.listAppPasswords
 401 oauth / granular scopes: com.atproto.server.refreshSession
 403 oauth / granular scopes: com.atproto.server.requestAccountDelete
 403 oauth / granular scopes: com.atproto.server.requestEmailConfirmation
 403 oauth / granular scopes: com.atproto.server.requestEmailUpdate
+403 oauth / granular scopes: com.atproto.server.revokeAppPassword
 403 oauth / granular scopes: com.atproto.server.updateEmail
 403 oauth / granular scopes: com.atproto.space.listSpaces
+403 oauth / granular scopes: com.atproto.temp.checkSignupQueue
 201 oauth / login to end: PAR
 302 oauth / login to end: authorize
 201 oauth / login to end: first nonce

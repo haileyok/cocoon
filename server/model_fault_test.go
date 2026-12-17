@@ -193,6 +193,9 @@ func (w *world) interrupted(op mOp, at int, mode faultMode) (hit, how, violation
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var got *reply
+	// Deleting an account takes more statements, and so tries, than one
+	// client may make in five minutes.
+	w.s.deleteAccountLimits = limitPool{}
 	w.intercept = func(r request) *reply {
 		w.mdb.faults.arm(at, mode, cancel)
 		got = w.send(ctx, r)

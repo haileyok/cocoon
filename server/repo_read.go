@@ -37,7 +37,7 @@ func isSyncRead(e echo.Context) bool {
 func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	session := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(func(e echo.Context) error {
 		// Only an account's own session, not a token it signed for a service.
-		if kind := e.Get("credentialKind"); kind == credentialLegacyAccess || kind == credentialOAuth {
+		if isPasswordSession(e) || e.Get("credentialKind") == credentialOAuth {
 			did, _ := e.Get("did").(string)
 			e.Set(repoReaderKey, repoReader{did: did})
 		}

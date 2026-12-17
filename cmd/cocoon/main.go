@@ -513,6 +513,11 @@ var runResetPassword = &cli.Command{
 			return err
 		}
 
+		// The server adds these tables when it starts, which after an upgrade
+		// it may not have done yet.
+		if err := database.AutoMigrate(&models.Session{}, &models.SessionRefreshToken{}); err != nil {
+			return err
+		}
 		if err := db.NewDB(database).ResetPassword(cmd.Context, did.String(), hashed, nil); err != nil {
 			return err
 		}

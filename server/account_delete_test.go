@@ -30,17 +30,20 @@ func countWhere(t *testing.T, s *Server, table, cond string, args ...any) int64 
 	return n
 }
 
-// TestDeleteAccountRemovesOauthGrants: deleteAccount must remove the
-// account's OAuth tokens, their refresh-token replay history and its
+// TestDeleteAccountRemovesGrants: deleteAccount must remove the account's
+// sessions, its OAuth tokens, their refresh-token replay history and its
 // authorization requests. They are checked against session_version, which
 // restarts at 0 if the DID is recreated, so leftovers would work again.
-func TestDeleteAccountRemovesOauthGrants(t *testing.T) {
+func TestDeleteAccountRemovesGrants(t *testing.T) {
 	s := newTestServer(t)
 	s.evtman = s.newTestEvtman(t)
 	gone := s.createTestAccount(t, "gone.test")
 	kept := s.createTestAccount(t, "kept.test")
 
 	for _, a := range []*testAccount{gone, kept} {
+		mustCreateSession(t, s, a.Did)
+		legacy{s}.signIn(t, a.Did, accessScope, time.Now())
+		addAppPassword(t, s, a.Did, "app", false)
 		sub := a.Did
 		tok := provider.OauthToken{Sub: a.Did, ClientId: "https://client.example", Token: "at-" + a.Did, RefreshToken: "rt-" + a.Did, ExpiresAt: time.Now().Add(time.Hour)}
 		if err := s.db.Client().Create(&tok).Error; err != nil {
@@ -59,6 +62,11 @@ func TestDeleteAccountRemovesOauthGrants(t *testing.T) {
 	for _, c := range []struct {
 		table, cond string
 	}{
+		{"sessions", "did = ?"},
+		{"session_refresh_tokens", "did = ?"},
+		{"tokens", "did = ?"},
+		{"refresh_tokens", "did = ?"},
+		{"app_passwords", "did = ?"},
 		{"oauth_tokens", "sub = ?"},
 		{"oauth_authorization_requests", "sub = ?"},
 		{"oauth_used_refresh_tokens", "token_hash = 'used-' || ?"},

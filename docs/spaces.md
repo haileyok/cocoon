@@ -135,12 +135,10 @@ collections the type's lexicon declaration lists. The consent page describes
 space grants in plain language.
 
 Password sessions can also write and read the account's own space repos, as in
-the reference.
+the reference. Sessions begun with an app password can't use spaces at all.
 
 ## Where Cocoon differs from the reference
 
-- **No app passwords.** Cocoon has none, so the reference's app-password
-  cases don't apply.
 - **Takedowns.** A taken-down account's space repos aren't served and it
   can't write, manage its spaces or mint delegation tokens, as in the
   reference. A taken-down or deactivated space authority stops issuing
@@ -256,6 +254,7 @@ counterpart of the reference's `tests/_space.ts`. `server/space_migrate_test.go`
 covers the startup migration of older space tables, including the October 22
 simplespace configs.
 
-Cases that don't apply, each noted in its test file: the app-password cases,
-the cases that mock the clock or a background queue, the retry-worker and
-publisher leases, and the upstream `it.todo` for oplog pruning.
+The app-password cases are in `server/app_password_test.go`. Cases that don't
+apply, each noted in its test file: the cases that mock the clock or a
+background queue, the retry-worker and publisher leases, and the upstream
+`it.todo` for oplog pruning.

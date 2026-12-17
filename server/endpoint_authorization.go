@@ -20,7 +20,18 @@ const (
 	credentialLegacyRefresh
 	credentialOAuth
 	credentialService
+	// credentialAppPassword is an access token from signing in with an app
+	// password. It is not full access, so it has to be let in where it may go.
+	credentialAppPassword
 )
+
+// isPasswordSession reports whether a request's credential is an access token
+// from signing in with a password, the account's or an app's. Those carry no
+// permissions of the kind OAuth tokens do.
+func isPasswordSession(e echo.Context) bool {
+	kind := e.Get("credentialKind")
+	return kind == credentialLegacyAccess || kind == credentialAppPassword
+}
 
 // oauthRefusals says why methods that no OAuth scope opens are refused. The
 // reference sends the user to its account pages for the email address and for
@@ -79,7 +90,7 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 	case "com.atproto.server.confirmEmail", "com.atproto.server.requestEmailConfirmation":
 		required = "account:email?action=manage"
 	case "com.atproto.repo.uploadBlob":
-		if kind == credentialService || kind == credentialLegacyAccess {
+		if kind == credentialService || isPasswordSession(e) {
 			return next(e)
 		}
 		contentType := e.Request().Header.Get("Content-Type")
@@ -103,7 +114,7 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 		if nsid == "app.bsky.actor.getPreferences" && selected != "" {
 			aud = selected // the handler proxies to it unless it is the configured one
 		}
-		if (kind != credentialLegacyAccess && kind != credentialOAuth) ||
+		if (!isPasswordSession(e) && kind != credentialOAuth) ||
 			(selected != "" && selected != aud) || !s.hasRPCScope(e, aud, nsid) {
 			return helpers.InsufficientScopeError(e, "rpc:"+nsid+"?aud="+url.QueryEscape(aud))
 		}
@@ -115,7 +126,7 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 }
 
 func (s *Server) hasEndpointScope(e echo.Context, required string) bool {
-	if e.Get("credentialKind") == credentialLegacyAccess {
+	if isPasswordSession(e) {
 		return true
 	}
 	if e.Get("credentialKind") != credentialOAuth {

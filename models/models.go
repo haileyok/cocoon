@@ -225,6 +225,70 @@ type InviteCodeUse struct {
 	UsedAt string `gorm:"primaryKey"`
 }
 
+// Session is one password sign-in. It lasts as long as it keeps being
+// refreshed, and every token issued for it names it: deleting the row ends all
+// of them at once. Neither table holds a token, only the IDs inside them, which
+// are worth nothing without the server's signature.
+type Session struct {
+	ID  string `gorm:"primaryKey"`
+	Did string `gorm:"index;not null"`
+	// SessionVersion is the account's when the session began. The session is
+	// over once the account's has moved on.
+	SessionVersion int64 `gorm:"not null;default:0"`
+	// Scope is the access tokens' scope.
+	Scope string `gorm:"not null"`
+	// AppPassword is the name of the app password it began with, if it did.
+	// Revoking that ends the session.
+	AppPassword *string
+	// Legacy means the session's tokens are still the pair an earlier version
+	// issued, whose rows are in tokens and refresh_tokens as well. Its first
+	// refresh ends that.
+	Legacy    bool      `gorm:"not null;default:false"`
+	CreatedAt time.Time `gorm:"not null"`
+	// ExpiresAt is when the last token issued for the session expires.
+	ExpiresAt time.Time `gorm:"index;not null"`
+}
+
+// SessionRefreshToken is a refresh token that can still be used: a session's
+// newest, or one exchanged a short while ago.
+type SessionRefreshToken struct {
+	ID        string `gorm:"primaryKey"` // the token's jti
+	SessionID string `gorm:"not null"`
+	Did       string `gorm:"index;not null"`
+	// NextID is the token this one was exchanged for. Exchanging it again gives
+	// that same token, so clients that refresh at once, or that lost the
+	// answer, stay in one session.
+	NextID    *string
+	CreatedAt time.Time `gorm:"not null"`
+	ExpiresAt time.Time `gorm:"index;not null"`
+}
+
+// AppPassword is a password made for one app, which lets it do less than the
+// account's own. It stays when that one changes.
+type AppPassword struct {
+	Did          string `gorm:"primaryKey"`
+	Name         string `gorm:"primaryKey"`
+	PasswordHash string `gorm:"not null"`
+	// Tag is a few bits of a fast hash of the password, so that signing in
+	// doesn't have to compare the slow hash of every one the account has.
+	Tag        int       `gorm:"not null"`
+	Privileged bool      `gorm:"not null;default:false"`
+	CreatedAt  time.Time `gorm:"not null"`
+}
+
+// Scope is the scope of access tokens from signing in with it.
+func (p *AppPassword) Scope() string {
+	if p.Privileged {
+		return "com.atproto.appPassPrivileged"
+	}
+	return "com.atproto.appPass"
+}
+
+// Token and RefreshToken are where versions before Session kept session tokens.
+// Nothing signs in to them any more. They stay for one release so that a
+// rollback finds its sessions: migrateSessions copies from them at startup, and
+// whatever ends or refreshes a session removes its rows here too. A later
+// release can drop both tables, Session.Legacy and migrateSessions.
 type Token struct {
 	Token          string `gorm:"primaryKey"`
 	Did            string `gorm:"index"`
@@ -234,6 +298,7 @@ type Token struct {
 	ExpiresAt      time.Time `gorm:"index:,sort:asc"`
 }
 
+// RefreshToken is the other half; see Token.
 type RefreshToken struct {
 	Token          string `gorm:"primaryKey"`
 	Did            string `gorm:"index"`

@@ -62,8 +62,8 @@ func TestLongPasswords(t *testing.T) {
 			}
 
 			for name, pw := range wrong {
-				if code := signin(pw); code != 400 {
-					t.Errorf("createSession with %s: %d, want 400", name, code)
+				if code := signin(pw); code != 401 {
+					t.Errorf("createSession with %s: %d, want 401", name, code)
 				}
 				if to := page(pw); !strings.HasPrefix(to, "/account/signin") {
 					t.Errorf("the sign-in page with %s leads to %q", name, to)

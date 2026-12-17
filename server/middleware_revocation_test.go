@@ -57,9 +57,7 @@ func TestLegacyMiddlewareAccessTokenRevocation(t *testing.T) {
 	})
 
 	t.Run("revoked access token rejected", func(t *testing.T) {
-		if err := s.db.Exec(ctx, "DELETE FROM tokens WHERE token = ?", nil, sess.AccessToken).Error; err != nil {
-			t.Fatalf("delete token row: %v", err)
-		}
+		mustEndSession(t, s, sess)
 
 		called, code := runAccessMiddleware(t, s, sess.AccessToken)
 		if called {

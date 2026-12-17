@@ -806,6 +806,9 @@ func (s *Server) addRoutes() {
 	method("com.atproto.server.getSession", s.handleGetSession, session...)
 	method("com.atproto.server.refreshSession", s.handleRefreshSession, session...)
 	method("com.atproto.server.deleteSession", s.handleDeleteSession, session...)
+	method("com.atproto.server.createAppPassword", s.handleCreateAppPassword, session...)
+	method("com.atproto.server.listAppPasswords", s.handleListAppPasswords, session...)
+	method("com.atproto.server.revokeAppPassword", s.handleRevokeAppPassword, session...)
 	method("com.atproto.identity.getRecommendedDidCredentials", s.handleGetRecommendedDidCredentials, session...)
 	method("com.atproto.identity.updateHandle", s.handleIdentityUpdateHandle, session...)
 	method("com.atproto.identity.requestPlcOperationSignature", s.handleIdentityRequestPlcOperationSignature, session...)
@@ -882,7 +885,8 @@ func (s *Server) addRoutes() {
 }
 
 // Migrate runs the database migrations Serve applies at startup, so offline
-// commands (like create-agent) operate on an up-to-date schema. The space
+// commands (like create-agent) operate on an up-to-date schema. It leaves
+// sessions alone: copying them is for Serve only (see migrateSessions). The space
 // tables are migrated even if the main migration fails, as Serve always has.
 // Cancelling ctx interrupts the running statement and stops the rest.
 func (s *Server) Migrate(ctx context.Context) error {
@@ -896,6 +900,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.InviteCode{},
 		&models.InviteCodeUse{},
 		&models.Takedown{},
+		&models.Session{},
+		&models.SessionRefreshToken{},
+		&models.AppPassword{},
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
@@ -1078,6 +1085,17 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err != nil {
 		logger.Error("migrations failed", "error", err)
 	}
+	err = migrateSessions(s.db.Client().WithContext(ctx), time.Now())
+	switch {
+	case err != nil && ctx.Err() != nil:
+		logger.Info("startup stopped; the sessions of an earlier version will be copied on next start")
+		return nil
+	case errors.Is(err, errSessionsNotCopied):
+		logger.Error("migrating sessions failed", "error", err)
+	case err != nil:
+		// Some may have been ended by that version since.
+		return fmt.Errorf("forgetting the sessions of an earlier version: %w", err)
+	}
 	// Preserve unrelated migration handling, but never serve repos whose blocks
 	// may be left out, or an incomplete public blob index for an existing
 	// account.
@@ -1124,6 +1142,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
 	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
 	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	s.startSpaceWorkers()
 
 	s.notifyRelays(crawlTriggerStartup)

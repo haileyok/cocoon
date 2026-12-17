@@ -269,7 +269,7 @@ func TestOverlongLoginIdentifierSkipsLimiter(t *testing.T) {
 		{"createSession", "203.0.113.1", func(ip, id string) *httptest.ResponseRecorder {
 			return send(ip, "/xrpc/com.atproto.server.createSession", echo.MIMEApplicationJSON,
 				jsonBody(map[string]string{"identifier": id, "password": "wrong-password"}))
-		}, http.StatusBadRequest, body, `"error":"InvalidRequest"`},
+		}, http.StatusUnauthorized, body, `"error":"AuthenticationRequired"`},
 		{"account sign-in", "203.0.113.2", func(ip, id string) *httptest.ResponseRecorder {
 			return send(ip, "/account/signin", echo.MIMEApplicationForm,
 				url.Values{"username": {id}, "password": {"wrong-password"}}.Encode())
