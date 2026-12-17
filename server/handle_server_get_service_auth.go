@@ -13,6 +13,7 @@ import (
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
@@ -27,11 +28,7 @@ func wholeServiceAuthExp(next echo.HandlerFunc) echo.HandlerFunc {
 		q := e.Request().URL.Query()
 		if whole, fraction, ok := strings.Cut(q.Get("exp"), "."); ok && strings.Trim(fraction, "0123456789") == "" {
 			q.Set("exp", whole)
-			r := *e.Request()
-			u := *r.URL
-			u.RawQuery = q.Encode()
-			r.URL = &u
-			e.SetRequest(&r)
+			xrpc.SetQuery(e, q.Encode())
 		}
 		return next(e)
 	}
