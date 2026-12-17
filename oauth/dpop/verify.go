@@ -2,6 +2,7 @@ package dpop
 
 import (
 	"crypto"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/lestrrat-go/jwx/v2/jwk"
+	"gitlab.com/yawning/secp256k1-voi/secec"
 )
 
 // verifyProofJWT checks that raw is a JWT signed by the public key in its own
@@ -82,7 +84,7 @@ func decodeJSONPart(part string) (map[string]any, error) {
 
 // acceptedAlgs are the algorithms a proof may be signed with. EdDSA is not
 // advertised, but the reference accepts it too.
-var acceptedAlgs = []string{"ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"}
+var acceptedAlgs = append(slices.Clip(SigningAlgs), "EdDSA")
 
 // verifySignature checks signature over signed with the key in jwkMap, and
 // returns the key's thumbprint. The signing method refuses a key of another
@@ -96,6 +98,9 @@ func verifySignature(alg string, jwkMap map[string]any, signed, signature string
 	}
 	if !slices.Contains(acceptedAlgs, alg) {
 		return "", unverifiable(fmt.Sprintf("alg %s is not supported either by JOSE or your javascript runtime", alg), nil)
+	}
+	if alg == "ES256K" {
+		return verifyES256K(jwkMap, signed, signature)
 	}
 	b, err := json.Marshal(jwkMap)
 	if err != nil {
@@ -121,6 +126,42 @@ func verifySignature(alg string, jwkMap map[string]any, signed, signature string
 		return "", invalidProof("Failed to calculate jkt", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(thumb), nil
+}
+
+// verifyES256K is verifySignature for secp256k1 keys, which neither the JWT nor
+// the JWK library supports.
+func verifyES256K(jwkMap map[string]any, signed, signature string) (string, error) {
+	kty, _ := jwkMap["kty"].(string)
+	crv, _ := jwkMap["crv"].(string)
+	if kty != "EC" || crv != "secp256k1" {
+		return "", unverifiable("", fmt.Errorf("ES256K with a %s %s key", kty, crv))
+	}
+	point := []byte{4} // SEC 1 uncompressed
+	for _, name := range []string{"x", "y"} {
+		v, _ := jwkMap[name].(string)
+		b, err := base64.RawURLEncoding.DecodeString(v)
+		if err != nil || len(b) != 32 {
+			return "", unverifiable("", fmt.Errorf("bad secp256k1 coordinate %s: %w", name, err))
+		}
+		point = append(point, b...)
+	}
+	key, err := secec.NewPublicKey(point)
+	if err != nil {
+		return "", unverifiable("", err)
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(signature)
+	if err != nil {
+		return "", unverifiable("Failed to base64url decode the signature", err)
+	}
+	// High-S signatures are valid in a JWT.
+	digest := sha256.Sum256([]byte(signed))
+	if !key.Verify(digest[:], sig, &secec.ECDSAOptions{Hash: crypto.SHA256, Encoding: secec.EncodingCompact}) {
+		return "", unverifiable("signature verification failed", nil)
+	}
+	// RFC 7638: the required members, in this order.
+	thumb := sha256.Sum256(fmt.Appendf(nil, `{"crv":"secp256k1","kty":"EC","x":"%s","y":"%s"}`,
+		base64.RawURLEncoding.EncodeToString(point[1:33]), base64.RawURLEncoding.EncodeToString(point[33:])))
+	return base64.RawURLEncoding.EncodeToString(thumb[:]), nil
 }
 
 // checkHtu checks that a proof's htu names the request's URL, apart from query
