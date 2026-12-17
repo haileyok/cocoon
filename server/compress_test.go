@@ -129,6 +129,20 @@ func TestCompress(t *testing.T) {
 	}
 }
 
+// TestErrorsVaryToo checks, in the server as New builds it, that an answer
+// echo gives for an error is treated as one a handler gives.
+func TestErrorsVaryToo(t *testing.T) {
+	s := newServerFromArgs(t, "test")
+	s.echo.GET("/failing", func(echo.Context) error { return errors.New("no") })
+	for path, status := range map[string]int{"/xrpc/com.atproto.server.describeServer": 200, "/nothing/here": 404, "/failing": 500} {
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != status || w.Header().Get("Vary") != "Accept-Encoding" || !json.Valid(w.Body.Bytes()) {
+			t.Errorf("%s: %d %v %s", path, w.Code, w.Header(), w.Body)
+		}
+	}
+}
+
 // TestCompressedFailureShows checks that a response cut short by a failure
 // can't be taken for a whole one, now that its length isn't known.
 func TestCompressedFailureShows(t *testing.T) {

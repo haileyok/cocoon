@@ -40,10 +40,16 @@ func compress(next echo.HandlerFunc) echo.HandlerFunc {
 			length:         -1,
 		}
 		res.Writer = w
-		// An error is answered by echo after this returns, to the writer itself.
 		defer func() { res.Writer = w.ResponseWriter }()
 		err := next(e)
-		if cerr := w.finish(err == nil); err == nil {
+		whole := err == nil
+		if err != nil && !res.Committed {
+			// Echo would answer it after this returns, past w. It leaves an
+			// error that has been answered alone.
+			e.Error(err)
+			whole = true
+		}
+		if cerr := w.finish(whole); err == nil {
 			err = cerr
 		}
 		return err

@@ -481,9 +481,9 @@ func New(args *Args) (*Server, error) {
 	e.Use(browserSecurityHeaders)
 	e.Use(echo_session.Middleware(store))
 	e.Use(newHTTPMetricsMiddleware(args.Hostname, nil))
-	e.Use(clientClosedRequest)
 	e.Use(cors)
 	e.Use(compress)
+	e.Use(clientClosedRequest) // after compress, which answers errors
 
 	vdtor := validator.New()
 	vdtor.RegisterValidation("atproto-handle", func(fl validator.FieldLevel) bool {
