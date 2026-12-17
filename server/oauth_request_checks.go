@@ -22,7 +22,7 @@ func (s *Server) setOauthResponseHeaders(e echo.Context) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("Pragma", "no-cache")
 	h.Set("DPoP-Nonce", s.oauthProvider.NextNonce())
-	h.Add("Access-Control-Expose-Headers", "DPoP-Nonce")
+	h.Set("Access-Control-Expose-Headers", "DPoP-Nonce") // not Add: BaseMiddleware may have
 }
 
 // oauthError answers a PAR, token or revocation request that failed with err,

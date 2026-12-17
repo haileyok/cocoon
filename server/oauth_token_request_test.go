@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -74,6 +75,11 @@ func TestTokenRequestErrors(t *testing.T) {
 			assertOauthResponseHeaders(t, s, w)
 		})
 	}
+	// The routes' middleware names the header too.
+	w := tokenRequest(t, s, url.Values{}, "")
+	if got := w.Header().Values("Access-Control-Expose-Headers"); len(got) != 1 {
+		t.Errorf("Access-Control-Expose-Headers: %q, want one", got)
+	}
 	// None of these named the code and its client correctly, so it's still good.
 	if w := tokenRequest(t, s, exchange("code-1", ""), ""); w.Code != 200 {
 		t.Errorf("valid exchange afterwards: %d %s", w.Code, w.Body.String())
@@ -81,7 +87,7 @@ func TestTokenRequestErrors(t *testing.T) {
 
 	r := httptest.NewRequest("POST", "/oauth/token", strings.NewReader("grant_type=refresh_token"))
 	r.Header.Set("Content-Type", "text/plain")
-	w := httptest.NewRecorder()
+	w = httptest.NewRecorder()
 	s.echo.ServeHTTP(w, r)
 	assertOauthError(t, w, 415, "invalid_request", "Unsupported content-type: text/plain")
 }
