@@ -40,7 +40,8 @@ func (u *fakeUpstream) take() []upstreamCall {
 
 // newUpstreamServer returns a server whose AppView is testAppView, an account
 // on it with its session header, and the upstream that every service's endpoint
-// leads to. docs maps further DIDs to their services, as "#id" to endpoint.
+// leads to. docs maps further DIDs to their services, as "#id" to endpoint, or
+// to type, space and endpoint.
 func newUpstreamServer(t *testing.T, docs map[string]map[string]string, answer http.HandlerFunc) (*Server, *testAccount, map[string]string, *fakeUpstream) {
 	t.Helper()
 	up := &fakeUpstream{}
@@ -67,7 +68,11 @@ func newUpstreamServer(t *testing.T, docs map[string]map[string]string, answer h
 	put := func(did string, services map[string]string) {
 		doc := &identity.DidDoc{Id: did}
 		for id, endpoint := range services {
-			doc.Service = append(doc.Service, identity.DidDocService{Id: id, ServiceEndpoint: endpoint})
+			service := identity.DidDocService{Id: id, ServiceEndpoint: endpoint}
+			if typ, endpoint, ok := strings.Cut(endpoint, " "); ok {
+				service.Type, service.ServiceEndpoint = typ, endpoint
+			}
+			doc.Service = append(doc.Service, service)
 		}
 		if err := cache.PutDoc(did, doc); err != nil {
 			t.Fatal(err)

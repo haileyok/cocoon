@@ -112,13 +112,9 @@ func (s *Server) resolveProxyTarget(ctx context.Context, header string) (proxyTa
 		return proxyTarget{}, err
 	}
 	doc, err := s.passport.FetchDoc(ctx, did)
-	if err != nil {
-		// A did:web host that answers with any failure has no document, but
-		// a PLC directory only says so with a 404.
-		var status *identity.FetchStatusError
-		if errors.As(err, &status) && (status.StatusCode == http.StatusNotFound || strings.HasPrefix(did, "did:web:")) {
-			return proxyTarget{}, badProxyTarget("could not resolve proxy did").because(err)
-		}
+	if hasNoDIDDoc(did, err) {
+		return proxyTarget{}, badProxyTarget("could not resolve proxy did").because(err)
+	} else if err != nil {
 		return proxyTarget{}, fmt.Errorf("resolve proxy did: %w", err)
 	}
 	endpoint, ok := didDocService(doc, serviceID)
@@ -126,6 +122,15 @@ func (s *Server) resolveProxyTarget(ctx context.Context, header string) (proxyTa
 		return proxyTarget{}, badProxyTarget("could not resolve proxy did service url")
 	}
 	return proxyTarget{did: did, serviceID: serviceID, endpoint: endpoint}, nil
+}
+
+// hasNoDIDDoc reports whether err, from looking up did's document, says that
+// there is none, rather than that the lookup failed. A did:web host that
+// answers with any failure has no document, but a PLC directory only says so
+// with a 404.
+func hasNoDIDDoc(did string, err error) bool {
+	var status *identity.FetchStatusError
+	return errors.As(err, &status) && (status.StatusCode == http.StatusNotFound || strings.HasPrefix(did, "did:web:"))
 }
 
 func (s *Server) handleProxy(e echo.Context) error {
