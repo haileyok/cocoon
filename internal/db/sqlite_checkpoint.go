@@ -6,9 +6,9 @@ import (
 	"time"
 )
 
-// CheckpointPages is how many pages the WAL may hold that are not in the
-// database file yet before KeepCheckpointed copies them. Fewer would copy the
-// pages that nearly every write changes more often.
+// CheckpointPages is how many pages the WAL may have before KeepCheckpointed
+// copies it. Fewer would copy the pages that nearly every write changes more
+// often.
 const CheckpointPages = 2500
 
 // checkpointPause is the least time between two looks at the WAL.
@@ -30,10 +30,12 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 		case <-p.wrote:
 		}
 		total, copied, err := p.checkpoint(ctx, "NOOP")
-		if total-copied >= pages {
-			// More is written meanwhile, but each pass leaves less. When one
-			// leaves nothing, the next writer starts the WAL over. PASSIVE
-			// tells how long the WAL was when it began, so look again after it.
+		if total >= pages {
+			// When a pass leaves nothing, the next writer starts the WAL over.
+			// More is written meanwhile, but usually each leaves less. When one
+			// doesn't, as after a read that kept the last pages out, go on with
+			// the next write. PASSIVE tells how long the WAL was when it began,
+			// so look again after it.
 			for left := math.MaxInt; err == nil && total-copied > 0 && total-copied < left; {
 				left = total - copied
 				if _, _, err = p.checkpoint(ctx, "PASSIVE"); err == nil {

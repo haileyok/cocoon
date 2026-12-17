@@ -175,3 +175,45 @@ func TestKeepCheckpointedWhileWriting(t *testing.T) {
 	}
 	t.Error("the WAL did not start over")
 }
+
+// A read that is open during the first checkpoint keeps the last pages out of
+// the database file. Once it ends they follow with the next write, so that the
+// WAL can start over, and not only when as many pages are waiting again.
+func TestKeepCheckpointedAfterShortRead(t *testing.T) {
+	p := openWAL(t, "0")
+	keepCheckpointed(t, p, 200)
+	writePages(t, p, 80)
+	read, err := p.DB.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	for _, q := range []string{"BEGIN DEFERRED", "SELECT COUNT(*) FROM big"} {
+		if _, err := read.ExecContext(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePages(t, p, 40)
+	time.Sleep(4 * checkpointPause)
+	before, copied, err := p.checkpoint(t.Context(), "NOOP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before < 200 || copied == 0 || copied == before {
+		t.Fatalf("with the read open the WAL has %d pages, %d of them copied: the test shows nothing", before, copied)
+	}
+	if _, err := read.ExecContext(t.Context(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	total := before
+	for range 5 {
+		writePages(t, p, 1)
+		time.Sleep(4 * checkpointPause)
+		if total, _, err = p.checkpoint(t.Context(), "NOOP"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if total >= before {
+		t.Errorf("the WAL had %d pages and has %d", before, total)
+	}
+}
