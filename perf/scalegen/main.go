@@ -40,7 +40,7 @@ const (
 func main() {
 	log.SetFlags(log.Ltime)
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: scalegen make|plan|check ...")
+		fmt.Fprintln(os.Stderr, "usage: scalegen make|plan|check|replay ...")
 		os.Exit(2)
 	}
 	var err error
@@ -51,6 +51,8 @@ func main() {
 		err = runMake(os.Args[2:], false)
 	case "check":
 		err = runCheck(os.Args[2:])
+	case "replay":
+		err = runReplay(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
