@@ -271,8 +271,14 @@ func TestOauthCodeExchangeValidation(t *testing.T) {
 			w := httptest.NewRecorder()
 			s.echo.ServeHTTP(w, r)
 			assertInvalidGrant(t, w)
-			if countAuthRequests(t, s) != 0 || countOauthTokens(t, s) != 0 {
-				t.Fatal("rejected exchange must consume the grant without issuing a token")
+			// The reference's schema refuses these two before anything looks
+			// the code up.
+			wantCodes := int64(0)
+			if name == "missing redirect" || name == "short verifier" {
+				wantCodes = 1
+			}
+			if n := countAuthRequests(t, s); n != wantCodes || countOauthTokens(t, s) != 0 {
+				t.Fatalf("rejected exchange left %d codes, want %d, and %d sessions", n, wantCodes, countOauthTokens(t, s))
 			}
 		})
 	}
@@ -699,10 +705,10 @@ func TestOauthCodeExchangeFullReplayPoolKeepsCode(t *testing.T) {
 // recorded no proof.
 func TestOauthCodeExchangeFailureConsumesCode(t *testing.T) {
 	for _, tc := range []struct{ failure, description string }{
-		{"wrong client", "issued to a different client"},
-		{"wrong verifier", "invalid code_verifier"},
-		{"wrong redirect_uri", `"redirect_uri" mismatch`},
-		{"wrong dpop key", "DPoP proof does not match authorization code"},
+		{"wrong client", "Token was not issued to this client"},
+		{"wrong verifier", "Invalid code_verifier"},
+		{"wrong redirect_uri", "The redirect_uri parameter must match the one used in the authorization request"},
+		{"wrong dpop key", "DPoP proof does not match the expected JKT"},
 	} {
 		failure := tc.failure
 		t.Run(failure, func(t *testing.T) {
@@ -724,8 +730,8 @@ func TestOauthCodeExchangeFailureConsumesCode(t *testing.T) {
 			w := tokenRequest(t, s, bad, dpopHeader)
 			assertInvalidGrant(t, w)
 			var body map[string]string
-			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || !strings.Contains(body["error_description"], tc.description) {
-				t.Fatalf("%s: error_description %q, want it to contain %q", failure, body["error_description"], tc.description)
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body["error_description"] != tc.description {
+				t.Fatalf("%s: error_description %q, want %q", failure, body["error_description"], tc.description)
 			}
 			if n := countAuthRequests(t, s); n != 0 {
 				t.Fatalf("%s left the code unconsumed (%d left)", failure, n)
@@ -1152,6 +1158,10 @@ func TestOauthClientAuthBinding(t *testing.T) {
 				}
 				if !wantSuccess {
 					assertInvalidGrant(t, w)
+					if change == "refresh disabled" {
+						// Refused before the refresh token is looked up.
+						unrelatedSessions++
+					}
 					if countAuthRequests(t, s) != 0 || countOauthTokens(t, s) != unrelatedSessions {
 						t.Fatal("rejected binding must consume the code or revoke the session")
 					}

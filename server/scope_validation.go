@@ -14,8 +14,8 @@ import (
 
 // unresolvedLexicon refuses a scope that names a lexicon that could not be
 // used. The cause stays in the logs: it can name internal addresses.
-func unresolvedLexicon(nsid string, cause error) error {
-	return oautherr.New(invalidScope, "Unable to resolve Lexicon schema "+nsid, cause)
+func unresolvedLexicon(code, nsid string, cause error) error {
+	return oautherr.New(code, "Unable to resolve Lexicon schema "+nsid, cause)
 }
 
 // validateRequestedScopes checks that what the requested scopes refer to
@@ -48,14 +48,14 @@ func (s *Server) validateRequestedScopes(ctx context.Context, scope string) erro
 				err = errors.New("empty permission set")
 			}
 			if err != nil {
-				return unresolvedLexicon(sc.Nsid, err)
+				return unresolvedLexicon(invalidScope, sc.Nsid, err)
 			}
 			if sr, ok := s.scopeResolver.(scopes.SpacePermissionSetResolver); ok {
 				// Issuance fails on this too, after the code is consumed;
 				// fail here instead, before the user is sent to consent.
 				perms, err := sr.ResolveSpacePermissions(ctx, sc.Nsid)
 				if err != nil {
-					return unresolvedLexicon(sc.Nsid, err)
+					return unresolvedLexicon(invalidScope, sc.Nsid, err)
 				}
 				for _, p := range perms {
 					spaceTypes[p.Type] = true
@@ -84,7 +84,7 @@ func (s *Server) validateSpaceTypes(ctx context.Context, types map[string]bool) 
 	sort.Strings(names)
 	for _, t := range names {
 		if _, err := r.ResolveSpaceCollections(ctx, t); err != nil {
-			return unresolvedLexicon(t, err)
+			return unresolvedLexicon(invalidScope, t, err)
 		}
 	}
 	return nil

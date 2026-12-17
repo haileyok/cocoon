@@ -181,6 +181,15 @@ func minLength(n int) func(string) string {
 	}
 }
 
+func maxLength(n int) func(string) string {
+	return func(s string) string {
+		if len(s) > n {
+			return fmt.Sprintf("String must contain at most %d character(s)", n)
+		}
+		return ""
+	}
+}
+
 func matching(re *regexp.Regexp, problem string) func(string) string {
 	return func(s string) string {
 		if !re.MatchString(s) {

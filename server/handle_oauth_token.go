@@ -19,20 +19,12 @@ import (
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
-
-type OauthTokenRequest struct {
-	provider.AuthenticateClientRequestBase
-	GrantType    string  `form:"grant_type" json:"grant_type"`
-	Code         *string `form:"code" json:"code,omitempty"`
-	CodeVerifier *string `form:"code_verifier" json:"code_verifier,omitempty"`
-	RedirectURI  *string `form:"redirect_uri" json:"redirect_uri,omitempty"`
-	RefreshToken *string `form:"refresh_token" json:"refresh_token,omitempty"`
-}
 
 type OauthTokenResponse struct {
 	AccessToken string `json:"access_token"`
@@ -49,10 +41,13 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 	logger := s.logger.With("name", "handleOauthToken")
 	s.setOauthResponseHeaders(e)
 
-	var req OauthTokenRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding token request", "error", err)
-		return helpers.ServerError(e, nil)
+	params, err := readOauthParams(e.Request())
+	if err != nil {
+		return oauthError(e, logger, "unreadable token request", err)
+	}
+	req, err := readTokenRequest(params)
+	if err != nil {
+		return oauthError(e, logger, "invalid token request", err)
 	}
 
 	proof, err := s.oauthProvider.DpopManager.CheckProof(e.Request().Method, e.Request().URL.String(), e.Request().Header, nil)
@@ -75,20 +70,12 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		return oauthError(e, logger, "no dpop proof", dpop.ErrProofRequired)
 	}
 
-	// TODO: this should come from an oauth provier config
-	if !slices.Contains([]string{"authorization_code", "refresh_token"}, req.GrantType) {
-		return helpers.InputError(e, to.StringPtr(fmt.Sprintf(`"%s" grant type is not supported by the server`, req.GrantType)))
-	}
-
-	if req.GrantType != "refresh_token" && !slices.Contains(client.Metadata.GrantTypes, req.GrantType) {
-		return helpers.InputError(e, to.StringPtr(fmt.Sprintf(`"%s" grant type is not supported by the client`, req.GrantType)))
+	if err := checkGrantType(req.GrantType, client.Metadata.GrantTypes); err != nil {
+		return oauthError(e, logger, "grant type refused", err)
 	}
 
 	if req.GrantType == "authorization_code" {
-		if req.Code == nil {
-			return helpers.InputError(e, to.StringPtr(`"code" is required"`))
-		}
-		code := *req.Code
+		code := req.Code
 
 		// Find the code without consuming it, check the request against it,
 		// record the proof and assertion, and only then consume it. A replayed
@@ -98,8 +85,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		// still consumes it, as in the reference (RFC 6749 §4.1.2, §10.5).
 		var authReq provider.OauthAuthorizationRequest
 		if err := s.db.Raw(ctx, "SELECT * FROM oauth_authorization_requests WHERE code = ?", nil, code).Scan(&authReq).Error; err != nil {
-			logger.Error("error finding authorization request", "error", err)
-			return helpers.ServerError(e, nil)
+			return oauthError(e, logger, "error finding authorization request", err)
 		}
 		// consumeCode consumes the code, and revokes on a reused code, under a
 		// context detached from the caller. A client going away must not
@@ -111,69 +97,60 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			return s.consumeAuthorizationCode(cleanupCtx, code)
 		}
 		// rejectCode consumes the code after a failed check, then answers
-		// with respond.
-		rejectCode := func(respond func() error) error {
+		// with refusal.
+		rejectCode := func(refusal error) error {
 			if _, err := consumeCode(); err != nil {
-				logger.Error("error consuming rejected authorization code", "error", err)
-				return helpers.ServerError(e, nil)
+				return oauthError(e, logger, "error consuming rejected authorization code", err)
 			}
-			return respond()
+			return oauthError(e, logger, "authorization code refused", refusal)
 		}
-		invalidCode := func(description string) error {
-			return rejectCode(func() error { return helpers.InvalidGrantError(e, description) })
+		if authReq.Sub == nil || authReq.Code == nil {
+			return rejectCode(invalidGrant("%s", unknownCode(code)))
 		}
-		if authReq.Sub == nil || authReq.Code == nil || !time.Now().Before(authReq.ExpiresAt) {
-			return invalidCode("Invalid authorization code")
+		if !time.Now().Before(authReq.ExpiresAt) {
+			return rejectCode(invalidGrant("This code has expired"))
 		}
 
 		if client.Metadata.ClientID != authReq.ClientId {
-			return invalidCode("Authorization code was issued to a different client")
-		}
-		if err := authReq.ClientAuth.ValidateBinding(*clientAuth); err != nil {
-			return invalidCode(err.Error())
+			return rejectCode(invalidGrant("Token was not issued to this client"))
 		}
 		if !dpopJktMatches(authReq.Parameters.DpopJkt, proof) {
-			return invalidCode("DPoP proof does not match authorization code")
+			return rejectCode(invalidGrant("DPoP proof does not match the expected JKT"))
+		}
+		if description, err := checkClientBinding(authReq.ClientAuth, *clientAuth); description != "" {
+			return rejectCode(oautherr.New(oautherr.InvalidGrant, description, err))
 		}
 		// Standard authorization can bind the key at the token endpoint.
 		if authReq.Parameters.DpopJkt == nil && proof != nil {
 			authReq.Parameters.DpopJkt = to.StringPtr(proof.JKT)
 		}
 
-		if req.RedirectURI == nil || *req.RedirectURI != authReq.Parameters.RedirectURI {
-			return invalidCode(`"redirect_uri" mismatch`)
+		if req.RedirectURI != authReq.Parameters.RedirectURI {
+			return rejectCode(invalidGrant("The redirect_uri parameter must match the one used in the authorization request"))
 		}
 
 		if authReq.Parameters.CodeChallenge != nil {
 			if req.CodeVerifier == nil {
-				return invalidCode(`"code_verifier" is required`)
+				return rejectCode(invalidGrant("code_verifier is required"))
 			}
-
-			if len(*req.CodeVerifier) < 43 {
-				return invalidCode(`"code_verifier" is too short`)
-			}
-
 			if err := verifyPKCE(*authReq.Parameters.CodeChallenge, authReq.Parameters.CodeChallengeMethod, *req.CodeVerifier); err != nil {
-				return invalidCode(err.Error())
+				return rejectCode(oautherr.New(oautherr.InvalidGrant, "Invalid code_verifier", err))
 			}
 		} else if req.CodeVerifier != nil {
-			return rejectCode(func() error {
-				return helpers.InputError(e, to.StringPtr("code_challenge parameter wasn't provided"))
-			})
+			return rejectCode(oautherr.New(oautherr.InvalidRequest, "code_challenge parameter wasn't provided", nil))
 		}
 
 		repo, err := s.getRepoActorByDid(ctx, *authReq.Sub)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return invalidCode("Account no longer exists")
+			return rejectCode(invalidGrant("Account no longer exists"))
 		}
 		if err != nil {
 			// A failed lookup (an outage, or the client going away) is not
 			// a failed check on the code, so the code is kept for a retry.
-			logger.Error("error finding account for authorization code", "error", err)
-			return helpers.ServerError(e, nil)
+			return oauthError(e, logger, "error finding account for authorization code", err)
 		}
 		if authReq.SessionVersion != repo.SessionVersion {
-			return invalidCode("Session revoked")
+			return rejectCode(invalidGrant("Session revoked"))
 		}
 		// The grant is valid: record the proof and assertion, and not earlier,
 		// so failed requests cannot fill the replay caches. A refusal here
@@ -184,8 +161,8 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		// A client that has gone away by now keeps its code for a retry:
 		// nothing has used it up yet. Once the consume starts, it runs to the
 		// end whatever the client does (see consumeCode).
-		if ctx.Err() != nil {
-			return helpers.ServerError(e, nil)
+		if err := ctx.Err(); err != nil {
+			return oauthError(e, logger, "client left before its code was used", err)
 		}
 		// Consume the code. Of concurrent exchanges that got this far, exactly
 		// one deletes it; the others were a second use of the code, and revoke
@@ -193,11 +170,10 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		// restore the code, including failure to persist the token.
 		consumed, err := consumeCode()
 		if err != nil {
-			logger.Error("error consuming authorization request", "error", err)
-			return helpers.ServerError(e, nil)
+			return oauthError(e, logger, "error consuming authorization request", err)
 		}
 		if !consumed {
-			return helpers.InvalidGrantError(e, "Invalid authorization code")
+			return oauthError(e, logger, "authorization code used twice", invalidGrant("Invalid code"))
 		}
 
 		now := time.Now()
@@ -209,8 +185,12 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		requestedScope := authReq.Parameters.Scope
 		expandedScope, err := s.issueScope(ctx, requestedScope, repo.Repo.Did)
 		if err != nil {
-			s.logger.Error("refusing to issue token: scope could not be resolved", "client_id", authReq.ClientId, "scope", authReq.Parameters.Scope, "error", err)
-			return invalidScopeError(e, err)
+			var unresolved *scopes.UnresolvedError
+			if errors.As(err, &unresolved) {
+				// The reference's code for this here, unlike at PAR.
+				err = unresolvedLexicon(oautherr.InvalidRequest, unresolved.Nsid, err)
+			}
+			return oauthError(e, logger.With("client_id", authReq.ClientId, "scope", requestedScope), "refusing to issue token: scope could not be resolved", err)
 		}
 		authReq.Parameters.Scope = expandedScope
 
@@ -237,7 +217,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		accessToken.Header["kid"] = s.publicKid
 		accessString, err := accessToken.SignedString(s.privateKey)
 		if err != nil {
-			return err
+			return oauthError(e, logger, "error signing token", err)
 		}
 
 		revokedSession := errors.New("authorization session is no longer valid")
@@ -268,11 +248,10 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			}, nil).Error
 		})
 		if errors.Is(err, revokedSession) {
-			return helpers.InvalidGrantError(e, "Session revoked")
+			return oauthError(e, logger, "session revoked during code exchange", invalidGrant("Session revoked"))
 		}
 		if err != nil {
-			logger.Error("error creating token in db", "error", err)
-			return helpers.ServerError(e, nil)
+			return oauthError(e, logger, "error creating token in db", err)
 		}
 
 		tokenType := "Bearer"
@@ -305,82 +284,72 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 	}
 
 	if req.GrantType == "refresh_token" {
-		if req.RefreshToken == nil {
-			return helpers.InputError(e, to.StringPtr(`"refresh_token" is required`))
-		}
-
-		refreshHash := fmt.Sprintf("%x", sha256.Sum256([]byte(*req.RefreshToken)))
+		refreshHash := fmt.Sprintf("%x", sha256.Sum256([]byte(req.RefreshToken)))
 		var oauthToken provider.OauthToken
 		// token_hash is unique; a scalar subquery keeps both session lookups indexable.
 		if err := s.db.Raw(ctx, `SELECT * FROM oauth_tokens WHERE refresh_token = ? OR id =
 			(SELECT oauth_token_id FROM oauth_used_refresh_tokens WHERE token_hash = ?)`,
-			nil, *req.RefreshToken, refreshHash).Scan(&oauthToken).Error; err != nil {
-			logger.Error("error finding oauth token by refresh token", "error", err)
+			nil, req.RefreshToken, refreshHash).Scan(&oauthToken).Error; err != nil {
 			// The reference treats failure to consume a refresh token as invalid_grant.
-			return helpers.InvalidGrantError(e, "Invalid refresh token")
+			return oauthError(e, logger, "error finding oauth token by refresh token", oautherr.New(oautherr.InvalidGrant, "Invalid refresh token", err))
 		}
 		if oauthToken.ID == 0 {
-			return helpers.InvalidGrantError(e, "Invalid refresh token")
+			return oauthError(e, logger, "unknown refresh token", invalidGrant("%s", unknownRefreshToken(req.RefreshToken)))
 		}
 		// Once the session has been found, every failed refresh revokes it.
 		// A disconnected caller must not cancel this security cleanup.
-		rejectRefresh := func(status int, code, description string) error {
+		rejectRefresh := func(refusal error) error {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			if err := s.db.Exec(cleanupCtx, "DELETE FROM oauth_tokens WHERE id = ?", nil, oauthToken.ID).Error; err != nil {
-				logger.Error("error revoking failed refresh session", "error", err)
-				return helpers.ServerError(e, nil)
+				return oauthError(e, logger, "error revoking failed refresh session", err)
 			}
-			return e.JSON(status, map[string]string{"error": code, "error_description": description})
+			return oauthError(e, logger, "refresh refused, session revoked", refusal)
 		}
-		if oauthToken.RefreshToken != *req.RefreshToken {
-			return rejectRefresh(400, "invalid_grant", "Refresh token replayed")
+		if oauthToken.RefreshToken != req.RefreshToken {
+			return rejectRefresh(invalidGrant("Refresh token replayed"))
 		}
 		repo, err := s.getRepoActorByDid(ctx, oauthToken.Sub)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return rejectRefresh(400, "invalid_grant", "Account not found")
+			return rejectRefresh(invalidGrant("Account no longer exists"))
 		}
 		if err != nil {
 			// An outage, or the client going away, says nothing about the
 			// session, so it is kept. The reference reads the account with
 			// the refresh token, before the step that revokes on failure.
-			logger.Error("error finding actor for refresh token", "error", err)
-			return helpers.ServerError(e, nil)
+			return oauthError(e, logger, "error finding actor for refresh token", err)
 		}
 		if oauthToken.SessionVersion != repo.SessionVersion {
-			return rejectRefresh(400, "invalid_grant", "Session revoked")
+			return rejectRefresh(invalidGrant("Session revoked"))
 		}
 
 		if client.Metadata.ClientID != oauthToken.ClientId {
-			return rejectRefresh(400, "invalid_grant", `"client_id" mismatch`)
-		}
-
-		if err := oauthToken.ClientAuth.ValidateBinding(*clientAuth); err != nil {
-			return rejectRefresh(400, "invalid_grant", err.Error())
+			return rejectRefresh(invalidGrant("Token was not issued to this client"))
 		}
 
 		if !dpopJktMatches(oauthToken.Parameters.DpopJkt, proof) {
-			return rejectRefresh(400, "invalid_grant", "dpop proof does not match expected jkt")
+			return rejectRefresh(invalidGrant("DPoP proof does not match the expected JKT"))
 		}
 
-		if !slices.Contains(client.Metadata.GrantTypes, "refresh_token") {
-			return rejectRefresh(400, "invalid_grant", "Refresh token grant not allowed")
+		if description, err := checkClientBinding(oauthToken.ClientAuth, *clientAuth); description != "" {
+			return rejectRefresh(oautherr.New(oautherr.InvalidGrant, description, err))
 		}
+
 		// Apply the current client's lifetimes on upgrade and persist its
 		// authenticated key with the rotated credentials below.
 		oauthToken.ClientAuth = *clientAuth
 		ageRes := oauth.GetSessionAgeFromToken(oauthToken)
 
 		if ageRes.SessionExpired {
-			return rejectRefresh(400, "invalid_grant", "Session expired")
+			return rejectRefresh(invalidGrant("Session expired"))
 		}
 
 		if ageRes.RefreshExpired {
-			return rejectRefresh(400, "invalid_grant", "Refresh token expired")
+			return rejectRefresh(invalidGrant("Refresh token expired"))
 		}
 
 		if client.Metadata.DpopBoundAccessTokens && oauthToken.Parameters.DpopJkt == nil {
-			return rejectRefresh(400, "invalid_grant", "dpop jkt is required for dpop bound access tokens")
+			return rejectRefresh(invalidGrant("DPoP JKT is required for DPoP bound access tokens"))
 		}
 		// The refresh is valid: record the proof and assertion before issuing.
 		// A replayed or unrecordable proof is refused without revoking the
@@ -412,8 +381,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			// scope may predate those rules, so it gets a retryable
 			// server_error with the refresh token unrotated.
 			if legacy {
-				s.logger.Error("refusing to refresh legacy token: scope could not be resolved", "scope", oauthToken.RequestedScope, "error", err)
-				return e.JSON(500, map[string]string{"error": "server_error", "error_description": "Unable to resolve the session's permissions; try again later"})
+				return oauthError(e, logger, "refusing to refresh legacy token: scope could not be resolved", serverError("Unable to resolve the session's permissions; try again later", err))
 			}
 			s.logger.Warn("re-issuing previous scope: consented scope could not be resolved", "client_id", oauthToken.ClientId, "scope", oauthToken.RequestedScope, "error", err)
 			metrics.OauthRefreshScopeFallbacks.Inc()
@@ -447,8 +415,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		accessToken.Header["kid"] = s.publicKid
 		accessString, err := accessToken.SignedString(s.privateKey)
 		if err != nil {
-			logger.Error("error signing refreshed token", "error", err)
-			return rejectRefresh(500, "server_error", "Unable to sign token")
+			return rejectRefresh(serverError("Unable to sign token", err))
 		}
 
 		sessionLifetime, refreshLifetime := oauth.GetSessionLifetimes(oauthToken)
@@ -459,7 +426,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 				SET token = ?, refresh_token = ?, expires_at = ?, updated_at = ?, parameters = ?, client_auth = ?, requested_scope = ?
 				WHERE refresh_token = ? AND created_at >= ? AND updated_at >= ?
 				AND EXISTS (SELECT 1 FROM repos WHERE did = ? AND session_version = ?)`,
-				nil, accessString, nextRefreshToken, eat, now, oauthToken.Parameters, oauthToken.ClientAuth, oauthToken.RequestedScope, *req.RefreshToken,
+				nil, accessString, nextRefreshToken, eat, now, oauthToken.Parameters, oauthToken.ClientAuth, oauthToken.RequestedScope, req.RefreshToken,
 				checkedAt.Add(-sessionLifetime), checkedAt.Add(-refreshLifetime), oauthToken.Sub, oauthToken.SessionVersion)
 			if result.Error != nil {
 				return result.Error
@@ -472,11 +439,10 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			return tx.Create(ctx, &provider.OauthUsedRefreshToken{TokenHash: refreshHash, OauthTokenID: oauthToken.ID}, nil).Error
 		})
 		if errors.Is(err, notRotated) {
-			return rejectRefresh(400, "invalid_grant", "Invalid refresh token")
+			return rejectRefresh(invalidGrant("Invalid refresh token"))
 		}
 		if err != nil {
-			logger.Error("error rotating token", "error", err)
-			return rejectRefresh(500, "server_error", "Unable to rotate token")
+			return rejectRefresh(serverError("Unable to rotate token", err))
 		}
 
 		// prob not needed
@@ -495,15 +461,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		})
 	}
 
-	return helpers.InputError(e, to.StringPtr(fmt.Sprintf(`grant type "%s" is not supported`, req.GrantType)))
-}
-
-// invalidScopeError answers a token request whose scope can't be issued.
-func invalidScopeError(e echo.Context, err error) error {
-	return e.JSON(400, map[string]string{
-		"error":             "invalid_scope",
-		"error_description": err.Error(),
-	})
+	return oauthError(e, logger, "grant type not handled", fmt.Errorf("grant type %q", req.GrantType))
 }
 
 // consumeAuthorizationCode deletes the authorization request holding code and
@@ -618,7 +576,7 @@ func (s *Server) issueScope(ctx context.Context, rawScope, userDid string) (stri
 			// Issuing without the set would mint a narrower grant than
 			// the user consented to.
 			if resolveErr == nil {
-				resolveErr = fmt.Errorf("include scope %q could not be resolved: %w", sc.Raw, err)
+				resolveErr = &scopes.UnresolvedError{Nsid: sc.Nsid, Err: err}
 			}
 			continue
 		}
@@ -630,7 +588,7 @@ func (s *Server) issueScope(ctx context.Context, rawScope, userDid string) (stri
 		if sr, ok := s.scopeResolver.(scopes.SpacePermissionSetResolver); ok {
 			perms, err := sr.ResolveSpacePermissions(ctx, sc.Nsid)
 			if err != nil && resolveErr == nil {
-				resolveErr = fmt.Errorf("include scope %q space permissions could not be resolved: %w", sc.Raw, err)
+				resolveErr = &scopes.UnresolvedError{Nsid: sc.Nsid, Err: err}
 			}
 			for _, p := range perms {
 				included = append(included, p.String())
