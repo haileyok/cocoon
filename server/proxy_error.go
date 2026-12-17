@@ -134,5 +134,7 @@ func (s *Server) writeProxyError(e echo.Context, err error) error {
 		e.Response().Header().Set("Content-Encoding", failed.header.Get("Content-Encoding"))
 		return e.Blob(failed.status, "application/json; charset=utf-8", failed.raw)
 	}
-	return xrpc.Fail(e, failed.status, failed.name, failed.message)
+	answer := xrpc.NewError(failed.status, failed.name, failed.message)
+	answer.Status = failed.status // NewError takes one over 599 for a mistake, but services send them
+	return xrpc.Write(e, answer)
 }
