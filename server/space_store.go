@@ -29,9 +29,17 @@ func (s *Server) spaceStore(tx *gorm.DB, did string) *spaceStore {
 	return &spaceStore{db: tx, did: did}
 }
 
-// The caller holds the account write lock. Only queue files collected by a
-// successful transaction, including when an import makes several writes.
+// spaceWriteTx runs fn in a transaction on an account's space store, under the
+// account's write lock, and has released both when it returns. fn must do
+// nothing slow, above all no network request: the lock holds up everything else
+// the account does, an admin takedown included, and on SQLite the transaction
+// holds up every other account's writes. Send what fn commits afterwards.
+//
+// S3 deletes are queued under the lock too, so a new upload of the same blob
+// sees them, and only for a transaction that committed.
 func (s *Server) spaceWriteTx(ctx context.Context, did string, fn func(*spaceStore) error) error {
+	unlock := s.lockRepoWrite(did)
+	defer unlock()
 	var st *spaceStore
 	err := s.db.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		st = s.spaceStore(tx, did)

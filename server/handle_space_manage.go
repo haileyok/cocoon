@@ -361,8 +361,6 @@ func (s *Server) handleSpaceImportRepo(e echo.Context) error {
 				imported = append(imported, rec)
 			}
 		}
-		unlock := s.lockRepoWrite(a.did)
-		defer unlock()
 		return nil, s.spaceWriteTx(e.Request().Context(), a.did, func(st *spaceStore) error {
 			if err := st.importRepo(ref, imported); err != nil {
 				return err

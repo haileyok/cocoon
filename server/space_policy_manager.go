@@ -142,21 +142,13 @@ func prepareMemberListWrites(st *spaceStore, ref space.Ref, p *spacePolicy) ([]s
 
 // lifecycle ----------------------------------------------------------------
 
-// inAuthorityTx runs fn in a transaction on the authority's space store, under
-// the account's write lock, since the authority's own repo may be written.
-func (s *Server) inAuthorityTx(ctx context.Context, authority string, fn func(st *spaceStore) error) error {
-	unlock := s.lockRepoWrite(authority)
-	defer unlock()
-	return s.spaceWriteTx(ctx, authority, fn)
-}
-
 func (s *Server) createSpace(ctx context.Context, ref space.Ref, rawPolicy map[string]any) (*spaceCommit, error) {
 	policy, err := normalizePolicy(rawPolicy)
 	if err != nil {
 		return nil, err
 	}
 	var commit *spaceCommit
-	err = s.inAuthorityTx(ctx, ref.Authority, func(st *spaceStore) error {
+	err = s.spaceWriteTx(ctx, ref.Authority, func(st *spaceStore) error {
 		existing, err := st.getSpacePolicy(ref.String())
 		if err != nil {
 			return err
@@ -186,7 +178,7 @@ func (s *Server) updateSpace(ctx context.Context, ref space.Ref, rawPolicy map[s
 		return nil, err
 	}
 	var commit *spaceCommit
-	err = s.inAuthorityTx(ctx, ref.Authority, func(st *spaceStore) error {
+	err = s.spaceWriteTx(ctx, ref.Authority, func(st *spaceStore) error {
 		uri := ref.String()
 		current, err := st.getActiveSpacePolicy(uri)
 		if err != nil {
@@ -232,7 +224,7 @@ func (s *Server) putMembers(ctx context.Context, ref space.Ref, members []member
 	}
 	var commit *spaceCommit
 	var removed []removedWriter
-	err := s.inAuthorityTx(ctx, ref.Authority, func(st *spaceStore) error {
+	err := s.spaceWriteTx(ctx, ref.Authority, func(st *spaceStore) error {
 		uri := ref.String()
 		policy, err := st.getActiveSpacePolicy(uri)
 		if err != nil {
@@ -271,7 +263,7 @@ func (s *Server) putMembers(ctx context.Context, ref space.Ref, members []member
 func (s *Server) removeMembers(ctx context.Context, ref space.Ref, dids []string) (*spaceCommit, []removedWriter, error) {
 	var commit *spaceCommit
 	var removed []removedWriter
-	err := s.inAuthorityTx(ctx, ref.Authority, func(st *spaceStore) error {
+	err := s.spaceWriteTx(ctx, ref.Authority, func(st *spaceStore) error {
 		uri := ref.String()
 		policy, err := st.getActiveSpacePolicy(uri)
 		if err != nil {
@@ -313,7 +305,7 @@ func (s *Server) removeMembers(ctx context.Context, ref space.Ref, dids []string
 // removeWriter removes a repo from a governed space's writer set.
 func (s *Server) removeWriter(ctx context.Context, ref space.Ref, repo string) (*removedWriter, error) {
 	var removed *removedWriter
-	err := s.inAuthorityTx(ctx, ref.Authority, func(st *spaceStore) error {
+	err := s.spaceWriteTx(ctx, ref.Authority, func(st *spaceStore) error {
 		uri := ref.String()
 		if _, err := st.getActiveSpacePolicy(uri); err != nil {
 			return err
@@ -349,7 +341,7 @@ func (s *Server) deleteSpace(ctx context.Context, ref space.Ref) ([]models.Space
 			job.release()
 		}
 	}()
-	err := s.inAuthorityTx(ctx, ref.Authority, func(st *spaceStore) error {
+	err := s.spaceWriteTx(ctx, ref.Authority, func(st *spaceStore) error {
 		// Serialized with registrations, which take the same lock, so one
 		// can't commit between reading the recipients and the tombstone.
 		if err := st.lockSpace(ref.String()); err != nil {
@@ -377,7 +369,7 @@ func (s *Server) deleteSpace(ctx context.Context, ref space.Ref) ([]models.Space
 // collections.
 func (s *Server) clearRecords(ctx context.Context, did string, ref space.Ref, fn func(st *spaceStore, collections []string) error, keep []string) (*spaceCommit, error) {
 	var commit *spaceCommit
-	err := s.inAuthorityTx(ctx, did, func(st *spaceStore) error {
+	err := s.spaceWriteTx(ctx, did, func(st *spaceStore) error {
 		cols, err := st.listCollections(ref.String())
 		if err != nil {
 			return err
@@ -473,7 +465,7 @@ func (s *Server) importSpaceMeta(ctx context.Context, ref space.Ref, archive *sp
 	if err != nil {
 		return err
 	}
-	return s.inAuthorityTx(ctx, ref.Authority, func(st *spaceStore) error {
+	return s.spaceWriteTx(ctx, ref.Authority, func(st *spaceStore) error {
 		uri := ref.String()
 		if err := st.createSpace(ref, policy); err != nil {
 			return err

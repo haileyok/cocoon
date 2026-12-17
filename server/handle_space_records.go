@@ -81,11 +81,15 @@ func prepareSpaceDelete(did string, ref space.Ref, collection, rkey string) spac
 }
 
 // commitSpaceWrites applies writes to the caller's repo in one transaction,
-// under the account's write lock, then sends notifyRepoUpdate to the
-// authority.
+// then sends notifyRepoUpdate to the authority.
+//
+// The notification goes out after the account's write lock is released, as the
+// reference notifies outside its transaction: the user chose the authority, and
+// one that is slow or dead must hold up this request only. Notifications of two
+// commits can therefore arrive in either order. The authority keeps the newest
+// rev it has seen and answers an older one without recording or forwarding it,
+// and so does the retry queue.
 func (s *Server) commitSpaceWrites(e echo.Context, did string, ref space.Ref, fn func(st *spaceStore) ([]spaceWrite, error)) (*spaceCommit, []spaceWrite, error) {
-	unlock := s.lockRepoWrite(did)
-	defer unlock()
 	var commit *spaceCommit
 	var writes []spaceWrite
 	err := s.spaceWriteTx(e.Request().Context(), did, func(st *spaceStore) error {
