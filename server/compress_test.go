@@ -135,10 +135,14 @@ func TestCompressedFailureShows(t *testing.T) {
 		"error":   func() error { return errors.New("the database went away") },
 		"short":   func() error { return nil }, // of what it declared
 		"aborted": func() error { panic(http.ErrAbortHandler) },
+		// as sync.getRepo, which can't declare a length
+		"stream aborted": func() error { panic(http.ErrAbortHandler) },
 	} {
 		url := compressTestServer(t, func(e echo.Context) error {
 			e.Response().Header().Set("Content-Type", "application/vnd.ipld.car")
-			e.Response().Header().Set("Content-Length", "100000")
+			if name != "stream aborted" {
+				e.Response().Header().Set("Content-Length", "100000")
+			}
 			io.WriteString(e.Response(), strings.Repeat("block", 4000))
 			return fail()
 		})
