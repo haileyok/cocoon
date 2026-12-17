@@ -49,7 +49,6 @@ import (
 	"github.com/jcalabro/atmos/cbor"
 	echo_session "github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	sqlite3 "github.com/mattn/go-sqlite3"
 	"gorm.io/driver/postgres"
@@ -468,13 +467,7 @@ func New(args *Args) (*Server, error) {
 	e.Use(echo_session.Middleware(store))
 	e.Use(newHTTPMetricsMiddleware(args.Hostname, nil))
 	e.Use(clientClosedRequest)
-	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins:     []string{"*"},
-		AllowHeaders:     []string{"*"},
-		AllowMethods:     []string{"*"},
-		AllowCredentials: true,
-		MaxAge:           100_000_000,
-	}))
+	e.Use(cors)
 
 	vdtor := validator.New()
 	vdtor.RegisterValidation("atproto-handle", func(fl validator.FieldLevel) bool {
