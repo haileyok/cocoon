@@ -286,9 +286,10 @@ func htmlText(content string) string {
 	}
 }
 
-// handleTempCheckSignupQueue answers for a server without a signup queue.
+// handleTempCheckSignupQueue answers for a server without a signup queue. Any
+// password session may ask.
 func (s *Server) handleTempCheckSignupQueue(e echo.Context) error {
-	if e.Get("credentialKind") != credentialLegacyAccess {
+	if e.Get("credentialKind") == credentialOAuth {
 		return xrpc.Write(e, errNoOAuth)
 	}
 	return e.JSON(http.StatusOK, map[string]bool{"activated": true})

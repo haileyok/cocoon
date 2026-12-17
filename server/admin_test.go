@@ -372,10 +372,19 @@ func TestHTMLText(t *testing.T) {
 
 // TestCheckSignupQueue: there is no queue.
 func TestCheckSignupQueue(t *testing.T) {
-	w, _, token := signedUp(t, signupDBs(t, "sqlite")())
+	w, did, token := signedUp(t, signupDBs(t, "sqlite")())
 	defer w.stopRelay()
 	code, body := w.get("com.atproto.temp.checkSignupQueue", token)
 	w.expect("checkSignupQueue", "-", code, body, 200, `{"activated":true}`)
+
+	r := httptest.NewRequest("GET", "/xrpc/com.atproto.temp.checkSignupQueue", nil)
+	setProxyTestOAuth(t, w.s, r, did, "atproto transition:generic")
+	if err := w.s.db.Client().Exec("UPDATE oauth_tokens SET session_version = (SELECT session_version FROM repos WHERE did = sub)").Error; err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	w.s.echo.ServeHTTP(rec, r)
+	w.expect("checkSignupQueue with OAuth", "-", rec.Code, rec.Body.String(), 403, `{"error":"Forbidden","message":"OAuth credentials are not supported for this endpoint"}`)
 }
 
 // TestRecommendedDidCredentials: rotation keys are PLC's alone.
