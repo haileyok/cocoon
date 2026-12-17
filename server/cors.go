@@ -32,7 +32,7 @@ func cors(next echo.HandlerFunc) echo.HandlerFunc {
 		} else {
 			h.Set("Access-Control-Allow-Methods", "GET,HEAD,PUT,PATCH,POST,DELETE")
 			// Named one by one, because "*" does not cover Authorization.
-			h.Add("Vary", "Access-Control-Request-Headers")
+			addVary(h, "Access-Control-Request-Headers")
 			if asked := r.Header.Get("Access-Control-Request-Headers"); asked != "" {
 				h.Set("Access-Control-Allow-Headers", asked)
 			}
@@ -40,4 +40,16 @@ func cors(next echo.HandlerFunc) echo.HandlerFunc {
 		h.Set("Access-Control-Max-Age", "86400")
 		return e.NoContent(status)
 	}
+}
+
+// addVary tells caches that the response depends on the request header name.
+func addVary(h http.Header, name string) {
+	for _, value := range h.Values("Vary") {
+		for have := range strings.SplitSeq(value, ",") {
+			if have = strings.TrimSpace(have); have == "*" || strings.EqualFold(have, name) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", name)
 }
