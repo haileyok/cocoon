@@ -2,7 +2,6 @@ package server
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 
 	"github.com/haileyok/cocoon/internal/helpers"
@@ -12,7 +11,6 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
-	"github.com/haileyok/cocoon/internal/lexsyntax"
 )
 
 type ComAtprotoRepoGetRecordResponse struct {
@@ -24,20 +22,15 @@ type ComAtprotoRepoGetRecordResponse struct {
 func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	ctx := e.Request().Context()
 
-	repo := e.QueryParam("repo")
-	collection := e.QueryParam("collection")
-	rkey := e.QueryParam("rkey")
-	cidstr := e.QueryParam("cid")
-
-	if cidstr != "" {
-		if err := lexsyntax.ValidCID(cidstr); err != nil {
-			return xrpc.InvalidRequest(e, fmt.Sprintf("Invalid com.atproto.repo.getRecord params: Invalid CID string (got %q)", cidstr))
-		}
+	query, err := xrpc.GetParams(e, "com.atproto.repo.getRecord")
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
+	repo, collection, rkey, cidstr := query.String("repo"), query.String("collection"), query.String("rkey"), query.String("cid")
 
 	// repo may be a handle.
 	did, err := s.repoParamDid(e, repo)
-	if repo == "" || errors.Is(err, errInvalidRepoIdent) {
+	if errors.Is(err, errInvalidRepoIdent) {
 		return helpers.InputError(e, nil)
 	}
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
