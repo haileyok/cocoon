@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/haileyok/cocoon/internal/lexschema"
@@ -27,8 +29,12 @@ func (r stubResolver) ResolvePermissionSet(ctx context.Context, nsid string) (*l
 // parScopeForm builds a PAR form from a loopback client that declares the
 // scope it requests, as a client must.
 func parScopeForm(scope string) string {
+	// A client that declares a scope twice is refused, so declare each once.
+	declared := strings.Fields(scope)
+	slices.Sort(declared)
+	declared = slices.Compact(declared)
 	form := url.Values{
-		"client_id":             {"http://localhost?" + url.Values{"scope": {scope}}.Encode()},
+		"client_id":             {"http://localhost?" + url.Values{"scope": {strings.Join(declared, " ")}}.Encode()},
 		"response_type":         {"code"},
 		"code_challenge":        {"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"},
 		"code_challenge_method": {"S256"},
