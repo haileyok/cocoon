@@ -18,56 +18,64 @@ import (
 	"gitlab.com/yawning/secp256k1-voi/secec"
 )
 
-// verifyProofJWT checks that raw is a JWT signed by the public key in its own
-// header, and returns its claims and that key's thumbprint. The claims are not
-// checked. Failures are described as the reference's JWT library (jose) does.
-func verifyProofJWT(raw string) (claims map[string]any, jkt string, err error) {
+// proofJWT is a proof whose signature has not been checked yet.
+type proofJWT struct {
+	alg       string
+	jwk       map[string]any
+	claims    map[string]any
+	signed    string
+	signature string
+}
+
+// parseProofJWT reads raw, and checks its header. Failures are described as the
+// reference's JWT library (jose) does.
+func parseProofJWT(raw string) (*proofJWT, error) {
 	parts := strings.Split(raw, ".")
 	if len(parts) != 3 {
-		return nil, "", unverifiable("Invalid Compact JWS", nil)
+		return nil, unverifiable("Invalid Compact JWS", nil)
 	}
 	header, err := decodeJSONPart(parts[0])
 	if err != nil || header == nil {
-		return nil, "", unverifiable("JWS Protected Header is invalid", err)
+		return nil, unverifiable("JWS Protected Header is invalid", err)
 	}
 	// A JWT may not be accepted without understanding what it marks critical,
 	// and no extension is understood here.
 	if v, ok := header["crit"]; ok {
 		names, _ := v.([]any)
 		if len(names) == 0 {
-			return nil, "", unverifiable(`"crit" (Critical) Header Parameter MUST be an array of non-empty strings when present`, nil)
+			return nil, unverifiable(`"crit" (Critical) Header Parameter MUST be an array of non-empty strings when present`, nil)
 		}
-		return nil, "", unverifiable(fmt.Sprintf(`Extension Header Parameter "%v" is not recognized`, names[0]), nil)
+		return nil, unverifiable(fmt.Sprintf(`Extension Header Parameter "%v" is not recognized`, names[0]), nil)
 	}
 	alg, _ := header["alg"].(string)
 	if alg == "" {
-		return nil, "", unverifiable(`JWS "alg" (Algorithm) Header Parameter missing or invalid`, nil)
+		return nil, unverifiable(`JWS "alg" (Algorithm) Header Parameter missing or invalid`, nil)
 	}
 	jwkMap, ok := header["jwk"].(map[string]any)
 	if !ok {
-		return nil, "", unverifiable(`"jwk" (JSON Web Key) Header Parameter must be a JSON object`, nil)
+		return nil, unverifiable(`"jwk" (JSON Web Key) Header Parameter must be a JSON object`, nil)
 	}
 	_, private := jwkMap["d"]
 	_, symmetric := jwkMap["k"]
 	if private || symmetric {
-		return nil, "", unverifiable(`"jwk" (JSON Web Key) Header Parameter must be a public key`, nil)
+		return nil, unverifiable(`"jwk" (JSON Web Key) Header Parameter must be a public key`, nil)
 	}
-
-	jkt, err = verifySignature(alg, jwkMap, parts[0]+"."+parts[1], parts[2])
-	if err != nil {
-		return nil, "", err
-	}
-
 	// Case and the "application/" prefix don't matter (RFC 7515 4.1.9).
 	typ, _ := header["typ"].(string)
 	if strings.TrimPrefix(strings.ToLower(typ), "application/") != "dpop+jwt" {
-		return nil, "", unverifiable(`unexpected "typ" JWT header value`, nil)
+		return nil, unverifiable(`unexpected "typ" JWT header value`, nil)
 	}
-	claims, err = decodeJSONPart(parts[1])
+	claims, err := decodeJSONPart(parts[1])
 	if err != nil || claims == nil {
-		return nil, "", unverifiable("JWT Claims Set must be a top-level JSON object", err)
+		return nil, unverifiable("JWT Claims Set must be a top-level JSON object", err)
 	}
-	return claims, jkt, nil
+	return &proofJWT{alg: alg, jwk: jwkMap, claims: claims, signed: parts[0] + "." + parts[1], signature: parts[2]}, nil
+}
+
+// verify checks that the proof is signed by the key in its header, and returns
+// that key's thumbprint.
+func (p *proofJWT) verify() (jkt string, err error) {
+	return verifySignature(p.alg, p.jwk, p.signed, p.signature)
 }
 
 // decodeJSONPart decodes a base64url JSON object. It returns nil for a JSON null.

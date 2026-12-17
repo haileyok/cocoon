@@ -192,8 +192,10 @@ func consumeProof(c *ReplayCache, pool int, namespace string, p *Proof) error {
 }
 
 // CheckProof validates the request's DPoP proof, if any, with the reference's
-// checks in the reference's order (dpop-manager.ts checkProof). The errors it
-// returns for a bad proof are *oautherr.Error. It does not record the proof's
+// checks (dpop-manager.ts checkProof). The reference starts with the signature;
+// here it comes last, because anyone can send a proof, and checking a signature
+// costs far more than everything else. That shows only in a proof with several
+// things wrong, which may be told about another of them. The errors it returns for a bad proof are *oautherr.Error. It does not record the proof's
 // jti: the caller must call ConsumeParProof, ConsumeTokenProof or
 // ConsumeResourceProof once the request is otherwise valid, and before acting
 // on it.
@@ -216,10 +218,11 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 		return nil, invalidProof("DPoP header cannot be empty", nil)
 	}
 
-	claims, jkt, err := verifyProofJWT(raw)
+	proof, err := parseProofJWT(raw)
 	if err != nil {
 		return nil, err
 	}
+	claims := proof.claims
 
 	iat, err := dm.checkTimes(claims)
 	if err != nil {
@@ -264,6 +267,11 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 		}
 	} else if hasAth {
 		return nil, invalidProof(`DPoP "ath" claim not allowed`, nil)
+	}
+
+	jkt, err := proof.verify()
+	if err != nil {
+		return nil, err
 	}
 
 	return &Proof{

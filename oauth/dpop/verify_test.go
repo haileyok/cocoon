@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
@@ -29,11 +30,15 @@ const (
 )
 
 func TestVerifyES256K(t *testing.T) {
-	claims, jkt, err := verifyProofJWT(es256kProof)
+	proof, err := parseProofJWT(es256kProof)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claims["jti"] != "vector" || jkt != es256kJKT {
+	jkt, err := proof.verify()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims := proof.claims; claims["jti"] != "vector" || jkt != es256kJKT {
 		t.Errorf("claims %v, jkt %s, want %s", claims, jkt, es256kJKT)
 	}
 
@@ -118,7 +123,11 @@ func TestVerifyAdvertisedAlgs(t *testing.T) {
 		if err := json.Unmarshal(head, &header); err != nil || header.Alg != alg {
 			t.Fatalf("proof has alg %q, want %q", header.Alg, alg)
 		}
-		if _, _, err := verifyProofJWT(proof); err != nil {
+		parsed, err := parseProofJWT(proof)
+		if err == nil {
+			_, err = parsed.verify()
+		}
+		if err != nil {
 			t.Errorf("%s: %v", alg, err)
 		}
 	}
@@ -175,5 +184,58 @@ func checkDescription(t *testing.T, err error, want string) {
 	}
 	if (err == nil) != (want == "") || oe.Description != want {
 		t.Errorf("err = %v, described as %q, want %q", err, oe.Description, want)
+	}
+}
+
+// Checking a signature is by far the most expensive check of a proof, and anyone
+// can send one, so it comes last: a proof with another fault gets the same answer
+// whether its signature is good or not. With that fault alone, the answer is the
+// reference's.
+func TestProofSignatureIsCheckedLast(t *testing.T) {
+	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	signer := newTestProofSigner(t)
+	now := time.Now().Unix()
+	token := "access-token"
+	for _, tt := range []struct {
+		name  string
+		edit  func(header, claims map[string]any)
+		token *string
+		want  string
+	}{
+		{name: "typ", edit: func(h, _ map[string]any) { h["typ"] = "JWT" }, want: `Failed to verify DPoP proof: unexpected "typ" JWT header value`},
+		{name: "no iat", edit: func(_, c map[string]any) { delete(c, "iat") }, want: `Failed to verify DPoP proof: missing required "iat" claim`},
+		{name: "old", edit: func(_, c map[string]any) { c["iat"] = now - 3600 }, want: `Failed to verify DPoP proof: "iat" claim timestamp check failed (too far in the past)`},
+		{name: "expired", edit: func(_, c map[string]any) { c["exp"] = now - 3600 }, want: `Failed to verify DPoP proof: "exp" claim timestamp check failed`},
+		{name: "no jti", edit: func(_, c map[string]any) { delete(c, "jti") }, want: `DPoP "jti" missing`},
+		{name: "htm", edit: func(_, c map[string]any) { c["htm"] = "GET" }, want: `DPoP "htm" mismatch`},
+		{name: "htu", edit: func(_, c map[string]any) { c["htu"] = "https://pds.example.com/other" }, want: `DPoP "htu" mismatch`},
+		{name: "no nonce", edit: func(_, c map[string]any) { delete(c, "nonce") }, want: "Authorization server requires nonce in DPoP proof"},
+		{name: "nonce", edit: func(_, c map[string]any) { c["nonce"] = "old" }, want: `DPoP "nonce" mismatch`},
+		{name: "no ath", token: &token, want: `DPoP "ath" mismatch`},
+		{name: "ath", edit: func(_, c map[string]any) { c["ath"] = "x" }, want: `DPoP "ath" claim not allowed`},
+		{name: "none", want: ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
+				"jti": "1", "htm": "POST", "htu": "https://pds.example.com/oauth/par", "iat": now, "nonce": dm.NextNonce(),
+			})
+			tok.Header["typ"], tok.Header["jwk"] = "dpop+jwt", signer.pubMap
+			if tt.edit != nil {
+				tt.edit(tok.Header, tok.Claims.(jwt.MapClaims))
+			}
+			signed, err := tok.SignedString(signer.priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = dm.CheckProof("POST", "/oauth/par", http.Header{"Dpop": {signed}}, tt.token)
+			checkDescription(t, err, tt.want)
+
+			badly := signed[:strings.LastIndex(signed, ".")+1] + base64.RawURLEncoding.EncodeToString(make([]byte, 64))
+			_, err = dm.CheckProof("POST", "/oauth/par", http.Header{"Dpop": {badly}}, tt.token)
+			if tt.want == "" {
+				tt.want = "Failed to verify DPoP proof: signature verification failed"
+			}
+			checkDescription(t, err, tt.want)
+		})
 	}
 }
