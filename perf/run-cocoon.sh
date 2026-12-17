@@ -24,20 +24,11 @@
 #   LOG_LEVEL  cocoon log level (default info, as in production)
 set -euo pipefail
 
-REPO=$(cd "$(dirname "$0")/.." && pwd)
-PERF_DIR=${PERF_DIR:-/tmp/cocoon-perf}
-RUN_DIR=${RUN_DIR:-/tmp/cocoon-perf}
-PORT=${PORT:-2583}
-PLC_PORT=${PLC_PORT:-2582}
+. "$(dirname "$0")/lib.sh"
 METRICS_PORT=${METRICS_PORT:-2584}
 LOG_LEVEL=${LOG_LEVEL:-info}
-BIN=$PERF_DIR/bin
 COCOON_BIN=${COCOON_BIN:-$BIN/cocoon}
-STATE=$PERF_DIR/state
-SNAPS=$PERF_DIR/snapshots
 HOSTNAME_=localhost:$PORT
-
-mkdir -p "$BIN" "$STATE" "$SNAPS" "$RUN_DIR"
 
 build() {
 	cd "$REPO"
@@ -50,18 +41,6 @@ build() {
 	echo "built into $BIN"
 }
 
-alive() { [[ -f $1 ]] && kill -0 "$(cat "$1")" 2>/dev/null; }
-
-wait_http() {
-	local url=$1
-	for _ in $(seq 1 200); do
-		curl -sf "$url" >/dev/null 2>&1 && return 0
-		sleep 0.1
-	done
-	echo "timed out waiting for $url" >&2
-	return 1
-}
-
 start() {
 	[[ -x $COCOON_BIN ]] || build
 	mkdir -p "$STATE/data" "$STATE/keys"
@@ -69,11 +48,7 @@ start() {
 	[[ -f $STATE/keys/jwk.key ]] || "$COCOON_BIN" create-private-jwk --out "$STATE/keys/jwk.key" >/dev/null
 	[[ -f $STATE/session.secret ]] || head -c 32 /dev/urandom | base64 | tr -d '\n=' >"$STATE/session.secret"
 
-	if ! alive "$RUN_DIR/plc.pid"; then
-		${LOAD_CPUS:+taskset -c $LOAD_CPUS} "$BIN/plcstub" -addr "127.0.0.1:$PLC_PORT" -log "$STATE/plc-ops.jsonl" >>"$RUN_DIR/plcstub.log" 2>&1 &
-		echo $! >"$RUN_DIR/plc.pid"
-		wait_http "http://127.0.0.1:$PLC_PORT/_health"
-	fi
+	start_plc
 
 	if alive "$RUN_DIR/cocoon.pid"; then
 		echo "cocoon already running (pid $(cat "$RUN_DIR/cocoon.pid"))"
@@ -112,55 +87,14 @@ start() {
 	echo "cocoon pid $(cat "$RUN_DIR/cocoon.pid") on http://127.0.0.1:$PORT (pidfile $RUN_DIR/cocoon.pid, log $RUN_DIR/cocoon.log)"
 }
 
-stop_one() {
-	local pidf=$1
-	if alive "$pidf"; then
-		local pid
-		pid=$(cat "$pidf")
-		kill "$pid"
-		for _ in $(seq 1 150); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-		kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
-	fi
-	rm -f "$pidf"
-}
-
-stop() {
-	stop_one "$RUN_DIR/cocoon.pid"
-	stop_one "$RUN_DIR/plc.pid"
-}
-
-status() {
-	for p in cocoon plc; do
-		if alive "$RUN_DIR/$p.pid"; then echo "$p: pid $(cat "$RUN_DIR/$p.pid")"; else echo "$p: stopped"; fi
-	done
-	curl -s "http://127.0.0.1:$PORT/xrpc/_health" && echo
-}
-
 case ${1:-} in
 build) build ;;
 start) start ;;
 stop) stop ;;
 status) status ;;
-save)
-	[[ -n ${2:-} ]] || { echo "usage: $0 save NAME" >&2; exit 2; }
-	stop
-	rm -rf "${SNAPS:?}/$2"
-	cp -a "$STATE" "$SNAPS/$2"
-	du -sh "$SNAPS/$2"
-	;;
-restore)
-	[[ -d $SNAPS/${2:-} && -n ${2:-} ]] || { echo "no snapshot ${2:-} in $SNAPS" >&2; exit 2; }
-	stop
-	rm -rf "$STATE"
-	cp -a "$SNAPS/$2" "$STATE"
-	# Write the copy out now, not during the run that is about to be measured.
-	sync -f "$STATE"
-	echo "restored $2"
-	;;
-reset)
-	stop
-	rm -rf "$STATE"
-	;;
+save) save "${2:-}" ;;
+restore) restore "${2:-}" ;;
+reset) reset ;;
 *)
 	sed -n '2,27p' "$0"
 	exit 2
