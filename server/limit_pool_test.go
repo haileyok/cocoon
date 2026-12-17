@@ -220,7 +220,7 @@ func TestLimitPoolEvictsColdKeysFirst(t *testing.T) {
 }
 
 // A client address is counted by its host and, for IPv6, by its /48, which
-// gets siteLimitFactor times each limit.
+// gets siteLimitFactor times the limit of the rule's shortest window.
 func TestLimitPoolSiteTier(t *testing.T) {
 	rule := limitRule{limits: []rateLimit{{time.Minute, 2}}}
 	now := time.Unix(1_700_000_000, 0)

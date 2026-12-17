@@ -46,8 +46,8 @@ var keyReservationLimits = []rateLimit{
 // unauthLimiters holds one limitPool per limit family, so no family's keys
 // can evict or crowd out another's, and mailbox keys never compete with
 // client IPs for room. The per-IP families count an IPv6 client by its /64
-// and its /48, which is allowed siteLimitFactor times each limit (see
-// limitPool.allowClient).
+// and its /48, which is allowed siteLimitFactor times the limit of the
+// family's shortest window, in that window only (see limitPool.allowClient).
 type unauthLimiters struct {
 	resetIP        limitPool
 	resetMailbox   limitPool

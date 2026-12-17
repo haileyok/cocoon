@@ -215,6 +215,8 @@ func TestLoginKeysAreFixedSize(t *testing.T) {
 	}
 	differ := [][2][2]string{
 		{{"alice.test", "192.0.2.1"}, {"bob.test", "192.0.2.1"}},
+		// Without a separator these would hash the same bytes.
+		{{"alice.test1", "92.0.2.1"}, {"alice.test", "192.0.2.1"}},
 		{{"alice.test", "192.0.2.1"}, {"alice.test", "192.0.2.2"}},
 		{{"alice.test", "2001:db8:1:2::1"}, {"alice.test", "2001:db8:1:3::1"}},
 	}
@@ -243,29 +245,47 @@ func TestOverlongLoginIdentifierSkipsLimiter(t *testing.T) {
 		b, _ := json.Marshal(v)
 		return string(b)
 	}
+	body := func(w *httptest.ResponseRecorder) string { return w.Body.String() }
+	// The sign-in form answers with a redirect; its message is on the page
+	// the redirect leads to.
+	flash := func(w *httptest.ResponseRecorder) string {
+		r := httptest.NewRequest(http.MethodGet, "https://"+testHostname+"/account/signin", nil)
+		for _, c := range w.Result().Cookies() {
+			r.AddCookie(c)
+		}
+		page := httptest.NewRecorder()
+		s.echo.ServeHTTP(page, r)
+		return page.Body.String()
+	}
 	for _, tc := range []struct {
 		name string
 		ip   string
 		send func(ip, identifier string) *httptest.ResponseRecorder
 		code int
+		says func(*httptest.ResponseRecorder) string
+		want string // what an unknown account gets
 	}{
 		{"createSession", "203.0.113.1", func(ip, id string) *httptest.ResponseRecorder {
 			return send(ip, "/xrpc/com.atproto.server.createSession", echo.MIMEApplicationJSON,
 				jsonBody(map[string]string{"identifier": id, "password": "wrong-password"}))
-		}, http.StatusBadRequest},
+		}, http.StatusBadRequest, body, `"error":"InvalidRequest"`},
 		{"account sign-in", "203.0.113.2", func(ip, id string) *httptest.ResponseRecorder {
 			return send(ip, "/account/signin", echo.MIMEApplicationForm,
 				url.Values{"username": {id}, "password": {"wrong-password"}}.Encode())
-		}, http.StatusSeeOther},
+		}, http.StatusSeeOther, flash, "Handle or password is incorrect."},
 		{"deleteAccount", "203.0.113.3", func(ip, id string) *httptest.ResponseRecorder {
 			return send(ip, "/xrpc/com.atproto.server.deleteAccount", echo.MIMEApplicationJSON,
 				jsonBody(map[string]string{"did": id, "password": "wrong-password", "token": "wrong-token"}))
-		}, http.StatusBadRequest},
+		}, http.StatusBadRequest, body, "account not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := s.loginLimits.len()
-			if w := tc.send(tc.ip, strings.Repeat("a", maxLoginIdentifierBytes+1)); w.Code != tc.code {
+			w := tc.send(tc.ip, strings.Repeat("a", maxLoginIdentifierBytes+1))
+			if w.Code != tc.code {
 				t.Fatalf("over-long identifier: %d %s, want %d", w.Code, w.Body.String(), tc.code)
+			}
+			if got := tc.says(w); !strings.Contains(got, tc.want) {
+				t.Fatalf("over-long identifier: the response doesn't say %q, as for an unknown account: %.300s", tc.want, got)
 			}
 			if n := s.loginLimits.len() - before; n != 0 {
 				t.Fatalf("an over-long identifier added %d limiter keys, want none", n)
@@ -474,7 +494,7 @@ func TestLoginDayPoolResistsFlushing(t *testing.T) {
 	for _, perKey := range []int{1, 2} {
 		fewest, most := loginFlushAttack(&loginLimiter{}, hosts, perKey)
 		if fewest != dayLimit || most != dayLimit {
-			t.Fatalf("%d hosts flushing the pools with %d attempts an identifier got %d to %d guesses each at one account in a day, want exactly %d (plain LRU, one attempt: up to %d)",
+			t.Fatalf("%d hosts flushing the pools, %d attempts per fresh identifier, got %d to %d guesses each at one account in a day, want exactly %d (plain LRU, one attempt each: up to %d)",
 				hosts, perKey, fewest, most, dayLimit, lru)
 		}
 	}
