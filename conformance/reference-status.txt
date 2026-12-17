@@ -159,8 +159,18 @@
 200 http/routes / signed in POST nope
 400 http/routes / two authorization values
 431 http/routes / very long query
-200 http/routes / well-known for a handle 
-200 http/routes / well-known for a handle alice
+200 http/routes / well-known at ${alice.Handle}
+200 http/routes / well-known at ${alice.handle}
+200 http/routes / well-known at ${alice.handle}:443
+404 http/routes / well-known at ${host}
+404 http/routes / well-known at elsewhere.zz
+404 http/routes / well-known at nobody.${host}
+200 http/routes / well-known behind a proxy
+401 identity/drift / a service token with a bad signature
+200 identity/drift / account status after the handle moved
+200 identity/drift / describe after the handle moved
+200 identity/drift / session after the handle moved
+200 identity/drift / sign up with a recovery key
 400 identity/handles / a host on a private address
 400 identity/handles / a host that refuses connections
 400 identity/handles / a host whose DNS fails
@@ -169,7 +179,7 @@
 200 identity/handles / external handle
 200 identity/handles / identity after the change
 200 identity/handles / session shows it
-400 identity/handles / someone else's external handle
+200 identity/handles / someone else's external handle
 200 identity/handles / the new handle
 400 identity/handles / the old handle
 400 identity/handles / the server's own name
@@ -187,7 +197,6 @@
 400 identity/handles / unknown external handle
 400 identity/handles / unknown local handle
 200 identity/handles / upper case
-404 identity/handles / well-known on a handle's host
 200 identity/plc / identity after submitting
 200 identity/plc / identity at signup
 200 identity/plc / recommended credentials
@@ -766,7 +775,6 @@
 400 server/lifecycle / deactivated: resolve handle
 200 server/lifecycle / deactivated: service auth
 200 server/lifecycle / deactivated: session
-401 server/lifecycle / deactivated: write
 401 server/lifecycle / deactivated: wrong password
 200 server/lifecycle / delete
 400 server/lifecycle / delete again

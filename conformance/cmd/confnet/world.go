@@ -114,13 +114,6 @@ func newWorld(ip, zone string, backends map[string]string) *world {
 			Headers: http.Header{"Content-Type": {"application/json"}}, Body: doc, builtin: true,
 		})
 	}
-	// The reference asks the AppView about handles it can't resolve. The echo
-	// would count as a success.
-	w.responses = append(w.responses, Response{
-		Host: "appview." + zone, Path: "/xrpc/com.atproto.identity.resolveHandle", Status: 400, builtin: true,
-		Headers: http.Header{"Content-Type": {"application/json; charset=utf-8"}},
-		Body:    []byte(`{"error":"InvalidRequest","message":"Unable to resolve handle"}`),
-	})
 	return w
 }
 
@@ -142,11 +135,11 @@ func (w *world) backend(host string) *httputil.ReverseProxy {
 
 func (w *world) serveHTTP(ca *ca) error {
 	srv := &http.Server{Handler: http.HandlerFunc(w.handle)}
-	plain, err := net.Listen("tcp", ":80")
+	plain, err := net.Listen("tcp", w.ip.String()+":80") // not all addresses: *.refused must refuse
 	if err != nil {
 		return err
 	}
-	secure, err := tls.Listen("tcp", ":443", &tls.Config{
+	secure, err := tls.Listen("tcp", w.ip.String()+":443", &tls.Config{
 		GetCertificate: ca.get, NextProtos: []string{"http/1.1"},
 	})
 	if err != nil {
@@ -183,6 +176,10 @@ func (w *world) handle(rw http.ResponseWriter, r *http.Request) {
 	w.captures = append(w.captures, c)
 	w.mu.Unlock()
 
+	if match == nil && host == "appview."+w.zones[0] && c.Path == "/xrpc/com.atproto.identity.resolveHandle" {
+		w.resolveHandle(rw, r)
+		return
+	}
 	if match == nil {
 		if strings.HasPrefix(r.URL.Path, "/.well-known/") {
 			http.Error(rw, "not found", http.StatusNotFound)
@@ -205,6 +202,29 @@ func (w *world) handle(rw http.ResponseWriter, r *http.Request) {
 	}
 	rw.WriteHeader(match.Status)
 	_, _ = rw.Write(match.Body)
+}
+
+// resolveHandle answers as a real AppView does. The reference asks it about
+// handles that aren't its own, and never looks them up itself.
+func (w *world) resolveHandle(rw http.ResponseWriter, r *http.Request) {
+	handle := strings.ToLower(r.URL.Query().Get("handle"))
+	did := ""
+	records, _ := w.txt("_atproto." + handle)
+	for _, t := range records {
+		did = strings.TrimPrefix(t, "did=")
+	}
+	if did == "" {
+		if m := w.response(handle, "GET", "/.well-known/atproto-did"); m != nil && m.Status == 200 && !m.Hangup {
+			did = strings.TrimSpace(string(m.Body))
+		}
+	}
+	rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if did == "" {
+		rw.WriteHeader(http.StatusBadRequest)
+		_, _ = rw.Write([]byte(`{"error":"InvalidRequest","message":"Unable to resolve handle"}`))
+		return
+	}
+	_ = json.NewEncoder(rw).Encode(map[string]string{"did": did})
 }
 
 func (w *world) response(host, method, path string) *Response {

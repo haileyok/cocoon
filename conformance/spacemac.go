@@ -94,7 +94,7 @@ func (m *macRequest) check(res *Result) {
 			res.r.harnessError(res.step, "the reference's MAC is %s", got[i])
 		}
 	}
-	for _, d := range diffTrees(got[0], got[1]) {
+	for _, d := range res.r.pairs.diff(got[0], got[1]) {
 		d.Path = "MAC"
 		res.r.findings = append(res.r.findings, Finding{Scenario: res.r.name, Step: res.step, Endpoint: res.ep, Delta: d, Request: res.req})
 	}

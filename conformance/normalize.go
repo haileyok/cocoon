@@ -33,6 +33,8 @@ import (
 //	a did:key or multikey         <key first:step.path>
 //	opaque random strings         <random>, only under the keys in opaqueKeys
 //	                              and for the patterns in opaquePatterns
+//	a version 4 UUID              <uuid>
+//	x and y of a JWK              <random>
 //
 //	expires_in                    rounded up to the minute when within 3 s of it
 //	MST nodes                     left out when the tree holds a key the server
@@ -61,6 +63,7 @@ var ignoredHeaders = map[string]string{
 var unstableBlockOrder = map[string]string{
 	"com.atproto.sync.getRepo":     "the reference streams blocks as reads finish; two runs of it differ",
 	"com.atproto.sync.getCheckout": "the same",
+	"com.atproto.sync.getBlocks":   "the reference's order varies between runs, with the commit's CID",
 }
 
 // opaqueKeys are JSON keys and header names whose string values are random
@@ -80,7 +83,10 @@ var opaquePatterns = []struct {
 	{regexp.MustCompile(`^[A-Za-z0-9_-]{86}$`), "<signature>"},
 	{regexp.MustCompile(`"sig":"[A-Za-z0-9_-]{86}"`), `"sig":"<signature>"`},
 	{regexp.MustCompile(`urn:ietf:params:oauth:request_uri:[A-Za-z0-9._~%-]+`), "urn:ietf:params:oauth:request_uri:<random>"},
+	// Accounts that pair.sh check made.
+	{regexp.MustCompile(`\bissuer-[ab]-[0-9a-f]{10}\b`), "issuer-<check>"},
 	// The reference's invite codes start with its hostname, dots as dashes.
+	{regexp.MustCompile(`\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b`), "<uuid>"},
 	{regexp.MustCompile(`\b[ab]-[a-z]+-[a-z2-7]{5}-[a-z2-7]{5}\b`), "<host-with-dashes>-<invite>"},
 }
 
@@ -89,7 +95,7 @@ var (
 	reKey      = regexp.MustCompile(`(did:key:)?z(Q3s|Dna)[1-9A-HJ-NP-Za-km-z]{40,50}`)
 	reCID      = regexp.MustCompile(`\bbaf[a-z2-7]{50,70}\b`)
 	reTID      = regexp.MustCompile(`\b[2-7a-j][2-7a-z]{12}\b`)
-	reDatetime = regexp.MustCompile(`\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:?\d\d)`)
+	reDatetime = regexp.MustCompile(`\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:?\d\d)`)
 	reHTTPDate = regexp.MustCompile(`(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d GMT`)
 	reEpochMs  = regexp.MustCompile(`\b1[6-9]\d{11}\b`)
 	reJWT      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
@@ -140,6 +146,10 @@ func (n *normalizer) value(where, key string, v any) any {
 		for _, k := range sortedKeys(v) {
 			// Keys can hold values too, such as DIDs.
 			name := n.str(where+"{key}", "", k)
+			if _, jwk := v["kty"]; jwk && (k == "x" || k == "y") {
+				out[name] = "<random>"
+				continue
+			}
 			out[name] = n.value(where+"."+name, k, v[k])
 		}
 		return out
@@ -225,7 +235,7 @@ func (n *normalizer) str(where, key, s string) string {
 }
 
 func normalizeDatetime(m string) string {
-	t, err := time.Parse(time.RFC3339Nano, m)
+	t, err := time.Parse(time.RFC3339Nano, m[:10]+"T"+m[11:])
 	if err != nil || !isRecent(t) {
 		return m
 	}
@@ -233,6 +243,9 @@ func normalizeDatetime(m string) string {
 	frac := map[int]string{0: "s", 4: "ms"}[len(parts[1])]
 	if frac == "" {
 		frac = "not-ms" // a variable number of digits: don't say how many
+	}
+	if m[10] == ' ' {
+		frac = "with a space, " + frac // SQL's format, not RFC 3339
 	}
 	return "<now " + frac + " " + parts[2] + ">"
 }

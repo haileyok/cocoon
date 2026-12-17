@@ -1,1 +1,50 @@
-[]
+# Differences that are meant to stay, or that the test setup causes. Anything
+# not listed here fails the run.
+#
+# Every pattern is a regular expression that must match the whole value:
+# endpoint, scenario, step, path, and a and b, the two values as the report
+# shows them. id, reason and path are required. On a full run an entry that
+# matches nothing is an error, so an entry goes away with its difference.
+#
+# A difference belongs here only if somebody decided to keep it. "Harmless" is
+# not a reason.
+
+- id: writes-while-deactivated
+  reason: Cocoon allows local writes to deactivated accounts on purpose (#185).
+  endpoint: com\.atproto\.repo\.(createRecord|putRecord|deleteRecord|applyWrites)
+  scenario: status/.*
+  step: deactivated
+  path: status
+  a: 401 .*AccountDeactivated.*
+  b: 200 .*
+
+- id: handle-lookup-failed
+  reason: A lookup that could not be completed is a 500 in cocoon, so that a network fault isn't taken for a handle that doesn't exist (#292). Hailey accepted this.
+  endpoint: com\.atproto\.identity\.resolveHandle
+  scenario: identity/handles
+  step: a host (that refuses connections|with a bad certificate|whose DNS fails)
+  path: status
+  a: 400 .*Unable to resolve handle.*
+  b: 500 .*
+
+- id: one-op-per-path
+  reason: Cocoon's #commit lists the net effect of a batch on each record (#308). The reference lists every write, and relays reject what it sends; see "relay" in the same findings.
+  endpoint: com\.atproto\.sync\.subscribeRepos
+  scenario: repo/apply writes
+  step: several writes to one record|delete then create
+  path: '#commit \d+(\.relay|\.body\.(ops|blocks|commit|rev|since|prevData)\b.*)?'
+
+- id: own-banner
+  reason: The text of cocoon's front page and robots.txt is its own.
+  endpoint: GET /(robots\.txt)?
+  path: body
+
+- id: own-version
+  reason: Each server names its own version.
+  endpoint: GET /xrpc/_health
+  path: body\.version
+
+- id: account-count
+  reason: The counters cover every account on the server, and the two servers accept different signups during a run.
+  endpoint: GET /xrpc/_health
+  path: body\.spacesMigration\.(total|storesMigrated|keysPublished)

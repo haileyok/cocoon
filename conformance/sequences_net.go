@@ -132,7 +132,7 @@ func proxying(r *Run) {
 				"body": r.norm[i].value(c.nsid, "", r.decodeBody(resp.Headers, resp.Raw, false)),
 			}
 		}
-		r.record("read after write: "+c.nsid, c.nsid, 200, 200, diffTrees(trees[0], trees[1]), "GET "+c.nsid+"?"+c.query+" with an AppView answer older than the account's last write")
+		r.record("read after write: "+c.nsid, c.nsid, 200, 200, r.pairs.diff(trees[0], trees[1]), "GET "+c.nsid+"?"+c.query+" with an AppView answer older than the account's last write")
 	}
 	r.forget(appview)
 }
@@ -209,6 +209,72 @@ func (r *Run) newMover(name string) [2]*mover {
 	}
 	r.accts = append(r.accts, name)
 	return out
+}
+
+// identityDrift changes an account's handle in the PLC directory behind the
+// server's back, which the owner of a recovery key can do.
+func identityDrift(r *Run) {
+	ms := [2]*mover{{key: wire.NewKey()}, {key: wire.NewKey()}}
+	for i := range ms {
+		r.vars[i]["recovery"] = "did:key:" + ms[i].key.Multikey()
+	}
+	r.Do("sign up with a recovery key", Req{NSID: nsServer + "createAccount", JSON: jsonBody("handle", "drift${tag}.${host}", "email", "drift${tag}@${host}", "password", "hunter22222", "recoveryKey", "${recovery}")}).Save("drift.did", "body.did").Save("drift.access", "body.accessJwt")
+	for i := range ms {
+		did := r.vars[i]["drift.did"]
+		if did == "" {
+			r.skip("change the handle", "signing up failed")
+			return
+		}
+		var last struct {
+			Operation map[string]any
+			CID       string
+		}
+		resp, err := http.Get(r.env.plc + "/" + did + "/log/audit")
+		if err != nil {
+			r.harnessError("change the handle", "%v", err)
+			return
+		}
+		var log []json.RawMessage
+		err = json.NewDecoder(resp.Body).Decode(&log)
+		resp.Body.Close()
+		if err != nil || len(log) == 0 || json.Unmarshal(log[len(log)-1], &last) != nil {
+			r.harnessError("change the handle", "reading the PLC log of %s: %v", did, err)
+			return
+		}
+		ms[i].did = did
+		last.Operation["prev"], last.Operation["alsoKnownAs"] = last.CID, []any{"at://moved." + r.env.zone}
+		b, _ := json.Marshal(ms[i].sign(last.Operation))
+		resp, err = http.Post(r.env.plc+"/"+did, "application/json", strings.NewReader(string(b)))
+		if err != nil || resp.StatusCode != 200 {
+			r.harnessError("change the handle", "PLC refused the operation: %v %v", resp, err)
+			return
+		}
+	}
+	// The reference read the old document at signup and keeps it for an hour. A
+	// service token whose signature is wrong makes it read again, but only if
+	// the algorithm is right, so this is a real token with its end changed.
+	// Cocoon won't issue one for itself; it gets one signed with another key.
+	r.serviceAuth("forged", ms, func(c map[string]any) { c["lxm"] = nsRepo + "uploadBlob" })
+	resp := r.quiet("service token", Req{NSID: nsServer + "getServiceAuth", Auth: "drift", Query: "aud=did:web:${host}&lxm=" + nsRepo + "uploadBlob"})
+	r.save(resp, "real", "body.token")
+	for i := range r.vars {
+		if t := r.vars[i]["real"]; t != "" {
+			end := "AAAA"
+			if strings.HasSuffix(t, end) {
+				end = "BBBB"
+			}
+			r.vars[i]["forged"] = t[:len(t)-4] + end
+		}
+	}
+	r.Do("a service token with a bad signature", Req{NSID: nsRepo + "uploadBlob", Auth: "Bearer ${forged}", Bytes: []byte("x"), CT: "text/plain", Want: -1})
+	res := r.Do("describe after the handle moved", Req{NSID: nsRepo + "describeRepo", Query: "repo=${drift.did}"})
+	for i, s := range r.env.sides {
+		if v, _ := res.resp[i].get("body.handleIsCorrect"); s.Kind == "ref" && v != false {
+			r.harnessError(res.step, "the reference still holds the old document: handleIsCorrect is %v", v)
+		}
+	}
+	r.Do("session after the handle moved", Req{NSID: nsServer + "getSession", Auth: "drift"})
+	r.Do("account status after the handle moved", Req{NSID: nsServer + "checkAccountStatus", Auth: "drift"})
 }
 
 // serviceAuth defines ${as}: a token the mover's old key signed.
@@ -539,7 +605,7 @@ func (r *Run) authorize(step string, c *oauthClient, account string, accept bool
 		r.vars[i]["code"] = vals.Get("code")
 		trees[i] = r.norm[i].value(step, "", map[string]any{"to": u.Scheme + "://" + u.Host + u.Path, "params": q, "inFragment": u.Fragment != ""})
 	}
-	r.record(step, "GET /oauth/authorize", 302, 302, diffTrees(trees[0], trees[1]), "redirect to the client: "+clip(locs[0], 200))
+	r.record(step, "GET /oauth/authorize", 302, 302, r.pairs.diff(trees[0], trees[1]), "redirect to the client: "+clip(locs[0], 200))
 }
 
 func (r *Run) browser(i int, s *Side, c *oauthClient, account string, accept bool) (string, error) {

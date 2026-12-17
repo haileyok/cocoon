@@ -31,6 +31,7 @@ func registerSequences() {
 	register("server/lifecycle", lifecycle)
 	register("identity/handles", handles)
 	register("identity/plc", plcOps)
+	register("identity/drift", identityDrift)
 	register("admin/subjects", adminSubjects)
 	registerSolo("sync/list repos", listRepos)
 	registerSolo("sync/subscribe", subscribe)
@@ -403,7 +404,7 @@ func (r *Run) Own(step, nsid, query, list, key string) {
 		}
 		trees[i] = r.norm[i].value(step, "", out)
 	}
-	r.record(step, nsid, 200, 200, diffTrees(trees[0], trees[1]), nsid+"?"+query+", all pages")
+	r.record(step, nsid, 200, 200, r.pairs.diff(trees[0], trees[1]), nsid+"?"+query+", all pages")
 }
 
 func subscribe(r *Run) {
@@ -586,7 +587,7 @@ func (r *Run) PLC(step, did string) {
 		}
 		trees[i] = r.norm[i].value(step, "", any(m))
 	}
-	r.record(step, "PLC directory", 200, 200, diffTrees(trees[0], trees[1]), "state of "+did)
+	r.record(step, "PLC directory", 200, 200, r.pairs.diff(trees[0], trees[1]), "state of "+did)
 }
 
 func emailFlows(r *Run) {
@@ -685,7 +686,12 @@ func lifecycle(r *Run) {
 		r.Do(when+": login, allowTakendown", Req{NSID: nsServer + "createSession", JSON: jsonBody("identifier", "${alice.handle}", "password", "${alice.password}", "allowTakendown", true), Want: -1})
 		r.Do(when+": wrong password", Req{NSID: nsServer + "createSession", JSON: jsonBody("identifier", "${alice.handle}", "password", "nope"), Want: -1})
 		r.Do(when+": account status", Req{NSID: nsServer + "checkAccountStatus", Auth: "alice", Want: -1})
-		r.Do(when+": write", write("alice", "createRecord", "collection", note, "rkey", strings.ReplaceAll(when, " ", "-"), "record", jsonBody("$type", note)))
+		// Cocoon takes writes to a deactivated account on purpose (#185), and
+		// the new record would change every later answer. The status/ scenarios
+		// cover that case.
+		if when != "deactivated" {
+			r.Do(when+": write", write("alice", "createRecord", "collection", note, "rkey", strings.ReplaceAll(when, " ", "-"), "record", jsonBody("$type", note)))
+		}
 		r.Do(when+": preferences", Req{NSID: "app.bsky.actor.getPreferences", Auth: "alice", Want: -1})
 		r.Do(when+": service auth", Req{NSID: nsServer + "getServiceAuth", Auth: "alice", Query: "aud=did:web:appview.zz", Want: -1})
 	}
@@ -779,7 +785,6 @@ func handles(r *Run) {
 	resolve("unknown local handle", "nobody.${host}")
 	resolve("the server's own name", "${host}")
 	resolve("upper case", "${bob.Handle}")
-	r.Do("well-known on a handle's host", Req{Path: "/.well-known/atproto-did", Headers: map[string]string{}, Want: -1})
 }
 
 // txtFor defines ${name}, a handle outside each server's domain, and points
@@ -915,9 +920,10 @@ func httpRoutes(r *Run) {
 		r.Do("signed in GET "+n, Req{NSID: n, Auth: "alice", Want: -1})
 		r.Do("signed in POST "+n, Req{NSID: n, Auth: "alice", JSON: jsonBody(), Want: -1})
 	}
-	for _, n := range []string{"alice", ""} {
-		r.Do("well-known for a handle "+n, Req{Path: "/.well-known/atproto-did", Both: map[string][2]string{"X-Forwarded-Host": {"${alice.handle}", "${alice.handle}"}}, Want: -1})
+	for _, h := range []string{"${alice.handle}", "${alice.Handle}", "nobody.${host}", "${host}", "elsewhere.zz", "${alice.handle}:443"} {
+		r.Do("well-known at "+h, Req{Path: "/.well-known/atproto-did", Headers: map[string]string{"Host": h}, Want: -1})
 	}
+	r.Do("well-known behind a proxy", Req{Path: "/.well-known/atproto-did", Headers: map[string]string{"X-Forwarded-Host": "${alice.handle}"}, Want: -1})
 	for _, h := range []string{"gzip", "br", "deflate", "*", "gzip;q=0"} {
 		r.Do("health, accept-encoding "+h, Req{Path: "/xrpc/_health", Headers: map[string]string{"Accept-Encoding": h}})
 	}

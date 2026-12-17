@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,6 +63,8 @@ func TestNormalizingKeepsFormats(t *testing.T) {
 		{"seconds", now.Format("2006-01-02T15:04:05Z"), "<now s Z>"},
 		{"microseconds", now.Format("2006-01-02T15:04:05.000000Z"), "<now not-ms Z>"},
 		{"offset", now.Format("2006-01-02T15:04:05.000") + "+00:00", "<now ms +00:00>"},
+		{"SQL", now.Format("2006-01-02 15:04:05.000000000") + "+00:00", "<now with a space, not-ms +00:00>"},
+		{"a uuid", "de883894-c667-4c08-a61f-2e60efa31f61", "<uuid>"},
 		{"an old time", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"},
 		{"an old tid", "3kaaaaaaaaa2b", "3kaaaaaaaaa2b"},
 		{"a known did", "at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/x", "at://<did:alice>/x"},
@@ -235,5 +238,40 @@ func TestExpectations(t *testing.T) {
 	}
 	if n := strings.Count(got, "\n") + 1; n != 3 {
 		t.Errorf("%d problems, want 3:\n%s", n, got)
+	}
+}
+
+// One server may reveal a value earlier than the other. That isn't a
+// difference, but mixing up two values is.
+func TestLabelsPairUp(t *testing.T) {
+	s := func(v string) any { return map[string]any{"x": "at://" + v + "/y"} }
+	const a1, a2, b1, b2 = "<did first:p.did>", "<did first:q.did>", "<did first:r.did>", "<did first:s.did>"
+	p := newPairs()
+	for _, c := range []struct {
+		a, b string
+		same bool
+	}{
+		{a1, b1, true}, {a1, b1, true}, {a2, b1, false}, {a1, b2, false}, {a2, b2, true}, {a1, a1, false},
+		{"<cid first:z>", "<did first:z>", false}, {"<tid first:same>", "<tid first:same>", true}, {"<tid first:same>", "<tid first:other>", false},
+	} {
+		if got := len(p.diff(s(c.a), s(c.b))) == 0; got != c.same {
+			t.Errorf("%s vs %s: same is %v, want %v", c.a, c.b, got, c.same)
+		}
+	}
+}
+
+func TestAlign(t *testing.T) {
+	for _, c := range []struct{ a, b, want string }{
+		{"abc", "abc", "[[0 0] [1 1] [2 2]]"},
+		{"xabc", "abc", "[[0 -1] [1 0] [2 1] [3 2]]"},
+		{"abc", "abcx", "[[0 0] [1 1] [2 2] [-1 3]]"},
+		{"axc", "ayc", "[[0 0] [1 1] [2 2]]"},
+		{"", "ab", "[[-1 0] [-1 1]]"},
+		{"axyc", "azc", "[[0 0] [1 1] [2 -1] [3 2]]"},
+		{"", "", "[]"},
+	} {
+		if got := fmt.Sprint(align(strings.Split(c.a, ""), strings.Split(c.b, ""))); got != c.want {
+			t.Errorf("%q and %q: %s, want %s", c.a, c.b, got, c.want)
+		}
 	}
 }

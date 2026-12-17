@@ -65,6 +65,7 @@ type Run struct {
 	ip         string
 	vars       [2]map[string]string
 	norm       [2]*normalizer
+	pairs      *pairs
 	seen       map[string]int
 	keys       int // how many times key was called
 	accts      []string
@@ -73,18 +74,18 @@ type Run struct {
 // Req describes a request. Strings in it may contain ${name}, filled in from
 // each side's own variables.
 type Req struct {
-	Method  string // default GET, or POST when there is a body
-	NSID    string // /xrpc/<NSID>, or
-	Path    string // any path
-	Query   string // raw, after expansion (values are not escaped for you)
-	Auth    string // "", "admin", an account name, "name:refresh", or a whole header value
+	Method  string            // default GET, or POST when there is a body
+	NSID    string            // /xrpc/<NSID>, or
+	Path    string            // any path
+	Query   string            // raw, after expansion (values are not escaped for you)
+	Auth    string            // "", "admin", an account name, "name:refresh", or a whole header value
 	Headers map[string]string // an empty value removes a default header
-	JSON    any    // marshalled, then expanded
-	Body    string // raw body, expanded
-	Bytes   []byte // raw body, not expanded
-	CT      string // content type; default application/json when there is a body, "-" for none
-	Want    int    // status the reference must give; 0 means 200; -1 means anything
-	Note    string // shown in reports instead of the endpoint's name when useful
+	JSON    any               // marshalled, then expanded
+	Body    string            // raw body, expanded
+	Bytes   []byte            // raw body, not expanded
+	CT      string            // content type; default application/json when there is a body, "-" for none
+	Want    int               // status the reference must give; 0 means 200; -1 means anything
+	Note    string            // shown in reports instead of the endpoint's name when useful
 	Both    map[string][2]string
 	// Upstream also compares what each server forwarded to confnet.
 	Upstream bool
@@ -320,7 +321,7 @@ func (r *Run) compare(res *Result, q Req) {
 			trees[i]["upstream"] = r.upstreamTree(i, res.step, resp.ups)
 		}
 	}
-	deltas := diffTrees(trees[0], trees[1])
+	deltas := r.pairs.diff(trees[0], trees[1])
 	// When one server accepts a request and the other doesn't, every header and
 	// field differs too. Report that once, with both outcomes.
 	if a.Err == nil && b.Err == nil && a.Status != b.Status {
@@ -710,7 +711,7 @@ func (r *Run) MailToken(step, name, v string) {
 		}
 		forms[i] = form
 	}
-	for _, d := range diffTrees(forms[0], forms[1]) {
+	for _, d := range r.pairs.diff(forms[0], forms[1]) {
 		d.Path = "mail token format"
 		r.findings = append(r.findings, Finding{Scenario: r.name, Step: step, Endpoint: "mail", Delta: d})
 	}

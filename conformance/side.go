@@ -202,6 +202,10 @@ func (s *Side) send(method, target string, hdr http.Header, body []byte, hasBody
 	}
 	req.Host = s.Host
 	req.Header = hdr
+	if h := hdr.Get("Host"); h != "" {
+		req.Host = h // net/http ignores the header
+		hdr.Del("Host")
+	}
 	resp, err := s.http.Do(req)
 	if err != nil {
 		return &response{Err: err}

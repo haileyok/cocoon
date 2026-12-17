@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	comatproto "github.com/bluesky-social/indigo/api/atproto"
+	"github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/coder/websocket"
 )
 
@@ -25,6 +30,7 @@ type hose struct {
 
 type frame struct {
 	head, body map[string]any
+	raw        []byte // the body, undecoded
 	problem    string
 }
 
@@ -70,7 +76,8 @@ func decodeFrame(b []byte) frame {
 		return f
 	}
 	f.head, _ = h.(map[string]any)
-	body, m, strict2, err := decodeCBOR(b[n:])
+	f.raw = b[n:]
+	body, m, strict2, err := decodeCBOR(f.raw)
 	if err != nil {
 		f.problem = "body: " + err.Error()
 		return f
@@ -116,7 +123,33 @@ func (r *Run) frameTree(i int, where string, f frame) any {
 	if f.problem != "" {
 		t["problem"] = f.problem
 	}
+	if f.head["t"] == "#commit" {
+		t["relay"] = relayVerdict(f.raw)
+	}
 	return t
+}
+
+// relayVerdict checks a #commit the way relays do. indigo finds the records
+// in the tree, undoes the operations with nothing but the blocks in the event,
+// and expects prevData to come out.
+func relayVerdict(raw []byte) string {
+	var c comatproto.SyncSubscribeRepos_Commit
+	if err := c.UnmarshalCBOR(bytes.NewReader(raw)); err != nil {
+		return "can't be decoded: " + err.Error()
+	}
+	if _, err := repo.VerifyCommitMessage(context.Background(), &c); err != nil {
+		return "rejected: " + err.Error()
+	}
+	// indigo lets these through without the check.
+	if c.PrevData == nil {
+		return "accepted, but there is no prevData to check against"
+	}
+	for _, op := range c.Ops {
+		if op.Action != "create" && op.Prev == nil {
+			return "accepted, but an op has no prev, so it can't be undone"
+		}
+	}
+	return "accepted"
 }
 
 // Events compares everything both firehoses emitted for this scenario's
@@ -152,27 +185,113 @@ func (r *Run) events(step string, some bool) {
 			r.shared[c] = true
 		}
 	}
-	// Frames are paired by type, so one extra event is one difference. The
-	// order of types is compared on its own.
-	var trees [2]map[string]any
+	// Frames of each type are lined up by what they announce, so an event only
+	// one server emits is one difference and doesn't shift the rest. The order
+	// of types is compared on its own.
+	trees := [2]map[string]any{{}, {}}
+	var byType [2]map[string][]frame
 	for i := range got {
-		count, order := map[string]int{}, []string{}
-		trees[i] = map[string]any{}
+		byType[i] = map[string][]frame{}
+		order := []string{}
 		for _, f := range got[i] {
 			t := fmt.Sprint(f.head["t"])
-			name := fmt.Sprintf("%s %d", t, count[t]+1)
-			count[t]++
+			byType[i][t] = append(byType[i][t], f)
 			order = append(order, t)
-			trees[i][name] = r.frameTree(i, step+"."+name, f)
 		}
 		trees[i]["order"] = strings.Join(order, ", ")
+	}
+	types := maps.Clone(byType[0])
+	maps.Copy(types, byType[1])
+	for _, t := range sortedKeys(types) {
+		var about [2][]string
+		for i := range about {
+			for _, f := range byType[i][t] {
+				about[i] = append(about[i], r.about(i, f))
+			}
+		}
+		for n, at := range align(about[0], about[1]) {
+			name := fmt.Sprintf("%s %d", t, n+1)
+			for i := range at {
+				if at[i] >= 0 {
+					trees[i][name] = r.frameTree(i, step+"."+name, byType[i][t][at[i]])
+				}
+			}
+		}
 	}
 	for i, s := range r.env.sides {
 		if s.Kind == "ref" && (len(got[i]) > 0) != some {
 			r.harnessError(step, "the reference emitted %d events, and the scenario expects %v", len(got[i]), map[bool]string{true: "some", false: "none"}[some])
 		}
 	}
-	r.record(step, hoseNSID, len(got[0]), len(got[1]), diffTrees(trees[0], trees[1]), "events emitted since the previous Events step")
+	r.record(step, hoseNSID, len(got[0]), len(got[1]), r.pairs.diff(trees[0], trees[1]), "events emitted since the previous Events step")
+}
+
+// about sums up what a frame announces: whose account, and which records or
+// which state.
+func (r *Run) about(i int, f frame) string {
+	who := ""
+	for _, a := range r.accts {
+		if r.vars[i][a+".did"] == f.did() {
+			who = a
+		}
+	}
+	out := []string{}
+	ops, _ := f.body["ops"].([]any)
+	for _, o := range ops {
+		if o, ok := o.(map[string]any); ok {
+			out = append(out, fmt.Sprint(o["action"], " ", o["path"]))
+		}
+	}
+	slices.Sort(out)
+	return fmt.Sprint(who, out, f.body["active"], f.body["status"])
+}
+
+// align lines up two lists by their longest common subsequence. Each result
+// holds an index into a and one into b, -1 for none. What lies between two
+// matches is paired in order, so two versions of one event meet.
+func align(a, b []string) [][2]int {
+	long := make([][]int, len(a)+1) // of a[i:] and b[j:]
+	for i := range long {
+		long[i] = make([]int, len(b)+1)
+	}
+	for i := len(a) - 1; i >= 0; i-- {
+		for j := len(b) - 1; j >= 0; j-- {
+			if a[i] == b[j] {
+				long[i][j] = long[i+1][j+1] + 1
+			} else {
+				long[i][j] = max(long[i+1][j], long[i][j+1])
+			}
+		}
+	}
+	var out [][2]int
+	i, j, i0, j0 := 0, 0, 0, 0
+	gap := func() {
+		for ; i0 < i || j0 < j; i0, j0 = i0+1, j0+1 {
+			p := [2]int{-1, -1}
+			if i0 < i {
+				p[0] = i0
+			}
+			if j0 < j {
+				p[1] = j0
+			}
+			out = append(out, p)
+		}
+	}
+	for i < len(a) || j < len(b) {
+		switch {
+		case i < len(a) && j < len(b) && a[i] == b[j]:
+			gap()
+			out = append(out, [2]int{i, j})
+			i, j = i+1, j+1
+			i0, j0 = i, j
+		case j == len(b) || i < len(a) && long[i+1][j] >= long[i][j+1]:
+			i++
+		default:
+			j++
+		}
+	}
+	gap()
+	return out
 }
 
 // record stores the outcome of a step that is not a plain HTTP exchange.
@@ -246,7 +365,7 @@ func (r *Run) Subscribe(step, query string, n int) {
 		}
 		trees[i] = r.subscribeOnce(i, s, step, q, n)
 	}
-	r.record(step, hoseNSID, 0, 0, diffTrees(trees[0], trees[1]), hoseNSID+"?"+query)
+	r.record(step, hoseNSID, 0, 0, r.pairs.diff(trees[0], trees[1]), hoseNSID+"?"+query)
 }
 
 // A frame whose account is outside the scenario is reduced to its type.

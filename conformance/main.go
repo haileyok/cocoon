@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +38,7 @@ func registerSolo(name string, do func(*Run)) {
 }
 
 func main() {
+	slog.SetDefault(slog.New(slog.DiscardHandler)) // indigo logs every event it checks
 	only := flag.String("run", "", "run only scenarios whose name matches this regular expression")
 	out := flag.String("out", "", "directory for report.txt and report.json (default: the pair's state directory)")
 	allowPath := flag.String("allow", "allow.yaml", "accepted differences")
@@ -66,6 +68,9 @@ func main() {
 	r, err := connect()
 	if err != nil {
 		fatal(err)
+	}
+	if r.env.sides[0].Kind == r.env.sides[1].Kind {
+		allowed = nil // a server has no excuse for differing from itself
 	}
 	r.verbose = *verbose
 	if *out == "" {
@@ -187,7 +192,7 @@ func connect() (*Runner, error) {
 // scenario runs one scenario. The result is named so that a panic, which
 // becomes a harness error, still returns what was collected.
 func (r *Runner) scenario(num int, s scenario) (run *Run) {
-	run = &Run{Runner: r, name: s.name, num: num, shared: map[string]bool{}, vars: [2]map[string]string{{}, {}}, seen: map[string]int{}}
+	run = &Run{Runner: r, name: s.name, num: num, shared: map[string]bool{}, vars: [2]map[string]string{{}, {}}, seen: map[string]int{}, pairs: newPairs()}
 	run.ip = r.freshIP()
 	for i, side := range r.env.sides {
 		run.norm[i] = newNormalizer(side.Host, run.shared, r.env.keyFor)
