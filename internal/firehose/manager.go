@@ -208,6 +208,9 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 
 	go func() {
 		lastSeq := *since
+		// The last event replayed. Not lastSeq: a cursor may be above every
+		// event there is.
+		var replayed int64
 		// run playback to get through *most* of the events, getting our
 		// current cursor close to realtime
 		if err := em.persister.Playback(ctx, *since, func(e *Event) error {
@@ -217,7 +220,7 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 			case out <- e:
 				seq := e.Sequence()
 				if seq > 0 {
-					lastSeq = seq
+					lastSeq, replayed = seq, seq
 				}
 				return nil
 			}
@@ -269,7 +272,7 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 			case <-done:
 				return ErrPlaybackShutdown
 			case out <- e:
-				lastSeq = e.Sequence()
+				lastSeq, replayed = e.Sequence(), e.Sequence()
 				return nil
 			}
 		}); err != nil {
@@ -283,7 +286,7 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 		// except those replayed already: events stored in one transaction are
 		// all in the store before the first of them is broadcast
 		for evt := range sub.outgoing {
-			if seq := evt.Sequence(); seq > 0 && seq <= lastSeq {
+			if seq := evt.Sequence(); seq > 0 && seq <= replayed {
 				continue
 			}
 			select {
