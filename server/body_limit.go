@@ -20,7 +20,8 @@ func bodyLimitForRoute(path string) int64 {
 		"/xrpc/com.atproto.repo.importRepo",       // importRepoMaxBodyBytes
 		"/xrpc/com.atproto.space.importRepo",      // readImportBody
 		"/xrpc/com.atproto.space.importSpaceMeta", // readImportBody
-		"/xrpc/*": // the service proxy streams the body upstream, as pipethrough does
+		"/oauth/par", // readOauthParams
+		"/xrpc/*":    // the service proxy streams the body upstream, as pipethrough does
 		return -1
 	// Methods whose handlers raise jsonLimit in the reference PDS.
 	case "/xrpc/com.atproto.repo.createRecord",

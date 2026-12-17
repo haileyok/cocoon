@@ -94,6 +94,14 @@ func WWWAuthenticate(code, description string) string {
 	return h
 }
 
+// ErrInvalidKeyBinding refuses a request that names another key than its proof's.
+var ErrInvalidKeyBinding = &oautherr.Error{
+	Code:            "invalid_token",
+	Description:     "Invalid DPoP key binding",
+	Status:          http.StatusUnauthorized,
+	WWWAuthenticate: WWWAuthenticate("invalid_token", "Invalid DPoP key binding"),
+}
+
 // ErrProofRequired refuses a request that needs a proof and has none.
 var ErrProofRequired = invalidProof("DPoP proof required", nil)
 

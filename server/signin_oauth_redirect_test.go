@@ -527,7 +527,7 @@ func insertAuthRequest(t *testing.T, s *Server, id string) {
 		Parameters: provider.ParRequest{
 			ResponseType: "code",
 			RedirectURI:  "https://app.example/callback",
-			State:        "state-123",
+			State:        strPtr("state-123"),
 			Scope:        "atproto",
 		},
 		ExpiresAt: time.Now().Add(time.Minute),

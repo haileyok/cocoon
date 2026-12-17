@@ -68,7 +68,7 @@ func TestOauthTokenAuthorizationCodeMissingActor(t *testing.T) {
 			AuthenticateClientRequestBase: provider.AuthenticateClientRequestBase{ClientID: clientID},
 			ResponseType:                  "code",
 			RedirectURI:                   redirectURI,
-			State:                         "state-1",
+			State:                         to.StringPtr("state-1"),
 			Scope:                         "atproto",
 		},
 		ExpiresAt: time.Now().Add(time.Hour),

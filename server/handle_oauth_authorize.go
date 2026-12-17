@@ -155,7 +155,9 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 // authorizeRedirectURL builds the redirect back to the client, using the
 // response mode the client asked for.
 func (s *Server) authorizeRedirectURL(authReq *provider.OauthAuthorizationRequest, q url.Values) string {
-	q.Set("state", authReq.Parameters.State)
+	if state := authReq.Parameters.State; state != nil {
+		q.Set("state", *state)
+	}
 	q.Set("iss", "https://"+s.config.Hostname)
 
 	hashOrQuestion := "?"
