@@ -124,9 +124,13 @@ func contentType(header string) string {
 		return ""
 	}
 	if !strings.Contains(header, "/") {
-		// The reference looks these up as file extensions.
-		if header == "json" {
+		// The reference looks these up as file extensions, in a longer list
+		// than Go's. "application" is an extension too.
+		switch header {
+		case "json":
 			return "application/json"
+		case "application":
+			return "application/x-ms-application"
 		}
 		if t, _, _ := strings.Cut(mime.TypeByExtension("."+header), ";"); t != "" {
 			return t

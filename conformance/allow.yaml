@@ -282,3 +282,357 @@
   endpoint: GET /xrpc/_health
   path: body\.version
 
+
+- id: rate-limit-delete-account
+  reason: deleteAccount counts as a sign-in once it looks at the password, 30 in 5 minutes. Before that it has the reference's 50.
+  endpoint: com\.atproto\.server\.deleteAccount
+  path: headers\.ratelimit-(limit|policy)
+  a: \(absent\)
+  b: '"[35]0(;w=300)?"'
+
+- id: rate-limit-reserve-key
+  reason: reserveSigningKey and reserveKemKey need no authentication and each call stores a key, so cocoon limits them.
+  endpoint: com\.atproto\.server\.reserve(SigningKey|KemKey)
+  path: headers\.ratelimit-(limit|policy)
+  a: \(absent\)
+  b: '"60(;w=3600)?"'
+
+- id: rate-limit-own-state
+  reason: The other headers that go with the two limits above.
+  endpoint: com\.atproto\.server\.(deleteAccount|reserve(SigningKey|KemKey))
+  path: headers\.(ratelimit-(remaining|reset)|access-control-expose-headers)
+  a: \(absent\)
+  b: '"([245]\d|<now s>|ratelimit-limit, ratelimit-policy, ratelimit-remaining, ratelimit-reset)"'
+
+# Decided on 2026-12-17.
+
+- id: session-id
+  reason: Session tokens name their session in sid, so that one can end without the others.
+  endpoint: *sessions
+  path: body\.(access|refresh)Jwt\.\$jwt\.claims\.sid
+  a: \(absent\)
+  b: '"<uuid>"'
+
+- id: create-at-a-taken-rkey
+  reason: createRecord answers 400, not 500, like applyWrites.
+  endpoint: com\.atproto\.repo\.createRecord
+  scenario: repo/writes
+  step: create at a taken rkey
+  path: status
+  a: 500 .*
+  b: '400 \{"error":"InvalidRequest","message":"invalid write: a record already exists at .*'
+
+- id: bad-upload
+  reason: A request that can't be read is the client's mistake, so 400 where the reference fails with a 500.
+  endpoint: com\.atproto\.repo\.uploadBlob
+  scenario: blobs|auth/.*
+  step: claims to be gzip|garbage bearer
+  path: status
+  a: 500 .*
+  b: '400 \{"error":"(InvalidRequest","message":"could not read the request body|InvalidToken","message":"Token could not be verified)"\}'
+
+- id: empty-new-password
+  reason: resetPassword refuses an empty password.
+  endpoint: com\.atproto\.server\.resetPassword
+  scenario: server/password reset
+  step: empty new password
+  path: status
+  a: 200 ""
+  b: 400 \{"error":"InvalidRequest","message":"Invalid password length\."\}
+
+- id: par-needs-a-proof
+  reason: A pushed authorization request needs a DPoP proof.
+  endpoint: POST /oauth/par
+  scenario: oauth
+  step: PAR without a proof
+  path: status
+  a: 201 .*
+  b: 400 \{"error":"use_dpop_nonce",.*
+
+- id: own-host-documents
+  reason: did.json and atproto-did are served on the server's own host.
+  endpoint: GET /\.well-known/(did\.json|atproto-did)
+  scenario: http/routes
+  path: status
+  a: 404 .*
+  b: 200 (\{"@context":\["https://www\.w3\.org/ns/did/v1"\],"id":"did:web:<HOST>",.*|"did:web:<HOST>")
+
+- id: head-on-well-known
+  reason: HEAD works on the well-known and static routes.
+  scenario: http/routes
+  step: HEAD (/\.well-known/(did\.json|atproto-did|oauth-authorization-server)|/oauth/jwks)
+  path: status
+  a: 404 ""
+  b: 200 ""
+
+- id: wrong-method-on-well-known
+  reason: A wrong method on a static or well-known route is a 405.
+  scenario: http/routes
+  step: POST (/|/robots\.txt|/\.well-known/(did\.json|atproto-did|oauth-(protected-resource|authorization-server))|/oauth/jwks)
+  path: status
+  a: 404 "<!DOCTYPE html>.*Cannot POST .*
+  b: 405 \{"error":"(MethodNotAllowed","message|invalid_request","error_description)":"Method Not Allowed"\}
+
+- id: preflight-of-protected-resource
+  reason: OPTIONS on oauth-protected-resource is a CORS preflight in cocoon, as on the other OAuth documents. The reference answers it with Express's list of methods.
+  endpoint: OPTIONS /\.well-known/oauth-protected-resource
+  path: status
+  a: 200 "GET,HEAD"
+  b: 204 ""
+
+- id: par-by-get
+  reason: A wrong method on an OAuth route gets an error in JSON, with CORS headers, so that a browser app can read it. The reference sends an empty body.
+  endpoint: GET /oauth/par
+  scenario: oauth
+  step: PAR by GET
+  path: body|headers\.(content-type|vary|access-control-(allow-(headers|methods|origin)|max-age))
+  a: '""|\(absent\)'
+  b: '\{"error":"invalid_request","error_description":"Method Not Allowed"\}|"(application/json|accept-encoding|content-type, dpop|\*|86400)"'
+
+- id: allow-header-of-a-query
+  reason: A 405 names the methods that work, as HTTP asks for. The reference doesn't.
+  endpoint: .*\.(get|list|describe|resolve|check|export)[A-Z][^.]*
+  scenario: transport/.*
+  step: wrong method (PUT|DELETE)
+  path: headers\.allow
+  a: \(absent\)
+  b: '"OPTIONS, GET, HEAD"'
+
+- id: allow-header-of-a-procedure
+  reason: The same for methods that take POST.
+  endpoint: GET /oauth/par|(app\.bsky|com\.atproto)\..*\.(activate|apply|authorize|clear|confirm|create|deactivate|delete|import|notify|put|refresh|remove|request|reserve|reset|sign|submit|update|upload)[A-Z][^.]*
+  scenario: oauth|transport/.*
+  step: PAR by GET|wrong method (PUT|DELETE)
+  path: headers\.allow
+  a: \(absent\)
+  b: '"OPTIONS, POST"'
+
+- id: allow-header-of-a-proxied-method
+  reason: The same for a method that only the AppView knows.
+  endpoint: app\.bsky\.graph\.muteActor
+  scenario: proxy
+  step: PUT
+  path: headers\.allow
+  a: \(absent\)
+  b: '"OPTIONS, GET, HEAD, POST"'
+
+- id: import-version-2
+  reason: importRepo refuses a commit of version 2. No such repos are left.
+  endpoint: com\.atproto\.repo\.importRepo
+  scenario: migration
+  step: 'import: version 2'
+  path: status
+  a: 200 ""
+  b: 400 \{"error":"InvalidRequest","message":"Invalid Request"\}
+
+- id: import-version-2-status
+  reason: So nothing has been imported.
+  endpoint: com\.atproto\.server\.checkAccountStatus
+  scenario: migration
+  step: 'status after import: version 2'
+  path: body\.(expectedBlobs|indexedRecords|repoBlocks)
+  a: '[124]'
+  b: '[02]'
+
+- id: admin-reads-a-taken-down-account
+  reason: With the admin password an account can still be read when it is taken down, so that the operator can review it.
+  endpoint: com\.atproto\.repo\.(describeRepo|listRecords)
+  scenario: status/.*
+  step: takendown, as admin
+  path: status
+  a: 400 .*"(Repo has been takendown|Could not find repo):.*
+  b: 200 .*
+
+- id: admin-reads-a-taken-down-record
+  reason: The same for getRecord. The reference hands the request on to the AppView, which is the stub that echoes it.
+  endpoint: com\.atproto\.repo\.getRecord
+  scenario: status/.*
+  step: takendown, as admin
+  path: body\.(bodyLength|echo|method|path|query|cid|uri|value)|headers\.etag
+  a: '0|true|"GET"|"/xrpc/com\.atproto\.repo\.getRecord"|"collection=.*"|\(absent\)'
+  b: '\(absent\)|"<cid .*>"|"at://<did:alice>/app\.bsky\.feed\.post/.*"|\{"\$type":"app\.bsky\.feed\.post",.*|"<random>"'
+
+- id: admin-reads-are-private
+  reason: As getRecord shows the admin more than others, its answer to a request with credentials isn't for shared caches.
+  endpoint: com\.atproto\.repo\.getRecord
+  scenario: (auth|status)/.*
+  step: admin|takendown, as admin
+  path: headers\.(cache-control|vary)
+  a: '\(absent\)|"accept-encoding"'
+  b: '"(private|accept-encoding, authorization)"'
+
+- id: list-repos-cursor
+  reason: listRepos' cursor is opaque to clients, and the time in it has another form. The DID in it is compared.
+  endpoint: com\.atproto\.sync\.listRepos
+  path: body\.cursor\.time
+  a: '"<now epoch-ms>"'
+  b: '"<now with a space, not-ms \+00:00>"'
+
+- id: block-order-of-a-proof
+  reason: The order of blocks in a CAR is opaque to clients. The blocks themselves are compared apart from it.
+  endpoint: com\.atproto\.sync\.getRecord
+  path: body\.order
+  a: '"commit, record [^ ]+, node [^,]+"'
+  b: '"commit, node [^,]+, record [^ ]+"'
+
+- id: block-order-of-a-commit
+  reason: The same for a #commit, whose tree nodes come first on both, each before the ones below it, and then records, commit and the rest of the proof.
+  endpoint: com\.atproto\.sync\.subscribeRepos
+  path: '#commit \d+\.body\.blocks\.order'
+  a: &order '"(node [^,]+, )*((record|block) [^,]+, )+commit(, node [^,]+)*"'
+  b: *order
+
+- id: fetch-headers
+  reason: The headers that node's fetch adds to each request. No upstream needs them.
+  endpoint: app\.bsky\.feed\.getFeed|com\.atproto\.moderation\.createReport
+  scenario: proxy
+  path: upstream\[\d\]\.headers\.(accept|accept-language|sec-fetch-mode|user-agent)
+  a: '"(application/json|\*|cors|node)"'
+  b: \(absent\)
+
+- id: not-for-oauth
+  reason: These messages tell an OAuth user what to do in cocoon instead, and it has no account manager that does it.
+  endpoint: com\.atproto\.server\.(requestEmailUpdate|updateEmail|activateAccount)
+  scenario: oauth
+  path: body\.message
+  a: '"(Use the account manager interface to update email|Account reactivation is not available with OAuth credentials\.) .*"'
+  b: '"(Updating the email address|Account reactivation) is not available with OAuth credentials\. Sign in with your password to (change it|reactivate)\."'
+
+# Accepted by the conformance agent on 2026-12-17, for the lead to confirm.
+
+- id: long-query
+  reason: The limit on URL and headers is node's 16 KiB plus the room that Go needs for what separates 1000 headers, which node doesn't count (988f030). This query is in between. A longer one is a 431 on both.
+  endpoint: com\.atproto\.server\.describeServer
+  scenario: http/routes
+  step: very long query
+  path: status
+  a: 431 ""
+  b: 200 .*
+
+- id: forwarded-host
+  reason: atproto-did goes by the Host header. The reference also takes X-Forwarded-Host from a peer on the local network. A proxy that passes on the client's would let anybody have the wrong DID cached for a handle.
+  endpoint: GET /\.well-known/atproto-did
+  scenario: http/routes
+  step: well-known behind a proxy
+  path: body
+  a: '"<did:alice>"'
+  b: '"did:web:<HOST>"'
+
+- id: parked-accounts
+  reason: The count of accounts whose key waits for their activation. Cocoon counts a deactivated account from the start, the reference once its publisher has come to it, and that waits for a random time first.
+  endpoint: GET /xrpc/_health
+  path: body\.spacesMigration\.deactivated
+  a: '0'
+  b: '[1-9]'
+
+- id: proxy-header-after-auth
+  reason: Cocoon authenticates before it looks at atproto-proxy, so that only users make it resolve DIDs. The answer then depends on the credentials, and says so.
+  endpoint: chat\.bsky\.convo\.listConvos
+  scenario: proxy
+  step: 'proxy header: .*'
+  path: headers\.(cache-control|vary)
+  a: '\(absent\)|"accept-encoding"'
+  b: '"(private|accept-encoding, authorization)"'
+
+- id: proxy-to-itself
+  reason: The server's own did.json exists in cocoon (own-host-documents), so a request proxied to it arrives, and its own service token is refused.
+  endpoint: chat\.bsky\.convo\.listConvos
+  scenario: proxy
+  step: 'proxy header: this server'
+  path: body\.(error|message)
+  a: '"(InvalidRequest|could not resolve proxy did)"'
+  b: '"(InvalidToken|Token could not be verified)"'
+
+- id: service-in-iss
+  reason: createAccount refuses a service token from a service of the account, such as did#atproto_labeler, before it looks for the key. The reference verifies it first. Both refuse it.
+  endpoint: com\.atproto\.server\.createAccount
+  scenario: migration
+  step: service auth with a service in iss
+  path: body\.(error|message)
+  a: '"(AuthenticationRequired|Missing auth to create account with did: <did:mover>)"'
+  b: '"(BadJwtIss|jwt iss is not a valid did)"'
+
+- id: limits-before-the-service-token
+  reason: createAccount checks the size of the body and the rate limit before it looks at a service token, so that nobody can make it resolve DIDs without a limit. This answer doesn't depend on the credentials.
+  endpoint: com\.atproto\.server\.createAccount
+  scenario: transport/.*
+  step: body over the JSON limit
+  path: headers\.(cache-control|vary)
+  a: '"(private|accept-encoding, authorization)"'
+  b: '\(absent\)|"accept-encoding"'
+
+- id: delete-session-takes-dpop
+  reason: deleteSession also ends an OAuth session (#278), so it has an answer for the DPoP scheme.
+  endpoint: com\.atproto\.server\.deleteSession
+  scenario: auth/.*
+  step: DPoP scheme with a bearer token
+  path: body\.(error|message)|headers\.(dpop-nonce|www-authenticate|access-control-expose-headers)
+  a: '"AuthMissing"|"Authentication Required"|\(absent\)'
+  b: '"(invalid_token|missing required \\"iss\\" claim|<random>|dpop-nonce, www-authenticate|DPoP algs=.*)"'
+
+- id: password-grant
+  reason: Both refuse the grant type. The reference first asks for the fields of a grant that it doesn't support.
+  endpoint: POST /oauth/token
+  scenario: oauth
+  step: unknown grant type
+  path: body\.error_description
+  a: '"Invalid request payload: .*"'
+  b: '"Grant type \\"password\\" is not supported by the server"'
+
+- id: oauth-key
+  reason: Cocoon signs access tokens with ES256 and publishes the key. The reference signs them with a secret.
+  endpoint: GET /oauth/jwks
+  path: body\.keys\[0\]
+  a: \(absent\)
+  b: '\{"alg":"ES256",.*"use":"sig",.*\}'
+
+- id: oauth-metadata
+  reason: The authorization server's document names what cocoon supports. It has no sign-up prompt and takes no request objects.
+  endpoint: GET /\.well-known/oauth-authorization-server
+  path: body\.(prompt_values_supported\[4\]|request_object_signing_alg_values_supported|request_parameter_supported)
+  a: '"create"|\["RS256",.*\]|true'
+  b: \(absent\)|false
+
+- id: operation-in-a-message
+  reason: The message quotes the PLC operation as JSON. Only the order of its keys differs.
+  endpoint: com\.atproto\.identity\.submitPlcOperation
+  scenario: identity/plc
+  step: submit the same operation again
+  path: body\.message
+  a: &operation '"Invalid signature on op: \{.*\}"'
+  b: *operation
+
+- id: report-etag
+  reason: Cocoon passes on the moderation service's answer as it is. Express gives each answer it sends an ETag, which means nothing on a POST.
+  endpoint: com\.atproto\.moderation\.createReport
+  scenario: proxy
+  step: createReport
+  path: headers\.etag
+  a: '"<random>"'
+  b: \(absent\)
+
+- id: small-car-not-compressed
+  reason: Cocoon compresses from 1 KiB, as the reference does for JSON. The reference doesn't know the length of a CAR it streams, and compresses even a small one.
+  endpoint: com\.atproto\.sync\.(getRecord|getBlocks)
+  scenario: transport/.*
+  step: accept-encoding gzip
+  path: headers\.content-encoding
+  a: '"gzip"'
+  b: \(absent\)
+
+- id: upstream-encoding
+  reason: Cocoon asks an upstream for plain bytes when it reads the answer itself. The reference writes the same with a weight, or leaves it to node's fetch.
+  endpoint: app\.bsky\.feed\.getFeed|com\.atproto\.(repo\.getRecord|moderation\.createReport)
+  scenario: proxy
+  path: upstream\[\d\]\.headers\.accept-encoding
+  a: '"(identity;q=1|br, gzip, deflate)"'
+  b: '"identity"|\(absent\)'
+
+- id: upstream-query-order
+  reason: The parameters of getFeed's own request for the generator's record come in another order.
+  endpoint: app\.bsky\.feed\.getFeed
+  scenario: proxy
+  step: getFeed
+  path: upstream\[0\]\.query
+  a: '"repo=did%3Aplc%3Aa{24}&collection=app\.bsky\.feed\.generator&rkey=y"'
+  b: '"collection=app\.bsky\.feed\.generator&repo=did%3Aplc%3Aa{24}&rkey=y"'

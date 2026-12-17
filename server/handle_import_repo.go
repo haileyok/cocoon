@@ -14,6 +14,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
@@ -37,6 +38,9 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
 	}
 
+	if _, err := xrpc.CheckEncoding(e.Request(), "application/vnd.ipld.car"); err != nil {
+		return xrpc.Write(e, err)
+	}
 	body := http.MaxBytesReader(e.Response(), e.Request().Body, importRepoMaxBodyBytes)
 	b, err := io.ReadAll(body)
 	if err != nil {
@@ -52,7 +56,9 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 	}
 
 	r, importedBlocks, records, sourceRev, err := readRepoImport(ctx, b, urepo.Repo.Did)
-	if err != nil {
+	if errors.Is(err, repocore.ErrRootCount) {
+		return xrpc.Write(e, xrpc.ErrInvalidRequest(err.Error()))
+	} else if err != nil {
 		logger.Error("invalid repository import", "error", err)
 		return helpers.InputError(e, nil)
 	}

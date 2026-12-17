@@ -223,8 +223,9 @@ func TestUpdateEmailAnswers(t *testing.T) {
 	}
 }
 
-// TestResetPasswordLength: the length is refused before the code is looked at,
-// so the code still works.
+// TestResetPasswordLength: a password that is too long is refused before the
+// code is looked at, as in the reference, and an empty one, which is cocoon's
+// own rule, after that. Either way the code still works.
 func TestResetPasswordLength(t *testing.T) {
 	s := newTestServer(t)
 	acct := s.createTestAccount(t, "alice.pds.test")
@@ -237,14 +238,19 @@ func TestResetPasswordLength(t *testing.T) {
 	}{
 		{strings.Repeat("a", 257), "ZZZZZ-ZZZZZ", 400},
 		{strings.Repeat("a", 257), updateEmailTestToken, 400},
+		{"", "ZZZZZ-ZZZZZ", 400},
 		{"", updateEmailTestToken, 400},
 		{strings.Repeat("a", 256), updateEmailTestToken, 200},
 	} {
+		want := `"Invalid password length."`
+		if tc.password == "" && tc.code != updateEmailTestToken {
+			want = `"Token is invalid"`
+		}
 		c, rec := newRequestContext(http.MethodPost, "/", fmt.Sprintf(`{"password":%q,"token":%q}`, tc.password, tc.code), nil)
 		if err := s.handleServerResetPassword(c); err != nil {
 			t.Fatal(err)
 		}
-		if rec.Code != tc.status || tc.status == 400 && !strings.Contains(rec.Body.String(), `"Invalid password length."`) {
+		if rec.Code != tc.status || tc.status == 400 && !strings.Contains(rec.Body.String(), want) {
 			t.Errorf("a password of %d: %d %s", len(tc.password), rec.Code, rec.Body)
 		}
 	}

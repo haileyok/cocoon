@@ -483,4 +483,33 @@ func TestProxyContentType(t *testing.T) {
 			}
 		}
 	}
+
+	// None stays none, over the wire too, where net/http would sniff one.
+	for name, answer := range map[string]http.HandlerFunc{
+		"204":       func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) },
+		"empty 200": func(w http.ResponseWriter, _ *http.Request) { w.Header()["Content-Type"] = nil },
+		"200": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header()["Content-Type"] = nil
+			io.WriteString(w, "<html>")
+		},
+	} {
+		s, _, auth, _ := newUpstreamServer(t, nil, answer)
+		front := httptest.NewServer(s.echo)
+		defer front.Close()
+		r, err := http.NewRequest("GET", front.URL+"/xrpc/app.bsky.example.method", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range auth {
+			r.Header.Set(k, v)
+		}
+		res, err := front.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if got, ok := res.Header["Content-Type"]; ok || res.StatusCode/100 != 2 {
+			t.Errorf("%s: %d with Content-Type %q", name, res.StatusCode, got)
+		}
+	}
 }

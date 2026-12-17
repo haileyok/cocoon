@@ -70,7 +70,6 @@ func TestValidateServiceAuthClaims(t *testing.T) {
 		wantErr bool
 	}{
 		{"valid", jwt.MapClaims{"iss": wantIss, "aud": wantAud, "lxm": wantLxm, "exp": exp}, false},
-		{"wrong aud", jwt.MapClaims{"iss": wantIss, "aud": "did:web:evil.example", "lxm": wantLxm, "exp": exp}, true},
 		{"missing aud", jwt.MapClaims{"iss": wantIss, "lxm": wantLxm, "exp": exp}, true},
 		{"wrong lxm", jwt.MapClaims{"iss": wantIss, "aud": wantAud, "lxm": "com.atproto.repo.createRecord", "exp": exp}, true},
 		{"missing lxm", jwt.MapClaims{"iss": wantIss, "aud": wantAud, "exp": exp}, true},
@@ -82,7 +81,7 @@ func TestValidateServiceAuthClaims(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateServiceAuthClaims(tt.claims, wantAud, wantLxm)
+			err := validateServiceAuthClaims(tt.claims, wantLxm)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("validateServiceAuthClaims err = %v, wantErr = %v", err, tt.wantErr)
 			}

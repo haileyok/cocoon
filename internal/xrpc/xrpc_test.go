@@ -439,3 +439,30 @@ func TestReturnedErrorIsAnswered(t *testing.T) {
 		}
 	}
 }
+
+// What the reference makes of a content type (mime-types' contentType, which
+// takes one without a slash for a file extension).
+func TestCheckEncoding(t *testing.T) {
+	const missing = "Request encoding (Content-Type) required but not provided"
+	for header, want := range map[string]string{
+		"application/json":                "",
+		"application/json; charset=utf-8": "",
+		"json":                            "",
+		"application":                     "Wrong request encoding (Content-Type): application/x-ms-application",
+		"Application/JSON":                "Wrong request encoding (Content-Type): Application/JSON",
+		"text/plain":                      "Wrong request encoding (Content-Type): text/plain",
+		"nonsense":                        missing,
+		"":                                missing,
+	} {
+		r := httptest.NewRequest("POST", "/", strings.NewReader("{}"))
+		r.Header.Set("Content-Type", header)
+		_, err := CheckEncoding(r, "application/json")
+		if got := ""; err != nil {
+			if got = err.(*Error).Message; got != want {
+				t.Errorf("%q: %q, want %q", header, got, want)
+			}
+		} else if want != "" {
+			t.Errorf("%q: accepted, want %q", header, want)
+		}
+	}
+}

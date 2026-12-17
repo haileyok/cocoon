@@ -36,13 +36,21 @@ func (s *Server) handleAdminMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 func (s *Server) handleModeratorMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	admin := s.handleAdminMiddleware(next)
 	return func(e echo.Context) error {
-		scheme, _, err := parseAuthorization(e.Request())
+		scheme, token, err := parseAuthorization(e.Request())
 		if err != nil {
 			return xrpc.Write(e, err)
 		}
 		if scheme == schemeBearer {
 			// TODO: accept service auth from a configured moderation service (ozone)
 			setAuthHeaders(e)
+			if token == "" {
+				return xrpc.Write(e, errServiceAuth("MissingJwt", "missing jwt"))
+			}
+			if method, ok := xrpcMethod(e); ok {
+				if _, err := parseServiceToken(token, method); err != nil {
+					return xrpc.Write(e, err)
+				}
+			}
 			return xrpc.Fail(e, http.StatusUnauthorized, "UntrustedIss", "Untrusted issuer")
 		}
 		return admin(e)
@@ -57,7 +65,8 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 		isRefresh := e.Path() == "/xrpc/com.atproto.server.refreshSession"
 		isDelete := e.Path() == "/xrpc/com.atproto.server.deleteSession"
 		scheme, token, err := parseAuthorization(e.Request())
-		if err == nil || isRefresh || isDelete {
+		// The reference sets them before it reads the header on these three.
+		if err == nil || isRefresh || isDelete || e.Path() == "/xrpc/app.bsky.actor.getPreferences" {
 			setAuthHeaders(e)
 		}
 		if err != nil {

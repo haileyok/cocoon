@@ -39,9 +39,7 @@ func (s *Server) handleServerResetPassword(e echo.Context) error {
 
 // resetPassword sets a new password for the account that a code was mailed to.
 func (s *Server) resetPassword(ctx context.Context, req *ComAtprotoServerResetPasswordRequest) error {
-	// Before the code is used up. The reference lets an account have an empty
-	// password; cocoon doesn't.
-	if req.Password == "" || password.Length(req.Password) > password.MaxNewLength {
+	if password.Length(req.Password) > password.MaxNewLength {
 		return errPasswordLength
 	}
 	var repo models.Repo
@@ -55,6 +53,11 @@ func (s *Server) resetPassword(ctx context.Context, req *ComAtprotoServerResetPa
 	}
 	if err := checkEmailCode(repo.PasswordResetCode, repo.PasswordResetCodeExpiresAt, req.Token); err != nil {
 		return err
+	}
+	// The reference lets an account have an empty password; cocoon doesn't. The
+	// code isn't used up.
+	if req.Password == "" {
+		return errPasswordLength
 	}
 	hash, err := password.Hash(req.Password)
 	if err != nil {

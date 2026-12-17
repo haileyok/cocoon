@@ -550,7 +550,7 @@ func TestUploadPublicationSerializesWithImport(t *testing.T) {
 	root, all, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/one", "app.bsky.feed.post/two"}, rec, rec)
 	upload, uploadResponse := newRequestContext("POST", "/xrpc/com.atproto.repo.uploadBlob", payload, nil)
 	upload.Set("repo", repo)
-	importRequest, importResponse := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", nil)
+	importRequest, importResponse := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", map[string]string{"Content-Type": "application/vnd.ipld.car", "Content-Length": "1"})
 	importRequest.Set("repo", repo)
 	importRequest.Request().Body = io.NopCloser(bytes.NewReader(importCAR(t, []cid.Cid{root}, all)))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -302,6 +302,11 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 	if scheme != schemeBearer || jwt == "" {
 		return nil, errAuthRequired("MissingJwt", "missing jwt")
 	}
+	// This gives the reference's answer to a bad token. What follows is older,
+	// stricter about types, and reads the claims the handlers go by.
+	if _, err := parseServiceToken(jwt, lxm); err != nil {
+		return nil, err
+	}
 	parts := strings.Split(jwt, ".")
 	if len(parts) != 3 {
 		return nil, errAuthRequired("BadJwt", "poorly formatted jwt")
@@ -333,7 +338,7 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 	// Cheap checks first, as in validateServiceAuth: an alg no issuer key can
 	// have, or an issuer that is not a lowercase DID, is refused unresolved.
 	if header.Alg != "ES256" && header.Alg != "ES256K" {
-		return nil, errAuthRequired("BadJwtSignature", "jwt signature does not match jwt issuer")
+		return nil, errAuthRequired("BadJwtSignature", "could not verify jwt signature")
 	}
 	did, frag, _ := strings.Cut(claims.Iss, "#")
 	if validServiceAuthIssuer(did) != nil {
@@ -367,7 +372,8 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 	if err != nil {
 		return nil, err
 	}
-	if verifyServiceAuthWithKey(pub, header.Alg, input, sig) == nil {
+	mismatch := verifyServiceAuthWithKey(pub, header.Alg, input, sig)
+	if mismatch == nil {
 		return &claims, nil
 	}
 	if s.serviceAuthRefresh.take(did, time.Now()) {
@@ -375,11 +381,14 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 		if err != nil {
 			return nil, err
 		}
-		if !fresh.Equal(pub) && verifyServiceAuthWithKey(fresh, header.Alg, input, sig) == nil {
+		if !fresh.Equal(pub) {
+			mismatch = verifyServiceAuthWithKey(fresh, header.Alg, input, sig)
+		}
+		if mismatch == nil {
 			return &claims, nil
 		}
 	}
-	return nil, errAuthRequired("BadJwtSignature", "jwt signature does not match jwt issuer")
+	return nil, mismatch
 }
 
 // resolveServiceEndpoint resolves a service identifier (a DID with an
