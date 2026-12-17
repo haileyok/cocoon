@@ -1,0 +1,244 @@
+package xrpc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/labstack/echo/v4"
+)
+
+func newContext(method, target, body string) (echo.Context, *httptest.ResponseRecorder) {
+	r := httptest.NewRequest(method, target, strings.NewReader(body))
+	if body != "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	return echo.New().NewContext(r, rec), rec
+}
+
+// TestErrorsAlwaysHaveAMessage checks the body of every writer, and that an
+// empty name or message is filled in from the status.
+func TestErrorsAlwaysHaveAMessage(t *testing.T) {
+	for _, tc := range []struct {
+		write  func(echo.Context) error
+		status int
+		want   string
+	}{
+		{func(e echo.Context) error { return Fail(e, 400, "", "") }, 400, `{"error":"InvalidRequest","message":"Invalid Request"}`},
+		{func(e echo.Context) error { return Fail(e, 400, "HandleNotFound", "") }, 400, `{"error":"HandleNotFound","message":"Invalid Request"}`},
+		{func(e echo.Context) error { return Fail(e, 401, "", "Invalid did or password") }, 401, `{"error":"AuthenticationRequired","message":"Invalid did or password"}`},
+		{func(e echo.Context) error { return Fail(e, 200, "", "") }, 500, `{"error":"InternalServerError","message":"Internal Server Error"}`},
+		{func(e echo.Context) error { return InvalidRequest(e, `<b> "é"`+"\u2028") }, 400, `{"error":"InvalidRequest","message":"<b> \"é\"` + "\u2028" + `"}`},
+		{AuthMissing, 401, `{"error":"AuthMissing","message":"Authentication Required"}`},
+		{ExpiredToken, 400, `{"error":"ExpiredToken","message":"Token has expired"}`},
+		{func(e echo.Context) error { return InvalidToken(e, "Bad token scope") }, 400, `{"error":"InvalidToken","message":"Bad token scope"}`},
+		{func(e echo.Context) error { return InternalError(e, errors.New("secret")) }, 500, `{"error":"InternalServerError","message":"Internal Server Error"}`},
+		{func(e echo.Context) error { return Fail(e, 500, "", "secret") }, 500, `{"error":"InternalServerError","message":"Internal Server Error"}`},
+		{func(e echo.Context) error { return Write(e, errors.New("secret")) }, 500, `{"error":"InternalServerError","message":"Internal Server Error"}`},
+		{func(e echo.Context) error { return Write(e, fmt.Errorf("secret: %w", ErrInvalidRequest("no"))) }, 400, `{"error":"InvalidRequest","message":"no"}`},
+	} {
+		e, rec := newContext("GET", "/xrpc/a.b.c", "")
+		if err := tc.write(e); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != tc.status || rec.Body.String() != tc.want {
+			t.Errorf("got %d %s, want %d %s", rec.Code, rec.Body, tc.status, tc.want)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
+			t.Errorf("content type %q", ct)
+		}
+		if cl := rec.Header().Get("Content-Length"); cl != fmt.Sprint(len(tc.want)) {
+			t.Errorf("content length %s for %d bytes", cl, len(tc.want))
+		}
+	}
+}
+
+// TestErrorHandler checks what becomes of errors that handlers and echo
+// return rather than write.
+func TestErrorHandler(t *testing.T) {
+	e := echo.New()
+	e.HTTPErrorHandler = ErrorHandler
+	e.GET("/xrpc/a.b.internal", func(echo.Context) error { return errors.New("pq: secret table") })
+	e.GET("/xrpc/a.b.typed", func(echo.Context) error { return fmt.Errorf("x: %w", NewError(403, "ScopeMissingError", "no")) })
+	e.GET("/xrpc/a.b.echo", func(echo.Context) error { return echo.NewHTTPError(http.StatusForbidden, "go away") })
+	e.GET("/xrpc/a.b.body", func(echo.Context) error {
+		return echo.NewHTTPError(401, map[string]any{"error": "AccountTakedown", "message": "Account has been taken down"})
+	})
+	e.GET("/xrpc/a.b.echo5xx", func(echo.Context) error { return echo.NewHTTPError(503, "secret host") })
+	e.POST("/xrpc/a.b.bind", func(c echo.Context) error {
+		var v struct{ N int }
+		return c.Bind(&v)
+	})
+	e.GET("/xrpc/a.b.written", func(c echo.Context) error {
+		c.String(200, "fine")
+		return errors.New("late")
+	})
+	for _, tc := range []struct {
+		method, path string
+		status       int
+		want         string
+	}{
+		{"GET", "/xrpc/a.b.internal", 500, `{"error":"InternalServerError","message":"Internal Server Error"}`},
+		{"GET", "/xrpc/a.b.typed", 403, `{"error":"ScopeMissingError","message":"no"}`},
+		{"GET", "/xrpc/a.b.echo", 403, `{"error":"Forbidden","message":"go away"}`},
+		{"GET", "/xrpc/a.b.body", 401, `{"error":"AccountTakedown","message":"Account has been taken down"}`},
+		{"GET", "/xrpc/a.b.echo5xx", 500, `{"error":"InternalServerError","message":"Internal Server Error"}`},
+		{"POST", "/xrpc/a.b.bind", 400, `{"error":"InvalidRequest","message":"Bad Request"}`},
+		{"GET", "/xrpc/a.b.written", 200, "fine"},
+		{"PUT", "/xrpc/a.b.typed", 400, `{"error":"InvalidRequest","message":"XRPC requests only supports GET and POST"}`},
+		{"GET", "/xrpc/", 400, `{"error":"InvalidRequest","message":"invalid xrpc path"}`},
+		{"GET", "/nowhere", 404, `{"error":"NotFound","message":"Not Found"}`},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{"N":"x"}`))
+		r.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, r)
+		if rec.Code != tc.status || rec.Body.String() != tc.want {
+			t.Errorf("%s %s: got %d %s, want %d %s", tc.method, tc.path, rec.Code, rec.Body, tc.status, tc.want)
+		}
+	}
+}
+
+// TestClientGone checks that a failure nobody is left to hear of is a 499.
+func TestClientGone(t *testing.T) {
+	e, rec := newContext("GET", "/xrpc/a.b.c", "")
+	ctx, cancel := context.WithCancel(e.Request().Context())
+	cancel()
+	e.SetRequest(e.Request().WithContext(ctx))
+	InternalError(e, context.Canceled)
+	if rec.Code != StatusClientClosedRequest {
+		t.Fatalf("status %d", rec.Code)
+	}
+}
+
+// TestHandleOrder checks that parameters are judged before authentication, a
+// surplus body after it, and that the wrong verb gets to neither.
+func TestHandleOrder(t *testing.T) {
+	e := echo.New()
+	deny := func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			if c.Request().Header.Get("Authorization") == "" {
+				return AuthMissing(c)
+			}
+			return next(c)
+		}
+	}
+	ok := func(c echo.Context) error { return c.String(200, "ok") }
+	Handle(e, "com.atproto.repo.listMissingBlobs", ok, deny)
+	Handle(e, "com.atproto.server.activateAccount", ok, deny)
+	e.Any("/xrpc/*", func(c echo.Context) error { return c.String(200, "proxied") })
+	for _, tc := range []struct {
+		method, path, body string
+		auth               bool
+		status             int
+		want               string
+	}{
+		{"GET", "com.atproto.repo.listMissingBlobs?limit=0", "", false, 400, "integer too small (minimum 1, got 0)"},
+		{"GET", "com.atproto.repo.listMissingBlobs", "{}", false, 401, "AuthMissing"},
+		{"GET", "com.atproto.repo.listMissingBlobs", "{}", true, 400, "A request body was provided when none was expected"},
+		{"GET", "com.atproto.repo.listMissingBlobs", "", true, 200, "ok"},
+		{"HEAD", "com.atproto.repo.listMissingBlobs", "", true, 200, ""},
+		{"POST", "com.atproto.repo.listMissingBlobs", "", true, 400, "Incorrect HTTP method (POST) expected GET"},
+		{"GET", "com.atproto.server.activateAccount", "", true, 400, "Incorrect HTTP method (GET) expected POST"},
+		{"HEAD", "com.atproto.server.activateAccount", "", true, 400, ""},
+		{"POST", "com.atproto.server.activateAccount", "{}", true, 400, "A request body was provided when none was expected"},
+		{"POST", "com.atproto.server.activateAccount", "", true, 200, "ok"},
+	} {
+		r := httptest.NewRequest(tc.method, "/xrpc/"+tc.path, strings.NewReader(tc.body))
+		if tc.auth {
+			r.Header.Set("Authorization", "x")
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, r)
+		if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Errorf("%s %s: got %d %s, want %d %s", tc.method, tc.path, rec.Code, rec.Body, tc.status, tc.want)
+		}
+	}
+}
+
+func TestParamsAccessors(t *testing.T) {
+	e, _ := newContext("GET", "/xrpc/com.atproto.sync.getBlocks?did=did:plc:abc&cids=bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a&cids=bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a", "")
+	p, err := GetParams(e, "com.atproto.sync.getBlocks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.String("did") != "did:plc:abc" || len(p.Strings("cids")) != 2 {
+		t.Fatalf("got %q %q", p.String("did"), p.Strings("cids"))
+	}
+	for name, get := range map[string]func(){
+		"undeclared": func() { p.String("didd") },
+		"wrong type": func() { p.Int("did") },
+		"not a list": func() { p.Strings("did") },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s: no panic", name)
+				}
+			}()
+			get()
+		}()
+	}
+
+	e, _ = newContext("GET", "/xrpc/com.atproto.repo.listRecords?repo=a.test&collection=a.b.c&reverse=true", "")
+	if p, err = GetParams(e, "com.atproto.repo.listRecords"); err != nil {
+		t.Fatal(err)
+	}
+	if p.Int("limit") != 50 || !p.Bool("reverse") || p.String("cursor") != "" {
+		t.Fatalf("limit %d, reverse %v, cursor %q", p.Int("limit"), p.Bool("reverse"), p.String("cursor"))
+	}
+}
+
+func TestBind(t *testing.T) {
+	type write struct {
+		Type  string          `json:"$type"`
+		Rkey  *string         `json:"rkey"`
+		Value json.RawMessage `json:"value"`
+	}
+	type input struct {
+		Repo     string  `json:"repo"`
+		Validate *bool   `json:"validate"`
+		Writes   []write `json:"writes"`
+		Swap     *string `json:"swapCommit"`
+		Ignored  string  `json:"-"`
+	}
+	e, _ := newContext("POST", "/", ` {"repo":"a.test","REPO":"b.test","validate":false,"writes":[
+		{"$type":"com.atproto.repo.applyWrites#create","collection":"a.b.c","rkey":"k\u00e9y","value":{"a": 1 }}]} `)
+	var in input
+	if err := Bind(e, "com.atproto.repo.applyWrites", &in); err == nil {
+		t.Fatal("accepted a bad record key")
+	} else if want := `Invalid record key (got "kéy") at $.writes[0].rkey`; !strings.Contains(err.Error(), want) {
+		t.Fatalf("got %v, want %s", err, want)
+	}
+	e, _ = newContext("POST", "/", ` {"repo":"a.test","REPO":"b.test","validate":false,"writes":[
+		{"$type":"com.atproto.repo.applyWrites#create","collection":"a.b.c","rkey":"k\u0065y","value":{"a": 1 }}]} `)
+	if err := Bind(e, "com.atproto.repo.applyWrites", &in); err != nil {
+		t.Fatal(err)
+	}
+	no, key := false, "key"
+	want := input{Repo: "a.test", Validate: &no, Writes: []write{{"com.atproto.repo.applyWrites#create", &key, json.RawMessage(`{"a": 1 }`)}}}
+	if !reflect.DeepEqual(in, want) {
+		t.Fatalf("got %+v, want %+v", in, want)
+	}
+}
+
+func TestBindLimit(t *testing.T) {
+	body := `{"identifier":"` + strings.Repeat("a", 200) + `","password":"p"}`
+	var in struct{}
+	e, _ := newContext("POST", "/", body)
+	err := Bind(e, "com.atproto.server.createSession", &in, Limit(int64(len(body)-1)))
+	if want := "PayloadTooLargeError: request entity too large"; err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %s", err, want)
+	}
+	e, _ = newContext("POST", "/", body)
+	if err := Bind(e, "com.atproto.server.createSession", &in, Limit(int64(len(body)))); err != nil {
+		t.Fatal(err)
+	}
+}

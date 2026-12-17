@@ -33,6 +33,7 @@ import (
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
 	"github.com/haileyok/cocoon/metrics"
@@ -695,7 +696,8 @@ func New(args *Args) (*Server, error) {
 
 func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
-	// with addRoutes get the same limits as production.
+	// with addRoutes get the same limits and errors as production.
+	s.echo.HTTPErrorHandler = xrpc.ErrorHandler
 	s.echo.Use(requestBodyLimit)
 
 	// static
@@ -716,7 +718,7 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/robots.txt", s.handleRobots)
 
 	// public
-	s.echo.GET("/xrpc/com.atproto.identity.resolveHandle", s.handleResolveHandle)
+	xrpc.Handle(s.echo, "com.atproto.identity.resolveHandle", s.handleResolveHandle)
 	s.echo.POST("/xrpc/com.atproto.server.createAccount", s.handleCreateAccount)
 	s.echo.POST("/xrpc/com.atproto.server.createSession", s.handleCreateSession)
 	s.echo.GET("/xrpc/com.atproto.server.describeServer", s.handleDescribeServer)
@@ -729,7 +731,7 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/xrpc/com.atproto.repo.getRecord", s.handleRepoGetRecord, s.handleRepoReadMiddleware)
 	s.echo.GET("/xrpc/com.atproto.sync.getRecord", s.handleSyncGetRecord, s.handleRepoReadMiddleware)
 	s.echo.GET("/xrpc/com.atproto.sync.getBlocks", s.handleGetBlocks, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
+	xrpc.Handle(s.echo, "com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
 	s.echo.GET("/xrpc/com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
 	s.echo.GET("/xrpc/com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
 	s.echo.GET("/xrpc/com.atproto.sync.subscribeRepos", s.handleSyncSubscribeRepos)
@@ -805,8 +807,8 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/xrpc/app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
 	s.echo.GET("/xrpc/app.bsky.ageassurance.getState", s.handleAgeAssurance, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
 	// admin routes
-	s.echo.POST("/xrpc/com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.createInviteCodes", s.handleCreateInviteCodes, s.handleAdminMiddleware)
+	xrpc.Handle(s.echo, "com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)
+	xrpc.Handle(s.echo, "com.atproto.server.createInviteCodes", s.handleCreateInviteCodes, s.handleAdminMiddleware)
 	s.echo.GET("/xrpc/com.atproto.admin.getSubjectStatus", s.handleAdminGetSubjectStatus, s.handleModeratorMiddleware)
 	s.echo.POST("/xrpc/com.atproto.admin.updateSubjectStatus", s.handleAdminUpdateSubjectStatus, s.handleModeratorMiddleware)
 
