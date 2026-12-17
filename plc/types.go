@@ -10,8 +10,8 @@ import (
 
 type DidCredentials struct {
 	VerificationMethods map[string]string                    `json:"verificationMethods"`
-	RotationKeys        []string                             `json:"rotationKeys"`
-	AlsoKnownAs         []string                             `json:"alsoKnownAs"`
+	RotationKeys        []string                             `json:"rotationKeys,omitempty"`
+	AlsoKnownAs         []string                             `json:"alsoKnownAs,omitempty"`
 	Services            map[string]identity.OperationService `json:"services"`
 }
 

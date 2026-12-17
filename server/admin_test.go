@@ -368,3 +368,49 @@ func TestCheckSignupQueue(t *testing.T) {
 	code, body := w.get("com.atproto.temp.checkSignupQueue", token)
 	w.expect("checkSignupQueue", "-", code, body, 200, `{"activated":true}`)
 }
+
+// TestRecommendedDidCredentials: rotation keys are PLC's alone.
+func TestRecommendedDidCredentials(t *testing.T) {
+	w, did, _ := signedUp(t, signupDBs(t, "sqlite")())
+	defer w.stopRelay()
+	for _, tc := range []struct {
+		did       string
+		rotations int
+	}{{did, 1}, {"did:web:alice.test", 0}} {
+		acct := mustRepoActor(t, w.s, did)
+		acct.Repo.Did = tc.did
+		c, rec := newRequestContext("GET", "/xrpc/com.atproto.identity.getRecommendedDidCredentials", "", nil)
+		c.Set("repo", acct)
+		if err := w.s.handleGetRecommendedDidCredentials(c); err != nil {
+			t.Fatal(err)
+		}
+		var creds map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &creds); err != nil {
+			t.Fatal(err)
+		}
+		keys, _ := creds["rotationKeys"].([]any)
+		if _, has := creds["rotationKeys"]; len(keys) != tc.rotations || has != (tc.rotations > 0) {
+			t.Errorf("%s: %s", tc.did, rec.Body)
+		}
+	}
+}
+
+// TestDeactivateAccountInput: a body that isn't one is the client's mistake.
+func TestDeactivateAccountInput(t *testing.T) {
+	w, did, token := signedUp(t, signupDBs(t, "sqlite")())
+	defer w.stopRelay()
+	for body, want := range map[string]int{
+		``: 400, `[]`: 400, `{"deleteAfter":"soon"}`: 400, `{"deleteAfter":"2027-01-01T00:00:00Z"}`: 200, `{}`: 200,
+	} {
+		rec := serve(w.s, "POST", "/xrpc/com.atproto.server.deactivateAccount", body, map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+		if rec.Code != want {
+			t.Errorf("%q: %d %s", body, rec.Code, rec.Body)
+		}
+		if got := mustRepoActor(t, w.s, did).Deactivated; got != (want == 200) {
+			t.Errorf("%q: deactivated is %v", body, got)
+		}
+		if err := w.s.setRepoDeactivated(context.Background(), did, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
