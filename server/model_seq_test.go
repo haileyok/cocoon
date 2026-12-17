@@ -666,12 +666,10 @@ func (w *world) recommit(a *mAccount) {
 	w.must(res[0].Err, "recommit")
 	a.leftovers, a.indexBehind = true, true
 	w.syncHead(a)
-	// The tool is another process: read its events as a consumer would.
-	w.s.evtpersister.Seq = w.storedSeq()
-	w.must(w.s.evtpersister.Playback(context.Background(), w.lastSeq, func(evt *firehose.Event) error {
-		w.s.evtpersister.Broadcast(evt)
-		return nil
-	}), "playback")
+	// The tool is another process.
+	w.s.evtpersister.Lk.Lock()
+	w.s.evtpersister.broadcastStored(context.Background())
+	w.s.evtpersister.Lk.Unlock()
 	if a.active() {
 		a.silent = false
 		evts := creationEvents(a.did)

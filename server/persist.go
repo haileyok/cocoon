@@ -18,12 +18,14 @@ import (
 type DbPersister struct {
 	Db *gorm.DB
 
-	Lk  sync.Mutex
-	Seq int64
-	// inDoubt is set once a COMMIT fails: its events may be stored all the
-	// same. Events after sentSeq are then broadcast from the store.
-	inDoubt bool
-	sentSeq int64
+	// Lk guards the numbers below.
+	Lk sync.Mutex
+	// Seq is the newest event known to be stored, and sentSeq the newest that
+	// was broadcast. More can be stored than this process knows of: another
+	// process (cocoon create-agent) stores events too, and a COMMIT can take
+	// effect and report an error. The next insert finds out, because events
+	// are numbered without gaps: its number is taken.
+	Seq, sentSeq int64
 
 	Broadcast func(*firehose.Event)
 	// AfterPersist, when set, runs once after each stored batch of events
@@ -64,6 +66,7 @@ func NewDbPersister(db *gorm.DB, retention time.Duration) (*DbPersister, error) 
 	} else {
 		p.Seq = lastEvent.Seq
 	}
+	p.sentSeq = p.Seq
 
 	go p.cleanupRoutine()
 
@@ -107,17 +110,21 @@ func (p *DbPersister) persistEvents(ctx context.Context, write func(*db.DB) ([]*
 		committing = true
 		return nil
 	}); err != nil {
+		// A number that is skipped would let an event of another process
+		// that is not committed yet go unnoticed.
+		p.Seq = before
 		if committing && len(events) > 0 {
-			if !p.inDoubt {
-				p.inDoubt, p.sentSeq = true, before
-			}
 			p.broadcastStored(ctx)
 		}
 		return err
 	}
-	if p.inDoubt {
+	if p.sentSeq != before || p.Seq != before+int64(len(events)) {
+		// Events that were not sent come before these.
 		p.broadcastStored(ctx)
-	} else if p.Broadcast != nil {
+		return nil
+	}
+	p.sentSeq = p.Seq
+	if p.Broadcast != nil {
 		for _, e := range events {
 			p.Broadcast(e)
 		}
@@ -129,52 +136,103 @@ func (p *DbPersister) persistEvents(ctx context.Context, write func(*db.DB) ([]*
 }
 
 // broadcastStored broadcasts the stored events after sentSeq. A failure leaves
-// them to the next call. After a failed COMMIT it stays in doubt until a later
-// transaction has committed, since the database may still be applying it. The
-// caller holds the sequence lock.
+// the rest to the next call. The caller holds the sequence lock.
 func (p *DbPersister) broadcastStored(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if err := p.Playback(ctx, p.sentSeq, func(e *firehose.Event) error {
+	before := p.sentSeq
+	if err := p.Playback(ctx, before, func(e *firehose.Event) error {
 		if p.Broadcast != nil {
 			p.Broadcast(e)
 		}
 		p.sentSeq = e.Sequence()
 		return nil
 	}); err != nil {
-		slog.Default().Error("reading events back after a failed COMMIT", "err", err)
-		return
+		slog.Default().Error("reading back the events to broadcast", "after", p.sentSeq, "err", err)
 	}
-	// The newest event assigned was seen: nothing is outstanding.
-	p.inDoubt = p.sentSeq < p.Seq
+	p.Seq = max(p.Seq, p.sentSeq)
+	if p.sentSeq > before && p.AfterPersist != nil {
+		p.AfterPersist()
+	}
 }
 
-func (p *DbPersister) insertEvent(ctx context.Context, tx *db.DB, e *firehose.Event) error {
-	p.Seq++
-	seq := p.Seq
+// otherEventsInterval is how often a server looks for events that another
+// process has stored: as often as the reference PDS's sequencer, when idle.
+const otherEventsInterval = time.Second
 
-	if !e.SetSeq(seq) {
-		return fmt.Errorf("unknown event type")
+// broadcastOtherEvents broadcasts the events of other processes as they come.
+// Without it they would wait for this server's next event.
+func (p *DbPersister) broadcastOtherEvents(ctx context.Context) {
+	ticker := time.NewTicker(otherEventsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if err := p.catchUp(ctx); err != nil && ctx.Err() == nil {
+			slog.Default().Error("looking for the events of other processes", "err", err)
+		}
 	}
+}
 
-	evtType, did, data, err := e.MarshalStored()
-	if err != nil {
-		return fmt.Errorf("failed to serialize event: %w", err)
+// catchUp broadcasts the stored events that were not sent, if there are any. It
+// reads the newest number first. Once it has the lock, this process has sent
+// its own events up to that number, so it goes on only for those of others.
+func (p *DbPersister) catchUp(ctx context.Context) error {
+	var newest int64
+	if err := p.Db.WithContext(ctx).Raw("SELECT COALESCE(MAX(seq), 0) FROM event_records").Scan(&newest).Error; err != nil {
+		return err
 	}
-
-	rec := &models.EventRecord{
-		Seq:       seq,
-		CreatedAt: time.Now(),
-		Did:       did,
-		Type:      evtType,
-		Data:      data,
+	p.Lk.Lock()
+	defer p.Lk.Unlock()
+	if newest > p.sentSeq {
+		p.broadcastStored(ctx)
 	}
-
-	if err := tx.Create(ctx, rec, nil).Error; err != nil {
-		return fmt.Errorf("failed to persist event: %w", err)
-	}
-
 	return nil
+}
+
+// insertEventSQL stores an event unless its number, or a later one, is taken.
+// A later one alone can be: old events are deleted, but never the newest.
+// On Postgres a number can be taken by a transaction that hasn't ended yet.
+// ON CONFLICT waits for it.
+//
+// Both databases read MAX(seq) with one step in the primary key. Postgres
+// reads the whole table for NOT EXISTS (... seq >= ?): it guesses that a third
+// of the events match.
+const insertEventSQL = "INSERT INTO event_records (seq, created_at, did, type, data) " +
+	"SELECT ?, ?, ?, ?, ? WHERE COALESCE((SELECT MAX(seq) FROM event_records), 0) < ? " +
+	"ON CONFLICT (seq) DO NOTHING"
+
+// insertEvent gives e the next number and stores it.
+func (p *DbPersister) insertEvent(ctx context.Context, tx *db.DB, e *firehose.Event) error {
+	for {
+		p.Seq++
+		if !e.SetSeq(p.Seq) {
+			return fmt.Errorf("unknown event type")
+		}
+		evtType, did, data, err := e.MarshalStored()
+		if err != nil {
+			return fmt.Errorf("failed to serialize event: %w", err)
+		}
+		res := tx.Exec(ctx, insertEventSQL, nil, p.Seq, time.Now(), did, evtType, data, p.Seq)
+		if res.Error != nil {
+			return fmt.Errorf("failed to persist event: %w", res.Error)
+		}
+		if res.RowsAffected > 0 {
+			return nil
+		}
+		// Continue after what another process has stored.
+		var newest int64
+		if err := tx.Raw(ctx, "SELECT MAX(seq) FROM event_records", nil).Scan(&newest).Error; err != nil {
+			return fmt.Errorf("looking up the newest event: %w", err)
+		}
+		if newest < p.Seq {
+			return fmt.Errorf("event %d can't be stored, and the newest is %d", p.Seq, newest)
+		}
+		p.Seq = newest
+	}
 }
 
 func (p *DbPersister) Playback(ctx context.Context, since int64, cb func(*firehose.Event) error) error {

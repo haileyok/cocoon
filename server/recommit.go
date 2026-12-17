@@ -60,8 +60,8 @@ func isValidRev(rev string) bool {
 // stream; #sync is the spec's frame for out-of-band state changes.
 // Inactive and taken-down repos are repaired locally without emitting events.
 //
-// IMPORTANT: events carry an in-memory sequence number, so this must run with
-// the PDS stopped to avoid colliding with the live server's sequence.
+// IMPORTANT: the PDS must be stopped. The locks that let only one write at a
+// time change a repo are in its memory, and this takes none of them.
 func RunRecommitMigration(ctx context.Context, gdb *gorm.DB, opts RecommitOptions) ([]RecommitResult, error) {
 	logger := opts.Logger
 	if logger == nil {
