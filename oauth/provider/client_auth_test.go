@@ -44,3 +44,32 @@ func TestClientAssertionReplayKeyIsUnambiguous(t *testing.T) {
 		t.Fatal("distinct (client_id, jti) pairs share a replay key")
 	}
 }
+
+// The texts are what the reference answers a token request with (compareClientAuth).
+func TestValidateBinding(t *testing.T) {
+	bound := ClientAuth{Method: "private_key_jwt", Alg: "ES256", Kid: "k1", Jkt: "thumb"}
+	const otherKey = "The session was initiated with a different key than the client assertion currently used"
+	for _, tt := range []struct {
+		name             string
+		initial, current ClientAuth
+		want             string
+	}{
+		{"same key, another assertion", bound, ClientAuth{Method: "private_key_jwt", Alg: "ES256", Kid: "k1", Jkt: "thumb", Jti: "2"}, ""},
+		{"public client", ClientAuth{Method: "none"}, ClientAuth{Method: "none"}, ""},
+		{"public client that became confidential", ClientAuth{Method: "none"}, bound, ""},
+		{"not recorded", ClientAuth{}, bound, ""},
+		{"confidential client that became public", bound, ClientAuth{Method: "none"}, "Client authentication method mismatch (expected private_key_jwt)"},
+		{"other kid", bound, ClientAuth{Method: "private_key_jwt", Alg: "ES256", Kid: "k2", Jkt: "thumb"}, otherKey},
+		{"other alg", bound, ClientAuth{Method: "private_key_jwt", Alg: "ES384", Kid: "k1", Jkt: "thumb"}, otherKey},
+		{"other key", bound, ClientAuth{Method: "private_key_jwt", Alg: "ES256", Kid: "k1", Jkt: "other"}, otherKey},
+		{"unknown method", ClientAuth{Method: "magic"}, bound, `Invalid method "magic"`},
+	} {
+		got := ""
+		if err := tt.initial.ValidateBinding(tt.current); err != nil {
+			got = err.Error()
+		}
+		if got != tt.want {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}

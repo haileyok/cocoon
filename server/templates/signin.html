@@ -12,7 +12,7 @@
           {{ if .AppName }}
           <span class="avatar avatar-lg avatar-app avatar-center" aria-hidden="true">{{ initial .AppName }}</span>
           <h1>Sign in to continue</h1>
-          <p>to <b>{{ .AppName }}</b></p>
+          <p>to <b>{{ .AppName }}</b>{{ if .AppHost }} ({{ .AppHost }}){{ end }}</p>
           {{ else }}
           <div class="brand-lg">{{ template "logo" }}</div>
           <h1>Sign in</h1>

@@ -41,7 +41,6 @@ import (
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/client"
-	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/oauth/scopes"
@@ -524,14 +523,7 @@ func New(args *Args) (*Server, error) {
 
 	e.Validator = &CustomValidator{validator: vdtor}
 
-	httpd := &http.Server{
-		Addr: args.Addr,
-		// Bodies and responses have limits of their own, which allow for
-		// their size.
-		Handler:           defaultTransferLimits.handler(e),
-		ReadHeaderTimeout: time.Minute,
-		IdleTimeout:       5 * time.Minute,
-	}
+	httpd := newHTTPServer(args.Addr, e)
 
 	dbType := args.DbType
 	if dbType == "" {
@@ -605,14 +597,6 @@ func New(args *Args) (*Server, error) {
 	// OAuth client IDs are URLs chosen by the client, so no host is trusted.
 	oauthCli := outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceOAuthClientMetadata)
 
-	var nonceSecret []byte
-	maybeSecret, err := os.ReadFile("nonce.secret")
-	if err != nil && !os.IsNotExist(err) {
-		logger.Error("error attempting to read nonce secret", "error", err)
-	} else {
-		nonceSecret = maybeSecret
-	}
-
 	evtPersister, err := NewDbPersister(gdb, 72*time.Hour)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create event persister: %w", err)
@@ -669,15 +653,9 @@ func New(args *Args) (*Server, error) {
 				Logger: args.Logger.With("component", "oauth-client-manager"),
 			},
 			DpopManagerArgs: dpop.ManagerArgs{
-				NonceSecret:           nonceSecret,
-				NonceRotationInterval: constants.NonceMaxRotationInterval / 3,
-				OnNonceSecretCreated: func(newNonce []byte) {
-					if err := os.WriteFile("nonce.secret", newNonce, 0644); err != nil {
-						logger.Error("error writing new nonce secret", "error", err)
-					}
-				},
-				Logger:   args.Logger.With("component", "dpop-manager"),
-				Hostname: args.Hostname,
+				NonceSecret: loadNonceSecret(nonceSecretPath, logger),
+				Logger:      args.Logger.With("component", "dpop-manager"),
+				Hostname:    args.Hostname,
 			},
 		}),
 		spacesMigration: newSpacesMigrationPublisher(args.SpacesMigration),
@@ -793,18 +771,18 @@ func (s *Server) addRoutes() {
 	s.echo.POST("/account/revoke", s.handleAccountRevoke)
 	s.echo.POST("/account/switch", s.handleAccountSwitchPost)
 	s.echo.GET("/account/signin", s.handleAccountSigninGet)
-	s.echo.POST("/account/signin", s.handleAccountSigninPost)
+	s.echo.POST("/account/signin", s.handleAccountSigninPost, s.requireSameOrigin)
 	s.echo.GET("/account/signin/verify", s.handleAccountSigninVerifyGet)
-	s.echo.POST("/account/signin/verify", s.handleAccountSigninVerifyPost)
+	s.echo.POST("/account/signin/verify", s.handleAccountSigninVerifyPost, s.requireSameOrigin)
 	s.echo.POST("/account/signout", s.handleAccountSignout)
 	s.echo.GET("/account/2fa", s.handleAccountTwoFactor)
 	s.echo.GET("/account/2fa/totp", s.handleAccountTwoFactorTOTPGet)
-	s.echo.POST("/account/2fa/totp", s.handleAccountTwoFactorTOTPPost)
+	s.echo.POST("/account/2fa/totp", s.handleAccountTwoFactorTOTPPost, s.requireSameOrigin)
 	s.echo.GET("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyGet)
-	s.echo.POST("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyPost)
-	s.echo.POST("/account/2fa/email-code", s.handleAccountTwoFactorEmailCode)
-	s.echo.POST("/account/2fa/remove", s.handleAccountTwoFactorRemove)
-	s.echo.POST("/account/2fa/backup-codes", s.handleAccountTwoFactorBackupCodes)
+	s.echo.POST("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyPost, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/email-code", s.handleAccountTwoFactorEmailCode, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/remove", s.handleAccountTwoFactorRemove, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/backup-codes", s.handleAccountTwoFactorBackupCodes, s.requireSameOrigin)
 
 	// oauth account
 	s.echo.GET("/oauth/jwks", s.handleOauthJwks)
@@ -968,6 +946,22 @@ func parseListenAddr(addr string) (network, address string, err error) {
 	}
 
 	return "tcp", addr, nil
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr: addr,
+		// Bodies and responses have limits of their own, which allow for
+		// their size.
+		Handler:           defaultTransferLimits.handler(handler),
+		ReadHeaderTimeout: time.Minute,
+		IdleTimeout:       5 * time.Minute,
+		// Node's limits, so the reference's: 16 KiB of URL and headers, and 1000
+		// headers. Node doesn't count what separates them. Go does, and allows 4096
+		// bytes more than this, which is room for the separators of 1000 headers.
+		MaxHeaderBytes:      16 << 10,
+		MaxHeaderValueCount: 1000,
+	}
 }
 
 // serveListener binds addr for the HTTP server. TCP listeners explicitly

@@ -75,7 +75,7 @@ func TestEveryRouteLimitsItsBody(t *testing.T) {
 	}
 	// The proxy streams a body to the AppView. The others have caps of their own.
 	slices.Sort(unlimited)
-	want := []string{"*", "com.atproto.repo.importRepo", "com.atproto.repo.uploadBlob", "com.atproto.space.importRepo", "com.atproto.space.importSpaceMeta"}
+	want := []string{"*", "/oauth/par", "/oauth/revoke", "/oauth/token", "com.atproto.repo.importRepo", "com.atproto.repo.uploadBlob", "com.atproto.space.importRepo", "com.atproto.space.importSpaceMeta"}
 	if !slices.Equal(unlimited, want) {
 		t.Errorf("routes without a limit here: %v, want %v", unlimited, want)
 	}
@@ -113,8 +113,7 @@ func TestOauthEndpointRefusals(t *testing.T) {
 		size, status int
 		want         string
 	}{
-		{"POST", "/oauth/par", defaultBodyLimit + 1, 413, `{"error":"invalid_request","error_description":"request entity too large"}`},
-		{"POST", "/oauth/token", defaultBodyLimit + 1, 413, `{"error":"invalid_request","error_description":"request entity too large"}`},
+		// A large body is refused by readOauthParams: see oauth_par_request_test.go.
 		{"GET", "/oauth/token", 0, 405, `{"error":"invalid_request","error_description":"Method Not Allowed"}`},
 	} {
 		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(strings.Repeat("a", tc.size)))

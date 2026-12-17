@@ -1,14 +1,13 @@
 package server
 
 import (
-	"errors"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo/v4"
 )
@@ -21,49 +20,26 @@ type OauthParResponse struct {
 func (s *Server) handleOauthPar(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleOauthPar")
+	s.setOauthResponseHeaders(e)
 
-	var parRequest provider.ParRequest
-	if err := e.Bind(&parRequest); err != nil {
-		logger.Error("error binding for par request", "error", err)
-		return helpers.ServerError(e, nil)
+	params, err := readOauthParams(e.Request())
+	if err != nil {
+		return oauthError(e, logger, "unreadable par request", err)
 	}
-
-	if err := e.Validate(parRequest); err != nil {
-		logger.Error("missing parameters for par request", "error", err)
-		return helpers.InputError(e, nil)
+	credentials, err := readClientCredentials(params)
+	if err != nil {
+		return oauthError(e, logger, "par request without client credentials", oautherr.New(oautherr.InvalidClient, err.Error(), nil))
 	}
-
-	// atproto OAuth requires S256. With plain, the challenge is the verifier.
-	if parRequest.CodeChallengeMethod != "S256" {
-		return e.JSON(400, map[string]string{
-			"error":             "invalid_request",
-			"error_description": "code_challenge_method must be S256",
-		})
+	requested, err := readAuthorizationParams(params, credentials)
+	if err != nil {
+		return oauthError(e, logger, "invalid par request", err)
 	}
-
-	if code, desc := checkAtprotoAuthorizationRequest(parRequest); code != "" {
-		return e.JSON(400, map[string]string{
-			"error":             code,
-			"error_description": desc,
-		})
-	}
+	parRequest := requested.ParRequest
 
 	// TODO: this seems wrong. should be a way to get the entire request url i believe, but this will work for now
 	dpopProof, err := s.oauthProvider.DpopManager.CheckProof(e.Request().Method, "https://"+s.config.Hostname+e.Request().URL.String(), e.Request().Header, nil)
 	if err != nil {
-		if errors.Is(err, dpop.ErrUseDpopNonce) {
-			nonce := s.oauthProvider.NextNonce()
-			if nonce != "" {
-				e.Response().Header().Set("DPoP-Nonce", nonce)
-				e.Response().Header().Add("access-control-expose-headers", "DPoP-Nonce")
-			}
-			logger.Error("nonce error: use_dpop_nonce", "headers", e.Request().Header)
-			return e.JSON(400, map[string]string{
-				"error": "use_dpop_nonce",
-			})
-		}
-		logger.Error("error getting dpop proof", "error", err)
-		return helpers.InputError(e, nil)
+		return oauthError(e, logger, "invalid dpop proof", err)
 	}
 
 	client, clientAuth, err := s.oauthProvider.AuthenticateClient(e.Request().Context(), parRequest.AuthenticateClientRequestBase, dpopProof, &provider.AuthenticateClientOptions{
@@ -73,64 +49,37 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 	})
 	if err != nil {
 		logger.Error("error authenticating client", "client_id", parRequest.ClientID, "error", err)
-		return helpers.InputError(e, to.StringPtr(err.Error()))
+		return oautherr.Respond(e, err)
 	}
 
-	if !client.IsRedirectURIAllowed(parRequest.RedirectURI) {
-		logger.Error("redirect_uri is not registered for client", "client_id", parRequest.ClientID, "redirect_uri", parRequest.RedirectURI)
-		return helpers.InputError(e, to.StringPtr("invalid_request"))
-	}
-
-	if err := checkDeclaredScopes(parRequest.Scope, client.Metadata.Scope); err != nil {
-		logger.Error("requested scope not declared by client", "client_id", parRequest.ClientID, "scope", parRequest.Scope, "error", err)
-		return e.JSON(400, map[string]string{
-			"error":             "invalid_scope",
-			"error_description": err.Error(),
-		})
-	}
-
-	if err := s.validateRequestedScopes(ctx, parRequest.Scope); err != nil {
-		logger.Error("invalid requested scope", "client_id", parRequest.ClientID, "scope", parRequest.Scope, "error", err)
-		return e.JSON(400, map[string]string{
-			"error":             "invalid_scope",
-			"error_description": err.Error(),
-		})
-	}
-
-	if parRequest.DpopJkt == nil {
+	if requested.DpopJkt == nil {
 		if client.Metadata.DpopBoundAccessTokens {
-			if dpopProof != nil {
-				parRequest.DpopJkt = to.StringPtr(dpopProof.JKT)
-			} else {
+			if dpopProof == nil {
 				// RFC 9449§10.1 when PAR and DPoP are used together, the
 				// client must provide either a dpop_jkt parameter or a DPoP proof
 				// header.
 				// n.b. The reference PDS implementation is lenient to this
 				// behaviour currently but it's stated as deprecated.
 				// https://atproto.com/blog/oauth-improvements#deprecation-notice
-				nonce := s.oauthProvider.NextNonce()
-				if nonce != "" {
-					e.Response().Header().Set("DPoP-Nonce", nonce)
-					e.Response().Header().Add("access-control-expose-headers", "DPoP-Nonce")
-				}
-				logger.Error("no dpop_jkt and no dpop proof: use_dpop_nonce")
-				return e.JSON(400, map[string]string{
-					"error": "use_dpop_nonce",
-				})
+				return oauthError(e, logger, "no dpop_jkt and no dpop proof", dpop.ErrNonceRequired)
 			}
+			requested.DpopJkt = to.StringPtr(dpopProof.JKT)
 		}
 	} else {
 		if !client.Metadata.DpopBoundAccessTokens {
-			msg := "dpop bound access tokens are not enabled for this client"
-			logger.Error(msg)
-			return helpers.InputError(e, &msg)
+			return oauthError(e, logger, "dpop_jkt from an unbound client", invalidRequest("DPoP bound access tokens are not enabled for this client"))
 		}
+		if dpopProof != nil && dpopProof.JKT != *requested.DpopJkt {
+			return oauthError(e, logger, "dpop_jkt names another key than the proof's", dpop.ErrInvalidKeyBinding)
+		}
+	}
 
-		if dpopProof != nil && dpopProof.JKT != *parRequest.DpopJkt {
-			msg := "supplied dpop jkt does not match header dpop jkt"
-			logger.Error(msg)
-			return helpers.InputError(e, &msg)
-		}
+	authParams, err := checkAuthorizationRequest(client, clientAuth.Method != "none", requested)
+	if err != nil {
+		return oauthError(e, logger, "par request refused", err)
+	}
+	if err := s.validateRequestedScopes(ctx, authParams.Scope); err != nil {
+		return oauthError(e, logger, "requested scope can't be resolved", err)
 	}
 
 	// Record the proof and assertion only now that the client is
@@ -147,13 +96,12 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		RequestId:  id,
 		ClientId:   client.Metadata.ClientID,
 		ClientAuth: *clientAuth,
-		Parameters: parRequest,
+		Parameters: *authParams,
 		ExpiresAt:  eat,
 	}
 
 	if err := s.db.Create(ctx, authRequest, nil).Error; err != nil {
-		logger.Error("error creating auth request in db", "error", err)
-		return helpers.ServerError(e, nil)
+		return oauthError(e, logger, "error creating auth request in db", err)
 	}
 
 	uri := oauth.EncodeRequestUri(id)

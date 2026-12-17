@@ -253,7 +253,7 @@ func TestOauthTokenRefreshRotation(t *testing.T) {
 			if successes != 1 || countOauthTokens(t, s) != wantSessions {
 				t.Fatalf("got %d successful responses and %d sessions, want 1 and %d", successes, countOauthTokens(t, s), wantSessions)
 			}
-			wantScope := auth.Parameters.Scope + " repo:com.example.record?action=create"
+			const wantScope = "repo:com.example.record?action=create atproto"
 			if response.TokenType != "DPoP" || response.Sub != account.Did || response.Scope != wantScope || response.RefreshToken == token.RefreshToken {
 				t.Fatalf("incorrect rotated credentials: %+v", response)
 			}
@@ -519,11 +519,11 @@ func TestOauthRefreshRejectionRevokesSession(t *testing.T) {
 				// the session is kept (see TestRefreshResolutionFailureIsRetryable).
 				wantStatus, wantCount, wantError = 500, 2, "server_error"
 			case "invalid proof":
-				wantCount, wantError = 2, "invalid_request"
+				wantStatus, wantCount, wantError = 401, 2, "invalid_dpop_proof"
 			case "missing proof":
 				// Refused before the refresh token is looked up, as in the
 				// reference, so the session is kept.
-				wantCount, wantError = 2, "invalid_dpop_proof"
+				wantStatus, wantCount, wantError = 401, 2, "invalid_dpop_proof"
 			case "invalid client":
 				wantCount, wantError = 2, ""
 			case "unknown token":
@@ -574,8 +574,8 @@ func TestOauthRefreshWithoutProofKeepsSession(t *testing.T) {
 	r.Header.Del("DPoP")
 	w := httptest.NewRecorder()
 	s.echo.ServeHTTP(w, r)
-	if w.Code != 400 || decodeOauthError(t, w) != "invalid_dpop_proof" {
-		t.Fatalf("refresh without a proof: %d %s, want 400 invalid_dpop_proof", w.Code, w.Body.String())
+	if w.Code != 401 || decodeOauthError(t, w) != "invalid_dpop_proof" {
+		t.Fatalf("refresh without a proof: %d %s, want 401 invalid_dpop_proof", w.Code, w.Body.String())
 	}
 	if err := s.db.First(t.Context(), &provider.OauthToken{}, "refresh_token = ?", token.RefreshToken).Error; err != nil {
 		t.Fatalf("a refresh without a proof revoked the session: %v", err)
@@ -651,8 +651,8 @@ func TestOauthRefreshWithoutProofConfidentialClient(t *testing.T) {
 	r.Header.Del("DPoP")
 	w := httptest.NewRecorder()
 	s.echo.ServeHTTP(w, r)
-	if w.Code != 400 || decodeOauthError(t, w) != "invalid_dpop_proof" {
-		t.Fatalf("confidential refresh without a proof: %d %s, want 400 invalid_dpop_proof", w.Code, w.Body.String())
+	if w.Code != 401 || decodeOauthError(t, w) != "invalid_dpop_proof" {
+		t.Fatalf("confidential refresh without a proof: %d %s, want 401 invalid_dpop_proof", w.Code, w.Body.String())
 	}
 	if err := s.db.First(t.Context(), &provider.OauthToken{}, "refresh_token = ?", token.RefreshToken).Error; err != nil {
 		t.Fatalf("a refresh without a proof revoked the session: %v", err)

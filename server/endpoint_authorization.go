@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
@@ -20,6 +21,16 @@ const (
 	credentialOAuth
 	credentialService
 )
+
+// oauthRefusals says why methods that no OAuth scope opens are refused. The
+// reference sends the user to its account pages for the email address and for
+// reactivation; the ones here can do neither, so these say what can.
+var oauthRefusals = map[string]string{
+	"com.atproto.server.requestEmailUpdate":   "Updating the email address is not available with OAuth credentials. Sign in with your password to change it.",
+	"com.atproto.server.updateEmail":          "Updating the email address is not available with OAuth credentials. Sign in with your password to change it.",
+	"com.atproto.server.requestAccountDelete": "OAuth credentials are not supported for this endpoint",
+	"com.atproto.server.activateAccount":      "Account reactivation is not available with OAuth credentials. Sign in with your password to reactivate.",
+}
 
 // authorizeEndpoint applies endpoint policy after authentication, before handler execution.
 func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error {
@@ -50,10 +61,15 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 	required := ""
 	switch nsid {
 	case "com.atproto.server.requestEmailUpdate", "com.atproto.server.updateEmail",
-		"com.atproto.server.requestAccountDelete", "com.atproto.server.activateAccount", "com.atproto.server.deactivateAccount":
+		"com.atproto.server.requestAccountDelete", "com.atproto.server.activateAccount":
+		if kind == credentialOAuth {
+			return e.JSON(403, map[string]string{"error": "Forbidden", "message": oauthRefusals[nsid]})
+		}
 		if kind != credentialLegacyAccess {
 			return e.JSON(403, map[string]string{"error": "Forbidden", "message": "This endpoint requires a legacy access session"})
 		}
+	case "com.atproto.server.deactivateAccount":
+		required = "account:status?action=manage"
 	case "com.atproto.identity.updateHandle":
 		required = "identity:handle"
 	case "com.atproto.identity.requestPlcOperationSignature", "com.atproto.identity.signPlcOperation", "com.atproto.identity.submitPlcOperation":
@@ -67,6 +83,11 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 			return next(e)
 		}
 		contentType := e.Request().Header.Get("Content-Type")
+		if contentType == "" && kind == credentialOAuth {
+			// The scope is for a type, so the type is checked first.
+			_, err := xrpc.CheckEncoding(e.Request(), "*/*")
+			return xrpc.Write(e, err)
+		}
 		if contentType == "" {
 			contentType = "application/octet-stream"
 		}

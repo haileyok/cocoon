@@ -34,7 +34,9 @@ func askWith(t *testing.T, s *Server, method, target, auth string, headers ...st
 		r.Header.Set("Authorization", auth)
 	}
 	for i := 0; i+1 < len(headers); i += 2 {
-		r.Header.Set(headers[i], headers[i+1])
+		if headers[i+1] != "" { // an empty header isn't the same as none
+			r.Header.Set(headers[i], headers[i+1])
+		}
 	}
 	w := httptest.NewRecorder()
 	s.echo.ServeHTTP(w, r)
@@ -338,8 +340,8 @@ func TestSubscriptionByHTTP(t *testing.T) {
 		{"POST", "", missing},
 		{"PUT", "", authAnswer{400, "InvalidRequest", "XRPC requests only supports GET and POST"}},
 		// The proxy refuses the header below before it looks anything up.
-		{"GET", "Bearer " + session.AccessToken, authAnswer{400, "InvalidRequest", "invalid service header"}},
-		{"POST", "Bearer " + session.AccessToken, authAnswer{400, "InvalidRequest", "invalid service header"}},
+		{"GET", "Bearer " + session.AccessToken, authAnswer{400, "InvalidRequest", "no service id specified in proxy header"}},
+		{"POST", "Bearer " + session.AccessToken, authAnswer{400, "InvalidRequest", "no service id specified in proxy header"}},
 	} {
 		for _, name := range []string{"com.atproto.sync.subscribeRepos", "com.atproto.sync.noSuchMethod"} {
 			got, _ := askWith(t, s, tc.method, "/xrpc/"+name, tc.auth, "atproto-proxy", "nonsense")

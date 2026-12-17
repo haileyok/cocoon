@@ -254,7 +254,7 @@ func TestBrowserSecurityHeadersOnProductionRoutes(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `/static/style.css`) {
 		t.Fatal("production signin template did not render")
 	}
-	w = browserDo(s, nil, "POST", "/oauth/authorize", url.Values{})
+	w = postFrom(s, nil, "http://evil.dev", "/oauth/authorize", url.Values{})
 	if w.Code != 403 || w.Header().Get("Content-Security-Policy") != browserContentSecurityPolicy {
 		t.Fatal("CSRF denial lost browser security headers")
 	}
@@ -440,5 +440,57 @@ func TestNewKeepsBrowserSessionCookieFlags(t *testing.T) {
 				t.Errorf("describeServer: status=%d CSP=%q XFO=%q", w.Code, w.Header().Get("Content-Security-Policy"), w.Header().Get("X-Frame-Options"))
 			}
 		})
+	}
+}
+
+// A browser says where a request came from in Sec-Fetch-Site, which a page can't
+// set. Requests without it, from older browsers or over plain http, are judged by
+// Origin alone.
+func TestSameOriginHonoursSecFetchSite(t *testing.T) {
+	s := newTestServer(t)
+	for site, want := range map[string]bool{"": true, "same-origin": true, "same-site": false, "cross-site": false, "none": false} {
+		headers := map[string]string{"Origin": "https://pds.test"}
+		if site != "" {
+			headers["Sec-Fetch-Site"] = site
+		}
+		e, _ := newRequestContext("POST", "https://pds.test/account/signin", "", headers)
+		if got := s.isSameOriginRequest(e); got != want {
+			t.Errorf("Sec-Fetch-Site %q: same origin = %v, want %v", site, got, want)
+		}
+	}
+}
+
+// Every form on the account pages must refuse other sites. For sign-in, the risk
+// is a page that signs the visitor in to the attacker's account, so that what
+// they do next, such as approving an app, happens there.
+func TestAccountPostsRefuseOtherSites(t *testing.T) {
+	s, _, cookie := manageServer(t)
+	seen := 0
+	for _, route := range s.echo.Routes() {
+		if route.Method != http.MethodPost || !strings.HasPrefix(route.Path, "/account") {
+			continue
+		}
+		seen++
+		for name, headers := range map[string]map[string]string{
+			"cross-site":    {"Origin": "https://evil.dev", "Sec-Fetch-Site": "cross-site"},
+			"same-site":     {"Origin": "http://evil.example.com", "Sec-Fetch-Site": "same-site"},
+			"opaque origin": {"Origin": "null"},
+			"no origin":     {},
+		} {
+			r := httptest.NewRequest("POST", route.Path, strings.NewReader("username=attacker&password=x"))
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			for k, v := range headers {
+				r.Header.Set(k, v)
+			}
+			r.AddCookie(cookie)
+			w := httptest.NewRecorder()
+			s.echo.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden || len(w.Result().Cookies()) != 0 {
+				t.Errorf("%s, %s: status %d, cookies %v; want 403 and none", route.Path, name, w.Code, w.Result().Cookies())
+			}
+		}
+	}
+	if seen < 10 {
+		t.Errorf("checked %d routes, want every /account POST", seen)
 	}
 }

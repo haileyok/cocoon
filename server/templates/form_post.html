@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    {{ template "meta" }}
+    <title>Returning to the app</title>
+  </head>
+  <body>
+    <main class="page-narrow">
+      <section class="card auth-card" style="text-align:center">
+        <form method="post" action="{{ .Action }}">
+          {{ range .Fields }}<input type="hidden" name="{{ .Name }}" value="{{ .Value }}" />
+          {{ end }}<button class="primary" type="submit">Continue</button>
+        </form>
+      </section>
+    </main>
+    <script>{{ .Script }}</script>
+  </body>
+</html>
