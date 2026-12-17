@@ -1,14 +1,11 @@
 package client
 
-import (
-	"slices"
-
-	"github.com/lestrrat-go/jwx/v2/jwk"
-)
+import "slices"
 
 type Client struct {
 	Metadata *Metadata
-	JWKS     jwk.Set
+	// Keys are what a confidential client signs its assertions with.
+	Keys []Key
 }
 
 // IsRedirectURIAllowed reports whether the client registered a redirect URI that

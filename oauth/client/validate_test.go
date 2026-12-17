@@ -3,6 +3,7 @@ package client
 import (
 	"encoding/json"
 	"maps"
+	"strings"
 	"testing"
 )
 
@@ -116,17 +117,19 @@ func TestPrivateUseSchemeBelongsToClientID(t *testing.T) {
 // Metadata the reference accepts has to work here too.
 func TestAcceptedMetadata(t *testing.T) {
 	for name, changes := range map[string]map[string]any{
-		"no response_types or grant_types":    {"response_types": nil, "grant_types": nil, "application_type": nil},
-		"tls binding off":                     {"tls_client_certificate_bound_access_tokens": false},
-		"other fields":                        {"software_id": "x", "contacts": []string{"a@app.dev"}, "require_auth_time": true, "request_object_signing_alg": "none"},
-		"extra response type":                 {"response_types": []string{"code", "none"}},
-		"refresh_token":                       {"grant_types": []string{"refresh_token", "authorization_code"}},
-		"web URIs":                            {"logo_uri": "https://cdn.other.dev/logo.png", "tos_uri": "http://localhost:3000/tos", "policy_uri": "https://app.dev/p?q=1#r"},
-		"loopback redirect of a native app":   {"application_type": "native", "redirect_uris": []string{"http://[::1]/cb", "http://127.0.0.1:8080/cb"}},
-		"https redirect of a native app":      {"application_type": "native"},
-		"redirect to another site":            {"redirect_uris": []string{"https://elsewhere.dev/cb", "https://203.0.113.7/cb"}},
-		"authorization_encrypted_..._alg":     {"authorization_encrypted_response_alg": "RSA-OAEP"},
-		"keys of a public client":             {"jwks": map[string]any{"keys": []any{}}},
+		"no response_types or grant_types":  {"response_types": nil, "grant_types": nil, "application_type": nil},
+		"tls binding off":                   {"tls_client_certificate_bound_access_tokens": false},
+		"other fields":                      {"software_id": "x", "contacts": []string{"a@app.dev"}, "require_auth_time": true, "request_object_signing_alg": "none"},
+		"extra response type":               {"response_types": []string{"code", "none"}},
+		"refresh_token":                     {"grant_types": []string{"refresh_token", "authorization_code"}},
+		"web URIs":                          {"logo_uri": "https://cdn.other.dev/logo.png", "tos_uri": "http://localhost:3000/tos", "policy_uri": "https://app.dev/p?q=1#r"},
+		"loopback redirect of a native app": {"application_type": "native", "redirect_uris": []string{"http://[::1]/cb", "http://127.0.0.1:8080/cb"}},
+		"https redirect of a native app":    {"application_type": "native"},
+		"redirect to another site":          {"redirect_uris": []string{"https://elsewhere.dev/cb", "https://203.0.113.7/cb"}},
+		"authorization_encrypted_..._alg":   {"authorization_encrypted_response_alg": "RSA-OAEP"},
+		"keys of a public client":           {"jwks": map[string]any{"keys": []any{}}},
+		"a key of an unknown type": {"token_endpoint_auth_method": "private_key_jwt", "token_endpoint_auth_signing_alg": "ES256",
+			"jwks": json.RawMessage(strings.Replace(oneKey, "[", `[{"kty":"AKP","alg":"ML-DSA-44","kid":"new","pub":"AAAA"},`, 1))},
 		"empty list of authorization details": {"authorization_details_types": []string{}},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -26,7 +26,7 @@ type Metadata struct {
 }
 
 type MetadataJwks struct {
-	Keys []any `json:"keys"`
+	Keys []Key `json:"keys"`
 }
 
 // parseMetadata checks the metadata document of the client clientID, as the
@@ -40,6 +40,10 @@ func parseMetadata(clientID string, b []byte) (*Metadata, error) {
 	fields, issues := checkObject(doc, metadataFields)
 	if err := schemaError(issues); err != nil {
 		return nil, err
+	}
+
+	if jwks, ok := fields["jwks"].(map[string]any); ok {
+		fields["jwks"] = MetadataJwks{Keys: usableKeys(jwks["keys"].([]any))}
 	}
 
 	// fields has only names in the schema, spelled as there, so nothing that

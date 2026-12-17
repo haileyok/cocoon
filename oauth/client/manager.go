@@ -2,14 +2,11 @@ package client
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
 	"net/http"
 	"time"
 
 	cache "github.com/go-pkgz/expirable-cache/v3"
-	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
 const userAgent = "Cocoon (+https://github.com/haileyok/cocoon)"
@@ -17,7 +14,7 @@ const userAgent = "Cocoon (+https://github.com/haileyok/cocoon)"
 type Manager struct {
 	cli           *http.Client
 	logger        *slog.Logger
-	jwksCache     cache.Cache[string, jwk.Set]
+	jwksCache     cache.Cache[string, []Key]
 	metadataCache cache.Cache[string, *Metadata]
 }
 
@@ -35,7 +32,7 @@ func NewManager(args ManagerArgs) *Manager {
 		args.Cli = http.DefaultClient
 	}
 
-	jwksCache := cache.NewCache[string, jwk.Set]().WithLRU().WithMaxKeys(500).WithTTL(5 * time.Minute)
+	jwksCache := cache.NewCache[string, []Key]().WithLRU().WithMaxKeys(500).WithTTL(5 * time.Minute)
 	metadataCache := cache.NewCache[string, *Metadata]().WithLRU().WithMaxKeys(500).WithTTL(5 * time.Minute)
 
 	return &Manager{
@@ -54,38 +51,15 @@ func (cm *Manager) GetClient(ctx context.Context, clientId string) (*Client, err
 		return nil, err
 	}
 
-	var jwks jwk.Set
+	var keys []Key
 	if metadata.TokenEndpointAuthMethod == "private_key_jwt" {
-		if metadata.JWKS != nil && len(metadata.JWKS.Keys) > 0 {
-			s := jwk.NewSet()
-			for _, rawKey := range metadata.JWKS.Keys {
-				b, err := json.Marshal(rawKey)
-				if err != nil {
-					return nil, unobtainable(`Unable to obtain client metadata for "`+clientId+`"`, err)
-				}
-				k, err := helpers.ParseJWKFromBytes(b)
-				if err != nil {
-					return nil, unobtainable(`Unable to obtain client metadata for "`+clientId+`"`, err)
-				}
-				s.AddKey(k)
-			}
-			jwks = s
-		} else if metadata.JWKSURI != nil {
-			maybeJwks, err := cm.getClientJwks(ctx, clientId, *metadata.JWKSURI)
-			if err != nil {
-				return nil, unobtainable(`Unable to obtain jwks from "`+*metadata.JWKSURI+`" for "`+clientId+`"`, err)
-			}
-
-			jwks = maybeJwks
-		} else {
-			return nil, invalidMetadata("private_key_jwt auth method requires jwks or jwks_uri")
+		if metadata.JWKS != nil {
+			keys = metadata.JWKS.Keys
+		} else if keys, err = cm.getClientKeys(ctx, *metadata.JWKSURI); err != nil {
+			return nil, unobtainable(`Unable to obtain jwks from "`+*metadata.JWKSURI+`" for "`+clientId+`"`, err)
 		}
 	}
-
-	return &Client{
-		Metadata: metadata,
-		JWKS:     jwks,
-	}, nil
+	return &Client{Metadata: metadata, Keys: keys}, nil
 }
 
 // GetMetadata returns a client's metadata without resolving its JWKS. Use it
@@ -136,30 +110,22 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 	return metadata, nil
 }
 
-func (cm *Manager) getClientJwks(ctx context.Context, clientId, jwksUri string) (jwk.Set, error) {
-	jwks, ok := cm.jwksCache.Get(clientId)
-	if !ok {
-		u, err := parseWebURL(jwksUri)
-		if err != nil {
-			return nil, &documentError{reason: "Invalid URL"}
-		}
-		b, err := cm.fetchDocument(ctx, u, false)
-		if err != nil {
-			return nil, err
-		}
-
-		s, err := jwk.Parse(b)
-		if err != nil {
-			return nil, &documentError{reason: "Unable to parse response as JSON", cause: err}
-		}
-
-		if s.Len() == 0 {
-			return nil, invalidMetadata("private_key_jwt auth method requires at least one key in jwks")
-		}
-
-		jwks = s
-		cm.jwksCache.Set(clientId, jwks, 5*time.Minute)
+func (cm *Manager) getClientKeys(ctx context.Context, jwksURI string) ([]Key, error) {
+	if keys, ok := cm.jwksCache.Get(jwksURI); ok {
+		return keys, nil
 	}
-
-	return jwks, nil
+	u, err := parseWebURL(jwksURI)
+	if err != nil {
+		return nil, &documentError{reason: "Invalid URL"}
+	}
+	b, err := cm.fetchDocument(ctx, u, false)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := parseJWKS(b)
+	if err != nil {
+		return nil, err
+	}
+	cm.jwksCache.Set(jwksURI, keys, 5*time.Minute)
+	return keys, nil
 }

@@ -22,6 +22,9 @@ func TestGetClientIdentifiesCocoon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := key.Set(jwk.KeyIDKey, "k1"); err != nil {
+		t.Fatal(err)
+	}
 	keys := jwk.NewSet()
 	if err := keys.AddKey(key); err != nil {
 		t.Fatal(err)
@@ -70,12 +73,8 @@ func TestGetClientIdentifiesCocoon(t *testing.T) {
 			if got.Metadata.ClientID != clientID {
 				t.Errorf("client ID = %q, want %q", got.Metadata.ClientID, clientID)
 			}
-			if got.JWKS == nil || got.JWKS.Len() != 1 {
-				t.Fatal("expected one remote signing key")
-			}
-			gotKey, _ := got.JWKS.Key(0)
-			if !jwk.Equal(gotKey, key) {
-				t.Error("remote signing key does not match")
+			if len(got.Keys) != 1 || got.Keys[0]["kid"] != "k1" {
+				t.Fatalf("keys = %v, want the remote signing key", got.Keys)
 			}
 		})
 	}

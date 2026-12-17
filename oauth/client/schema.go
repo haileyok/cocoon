@@ -281,7 +281,7 @@ var metadataFields = []field{
 }
 
 func checkJWKS(path string, v any) []issue {
-	_, issues := checkObject(v, []field{{name: "keys", rule: arrayOf(func(string, any) []issue { return nil }, 0), required: true}})
+	_, issues := checkObject(v, jwksFields)
 	for i := range issues {
 		issues[i].path = strings.TrimSuffix(path+"."+issues[i].path, ".")
 	}

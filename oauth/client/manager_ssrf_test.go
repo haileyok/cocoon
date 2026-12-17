@@ -36,7 +36,7 @@ func TestClientFetchesRefusePrivateAddresses(t *testing.T) {
 		if _, err := m.GetClient(t.Context(), url); err == nil {
 			t.Errorf("metadata fetched from %s", url)
 		}
-		if _, err := m.getClientJwks(t.Context(), testClientID, url); err == nil {
+		if _, err := m.getClientKeys(t.Context(), url); err == nil {
 			t.Errorf("jwks fetched from %s", url)
 		}
 	}

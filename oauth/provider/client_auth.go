@@ -2,8 +2,8 @@ package provider
 
 import (
 	"context"
-	"crypto"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
@@ -177,64 +176,30 @@ func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequest
 			return nil, oautherr.New(oautherr.InvalidRequest, `client authentication method "private_key_jwt" required a "client_assertion"`, nil)
 		}
 
-		token, _, err := jwt.NewParser().ParseUnverified(*req.ClientAssertion, jwt.MapClaims{})
+		header, claims, thumb, err := verifyAssertion(client.Keys, *req.ClientAssertion)
 		if err != nil {
-			return nil, assertionFailed("JWS Protected Header is invalid", err)
-		}
-
-		kid, ok := token.Header["kid"].(string)
-		if !ok || kid == "" {
-			return nil, oautherr.New(oautherr.InvalidClient, `"kid" required in client_assertion`, nil)
-		}
-
-		var rawKey any
-		key, ok := client.JWKS.LookupKeyID(kid)
-		if !ok {
-			return nil, assertionFailed("no applicable key found in the JSON Web Key Set", nil)
-		}
-		if err := key.Raw(&rawKey); err != nil {
-			return nil, oautherr.New(oautherr.InvalidClient, `Unable to verify "client_assertion" JWT`, err)
-		}
-
-		// Skip MapClaims.Valid's zero-tolerance time checks and enforce them
-		// explicitly below with a small bounded allowance for clock skew between
-		// the OAuth client and authorization server. Signature and algorithm
-		// verification still happen here.
-		token, err = (&jwt.Parser{SkipClaimsValidation: true}).Parse(*req.ClientAssertion, func(token *jwt.Token) (any, error) {
-			if token.Method.Alg() != jwt.SigningMethodES256.Alg() {
-				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-			}
-
-			return rawKey, nil
-		})
-		if err != nil || !token.Valid {
-			return nil, assertionFailed("signature verification failed", err)
-		}
-
-		claims, ok := token.Claims.(jwt.MapClaims)
-		if !ok {
-			return nil, assertionFailed("JWT Claims Set must be a top-level JSON object", nil)
+			return nil, err
 		}
 		if err := checkAssertionClaims(claims, metadata.ClientID, p.Issuer(), time.Now()); err != nil {
 			return nil, err
 		}
+		kid, ok := header["kid"].(string)
+		if !ok {
+			return nil, oautherr.New(oautherr.InvalidClient, `"kid" required in client_assertion`, nil)
+		}
 
-		jti, _ := claims["jti"].(string)
+		// The reference takes a jti of any type, and any value but a missing one.
+		jti, ok := claims["jti"].(string)
+		if !ok {
+			jti = fmt.Sprintf("%v", claims["jti"])
+		}
 
 		var exp *float64
 		if maybeExp, ok := claims["exp"].(float64); ok {
 			exp = &maybeExp
 		}
 
-		alg := token.Header["alg"].(string)
-
-		thumbBytes, err := key.Thumbprint(crypto.SHA256)
-		if err != nil {
-			return nil, oautherr.New(oautherr.InvalidClient, "Unable to compute JWK thumbprint", err)
-		}
-
-		thumb := base64.RawURLEncoding.EncodeToString(thumbBytes)
-
+		alg, _ := header["alg"].(string)
 		return &ClientAuth{
 			Method: "private_key_jwt",
 			Jti:    jti,
@@ -252,6 +217,61 @@ func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequest
 // least two characters.
 var signedJWT = regexp.MustCompile(`^[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}$`)
 
+// verifyAssertion checks an assertion's signature with whichever of the client's
+// keys its header names, and returns its parts and the key's thumbprint. What the
+// client declares in token_endpoint_auth_signing_alg plays no part, as in the
+// reference.
+func verifyAssertion(keys []client.Key, assertion string) (header, claims map[string]any, thumbprint string, err error) {
+	parts := strings.Split(assertion, ".")
+	if header, err = decodeJSONPart(parts[0]); err != nil {
+		return nil, nil, "", assertionFailed("JWS Protected Header is invalid", err)
+	}
+	if crit, ok := header["crit"]; ok {
+		name := crit
+		if names, ok := crit.([]any); ok && len(names) > 0 {
+			name = names[0]
+		}
+		return nil, nil, "", assertionFailed(fmt.Sprintf(`Extension Header Parameter "%v" is not recognized`, name), nil)
+	}
+	alg, _ := header["alg"].(string)
+	if alg == "" {
+		return nil, nil, "", assertionFailed(`JWS "alg" (Algorithm) Header Parameter missing or invalid`, nil)
+	}
+	var kid *string
+	if v, ok := header["kid"].(string); ok {
+		kid = &v
+	}
+	key, err := client.SelectKey(keys, alg, kid)
+	if err != nil {
+		return nil, nil, "", assertionFailed(err.Error(), nil)
+	}
+	thumbprint, err = key.Verify(alg, parts[0]+"."+parts[1], parts[2])
+	if errors.Is(err, client.ErrBadSignature) {
+		return nil, nil, "", assertionFailed(client.ErrBadSignature.Error(), err)
+	} else if err != nil {
+		return nil, nil, "", oautherr.New(oautherr.InvalidClient, `Unable to verify "client_assertion" JWT`, err)
+	}
+	if claims, err = decodeJSONPart(parts[1]); err != nil {
+		return nil, nil, "", assertionFailed("JWT Claims Set must be a top-level JSON object", err)
+	}
+	return header, claims, thumbprint, nil
+}
+
+func decodeJSONPart(part string) (map[string]any, error) {
+	b, err := base64.RawURLEncoding.DecodeString(part)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, errors.New("not a JSON object")
+	}
+	return m, nil
+}
+
 // checkAssertionClaims makes the RFC 7523 §3 checks in the order jose makes them
 // for the reference, so the first failure reported is the same. "iss" and "sub"
 // are the client_id, and "aud" must name this authorization server (a string, or
@@ -259,7 +279,7 @@ var signedJWT = regexp.MustCompile(`^[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za
 //
 // Times get ClientAssertionClockSkew of tolerance, where the reference allows
 // none. That is deliberate.
-func checkAssertionClaims(claims jwt.MapClaims, clientID, issuer string, now time.Time) error {
+func checkAssertionClaims(claims map[string]any, clientID, issuer string, now time.Time) error {
 	for _, claim := range []string{"iss", "sub", "aud", "iat", "jti"} {
 		if _, ok := claims[claim]; !ok {
 			return assertionFailed(`missing required "`+claim+`" claim`, nil)
@@ -299,10 +319,6 @@ func checkAssertionClaims(claims jwt.MapClaims, clientID, issuer string, now tim
 	}
 	if iat > epoch+skew {
 		return assertionFailed(`"iat" claim timestamp check failed (it should be in the past)`, nil)
-	}
-
-	if jti, _ := claims["jti"].(string); jti == "" {
-		return assertionFailed(`missing required "jti" claim`, nil)
 	}
 	return nil
 }
