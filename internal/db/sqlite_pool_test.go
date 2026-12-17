@@ -41,12 +41,21 @@ func begin(t *testing.T, p *SQLitePool) *sqliteTx {
 	return tx.(*sqliteTx)
 }
 
+// state returns whether someone has the turn, and how many wait for it.
+func (t *turn) state() (taken bool, waiting int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.taken, len(t.queue)
+}
+
 // waitForWaiters waits until n writers wait for their turn.
-func waitForWaiters(t *testing.T, p *SQLitePool, n int32) {
+func waitForWaiters(t *testing.T, p *SQLitePool, n int) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); p.turn.waiting.Load() != n; time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d writers wait, want %d", p.turn.waiting.Load(), n)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, waiting := p.turn.state(); waiting == n {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("%d writers wait, want %d", waiting, n)
 		}
 	}
 }
@@ -101,8 +110,8 @@ func TestWritersTakeTurns(t *testing.T) {
 	if most.Load() != 1 {
 		t.Errorf("%d transactions at once", most.Load())
 	}
-	if p.turn.taken.Load() || p.turn.waiting.Load() != 0 {
-		t.Errorf("at the end the turn is taken (%t) or waited for (%d)", p.turn.taken.Load(), p.turn.waiting.Load())
+	if taken, waiting := p.turn.state(); taken || waiting != 0 {
+		t.Errorf("at the end the turn is taken (%t) or waited for (%d)", taken, waiting)
 	}
 	if done.Load() == 0 || gaveUp.Load() == 0 {
 		t.Errorf("%d done, %d gave up: the test shows nothing", done.Load(), gaveUp.Load())
@@ -156,6 +165,42 @@ func TestWaitingWriter(t *testing.T) {
 	}
 }
 
+// A writer that begins again as soon as it has ended doesn't keep another out.
+func TestWriterThatNeverPauses(t *testing.T) {
+	p := openPool(t, filepath.Join(t.TempDir(), "a.db"))
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if p.turn.take(context.Background()) != nil {
+				continue
+			}
+			time.Sleep(300 * time.Microsecond)
+			p.turn.end()
+		}
+	})
+	var longest time.Duration
+	for range 200 {
+		start := time.Now()
+		tx := begin(t, p)
+		longest = max(longest, time.Since(start))
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	// One turn of the other and a millisecond, with room for a busy machine.
+	if longest > 500*time.Millisecond {
+		t.Errorf("a writer waited %v", longest)
+	}
+}
+
 // A transaction inside another waits for itself. It fails in the end, as it
 // does on SQLite's own lock, and everyone else goes on.
 func TestNestedWriterFails(t *testing.T) {
@@ -187,7 +232,7 @@ func TestTransactionEndsOnce(t *testing.T) {
 	if err := first.Rollback(); !errors.Is(err, sql.ErrTxDone) {
 		t.Errorf("ending a transaction twice: %v", err)
 	}
-	if !p.turn.taken.Load() {
+	if taken, _ := p.turn.state(); !taken {
 		t.Error("the first transaction gave back the turn of the second")
 	}
 	if err := second.Rollback(); err != nil {
@@ -205,7 +250,7 @@ func TestTransactionEndsOnce(t *testing.T) {
 		t.Errorf("a transaction without a connection: %v", err)
 	}
 	conn.Close()
-	if p.turn.taken.Load() {
+	if taken, _ := p.turn.state(); taken {
 		t.Error("a transaction that did not begin kept the turn")
 	}
 }
