@@ -56,9 +56,14 @@ func main() {
 	writers := flag.Int("writers", 1, "goroutines, each with its own connection")
 	dur := flag.Duration("duration", 10*time.Second, "how long to run")
 	ckpt := flag.Int("autocheckpoint", 10000, "wal_autocheckpoint")
+	pragmas := flag.String("pragmas", "", "SQL to run on each new connection, such as PRAGMA temp_store=MEMORY")
+	setup := flag.String("setup", "", "SQL to run first, to try another schema")
 	flag.Parse()
 
 	sql.Register("ideal", &sqlite3.SQLiteDriver{ConnectHook: func(c *sqlite3.SQLiteConn) error {
+		if _, err := c.Exec(*pragmas, nil); err != nil {
+			return err
+		}
 		_, err := c.Exec("PRAGMA wal_autocheckpoint="+strconv.Itoa(*ckpt), nil)
 		return err
 	}})
@@ -68,6 +73,14 @@ func main() {
 	}
 	db.SetMaxIdleConns(64)
 	ctx := context.Background()
+	if *setup != "" {
+		if _, err := db.Exec(*setup); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+		log.Fatal(err)
+	}
 	rows, err := db.Query("SELECT did FROM repos ORDER BY did LIMIT 200")
 	if err != nil {
 		log.Fatal(err)
@@ -147,8 +160,14 @@ func main() {
 	if *mode == "group" {
 		label += "-" + strconv.Itoa(*batch)
 	}
-	fmt.Printf("%-9s writers=%d  %8.0f writes/s  tx p50 %.3f p99 %.3f max %.1f ms  cpu %.3f ms/write\n", label, *writers,
+	fmt.Printf("%-9s writers=%d  %8.0f writes/s  tx p50 %.3f p99 %.3f max %.1f ms  cpu %.3f ms/write", label, *writers,
 		float64(n)/el.Seconds(), q(.5), q(.99), q(1), float64((cpuTime()-cpu0).Microseconds())/1000/float64(n))
+	if *ckpt == 0 { // the WAL holds every frame of the run
+		if fi, err := os.Stat(*path + "-wal"); err == nil {
+			fmt.Printf("  %.1f WAL pages/write", float64(fi.Size())/(4096+24)/float64(n))
+		}
+	}
+	fmt.Println()
 	os.Exit(0)
 }
 
