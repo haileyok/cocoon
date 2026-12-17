@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -459,8 +460,8 @@ func TestPassportResolveHandleContextAndNormalizedCache(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		if _, err := p.ResolveHandle(ctx, "example.social"); !errors.Is(err, context.Canceled) {
-			t.Fatalf("got err %v, want context.Canceled", err)
+		if _, err := p.ResolveHandle(ctx, "example.social"); !errors.Is(err, context.Canceled) || !errors.Is(err, ErrHandleResolutionFailed) || errors.Is(err, ErrHandleNotFound) {
+			t.Fatalf("got err %v, want ErrHandleResolutionFailed + context.Canceled", err)
 		}
 		if httpCalls.Load() != 0 {
 			t.Fatalf("expected 0 HTTP fallback calls on canceled context, got %d", httpCalls.Load())
@@ -576,5 +577,439 @@ func TestPassportResolveHandleContextAndNormalizedCache(t *testing.T) {
 		if lookups.Load() != 2 {
 			t.Fatalf("expected 2 TXT lookups after BustDid, got %d", lookups.Load())
 		}
+	})
+}
+
+type testTimeoutErr struct{}
+
+func (testTimeoutErr) Error() string   { return "i/o timeout" }
+func (testTimeoutErr) Timeout() bool   { return true }
+func (testTimeoutErr) Temporary() bool { return true }
+
+type errReadCloser struct{ err error }
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (errReadCloser) Close() error               { return nil }
+
+type countingReadCloser struct {
+	r      io.Reader
+	read   atomic.Int64
+	closed atomic.Bool
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+type blockingReadCloser struct {
+	ctx    context.Context
+	reads  atomic.Int64
+	closed atomic.Bool
+}
+
+func (b *blockingReadCloser) Read([]byte) (int, error) {
+	b.reads.Add(1)
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *blockingReadCloser) Close() error {
+	b.closed.Store(true)
+	return nil
+}
+
+func TestResolveHandleErrorClassification(t *testing.T) {
+	const did = "did:plc:z72i7hdynmk6r22z27h6tvur"
+	dnsNotFound := &net.DNSError{Err: "no such host", Name: "_atproto.example.com", IsNotFound: true}
+	dnsBroken := &net.DNSError{Err: "server misbehaving", Name: "_atproto.example.com"}
+	dnsTimeout := &net.DNSError{Err: "i/o timeout", Name: "_atproto.example.com", IsTimeout: true}
+
+	t.Run("TXT lookup classification", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			recs    []string
+			err     error
+			wantDid string
+			wantErr error
+		}{
+			{name: "valid did record", recs: []string{"v=spf1 -all", "did=" + did}, wantDid: did},
+			{name: "no records", wantErr: ErrHandleNotFound},
+			{name: "records without did", recs: []string{"v=spf1 -all"}, wantErr: ErrHandleNotFound},
+			{name: "nxdomain", err: dnsNotFound, wantErr: ErrHandleNotFound},
+			{name: "invalid did in record", recs: []string{"did=not-a-did"}, wantErr: ErrHandleNotFound},
+			{name: "multiple did records", recs: []string{"did=" + did, "did=did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"}, wantErr: ErrHandleNotFound},
+			{name: "resolver failure", err: dnsBroken, wantErr: ErrHandleResolutionFailed},
+			{name: "resolver timeout", err: dnsTimeout, wantErr: ErrHandleResolutionFailed},
+			{name: "context canceled", err: context.Canceled, wantErr: ErrHandleResolutionFailed},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := resolveHandleFromTXT(context.Background(), func(context.Context, string) ([]string, error) {
+					return tc.recs, tc.err
+				}, "example.com")
+				if tc.wantErr != nil {
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("err = %v, want %v", err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil || got != tc.wantDid {
+					t.Fatalf("got (%q, %v), want (%q, nil)", got, err, tc.wantDid)
+				}
+			})
+		}
+	})
+
+	t.Run("well-known classification", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			rt      roundTripFunc
+			wantDid string
+			wantErr error
+		}{
+			{
+				name: "200 valid did",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(did + "\n")), Header: make(http.Header)}, nil
+				},
+				wantDid: did,
+			},
+			{
+				name: "200 html page",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("<html>hi</html>")), Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleNotFound,
+			},
+			{
+				name: "200 valid did padded to exact 4 KiB limit",
+				rt: func(r *http.Request) (*http.Response, error) {
+					padded := did + strings.Repeat(" ", maxWellKnownHandleBodyBytes-len(did))
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(padded)), Header: make(http.Header)}, nil
+				},
+				wantDid: did,
+			},
+			{
+				name: "200 valid did padded to 4 KiB + 1 byte is rejected",
+				rt: func(r *http.Request) (*http.Response, error) {
+					padded := did + strings.Repeat(" ", maxWellKnownHandleBodyBytes+1-len(did))
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(padded)), Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleNotFound,
+			},
+			{
+				name: "404 not found",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("nope")), Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleNotFound,
+			},
+			{
+				name: "410 gone",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusGone, Body: io.NopCloser(strings.NewReader("gone")), Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleNotFound,
+			},
+			{
+				name: "403 forbidden dotfiles",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader("forbidden")), Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleNotFound,
+			},
+			{
+				name: "408 request timeout",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusRequestTimeout, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleResolutionFailed,
+			},
+			{
+				name: "421 misdirected request",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusMisdirectedRequest, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleResolutionFailed,
+			},
+			{
+				name: "425 too early",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusTooEarly, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleResolutionFailed,
+			},
+			{
+				name: "429 too many requests",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleResolutionFailed,
+			},
+			{
+				name: "503 service unavailable",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("boom")), Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleResolutionFailed,
+			},
+			{
+				name: "bare DNS NXDOMAIN",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return nil, dnsNotFound
+				},
+				wantErr: ErrHandleNotFound,
+			},
+			{
+				name: "gttp wrapped DNS NXDOMAIN",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("%w: resolve dead.example: %w", gttp.ErrBlockedByIPPolicy, dnsNotFound)
+				},
+				wantErr: ErrHandleNotFound,
+			},
+			{
+				name: "gttp blocked private IP",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("%w: 127.0.0.1", gttp.ErrBlockedByIPPolicy)
+				},
+				wantErr: ErrHandleNotFound,
+			},
+			{
+				name: "gttp wrapped transient DNS SERVFAIL",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("%w: resolve example.com: %w", gttp.ErrBlockedByIPPolicy, dnsBroken)
+				},
+				wantErr: ErrHandleResolutionFailed,
+			},
+			{
+				name: "url.Error wrapping gttp multi-error with generic timeout",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return nil, &url.Error{Op: "Get", URL: r.URL.String(), Err: fmt.Errorf("%w: %w", gttp.ErrBlockedByIPPolicy, testTimeoutErr{})}
+				},
+				wantErr: ErrHandleResolutionFailed,
+			},
+			{
+				name: "transport connection error",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return nil, errors.New("connection refused")
+				},
+				wantErr: ErrHandleResolutionFailed,
+			},
+			{
+				name: "body read hits gttp ErrResponseTooLarge",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: errReadCloser{err: gttp.ErrResponseTooLarge}, Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleNotFound,
+			},
+			{
+				name: "body read hits transient io error",
+				rt: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: errReadCloser{err: io.ErrUnexpectedEOF}, Header: make(http.Header)}, nil
+				},
+				wantErr: ErrHandleResolutionFailed,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := ResolveHandleFromWellKnown(context.Background(), &http.Client{Transport: tc.rt}, "example.com")
+				if tc.wantErr != nil {
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("err = %v, want %v", err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil || got != tc.wantDid {
+					t.Fatalf("got (%q, %v), want (%q, nil)", got, err, tc.wantDid)
+				}
+			})
+		}
+	})
+
+	t.Run("well-known caps bytes read and skips draining non-2xx bodies", func(t *testing.T) {
+		t.Run("stops reading past 4 KiB cap", func(t *testing.T) {
+			largeBody := &countingReadCloser{r: strings.NewReader(did + strings.Repeat(" ", 65536))}
+			cli := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: largeBody, Header: make(http.Header)}, nil
+			})}
+			if _, err := ResolveHandleFromWellKnown(context.Background(), cli, "example.com"); !errors.Is(err, ErrHandleNotFound) {
+				t.Fatalf("err = %v, want ErrHandleNotFound", err)
+			}
+			if got := largeBody.read.Load(); got != maxWellKnownHandleBodyBytes+1 {
+				t.Fatalf("read %d bytes, want %d", got, maxWellKnownHandleBodyBytes+1)
+			}
+			if !largeBody.closed.Load() {
+				t.Fatal("expected response body to be closed")
+			}
+		})
+
+		t.Run("404 does not read stalled error body", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			stalled := &blockingReadCloser{ctx: ctx}
+			cli := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: stalled, Header: make(http.Header)}, nil
+			})}
+			p := NewPassport(cli, NewMemCache(10), WithTXTLookup(func(context.Context, string) ([]string, error) {
+				return nil, nil
+			}))
+			_, err := p.ResolveHandle(ctx, "example.com")
+			if !errors.Is(err, ErrHandleNotFound) || errors.Is(err, ErrHandleResolutionFailed) {
+				t.Fatalf("err = %v, want ErrHandleNotFound (not retryable)", err)
+			}
+			if stalled.reads.Load() != 0 {
+				t.Fatalf("404 body was read %d times, want 0", stalled.reads.Load())
+			}
+			if !stalled.closed.Load() {
+				t.Fatal("expected 404 body to be closed")
+			}
+		})
+	})
+
+	t.Run("malformed handle syntax returns ErrHandleNotFound through both entry points", func(t *testing.T) {
+		p := NewPassport(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("unexpected http call")
+		})}, NewMemCache(10), WithTXTLookup(func(context.Context, string) ([]string, error) {
+			return nil, errors.New("unexpected txt call")
+		}))
+		for _, bad := range []string{"", "not a handle", "-bad.example.com", "singlelabel"} {
+			if _, err := p.ResolveHandle(context.Background(), bad); !errors.Is(err, ErrHandleNotFound) || errors.Is(err, ErrHandleResolutionFailed) {
+				t.Errorf("Passport.ResolveHandle(%q) err = %v, want ErrHandleNotFound", bad, err)
+			}
+			if _, err := ResolveHandle(context.Background(), p.h, bad); !errors.Is(err, ErrHandleNotFound) || errors.Is(err, ErrHandleResolutionFailed) {
+				t.Errorf("ResolveHandle(%q) err = %v, want ErrHandleNotFound", bad, err)
+			}
+		}
+	})
+
+	t.Run("combined resolveHandle preserves both causes", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			handle      string
+			txtRecs     []string
+			txtErr      error
+			webRT       roundTripFunc
+			wantDid     string
+			wantErr     error
+			dontWantErr error
+			wantSubstrs []string
+		}{
+			{
+				name:   "both methods find nothing",
+				handle: "example.com",
+				webRT: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+				},
+				wantErr:     ErrHandleNotFound,
+				dontWantErr: ErrHandleResolutionFailed,
+				wantSubstrs: []string{"txt:", "no record found", "well-known:", "invalid status code 404"},
+			},
+			{
+				name:   "nonexistent domain on both DNS and gttp well-known",
+				handle: "nonexistent.example.com",
+				txtErr: dnsNotFound,
+				webRT: func(r *http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("%w: %w", gttp.ErrBlockedByIPPolicy, dnsNotFound)
+				},
+				wantErr:     ErrHandleNotFound,
+				dontWantErr: ErrHandleResolutionFailed,
+				wantSubstrs: []string{"txt:", "no such host", "well-known:", "no such host"},
+			},
+			{
+				name:        "reserved TLD is not found",
+				handle:      "nobody.local",
+				wantErr:     ErrHandleNotFound,
+				dontWantErr: ErrHandleResolutionFailed,
+			},
+			{
+				name:   "dns broken and well-known 404 stays retryable",
+				handle: "example.com",
+				txtErr: dnsBroken,
+				webRT: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+				},
+				wantErr:     ErrHandleResolutionFailed,
+				dontWantErr: ErrHandleNotFound,
+				wantSubstrs: []string{"txt:", "server misbehaving", "well-known:", "invalid status code 404"},
+			},
+			{
+				name:   "dns empty and well-known 503 stays retryable",
+				handle: "example.com",
+				webRT: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+				},
+				wantErr:     ErrHandleResolutionFailed,
+				dontWantErr: ErrHandleNotFound,
+				wantSubstrs: []string{"txt:", "no record found", "well-known:", "invalid status code 503"},
+			},
+			{
+				name:   "well-known saves a broken dns lookup",
+				handle: "example.com",
+				txtErr: dnsBroken,
+				webRT: func(r *http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(did)), Header: make(http.Header)}, nil
+				},
+				wantDid: did,
+			},
+			{
+				name:    "txt wins over broken well-known",
+				handle:  "example.com",
+				txtRecs: []string{"did=" + did},
+				webRT:   func(r *http.Request) (*http.Response, error) { return nil, errors.New("should not call web") },
+				wantDid: did,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cli := &http.Client{Transport: tc.webRT}
+				got, err := resolveHandle(context.Background(), cli, func(context.Context, string) ([]string, error) {
+					return tc.txtRecs, tc.txtErr
+				}, tc.handle)
+				if tc.wantErr != nil {
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("err = %v, want %v", err, tc.wantErr)
+					}
+					if tc.dontWantErr != nil && errors.Is(err, tc.dontWantErr) {
+						t.Fatalf("err = %v must not match %v", err, tc.dontWantErr)
+					}
+					for _, part := range tc.wantSubstrs {
+						if !strings.Contains(err.Error(), part) {
+							t.Fatalf("err %q missing %q", err.Error(), part)
+						}
+					}
+					return
+				}
+				if err != nil || got != tc.wantDid {
+					t.Fatalf("got (%q, %v), want (%q, nil)", got, err, tc.wantDid)
+				}
+			})
+		}
+
+		t.Run("cancellation during HTTPS fallback preserves both causes", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cli := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				cancel()
+				return nil, fmt.Errorf("web stalled: %w", ctx.Err())
+			})}
+			_, err := resolveHandle(ctx, cli, func(context.Context, string) ([]string, error) {
+				return nil, errors.New("resolver unavailable")
+			}, "example.com")
+			if !errors.Is(err, ErrHandleResolutionFailed) || !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, want ErrHandleResolutionFailed + context.Canceled", err)
+			}
+			for _, part := range []string{"txt:", "resolver unavailable", "well-known:", "web stalled"} {
+				if !strings.Contains(err.Error(), part) {
+					t.Fatalf("err %q missing %q", err.Error(), part)
+				}
+			}
+		})
 	})
 }

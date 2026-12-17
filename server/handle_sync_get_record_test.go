@@ -164,3 +164,19 @@ func root(t *testing.T, car []byte) cbor.CID {
 	}
 	return r
 }
+
+// A public read of a DID with no account answers RepoNotFound without
+// leaving a write lock behind for it: anyone can name any DID, so a lock
+// retained per unknown DID would grow without bound. (Ported from #321.)
+func TestSyncGetRecordUnknownRepo(t *testing.T) {
+	s, _ := endpointTestServer(t)
+	s.repoman = NewRepoMan(s)
+	const did = "did:web:unknown.test"
+	w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRecord?did="+did+"&collection=app.bsky.feed.post&rkey=one", "", nil)
+	if w.Code != http.StatusBadRequest || errorName(w) != "RepoNotFound" {
+		t.Fatalf("unknown repo: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := s.repoWriteLocks.Load(did); ok {
+		t.Fatal("retained a lock for an unknown repo")
+	}
+}

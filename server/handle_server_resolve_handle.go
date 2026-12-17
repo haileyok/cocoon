@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
@@ -45,8 +46,12 @@ func (s *Server) handleResolveHandle(e echo.Context) error {
 	ctx := context.WithValue(e.Request().Context(), "skip-cache", true)
 	did, err := s.passport.ResolveHandle(ctx, normalized)
 	if err != nil {
-		logger.Warn("unable to resolve handle", "handle", normalized, "error", err)
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Unable to resolve handle"})
+		if errors.Is(err, identity.ErrHandleNotFound) {
+			logger.Debug("handle does not resolve", "handle", normalized, "error", err)
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Unable to resolve handle"})
+		}
+		logger.Error("error resolving handle", "handle", normalized, "error", err)
+		return helpers.ServerError(e, nil)
 	}
 
 	return e.JSON(200, Resp{
