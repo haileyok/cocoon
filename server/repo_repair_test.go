@@ -656,7 +656,7 @@ func TestRepairRequiresCommittedWrite(t *testing.T) {
 			if record == nil {
 				record = post("new")
 			}
-			req := map[string]any{"repo": acct.Did, "collection": "app.bsky.feed.post", "rkey": "k1", "record": record}
+			req := map[string]any{"repo": acct.Did, "collection": "app.bsky.feed.post", "rkey": "k1", "record": record, "validate": false}
 			if tc.staleSwap {
 				req["swapRecord"] = stale.String()
 			}
