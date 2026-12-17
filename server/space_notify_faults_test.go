@@ -1,12 +1,15 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/haileyok/cocoon/models"
 	"gorm.io/gorm"
 )
 
@@ -107,4 +110,55 @@ func TestSpaceNotificationSurvivesAFailedAccountRead(t *testing.T) {
 			t.Fatalf("writers %+v, %v; want the repo at %s", writers, err, commit.rev)
 		}
 	})
+}
+
+// A pass that can't write down what came of a retry must not try it again and
+// again: the database may stay full for a while.
+func TestSpaceRetryPassEndsWhenTheDatabaseIsFull(t *testing.T) {
+	writesRetries := func(db *gorm.DB) bool {
+		switch db.Statement.Table {
+		case "space_notification_retries", "space_syncer_notification_retries":
+			// Reads still work.
+			return db.Statement.Dest == nil || !strings.HasPrefix(fmt.Sprintf("%T", db.Statement.Dest), "*[]")
+		}
+		return false
+	}
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{{"failing again", 503}, {"succeeding", 200}} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newNotifNet(t)
+			syncer := newNotifSyncer(n.net)
+			syncer.setRespond(func(*http.Request, mockCall) (int, any) { return tc.status, map[string]any{} })
+			notifPutRegistration(t, n.pds1, n.localSpace, syncer.url, "token", time.Now().Add(-time.Minute))
+			n.setResponse(503, "")
+			n.notifyNow(t, n.spaceURI, n.writer.did, makeNotifCommit())
+			n.setResponse(tc.status, "")
+			n.pds1.s.queueSyncerNotice(context.Background(), n.localSpace, syncer.url, "token", syncerNotice{expiredAt: nextTID("")})
+			notifMakeDue(t, n)
+			if err := n.pds1.s.db.Client().Model(&models.SpaceSyncerNotificationRetry{}).Where("1 = 1").Update("retry_at", 0).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			restore := failStatements(t, n.pds1.s, writesRetries)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			n.pds1.s.retrySpaceNotifications(ctx)
+			restore()
+			if ctx.Err() != nil {
+				t.Error("the pass did not end by itself")
+			}
+			if calls := len(n.host.callsTo(lxmNotifyRepoUpdate)); calls != 2 {
+				t.Errorf("the authority was notified %d times, want the first attempt and one retry", calls)
+			}
+			if calls := len(syncer.callsTo(lxmNotifySpaceUpdate)); calls != 1 {
+				t.Errorf("the syncer was notified %d times, want 1", calls)
+			}
+			// Both are tried again once the database can be written.
+			if a, b := notifRetryRows(t, n), notifSyncerRetries(t, n.pds1); len(a) != 1 || len(b) != 1 {
+				t.Errorf("%d and %d retries are left, want 1 and 1", len(a), len(b))
+			}
+		})
+	}
 }

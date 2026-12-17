@@ -40,8 +40,11 @@ const (
 	lxmNotifySpaceUpdate   = "com.atproto.space.notifySpaceUpdate"
 	lxmConfirmRegistration = "com.atproto.space.confirmRegistration"
 
-	notifyRetryWindow      = 24 * time.Hour
-	notifyRetryPollEvery   = 10 * time.Second
+	notifyRetryWindow    = 24 * time.Hour
+	notifyRetryPollEvery = 10 * time.Second
+	// maxRetriesPerPass bounds the due rows of one kind that a retry pass
+	// takes on.
+	maxRetriesPerPass      = 1000
 	notifyFutureRevAllowed = 5 * time.Minute
 
 	// syncerNotifyConcurrency is how many syncer endpoints a fan-out notifies
@@ -627,26 +630,34 @@ func (s *Server) stopSpaceWorkers() {
 	s.spaceJobs.wg.Wait()
 }
 
-// retrySpaceNotifications resends due notifications.
+// retrySpaceNotifications resends due notifications. A pass tries each at most
+// once, so one whose outcome can't be recorded waits for the next pass.
 func (s *Server) retrySpaceNotifications(ctx context.Context) {
 	s.spaceWorker.mu.Lock()
 	defer s.spaceWorker.mu.Unlock()
-	s.retrySyncerNotices(ctx)
-	for {
-		var due []models.SpaceNotificationRetry
-		if err := s.db.Client().WithContext(ctx).Where("retry_at <= ?", time.Now().UnixMilli()).Order("retry_at").Limit(5).Find(&due).Error; err != nil || len(due) == 0 {
-			return
-		}
-		for _, r := range due {
-			s.retryNotifyOne(ctx, r)
-		}
+	retryDue(ctx, s, s.retrySyncerNotice)
+	retryDue(ctx, s, s.retryNotifyOne)
+}
+
+// retryDue calls retry with each due row of a retry table, longest due first.
+func retryDue[R models.SpaceNotificationRetry | models.SpaceSyncerNotificationRetry](ctx context.Context, s *Server, retry func(context.Context, R)) {
+	var due []R
+	if err := s.db.Client().WithContext(ctx).Where("retry_at <= ?", time.Now().UnixMilli()).Order("retry_at").Limit(maxRetriesPerPass).Find(&due).Error; err != nil {
+		s.logger.Error("could not read due space notification retries", "error", err)
+		return
+	}
+	for _, r := range due {
+		retry(ctx, r)
 	}
 }
 
 func (s *Server) retryNotifyOne(ctx context.Context, r models.SpaceNotificationRetry) {
 	db := s.db.Client().WithContext(ctx)
 	if r.ExpiresAt <= time.Now().UnixMilli() {
-		db.Where("repo = ? AND space = ? AND expires_at <= ?", r.Repo, r.Space, time.Now().UnixMilli()).Delete(&models.SpaceNotificationRetry{})
+		if err := db.Where("repo = ? AND space = ? AND expires_at <= ?", r.Repo, r.Space, time.Now().UnixMilli()).Delete(&models.SpaceNotificationRetry{}).Error; err != nil {
+			s.logger.Error("could not clear space notification retry", "error", err)
+			return
+		}
 		s.logger.Warn("space notification expired after 24 hours", "repo", r.Repo, "space", r.Space)
 		return
 	}
@@ -682,26 +693,14 @@ func (s *Server) rescheduleNotify(ctx context.Context, r models.SpaceNotificatio
 	if at > r.ExpiresAt {
 		at = r.ExpiresAt
 	}
-	s.db.Client().WithContext(ctx).Model(&models.SpaceNotificationRetry{}).
+	if err := s.db.Client().WithContext(ctx).Model(&models.SpaceNotificationRetry{}).
 		Where("repo = ? AND space = ? AND repo_rev = ? AND attempts = ? AND expires_at = ?", r.Repo, r.Space, r.RepoRev, r.Attempts, r.ExpiresAt).
-		Updates(map[string]any{"attempts": r.Attempts + 1, "retry_at": at})
-}
-
-// retrySyncerNotices resends due syncer notices.
-func (s *Server) retrySyncerNotices(ctx context.Context) {
-	// Bounded: a row whose reschedule fails would otherwise be reselected
-	// forever, holding up the write-notification retries on this worker.
-	for pass := 0; pass < 100; pass++ {
-		var due []models.SpaceSyncerNotificationRetry
-		if err := s.db.Client().WithContext(ctx).Where("retry_at <= ?", time.Now().UnixMilli()).Order("retry_at").Limit(5).Find(&due).Error; err != nil || len(due) == 0 {
-			return
-		}
-		for _, r := range due {
-			s.retrySyncerNotice(ctx, r)
-		}
+		Updates(map[string]any{"attempts": r.Attempts + 1, "retry_at": at}).Error; err != nil {
+		s.logger.Error("could not reschedule space notification", "space", r.Space, "repo", r.Repo, "error", err)
 	}
 }
 
+// retrySyncerNotice resends a due syncer notice.
 func (s *Server) retrySyncerNotice(ctx context.Context, r models.SpaceSyncerNotificationRetry) {
 	notice, err := parseSyncerNotice(r.NoticeJson)
 	ref, err2 := space.ParseRef(r.Space)
