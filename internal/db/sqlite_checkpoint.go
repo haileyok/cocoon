@@ -63,3 +63,15 @@ func (p *SQLitePool) checkpoint(ctx context.Context, mode string) (total, copied
 	err = p.DB.QueryRowContext(ctx, "PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &total, &copied)
 	return total, copied, err
 }
+
+// WALSize returns how many bytes of pages are in the WAL since it was last
+// started over, and how many of them are not in the database file yet. The WAL's
+// file can be larger: it is reused, and never shrinks.
+func (p *SQLitePool) WALSize(ctx context.Context) (size, waiting int64, err error) {
+	var pageSize int64
+	if err := p.DB.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+		return 0, 0, err
+	}
+	total, copied, err := p.checkpoint(ctx, "NOOP")
+	return int64(total) * pageSize, int64(total-copied) * pageSize, err
+}

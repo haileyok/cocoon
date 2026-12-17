@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
+	"regexp"
 	"sync/atomic"
 	"time"
 
@@ -58,12 +58,16 @@ func (p *SQLitePool) end() {
 	}
 }
 
+// withoutTurn matches what takes long and doesn't need SQLite's write lock: a
+// backup only reads, and a PASSIVE checkpoint lets writers go on. The modes of
+// a checkpoint that do need the lock wait for it as another process would.
+var withoutTurn = regexp.MustCompile(`(?i)^\s*(VACUUM\s+INTO|PRAGMA\s+(\w+\.)?wal_checkpoint)\b`)
+
 // GetDBConn is what gorm.DB.DB returns.
 func (p *SQLitePool) GetDBConn() (*sql.DB, error) { return p.DB, nil }
 
 func (p *SQLitePool) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	if strings.HasPrefix(query, "VACUUM INTO") {
-		// A backup. It only reads, for as long as it takes to copy the database.
+	if withoutTurn.MatchString(query) {
 		return p.DB.ExecContext(ctx, query, args...)
 	}
 	if err := p.take(ctx); err != nil {

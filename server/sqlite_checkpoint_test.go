@@ -1,8 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -77,5 +82,30 @@ func testServeCheckpoints(t *testing.T, syncFull bool) {
 		}
 	case <-time.After(shutdownGracePeriod + 10*time.Second):
 		t.Fatal("Serve did not return")
+	}
+}
+
+// The log says what is wrong and how large the WAL is.
+func TestLogCheckpointFailure(t *testing.T) {
+	conn, err := gorm.Open(SQLiteDialector(filepath.Join(t.TempDir(), "a.db"), false), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"PRAGMA journal_mode = WAL", "CREATE TABLE big (v TEXT)", "INSERT INTO big VALUES (hex(zeroblob(2500000)))"} {
+		if err := conn.Exec(q).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	logCheckpointFailure(t.Context(), slog.New(slog.NewJSONHandler(&out, nil)), conn.ConnPool.(*db.SQLitePool), errors.New("database or disk is full"))
+	var got struct {
+		Level, Msg, Error, RetryIn string
+		WalMB, NotCopiedMB         int
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Level != "ERROR" || got.Error != "database or disk is full" || got.RetryIn != "1m0s" || got.WalMB != 5 || got.NotCopiedMB != 5 || !strings.Contains(got.Msg, "keeps growing") {
+		t.Errorf("logged %s", out.Bytes())
 	}
 }

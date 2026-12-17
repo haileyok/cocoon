@@ -217,3 +217,26 @@ func TestKeepCheckpointedAfterShortRead(t *testing.T) {
 		t.Errorf("the WAL had %d pages and has %d", before, total)
 	}
 }
+
+// A checkpoint takes no turn and waits for none, also when it is sent as any
+// other statement: writers would wait until all of the WAL is copied.
+func TestCheckpointTakesNoTurn(t *testing.T) {
+	p := openWAL(t, "0")
+	writePages(t, p, 100)
+	p.maxWait = 50 * time.Millisecond
+	holder := begin(t, p)
+	for _, q := range []string{"PRAGMA wal_checkpoint", "PRAGMA wal_checkpoint(PASSIVE)", "pragma main.wal_checkpoint(passive)"} {
+		if _, err := p.ExecContext(t.Context(), q); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+	if _, _, err := p.checkpoint(t.Context(), "PASSIVE"); err != nil {
+		t.Error(err)
+	}
+	if err := holder.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if total, copied, err := p.checkpoint(t.Context(), "NOOP"); err != nil || copied != total || total < 100 {
+		t.Errorf("%d of %d pages were copied: %v", copied, total, err)
+	}
+}

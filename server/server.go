@@ -1476,13 +1476,28 @@ func (s *Server) checkpointRoutine(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		s.logger.Error("checkpointing the database in the background", "error", err)
+		logCheckpointFailure(ctx, s.logger, pool, err)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(time.Minute): // commits checkpoint meanwhile
+		case <-time.After(checkpointRetry): // commits try it meanwhile, but say nothing
 		}
 	}
+}
+
+// checkpointRetry is how long checkpointRoutine waits after a failure.
+const checkpointRetry = time.Minute
+
+// logCheckpointFailure says what a failed checkpoint means. Writes still succeed,
+// so nothing else would tell that the disk is filling up.
+func logCheckpointFailure(ctx context.Context, logger *slog.Logger, pool *db.SQLitePool, failure error) {
+	attrs := []any{"error", failure, "retryIn", checkpointRetry.String()}
+	if size, waiting, err := pool.WALSize(ctx); err != nil {
+		attrs = append(attrs, "walSizeError", err)
+	} else {
+		attrs = append(attrs, "walMB", size/1e6, "notCopiedMB", waiting/1e6)
+	}
+	logger.Error("could not copy SQLite's write-ahead log (WAL) into the database file: the WAL keeps growing until that works. Check the disk's free space and health", attrs...)
 }
 
 // SQLiteDriverName is mattn/go-sqlite3 with cocoon's per-connection setup and
