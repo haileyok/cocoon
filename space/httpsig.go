@@ -2,6 +2,7 @@ package space
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -43,10 +44,24 @@ func sigErr(format string, args ...any) *SignatureError {
 	return &SignatureError{Message: fmt.Sprintf(format, args...)}
 }
 
+// maxDIDKeyLen is well over the 57 characters of a P-256 or secp256k1 did:key.
+const maxDIDKeyLen = 128
+
+// ParseDIDKey parses a did:key. It refuses one longer than any it could parse
+// before decoding it: base58 takes time that grows with the square of its
+// length, and these keys come from tokens and DID documents that anyone can
+// write.
+func ParseDIDKey(didKey string) (atcrypto.PublicKey, error) {
+	if len(didKey) > maxDIDKeyLen {
+		return nil, errors.New("did:key is too long")
+	}
+	return atcrypto.ParsePublicDIDKey(didKey)
+}
+
 // IsP256DIDKey reports whether didKey is a P-256 did:key, the only kind a
 // space credential can be bound to.
 func IsP256DIDKey(didKey string) bool {
-	pub, err := atcrypto.ParsePublicDIDKey(didKey)
+	pub, err := ParseDIDKey(didKey)
 	if err != nil {
 		return false
 	}
@@ -123,7 +138,7 @@ func verifyCredentialSig(h http.Header, keyID string) error {
 		return sigErr("signature key must be a P-256 did:key")
 	}
 	base := signatureBase(credentialComponents, []string{auths[0], auds[0]}, found.signatureParams)
-	pub, err := atcrypto.ParsePublicDIDKey(keyID)
+	pub, err := ParseDIDKey(keyID)
 	if err != nil {
 		return sigErr("signature key must be a P-256 did:key")
 	}

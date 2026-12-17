@@ -10,10 +10,14 @@ package server
 import (
 	"bytes"
 	"context"
-	"github.com/haileyok/cocoon/internal/cidutil"
+	"fmt"
 	"net/http"
 	"sort"
 	"testing"
+
+	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 // spaceBlobsUpload uploads bytes as a's blob, returning the blob ref and CID.
@@ -44,7 +48,7 @@ func spaceBlobsGet(t *testing.T, c *spaceCredential, p *spacePDS, sp, repo, blob
 
 func spaceBlobsExists(t *testing.T, a *actor, blobCid string) bool {
 	t.Helper()
-	_, found, err := a.pds.s.readBlobBytes(context.Background(), a.did, cidutil.KeyOf(mustCid(t, blobCid)))
+	_, _, found, err := a.pds.s.readBlob(context.Background(), a.did, cidutil.KeyOf(mustCid(t, blobCid)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +92,18 @@ func TestSpaceBlobs(t *testing.T) {
 		got := spaceBlobsGet(t, cred, pds1, sp, alice.did, blobCid)
 		if got.status != 200 || !bytes.Equal(got.raw, data) {
 			t.Fatalf("%d %v", got.status, got.raw)
+		}
+		if ct := got.header.Get("Content-Type"); ct != "image/png" {
+			t.Errorf("Content-Type = %q, want the type it was uploaded as", ct)
+		}
+
+		// One uploaded before its type was recorded.
+		if err := pds1.s.db.Exec(context.Background(), "UPDATE blobs SET mime_type = NULL WHERE did = ? AND cid = ?", nil, alice.did, mustCid(t, blobCid).Bytes()).Error; err != nil {
+			t.Fatal(err)
+		}
+		got = spaceBlobsGet(t, cred, pds1, sp, alice.did, blobCid)
+		if ct := got.header.Get("Content-Type"); got.status != 200 || ct != "application/octet-stream" {
+			t.Errorf("untyped blob: %d, Content-Type = %q", got.status, ct)
 		}
 	})
 
@@ -236,6 +252,103 @@ func TestSpaceBlobs(t *testing.T) {
 		got := spaceBlobsGet(t, cred, pds1, sp, alice.did, blobCid)
 		if got.status != 200 || !bytes.Equal(got.raw, []byte{1, 2, 3}) {
 			t.Fatalf("%d %v", got.status, got.raw)
+		}
+	})
+}
+
+// The first record to name an upload must say what it is, as a public record
+// must. After that it is permanent, and only has to exist.
+func TestSpaceWriteChecksBlobTypeAndSize(t *testing.T) {
+	n := newSpaceNet(t)
+	pds := n.newPDS()
+	alice := pds.createActor("alice")
+	sp := createSpace(t, alice, spaceOpts{})
+	with := func(blob map[string]any, field string, v any) map[string]any {
+		out := map[string]any{}
+		for k, x := range blob {
+			out[k] = x
+		}
+		out[field] = v
+		return out
+	}
+	batch := func(blobs ...map[string]any) xres {
+		writes := make([]map[string]any, len(blobs))
+		for i, b := range blobs {
+			writes[i] = map[string]any{"$type": "com.atproto.space.applyWrites#create", "collection": testCollection, "value": spaceBlobsRecord("batch", b)}
+		}
+		return alice.post("com.atproto.space.applyWrites", map[string]any{"space": sp, "repo": alice.did, "writes": writes})
+	}
+	for i, method := range []struct {
+		name  string
+		write func(map[string]any) xres
+	}{
+		{"createRecord", func(b map[string]any) xres { return doWrite(alice, sp, writeOpts{record: spaceBlobsRecord("x", b)}) }},
+		{"putRecord", func(b map[string]any) xres {
+			return doPut(alice, sp, writeOpts{rkey: "put", record: spaceBlobsRecord("x", b)})
+		}},
+		{"applyWrites", func(b map[string]any) xres { return batch(b) }},
+	} {
+		t.Run(method.name, func(t *testing.T) {
+			blob, _ := spaceBlobsUpload(t, alice, []byte{byte(i), 1, 2, 3})
+			asJPEG, tooBig := with(blob, "mimeType", "image/jpeg"), with(blob, "size", 5)
+			r := method.write(asJPEG)
+			expectErr(t, r, 400, "InvalidMimeType")
+			if want := "Referenced Mimetype does not match stored blob. Expected: image/png, Got: image/jpeg"; r.message() != want {
+				t.Errorf("message %q, want %q", r.message(), want)
+			}
+			r = method.write(tooBig)
+			expectErr(t, r, 400, "InvalidSize")
+			if want := "Referenced Size does not match stored blob. Expected: 4, Got: 5"; r.message() != want {
+				t.Errorf("message %q, want %q", r.message(), want)
+			}
+			mustOK(t, method.write(blob))
+			mustOK(t, method.write(asJPEG))
+			mustOK(t, method.write(tooBig))
+			// Permanent for a public record too.
+			mustOK(t, alice.post("com.atproto.repo.createRecord", map[string]any{
+				"repo": alice.did, "collection": testCollection, "record": spaceBlobsRecord("public", tooBig),
+			}))
+		})
+	}
+	t.Run("in a batch, the first record to name it counts", func(t *testing.T) {
+		blob, _ := spaceBlobsUpload(t, alice, []byte{9, 1, 2, 3})
+		expectErr(t, batch(with(blob, "size", 5), blob), 400, "InvalidSize")
+		mustOK(t, batch(blob, with(blob, "size", 5)))
+	})
+	t.Run("an upload from before its type was recorded", func(t *testing.T) {
+		blob, c := spaceBlobsUpload(t, alice, []byte{9, 9, 1, 2})
+		if err := pds.s.db.Client().Exec("UPDATE blobs SET mime_type = NULL, size = NULL WHERE did = ? AND cid = ?", alice.did, mustCid(t, c).Bytes()).Error; err != nil {
+			t.Fatal(err)
+		}
+		mustOK(t, batch(with(blob, "mimeType", "image/jpeg")))
+	})
+	t.Run("a record that exists is reported before a missing blob", func(t *testing.T) {
+		mustOK(t, doWrite(alice, sp, writeOpts{rkey: "taken"}))
+		blob, _ := spaceBlobsUpload(t, alice, []byte{9, 9, 9, 1})
+		absent := with(blob, "ref", map[string]any{"$link": "bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy"})
+		expectErr(t, doWrite(alice, sp, writeOpts{rkey: "taken", record: spaceBlobsRecord("x", absent)}), 400, "RecordAlreadyExists")
+		expectErr(t, doWrite(alice, sp, writeOpts{rkey: "free", record: spaceBlobsRecord("x", absent)}), 400, "BlobNotFound")
+	})
+	t.Run("more blobs than fit in one query", func(t *testing.T) {
+		mime, size := "image/png", int64(7)
+		blobs := make([]any, maxQueryKeys+1)
+		rows := make([]models.Blob, len(blobs))
+		for i := range blobs {
+			c := cbor.ComputeCID(cbor.CodecRaw, fmt.Appendf(nil, "blob %d", i))
+			rows[i] = models.Blob{Did: alice.did, Cid: c.Bytes(), MimeType: &mime, Size: &size, Untethered: true}
+			blobs[i] = map[string]any{"$type": "blob", "ref": map[string]any{"$link": c.String()}, "mimeType": mime, "size": size}
+		}
+		if err := pds.s.db.Client().CreateInBatches(&rows, 100).Error; err != nil {
+			t.Fatal(err)
+		}
+		mustOK(t, doWrite(alice, sp, writeOpts{record: map[string]any{"$type": testCollection, "images": blobs}}))
+		var untethered int64
+		if err := pds.s.db.Client().Model(&models.Blob{}).Where("untethered").Count(&untethered).Error; err != nil {
+			t.Fatal(err)
+		}
+		// The one upload that the refused writes above named.
+		if untethered != 1 {
+			t.Errorf("%d uploads are still untethered, want 1", untethered)
 		}
 	})
 }

@@ -218,7 +218,7 @@ func TestGetRepoClientGone(t *testing.T) {
 	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
 		fillRepo(t, s, acct.Did, 300)
 		ctx, cancel := context.WithCancel(t.Context())
-		car := newSpool(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, acct.Did, "") })
+		car := newReadAhead(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, acct.Did, "") })
 		if _, err := car.next(); err != nil {
 			t.Fatal(err)
 		}

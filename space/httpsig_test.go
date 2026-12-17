@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -285,5 +286,29 @@ func TestHTTPSigVectors(t *testing.T) {
 		if err := VerifyCredentialSig(hdrs(v.Headers), v.KeyDid); err != nil {
 			t.Errorf("vector %d: %v", i, err)
 		}
+	}
+}
+
+// Whoever sends a token or publishes a DID document chooses the key in it, and
+// decoding base58 takes time that grows with the square of its length.
+func TestLongDIDKeyIsNotDecoded(t *testing.T) {
+	// "0" is not in the base58 alphabet, so decoding it would fail with another
+	// error, and at once.
+	long := "did:key:z" + strings.Repeat("0", maxDIDKeyLen)
+	_, parsed := ParseDIDKey(long)
+	_, encapsulated := Encapsulate(long)
+	_, verified := matchesSignature(long, &ParsedToken{})
+	for name, err := range map[string]error{"ParseDIDKey": parsed, "Encapsulate": errors.Unwrap(encapsulated), "matchesSignature": verified} {
+		if err == nil || !strings.Contains(err.Error(), "too long") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// IsP256DIDKey doesn't say why not. Decoding this takes seconds.
+	start := time.Now()
+	if IsP256DIDKey("did:key:z" + strings.Repeat("9", 900_000)) {
+		t.Error("IsP256DIDKey accepted it")
+	}
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Errorf("IsP256DIDKey took %v", took)
 	}
 }

@@ -351,3 +351,61 @@ func TestSubscriptionByHTTP(t *testing.T) {
 		}
 	}
 }
+
+// Signing up is the one method that may carry a service token. As in the
+// reference, its answers are kept out of shared caches unless the header can't
+// be read at all.
+func TestSignupAnswersArePrivate(t *testing.T) {
+	s := newRoutedTestServer(t)
+	for _, tc := range []struct {
+		auth, message string
+		private       bool
+	}{
+		{"", "", true},
+		{"Bearer ", "missing jwt", true},
+		{"bearer a.b.c", "poorly formatted jwt", true},
+		{"Basic YTpi", "Invalid authorization header", true},
+		{"Token x", "Unsupported authorization type: Token", false},
+	} {
+		got, h := askWith(t, s, "POST", "/xrpc/"+createAccountNSID, tc.auth)
+		private := h.Get("Cache-Control") == "private" && strings.Contains(strings.Join(h.Values("Vary"), ","), "Authorization")
+		if private != tc.private || tc.message != "" && got.Message != tc.message {
+			t.Errorf("%q: %v, private %t, want %q, private %t", tc.auth, got, private, tc.message, tc.private)
+		}
+	}
+}
+
+// Space methods take a session, a space credential or a service token. What they
+// answer is as private as any other answer to a caller.
+func TestSpaceAnswersArePrivate(t *testing.T) {
+	s := newRoutedTestServer(t)
+	const query = "?space=at:space/did:plc:ewvi7nxzyoun6zhxrhs64oiz/com.example.room/self"
+	for _, tc := range []struct {
+		method, name, auth string
+		want               authAnswer
+		private            bool
+	}{
+		{"GET", "getRepo", "", authAnswer{401, "AuthMissing", "Authentication Required"}, true},
+		{"GET", "getRepo", "Atproto-Space-Credential a.b.c", authAnswer{401, "BadJwt", ""}, true},
+		{"GET", "getRepo", "atproto-space-credential ", authAnswer{401, "MissingJwt", "missing space credential"}, true},
+		{"GET", "getRepo", "Atproto-Space-Credential", authAnswer{400, "InvalidToken", "Malformed authorization header"}, false},
+		{"GET", "getRepo", "Atproto-Space a.b.c", authAnswer{400, "InvalidToken", "Unsupported authorization type: Atproto-Space"}, false},
+		{"GET", "listWriters", "", authAnswer{401, "MissingJwt", "missing space credential"}, true},
+		{"POST", "notifyRepoUpdate", "", authAnswer{401, "MissingJwt", "missing jwt"}, true},
+		{"POST", "notifyRepoUpdate", "Bearer a b", authAnswer{400, "InvalidToken", "Malformed authorization header"}, true},
+		{"POST", "notifyCredentialsRevoked", "DPoP x", authAnswer{401, "MissingJwt", "missing jwt"}, true},
+	} {
+		target := "/xrpc/com.atproto.space." + tc.name
+		if tc.method == "GET" {
+			target += query + "&repo=did:plc:ewvi7nxzyoun6zhxrhs64oiz"
+		}
+		got, h := askWith(t, s, tc.method, target, tc.auth)
+		if tc.want.Message == "" {
+			got.Message = ""
+		}
+		private := h.Get("Cache-Control") == "private" && strings.Contains(strings.Join(h.Values("Vary"), ","), "Authorization")
+		if got != tc.want || private != tc.private {
+			t.Errorf("%s with %q: %v, private %t, want %v, private %t", tc.name, tc.auth, got, private, tc.want, tc.private)
+		}
+	}
+}

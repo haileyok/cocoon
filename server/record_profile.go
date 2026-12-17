@@ -65,7 +65,7 @@ func (s *Server) storedBlobSize(ctx context.Context, did string, c cbor.CID) (in
 	}
 	if len(rows) == 1 {
 		// Uploaded before sizes were recorded.
-		data, ok, err := s.readBlobBytes(ctx, did, cidutil.KeyOf(c))
+		data, _, ok, err := s.readBlob(ctx, did, cidutil.KeyOf(c))
 		if err != nil || ok {
 			return int64(len(data)), err
 		}

@@ -51,7 +51,7 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 		since = "" // what is newer than that isn't known: send it all
 	}
 
-	car := newSpool(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, repo.Did, since) })
+	car := newReadAhead(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, repo.Did, since) })
 	defer car.stop()
 	err = car.wait()
 	if errors.Is(err, errNoRepoBlocks) {
@@ -63,5 +63,5 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
-	return s.sendSpool(e, carType, car)
+	return s.sendReadAhead(e, carType, car)
 }

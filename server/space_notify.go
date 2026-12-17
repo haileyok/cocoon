@@ -1,22 +1,18 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net/http"
-	"sort"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
-	"github.com/jcalabro/atmos/cbor"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -41,8 +37,14 @@ const (
 	lxmNotifySpaceUpdate   = "com.atproto.space.notifySpaceUpdate"
 	lxmConfirmRegistration = "com.atproto.space.confirmRegistration"
 
-	notifyRetryWindow      = 24 * time.Hour
-	notifyRetryPollEvery   = 10 * time.Second
+	notifyRetryWindow    = 24 * time.Hour
+	notifyRetryPollEvery = 10 * time.Second
+	// maxRetriesPerPass bounds the due rows of one kind that a retry pass
+	// takes on.
+	maxRetriesPerPass = 1000
+	// retryConcurrency is how many retries of one kind are sent at once, so
+	// that a few hosts that never answer don't hold up the rest.
+	retryConcurrency       = 20
 	notifyFutureRevAllowed = 5 * time.Minute
 
 	// syncerNotifyConcurrency is how many syncer endpoints a fan-out notifies
@@ -95,6 +97,9 @@ func (s *Server) fireNotifyRepoUpdate(ref space.Ref, did string, commit *spaceCo
 // retryably. It returns an error only when the retry could not be queued.
 func (s *Server) notifyAndQueue(ctx context.Context, body notifyRepoUpdateBody) error {
 	err := s.deliverNotify(ctx, body)
+	// A delivery that used up the deadline must still be queued.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	if err == nil {
 		s.clearNotifyRetry(ctx, body.Repo, body.Space, body.RepoRev)
 		return nil
@@ -125,7 +130,7 @@ func isRetryableNotify(err error) bool {
 	if errors.As(err, &ce) {
 		return retryableStatus[ce.Status]
 	}
-	var xe *xrpcError
+	var xe *xrpc.Error
 	if errors.As(err, &xe) {
 		return retryableStatus[xe.Status]
 	}
@@ -147,8 +152,19 @@ func nextRetryAt(attempts int) time.Time {
 	return time.Now().Add(time.Duration(float64(delay) * (0.5 + rand.Float64()/2)))
 }
 
+// clearNotifyRetry drops what is queued for a repo up to a rev. Usually that is
+// nothing, so it looks first: a delete takes SQLite's only write lock even when
+// it finds no rows.
 func (s *Server) clearNotifyRetry(ctx context.Context, repo, spaceURI, rev string) {
-	if err := s.db.Client().WithContext(ctx).Where("repo = ? AND space = ? AND repo_rev <= ?", repo, spaceURI, rev).Delete(&models.SpaceNotificationRetry{}).Error; err != nil {
+	queued := s.db.Client().WithContext(ctx).Where("repo = ? AND space = ? AND repo_rev <= ?", repo, spaceURI, rev).Session(&gorm.Session{})
+	err := queued.Select("repo").Take(&models.SpaceNotificationRetry{}).Error
+	if notFound(err) {
+		return
+	}
+	if err == nil {
+		err = queued.Delete(&models.SpaceNotificationRetry{}).Error
+	}
+	if err != nil {
 		s.logger.Error("could not clear space notification retry", "error", err)
 	}
 }
@@ -162,6 +178,8 @@ func (s *Server) deliverNotify(ctx context.Context, body notifyRepoUpdateBody) e
 	}
 	if _, err := s.getRepoActorByDid(ctx, ref.Authority); err == nil {
 		return s.processNotifyRepoUpdate(ctx, body)
+	} else if !notFound(err) {
+		return err
 	}
 	target, err := s.resolveNotifyTarget(ctx, body.Repo, ref.HostAud(), lxmNotifyRepoUpdate)
 	if err != nil {
@@ -269,18 +287,24 @@ func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update m
 	}
 	now := nowISO()
 	var active []models.SpaceNotifyRegistration
+	anyLapsed := false
 	for _, r := range regs {
 		if r.ExpiresAt > now {
 			active = append(active, r)
+		} else if !r.ExpiryNotified {
+			anyLapsed = true
 		}
 	}
 	// In parallel, so a slow endpoint doesn't hold up delivery to the others.
-	s.forEachSyncer(active, func(r models.SpaceNotifyRegistration) {
+	forEachLimit(active, syncerNotifyConcurrency, func(r models.SpaceNotifyRegistration) {
 		if err := s.sendSyncerUpdate(ctx, r.Endpoint, uri, r.Token, update); err != nil {
 			s.logger.Warn("notify failed", "space", uri, "endpoint", r.Endpoint, "error", err)
 		}
 	})
 
+	if !anyLapsed {
+		return
+	}
 	var lapsed []models.SpaceNotifyRegistration
 	err = s.db.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var err error
@@ -296,18 +320,16 @@ func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update m
 	}
 }
 
-// forEachSyncer runs fn for each registration, syncerNotifyConcurrency at a
-// time.
-func (s *Server) forEachSyncer(regs []models.SpaceNotifyRegistration, fn func(models.SpaceNotifyRegistration)) {
-	sem := make(chan struct{}, syncerNotifyConcurrency)
+// forEachLimit runs fn for each item, limit at a time.
+func forEachLimit[T any](items []T, limit int, fn func(T)) {
+	sem := make(chan struct{}, limit)
 	var wg sync.WaitGroup
-	for _, r := range regs {
+	for _, item := range items {
 		sem <- struct{}{}
-		wg.Add(1)
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			fn(r)
-		}()
+		wg.Go(func() {
+			defer func() { <-sem }()
+			fn(item)
+		})
 	}
 	wg.Wait()
 }
@@ -316,7 +338,7 @@ func (s *Server) forEachSyncer(regs []models.SpaceNotifyRegistration, fn func(mo
 // which is fetched as untrusted. It carries no service auth: the token in the
 // body authenticates it.
 func (s *Server) sendSyncerUpdate(ctx context.Context, endpoint, spaceURI, token string, update map[string]any) error {
-	_, err := s.postXRPC(ctx, &notifyTarget{endpoint: strings.TrimRight(endpoint, "/")}, lxmNotifySpaceUpdate,
+	_, err := s.postXRPC(ctx, &notifyTarget{endpoint: endpoint}, lxmNotifySpaceUpdate,
 		map[string]any{"space": spaceURI, "token": token, "update": update})
 	return err
 }
@@ -357,7 +379,7 @@ func parseSyncerNotice(raw string) (syncerNotice, error) {
 // reached within the retry window, its registration is dropped.
 func (s *Server) notifySyncers(ctx context.Context, ref space.Ref, regs []models.SpaceNotifyRegistration, notice syncerNotice) {
 	uri := ref.String()
-	s.forEachSyncer(regs, func(r models.SpaceNotifyRegistration) {
+	forEachLimit(regs, syncerNotifyConcurrency, func(r models.SpaceNotifyRegistration) {
 		err := s.sendSyncerUpdate(ctx, r.Endpoint, uri, r.Token, notice.update())
 		if err == nil {
 			return
@@ -373,9 +395,9 @@ func (s *Server) notifySyncers(ctx context.Context, ref space.Ref, regs []models
 }
 
 func (s *Server) queueSyncerNotice(ctx context.Context, uri, endpoint, token string, notice syncerNotice) {
-	// Persisting a retry must not fail because the fan-out's own deadline
-	// passed while it waited on slow endpoints, but it gets a deadline of its
-	// own so a stalled database can't hold the job (and shutdown) forever.
+	// Persisting a retry must not fail because shutdown cut the delivery
+	// short, but it gets a deadline of its own so a stalled database can't
+	// hold the job (and shutdown) forever.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	b, _ := json.Marshal(notice.update())
@@ -423,34 +445,17 @@ func nextSyncerRetryAt(attempts int) time.Time {
 
 func (s *Server) handleSpaceNotifyRepoUpdate(e echo.Context) error {
 	body, err := func() (any, error) {
+		claims := serviceAuthOf(e)
 		var in notifyRepoUpdateBody
-		raw, err := readBody(e)
-		if err != nil {
-			return nil, err
-		}
-		// A repoRev that is not a TID is refused before any auth check.
-		if err := json.Unmarshal(raw, &in); err != nil {
-			return nil, errInvalid("", "Invalid request body: %v", err)
-		}
-		ref, err := parseSpaceParam("space", in.Space)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := parseDIDParam("repo", in.Repo); err != nil {
-			return nil, err
-		}
-		if _, err := atmos.ParseTID(in.RepoRev); err != nil {
-			return nil, errInvalid("", "Input/repoRev must be a valid TID")
-		}
-		if in.Data == nil {
-			return nil, errInvalid("", "Input must have the property \"data\"")
-		}
-		claims, err := s.verifyServiceAuth(e, lxmNotifyRepoUpdate)
-		if err != nil {
+		if err := xrpc.Bind(e, lxmNotifyRepoUpdate, &in); err != nil {
 			return nil, err
 		}
 		if !s.notifyRepoUpdateLimits.allow(claims.Iss, time.Now()) {
 			return nil, errRateLimited()
+		}
+		ref, err := toSpaceRef(in.Space)
+		if err != nil {
+			return nil, err
 		}
 		// iss is the signer, so requiring it to match keeps a PDS from
 		// notifying on another account's behalf.
@@ -467,23 +472,9 @@ func (s *Server) handleSpaceNotifyRepoUpdate(e echo.Context) error {
 	return writeSpaceResult(e, body, err)
 }
 
-func readBody(e echo.Context) ([]byte, error) {
-	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(http.MaxBytesReader(e.Response(), e.Request().Body, 1<<20)); err != nil {
-		return nil, errInvalid("", "could not read the request body")
-	}
-	return buf.Bytes(), nil
-}
-
 // credentialAuth requires a space credential for the request's space,
 // addressed to its authority.
 func (s *Server) credentialAuth(e echo.Context, ref space.Ref) (*spaceCredentialAuth, error) {
-	if err := checkAuthScheme(e); err != nil {
-		return nil, err
-	}
-	if !isSpaceCredentialRequest(e) {
-		return nil, errAuthRequired("MissingJwt", "missing space credential")
-	}
 	c, err := s.verifySpaceCredentialRequest(e)
 	if err != nil {
 		return nil, err
@@ -496,16 +487,14 @@ func (s *Server) credentialAuth(e echo.Context, ref space.Ref) (*spaceCredential
 
 func (s *Server) handleSpaceListWriters(e echo.Context) error {
 	body, err := func() (any, error) {
-		q := e.QueryParams()
-		ref, err := parseSpaceParam("space", q.Get("space"))
+		q, err := xrpc.GetParams(e, "com.atproto.space.listWriters")
 		if err != nil {
 			return nil, err
 		}
-		limit, err := parseLimitParam(q.Get("limit"), 100, 1, 1000)
+		ref, err := toSpaceRef(q.String("space"))
 		if err != nil {
 			return nil, err
 		}
-		cursor := q.Get("cursor")
 		if _, err := s.credentialAuth(e, ref); err != nil {
 			return nil, err
 		}
@@ -516,7 +505,7 @@ func (s *Server) handleSpaceListWriters(e echo.Context) error {
 		if _, err := st.getActiveSpacePolicy(ref.String()); err != nil {
 			return nil, err
 		}
-		rows, err := st.listWriters(ref.String(), limit, cursor)
+		rows, err := st.listWriters(ref.String(), q.Int("limit"), q.String("cursor"))
 		if err != nil {
 			return nil, err
 		}
@@ -538,7 +527,7 @@ func (s *Server) handleSpaceListWriters(e echo.Context) error {
 }
 
 func (s *Server) handleSpaceGetRepo(e echo.Context) error {
-	p, err := s.spaceExportAuth(e)
+	p, err := s.spaceExportAuth(e, "com.atproto.space.getRepo")
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
@@ -546,65 +535,41 @@ func (s *Server) handleSpaceGetRepo(e echo.Context) error {
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
-	st := s.spaceStore(nil, p.repo)
-	state, err := st.getRepoState(p.ref.String())
-	if err != nil {
-		return writeSpaceResult(e, nil, err)
-	}
-	commit, err := buildCommit(p.ref, p.repo, state)
+	out, commit, err := s.exportSpaceRepo(e.Request().Context(), p.ref, p.repo)
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
 	if commit == nil {
 		return writeSpaceResult(e, nil, errInvalid("RepoNotFound", "Could not find repo for space: %s", p.ref))
 	}
-	rows, err := st.allRecords(p.ref.String())
-	if err != nil {
-		return writeSpaceResult(e, nil, err)
-	}
-	recs := make([]space.SerializedRecord, 0, len(rows))
-	for _, r := range rows {
-		c, err := cbor.ParseCIDString(r.Cid)
-		if err != nil {
-			return writeSpaceResult(e, nil, err)
-		}
-		recs = append(recs, space.SerializedRecord{Collection: r.Collection, Rkey: r.Rkey, Cid: c, Bytes: r.Value})
-	}
-	// The archive needs strict path order. Sorting here rather than in SQL
-	// keeps the order bytewise whatever the database's collation.
-	sort.Slice(recs, func(i, j int) bool {
-		return space.FormatRecordPath(recs[i].Collection, recs[i].Rkey) < space.FormatRecordPath(recs[j].Collection, recs[j].Rkey)
-	})
-	var buf bytes.Buffer
-	if err := space.SerializeRepo(&buf, *commit, recs); err != nil {
-		return writeSpaceResult(e, nil, err)
-	}
+	defer out.Close()
 	setCommitMac(e, mac, *commit)
-	return e.Blob(http.StatusOK, starContentType, buf.Bytes())
+	return out.send(e, starContentType)
 }
 
 // The retry worker -------------------------------------------------------
 
 type spaceWorker struct {
-	once sync.Once
-	stop chan struct{}
-	done chan struct{}
-	mu   sync.Mutex // one retry pass at a time
+	once   sync.Once
+	cancel context.CancelFunc // nil until started
+	done   chan struct{}
+	mu     sync.Mutex // one retry pass at a time
 }
 
 // startSpaceWorkers starts the notification retry worker.
 func (s *Server) startSpaceWorkers() {
 	s.spaceWorker.once.Do(func() {
-		s.spaceWorker.stop = make(chan struct{})
+		var ctx context.Context
+		ctx, s.spaceWorker.cancel = context.WithCancel(context.Background())
 		s.spaceWorker.done = make(chan struct{})
 		go func() {
 			defer close(s.spaceWorker.done)
 			t := time.NewTicker(notifyRetryPollEvery)
 			defer t.Stop()
 			for {
-				s.retrySpaceNotifications(context.Background())
+				s.retrySpaceNotifications(ctx)
 				select {
-				case <-s.spaceWorker.stop:
+				case <-ctx.Done():
 					return
 				case <-t.C:
 				}
@@ -613,45 +578,71 @@ func (s *Server) startSpaceWorkers() {
 	})
 }
 
-// stopSpaceWorkers stops the retry worker and waits for background work.
-func (s *Server) stopSpaceWorkers() {
-	if s.spaceWorker.stop != nil {
-		select {
-		case <-s.spaceWorker.stop:
-		default:
-			close(s.spaceWorker.stop)
-		}
+// stopRetries stops the retry worker, if it was started, and waits until it no
+// longer uses the database. It cuts off what is being sent: that stays queued as
+// it was, and is sent again after the next start.
+func (s *Server) stopRetries() {
+	if s.spaceWorker.cancel != nil {
+		s.spaceWorker.cancel()
 		<-s.spaceWorker.done
 	}
+}
+
+// stopSpaceWorkers stops the retry worker and waits for background work.
+func (s *Server) stopSpaceWorkers() {
+	s.stopRetries()
 	s.spaceJobs.wg.Wait()
 }
 
-// retrySpaceNotifications resends due notifications.
+// retrySpaceNotifications resends due notifications. A pass tries each at most
+// once, so one whose outcome can't be recorded waits for the next pass.
+// Notices to syncers and notifications to authorities don't wait for each
+// other.
 func (s *Server) retrySpaceNotifications(ctx context.Context) {
 	s.spaceWorker.mu.Lock()
 	defer s.spaceWorker.mu.Unlock()
-	s.retrySyncerNotices(ctx)
-	for {
-		var due []models.SpaceNotificationRetry
-		if err := s.db.Client().WithContext(ctx).Where("retry_at <= ?", time.Now().UnixMilli()).Order("retry_at").Limit(5).Find(&due).Error; err != nil || len(due) == 0 {
+	var wg sync.WaitGroup
+	wg.Go(func() { retryDue(ctx, s, s.retrySyncerNotice) })
+	wg.Go(func() { retryDue(ctx, s, s.retryNotifyOne) })
+	wg.Wait()
+}
+
+// retryDue calls retry with each due row of a retry table, longest due first,
+// retryConcurrency at a time.
+func retryDue[R models.SpaceNotificationRetry | models.SpaceSyncerNotificationRetry](ctx context.Context, s *Server, retry func(context.Context, R)) {
+	var due []R
+	if err := s.db.Client().WithContext(ctx).Where("retry_at <= ?", time.Now().UnixMilli()).Order("retry_at").Limit(maxRetriesPerPass).Find(&due).Error; err != nil {
+		if ctx.Err() != nil {
 			return
 		}
-		for _, r := range due {
-			s.retryNotifyOne(ctx, r)
-		}
+		s.logger.Error("could not read due space notification retries", "error", err)
+		return
 	}
+	forEachLimit(due, retryConcurrency, func(r R) {
+		if ctx.Err() == nil {
+			retry(ctx, r)
+		}
+	})
 }
 
 func (s *Server) retryNotifyOne(ctx context.Context, r models.SpaceNotificationRetry) {
 	db := s.db.Client().WithContext(ctx)
 	if r.ExpiresAt <= time.Now().UnixMilli() {
-		db.Where("repo = ? AND space = ? AND expires_at <= ?", r.Repo, r.Space, time.Now().UnixMilli()).Delete(&models.SpaceNotificationRetry{})
+		if err := db.Where("repo = ? AND space = ? AND expires_at <= ?", r.Repo, r.Space, time.Now().UnixMilli()).Delete(&models.SpaceNotificationRetry{}).Error; err != nil {
+			s.logger.Error("could not clear space notification retry", "error", err)
+			return
+		}
 		s.logger.Warn("space notification expired after 24 hours", "repo", r.Repo, "space", r.Space)
 		return
 	}
 	repo, err := s.getRepoActorByDid(ctx, r.Repo)
-	if err != nil {
+	if notFound(err) {
 		s.clearNotifyRetry(ctx, r.Repo, r.Space, r.RepoRev)
+		return
+	}
+	if err != nil {
+		s.logger.Warn("space notification retry failed", "space", r.Space, "repo", r.Repo, "error", err)
+		s.rescheduleNotify(ctx, r)
 		return
 	}
 	if repo.Repo.Deactivated || repo.Repo.TakedownRef != nil {
@@ -672,30 +663,21 @@ func (s *Server) retryNotifyOne(ctx context.Context, r models.SpaceNotificationR
 }
 
 func (s *Server) rescheduleNotify(ctx context.Context, r models.SpaceNotificationRetry) {
+	if ctx.Err() != nil {
+		return // cut off by shutdown, not refused
+	}
 	at := nextRetryAt(r.Attempts + 1).UnixMilli()
 	if at > r.ExpiresAt {
 		at = r.ExpiresAt
 	}
-	s.db.Client().WithContext(ctx).Model(&models.SpaceNotificationRetry{}).
+	if err := s.db.Client().WithContext(ctx).Model(&models.SpaceNotificationRetry{}).
 		Where("repo = ? AND space = ? AND repo_rev = ? AND attempts = ? AND expires_at = ?", r.Repo, r.Space, r.RepoRev, r.Attempts, r.ExpiresAt).
-		Updates(map[string]any{"attempts": r.Attempts + 1, "retry_at": at})
-}
-
-// retrySyncerNotices resends due syncer notices.
-func (s *Server) retrySyncerNotices(ctx context.Context) {
-	// Bounded: a row whose reschedule fails would otherwise be reselected
-	// forever, holding up the write-notification retries on this worker.
-	for pass := 0; pass < 100; pass++ {
-		var due []models.SpaceSyncerNotificationRetry
-		if err := s.db.Client().WithContext(ctx).Where("retry_at <= ?", time.Now().UnixMilli()).Order("retry_at").Limit(5).Find(&due).Error; err != nil || len(due) == 0 {
-			return
-		}
-		for _, r := range due {
-			s.retrySyncerNotice(ctx, r)
-		}
+		Updates(map[string]any{"attempts": r.Attempts + 1, "retry_at": at}).Error; err != nil {
+		s.logger.Error("could not reschedule space notification", "space", r.Space, "repo", r.Repo, "error", err)
 	}
 }
 
+// retrySyncerNotice resends a due syncer notice.
 func (s *Server) retrySyncerNotice(ctx context.Context, r models.SpaceSyncerNotificationRetry) {
 	notice, err := parseSyncerNotice(r.NoticeJson)
 	ref, err2 := space.ParseRef(r.Space)
@@ -765,6 +747,9 @@ func (s *Server) isSyncerNoticeOwed(ctx context.Context, ref space.Ref, r models
 // window, so the last one lands after it. Once that one has failed too, the
 // notice is abandoned.
 func (s *Server) rescheduleSyncerRetry(ctx context.Context, r models.SpaceSyncerNotificationRetry, notice syncerNotice) {
+	if ctx.Err() != nil {
+		return // cut off by shutdown, not refused
+	}
 	if r.ExpiresAt <= time.Now().UnixMilli() {
 		s.clearSyncerRetry(ctx, r)
 		s.abandonSyncerNotice(ctx, r.Space, r.Endpoint, r.Token, notice)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"iter"
 	"os"
 	"strings"
 	"testing"
@@ -182,10 +183,20 @@ func repoParams(t *testing.T, c Commit) VerifyRepoParams {
 	return VerifyRepoParams{Space: repoSpace, Repo: repoDid, VerifyMacParams: commitMacParams(t, c, repoSecret, repoSecret)}
 }
 
+func each(recs ...SerializedRecord) iter.Seq2[SerializedRecord, error] {
+	return func(yield func(SerializedRecord, error) bool) {
+		for _, r := range recs {
+			if !yield(r, nil) {
+				return
+			}
+		}
+	}
+}
+
 func writeRepo(t *testing.T, c Commit, recs []SerializedRecord) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	if err := SerializeRepo(&buf, c, recs); err != nil {
+	if err := SerializeRepo(&buf, c, each(recs...)); err != nil {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
@@ -266,10 +277,10 @@ func TestRepoStar(t *testing.T) {
 	})
 	t.Run("refuses to serialize records out of path order", func(t *testing.T) {
 		var buf bytes.Buffer
-		if err := SerializeRepo(&buf, commit, []SerializedRecord{recs[1], recs[0]}); err == nil {
+		if err := SerializeRepo(&buf, commit, each(recs[1], recs[0])); err == nil {
 			t.Fatal("serialized out of order")
 		}
-		if err := SerializeRepo(&buf, commit, []SerializedRecord{recs[0], recs[0]}); err == nil {
+		if err := SerializeRepo(&buf, commit, each(recs[0], recs[0])); err == nil {
 			t.Fatal("serialized a duplicate")
 		}
 	})
@@ -451,7 +462,7 @@ func TestReferenceExport(t *testing.T) {
 	}
 	// Serializing the same repo here gives the same bytes.
 	var buf bytes.Buffer
-	if err := SerializeRepo(&buf, v.Commit, recs); err != nil || !bytes.Equal(buf.Bytes(), star) {
+	if err := SerializeRepo(&buf, v.Commit, each(recs...)); err != nil || !bytes.Equal(buf.Bytes(), star) {
 		t.Fatalf("re-serialization differs: %v", err)
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/haileyok/cocoon/identity"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -25,6 +27,16 @@ func TestEveryRouteLimitsItsBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// for the methods that take a service token
+	key, err := atcrypto.ParsePrivateK256(account.SigningKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDoc(account.Did, docFor(account.Did, key.PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	s.passport = identity.NewPassport(nil, cache)
 	readAll := func(e echo.Context) error {
 		b, err := io.ReadAll(e.Request().Body)
 		if err != nil {
@@ -47,9 +59,10 @@ func TestEveryRouteLimitsItsBody(t *testing.T) {
 			continue
 		}
 		n++
+		service := "Bearer " + signServiceToken(t, account, s.config.Did, strings.TrimPrefix(r.Path, "/xrpc/"))
 		for _, chunked := range []bool{false, true} {
 			refused := false
-			for _, auth := range []string{"", "Bearer " + session.RefreshToken, "Bearer " + session.AccessToken, "Basic YWRtaW46Y29ycmVjdA=="} {
+			for _, auth := range []string{"", "Bearer " + session.RefreshToken, "Bearer " + session.AccessToken, "Basic YWRtaW46Y29ycmVjdA==", service} {
 				body := &countingReader{r: io.LimitReader(zeroReader{}, limit+100_000)}
 				req := httptest.NewRequest(http.MethodPost, r.Path, body)
 				req.ContentLength = limit + 100_000

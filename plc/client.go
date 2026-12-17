@@ -15,6 +15,7 @@ import (
 
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
@@ -167,6 +168,26 @@ func (c *Client) SignOp(sigkey *atcrypto.K256PrivateKey, op *Operation) error {
 }
 
 func (c *Client) SendOperation(ctx context.Context, did string, op *Operation) error {
+	return c.send(ctx, did, op)
+}
+
+// Tombstone retires did for good. prev is the CID of its latest operation.
+// Only a DID this server created and never gave to anyone may be retired.
+func (c *Client) Tombstone(ctx context.Context, did, prev string) error {
+	op := map[string]any{"type": "plc_tombstone", "prev": prev}
+	b, err := lexdata.EncodeCBOR(op)
+	if err != nil {
+		return err
+	}
+	sig, err := c.rotationKey.HashAndSign(b)
+	if err != nil {
+		return err
+	}
+	op["sig"] = base64.RawURLEncoding.EncodeToString(sig)
+	return c.send(ctx, did, op)
+}
+
+func (c *Client) send(ctx context.Context, did string, op any) error {
 	b, err := json.Marshal(op)
 	if err != nil {
 		return err

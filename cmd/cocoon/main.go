@@ -19,6 +19,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/logging"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/server"
 	"github.com/jcalabro/atmos"
@@ -26,7 +27,6 @@ import (
 	_ "github.com/joho/godotenv/autoload"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/urfave/cli/v2"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -139,6 +139,11 @@ func main() {
 				Usage:   "window the first #atproto_kem key publish starts at random within",
 				EnvVars: []string{"COCOON_SPACES_MIGRATION_JITTER_WINDOW"},
 				Value:   24 * time.Hour,
+			},
+			&cli.BoolFlag{
+				Name:    "space-write-limits",
+				Usage:   "limit each account's space writes to 5,000 points an hour and 35,000 a day (a create costs 3, a put 2, a delete 1)",
+				EnvVars: []string{"COCOON_SPACE_WRITE_LIMITS"},
 			},
 			&cli.StringFlag{
 				Name:    "smtp-user",
@@ -333,6 +338,7 @@ var runServe = &cli.Command{
 			PlcURL:            cmd.String("plc-url"),
 			YubicoClientID:    cmd.String("yubico-client-id"),
 			YubicoAPIKey:      cmd.String("yubico-api-key"),
+			SpaceWriteLimits:  cmd.Bool("space-write-limits"),
 			SpacesMigration: server.SpacesMigrationConfig{
 				State:           cmd.String("spaces-migration"),
 				PublishInterval: cmd.Duration("spaces-migration-publish-interval"),
@@ -496,12 +502,12 @@ var runResetPassword = &cli.Command{
 		}
 
 		newPass := fmt.Sprintf("%s-%s", helpers.RandomVarchar(12), helpers.RandomVarchar(12))
-		hashed, err := bcrypt.GenerateFromPassword([]byte(newPass), 10)
+		hashed, err := password.Hash(newPass)
 		if err != nil {
 			return err
 		}
 
-		if err := db.NewDB(database).ResetPassword(cmd.Context, did.String(), string(hashed), nil); err != nil {
+		if err := db.NewDB(database).ResetPassword(cmd.Context, did.String(), hashed, nil); err != nil {
 			return err
 		}
 

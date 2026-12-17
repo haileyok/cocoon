@@ -59,12 +59,12 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 		// The answer is in the metadata; the bytes are not read.
 		send = func() error { return e.NoContent(http.StatusOK) }
 	case blob.Storage == "sqlite":
-		body := newSpool(ctx, func(ctx context.Context, w io.Writer) error { return s.writeStoredBlob(ctx, w, blob.ID) })
+		body := newReadAhead(ctx, func(ctx context.Context, w io.Writer) error { return s.writeStoredBlob(ctx, w, blob.ID) })
 		defer body.stop()
 		if err := body.wait(); err != nil {
 			return xrpc.Write(e, err)
 		}
-		send = func() error { return s.sendSpool(e, blob.contentType(), body) }
+		send = func() error { return s.sendReadAhead(e, blob.contentType(), body) }
 	case blob.Storage == "s3":
 		body, err := s.getS3Blob(ctx, repo.Did, c)
 		if isS3NoSuchKey(err) {

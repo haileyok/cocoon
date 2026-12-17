@@ -10,18 +10,19 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-const spoolChunkSize = 256 << 10
+const readAheadChunkSize = 256 << 10
 
-type spoolChunk = [spoolChunkSize]byte
+type readAheadChunk = [readAheadChunkSize]byte
 
-var spoolChunks = sync.Pool{New: func() any { return new(spoolChunk) }}
+var readAheadChunks = sync.Pool{New: func() any { return new(readAheadChunk) }}
 
-// spool sends a response while it is being read from the database, by a
+// readAhead sends a response while it is being read from the database, by a
 // goroutine of its own, and keeps what the client hasn't taken yet, however
 // much that is. The read has to end as soon as it can, not when a slow client
 // is done: an open read keeps SQLite from reusing its WAL, which grows with
-// every write until then.
-type spool struct {
+// every write until then. (spool is for a response that must be complete before
+// any of it is sent.)
+type readAhead struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
@@ -33,11 +34,11 @@ type spool struct {
 	filling []byte // the chunk being written, used only by the goroutine
 }
 
-// newSpool starts read, which is to write the response's body. The caller has
-// to stop the spool.
-func newSpool(ctx context.Context, read func(ctx context.Context, w io.Writer) error) *spool {
+// newReadAhead starts read, which is to write the response's body. The caller has
+// to stop it.
+func newReadAhead(ctx context.Context, read func(ctx context.Context, w io.Writer) error) *readAhead {
 	ctx, cancel := context.WithCancel(ctx)
-	sp := &spool{cancel: cancel, done: make(chan struct{})}
+	sp := &readAhead{cancel: cancel, done: make(chan struct{})}
 	sp.more = sync.NewCond(&sp.mu)
 	go func() {
 		defer close(sp.done)
@@ -53,12 +54,12 @@ func newSpool(ctx context.Context, read func(ctx context.Context, w io.Writer) e
 }
 
 // Write adds to the body. It never waits for the client.
-func (sp *spool) Write(p []byte) (int, error) {
+func (sp *readAhead) Write(p []byte) (int, error) {
 	n := len(p)
 	for len(p) > 0 {
 		if len(sp.filling) == cap(sp.filling) {
 			sp.push()
-			sp.filling = spoolChunks.Get().(*spoolChunk)[:0]
+			sp.filling = readAheadChunks.Get().(*readAheadChunk)[:0]
 		}
 		k := copy(sp.filling[len(sp.filling):cap(sp.filling)], p)
 		sp.filling = sp.filling[:len(sp.filling)+k]
@@ -67,7 +68,7 @@ func (sp *spool) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (sp *spool) push() {
+func (sp *readAhead) push() {
 	if len(sp.filling) == 0 {
 		return
 	}
@@ -78,7 +79,7 @@ func (sp *spool) push() {
 	sp.filling = nil
 }
 
-func (sp *spool) finish(err error) {
+func (sp *readAhead) finish(err error) {
 	if err == nil {
 		sp.push()
 		err = io.EOF
@@ -91,7 +92,7 @@ func (sp *spool) finish(err error) {
 
 // wait waits for the first of the body, so that a read that fails before it
 // can still be answered with an error.
-func (sp *spool) wait() error {
+func (sp *readAhead) wait() error {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	for len(sp.chunks) == 0 && sp.err == nil {
@@ -105,7 +106,7 @@ func (sp *spool) wait() error {
 
 // next waits for the next piece of the body. After the last it returns io.EOF.
 // A failed read is reported at once, even if some pieces are left.
-func (sp *spool) next() ([]byte, error) {
+func (sp *readAhead) next() ([]byte, error) {
 	if err := sp.wait(); err != nil {
 		return nil, err
 	}
@@ -121,14 +122,14 @@ func (sp *spool) next() ([]byte, error) {
 }
 
 // stop ends the read and waits until the database is done with it.
-func (sp *spool) stop() {
+func (sp *readAhead) stop() {
 	sp.cancel()
 	<-sp.done
 }
 
-// sendSpool answers with what is read into sp. The caller has waited for the
+// sendReadAhead answers with what is read into sp. The caller has waited for the
 // first of it.
-func (s *Server) sendSpool(e echo.Context, contentType string, sp *spool) error {
+func (s *Server) sendReadAhead(e echo.Context, contentType string, sp *readAhead) error {
 	res := e.Response()
 	res.Header().Set(echo.HeaderContentType, contentType)
 	res.WriteHeader(http.StatusOK)
@@ -143,7 +144,7 @@ func (s *Server) sendSpool(e echo.Context, contentType string, sp *spool) error 
 		if _, err := res.Write(chunk); err != nil {
 			return nil // the client went away
 		}
-		spoolChunks.Put((*spoolChunk)(chunk[:spoolChunkSize]))
+		readAheadChunks.Put((*readAheadChunk)(chunk[:readAheadChunkSize]))
 	}
 }
 

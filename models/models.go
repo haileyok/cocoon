@@ -162,6 +162,20 @@ type RepoActor struct {
 	Actor
 }
 
+// PendingSignup is a new account's DID and keys, stored before the DID is
+// published in the PLC directory and deleted with the account's creation. One
+// that stays behind is a signup that stopped between the two: the next one for
+// the handle continues it, and the DID is retired if none does.
+type PendingSignup struct {
+	Did        string    `gorm:"primaryKey"`
+	CreatedAt  time.Time `gorm:"index"`
+	Handle     string    `gorm:"index"`
+	SigningKey []byte
+	KemKey     []byte
+	// Operation is the signed genesis operation, as JSON.
+	Operation []byte
+}
+
 type InviteCode struct {
 	Code              string `gorm:"primaryKey"`
 	Did               string `gorm:"index"`
