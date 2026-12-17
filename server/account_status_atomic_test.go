@@ -23,7 +23,7 @@ func TestAccountStatusChangesWithItsEvents(t *testing.T) {
 		want                string
 	}{
 		{"deactivateAccount", "com.atproto.server.deactivateAccount", `{}`, false, false, "#account"},
-		{"activateAccount", "com.atproto.server.activateAccount", `{}`, true, false, "#account #identity #sync"},
+		{"activateAccount", "com.atproto.server.activateAccount", ``, true, false, "#account #identity #sync"},
 		{"admin deactivate", admin, `"deactivated":{"applied":true}`, false, false, "#account"},
 		{"admin activate", admin, `"deactivated":{"applied":false}`, true, false, "#account #identity #sync"},
 		{"takedown", admin, `"takedown":{"applied":true}`, false, false, "#account"},
