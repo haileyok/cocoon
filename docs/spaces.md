@@ -140,10 +140,11 @@ the reference.
   can't write, manage its spaces or mint delegation tokens, as in the
   reference. A taken-down or deactivated space authority stops issuing
   credentials and listing writers (`RepoTakendown`, `RepoDeactivated`), but
-  keeps accepting repo update notifications. A taken-down account exports its
-  own spaces with its usual session, since Cocoon has no `allowTakendown`
-  sessions. Cocoon does not accept its admin password on the space read
-  methods.
+  keeps accepting repo update notifications. A takedown ends the account's
+  sessions. It can still export its spaces: a session created with
+  `allowTakendown` may call `listSpaces`, `exportSpaceMeta`, `getRepo`,
+  `listBlobs` and `getBlob` for its own repos. Cocoon does not accept its
+  admin password on the space read methods, which the reference does.
 - **One retry worker.** The reference elects a notification retry worker and
   leases spaces migration rows to several publishers. Cocoon runs each once in
   process. The worker also resends syncer notices (deletion and registration
