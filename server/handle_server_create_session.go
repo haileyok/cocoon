@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
@@ -14,7 +15,6 @@ import (
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
-	"gorm.io/gorm"
 )
 
 type ComAtprotoServerCreateSessionRequest struct {
@@ -62,11 +62,15 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	// No account has a longer identifier, so don't count one against the
 	// limits (or look it up).
 	if len(req.Identifier) > maxLoginIdentifierBytes {
-		return helpers.InputError(e, to.StringPtr("InvalidRequest"))
+		return wrongCredentials(e)
 	}
 
 	if !s.loginLimits.allow(e, req.Identifier, s.limitNow()) {
 		return rateLimitExceeded(e)
+	}
+
+	if passwordLength(req.Password) > maxPasswordLength {
+		return authRequired(e, "AuthenticationRequired", "Password too long. Consider resetting your password.")
 	}
 
 	req.Identifier = strings.ToLower(req.Identifier)
@@ -91,19 +95,29 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	}
 
 	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return helpers.InputError(e, to.StringPtr("InvalidRequest"))
-		}
-
-		logger.Error("erorr looking up repo", "endpoint", "com.atproto.server.createSession", "error", err)
+		logger.Error("error looking up repo", "endpoint", "com.atproto.server.createSession", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 
+	// Compare a password for an account that doesn't exist too, so that the
+	// time it takes doesn't tell.
+	if repo.Repo.Did == "" {
+		repo.Password = unknownAccountHash
+	}
 	if err := bcrypt.CompareHashAndPassword([]byte(repo.Password), []byte(req.Password)); err != nil {
 		if err != bcrypt.ErrMismatchedHashAndPassword {
-			logger.Error("erorr comparing hash and password", "error", err)
+			logger.Error("error comparing hash and password", "error", err)
 		}
-		return helpers.InputError(e, to.StringPtr("InvalidRequest"))
+		return wrongCredentials(e)
+	}
+	if repo.Repo.Did == "" {
+		return wrongCredentials(e)
+	}
+
+	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo.Repo)
+	if err != nil {
+		logger.Error("checking second factor", "error", err)
+		return helpers.ServerError(e, nil)
 	}
 
 	// The Bluesky app shows its "check your email" code box for any
@@ -112,6 +126,9 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	token := ""
 	if req.AuthFactorToken != nil {
 		token = *req.AuthFactorToken
+	}
+	if !hasSecondFactor && token != "" {
+		return secondFactorXrpcError(e, secondFactorInvalid, "")
 	}
 	res, err := s.checkSecondFactor(ctx, &repo, token)
 	if errors.Is(err, errYubiCloudUnavailable) {
@@ -125,13 +142,18 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 	if res != secondFactorOK {
-		return secondFactorXrpcError(e, res)
-	}
-
-	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo.Repo)
-	if err != nil {
-		logger.Error("checking second factor", "error", err)
-		return helpers.ServerError(e, nil)
+		prompt := "Enter the code from your authenticator app or security key, or a backup code"
+		if res == secondFactorRequired {
+			creds, err := s.getTwoFactorCredentials(ctx, repo.Repo.Did)
+			if err != nil {
+				logger.Error("checking second factor", "error", err)
+				return helpers.ServerError(e, nil)
+			}
+			if len(creds) == 0 {
+				prompt = "A sign in code has been sent to your email address"
+			}
+		}
+		return secondFactorXrpcError(e, res, prompt)
 	}
 
 	// As in the reference PDS, a taken-down account gets no session unless the
@@ -164,10 +186,36 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	})
 }
 
+// maxPasswordLength is the longest password worth checking, counted as the
+// reference counts it, in UTF-16 code units (OLD_PASSWORD_MAX_LENGTH in
+// account-manager/helpers/scrypt.ts).
+const maxPasswordLength = 512
+
+func passwordLength(password string) int {
+	n := 0
+	for _, r := range password {
+		n += utf16.RuneLen(r)
+	}
+	return n
+}
+
+// unknownAccountHash is the hash of a random password nobody has kept.
+const unknownAccountHash = "$2a$10$pv9sg7aftxy1xG60abwUSOKQEfYivz1q3vQTKfxUybF9oBZXtjqoK"
+
+// wrongCredentials is the one answer to a sign-in that names no account and to
+// one with the wrong password.
+func wrongCredentials(e echo.Context) error {
+	return authRequired(e, "AuthenticationRequired", "Invalid identifier or password")
+}
+
 // accountTakedownError is the reference PDS's AuthRequiredError for a
 // taken-down account.
 func accountTakedownError(e echo.Context) error {
-	return e.JSON(http.StatusUnauthorized, map[string]string{"error": "AccountTakedown", "message": "Account has been taken down"})
+	return authRequired(e, "AccountTakedown", "Account has been taken down")
+}
+
+func authRequired(e echo.Context, name, message string) error {
+	return e.JSON(http.StatusUnauthorized, map[string]string{"error": name, "message": message})
 }
 
 func (s *Server) clearTwoFactorCode(ctx context.Context, did string) error {

@@ -10,7 +10,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/totp"
 	"github.com/haileyok/cocoon/internal/yubicloud"
@@ -289,11 +288,11 @@ func stripCodeSeparators(code string) string {
 }
 
 // codeMatches reports whether submitted equals the stored code, ignoring
-// separators so a dashed code and a bare one are both accepted.
+// case, and separators so a dashed code and a bare one are both accepted.
 func codeMatches(stored, submitted string) bool {
 	return subtle.ConstantTimeCompare(
 		[]byte(stripCodeSeparators(stored)),
-		[]byte(stripCodeSeparators(submitted)),
+		[]byte(strings.ToUpper(stripCodeSeparators(submitted))),
 	) == 1
 }
 
@@ -351,19 +350,20 @@ func (s *Server) regenerateBackupCodes(ctx context.Context, did string) ([]strin
 
 // secondFactorXrpcError maps a non-OK result to the XRPC response the
 // Bluesky app understands. AuthFactorTokenRequired makes it show its code
-// box; "Token is invalid" makes it highlight that box as wrong.
-func secondFactorXrpcError(e echo.Context, res secondFactorResult) error {
+// box; "Token is invalid" makes it highlight that box as wrong. prompt tells
+// people with other apps where to find a code.
+func secondFactorXrpcError(e echo.Context, res secondFactorResult, prompt string) error {
 	switch res {
 	case secondFactorRequired:
-		return helpers.InputError(e, to.StringPtr("AuthFactorTokenRequired"))
+		return authRequired(e, "AuthFactorTokenRequired", prompt)
 	case secondFactorExpired:
-		return helpers.ExpiredTokenError(e)
+		return sessionTokenError(e, "ExpiredToken", "Token is expired")
 	case secondFactorLocked:
 		return e.JSON(429, map[string]string{
 			"error":   "RateLimitExceeded",
 			"message": "Too many incorrect codes. Try again in a few minutes.",
 		})
 	default:
-		return helpers.InvalidTokenError(e)
+		return sessionTokenError(e, "InvalidToken", "Token is invalid")
 	}
 }
