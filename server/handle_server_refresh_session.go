@@ -9,12 +9,15 @@ import (
 )
 
 type ComAtprotoServerRefreshSessionResponse struct {
-	AccessJwt  string  `json:"accessJwt"`
-	RefreshJwt string  `json:"refreshJwt"`
-	Handle     string  `json:"handle"`
-	Did        string  `json:"did"`
-	Active     bool    `json:"active"`
-	Status     *string `json:"status,omitempty"`
+	AccessJwt       string  `json:"accessJwt"`
+	RefreshJwt      string  `json:"refreshJwt"`
+	Handle          string  `json:"handle"`
+	Did             string  `json:"did"`
+	Email           string  `json:"email"`
+	EmailConfirmed  bool    `json:"emailConfirmed"`
+	EmailAuthFactor bool    `json:"emailAuthFactor"`
+	Active          bool    `json:"active"`
+	Status          *string `json:"status,omitempty"`
 }
 
 func (s *Server) handleRefreshSession(e echo.Context) error {
@@ -38,12 +41,21 @@ func (s *Server) handleRefreshSession(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
+	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo.Repo)
+	if err != nil {
+		logger.Error("checking second factor", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+
 	return e.JSON(200, ComAtprotoServerRefreshSessionResponse{
-		AccessJwt:  sess.AccessToken,
-		RefreshJwt: sess.RefreshToken,
-		Handle:     repo.Handle,
-		Did:        repo.Repo.Did,
-		Active:     repo.Active(),
-		Status:     repo.Status(),
+		AccessJwt:       sess.AccessToken,
+		RefreshJwt:      sess.RefreshToken,
+		Handle:          repo.Handle,
+		Did:             repo.Repo.Did,
+		Email:           repo.Email,
+		EmailConfirmed:  repo.EmailConfirmedAt != nil,
+		EmailAuthFactor: hasSecondFactor,
+		Active:          repo.Active(),
+		Status:          repo.Status(),
 	})
 }

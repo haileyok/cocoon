@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
@@ -317,6 +319,26 @@ func TestSessionTokenErrors(t *testing.T) {
 		}
 		if code, _, body := refresh(s, sess.RefreshToken); code != 200 {
 			t.Fatalf("the session itself: %d %v", code, body)
+		}
+	})
+}
+
+// The official client calls getSession after a refresh that doesn't say these.
+func TestRefreshSessionReturnsEmail(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		mustExec(t, s, "UPDATE repos SET email_confirmed_at = ?, two_factor_type = ? WHERE did = ?", time.Now().UTC(), models.TwoFactorTypeEmail, acct.Did)
+		code, next, body := refresh(s, mustCreateSession(t, s, acct.Did).RefreshToken)
+		if code != 200 {
+			t.Fatalf("refresh: %d %v", code, body)
+		}
+		_, want := getSession(s, next.AccessToken)
+		delete(body, "accessJwt")
+		delete(body, "refreshJwt")
+		if fmt.Sprint(body) != fmt.Sprint(want) {
+			t.Fatalf("refreshSession says\n%v, getSession\n%v", body, want)
+		}
+		if want["email"] != acct.Email || want["emailConfirmed"] != true || want["emailAuthFactor"] != true {
+			t.Fatalf("getSession: %v", want)
 		}
 	})
 }
