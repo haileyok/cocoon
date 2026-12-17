@@ -117,7 +117,7 @@ S3=1 LOADGEN_FLAGS="-blob-bytes 50000000" perf/net.sh perf/pt.sh video 3 pt:post
 | `pt:timeline.merge` | The same with `-behind` new posts in each account that the AppView hasn't seen, so the server puts them in. |
 | `pt:app` | A guess at an open app's requests: notification counts, chat log, timelines, feeds, profiles. No measurement of a real app is behind the shares. |
 | `pt:unread` | getUnreadCount: the smallest answer, so the cost of passing on itself. |
-| `pt:login`, `pt:refresh` | createSession with a password, refreshSession. |
+| `pt:login`, `pt:login.app`, `pt:refresh` | createSession with the account's password or with one of its `-app-passwords`, refreshSession. |
 | `pt:oauth.par`, `.refresh`, `.getSession`, `.timeline` | OAuth with DPoP proofs, on `-sessions` sessions opened through the sign-in page. |
 | `pt:comeback` | All clients reconnect, refresh and load an app's first screen `-within` a minute, as after a restart. A client that waits longer than a minute for an answer gives up. |
 | `pt:upload`, `pt:post-image`, `pt:getblob` | Blobs of `-blob-bytes`; `post-image` also makes the post. More than 900 KB is a video. |

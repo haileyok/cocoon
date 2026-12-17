@@ -38,6 +38,7 @@ var pt struct {
 	active    int
 	idleConns int
 	within    time.Duration
+	appPws    int
 }
 
 func init() {
@@ -52,6 +53,7 @@ func init() {
 	flag.IntVar(&pt.active, "active", 0, "pt: how many accounts, picked at random, the load comes from (0 = all normal ones)")
 	flag.IntVar(&pt.idleConns, "idle-conns", 0, "pt: client connections that stay open beside the load, each after one request")
 	flag.DurationVar(&pt.within, "within", time.Minute, "pt:comeback: the time in which all clients come back")
+	flag.IntVar(&pt.appPws, "app-passwords", 3, "pt:login.app: how many app passwords each account has")
 	flag.IntVar(&pt.stalled, "stalled", 0, "pt:fanout: more consumers, that never read")
 }
 
@@ -73,6 +75,8 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 		return func(ctx context.Context) { lg.withProbe(ctx, func() { <-ctx.Done() }) }
 	case "pt:login":
 		return workers(lg.loginOp)
+	case "pt:login.app":
+		return workers(lg.appLoginOp)
 	case "pt:refresh":
 		return workers(lg.refreshOp)
 	case "pt:oauth.par":
@@ -112,6 +116,8 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 		return lg.plainStub(ctx)
 	case "pt:timeline.merge":
 		return lg.fallBehind(ctx)
+	case "pt:login.app":
+		return lg.makeAppPasswords(ctx)
 	case "pt:refresh":
 		return lg.openSessions()
 	case "pt:oauth.timeline":
@@ -275,6 +281,37 @@ func (lg *loadgen) loginOp(ctx context.Context, r *rand.Rand) {
 	a := lg.anyone(r)
 	lg.timed(ctx, "server.createSession", func() (int64, error) {
 		return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": a.Password}}, nil)
+	})
+}
+
+// appPasswords are by DID.
+var appPasswords = map[string][]string{}
+
+func (lg *loadgen) makeAppPasswords(ctx context.Context) error {
+	start := time.Now()
+	var mu sync.Mutex
+	err := forEach(ctx, lg.normal, 16, func(a *pclient.Account) error {
+		for i := range pt.appPws {
+			var out struct{ Password string }
+			if _, err := lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createAppPassword", Token: a.Token, Body: map[string]string{"name": fmt.Sprint("bot ", i)}}, &out); err != nil {
+				return err
+			}
+			mu.Lock()
+			appPasswords[a.DID] = append(appPasswords[a.DID], out.Password)
+			mu.Unlock()
+		}
+		return nil
+	})
+	log.Printf("made %d app passwords for each of %d accounts in %s", pt.appPws, len(lg.normal), time.Since(start).Round(time.Millisecond))
+	return err
+}
+
+// appLoginOp signs in as bots do, with an app password.
+func (lg *loadgen) appLoginOp(ctx context.Context, r *rand.Rand) {
+	a := lg.anyone(r)
+	pws := appPasswords[a.DID]
+	lg.timed(ctx, "server.createSession(app)", func() (int64, error) {
+		return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": pws[r.IntN(len(pws))]}}, nil)
 	})
 }
 
