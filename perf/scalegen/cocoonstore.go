@@ -2,8 +2,12 @@ package main
 
 import (
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/firehose"
@@ -21,10 +25,7 @@ type cocoonStore struct {
 	db       *database
 	seq      *database // the reference's sequencer.sqlite
 	outcomes []*outcome
-	password string
-	next     int64 // the next event's seq in cocoon
-	blobs    int64 // rows
-	events   int
+	progress
 }
 
 var (
@@ -49,43 +50,67 @@ const (
 	blobPartSize   = 0x10000
 )
 
-// write adds everything in the spill.
+// write adds what is in the spill and not in the databases yet. On SIGTERM it
+// saves how far it came and returns errStopped.
 func (s *cocoonStore) write(sp *spill) error {
 	type batch struct {
 		commits []*spilled
 		err     error
 	}
-	// Read ahead: decoding and sorting take about as long as writing.
-	batches := make([]chan batch, len(sp.parts))
-	slots := make(chan struct{}, 4)
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, os.Interrupt)
+	defer signal.Stop(stop)
+	// Read one part ahead: decoding and sorting take about as long as writing. The
+	// last parts take several GB each.
+	batches, slot := make([]chan batch, len(sp.sizes)), make(chan struct{}, 1)
 	for i := range batches {
 		batches[i] = make(chan batch, 1)
 	}
 	go func() {
-		for i := range batches {
-			slots <- struct{}{}
-			go func() {
-				c, err := sp.read(i)
-				batches[i] <- batch{c, err}
-			}()
+		for i := s.Part; i < len(batches); i++ {
+			slot <- struct{}{}
+			c, err := sp.read(i)
+			batches[i] <- batch{c, err}
 		}
 	}()
-	began, done := time.Now(), 0
-	for i := range batches {
-		b := <-batches[i]
-		<-slots
+	var total, before int64
+	for i, n := range sp.sizes {
+		total += n
+		if i < s.Part {
+			before += n
+		}
+	}
+	began, said, first, done := time.Now(), time.Now(), s.Commits, before
+	for ; s.Part < len(batches); s.Part++ {
+		b := <-batches[s.Part]
+		<-slot
 		if b.err != nil {
 			return b.err
 		}
-		for _, c := range b.commits {
-			if err := s.add(c); err != nil {
+		for ; s.Commit < len(b.commits); s.Commit++ {
+			select {
+			case <-stop:
+				if err := errors.Join(s.db.close(), s.seq.close()); err != nil {
+					return err
+				}
+				return errors.Join(s.save(sp.dir), errStopped)
+			default:
+			}
+			if err := s.add(b.commits[s.Commit]); err != nil {
 				return err
 			}
+			b.commits[s.Commit] = nil
+			s.Commits++
+			if time.Since(said) > time.Minute {
+				said = time.Now()
+				at := done + sp.sizes[s.Part]*int64(s.Commit)/int64(len(b.commits))
+				left := time.Duration(float64(time.Since(began)) / float64(max(at-before, 1)) * float64(total-at))
+				log.Printf("cocoon.db: part %d of %d, %d commits, %.0f/s, %.1f of %.1f GB, %s left at this rate", s.Part+1, len(batches), s.Commits,
+					float64(s.Commits-first)/time.Since(began).Seconds(), float64(at)/1e9, float64(total)/1e9, left.Round(time.Minute))
+			}
 		}
-		done += len(b.commits)
-		if (i+1)%max(len(batches)/20, 1) == 0 {
-			log.Printf("cocoon.db: part %d of %d, %d commits, %.0f/s", i+1, len(batches), done, float64(done)/time.Since(began).Seconds())
-		}
+		done += sp.sizes[s.Part]
+		s.Commit = 0
 	}
 	return nil
 }
@@ -103,7 +128,7 @@ func (s *cocoonStore) add(c *spilled) error {
 		if err := exec(insertActor, a.did, a.handle); err != nil {
 			return err
 		}
-		if err := exec(insertRepo, a.did, created, a.email(), created, s.password, a.sessionVersion(), s.m.signingKey(a).Bytes(), s.m.kemKey(a).Bytes(), o.rev, cidBytes(o.root), "", prefs, int64(0), int64(0), "none", int64(0), int64(0)); err != nil {
+		if err := exec(insertRepo, a.did, created, a.email(), created, s.Password, a.sessionVersion(), s.m.signingKey(a).Bytes(), s.m.kemKey(a).Bytes(), o.rev, cidBytes(o.root), "", prefs, int64(0), int64(0), "none", int64(0), int64(0)); err != nil {
 			return err
 		}
 		if err := exec(insertBlobIndex, a.did, "", "", int64(1), o.rev); err != nil {
@@ -111,14 +136,14 @@ func (s *cocoonStore) add(c *spilled) error {
 		}
 	}
 	for _, b := range c.uploads {
-		s.blobs++
-		if err := exec(insertBlob, s.blobs, atmos.NewTID(c.t-1000, 0).String(), a.did, cidBytes(b.cid), int64(1), "sqlite", "image/jpeg", int64(b.size), int64(0)); err != nil {
+		s.Blobs++
+		if err := exec(insertBlob, s.Blobs, atmos.NewTID(c.t-1000, 0).String(), a.did, cidBytes(b.cid), int64(1), "sqlite", "image/jpeg", int64(b.size), int64(0)); err != nil {
 			return err
 		}
 		data := s.m.blobData(a, b.n)
 		for i := int64(0); len(data) > 0; i++ {
 			n := min(len(data), blobPartSize)
-			if err := exec(insertBlobPart, s.blobs, i, data[:n]); err != nil {
+			if err := exec(insertBlobPart, s.Blobs, i, data[:n]); err != nil {
 				return err
 			}
 			data = data[n:]
@@ -231,16 +256,16 @@ func (s *cocoonStore) announce(a *account, c *spilled) error {
 }
 
 func (s *cocoonStore) event(a *account, t int64, e *firehose.Event, refType string, ref []byte) error {
-	e.SetSeq(s.next)
+	e.SetSeq(s.Next)
 	typ, did, data, err := e.MarshalStored()
 	if err != nil {
 		return fmt.Errorf("an event of %s: %w", a.did, err)
 	}
-	if err := s.db.exec(insertEvent, s.next, sqliteTime(t), did, typ, data); err != nil {
+	if err := s.db.exec(insertEvent, s.Next, sqliteTime(t), did, typ, data); err != nil {
 		return err
 	}
-	s.next++
-	s.events++
+	s.Next++
+	s.Events++
 	return s.seq.exec(insertRefEvent, a.did, refType, ref, int64(0), iso(t))
 }
 

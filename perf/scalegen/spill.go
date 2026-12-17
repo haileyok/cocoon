@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"cmp"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,6 +27,7 @@ type spill struct {
 	from  int64
 	step  int64
 	parts []*part
+	sizes []int64 // of the parts, when it was opened for reading
 }
 
 type part struct {
@@ -41,7 +44,7 @@ func newSpill(dir string, from, to int64, n int) (*spill, error) {
 	}
 	s := &spill{dir: dir, from: from, step: (to-from)/int64(n) + 1}
 	for i := range n {
-		f, err := os.Create(filepath.Join(dir, fmt.Sprintf("part-%04d", i)))
+		f, err := os.Create(s.path(i))
 		if err != nil {
 			return nil, err
 		}
@@ -49,6 +52,22 @@ func newSpill(dir string, from, to int64, n int) (*spill, error) {
 	}
 	return s, nil
 }
+
+// openSpill opens one that was closed.
+func openSpill(dir string) (*spill, error) {
+	s := &spill{dir: dir}
+	for {
+		info, err := os.Stat(s.path(len(s.sizes)))
+		if errors.Is(err, fs.ErrNotExist) && len(s.sizes) > 0 {
+			return s, nil
+		} else if err != nil {
+			return nil, err
+		}
+		s.sizes = append(s.sizes, info.Size())
+	}
+}
+
+func (s *spill) path(i int) string { return filepath.Join(s.dir, fmt.Sprintf("part-%04d", i)) }
 
 func (s *spill) add(t int64, b []byte) error {
 	p := s.parts[min(max((t-s.from)/s.step, 0), int64(len(s.parts)-1))]
@@ -87,7 +106,7 @@ type spilled struct {
 
 // read returns the commits of part i in the order of time.
 func (s *spill) read(i int) ([]*spilled, error) {
-	b, err := os.ReadFile(filepath.Join(s.dir, fmt.Sprintf("part-%04d", i)))
+	b, err := os.ReadFile(s.path(i))
 	if err != nil {
 		return nil, err
 	}

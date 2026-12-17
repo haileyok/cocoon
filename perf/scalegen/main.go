@@ -73,6 +73,7 @@ func runMake(args []string, write bool) error {
 	name := fs.String("name", "", "cocoon-NAME and ref-NAME are written")
 	workers := fs.Int("workers", runtime.GOMAXPROCS(0), "accounts written at the same time")
 	cache := fs.Int("cache-mb", 16384, "SQLite's page cache for cocoon's database")
+	resume := fs.Bool("resume", false, "go on with a set whose reference stores are finished; give the same flags as before")
 	limit := fs.Float64("write-mb", 0, "most MB to write to disk a second (0: no limit)")
 	fs.IntVar(&p.Accounts, "accounts", 2000, "")
 	fs.Uint64Var(&p.Seed, "seed", 1, "")
@@ -89,18 +90,35 @@ func runMake(args []string, write bool) error {
 	fs.IntVar(&p.BlobKB, "blob-kb", 60, "mean size of a blob")
 	fs.Float64Var(&p.PrefsShare, "prefs-share", 0.5, "accounts with saved preferences")
 	_ = fs.Parse(args)
+	if write && (*base == "" || *out == "" || *name == "") {
+		return fmt.Errorf("-base, -out and -name are required")
+	}
+	cocoonState, refState := filepath.Join(*out, "cocoon-"+*name), filepath.Join(*out, "ref-"+*name)
+	if *resume {
+		var err error
+		if p.Now, err = madeAt(p, refState); err != nil {
+			return err
+		}
+	}
 	m := newModel(p)
 	m.describe()
 	if !write {
 		return nil
 	}
-	if *base == "" || *out == "" || *name == "" {
-		return fmt.Errorf("-base, -out and -name are required")
-	}
 	if err := throttleWrites(*limit); err != nil {
 		return err
 	}
-	return m.make(*base, filepath.Join(*out, "cocoon-"+*name), filepath.Join(*out, "ref-"+*name), *workers, *cache)
+	var outcomes []*outcome
+	var err error
+	if *resume {
+		outcomes, err = m.readOutcomes(refState)
+	} else {
+		outcomes, err = m.makeAccounts(*base, cocoonState, refState, *workers)
+	}
+	if err != nil {
+		return err
+	}
+	return m.makeCocoon(*base, cocoonState, refState, outcomes, *cache)
 }
 
 // describe prints the shape of the population.
@@ -129,21 +147,21 @@ func (m *model) describe() {
 	log.Printf("%d imported, %d wrote in the last 30 days", imported, active)
 }
 
-func (m *model) make(base, cocoonState, refState string, workers, cacheMB int) error {
+// makeAccounts writes the reference's stores, and the commits for makeCocoon.
+func (m *model) makeAccounts(base, cocoonState, refState string, workers int) ([]*outcome, error) {
 	began := time.Now()
 	for from, to := range map[string]string{filepath.Join(base, "cocoon"): cocoonState, filepath.Join(base, "ref"): refState} {
 		if _, err := os.Stat(to); err == nil {
-			return fmt.Errorf("%s exists", to)
+			return nil, fmt.Errorf("%s exists", to)
 		}
 		if err := os.CopyFS(to, os.DirFS(from)); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	sp, err := newSpill(cocoonState+".spill", m.start-usHour, m.now, min(max(m.Accounts/200, 8), 500))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer os.RemoveAll(sp.dir)
 	outcomes := make([]*outcome, len(m.accts))
 	order := make([]int, len(m.accts))
 	for i := range order {
@@ -181,31 +199,49 @@ func (m *model) make(base, cocoonState, refState string, workers, cacheMB int) e
 	}
 	wg.Wait()
 	if e := failed.Load(); e != nil {
-		return *e
+		return nil, *e
 	}
 	if err := sp.close(); err != nil {
-		return err
+		return nil, err
 	}
 	log.Printf("the reference's account stores took %s", time.Since(began).Round(time.Second))
-	if err := m.refAccounts(refState, outcomes); err != nil {
-		return err
-	}
+	return outcomes, m.refAccounts(refState, outcomes)
+}
 
-	s := &cocoonStore{m: m, outcomes: outcomes, next: m.start / 1e6}
-	if s.password, err = password.Hash(accountPassword); err != nil {
+// makeCocoon writes cocoon's database and both event logs from the spill.
+func (m *model) makeCocoon(base, cocoonState, refState string, outcomes []*outcome, cacheMB int) error {
+	began := time.Now()
+	sp, err := openSpill(cocoonState + ".spill")
+	if err != nil {
 		return err
 	}
-	if s.db, err = openDatabase(filepath.Join(cocoonState, "data", "cocoon.db"), cacheMB<<10); err != nil {
+	s := &cocoonStore{m: m, outcomes: outcomes, progress: progress{Next: m.start / 1e6}}
+	cocoonDB, seqDB := filepath.Join(cocoonState, "data", "cocoon.db"), filepath.Join(refState, "data", "sequencer.sqlite")
+	saved, err := s.progress.load(sp.dir)
+	if err != nil {
 		return err
 	}
-	if s.seq, err = openDatabase(filepath.Join(refState, "data", "sequencer.sqlite"), 64<<10); err != nil {
+	if !saved { // what a run left that was killed is no database
+		if err := cmp.Or(copyFile(cocoonDB, filepath.Join(base, "cocoon", "data", "cocoon.db")), copyFile(seqDB, filepath.Join(base, "ref", "data", "sequencer.sqlite"))); err != nil {
+			return err
+		}
+		if s.Password, err = password.Hash(accountPassword); err != nil {
+			return err
+		}
+	}
+	if s.db, err = openDatabase(cocoonDB, cacheMB<<10); err != nil {
 		return err
 	}
-	if err := s.db.exec("DELETE FROM event_log_starts"); err != nil {
+	if s.seq, err = openDatabase(seqDB, 64<<10); err != nil {
 		return err
 	}
-	if err := s.db.exec(insert("event_log_starts", "id", "seq"), int64(1), s.next); err != nil {
-		return err
+	if !saved {
+		if err := s.db.exec("DELETE FROM event_log_starts"); err != nil {
+			return err
+		}
+		if err := s.db.exec(insert("event_log_starts", "id", "seq"), int64(1), s.Next); err != nil {
+			return err
+		}
 	}
 	if err := s.write(sp); err != nil {
 		return err
@@ -220,8 +256,8 @@ func (m *model) make(base, cocoonState, refState string, workers, cacheMB int) e
 	for _, o := range outcomes {
 		records += o.records
 	}
-	log.Printf("%d records, %d commits, %d blobs, %d events, in %s", records, commits.Load(), s.blobs, s.events, time.Since(began).Round(time.Second))
-	about, err := json.MarshalIndent(map[string]any{"params": m.params, "records": records, "commits": commits.Load(), "blobs": s.blobs, "events": s.events}, "", " ")
+	log.Printf("%d records, %d commits, %d blobs, %d events, in %s", records, s.Commits, s.Blobs, s.Events, time.Since(began).Round(time.Second))
+	about, err := json.MarshalIndent(map[string]any{"params": m.params, "records": records, "commits": s.Commits, "blobs": s.Blobs, "events": s.Events}, "", " ")
 	if err != nil {
 		return err
 	}
@@ -230,5 +266,5 @@ func (m *model) make(base, cocoonState, refState string, workers, cacheMB int) e
 			return err
 		}
 	}
-	return nil
+	return os.RemoveAll(sp.dir)
 }
