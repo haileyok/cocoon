@@ -112,7 +112,8 @@ func TestCreateAccountRefusals(t *testing.T) {
 }
 
 // TestCreateAccountUsesAnInviteThatIsNotRequired: a code that is sent must be
-// good and is used up, also where none is needed.
+// good and is used up, also where none is needed. It is then the last thing
+// checked, where a required one comes before the handle and the address.
 func TestCreateAccountUsesAnInviteThatIsNotRequired(t *testing.T) {
 	w := newSignupWorld(t, signupDBs(t, "sqlite")(), "new")
 	defer w.stopRelay()
@@ -120,8 +121,14 @@ func TestCreateAccountUsesAnInviteThatIsNotRequired(t *testing.T) {
 	if _, failure := w.signUp(t.Context(), map[string]any{"inviteCode": "nope"}); failure != signupInviteTaken {
 		t.Errorf("a code that doesn't exist: %q", failure)
 	}
+	if n := w.count("pending_signups", "true"); n != 0 {
+		t.Errorf("a code that doesn't exist: %d DIDs made", n)
+	}
 	if _, failure := w.signUp(t.Context(), nil); failure != "" {
 		t.Fatal(failure)
+	}
+	if _, failure := w.signUp(t.Context(), map[string]any{"inviteCode": "nope"}); failure != "400 Handle already taken: "+signupHandle {
+		t.Errorf("a taken handle, and a code that doesn't exist: %q", failure)
 	}
 	if n := w.s.inviteRemaining(t, signupInvite); n != 2 {
 		t.Errorf("%d uses remain, want 2", n)

@@ -78,6 +78,19 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	return e.JSON(http.StatusOK, res)
 }
 
+// checkInvite refuses a code that can't be used. The account uses it when it is
+// stored; this only spares a signup that can't succeed from publishing a DID.
+func (s *Server) checkInvite(ctx context.Context, code string) error {
+	var usable int64
+	if err := s.db.Client().WithContext(ctx).Model(&models.InviteCode{}).Where(usableInvite, code).Count(&usable).Error; err != nil {
+		return fmt.Errorf("looking up the invite code: %w", err)
+	}
+	if usable == 0 {
+		return errInviteCode("Provided invite code not available")
+	}
+	return nil
+}
+
 // createAccount checks a signup in the reference's order, so that a request
 // with several faults is told of the same one, and creates the account.
 func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountResponse, error) {
@@ -141,16 +154,9 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 		return nil, err
 	}
 
-	// The account uses the code when it is stored. This only spares a signup
-	// that can't succeed from publishing a DID. A code that isn't required is
-	// used all the same.
-	if request.InviteCode != "" {
-		var usable int64
-		if err := s.db.Client().WithContext(ctx).Model(&models.InviteCode{}).Where(usableInvite, request.InviteCode).Count(&usable).Error; err != nil {
-			return nil, fmt.Errorf("looking up the invite code: %w", err)
-		}
-		if usable == 0 {
-			return nil, errInviteCode("Provided invite code not available")
+	if s.config.RequireInvite {
+		if err := s.checkInvite(ctx, request.InviteCode); err != nil {
+			return nil, err
 		}
 	}
 
@@ -216,6 +222,13 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 	} else if in.recoveryKey != "" {
 		if _, err := atcrypto.ParsePublicDIDKey(in.recoveryKey); err != nil {
 			return nil, xrpc.ErrInvalidRequest("Invalid recovery key")
+		}
+	}
+	// A code that isn't required is used all the same. The reference finds out
+	// last whether it can be, when it stores the account.
+	if !s.config.RequireInvite && request.InviteCode != "" {
+		if err := s.checkInvite(ctx, request.InviteCode); err != nil {
+			return nil, err
 		}
 	}
 	pw := request.Password
