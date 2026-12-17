@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -336,6 +337,9 @@ type ImportRecord struct {
 	Data       []byte
 }
 
+// ErrRootCount means that a CAR names no root, or several.
+var ErrRootCount = errors.New("expected one root")
+
 // ReadImport checks a repository CAR for import into did's account, using
 // the CAR alone: well-framed sections, one root, a version 3 commit for
 // did, a complete and canonical tree, and record keys and records cocoon
@@ -353,12 +357,15 @@ func ReadImport(ctx context.Context, body []byte, did string) (*Import, error) {
 		}
 		remaining = remaining[n+int(size):]
 	}
+	if rootless, _ := carutil.Header(); bytes.HasPrefix(body, rootless) { // which atmos doesn't read
+		return nil, ErrRootCount
+	}
 	cs, err := carutil.NewReader(bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	if len(cs.Roots) != 1 {
-		return nil, fmt.Errorf("expected one CAR root")
+		return nil, ErrRootCount
 	}
 	im := &Import{Root: cs.Roots[0], Store: mst.NewMemBlockStore()}
 	for {

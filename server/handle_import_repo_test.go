@@ -3,10 +3,12 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -28,8 +30,9 @@ import (
 
 func callImportRepo(t *testing.T, s *Server, acct *testAccount, body io.Reader) (int, string) {
 	t.Helper()
-	c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.importRepo", "", map[string]string{"content-type": "application/octet-stream"})
+	c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.importRepo", "", map[string]string{"content-type": "application/vnd.ipld.car"})
 	c.Request().Body = io.NopCloser(body)
+	c.Request().ContentLength = -1
 	repo, err := s.getRepoActorByDid(context.Background(), acct.Did)
 	if err != nil {
 		t.Fatalf("getRepoActorByDid: %v", err)
@@ -132,5 +135,50 @@ func TestImportRepoStoresOnlyReachableBlocks(t *testing.T) {
 	}
 	if _, got, err := repomodel.VerifyRepo(stored, repomodel.CID(repo.Root), key.PublicKey()); err != nil || !maps.Equal(got, records) {
 		t.Fatalf("stored repo: %v, records %v", err, got)
+	}
+}
+
+// What is wrong with the request, or with the roots of its CAR, is told in the
+// reference's words.
+func TestImportRepoAnswers(t *testing.T) {
+	s := newRoutedTestServer(t)
+	account := s.createTestAccount(t, "alice.test")
+	repo, err := s.getRepoActorByDid(t.Context(), account.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := s.createSession(t.Context(), &repo.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := repomodel.EncodeCBOR(map[string]any{"n": int64(1)})
+	root := repomodel.SumCID(block)
+	twoRoots := repomodel.WriteCAR([]repomodel.CID{root, root}, []repomodel.Block{{CID: root, Data: block}})
+	const car = "application/vnd.ipld.car"
+	for _, tc := range []struct {
+		name, contentType string
+		body              []byte
+		want              string
+	}{
+		{"nothing", "", nil, "A request body is expected but none was provided"},
+		{"no content type", "", twoRoots, "Request encoding (Content-Type) required but not provided"},
+		{"another content type", "application/json", twoRoots, "Wrong request encoding (Content-Type): application/json"},
+		{"two roots", car, twoRoots, "expected one root"},
+		{"no root", car, []byte("\x11\xa2eroots\x80gversion\x01"), "expected one root"},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.repo.importRepo", bytes.NewReader(tc.body))
+		r.Header.Set("Authorization", "Bearer "+session.AccessToken)
+		if tc.contentType != "" {
+			r.Header.Set("Content-Type", tc.contentType)
+		}
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		var got authAnswer
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if want := (authAnswer{0, "InvalidRequest", tc.want}); w.Code != 400 || got != want {
+			t.Errorf("%s:\n got %d %v\nwant 400 %v", tc.name, w.Code, got, want)
+		}
 	}
 }
