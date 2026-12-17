@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -121,7 +120,7 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 			return nil, err
 		}
 
-		metadata, err = validateAndParseMetadata(u.href(), b)
+		metadata, err = parseMetadata(u.href(), b)
 		if err != nil {
 			return nil, err
 		}
@@ -166,182 +165,6 @@ func (cm *Manager) getClientJwks(ctx context.Context, clientId, jwksUri string) 
 	}
 
 	return jwks, nil
-}
-
-func validateAndParseMetadata(clientId string, b []byte) (*Metadata, error) {
-	var metadataMap map[string]any
-	if err := json.Unmarshal(b, &metadataMap); err != nil {
-		return nil, &documentError{reason: "Unable to parse response as JSON", cause: err}
-	}
-
-	_, jwksOk := metadataMap["jwks"].(string)
-	_, jwksUriOk := metadataMap["jwks_uri"].(string)
-	if jwksOk && jwksUriOk {
-		return nil, invalidMetadata("jwks_uri and jwks are mutually exclusive")
-	}
-
-	for _, k := range []string{
-		"default_max_age",
-		"userinfo_signed_response_alg",
-		"id_token_signed_response_alg",
-		"userinfo_encryhpted_response_alg",
-		"authorization_encrypted_response_enc",
-		"authorization_encrypted_response_alg",
-		"tls_client_certificate_bound_access_tokens",
-	} {
-		_, kOk := metadataMap[k]
-		if kOk {
-			return nil, invalidMetadata(`Unsupported "%s" parameter`, k)
-		}
-	}
-
-	var metadata Metadata
-	if err := json.Unmarshal(b, &metadata); err != nil {
-		return nil, &documentError{reason: "Unable to parse response as JSON", cause: err}
-	}
-
-	if metadata.ClientURI != "" {
-		u, err := parseWebURL(metadata.ClientURI)
-		if err != nil || isLocalHostname(u.host) {
-			return nil, invalidMetadata("client_uri hostname is invalid")
-		}
-	}
-
-	if metadata.Scope == "" {
-		return nil, invalidMetadata("Missing scope property")
-	}
-
-	scopes := strings.Split(metadata.Scope, " ")
-	if !slices.Contains(scopes, "atproto") {
-		return nil, invalidMetadata(`Missing "atproto" scope`)
-	}
-
-	scopesMap := map[string]bool{}
-	for _, scope := range scopes {
-		if scopesMap[scope] {
-			return nil, invalidMetadata(`Duplicate scope "%s"`, scope)
-		}
-
-		// TODO: check for unsupported scopes
-
-		scopesMap[scope] = true
-	}
-
-	grantTypesMap := map[string]bool{}
-	for _, gt := range metadata.GrantTypes {
-		if grantTypesMap[gt] {
-			return nil, invalidMetadata(`Duplicate grant type "%s"`, gt)
-		}
-
-		switch gt {
-		case "implicit":
-			return nil, invalidMetadata(`Grant type "%s" is not allowed`, gt)
-		case "authorization_code", "refresh_token":
-			// TODO check if this grant type is supported
-		default:
-			return nil, invalidMetadata(`Grant type "%s" is not supported`, gt)
-		}
-
-		grantTypesMap[gt] = true
-	}
-
-	if metadata.ClientID != clientId {
-		return nil, invalidMetadata("client_id does not match")
-	}
-
-	subjectType, subjectTypeOk := metadataMap["subject_type"].(string)
-	if subjectTypeOk && subjectType != "public" {
-		return nil, invalidMetadata(`Only "public" subject_type is supported`)
-	}
-
-	switch metadata.TokenEndpointAuthMethod {
-	case "none":
-		if metadata.TokenEndpointAuthSigningAlg != "" {
-			return nil, invalidMetadata(`token_endpoint_auth_method "none" must not have token_endpoint_auth_signing_alg`)
-		}
-	case "private_key_jwt":
-		if metadata.JWKS == nil && metadata.JWKSURI == nil {
-			return nil, invalidMetadata("private_key_jwt auth method requires jwks or jwks_uri")
-		}
-
-		if metadata.JWKS != nil && len(metadata.JWKS.Keys) == 0 {
-			return nil, invalidMetadata("private_key_jwt auth method requires at least one key in jwks")
-		}
-
-		if metadata.TokenEndpointAuthSigningAlg == "" {
-			return nil, invalidMetadata("Missing token_endpoint_auth_signing_alg client metadata")
-		}
-	default:
-		return nil, invalidMetadata(`Unsupported client authentication method "%s". Make sure "token_endpoint_auth_method" is set to one of: "none", "private_key_jwt"`, metadata.TokenEndpointAuthMethod)
-	}
-
-	if !metadata.DpopBoundAccessTokens {
-		return nil, invalidMetadata(`"dpop_bound_access_tokens" must be true`)
-	}
-
-	if !slices.Contains(metadata.ResponseTypes, "code") {
-		return nil, invalidMetadata(`response_types must include "code"`)
-	}
-
-	if !slices.Contains(metadata.GrantTypes, "authorization_code") {
-		return nil, invalidMetadata(`The "code" response type requires that "grant_types" contains "authorization_code"`)
-	}
-
-	if len(metadata.RedirectURIs) == 0 {
-		return nil, invalidMetadata("At least one redirect_uri is required")
-	}
-
-	if metadata.ApplicationType == "native" && metadata.TokenEndpointAuthMethod != "none" {
-		return nil, invalidMetadata(`Native clients must authenticate using "none" method`)
-	}
-
-	for _, ruri := range metadata.RedirectURIs {
-		u, err := url.Parse(ruri)
-		if err != nil {
-			return nil, invalidRedirectURI("Invalid redirect URI")
-		}
-
-		if u.User != nil && u.User.String() != "" {
-			return nil, invalidRedirectURI("Redirect URI %s must not contain credentials", ruri)
-		}
-
-		switch true {
-		case u.Hostname() == "localhost":
-			return nil, invalidRedirectURI("Loopback redirect URI %s is not allowed (use explicit IPs instead)", ruri)
-		case u.Hostname() == "127.0.0.1", u.Hostname() == "::1":
-			if metadata.ApplicationType != "native" {
-				return nil, invalidRedirectURI("Loopback redirect URIs are only allowed for native apps")
-			}
-
-			if u.Scheme != "http" {
-				return nil, invalidRedirectURI("Loopback redirect URI %s must use HTTP", ruri)
-			}
-		case u.Scheme == "http":
-			return nil, invalidRedirectURI(`Only loopback redirect URIs are allowed to use the "http" scheme`)
-		case u.Scheme == "https":
-			if isLocalHostname(u.Hostname()) {
-				return nil, invalidRedirectURI(`Redirect URI "%s"'s domain name must not be a local hostname`, ruri)
-			}
-		case strings.Contains(u.Scheme, "."):
-			if metadata.ApplicationType != "native" {
-				return nil, invalidRedirectURI("Private-Use URI Scheme redirect URI are only allowed for native apps")
-			}
-
-			revdomain := reverseDomain(u.Scheme)
-
-			if isLocalHostname(revdomain) {
-				return nil, invalidRedirectURI("Private-use URI Scheme redirect URI must not be a local hostname")
-			}
-
-			if strings.HasPrefix(u.String(), fmt.Sprintf("%s://", u.Scheme)) || u.Hostname() != "" || u.Port() != "" {
-				return nil, invalidRedirectURI("Private-Use URI Scheme must be in the form <scheme>:/{path} (notice the single slash!) as per RFC 8252")
-			}
-		default:
-			return nil, invalidRedirectURI("Invalid redirect URI scheme \"%s:\"", u.Scheme)
-		}
-	}
-
-	return &metadata, nil
 }
 
 func isLocalhostClientID(clientId string) bool {
@@ -394,25 +217,4 @@ func buildLocalhostVirtualMetadata(clientId string) (*Metadata, error) {
 		Scope:                   scope,
 		TokenEndpointAuthMethod: "none",
 	}, nil
-}
-
-// isLoopbackHost takes a host as webURL has it, with brackets for IPv6.
-func isLoopbackHost(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "[::1]"
-}
-
-func isLocalHostname(hostname string) bool {
-	pts := strings.Split(hostname, ".")
-	if len(pts) < 2 {
-		return true
-	}
-
-	tld := strings.ToLower(pts[len(pts)-1])
-	return tld == "test" || tld == "local" || tld == "localhost" || tld == "invalid" || tld == "example"
-}
-
-func reverseDomain(domain string) string {
-	pts := strings.Split(domain, ".")
-	slices.Reverse(pts)
-	return strings.Join(pts, ".")
 }

@@ -39,6 +39,9 @@ func parseClientID(clientID string) (*webURL, error) {
 // where it was found (client-manager.ts validateDiscoverableClientMetadata).
 // Serving the document proves control of the client_id's site, and of no other.
 func validateForClientID(id *webURL, metadata *Metadata) error {
+	if metadata.ClientID == "" {
+		return invalidMetadata("client_id is required for discoverable clients")
+	}
 	if metadata.ClientURI != "" {
 		u, err := parseWebURL(metadata.ClientURI)
 		if err != nil || u.origin() != id.origin() {
@@ -53,8 +56,8 @@ func validateForClientID(id *webURL, metadata *Metadata) error {
 	// scheme. Tying it to the client_id keeps one app from registering another's
 	// and being sent its codes.
 	scheme := reverseDomain(id.host)
-	for _, raw := range metadata.RedirectURIs {
-		if u, err := url.Parse(raw); err != nil || (strings.Contains(u.Scheme, ".") && u.Scheme != scheme) {
+	for _, uri := range metadata.RedirectURIs {
+		if used := privateUseScheme(uri); used != "" && used != scheme {
 			return invalidRedirectURI("Private-Use URI Scheme redirect URI, for discoverable client metadata, must be the fully qualified domain name (FQDN) of the client_id, in reverse order (%s:)", scheme)
 		}
 	}
