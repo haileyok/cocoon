@@ -234,8 +234,19 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 			return
 		}
 
-		// now, start buffering events from the live stream
-		em.addSubscriber(sub)
+		// now, start buffering events from the live stream, unless the
+		// consumer is gone: its queue is closed then, and a send on it would
+		// panic and cut the broadcast short for the subscribers after it
+		sub.lk.Lock()
+		gone := sub.cleanedUp
+		if !gone {
+			em.addSubscriber(sub)
+		}
+		sub.lk.Unlock()
+		if gone {
+			close(out)
+			return
+		}
 
 		// ensure that we clean up any return paths from here out, after
 		// having added the subscriber. Note that `out` is not
