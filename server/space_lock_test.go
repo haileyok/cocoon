@@ -55,7 +55,7 @@ func finishesWhileHeld(t *testing.T, what string, fn func()) {
 	select {
 	case <-done:
 	case <-time.After(time.Second):
-		t.Fatalf("%s waits for the space host", what)
+		t.Fatalf("%s waits for what is held", what)
 	}
 }
 
@@ -504,5 +504,33 @@ func TestSpaceWriteRechecksTheAccountUnderTheLock(t *testing.T) {
 			}
 			expectErr(t, r, tc.status, tc.err)
 		})
+	}
+}
+
+// SQLite has one write lock for the whole server. A notification that leaves
+// nothing to record doesn't wait for it.
+func TestSpaceNotificationsTakeNoWriteLockForNothing(t *testing.T) {
+	n := newNotifNet(t)
+	syncer := newNotifSyncer(n.net)
+	notifPutRegistration(t, n.pds1, n.localSpace, syncer.url, "token", time.Now().Add(time.Hour))
+	body, ok := n.notifyBody(n.spaceURI, n.writer.did, makeNotifCommit())
+	if !ok {
+		t.Fatal("could not build the notification body")
+	}
+	tx := n.pds1.s.db.Client().Begin()
+	if tx.Error != nil {
+		t.Fatal(tx.Error)
+	}
+	defer tx.Rollback()
+	finishesWhileHeld(t, "a delivered notification", func() {
+		if err := n.pds1.s.notifyAndQueue(context.Background(), body); err != nil {
+			t.Error(err)
+		}
+	})
+	finishesWhileHeld(t, "an update to syncers", func() {
+		n.pds1.s.deliverSpaceUpdate(context.Background(), notifMustParseRef(t, n.localSpace), map[string]any{"$type": typeRepoRemoved, "repo": "did:plc:gone"}, nextTID(""))
+	})
+	if a, b := len(n.host.callsTo(lxmNotifyRepoUpdate)), len(syncer.callsTo(lxmNotifySpaceUpdate)); a != 1 || b != 1 {
+		t.Errorf("%d notifications and %d updates arrived, want 1 and 1", a, b)
 	}
 }

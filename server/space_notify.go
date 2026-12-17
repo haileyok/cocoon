@@ -155,8 +155,19 @@ func nextRetryAt(attempts int) time.Time {
 	return time.Now().Add(time.Duration(float64(delay) * (0.5 + rand.Float64()/2)))
 }
 
+// clearNotifyRetry drops what is queued for a repo up to a rev. Usually that is
+// nothing, so it looks first: a delete takes SQLite's only write lock even when
+// it finds no rows.
 func (s *Server) clearNotifyRetry(ctx context.Context, repo, spaceURI, rev string) {
-	if err := s.db.Client().WithContext(ctx).Where("repo = ? AND space = ? AND repo_rev <= ?", repo, spaceURI, rev).Delete(&models.SpaceNotificationRetry{}).Error; err != nil {
+	queued := s.db.Client().WithContext(ctx).Where("repo = ? AND space = ? AND repo_rev <= ?", repo, spaceURI, rev).Session(&gorm.Session{})
+	err := queued.Select("repo").Take(&models.SpaceNotificationRetry{}).Error
+	if notFound(err) {
+		return
+	}
+	if err == nil {
+		err = queued.Delete(&models.SpaceNotificationRetry{}).Error
+	}
+	if err != nil {
 		s.logger.Error("could not clear space notification retry", "error", err)
 	}
 }
@@ -279,9 +290,12 @@ func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update m
 	}
 	now := nowISO()
 	var active []models.SpaceNotifyRegistration
+	anyLapsed := false
 	for _, r := range regs {
 		if r.ExpiresAt > now {
 			active = append(active, r)
+		} else if !r.ExpiryNotified {
+			anyLapsed = true
 		}
 	}
 	// In parallel, so a slow endpoint doesn't hold up delivery to the others.
@@ -291,6 +305,9 @@ func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update m
 		}
 	})
 
+	if !anyLapsed {
+		return
+	}
 	var lapsed []models.SpaceNotifyRegistration
 	err = s.db.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var err error
