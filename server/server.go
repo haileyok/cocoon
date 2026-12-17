@@ -875,6 +875,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := dropUnusedRecordIndexes(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
 	}
+	if err := migrateBacklinks(gdb, s.logger); err != nil {
+		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
+	}
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
 	}
