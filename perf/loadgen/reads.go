@@ -26,8 +26,15 @@ type listRecordsOut struct {
 func (lg *loadgen) setupReads(ctx context.Context) error {
 	t := time.Now()
 	type res struct{ recs []knownRecord }
-	out := make(chan res, len(lg.seed.Accounts))
-	err := forEach(ctx, lg.seed.Accounts, 16, func(a *pclient.Account) error {
+	accounts := lg.seed.Accounts
+	for _, a := range accounts {
+		if len(a.Sample) > 0 {
+			lg.sampled = true
+			return nil
+		}
+	}
+	out := make(chan res, len(accounts))
+	err := forEach(ctx, accounts, 16, func(a *pclient.Account) error {
 		var recs []knownRecord
 		for _, col := range []string{"app.bsky.feed.post", "app.bsky.feed.like", "app.bsky.graph.follow"} {
 			var lr listRecordsOut
@@ -61,6 +68,12 @@ func (lg *loadgen) setupReads(ctx context.Context) error {
 }
 
 func (lg *loadgen) pickKnown(r *rand.Rand) knownRecord {
+	for lg.sampled {
+		if a := lg.pickReadAccount(r); len(a.Sample) > 0 {
+			s := a.Sample[r.IntN(len(a.Sample))]
+			return knownRecord{did: a.DID, collection: s[0], rkey: s[1], cid: s[2]}
+		}
+	}
 	// Mostly normal accounts; the big repos' records sit in the same list,
 	// so weight by picking uniformly (each account contributed <= 300).
 	return lg.known[r.IntN(len(lg.known))]
@@ -70,7 +83,7 @@ func (lg *loadgen) pickReadAccount(r *rand.Rand) *pclient.Account {
 	if len(lg.big) > 0 && r.Float64() < lg.cfg.bigFrac {
 		return lg.big[r.IntN(len(lg.big))]
 	}
-	return lg.normal[r.IntN(len(lg.normal))]
+	return lg.any.pick(r)
 }
 
 func (lg *loadgen) get(ctx context.Context, name, nsid string, params url.Values) error {
@@ -113,10 +126,15 @@ func (lg *loadgen) readOp(ctx context.Context, r *rand.Rand) {
 		k := lg.pickKnown(r)
 		p := url.Values{"did": {k.did}}
 		want := 1 + r.IntN(20)
-		for i := 0; i < want*4 && len(p["cids"]) < want; i++ {
-			o := lg.known[r.IntN(len(lg.known))]
+		for i := 0; i < want*4 && len(p["cids"]) < want && !lg.sampled; i++ {
+			o := lg.pickKnown(r)
 			if o.did == k.did {
 				p.Add("cids", o.cid)
+			}
+		}
+		if lg.sampled {
+			for _, s := range lg.byDID[k.did].Sample {
+				p.Add("cids", s[2])
 			}
 		}
 		if len(p["cids"]) == 0 {
@@ -130,7 +148,7 @@ func (lg *loadgen) readOp(ctx context.Context, r *rand.Rand) {
 		a := lg.pickReadAccount(r)
 		lg.get(ctx, "repo.describeRepo", "com.atproto.repo.describeRepo", url.Values{"repo": {a.DID}})
 	case n < 93:
-		a := lg.normal[r.IntN(len(lg.normal))]
+		a := lg.any.pick(r)
 		bs := lg.seed.Blobs[a.DID]
 		if len(bs) == 0 {
 			return
@@ -142,7 +160,7 @@ func (lg *loadgen) readOp(ctx context.Context, r *rand.Rand) {
 			lg.get(ctx, "sync.getRepo(big:"+a.Handle+")", "com.atproto.sync.getRepo", url.Values{"did": {a.DID}})
 			return
 		}
-		a := lg.normal[r.IntN(len(lg.normal))]
+		a := lg.any.pick(r)
 		lg.get(ctx, "sync.getRepo", "com.atproto.sync.getRepo", url.Values{"did": {a.DID}})
 	}
 }

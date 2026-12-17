@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -102,12 +103,17 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 		return err
 	}
 	switch name {
-	case "pt:timeline", "pt:app", "pt:unread", "pt:comeback":
+	case "pt:comeback":
+		if err := lg.openSessions(); err != nil {
+			return err
+		}
+		return lg.plainStub(ctx)
+	case "pt:timeline", "pt:app", "pt:unread":
 		return lg.plainStub(ctx)
 	case "pt:timeline.merge":
 		return lg.fallBehind(ctx)
 	case "pt:refresh":
-		lg.openSessions()
+		return lg.openSessions()
 	case "pt:oauth.timeline":
 		if err := lg.plainStub(ctx); err != nil {
 			return err
@@ -121,7 +127,7 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 	return nil
 }
 
-func (lg *loadgen) anyone(r *rand.Rand) *pclient.Account { return lg.normal[r.IntN(len(lg.normal))] }
+func (lg *loadgen) anyone(r *rand.Rand) *pclient.Account { return lg.any.pick(r) }
 
 // withProbe runs fn while other clients read and write now and then.
 func (lg *loadgen) withProbe(ctx context.Context, fn func()) {
@@ -274,11 +280,15 @@ func (lg *loadgen) loginOp(ctx context.Context, r *rand.Rand) {
 
 var refreshTokens chan string
 
-func (lg *loadgen) openSessions() {
+func (lg *loadgen) openSessions() error {
 	refreshTokens = make(chan string, len(lg.normal))
 	for _, a := range lg.normal {
+		if a.Refresh == "" {
+			return errors.New("the seed file has access tokens but no refresh tokens")
+		}
 		refreshTokens <- a.Refresh
 	}
+	return nil
 }
 
 // refreshOp exchanges a refresh token. Nobody else uses it meanwhile, because

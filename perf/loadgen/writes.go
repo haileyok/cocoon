@@ -19,7 +19,7 @@ func (lg *loadgen) pickWriter(r *rand.Rand) *pclient.Account {
 	case f < lg.cfg.hotFrac+lg.cfg.bigFrac && len(lg.big) > 0:
 		return lg.big[r.IntN(len(lg.big))]
 	default:
-		return lg.normal[r.IntN(len(lg.normal))]
+		return lg.any.pick(r)
 	}
 }
 

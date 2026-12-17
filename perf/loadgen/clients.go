@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,14 +23,32 @@ import (
 // A server with hundreds of thousands of accounts has tens of thousands of
 // clients connected, and they all come back together after a restart.
 
-// someAccounts picks -active accounts, the same ones in every run.
+// someAccounts picks -active accounts, the same ones in every run: those with
+// more weight more likely, and those without any never, if others have some.
 func someAccounts(all []*pclient.Account) []*pclient.Account {
 	if pt.active <= 0 || pt.active >= len(all) {
 		return all
 	}
-	some := make([]*pclient.Account, pt.active)
-	for i, j := range rand.New(rand.NewPCG(5, 6)).Perm(len(all))[:pt.active] {
-		some[i] = all[j]
+	weighted := slices.ContainsFunc(all, func(a *pclient.Account) bool { return a.Weight > 0 })
+	r := rand.New(rand.NewPCG(5, 6))
+	type draw struct {
+		a   *pclient.Account
+		key float64
+	}
+	draws := make([]draw, 0, len(all))
+	for _, a := range all {
+		w := a.Weight
+		if !weighted {
+			w = 1
+		}
+		if w > 0 {
+			draws = append(draws, draw{a, r.ExpFloat64() / w})
+		}
+	}
+	slices.SortFunc(draws, func(x, y draw) int { return cmp.Compare(x.key, y.key) })
+	some := make([]*pclient.Account, min(pt.active, len(draws)))
+	for i := range some {
+		some[i] = draws[i].a
 	}
 	return some
 }
@@ -92,11 +112,7 @@ type comeback struct {
 // time within -within. A client opens a connection, refreshes its session and
 // loads what an app shows first. Then it stays connected.
 func (lg *loadgen) runComeback(ctx context.Context) {
-	select { // the warmup isn't measured
-	case <-time.After(lg.cfg.warmup + 100*time.Millisecond):
-	case <-ctx.Done():
-		return
-	}
+	<-lg.measuring
 	cb := &comeback{clients: len(lg.normal), start: time.Now()}
 	lg.back = cb
 	host := strings.TrimPrefix(lg.cfg.pds, "http://")

@@ -24,11 +24,13 @@ func (lg *loadgen) workload(name string) func(ctx context.Context) {
 	case "writes":
 		return workers(lg.writeOp)
 	case "creates":
-		// Single creates spread evenly over the normal repos, so writers
+		// Single creates spread over the normal repos, so writers
 		// share nothing but SQLite's writer.
 		return workers(func(ctx context.Context, r *rand.Rand) {
-			lg.createRecord(ctx, r, lg.normal[r.IntN(len(lg.normal))])
+			lg.createRecord(ctx, r, lg.any.pick(r))
 		})
+	case "cold-creates":
+		return lg.runColdCreates
 	case "sync-reads":
 		return workers(lg.readOp)
 	case "spaces":
@@ -51,7 +53,7 @@ func (lg *loadgen) workload(name string) func(ctx context.Context) {
 // singleOp is one operation on its own, for measuring the latency and cost of
 // a single endpoint.
 func (lg *loadgen) singleOp(name string) opFunc {
-	acct := func(r *rand.Rand) *pclient.Account { return lg.normal[r.IntN(len(lg.normal))] }
+	acct := func(r *rand.Rand) *pclient.Account { return lg.any.pick(r) }
 	spaceAt := func(n int) opFunc {
 		return func(ctx context.Context, r *rand.Rand) { lg.spaceOpN(ctx, r, n) }
 	}
@@ -72,6 +74,10 @@ func (lg *loadgen) singleOp(name string) opFunc {
 		return spaceAt(88)
 	case "createRecord":
 		return func(ctx context.Context, r *rand.Rand) { lg.createRecord(ctx, r, acct(r)) }
+	case "createRecord.one": // every client writes to the same account
+		return func(ctx context.Context, r *rand.Rand) { lg.createRecord(ctx, r, lg.normal[0]) }
+	case "createRecord.big": // likewise, and it is the largest
+		return func(ctx context.Context, r *rand.Rand) { lg.createRecord(ctx, r, lg.big[len(lg.big)-1]) }
 	case "getLatestCommit":
 		return func(ctx context.Context, r *rand.Rand) {
 			lg.get(ctx, "sync.getLatestCommit", "com.atproto.sync.getLatestCommit", url.Values{"did": {acct(r).DID}})
@@ -158,7 +164,7 @@ func (lg *loadgen) runProd(ctx context.Context) {
 			case n < 970:
 				lg.readOp(ctx, r)
 			default:
-				lg.createRecord(ctx, r, lg.normal[r.IntN(len(lg.normal))])
+				lg.createRecord(ctx, r, lg.any.pick(r))
 			}
 		})
 	})
