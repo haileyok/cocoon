@@ -57,21 +57,28 @@ func writePages(t *testing.T, p *SQLitePool, n int) {
 	}
 }
 
-// waitForWAL waits until the WAL is as ok wants it.
-func waitForWAL(t *testing.T, p *SQLitePool, what string, ok func(total, copied int) bool) {
+// writeUntilStartedOver writes until the WAL has started over. Usually that
+// takes one round, but a checkpoint in the middle of one leaves its rest for
+// later, if that is less than it waits for.
+func writeUntilStartedOver(t *testing.T, p *SQLitePool) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		total, copied, err := p.checkpoint(t.Context(), "NOOP")
-		if err != nil {
+	before, _, err := p.checkpoint(t.Context(), "NOOP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	total := before
+	for range 50 {
+		writePages(t, p, 60)
+		time.Sleep(2 * checkpointPause)
+		writePages(t, p, 1)
+		if total, _, err = p.checkpoint(t.Context(), "NOOP"); err != nil {
 			t.Fatal(err)
 		}
-		if ok(total, copied) {
+		if total < before || total < 50 {
 			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s: the WAL has %d pages, %d of them copied", what, total, copied)
-		}
 	}
+	t.Fatalf("the WAL did not start over: it had %d pages and has %d", before, total)
 }
 
 // What was written is copied once it is enough, and then the WAL starts over.
@@ -85,10 +92,8 @@ func TestKeepCheckpointed(t *testing.T) {
 		t.Errorf("%d pages were copied too early: %v", copied, err)
 	}
 	for range 5 {
-		writePages(t, p, 60)
-		waitForWAL(t, p, "after writing", func(total, copied int) bool { return total == copied })
-		writePages(t, p, 1)
-		waitForWAL(t, p, "after the next write", func(total, copied int) bool { return total < 50 })
+		writePages(t, p, 30)
+		writeUntilStartedOver(t, p)
 	}
 }
 
@@ -119,10 +124,7 @@ func TestKeepCheckpointedWithOpenRead(t *testing.T) {
 		t.Errorf("the read saw %d rows, want the 20 from before: %v", n, err)
 	}
 	rows.Close()
-	writePages(t, p, 60)
-	waitForWAL(t, p, "after the read", func(total, copied int) bool { return total == copied })
-	writePages(t, p, 1)
-	waitForWAL(t, p, "after the next write", func(total, copied int) bool { return total < 50 })
+	writeUntilStartedOver(t, p)
 }
 
 // A checkpoint doesn't wait for an open transaction, nor a transaction for it.

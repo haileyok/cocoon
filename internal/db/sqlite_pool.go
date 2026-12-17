@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,12 +27,22 @@ import (
 // not: run it in a transaction.
 type SQLitePool struct {
 	*sql.DB
-	turn turn
+	turn  turn
+	wrote chan struct{} // holds one: a writer has ended since this was last received
+}
+
+// end gives the turn back and tells KeepCheckpointed.
+func (p *SQLitePool) end() {
+	p.turn.end()
+	select {
+	case p.wrote <- struct{}{}:
+	default:
+	}
 }
 
 // NewSQLitePool returns a pool of db's connections.
 func NewSQLitePool(db *sql.DB) *SQLitePool {
-	return &SQLitePool{DB: db, turn: turn{wake: make(chan struct{}, 1), ended: make(chan struct{}, 1), maxWait: maxWriteWait}}
+	return &SQLitePool{DB: db, turn: turn{maxWait: maxWriteWait}, wrote: make(chan struct{}, 1)}
 }
 
 // GetDBConn is what gorm.DB.DB returns.
@@ -44,7 +56,7 @@ func (p *SQLitePool) ExecContext(ctx context.Context, query string, args ...any)
 	if err := p.turn.take(ctx); err != nil {
 		return nil, err
 	}
-	defer p.turn.end()
+	defer p.end()
 	return p.DB.ExecContext(ctx, query, args...)
 }
 
@@ -54,23 +66,23 @@ func (p *SQLitePool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.Con
 	}
 	tx, err := p.DB.BeginTx(ctx, opts)
 	if err != nil {
-		p.turn.end()
+		p.end()
 		return nil, err
 	}
-	return &sqliteTx{Tx: tx, turn: &p.turn}, nil
+	return &sqliteTx{Tx: tx, pool: p}, nil
 }
 
 // sqliteTx gives the turn back at its end. If its context ends, database/sql
 // rolls it back at once, but the turn lasts until Commit or Rollback is called.
 type sqliteTx struct {
 	*sql.Tx
-	turn  *turn
+	pool  *SQLitePool
 	ended atomic.Bool
 }
 
 func (t *sqliteTx) end() {
 	if t.ended.CompareAndSwap(false, true) {
-		t.turn.end()
+		t.pool.end()
 	}
 }
 
@@ -91,52 +103,100 @@ var ErrWriteWait = errors.New("database is locked: waited too long for the write
 // maxWriteWait is how long a writer waits, the same as for SQLite's lock.
 const maxWriteWait = 10 * time.Second
 
-// turn is a lock that a waiter can stop waiting for. Like sync.Mutex it lets a
-// running goroutine go before one that has to be woken first: handing it over
-// in order would leave the database idle for that long at every turn.
+// turnPatience is how long a writer waits before the turn is handed to it.
+const turnPatience = time.Millisecond
+
+// turn is sync.Mutex with a way to stop waiting. Like that it lets a running
+// goroutine go before one that has to be woken first, since the database would
+// be idle for that long at every turn. And like that it hands the turn to whoever
+// has waited for a while, or a writer that begins again at once would keep all
+// others out.
 type turn struct {
-	taken   atomic.Bool
-	waiting atomic.Int32
 	maxWait time.Duration
-	wake    chan struct{} // holds one: it has ended, try again
-	ended   chan struct{} // holds one: there was a turn since this was last received
+
+	mu    sync.Mutex
+	taken bool
+	queue []*waiter // the longest wait first
+}
+
+type waiter struct {
+	since  time.Time
+	handed bool          // guarded by turn.mu: the turn is this waiter's
+	wake   chan struct{} // holds one: look again
 }
 
 func (t *turn) take(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if t.taken.CompareAndSwap(false, true) {
+	t.mu.Lock()
+	if !t.taken {
+		t.taken = true
+		t.mu.Unlock()
 		return nil
 	}
-	// Registered before the next try: an end() that this try comes too early
-	// for sees that someone is waiting.
-	t.waiting.Add(1)
-	defer t.waiting.Add(-1)
+	w := &waiter{since: time.Now(), wake: make(chan struct{}, 1)}
+	t.queue = append(t.queue, w)
+	t.mu.Unlock()
+
 	timeout := time.NewTimer(t.maxWait)
 	defer timeout.Stop()
-	for !t.taken.CompareAndSwap(false, true) {
+	for {
+		var err error
 		select {
-		case <-t.wake:
+		case <-w.wake:
 		case <-ctx.Done():
-			return ctx.Err()
+			err = ctx.Err()
 		case <-timeout.C:
-			return ErrWriteWait
+			err = ErrWriteWait
+		}
+		if taken, waiting := t.look(w, err != nil); taken {
+			// Even if err: this waiter may have been the one that was woken. A
+			// caller whose context has ended gets no further than its turn.
+			return nil
+		} else if !waiting {
+			return err
 		}
 	}
-	return nil
+}
+
+// look takes the turn for w if it can. If it can't and w gives up, w leaves.
+func (t *turn) look(w *waiter, giveUp bool) (taken, waiting bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if w.handed {
+		return true, false
+	}
+	if t.taken && !giveUp {
+		return false, true
+	}
+	taken = !t.taken
+	t.taken = true
+	t.leave(w)
+	return taken, false
+}
+
+func (t *turn) leave(w *waiter) {
+	i := slices.Index(t.queue, w)
+	t.queue = slices.Delete(t.queue, i, i+1)
 }
 
 func (t *turn) end() {
-	t.taken.Store(false)
-	select {
-	case t.ended <- struct{}{}:
-	default:
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.queue) == 0 {
+		t.taken = false
+		return
 	}
-	if t.waiting.Load() > 0 {
-		select {
-		case t.wake <- struct{}{}:
-		default: // not yet received, so someone will still try
-		}
+	w := t.queue[0]
+	if time.Since(w.since) < turnPatience {
+		t.taken = false
+	} else {
+		w.handed = true
+		t.leave(w)
+	}
+	select {
+	case w.wake <- struct{}{}:
+	default: // it is about to look anyway
 	}
 }

@@ -27,7 +27,7 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-p.turn.ended:
+		case <-p.wrote:
 		}
 		total, copied, err := p.checkpoint(ctx, "NOOP")
 		if total-copied >= pages {
