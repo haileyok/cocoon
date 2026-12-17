@@ -338,3 +338,19 @@ func TestEndpointScopeStateFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// Without a Content-Type no blob scope can be judged, so an app is told what
+// is missing rather than that it lacks a scope.
+func TestUploadBlobWithoutContentType(t *testing.T) {
+	for _, scope := range []string{"blob:image/*", "blob:*/*"} {
+		s, account := endpointTestServer(t)
+		r := httptest.NewRequest("POST", "/xrpc/com.atproto.repo.uploadBlob", strings.NewReader("x"))
+		setProxyTestOAuth(t, s, r, account.Did, scope)
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		const want = `{"error":"InvalidRequest","message":"Request encoding (Content-Type) required but not provided"}`
+		if got := strings.TrimSpace(w.Body.String()); w.Code != 400 || got != want {
+			t.Errorf("%s: %d %s, want 400 %s", scope, w.Code, got, want)
+		}
+	}
+}

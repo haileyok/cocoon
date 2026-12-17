@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
@@ -82,6 +83,11 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 			return next(e)
 		}
 		contentType := e.Request().Header.Get("Content-Type")
+		if contentType == "" && kind == credentialOAuth {
+			// The scope is for a type, so the type is checked first.
+			_, err := xrpc.CheckEncoding(e.Request(), "*/*")
+			return xrpc.Write(e, err)
+		}
 		if contentType == "" {
 			contentType = "application/octet-stream"
 		}
