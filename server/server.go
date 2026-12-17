@@ -95,25 +95,28 @@ type Server struct {
 	// oauthLimits counts requests to the OAuth endpoints per endpoint and IP.
 	oauthLimits limitPool
 
-	http          *http.Client
-	httpd         *http.Server
-	listen        func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
-	mail          *mailyak.MailYak
-	mailLk        *sync.Mutex
-	echo          *echo.Echo
-	db            *db.DB
-	plcClient     *plc.Client
-	logger        *slog.Logger
-	config        *config
-	privateKey    *ecdsa.PrivateKey
-	publicJwk     jwk.Key
-	publicKid     string
-	repoman       *RepoMan
-	oauthProvider *provider.Provider
-	evtman        *firehose.EventManager
-	evtpersister  *DbPersister
-	passport      *identity.Passport
-	scopeResolver scopes.PermissionSetResolver
+	http   *http.Client
+	httpd  *http.Server
+	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
+	mail   *mailyak.MailYak
+	mailLk *sync.Mutex
+	echo   *echo.Echo
+	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
+	// requestBodyLimit doesn't. It is written only while routes are registered.
+	limitedAfterAuth map[string]bool
+	db               *db.DB
+	plcClient        *plc.Client
+	logger           *slog.Logger
+	config           *config
+	privateKey       *ecdsa.PrivateKey
+	publicJwk        jwk.Key
+	publicKid        string
+	repoman          *RepoMan
+	oauthProvider    *provider.Provider
+	evtman           *firehose.EventManager
+	evtpersister     *DbPersister
+	passport         *identity.Passport
+	scopeResolver    scopes.PermissionSetResolver
 	// spaceTypes resolves space type declarations; nil uses scopeResolver.
 	spaceTypes    scopes.SpaceTypeResolver
 	fallbackProxy string
@@ -701,12 +704,21 @@ func New(args *Args) (*Server, error) {
 	return s, nil
 }
 
+// handleMethod registers an XRPC method. Its lexicon says whether it is a GET or
+// a POST and what its parameters are. The order of checks is the reference's:
+// parameters, auth, the size of the body, the handler.
+func (s *Server) handleMethod(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
+	s.limitedAfterAuth["/xrpc/"+nsid] = true
+	xrpc.Handle(s.echo, nsid, limitBody(h), auth...)
+}
+
 func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
 	// with addRoutes get the same limits and errors as production.
 	s.echo.HTTPErrorHandler = xrpc.ErrorHandler
 	s.echo.JSONSerializer = xrpc.JSONSerializer{}
-	s.echo.Use(requestBodyLimit)
+	s.limitedAfterAuth = map[string]bool{}
+	s.echo.Use(s.requestBodyLimit)
 
 	// static
 	if s.config.Version == "dev" {
@@ -725,12 +737,7 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/.well-known/oauth-authorization-server", s.handleOauthAuthorizationServer)
 	s.echo.GET("/robots.txt", s.handleRobots)
 
-	// method registers an XRPC method. Its lexicon says whether it is a GET or a
-	// POST and what its parameters are. The order of checks is the reference's:
-	// parameters, auth, the size of the body, the handler.
-	method := func(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
-		xrpc.Handle(s.echo, nsid, limitBody(h), auth...)
-	}
+	method := s.handleMethod
 	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
 
 	// public
