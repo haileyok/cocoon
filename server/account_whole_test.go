@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -113,7 +112,7 @@ func TestUpdateHandleWaitsForASignup(t *testing.T) {
 		w.plc.onPost = nil
 		go func() {
 			code, res := w.post(context.Background(), "com.atproto.identity.updateHandle", token, map[string]string{"handle": contested})
-			updated <- fmt.Sprint(code, " ", res["error"])
+			updated <- fmt.Sprint(code, " ", res["error"], " ", res["message"])
 		}()
 		time.Sleep(100 * time.Millisecond)
 		store()
@@ -122,7 +121,7 @@ func TestUpdateHandleWaitsForASignup(t *testing.T) {
 	if _, failure := w.signUp(t.Context(), map[string]any{"handle": contested, "email": "other@test.invalid"}); failure != "" {
 		t.Errorf("the signup lost its handle: %s", failure)
 	}
-	if got := <-updated; !strings.HasPrefix(got, "400 HandleNotAvailable") {
+	if got := <-updated; got != "400 HandleNotAvailable Handle already taken: "+contested {
 		t.Errorf("the update answered %s", got)
 	}
 	if n := len(w.plc.logs[did]); n != 1 {

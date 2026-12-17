@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -13,11 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
-	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
@@ -29,10 +28,6 @@ import (
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
-
-type ComAtprotoIdentityUpdateHandleRequest struct {
-	Handle string `json:"handle" validate:"atproto-handle"`
-}
 
 // updateHandleAlsoKnownAs places at://<newHandle> first in alsoKnownAs (where
 // submitPlcOperation and ATProto consumers expect the primary handle), removes
@@ -183,163 +178,159 @@ func (s *Server) lockHandleUpdate(did string) func() {
 	return mu.Unlock
 }
 
+const updateHandleNSID = "com.atproto.identity.updateHandle"
+
 func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
-	logger := s.logger.With("name", "handleIdentityUpdateHandle")
-
-	repo := e.Get("repo").(*models.RepoActor)
-
-	var req ComAtprotoIdentityUpdateHandleRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+	var req struct {
+		Handle string `json:"handle"`
 	}
-
-	req.Handle = strings.ToLower(req.Handle)
-
-	if err := e.Validate(req); err != nil {
-		return helpers.InputError(e, nil)
-	}
-
-	ctx := context.WithValue(e.Request().Context(), "skip-cache", true)
-
-	handle, err := s.normalizeAndValidateHandle(ctx, req.Handle, repo.Repo.Did, repo.Handle)
-	if err != nil {
+	if err := xrpc.Bind(e, updateHandleNSID, &req); err != nil {
 		return xrpc.Write(e, err)
 	}
-	req.Handle = handle
+	if err := s.updateHandle(e.Request().Context(), e.Get("repo").(*models.RepoActor), req.Handle); err != nil {
+		return xrpc.Write(e, err)
+	}
+	return e.NoContent(http.StatusOK)
+}
+
+// The reference's refusals of a handle change (account-manager.ts).
+var (
+	errAccountNotFound  = xrpc.ErrInvalidRequest("Account not found")
+	errDidNotConfigured = xrpc.ErrInvalidRequest("DID is not properly configured for handle")
+	errTakenDownAccount = xrpc.NewError(http.StatusBadRequest, "AccountTakedown", "Account has been taken down")
+)
+
+func errHandleNotAvailable(handle string) error {
+	return xrpc.NewError(http.StatusBadRequest, "HandleNotAvailable", "Handle already taken: "+handle)
+}
+
+// updateHandle gives acct, as it was when the request was authenticated,
+// another handle: in its DID document, here, and on the firehose.
+func (s *Server) updateHandle(ctx context.Context, acct *models.RepoActor, handle string) error {
+	did := acct.Repo.Did
+	ctx = context.WithValue(ctx, "skip-cache", true)
+
+	handle, err := s.normalizeAndValidateHandle(ctx, handle, did, acct.Handle)
+	if err != nil {
+		return err
+	}
 
 	// One handle update per account at a time, so PLC, DB, cache eviction and
 	// event publication stay consistent. This lock spans the PLC and DID
 	// document requests. The account write lock is taken only for the database
 	// update below, so the account's other writes don't wait on the network.
-	unlockHandle := s.lockHandleUpdate(repo.Repo.Did)
+	unlockHandle := s.lockHandleUpdate(did)
 	defer unlockHandle()
 
-	current, err := s.getRepoActorByDid(ctx, repo.Repo.Did)
+	current, err := s.getRepoActorByDid(ctx, did)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return errAccountNotFound
+	}
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Account not found"})
-		}
-		logger.Error("error reloading account for handle update", "error", err)
-		return helpers.ServerError(e, nil)
+		return fmt.Errorf("reloading the account: %w", err)
 	}
 	if current.Repo.TakenDown() {
-		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
+		return errTakenDownAccount
 	}
-	if current.SessionVersion != repo.SessionVersion {
-		return helpers.InvalidTokenError(e)
+	if current.SessionVersion != acct.SessionVersion {
+		return xrpc.ErrInvalidToken("Token is invalid")
 	}
-	repo = current
 
 	// Two accounts that want the same handle, or a signup and an update, must
 	// not both put it in PLC: the one that then loses the handle here would
 	// have to put its old one back.
-	unlockClaim, err := s.handleLocks.lock(ctx, req.Handle)
+	unlockClaim, err := s.handleLocks.lock(ctx, handle)
 	if err != nil {
-		return helpers.ServerError(e, nil)
+		return err
 	}
 	defer unlockClaim()
 
-	actor, err := s.getActorByHandle(ctx, req.Handle)
+	owner, err := s.getActorByHandle(ctx, handle)
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		logger.Error("error looking up handle in db", "error", err)
-		return helpers.ServerError(e, nil)
+		return fmt.Errorf("looking up the handle: %w", err)
 	}
-	if err == nil && actor.Did != repo.Repo.Did {
-		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
+	if err == nil && owner.Did != did {
+		return errHandleNotAvailable(handle)
 	}
 
-	if strings.HasPrefix(repo.Repo.Did, "did:plc:") {
-		lastOp, lastCid, err := s.plcClient.GetLastOp(ctx, repo.Repo.Did)
+	if strings.HasPrefix(did, "did:plc:") {
+		// PLC may act on an operation whether or not the client waits for
+		// it, so once it is sent the client going away changes nothing.
+		ctx, err = s.publishHandle(ctx, current, handle)
 		if err != nil {
-			logger.Error("error fetching last plc operation", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-
-		if lastOp.Type == "plc_tombstone" {
-			return helpers.InputError(e, to.StringPtr("Did is tombstoned"))
-		}
-
-		newAka := updateHandleAlsoKnownAs(lastOp.AlsoKnownAs, repo.Handle, req.Handle)
-		if !slices.Equal(newAka, lastOp.AlsoKnownAs) {
-			op := plc.Operation{
-				Type:                "plc_operation",
-				VerificationMethods: lastOp.VerificationMethods,
-				RotationKeys:        lastOp.RotationKeys,
-				AlsoKnownAs:         newAka,
-				Services:            lastOp.Services,
-				Prev:                &lastCid,
-			}
-
-			k, err := atcrypto.ParsePrivateK256(repo.SigningKey)
-			if err != nil {
-				logger.Error("error parsing signing key", "error", err)
-				return helpers.ServerError(e, nil)
-			}
-
-			if err := s.plcClient.SignOp(k, &op); err != nil {
-				logger.Error("error signing plc operation", "error", err)
-				return helpers.ServerError(e, nil)
-			}
-
-			// PLC may act on this whether or not the client waits for it, so
-			// from here on the client going away changes nothing.
-			ctx = context.WithoutCancel(ctx)
-			sendCtx, cancel := context.WithTimeout(ctx, plcSendTimeout)
-			defer cancel()
-			if err := s.plcClient.SendOperation(sendCtx, repo.Repo.Did, &op); err != nil {
-				logger.Error("error sending plc operation", "error", err)
-				return helpers.ServerError(e, nil)
-			}
+			return err
 		}
 	} else {
-		doc, err := s.passport.FetchDocLive(ctx, repo.Repo.Did)
+		doc, err := s.passport.FetchDocLive(ctx, did)
 		if err != nil {
 			if isDidDocMisconfiguredError(err) {
-				logger.Warn("did doc misconfigured for handle update", "did", repo.Repo.Did, "error", err)
-				return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "DID is not properly configured for handle"})
+				s.logger.Warn("did doc misconfigured for handle update", "did", did, "error", err)
+				return errDidNotConfigured
 			}
-			logger.Error("error fetching did doc for handle update", "did", repo.Repo.Did, "error", err)
-			return helpers.ServerError(e, nil)
+			return fmt.Errorf("fetching the did document of %s: %w", did, err)
 		}
-		if !validAtprotoDidDoc(doc, repo.Repo.Did, req.Handle) {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "DID is not properly configured for handle"})
+		if !validAtprotoDidDoc(doc, did, handle) {
+			return errDidNotConfigured
 		}
 	}
 
-	err = s.storeHandle(ctx, repo.Repo.Did, req.Handle)
-	if s.passport != nil {
-		if err := s.passport.BustDoc(context.TODO(), repo.Repo.Did); err != nil {
-			logger.Warn("error busting did doc", "error", err)
-		}
+	err = s.storeHandle(ctx, did, handle)
+	if s.passport == nil {
+		return err
 	}
-	switch {
-	case errors.Is(err, errHandleAccountTakenDown):
-		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
-	case errors.Is(err, errHandleTaken):
-		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
-	case err != nil:
-		logger.Error("error updating handle in db", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := s.passport.BustDoc(context.TODO(), did); err != nil {
+		s.logger.Warn("error busting did doc", "error", err)
 	}
-
-	if s.passport != nil {
-		if err := s.passport.BustDid(context.TODO(), repo.Handle); err != nil {
-			logger.Warn("error busting old handle", "error", err)
-		}
-		if req.Handle != repo.Handle {
-			if err := s.passport.BustDid(context.TODO(), req.Handle); err != nil {
-				logger.Warn("error busting new handle", "error", err)
-			}
+	if err != nil {
+		return err
+	}
+	for _, h := range []string{current.Handle, handle} {
+		if err := s.passport.BustDid(context.TODO(), h); err != nil {
+			s.logger.Warn("error busting a handle", "handle", h, "error", err)
 		}
 	}
 	return nil
 }
 
-var (
-	errHandleTaken            = errors.New("another account has this handle")
-	errHandleAccountTakenDown = errors.New("the account is taken down")
-)
+// publishHandle puts handle first in the account's did:plc document, unless it
+// is there. It returns the context for what follows: once the operation is on
+// its way, one that the client can't cancel.
+func (s *Server) publishHandle(ctx context.Context, acct *models.RepoActor, handle string) (context.Context, error) {
+	did := acct.Repo.Did
+	lastOp, lastCid, err := s.plcClient.GetLastOp(ctx, did)
+	if err != nil {
+		return ctx, fmt.Errorf("fetching the last plc operation of %s: %w", did, err)
+	}
+	if lastOp.Type == "plc_tombstone" {
+		return ctx, xrpc.ErrInvalidRequest("Did is tombstoned")
+	}
+	newAka := updateHandleAlsoKnownAs(lastOp.AlsoKnownAs, acct.Handle, handle)
+	if slices.Equal(newAka, lastOp.AlsoKnownAs) {
+		return ctx, nil
+	}
+	op := plc.Operation{
+		Type:                "plc_operation",
+		VerificationMethods: lastOp.VerificationMethods,
+		RotationKeys:        lastOp.RotationKeys,
+		AlsoKnownAs:         newAka,
+		Services:            lastOp.Services,
+		Prev:                &lastCid,
+	}
+	k, err := atcrypto.ParsePrivateK256(acct.SigningKey)
+	if err != nil {
+		return ctx, fmt.Errorf("parsing the signing key: %w", err)
+	}
+	if err := s.plcClient.SignOp(k, &op); err != nil {
+		return ctx, fmt.Errorf("signing the plc operation: %w", err)
+	}
+	ctx = context.WithoutCancel(ctx)
+	sendCtx, cancel := context.WithTimeout(ctx, plcSendTimeout)
+	defer cancel()
+	if err := s.plcClient.SendOperation(sendCtx, did, &op); err != nil {
+		return ctx, fmt.Errorf("sending the plc operation: %w", err)
+	}
+	return ctx, nil
+}
 
 // storeHandle gives an account its new handle and announces it, in one
 // transaction. If it fails after PLC has the new handle, updating to the same
@@ -354,7 +345,7 @@ func (s *Server) storeHandle(ctx context.Context, did, handle string) error {
 			return nil, err
 		}
 		if repo.TakenDown() {
-			return nil, errHandleAccountTakenDown
+			return nil, errTakenDownAccount
 		}
 		res := tx.Exec(ctx, "UPDATE actors SET handle = ? WHERE did = ?", nil, handle, did)
 		if res.Error != nil {
@@ -367,7 +358,7 @@ func (s *Server) storeHandle(ctx context.Context, did, handle string) error {
 			DID: did, Handle: gt.Some(handle), Time: httpclient.FormatISO8601(time.Now()),
 		}}}, nil
 	})
-	if err == nil || errors.Is(err, errHandleAccountTakenDown) {
+	if err == nil || errors.Is(err, errTakenDownAccount) {
 		return err
 	}
 	// The unique index says only that the statement failed, and a COMMIT can
@@ -375,7 +366,7 @@ func (s *Server) storeHandle(ctx context.Context, did, handle string) error {
 	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if owner, lookupErr := s.getActorByHandle(lookupCtx, handle); lookupErr == nil && owner.Did != did {
-		return errHandleTaken
+		return errHandleNotAvailable(handle)
 	}
 	return err
 }
