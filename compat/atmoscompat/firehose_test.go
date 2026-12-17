@@ -673,7 +673,9 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 	})
 
 	// Events emitted while playback runs are neither lost nor duplicated
-	// across the switch to the live stream.
+	// across the switch to the live stream. A deliberate difference: indigo's
+	// second playback waits for a live event, and cocoon's starts at once. So
+	// the last three events are emitted in another order, and look the same.
 	t.Run("emit-during-playback", func(t *testing.T) {
 		runScenario(t, func(t *testing.T, b broadcaster) []string {
 			for range 10 {
@@ -702,11 +704,10 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 			recv, cancel := b.subscribe(&since)
 			defer cancel()
 			out := drain(recv, 12, quiet)
-			// The second playback runs once the subscriber sees its first live
-			// event; send one to start the crossover.
-			b.emit("did:plc:c", "identity")
-			out = append(out, drain(recv, 10, quiet)...)
-			return out
+			// indigo's second playback runs once the subscriber sees its first
+			// live event; send one to start the crossover.
+			b.emit("did:plc:b", "account")
+			return append(out, drain(recv, 10, quiet)...)
 		}, func(t *testing.T, got []string) {
 			wantSeqs(t, got, "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15")
 		})

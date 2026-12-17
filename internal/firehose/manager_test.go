@@ -2,6 +2,7 @@ package firehose
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -17,8 +18,11 @@ type memPersister struct {
 	events    []*Event
 	broadcast func(*Event)
 	playbacks int
-	// onPlayback runs at the start of the nth Playback call, from 1.
-	onPlayback func(n int)
+	// onPlayback runs at the start of the nth Playback call, from 1, and
+	// afterPlayback when it has sent all it found.
+	onPlayback, afterPlayback func(n int)
+	// failPlayback is the number of the Playback call that fails, if any.
+	failPlayback int
 }
 
 func (p *memPersister) SetEventBroadcaster(fn func(*Event)) { p.broadcast = fn }
@@ -41,20 +45,27 @@ func (p *memPersister) store(events ...*Event) {
 func (p *memPersister) Playback(_ context.Context, since int64, cb func(*Event) error) error {
 	p.mu.Lock()
 	p.playbacks++
-	n, hook := p.playbacks, p.onPlayback
+	n, hook, after := p.playbacks, p.onPlayback, p.afterPlayback
 	p.mu.Unlock()
 	if hook != nil {
 		hook(n)
 	}
 	p.mu.Lock()
 	events := slices.Clone(p.events)
+	fails := n == p.failPlayback
 	p.mu.Unlock()
+	if fails {
+		return errors.New("the database is gone")
+	}
 	for _, e := range events {
 		if e.Sequence() > since {
 			if err := cb(e); err != nil {
 				return err
 			}
 		}
+	}
+	if after != nil {
+		after(n)
 	}
 	return nil
 }
@@ -157,6 +168,12 @@ func TestSubscribeGoneDuringReplayDoesNotCostOthersEvents(t *testing.T) {
 	p := &memPersister{}
 	em := NewEventManager(p)
 	replaying, resume, second := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	// Something to replay after joining.
+	p.afterPlayback = func(n int) {
+		if n == 1 {
+			_ = p.Persist(context.Background(), accountEvent())
+		}
+	}
 	var once sync.Once
 	p.onPlayback = func(n int) {
 		switch n {
@@ -188,9 +205,271 @@ func TestSubscribeGoneDuringReplayDoesNotCostOthersEvents(t *testing.T) {
 	var want []int64
 	for i := range n {
 		_ = p.Persist(context.Background(), accountEvent())
-		want = append(want, int64(i+1))
+		want = append(want, int64(i+2))
 	}
-	if got := readSeqs(t, ch, n); !slices.Equal(got, want) {
-		t.Fatalf("delivered seqs %v, want 1 to %d", got, n)
+	if got := readSeqs(t, ch, n+1); !slices.Equal(got, want) {
+		t.Fatalf("delivered seqs %v, want 2 to %d", got, n+1)
 	}
+}
+
+func seqsTo(n int64) []int64 {
+	var seqs []int64
+	for i := range n {
+		seqs = append(seqs, i+1)
+	}
+	return seqs
+}
+
+// expectNothing fails if another event comes soon.
+func expectNothing(t *testing.T, ch <-chan *Event) {
+	t.Helper()
+	select {
+	case e, ok := <-ch:
+		t.Fatalf("got event %d (open %t), want none", e.Sequence(), ok)
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+// Events stored after the replay has read its last and before the consumer is
+// on the live stream come at once. They used to wait for the next live event,
+// for as long as that took.
+func TestSubscribeSendsWhatWasStoredWhileItJoined(t *testing.T) {
+	for _, before := range []int{0, 3} {
+		for _, gap := range []int{1, 1200} {
+			p := &memPersister{}
+			em := NewEventManager(p)
+			for range before {
+				_ = p.Persist(context.Background(), accountEvent())
+			}
+			p.afterPlayback = func(n int) {
+				if n == 1 {
+					for range gap {
+						_ = p.Persist(context.Background(), accountEvent())
+					}
+				}
+			}
+			since := int64(0)
+			ch, cancel, err := em.Subscribe(context.Background(), "test", nil, &since)
+			if err != nil {
+				t.Fatal(err)
+			}
+			last := int64(before + gap)
+			if got := readSeqs(t, ch, last); !slices.Equal(got, seqsTo(last)) {
+				t.Errorf("%d events, then %d while joining: got %v", before, gap, got)
+			}
+			expectNothing(t, ch)
+			_ = p.Persist(context.Background(), accountEvent())
+			if got := readSeqs(t, ch, last+1); !slices.Equal(got, []int64{last + 1}) {
+				t.Errorf("the next live event came as %v, want %d", got, last+1)
+			}
+			cancel()
+		}
+	}
+}
+
+// The consumer joins between the broadcasts of events that were stored
+// together, and more come while it replays what it has missed.
+func TestSubscribeJoinsInTheMiddleOfABatch(t *testing.T) {
+	p := &memPersister{}
+	em := NewEventManager(p)
+	batch := []*Event{accountEvent(), accountEvent(), accountEvent(), accountEvent()}
+	p.afterPlayback = func(n int) {
+		if n == 1 {
+			p.store(batch...)
+			p.broadcast(batch[0])
+			p.broadcast(batch[1])
+		}
+	}
+	p.onPlayback = func(n int) {
+		if n == 2 {
+			p.broadcast(batch[2])
+			p.broadcast(batch[3])
+			_ = p.Persist(context.Background(), accountEvent())
+		}
+	}
+	since := int64(0)
+	ch, cancel, err := em.Subscribe(context.Background(), "test", nil, &since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	if got := readSeqs(t, ch, 5); !slices.Equal(got, seqsTo(5)) {
+		t.Errorf("got %v, want each of 1 to 5 once", got)
+	}
+	expectNothing(t, ch)
+}
+
+// A consumer that leaves while it replays what it missed: its channel closes,
+// it is off the live stream, and the others get every event.
+func TestSubscribeGoneWhileItCatchesUp(t *testing.T) {
+	p := &memPersister{}
+	em := NewEventManagerSized(p, 64, 1)
+	other, cancel, err := em.Subscribe(context.Background(), "other", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	replaying, resume := make(chan struct{}), make(chan struct{})
+	p.afterPlayback = func(n int) {
+		if n == 1 {
+			for range 10 { // more than fit in its channel
+				_ = p.Persist(context.Background(), accountEvent())
+			}
+		}
+	}
+	p.onPlayback = func(n int) {
+		if n == 2 {
+			close(replaying)
+			<-resume
+		}
+	}
+	since := int64(0)
+	ch, gone, err := em.Subscribe(context.Background(), "gone", nil, &since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-replaying:
+	case <-time.After(5 * time.Second):
+		t.Fatal("it did not look for what it missed")
+	}
+	gone()
+	_ = p.Persist(context.Background(), accountEvent())
+	close(resume)
+	// Nobody reads its channel any more, and it has to end all the same. If it
+	// waited for a reader, it would send the rest now.
+	time.Sleep(20 * time.Millisecond)
+	left := 0
+	for closed := false; !closed; left++ {
+		select {
+		case _, ok := <-ch:
+			closed = !ok
+		case <-time.After(5 * time.Second):
+			t.Fatal("its channel was never closed")
+		}
+	}
+	if left > 10 {
+		t.Error("the replay went on after the consumer had left")
+	}
+	awaitSubscribers(t, em, 1)
+	_ = p.Persist(context.Background(), accountEvent())
+	if got := readSeqs(t, other, 12); !slices.Equal(got, seqsTo(12)) {
+		t.Errorf("the other consumer got %v, want 1 to 12", got)
+	}
+}
+
+// If what the consumer missed can't be read, its stream ends and it comes back
+// with its cursor. It must not go on with later events.
+func TestSubscribeEndsIfItCannotCatchUp(t *testing.T) {
+	p := &memPersister{failPlayback: 2}
+	em := NewEventManager(p)
+	_ = p.Persist(context.Background(), accountEvent())
+	p.afterPlayback = func(n int) {
+		if n == 1 {
+			_ = p.Persist(context.Background(), accountEvent())
+		}
+	}
+	since := int64(0)
+	ch, cancel, err := em.Subscribe(context.Background(), "test", nil, &since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	if got := readSeqs(t, ch, 1); !slices.Equal(got, []int64{1}) {
+		t.Errorf("got %v, want 1", got)
+	}
+	select {
+	case e, ok := <-ch:
+		if ok {
+			t.Errorf("got event %d, want the end of the stream", e.Sequence())
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the stream did not end")
+	}
+	awaitSubscribers(t, em, 0) // before the consumer has noticed
+}
+
+// What a slow consumer missed while it joined must not use up its queue: live
+// events wait there only while they can't be sent, and not while the replay
+// sends the same events from the store.
+func TestSubscribeSlowConsumerKeepsItsQueue(t *testing.T) {
+	const queue = 64
+	p := &memPersister{}
+	em := NewEventManagerSized(p, queue, 1)
+	persist := func(n int) {
+		for range n {
+			_ = p.Persist(context.Background(), accountEvent())
+		}
+	}
+	p.afterPlayback = func(n int) {
+		if n == 1 {
+			persist(1)
+		}
+	}
+	p.onPlayback = func(n int) {
+		if n == 2 {
+			persist(queue) // it is full now
+		}
+	}
+	since := int64(0)
+	ch, cancel, err := em.Subscribe(context.Background(), "slow", nil, &since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	read := func(from, to int64) {
+		t.Helper()
+		if got := readSeqs(t, ch, to); !slices.Equal(got, seqsTo(to)[from-1:]) {
+			t.Fatalf("got %v, want %d to %d", got, from, to)
+		}
+	}
+	read(1, 1+queue/2)
+	persist(queue / 2) // as many as it has read
+	read(2+queue/2, 1+queue+queue/2)
+}
+
+// Consumers join at any moment while events are stored. When that stops, each
+// has every event after its cursor, once and in order.
+func TestSubscribeWhileEventsAreStored(t *testing.T) {
+	const n = 3000
+	p := &memPersister{}
+	em := NewEventManager(p)
+	var consumers sync.WaitGroup
+	for i := range 60 {
+		consumers.Go(func() {
+			for { // join after 50, 100, 150... events
+				p.mu.Lock()
+				stored := len(p.events)
+				p.mu.Unlock()
+				if stored >= 50*i {
+					break
+				}
+				time.Sleep(10 * time.Microsecond)
+			}
+			since := int64(25 * i)
+			ch, cancel, err := em.Subscribe(context.Background(), "test", nil, &since)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer cancel()
+			for want := since + 1; want <= n; want++ {
+				select {
+				case e, ok := <-ch:
+					if !ok || e.Sequence() != want {
+						t.Errorf("consumer %d got %d (open %t), want %d", i, e.Sequence(), ok, want)
+						return
+					}
+				case <-time.After(5 * time.Second):
+					t.Errorf("consumer %d still waits for %d of %d", i, want, n)
+					return
+				}
+			}
+		})
+	}
+	for range n {
+		_ = p.Persist(context.Background(), accountEvent())
+		time.Sleep(time.Microsecond)
+	}
+	consumers.Wait()
 }

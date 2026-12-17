@@ -131,7 +131,7 @@ func (w *twoProcesses) subscribe(name string, since int64, cursor bool) (check f
 		w.t.Helper()
 		want := w.stored(since)
 		var got []string
-		quiet, joining := 2*time.Second, cursor
+		quiet := 2 * time.Second
 		for {
 			select {
 			case e := <-events:
@@ -141,14 +141,6 @@ func (w *twoProcesses) subscribe(name string, since int64, cursor bool) (check f
 				}
 				continue
 			case <-time.After(quiet):
-			}
-			if joining && len(got) < len(want) {
-				// What is stored just as a consumer goes from the stored
-				// events to the live ones comes with the next event.
-				joining = false
-				w.store(w.server, 1)
-				want = w.stored(since)
-				continue
 			}
 			break
 		}
@@ -546,6 +538,57 @@ func TestCatchUp(t *testing.T) {
 		w.store(w.server, 1)
 		live()
 		w.contiguous(start - 1)
+	})
+}
+
+// joinPersister calls joining when the first replay for a consumer has ended,
+// and the consumer is not on the live stream yet.
+type joinPersister struct {
+	*DbPersister
+	joining func()
+}
+
+func (p *joinPersister) Playback(ctx context.Context, since int64, cb func(*firehose.Event) error) error {
+	err := p.DbPersister.Playback(ctx, since, cb)
+	if joining := p.joining; joining != nil {
+		p.joining = nil
+		joining()
+	}
+	return err
+}
+
+// TestEventsStoredWhileAConsumerJoins must not wait for the next event.
+func TestEventsStoredWhileAConsumerJoins(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		next := signupDBs(t, backend)
+		for name, store := range map[string]func(w *twoProcesses){
+			"one":                      func(w *twoProcesses) { w.store(w.server, 1) },
+			"more than a replay reads": func(w *twoProcesses) { w.store(w.server, 600) },
+			"another process's": func(w *twoProcesses) {
+				w.store(w.process(), 4)
+				if err := w.server.catchUp(context.Background()); err != nil {
+					w.t.Error(err)
+				}
+			},
+			"another process's, not sent yet": func(w *twoProcesses) {
+				w.store(w.process(), 4)
+				time.AfterFunc(20*time.Millisecond, func() {
+					if err := w.server.catchUp(context.Background()); err != nil {
+						w.t.Error(err)
+					}
+				})
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				w := newTwoProcesses(t, next())
+				w.store(w.server, 3)
+				joined := make(chan struct{})
+				w.events = firehose.NewEventManager(&joinPersister{w.server, func() { store(w); close(joined) }})
+				check := w.subscribe("a consumer with a cursor", w.server.Seq-2, true)
+				<-joined
+				check()
+			})
+		}
 	})
 }
 
