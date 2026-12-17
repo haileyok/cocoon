@@ -232,6 +232,10 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 		return e.Redirect(303, "/account/signin?"+q.Encode())
 	}
 
+	if repo.Repo.Deactivated {
+		return s.denyAuthorization(e, logger, authReq, "This account has been deactivated")
+	}
+
 	code := oauth.GenerateCode()
 
 	// Only the first accept wins, even if the form is submitted twice.

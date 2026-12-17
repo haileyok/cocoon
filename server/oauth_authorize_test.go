@@ -61,6 +61,20 @@ func TestAuthorizeTellsClientWhyItRefuses(t *testing.T) {
 	}
 }
 
+// As on the reference, a deactivated account can't sign in to apps.
+func TestAuthorizeRefusesDeactivatedAccount(t *testing.T) {
+	s, acct, cookie := manageServer(t)
+	if err := s.db.Exec(t.Context(), "UPDATE repos SET deactivated = ? WHERE did = ?", nil, true, acct.Did).Error; err != nil {
+		t.Fatal(err)
+	}
+	insertAuthRequest(t, s, "req-1")
+	w := sameOriginPost(s, cookie, "/oauth/authorize", url.Values{"request_uri": {oauth.EncodeRequestUri("req-1")}, "accept_or_reject": {"accept"}})
+	assertDenied(t, w, "This account has been deactivated")
+	if n := countAuthRequests(t, s); n != 0 {
+		t.Error("the refused request was kept")
+	}
+}
+
 // What can't be reported to a client gets a page for the user. Errors in it
 // must not come from the database or the network.
 func TestAuthorizeErrorPages(t *testing.T) {
