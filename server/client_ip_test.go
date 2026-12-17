@@ -12,7 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/haileyok/cocoon/metrics"
 	"github.com/labstack/echo/v4"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // Peer addresses as net/http reports them: public, every kind echo trusts,
@@ -99,13 +101,24 @@ func clientIPRequest(ctx context.Context, remoteAddr string, xff []string) *http
 	return req
 }
 
+// noClientIPCounts reads metrics.UnixSocketNoClientIP for both reasons.
+func noClientIPCounts() (absent, unusable float64) {
+	return testutil.ToFloat64(metrics.UnixSocketNoClientIP.WithLabelValues(noClientIPHeaderAbsent)),
+		testutil.ToFloat64(metrics.UnixSocketNoClientIP.WithLabelValues(noClientIPHeaderUnusable))
+}
+
 // Over TCP, and for requests with no listener recorded at all (as handler
 // tests build them), the extractor returns exactly what
-// echo.ExtractIPFromXFFHeader() did before Unix sockets were handled.
+// echo.ExtractIPFromXFFHeader() did before Unix sockets were handled, and
+// nothing is counted or logged.
 func TestClientIPExtractorMatchesEchoOverTCP(t *testing.T) {
 	var logs lockedBuffer
 	before := echo.ExtractIPFromXFFHeader()
-	after := newClientIPExtractor(slog.New(slog.NewTextHandler(&logs, nil)))
+	x := newClientIPExtractor(slog.New(slog.NewTextHandler(&logs, nil)))
+	after := x.extract
+	counted := x.countMissing(func(echo.Context) error { return nil })
+	e := echo.New()
+	absent0, unusable0 := noClientIPCounts()
 
 	contexts := map[string]context.Context{
 		"no listener":   context.Background(),
@@ -119,6 +132,9 @@ func TestClientIPExtractorMatchesEchoOverTCP(t *testing.T) {
 		got := after(clientIPRequest(ctx, remoteAddr, xff))
 		if got != want {
 			t.Errorf("%s, RemoteAddr %q, X-Forwarded-For %q: got %q, echo.ExtractIPFromXFFHeader gives %q", ctxName, remoteAddr, xff, got, want)
+		}
+		if err := counted(e.NewContext(clientIPRequest(ctx, remoteAddr, xff), httptest.NewRecorder())); err != nil {
+			t.Fatal(err)
 		}
 		compared++
 	}
@@ -137,6 +153,9 @@ func TestClientIPExtractorMatchesEchoOverTCP(t *testing.T) {
 	t.Logf("compared %d requests", compared)
 	if logs.String() != "" {
 		t.Errorf("logged over TCP:\n%s", logs.String())
+	}
+	if absent, unusable := noClientIPCounts(); absent != absent0 || unusable != unusable0 {
+		t.Errorf("counted %v requests without X-Forwarded-For and %v with an unusable one over TCP, want none", absent-absent0, unusable-unusable0)
 	}
 }
 
@@ -174,7 +193,7 @@ func TestUnixSocketClientIPIsEchoRuleBehindTrustedPeer(t *testing.T) {
 // A request on a Unix socket listener takes the socket rule whatever its
 // RemoteAddr says; anything else keeps echo's.
 func TestClientIPExtractorUnixSocketDetection(t *testing.T) {
-	extract := newClientIPExtractor(slog.New(slog.DiscardHandler))
+	extract := newClientIPExtractor(slog.New(slog.DiscardHandler)).extract
 	onSocket := context.WithValue(context.Background(), http.LocalAddrContextKey, &net.UnixAddr{Name: "/run/cocoon/cocoon.sock", Net: "unix"})
 	for _, remoteAddr := range []string{"@", "", "10.0.0.2:4000"} {
 		if got := extract(clientIPRequest(onSocket, remoteAddr, []string{"198.51.100.1, 203.0.113.7"})); got != "203.0.113.7" {

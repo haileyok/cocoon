@@ -2,15 +2,18 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/labstack/echo/v4"
 )
@@ -21,13 +24,18 @@ import (
 // socket, so the test plays the reverse proxy in front of it.
 func serveOnUnixSocket(t *testing.T, s *Server) *http.Client {
 	t.Helper()
+	return serveHTTPOnUnixSocket(t, s.httpd)
+}
+
+func serveHTTPOnUnixSocket(t *testing.T, srv *http.Server) *http.Client {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "cocoon.sock")
 	ln, err := serveListener(t.Context(), "unix:"+path)
 	if err != nil {
 		t.Fatalf("listen on unix socket: %v", err)
 	}
-	go func() { _ = s.httpd.Serve(ln) }()
-	t.Cleanup(func() { _ = s.httpd.Close() })
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
 	return unixHTTPClient(path)
 }
 
@@ -39,7 +47,11 @@ type clientIPProbe struct {
 // addClientIPProbe adds a route reporting the client IP echo extracts, which
 // is what every rate limit keys on.
 func addClientIPProbe(s *Server) {
-	s.echo.GET("/test/client-ip", func(c echo.Context) error {
+	addClientIPProbeTo(s.echo)
+}
+
+func addClientIPProbeTo(e *echo.Echo) {
+	e.GET("/test/client-ip", func(c echo.Context) error {
 		return c.JSON(http.StatusOK, clientIPProbe{IP: c.RealIP(), RemoteAddr: c.Request().RemoteAddr})
 	})
 }
@@ -188,22 +200,187 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// An operator learns, once, that requests are reaching the socket without
-// X-Forwarded-For and so share one rate-limit key.
-func TestUnixSocketWarnsOnceWithoutClientIP(t *testing.T) {
+// logRecord is one line of a slog JSON log.
+type logRecord struct {
+	Msg      string `json:"msg"`
+	Reason   string `json:"reason"`
+	Requests int    `json:"requests"`
+}
+
+func logRecords(t *testing.T, logs string) []logRecord {
+	t.Helper()
+	var out []logRecord
+	for _, line := range strings.Split(strings.TrimSpace(logs), "\n") {
+		if line == "" {
+			continue
+		}
+		var r logRecord
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// noClientIPWarningsIn returns the warnings about requests without a client
+// IP, as "reason requests=N".
+func noClientIPWarningsIn(t *testing.T, logs string) []string {
+	t.Helper()
+	var out []string
+	for _, r := range logRecords(t, logs) {
+		for reason, msg := range noClientIPWarnings {
+			if r.Msg != msg {
+				continue
+			}
+			if r.Reason != reason {
+				t.Errorf("warning %q has reason %q, want %q", r.Msg, r.Reason, reason)
+			}
+			out = append(out, fmt.Sprintf("%s requests=%d", r.Reason, r.Requests))
+		}
+	}
+	return out
+}
+
+// Each request on the socket without a client IP is counted once, by reason,
+// although RealIP runs for it more than once (here in the handler and the
+// request log); requests with one are not counted.
+func TestUnixSocketCountsRequestsWithoutClientIP(t *testing.T) {
 	var logs lockedBuffer
-	s := newServerFromArgsWithLogger(t, "dev", slog.New(slog.NewTextHandler(&logs, nil)))
+	s := newServerFromArgsWithLogger(t, "dev", slog.New(slog.NewJSONHandler(&logs, nil)))
 	addClientIPProbe(s)
 	client := serveOnUnixSocket(t, s)
+	absent0, unusable0 := noClientIPCounts()
 
 	probeClientIP(t, client, "203.0.113.7")
-	if strings.Contains(logs.String(), unixSocketNoClientIPWarning) {
-		t.Fatalf("warned for a request with a usable X-Forwarded-For:\n%s", logs.String())
+	probeClientIP(t, client)
+	if status, body := proxied(t, client, http.MethodGet, "/xrpc/_health", nil, "", ""); status != http.StatusOK {
+		t.Fatalf("health check: %d %s", status, body)
 	}
-	probeClientIP(t, client)
-	probeClientIP(t, client)
-	probeClientIP(t, client, "not-an-ip")
-	if n := strings.Count(logs.String(), unixSocketNoClientIPWarning); n != 1 {
-		t.Fatalf("warning logged %d times, want once:\n%s", n, logs.String())
+	probeClientIP(t, client, "203.0.113.7, not-an-ip, 10.0.0.2")
+	// An unusable entry left of the client doesn't matter.
+	if got := probeClientIP(t, client, "not-an-ip, 203.0.113.7"); got.IP != "203.0.113.7" {
+		t.Fatalf("client IP behind junk = %q, want 203.0.113.7", got.IP)
+	}
+
+	absent, unusable := noClientIPCounts()
+	if absent-absent0 != 2 || unusable-unusable0 != 1 {
+		t.Errorf("counted %v requests without X-Forwarded-For and %v with an unusable one, want 2 and 1", absent-absent0, unusable-unusable0)
+	}
+	want := []string{"header_absent requests=1", "header_unusable requests=1"}
+	if got := noClientIPWarningsIn(t, logs.String()); !slices.Equal(got, want) {
+		t.Errorf("warnings = %q, want %q", got, want)
+	}
+}
+
+// testClock is a clock a test sets, safe to read from server goroutines.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *testClock) Set(now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = now
+}
+
+// The warnings come at most once per interval for each reason, each with the
+// number of requests since the last one. A health check at boot doesn't use
+// up the warning: the same cause warns again once the interval has passed,
+// and a broken proxy header warns at once.
+func TestUnixSocketNoClientIPWarningRepeats(t *testing.T) {
+	var logs lockedBuffer
+	x := newClientIPExtractor(slog.New(slog.NewJSONHandler(&logs, nil)))
+	var clock testClock
+	x.now = clock.Now
+	e := echo.New()
+	e.IPExtractor = x.extract
+	e.Pre(x.countMissing)
+	addClientIPProbeTo(e)
+	client := serveHTTPOnUnixSocket(t, &http.Server{Handler: e})
+	absent0, unusable0 := noClientIPCounts()
+
+	start := time.Unix(1_000_000, 0)
+	at := func(d time.Duration, xff ...string) {
+		t.Helper()
+		clock.Set(start.Add(d))
+		probeClientIP(t, client, xff...)
+	}
+	at(0)                                          // a health check at boot: warns
+	at(time.Minute)                                // within the interval
+	at(2 * time.Minute)                            // within the interval
+	at(3*time.Minute, "203.0.113.7, junk")         // a proxy problem: warns at once
+	at(4*time.Minute, "junk")                      // within its interval
+	at(5*time.Minute, "203.0.113.9")               // has a client IP
+	at(noClientIPWarnInterval)                     // warns again, for 3 requests
+	at(noClientIPWarnInterval + time.Second)       // within the new interval
+	at(12*time.Minute+59*time.Second, "junk")      // 9m59s after its last warning
+	at(13*time.Minute, "junk, 10.0.0.1")           // warns again, for 3 requests
+	at(13*time.Minute+time.Second, "198.51.100.1") // has a client IP
+
+	want := []string{
+		"header_absent requests=1",
+		"header_unusable requests=1",
+		"header_absent requests=3",
+		"header_unusable requests=3",
+	}
+	if got := noClientIPWarningsIn(t, logs.String()); !slices.Equal(got, want) {
+		t.Errorf("warnings = %q, want %q", got, want)
+	}
+	absent, unusable := noClientIPCounts()
+	if absent-absent0 != 5 || unusable-unusable0 != 4 {
+		t.Errorf("counted %v requests without X-Forwarded-For and %v with an unusable one, want 5 and 4", absent-absent0, unusable-unusable0)
+	}
+}
+
+// Listening on a Unix socket logs, at startup, that whatever connects is
+// trusted as a proxy; listening on TCP doesn't.
+func TestServeWarnsThatUnixSocketPeersAreTrusted(t *testing.T) {
+	for _, unix := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unix=%t", unix), func(t *testing.T) {
+			var logs lockedBuffer
+			s := newTestServer(t)
+			s.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			s.echo = echo.New()
+			addr := reserveTCPAddr(t)
+			url := "http://" + addr + "/xrpc/_health"
+			var client *http.Client
+			if unix {
+				path := filepath.Join(t.TempDir(), "cocoon.sock")
+				addr, url, client = "unix:"+path, "http://unix/xrpc/_health", unixHTTPClient(path)
+			}
+			s.httpd = &http.Server{Addr: addr, Handler: s.echo}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- s.Serve(ctx) }()
+			waitForStatus(t, url, client)
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Serve: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Serve did not shut down")
+			}
+
+			n := 0
+			for _, r := range logRecords(t, logs.String()) {
+				if r.Msg == unixSocketTrustWarning {
+					n++
+				}
+			}
+			if want := map[bool]int{false: 0, true: 1}[unix]; n != want {
+				t.Fatalf("trust warning logged %d times, want %d:\n%s", n, want, logs.String())
+			}
+		})
 	}
 }
