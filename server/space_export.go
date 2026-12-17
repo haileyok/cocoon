@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -21,13 +22,14 @@ import (
 // is smaller.
 const spoolMemory = 4 << 20
 
-// spool holds a response until it is complete: the first spoolMemory bytes in
-// memory, anything longer in a temporary file.
+// spool holds a response until it is complete, in memory, or in a temporary
+// file once it is longer than spoolMemory.
 //
 // A response streamed straight from the database would keep a read open for as
 // long as the client takes, and SQLite can't reuse its write-ahead log past an
 // open read.
 type spool struct {
+	keep int // instead of spoolMemory, if not 0
 	mem  bytes.Buffer
 	file *os.File
 	w    *bufio.Writer // to file
@@ -35,10 +37,10 @@ type spool struct {
 }
 
 func (s *spool) Write(p []byte) (int, error) {
-	if s.file == nil && s.mem.Len()+len(p) > spoolMemory {
-		f, err := os.CreateTemp("", "cocoon-export-*")
+	if s.file == nil && s.mem.Len()+len(p) > cmp.Or(s.keep, spoolMemory) {
+		f, err := os.CreateTemp("", "cocoon-spool-*")
 		if err != nil {
-			return 0, fmt.Errorf("creating a temporary file for a large export: %w", err)
+			return 0, fmt.Errorf("creating a temporary file: %w", err)
 		}
 		// Where the system allows it the file goes now, so a crash leaves none.
 		_ = os.Remove(f.Name())
@@ -71,10 +73,24 @@ func (s *spool) send(e echo.Context, contentType string) error {
 	return e.Stream(http.StatusOK, contentType, body)
 }
 
+// bytes returns all that was written.
+func (s *spool) bytes() ([]byte, error) {
+	if s.file == nil {
+		return s.mem.Bytes(), nil
+	}
+	if err := s.w.Flush(); err != nil {
+		return nil, err
+	}
+	b := make([]byte, s.size)
+	_, err := s.file.ReadAt(b, 0)
+	return b, err
+}
+
 func (s *spool) Close() {
 	if s.file != nil {
 		_ = s.file.Close()
 		_ = os.Remove(s.file.Name())
+		s.file = nil
 	}
 }
 

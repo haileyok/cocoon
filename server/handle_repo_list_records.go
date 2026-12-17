@@ -51,9 +51,13 @@ func (s *Server) handleListRecords(e echo.Context) error {
 	}
 	query, args = query+" ORDER BY rkey "+order+" LIMIT ?", append(args, params.Int("limit"))
 
-	var records []models.Record
-	if err := s.db.Raw(e.Request().Context(), query, nil, args...).Scan(&records).Error; err != nil {
-		return xrpc.InternalError(e, fmt.Errorf("listing records: %w", err))
+	ctx := e.Request().Context()
+	records, err := readRepo(ctx, s, repo.Did, func() (records []models.Record, err error) {
+		err = s.db.Raw(ctx, query, nil, args...).Scan(&records).Error
+		return records, err
+	})
+	if err != nil {
+		return xrpc.Write(e, fmt.Errorf("listing records: %w", err))
 	}
 
 	items := []ComAtprotoRepoListRecordsRecordItem{}

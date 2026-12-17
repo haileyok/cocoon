@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/jcalabro/atmos/car"
@@ -75,4 +76,22 @@ func (r *Reader) Next() (Block, error) {
 		return Block{}, err
 	}
 	return Block{CID: b.CID, Data: b.Data}, nil
+}
+
+// ParseBlock reads the section at the start of b, and returns its size too. It
+// refuses what Reader refuses. The block's data is a part of b, not a copy.
+func ParseBlock(b []byte) (Block, int, error) {
+	size, n, err := cbor.ReadUvarintMinimal(b)
+	if err != nil {
+		return Block{}, 0, fmt.Errorf("reading a CAR section's length: %w", err)
+	}
+	if size == 0 || size > car.MaxBlockSize || size > uint64(len(b)-n) {
+		return Block{}, 0, fmt.Errorf("a CAR section has the length %d", size)
+	}
+	end := n + int(size)
+	c, cidLen, err := cbor.ParseCIDPrefix(b[n:end])
+	if err != nil {
+		return Block{}, 0, fmt.Errorf("reading a CAR block's CID: %w", err)
+	}
+	return Block{CID: c, Data: b[n+cidLen : end : end]}, end, nil
 }

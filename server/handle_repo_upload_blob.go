@@ -89,7 +89,10 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		return xrpc.InternalError(e, fmt.Errorf("encoding a blob's digest: %w", err))
 	}
 
-	unlock := s.lockRepoWrite(urepo.Repo.Did)
+	unlock, err := s.lockRepo(ctx, urepo.Repo.Did)
+	if err != nil {
+		return xrpc.Write(e, err)
+	}
 	defer unlock()
 	// Deletion may have committed while authentication/spooling ran. Never
 	// recreate payload or index rows for an account that no longer exists.

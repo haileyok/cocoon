@@ -54,15 +54,17 @@ func (v *localViewer) profileViewBasic(local *localRecords) (json.RawMessage, er
 	if local.profile != nil {
 		profile = local.profile.value
 	} else {
-		var record models.Record
-		if err := v.s.db.Raw(v.e.Request().Context(), "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = 'self'", nil,
-			v.repo.Repo.Did, profileCollection).Scan(&record).Error; err != nil {
+		ctx, did := v.e.Request().Context(), v.repo.Repo.Did
+		record, err := readRepo(ctx, v.s, did, func() (record models.Record, err error) {
+			err = v.s.db.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = 'self'", nil, did, profileCollection).Scan(&record).Error
+			return record, err
+		})
+		if err != nil {
 			return nil, err
 		}
 		if record.Value == nil {
 			return view.Encode(), nil
 		}
-		var err error
 		if profile, err = storedRecordJSON(record.Value); err != nil {
 			return nil, err
 		}

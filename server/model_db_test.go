@@ -41,6 +41,9 @@ const (
 	faultCancel
 	// faultCancelAfter cancels it just after the statement succeeded.
 	faultCancelAfter
+	// faultStop stops the server just before the statement: none goes through
+	// any more, as after a crash.
+	faultStop
 	// faultLostAck runs the statement and then reports a failure, as when a
 	// connection drops before the server's answer arrives. Only a COMMIT on
 	// Postgres can really do this.
@@ -48,7 +51,7 @@ const (
 )
 
 func (m faultMode) String() string {
-	return [...]string{"none", "error", "cancel", "cancel-after", "lost-ack"}[m]
+	return [...]string{"none", "error", "cancel", "cancel-after", "stop", "lost-ack"}[m]
 }
 
 var errInjected = errors.New("injected database failure")
@@ -103,7 +106,7 @@ func (f *dbFaults) run(query string, stmt func() error) error {
 	switch mode {
 	case faultError:
 		return errInjected
-	case faultCancel:
+	case faultCancel, faultStop:
 		cancel()
 		// database/sql rolls a transaction back in the background once its
 		// context is done. Give it the chance to run first, sometimes.
@@ -268,7 +271,7 @@ func eachBackend(t *testing.T, fn func(t *testing.T, backend string)) {
 // modelTables are the tables production migrates, in no special order.
 func modelTables() []any {
 	return []any{
-		&models.Actor{}, &models.Repo{}, &models.PendingSignup{}, &models.AccountDeletion{}, &models.InviteCode{}, &models.InviteCodeUse{}, &models.Takedown{}, &models.Token{}, &models.RefreshToken{},
+		&models.Actor{}, &models.Repo{}, &models.PendingSignup{}, &models.AccountDeletion{}, &models.UnfinishedImport{}, &models.InviteCode{}, &models.InviteCodeUse{}, &models.Takedown{}, &models.Token{}, &models.RefreshToken{},
 		&models.Session{}, &models.SessionRefreshToken{}, &models.AppPassword{},
 		&models.Block{}, &models.Record{}, &models.PublicBlobRef{}, &models.PublicBlobIndex{}, &models.Blob{},
 		&models.BlobPart{}, &models.ReservedKey{}, &models.TwoFactorCredential{}, &models.TwoFactorBackupCode{},

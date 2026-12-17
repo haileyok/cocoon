@@ -26,10 +26,9 @@ func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 	did := urepo.Repo.Did
 
 	if err := s.indexPublicBlobs(ctx, did); err != nil {
-		return xrpc.InternalError(e, err)
+		return xrpc.Write(e, err)
 	}
-	// One statement, so that the counts are those of the commit.
-	var repo struct {
+	type counts struct {
 		Root           []byte
 		Rev            string
 		RepoBlocks     int64
@@ -37,13 +36,18 @@ func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 		ExpectedBlobs  int64
 		ImportedBlobs  int64
 	}
-	if err := s.db.Raw(ctx, `SELECT root, rev,
+	repo, err := readRepo(ctx, s, did, func() (repo counts, err error) {
+		// One statement, so that the counts are those of the commit.
+		err = s.db.Raw(ctx, `SELECT root, rev,
 		(SELECT COUNT(*) FROM blocks WHERE blocks.did = repos.did) AS repo_blocks,
 		(SELECT COUNT(*) FROM records WHERE records.did = repos.did) AS indexed_records,
 		(SELECT COUNT(DISTINCT blob_cid) FROM public_blob_refs WHERE public_blob_refs.did = repos.did) AS expected_blobs,
 		(SELECT COUNT(DISTINCT cid) FROM blobs WHERE blobs.did = repos.did AND LENGTH(cid) > 0) AS imported_blobs
-		FROM repos WHERE did = ?`, nil, did).Scan(&repo).Error; err != nil {
-		return xrpc.InternalError(e, fmt.Errorf("counting what %s has: %w", did, err))
+		FROM repos WHERE did = ?`, nil, did).Scan(&repo).Error
+		return repo, err
+	})
+	if err != nil {
+		return xrpc.Write(e, fmt.Errorf("counting what %s has: %w", did, err))
 	}
 	root, err := repoRootCID(repo.Root)
 	if err != nil {

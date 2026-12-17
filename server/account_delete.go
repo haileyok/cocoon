@@ -74,6 +74,8 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 		s.logger.Warn("an account was deleted although its transaction reported an error", "did", did, "error", err)
 	}
 
+	s.repoGates.settle(did, nil)
+
 	if err := s.finishAccountDeletion(ctx, did); err != nil {
 		s.logger.Error("removing what a deleted account left; will try again", "did", did, "error", err)
 	}
@@ -95,6 +97,7 @@ func (s *Server) unlinkAccount(ctx context.Context, did string, repo *models.Rep
 			"DELETE FROM two_factor_credentials WHERE did = ?",
 			"DELETE FROM two_factor_backup_codes WHERE did = ?",
 			"DELETE FROM actors WHERE did = ?",
+			"DELETE FROM unfinished_imports WHERE did = ?",
 		); err != nil {
 			return nil, err
 		}

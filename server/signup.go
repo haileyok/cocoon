@@ -479,11 +479,15 @@ func newAccountEvents(repo *models.Repo, handle string, genesis *genesisRepo) ([
 }
 
 // accountCleanupRoutine ends what stopped halfway: it retires the DIDs of
-// signups that nobody continued, and removes what deleted accounts left.
+// signups that nobody continued, and removes what deleted accounts and imports
+// left.
 func (s *Server) accountCleanupRoutine(ctx context.Context) {
 	ticker := time.NewTicker(accountCleanupInterval)
 	defer ticker.Stop()
 	for {
+		if err := s.settleImports(ctx); err != nil && ctx.Err() == nil {
+			s.logger.Error("finishing interrupted imports", "error", err)
+		}
 		if err := s.finishAccountDeletions(ctx); err != nil && ctx.Err() == nil {
 			s.logger.Error("finishing interrupted account deletions", "error", err)
 		}

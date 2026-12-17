@@ -1291,6 +1291,7 @@ func TestSQLInventory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	importBatches(t, usualBatchRows, importBatchBytes, usualPageRows)
 	iv := newInventory(t, scale)
 	var results []inventoryResult
 	covered := map[string]bool{}
