@@ -91,7 +91,9 @@ func (h *writeHook) Write(p []byte) (int, error) {
 
 // A write that commits while writeRepoCAR is part way through its rows
 // changes none of the rest: they come from the snapshot its one statement
-// started on, so the CAR is the whole repo at the old head.
+// started on, so the CAR is the whole repo at the old head. This guards
+// against reading the blocks in pages; the head read racing the block read
+// is covered by handle_sync_get_repo_race_test.go.
 func TestWriteRepoCARWriteMidRead(t *testing.T) {
 	s, acct, collection := getRepoRaceServer(t)
 	before := toAtmos(t, currentRoot(t, s, acct.Did))
@@ -126,7 +128,9 @@ func TestRepoCARQueryPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := sqliteQueryPlan(t, s, repoCARQuery, acct.Did, acct.Did)
-	if strings.Contains(plan, "TEMP B-TREE") || !strings.Contains(plan, "SEARCH blocks USING INDEX idx_blocks_by_rev (did=?)") {
+	byRev := strings.Contains(plan, "SEARCH blocks USING INDEX idx_blocks_by_rev (did=?)") ||
+		strings.Contains(plan, "SEARCH blocks USING COVERING INDEX idx_blocks_by_rev (did=?)")
+	if strings.Contains(plan, "TEMP B-TREE") || !byRev {
 		t.Fatalf("getRepo query plan:\n%s", plan)
 	}
 }
