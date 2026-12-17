@@ -17,7 +17,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/models"
-	"github.com/haileyok/cocoon/space"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 // spaceBlobsUpload uploads bytes as a's blob, returning the blob ref and CID.
@@ -334,7 +334,7 @@ func TestSpaceWriteChecksBlobTypeAndSize(t *testing.T) {
 		blobs := make([]any, maxQueryKeys+1)
 		rows := make([]models.Blob, len(blobs))
 		for i := range blobs {
-			c := space.CidForCBOR(fmt.Appendf(nil, "blob %d", i))
+			c := cbor.ComputeCID(cbor.CodecRaw, fmt.Appendf(nil, "blob %d", i))
 			rows[i] = models.Blob{Did: alice.did, Cid: c.Bytes(), MimeType: &mime, Size: &size, Untethered: true}
 			blobs[i] = map[string]any{"$type": "blob", "ref": map[string]any{"$link": c.String()}, "mimeType": mime, "size": size}
 		}

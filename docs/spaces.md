@@ -14,6 +14,10 @@ may read and write. Each member who writes keeps a space repo for it on their
 own PDS, and the space is the union of those repos. A record in a space is
 addressed as `at:space/{authority}/{spaceType}/{skey}/{author}/{collection}/{rkey}`.
 
+Records are checked as the account's public ones are: a record of a type whose
+lexicon this PDS has must match it (`validationStatus` is `valid`), and one of
+any other type is accepted as `unknown`, unless the app asked for validation.
+
 A space repo is a flat set of records rather than an MST. Its commit names the
 repo, space and rev and carries the digest of an LtHash set hash (`data`), but
 no signature. Instead the repo host authenticates each commit or record it
@@ -133,10 +137,6 @@ the reference.
 
 - **No app passwords.** Cocoon has none, so the reference's app-password
   cases don't apply.
-- **Record validation.** The reference validates space records against its
-  bundled schemas. Cocoon has no lexicon catalog, so a validated space write
-  always reports `unknown`, and `validate: true` refuses it. Every space
-  collection in the reference's tests behaves the same way.
 - **Takedowns.** A taken-down account's space repos aren't served and it
   can't write, manage its spaces or mint delegation tokens, as in the
   reference. A taken-down or deactivated space authority stops issuing

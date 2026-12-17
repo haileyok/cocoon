@@ -8,9 +8,7 @@ package server
 // The October listRecords "reverse" case is deliberately not ported: the
 // parameter was removed in November. The reference's record-size case calls
 // prepareCreate directly because its HTTP body limit is lower; Cocoon's
-// equivalent seam is prepareSpaceWrite. No lexicon-catalog cases are skipped:
-// Cocoon deliberately reports third-party collections as validationStatus
-// "unknown" and rejects validate=true for them.
+// equivalent seam is prepareSpaceWrite.
 
 import (
 	"bytes"
@@ -669,7 +667,11 @@ func TestSpaceRecordsValidation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = prepareSpaceWrite(r.alice.did, ref, "create", testCollection, "", raw, nil)
+		record, err := parseRecordInput(raw, "record")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = r.alice.pds.s.prepareSpaceWrite(r.alice.did, ref, "create", &recordInput{collection: testCollection, raw: raw, record: record})
 		if err == nil || !strings.Contains(err.Error(), "Record too large") {
 			t.Fatalf("expected the record-size check to reject the write, got %v", err)
 		}

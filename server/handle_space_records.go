@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -29,47 +30,50 @@ func (s *Server) accountSigner(repo models.Repo) (atcrypto.PrivateKey, error) {
 	return atcrypto.ParsePrivateK256(repo.SigningKey)
 }
 
-// prepareSpaceWrite builds a create or update: it checks $type against the
-// collection, fills in a TID rkey for a create, encodes the record and works
-// out its validation status. The PDS validates only against schemas it knows,
-// and knows none for space collections, so a validated write reports
-// "unknown", or fails when validation is demanded.
-func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey string, raw json.RawMessage, validate *bool) (spaceWrite, error) {
-	w := spaceWrite{Action: action, Collection: collection, Rkey: rkey}
-	rec, err := lexdata.ParseJSON(raw)
-	if err != nil {
-		return w, errInvalid("InvalidRequest", "Invalid record: %v", err)
+// bindSpaceRecords is xrpc.Bind for a method whose body holds records. records
+// returns them from the bound body, in order. As in the reference, every one is
+// turned into lexicon data before anything in the body is used.
+func bindSpaceRecords(e echo.Context, nsid string, in any, records func() []*recordInput) error {
+	if err := bindRecordWrite(e, nsid, in); err != nil {
+		return err
 	}
-	switch t := rec["$type"].(type) {
-	case nil:
-		rec["$type"] = collection
-	case string:
-		if t != collection {
-			return w, errInvalid("InvalidRequest", "Invalid $type: expected %s, got %s", collection, t)
+	for _, r := range records() {
+		var err error
+		if r.record, err = parseRecordInput(r.raw, r.path[1:]); err != nil {
+			return spaceRecordError(err)
 		}
-	default:
-		return w, errInvalid("InvalidRequest", "Invalid $type")
 	}
-	if w.Rkey == "" {
-		w.Rkey = nextTID("")
+	return nil
+}
+
+// spaceRecordError answers a record that was refused, as recordWriteError does
+// for the public methods.
+func spaceRecordError(err error) error {
+	var input lexdata.InputError
+	var write invalidWriteError
+	if errors.As(err, &input) || errors.As(err, &write) {
+		return xrpc.ErrInvalidRequest(err.Error())
 	}
-	if validate == nil || *validate {
-		if validate != nil && *validate {
-			return w, errInvalid("InvalidRequest", "Unknown lexicon type: %s", collection)
-		}
-		w.Status = "unknown"
-	}
-	sr, err := space.SerializeRecord(collection, w.Rkey, rec)
+	return err
+}
+
+// prepareSpaceWrite readies a create or update of a record as prepareRecord does
+// for a public one: it is validated, and gets a $type and a key if it has none.
+func (s *Server) prepareSpaceWrite(did string, ref space.Ref, action string, in *recordInput) (spaceWrite, error) {
+	p, err := s.repoman.prepareRecord(*in)
 	if err != nil {
-		return w, errInvalid("InvalidRequest", "Invalid record: %v", err)
+		return spaceWrite{}, spaceRecordError(err)
 	}
-	// A repo archive frames each record with at most this many bytes.
-	if len(sr.Bytes) > space.MaxRecordSize {
-		return w, errInvalid("InvalidRequest", "Record too large: %d bytes, max %d", len(sr.Bytes), space.MaxRecordSize)
+	w := spaceWrite{
+		Action: action, Collection: in.collection, Rkey: p.rkey, Uri: ref.RecordURI(did, in.collection, p.rkey),
+		Record: &space.SerializedRecord{Collection: in.collection, Rkey: p.rkey, Cid: p.cid, Bytes: p.cbor},
 	}
-	w.Record = &sr
-	w.Blobs = lexdata.ExtractBlobs(rec)
-	w.Uri = ref.RecordURI(did, collection, w.Rkey)
+	if p.status != nil {
+		w.Status = *p.status
+	}
+	if w.Blobs, err = lexdata.InputBlobs(in.record); err != nil {
+		return spaceWrite{}, spaceRecordError(err)
+	}
 	return w, nil
 }
 
@@ -117,16 +121,20 @@ func writeResult(w spaceWrite) map[string]any {
 	return out
 }
 
-// spaceWriteInputLimit is the largest body of a method that carries records.
-const spaceWriteInputLimit = 1_000_000
-
 type spaceRecordInput struct {
 	Space      string          `json:"space"`
 	Repo       string          `json:"repo"`
 	Collection string          `json:"collection"`
-	Rkey       string          `json:"rkey"` // empty if absent
+	Rkey       *string         `json:"rkey"`
 	Validate   *bool           `json:"validate"`
 	Record     json.RawMessage `json:"record"`
+
+	record recordInput
+}
+
+func (in *spaceRecordInput) records() []*recordInput {
+	in.record = recordInput{collection: in.Collection, rkey: in.Rkey, raw: in.Record, validate: in.Validate, path: ".record"}
+	return []*recordInput{&in.record}
 }
 
 func (s *Server) handleSpaceCreateRecord(e echo.Context) error {
@@ -139,7 +147,7 @@ func (s *Server) handleSpaceCreateRecord(e echo.Context) error {
 			return nil, err
 		}
 		var in spaceRecordInput
-		if err := xrpc.Bind(e, "com.atproto.space.createRecord", &in, xrpc.Limit(spaceWriteInputLimit)); err != nil {
+		if err := bindSpaceRecords(e, "com.atproto.space.createRecord", &in, in.records); err != nil {
 			return nil, err
 		}
 		if err := s.spendSpaceWritePoints(e, a.did, 3); err != nil {
@@ -158,7 +166,7 @@ func (s *Server) handleSpaceCreateRecord(e echo.Context) error {
 		if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Action: "create", Collection: in.Collection}); err != nil {
 			return nil, err
 		}
-		w, err := prepareSpaceWrite(a.did, ref, "create", in.Collection, in.Rkey, in.Record, in.Validate)
+		w, err := s.prepareSpaceWrite(a.did, ref, "create", &in.record)
 		if err != nil {
 			return nil, err
 		}
@@ -180,7 +188,7 @@ func (s *Server) handleSpacePutRecord(e echo.Context) error {
 			return nil, err
 		}
 		var in spaceRecordInput
-		if err := xrpc.Bind(e, "com.atproto.space.putRecord", &in, xrpc.Limit(spaceWriteInputLimit)); err != nil {
+		if err := bindSpaceRecords(e, "com.atproto.space.putRecord", &in, in.records); err != nil {
 			return nil, err
 		}
 		if err := s.spendSpaceWritePoints(e, a.did, 2); err != nil {
@@ -196,24 +204,25 @@ func (s *Server) handleSpacePutRecord(e echo.Context) error {
 		if err := assertNotPolicyRecord(in.Collection); err != nil {
 			return nil, err
 		}
-		var w spaceWrite
+		// Prepared before the transaction, which holds up every other write. A
+		// record that is refused is only answered once the scope is checked.
+		w, prepareErr := s.prepareSpaceWrite(a.did, ref, "", &in.record)
 		_, _, err = s.commitSpaceWrites(e, a.did, ref, func(st *spaceStore) ([]spaceWrite, error) {
 			// Resolve to what this write is, so an app granted only update
 			// isn't asked for create too.
-			exists, err := st.hasRecord(ref.RecordURI(a.did, in.Collection, in.Rkey))
+			exists, err := st.hasRecord(ref.RecordURI(a.did, in.Collection, *in.Rkey))
 			if err != nil {
 				return nil, err
 			}
-			action := "create"
+			w.Action = "create"
 			if exists {
-				action = "update"
+				w.Action = "update"
 			}
-			if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Action: action, Collection: in.Collection}); err != nil {
+			if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Action: w.Action, Collection: in.Collection}); err != nil {
 				return nil, err
 			}
-			w, err = prepareSpaceWrite(a.did, ref, action, in.Collection, in.Rkey, in.Record, in.Validate)
-			if err != nil {
-				return nil, err
+			if prepareErr != nil {
+				return nil, prepareErr
 			}
 			return []spaceWrite{w}, nil
 		})
@@ -254,7 +263,7 @@ func (s *Server) handleSpaceDeleteRecord(e echo.Context) error {
 		if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Action: "delete", Collection: in.Collection}); err != nil {
 			return nil, err
 		}
-		w := prepareSpaceDelete(a.did, ref, in.Collection, in.Rkey)
+		w := prepareSpaceDelete(a.did, ref, in.Collection, *in.Rkey)
 		// Idempotent, as com.atproto.repo.deleteRecord is.
 		_, _, err = s.commitSpaceWrites(e, a.did, ref, func(st *spaceStore) ([]spaceWrite, error) {
 			exists, err := st.hasRecord(w.Uri)
@@ -287,11 +296,21 @@ func (s *Server) handleSpaceApplyWrites(e echo.Context) error {
 			Writes   []struct {
 				Type       string          `json:"$type"`
 				Collection string          `json:"collection"`
-				Rkey       string          `json:"rkey"` // empty if absent
+				Rkey       *string         `json:"rkey"`
 				Value      json.RawMessage `json:"value"`
 			} `json:"writes"`
 		}
-		if err := xrpc.Bind(e, "com.atproto.space.applyWrites", &in, xrpc.Limit(spaceWriteInputLimit)); err != nil {
+		var records []*recordInput // nil for a delete
+		if err := bindSpaceRecords(e, "com.atproto.space.applyWrites", &in, func() (list []*recordInput) {
+			records = make([]*recordInput, len(in.Writes))
+			for i, w := range in.Writes {
+				if w.Type != applyWritesPrefix+"delete" {
+					records[i] = &recordInput{collection: w.Collection, rkey: w.Rkey, raw: w.Value, validate: in.Validate, path: fmt.Sprintf(".writes[%d].value", i)}
+					list = append(list, records[i])
+				}
+			}
+			return list
+		}); err != nil {
 			return nil, err
 		}
 		points := 0
@@ -322,9 +341,9 @@ func (s *Server) handleSpaceApplyWrites(e echo.Context) error {
 		for i, w := range in.Writes {
 			action := strings.TrimPrefix(w.Type, applyWritesPrefix)
 			if action == "delete" {
-				prepared[i] = prepareSpaceDelete(a.did, ref, w.Collection, w.Rkey)
+				prepared[i] = prepareSpaceDelete(a.did, ref, w.Collection, *w.Rkey)
 			} else {
-				p, err := prepareSpaceWrite(a.did, ref, action, w.Collection, w.Rkey, w.Value, in.Validate)
+				p, err := s.prepareSpaceWrite(a.did, ref, action, records[i])
 				if err != nil {
 					return nil, err
 				}
