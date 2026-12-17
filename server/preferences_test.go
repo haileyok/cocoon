@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testPreferencesAudience = "did:web:appview.test%23view"
@@ -154,6 +155,61 @@ func TestPutPreferencesReplacesOnlyItsNamespace(t *testing.T) {
 		}
 		if got := storedPreferences(t, s, account.Did); !sameJSON(t, got, `{"preferences":[`+future+`]}`) {
 			t.Fatalf("put over %q stored %s", odd, got)
+		}
+	}
+}
+
+func TestGetPreferences(t *testing.T) {
+	const get = "/xrpc/app.bsky.actor.getPreferences"
+	const (
+		details = `{"$type":"app.bsky.actor.defs#personalDetailsPref","birthDate":"2000-01-01T00:00:00.000Z"}`
+		// Values that putPreferences no longer takes.
+		invalid = `{"$type":"app.bsky.actor.defs#adultContentPref","enabled":"yes"}`
+		dotted  = `{"$type":"app.bsky.actor.defs.adultContentPref","enabled":false}`
+		adult   = `{"isOverAge13":true,"isOverAge16":true,"isOverAge18":true,"$type":"app.bsky.actor.defs#declaredAgePref"}`
+		unknown = `{"isOverAge13":false,"isOverAge16":false,"isOverAge18":false,"$type":"app.bsky.actor.defs#declaredAgePref"}`
+	)
+	s, account := endpointTestServer(t)
+	auth := sessionHeader(t, s, account.Did)
+	for _, tc := range []struct{ stored, want string }{
+		{``, ``},
+		{`null`, ``},
+		{`{}`, ``},
+		{`{"preferences":{}}`, ``},
+		{`{"preferences":null}`, ``},
+		{`{"preferences":[null,1,"x",[],{"a":1},{"$type":5},{"$type":"com.example.pref"},` + invalid + `,` + dotted + `]}`, invalid + `,` + dotted},
+		{`{"preferences":[` + details + `,` + invalid + `]}`, details + `,` + invalid + `,` + adult},
+		{`{"preferences":[` + adult + `]}`, ``},
+		{`{"preferences":[{"$type":"app.bsky.actor.defs#personalDetailsPref","birthDate":"long ago"}]}`,
+			`{"$type":"app.bsky.actor.defs#personalDetailsPref","birthDate":"long ago"},` + unknown},
+	} {
+		storePreferences(t, s, account.Did, tc.stored)
+		w := serve(s, "GET", get, "", auth)
+		if want := `{"preferences":[` + tc.want + `]}`; w.Code != 200 || w.Body.String() != want {
+			t.Errorf("stored %s\ngot  %d %s\nwant 200 %s", tc.stored, w.Code, w.Body, want)
+		}
+	}
+
+	storePreferences(t, s, account.Did, `{"preferences":[`+details+`,`+invalid+`]}`)
+	r := httptest.NewRequest("GET", get, nil)
+	setProxyTestOAuth(t, s, r, account.Did, "rpc:app.bsky.actor.getPreferences?aud="+testPreferencesAudience)
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	if want := `{"preferences":[` + invalid + `,` + adult + `]}`; w.Body.String() != want {
+		t.Errorf("an OAuth client got %s\nwant %s", w.Body, want)
+	}
+}
+
+func TestAgeAt(t *testing.T) {
+	now := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
+	for birthDate, want := range map[string]int{
+		"2008-12-17T00:00:00.000Z":  18,
+		"2008-12-18T00:00:00.000Z":  17,
+		"2009-01-01":                17,
+		"2008-12-17T23:00:00-05:00": 17, // the 18th in UTC
+	} {
+		if got, ok := ageAt(birthDate, now); !ok || got != want {
+			t.Errorf("%s: %d %v, want %d", birthDate, got, ok, want)
 		}
 	}
 }
