@@ -3,12 +3,21 @@ package server
 import (
 	"strings"
 
-	"github.com/jcalabro/atmos"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
 )
 
+// removeTrailingSlash lets "/account/" name "/account". XRPC paths are left for
+// xrpc.CompleteRoutes: the reference takes one slash after a method's name and
+// refuses two, which can't be told apart once one was removed.
+var removeTrailingSlash = middleware.RemoveTrailingSlashWithConfig(middleware.TrailingSlashConfig{
+	Skipper: func(e echo.Context) bool { return strings.HasPrefix(e.Request().URL.Path, "/xrpc/") },
+})
+
 // xrpcMethod returns the XRPC method the request was routed to. It accepts only
-// a plain NSID path. Echo routes on the raw path when one is set, so refusing
+// a plain name, by the reference's loose rule, as the proxy forwards names that
+// are not quite NSIDs. Echo routes on the raw path when one is set, so refusing
 // anything percent-encoded means the name checked here is the name that is
 // served (or proxied).
 func xrpcMethod(e echo.Context) (string, bool) {
@@ -20,10 +29,7 @@ func xrpcMethod(e echo.Context) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if _, err := atmos.ParseNSID(method); err != nil {
-		return "", false
-	}
-	return method, true
+	return method, xrpc.ValidName(method)
 }
 
 // protectedMethods are account-management methods that must be called directly
