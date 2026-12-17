@@ -445,6 +445,29 @@ func TestReadAfterWriteQuoteFails(t *testing.T) {
 	}
 }
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Views are made on goroutines of their own, where a panic would end the
+// process instead of the request.
+func TestReadAfterWriteSurvivesAPanic(t *testing.T) {
+	f := newMergeFixture(t, createPost("new", `,"embed":{"$type":"app.bsky.embed.record","record":{"uri":"at://did:web:x.test/app.bsky.feed.post/q","cid":"x"}}`))
+	f.answers["app.bsky.feed.getTimeline"] = `{"feed":[]}`
+	client := *f.s.proxyHTTPClient
+	upstream := client.Transport
+	client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, "getPosts") {
+			panic("boom")
+		}
+		return upstream.RoundTrip(r)
+	})
+	f.s.proxyHTTPClient = &client
+	if status, _, body := f.get(t, "app.bsky.feed.getTimeline", nil); status != 200 || body != `{"feed":[]}` {
+		t.Errorf("%d %s", status, body)
+	}
+}
+
 func TestReadAfterWriteGzip(t *testing.T) {
 	f := newMergeFixture(t, createPost("new", `,"tags":["`+strings.Repeat("x", compressThreshold)+`"]`))
 	f.s.echo.Use(compress)

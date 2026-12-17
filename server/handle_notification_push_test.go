@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -88,6 +89,22 @@ func TestPushRegistration(t *testing.T) {
 				t.Errorf("without an AppView: %d %s", w.Code, w.Body)
 			}
 		})
+	}
+}
+
+// The request carries a token that acts as the user.
+func TestPushRegistrationNeedsHTTPS(t *testing.T) {
+	s, _, auth, _ := newUpstreamServer(t, map[string]map[string]string{
+		"did:web:plain.test": {"#bsky_notif": "BskyNotificationService http://203.0.113.11"},
+	}, answerJSON(`{}`))
+	s.proxyHTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("sent %s with %q", r.URL, r.Header.Get("Authorization"))
+		return nil, errors.New("refused")
+	})}
+	w := serve(s, "POST", "/xrpc/app.bsky.notification.registerPush",
+		`{"appId":"app","token":"t","platform":"ios","serviceDid":"did:web:plain.test"}`, auth)
+	if w.Code != 502 || !strings.Contains(w.Body.String(), `"UpstreamFailure"`) {
+		t.Errorf("%d %s", w.Code, w.Body)
 	}
 }
 

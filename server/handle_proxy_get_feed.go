@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strings"
 
 	"github.com/haileyok/cocoon/internal/feedgen"
 	"github.com/haileyok/cocoon/internal/helpers"
@@ -94,8 +93,11 @@ func (s *Server) queryAppView(e echo.Context, method string, params url.Values, 
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(s.proxyMetricsContext(ctx, target.audience(), target.endpoint),
-		http.MethodGet, strings.TrimSuffix(target.endpoint, "/")+"/xrpc/"+method+"?"+params.Encode(), nil)
+	dest, err := target.methodURL(method, params)
+	if err != nil {
+		return nil, unreachable(err)
+	}
+	req, err := http.NewRequestWithContext(s.proxyMetricsContext(ctx, target.audience(), target.endpoint), http.MethodGet, dest, nil)
 	if err != nil {
 		return nil, unreachable(err)
 	}

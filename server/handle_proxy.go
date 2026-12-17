@@ -35,6 +35,26 @@ type proxyTarget struct {
 // bare DID, for compatibility with upstream services.
 func (t proxyTarget) audience() string { return t.did + "#" + t.serviceID }
 
+// origin is where the service's methods are. Requests carry a token that acts
+// as the user, so the endpoint has to be https.
+func (t proxyTarget) origin() (*url.URL, error) {
+	u, err := url.Parse(t.endpoint)
+	if err != nil || u.Scheme != "https" || (u.Path != "" && u.Path != "/") {
+		return nil, fmt.Errorf("unusable service endpoint %q", t.endpoint)
+	}
+	return &url.URL{Scheme: u.Scheme, Host: u.Host}, nil
+}
+
+// methodURL is the address of one of the service's methods.
+func (t proxyTarget) methodURL(method string, params url.Values) (string, error) {
+	u, err := t.origin()
+	if err != nil {
+		return "", err
+	}
+	u.Path, u.RawQuery = "/xrpc/"+method, params.Encode()
+	return u.String(), nil
+}
+
 // parseProxyHeader splits a did#serviceId proxy target, as the reference's
 // parseProxyHeader does.
 func parseProxyHeader(header string) (did, serviceID string, err error) {
@@ -237,11 +257,11 @@ func passThrough(e echo.Context, resp *http.Response) error {
 // the response's body.
 func (s *Server) openUpstream(e echo.Context, target proxyTarget, aud, lxm, acceptEncoding string) (*http.Response, error) {
 	in := e.Request()
-	dest, err := url.Parse(target.endpoint)
-	if err != nil || dest.Scheme != "https" || (dest.Path != "" && dest.Path != "/") {
-		return nil, unreachable(fmt.Errorf("unusable service endpoint %q", target.endpoint))
+	dest, err := target.origin()
+	if err != nil {
+		return nil, unreachable(err)
 	}
-	dest = &url.URL{Scheme: dest.Scheme, Host: dest.Host, Path: in.URL.Path, RawPath: in.URL.RawPath, RawQuery: in.URL.RawQuery}
+	dest.Path, dest.RawPath, dest.RawQuery = in.URL.Path, in.URL.RawPath, in.URL.RawQuery
 
 	var body io.Reader
 	if in.Method == http.MethodPost && in.ContentLength != 0 {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -141,6 +142,13 @@ func (v *localViewer) postViews(posts []localRecord) ([]json.RawMessage, error) 
 	var wg sync.WaitGroup
 	for i, post := range posts {
 		wg.Go(func() { // a quote asks the AppView for the post it quotes
+			// A panic here would end the process: only the request's own
+			// goroutine is covered by the Recover middleware.
+			defer func() {
+				if r := recover(); r != nil {
+					views[i], errs[i] = nil, fmt.Errorf("panic making a view of %s: %v\n%s", post.uri, r, debug.Stack())
+				}
+			}()
 			views[i], errs[i] = v.postView(post, author)
 		})
 	}

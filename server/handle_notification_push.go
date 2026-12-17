@@ -45,8 +45,12 @@ func (s *Server) handlePushRegistration(e echo.Context) error {
 		return s.writeProxyError(e, err)
 	}
 
+	dest, err := target.methodURL(method, nil)
+	if err != nil {
+		return s.writeProxyError(e, unreachable(err))
+	}
 	ctx := s.proxyMetricsContext(e.Request().Context(), target.audience(), target.endpoint)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(target.endpoint, "/")+"/xrpc/"+method, bytes.NewReader(body.JSON()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, dest, bytes.NewReader(body.JSON()))
 	if err != nil {
 		return s.writeProxyError(e, unreachable(err))
 	}
