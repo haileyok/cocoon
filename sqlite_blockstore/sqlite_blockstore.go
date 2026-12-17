@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+
 	"github.com/haileyok/cocoon/internal/carutil"
 
 	"github.com/haileyok/cocoon/internal/db"
@@ -165,12 +167,32 @@ func (bs *SqliteBlockstore) DeleteRaw(ctx context.Context, raw [][]byte) error {
 	return bs.db.Transaction(ctx, func(tx *db.DB) error { return bs.deleteRaw(ctx, tx, raw) })
 }
 
+// maxDeletes is how many blocks one statement deletes. A power of two.
+const maxDeletes = 256
+
 func (bs *SqliteBlockstore) deleteRaw(ctx context.Context, tx *db.DB, raw [][]byte) error {
 	if bs.readonly {
 		return fmt.Errorf("cannot delete from readonly blockstore")
 	}
-	for _, c := range raw {
-		if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid = ?", nil, bs.did, c).Error; err != nil {
+	if tx.Client().Dialector.Name() != "sqlite" {
+		// Postgres may look up a list of CIDs by did alone, in the index on
+		// (did, rev), and go through all blocks of the account. It did so for
+		// four CIDs of an account that had grown since the last ANALYZE.
+		for _, c := range raw {
+			if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid = ?", nil, bs.did, c).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for chunk := range slices.Chunk(raw, maxDeletes) {
+		// Repeat the last CID up to a power of two. Each length is a statement
+		// of its own, and a connection keeps only so many prepared.
+		list := slices.Clone(chunk)
+		for len(list)&(len(list)-1) != 0 {
+			list = append(list, chunk[len(chunk)-1])
+		}
+		if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid IN ?", nil, bs.did, list).Error; err != nil {
 			return err
 		}
 	}

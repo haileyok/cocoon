@@ -25,8 +25,9 @@ type sqlBudget struct {
 // as a loop.
 const maxSQLRepeats = 4
 
-// blockStmts run once per MST node on a record's path. How many that is
-// depends on the hashes of the keys, so a run of them counts as one.
+// blockStmts run once per MST node on a record's path (the DELETE only on
+// Postgres). How many that is depends on the hashes of the keys, so a run of
+// them counts as one.
 var blockStmts = []string{
 	"SELECT * FROM blocks WHERE did = ? AND cid = ?",
 	"DELETE FROM blocks WHERE did = ? AND cid = ?",
