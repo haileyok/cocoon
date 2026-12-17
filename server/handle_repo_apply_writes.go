@@ -115,7 +115,7 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 			if err != nil {
 				return recordWriteError(e, logger, err)
 			}
-			if op.prepared, err = prepareRecord(op.Collection, record); err != nil {
+			if op.prepared, err = prepareRecord(op.Collection, op.Rkey, record); err != nil {
 				return recordWriteError(e, logger, err)
 			}
 		}

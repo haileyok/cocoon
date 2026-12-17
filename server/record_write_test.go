@@ -171,3 +171,27 @@ func TestWritesAcceptUnusualRecordData(t *testing.T) {
 		t.Fatalf("getRepo: %d", w.Code)
 	}
 }
+
+func TestWritesRefuseBadRecordKeys(t *testing.T) {
+	s := newRecordWriteServer(t)
+	for rkey, want := range map[string]string{
+		".":                      "Invalid record key",
+		"..":                     "Invalid record key",
+		"":                       "Invalid record key",
+		"a/b":                    "Invalid record key",
+		strings.Repeat("a", 513): "Invalid record key",
+	} {
+		for method, body := range map[string]string{
+			"createRecord": `{"repo":"$DID","collection":"com.example.foo","rkey":"` + rkey + `","record":{}}`,
+			"applyWrites":  `{"repo":"$DID","writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"com.example.foo","rkey":"` + rkey + `","value":{}}]}`,
+		} {
+			code, out := s.post(t, method, body)
+			if msg, _ := out["message"].(string); code != 400 || out["error"] != "InvalidRequest" || !strings.HasPrefix(msg, want) {
+				t.Errorf("%s with %.20q: %d %.200v, want 400 %q", method, rkey, code, out, want)
+			}
+		}
+	}
+	if n := len(s.records(t)); n != 0 {
+		t.Fatalf("%d records were stored", n)
+	}
+}

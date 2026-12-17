@@ -65,7 +65,7 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", req.Collection, action))
 	}
 
-	prepared, err := prepareRecord(req.Collection, record)
+	prepared, err := prepareRecord(req.Collection, &req.Rkey, record)
 	if err != nil {
 		return recordWriteError(e, logger, err)
 	}
