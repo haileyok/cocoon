@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"math"
 	"math/rand/v2"
 	"sort"
 	"sync/atomic"
@@ -17,12 +18,16 @@ type picker struct {
 	upTo     []float64 // upTo[i] is the sum of the weights of accounts[:i+1]
 }
 
-func newPicker(accounts []*pclient.Account) *picker {
+// skew is the power to which the weights are raised: 1 takes them as they are,
+// 0 ignores them.
+func newPicker(accounts []*pclient.Account, skew float64) *picker {
 	p := &picker{accounts: accounts}
 	sum := 0.0
 	upTo := make([]float64, len(accounts))
 	for i, a := range accounts {
-		sum += max(a.Weight, 0)
+		if a.Weight > 0 && skew != 0 {
+			sum += math.Pow(a.Weight, skew)
+		}
 		upTo[i] = sum
 	}
 	if sum > 0 {

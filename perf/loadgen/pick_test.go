@@ -12,11 +12,14 @@ func TestPickerFollowsWeights(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		weights []float64
+		skew    float64
 		want    []float64 // share of the picks
 	}{
-		{"none", []float64{0, 0, 0, 0}, []float64{.25, .25, .25, .25}},
-		{"skewed", []float64{6, 0, 3, 1}, []float64{.6, 0, .3, .1}},
-		{"last without weight", []float64{1, 1, 0}, []float64{.5, .5, 0}},
+		{"none", []float64{0, 0, 0, 0}, 1, []float64{.25, .25, .25, .25}},
+		{"skewed", []float64{6, 0, 3, 1}, 1, []float64{.6, 0, .3, .1}},
+		{"last without weight", []float64{1, 1, 0}, 1, []float64{.5, .5, 0}},
+		{"less skewed", []float64{9, 1}, 0.5, []float64{.75, .25}},
+		{"ignored", []float64{6, 0, 3, 1}, 0, []float64{.25, .25, .25, .25}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var accounts []*pclient.Account
@@ -25,7 +28,7 @@ func TestPickerFollowsWeights(t *testing.T) {
 				a := &pclient.Account{Weight: w}
 				accounts, index[a] = append(accounts, a), i
 			}
-			p, r, n := newPicker(accounts), rand.New(rand.NewPCG(1, 2)), 100_000
+			p, r, n := newPicker(accounts, tc.skew), rand.New(rand.NewPCG(1, 2)), 100_000
 			got := make([]float64, len(accounts))
 			for range n {
 				got[index[p.pick(r)]] += 1 / float64(n)
