@@ -10,7 +10,7 @@ import (
 )
 
 type ComAtprotoRepoCreateRecordInput struct {
-	Repo       string          `json:"repo" validate:"required,atproto-did"`
+	Repo       string          `json:"repo" validate:"required"`
 	Collection string          `json:"collection" validate:"required,atproto-nsid"`
 	Rkey       *string         `json:"rkey,omitempty"`
 	Validate   *bool           `json:"validate,omitempty"`
@@ -41,9 +41,8 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 		return recordWriteError(e, logger, err)
 	}
 
-	if repo.Repo.Did != req.Repo {
-		logger.Warn("mismatched repo/auth")
-		return helpers.InputError(e, nil)
+	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
+		return recordWriteError(e, logger, err)
 	}
 
 	swapCommit, err := parseRepoSwap(req.SwapCommit, false)

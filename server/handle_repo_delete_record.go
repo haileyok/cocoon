@@ -10,7 +10,7 @@ import (
 )
 
 type ComAtprotoRepoDeleteRecordInput struct {
-	Repo       string          `json:"repo" validate:"required,atproto-did"`
+	Repo       string          `json:"repo" validate:"required"`
 	Collection string          `json:"collection" validate:"required,atproto-nsid"`
 	Rkey       string          `json:"rkey" validate:"required,atproto-rkey"`
 	SwapRecord json.RawMessage `json:"swapRecord,omitempty"`
@@ -34,9 +34,8 @@ func (s *Server) handleDeleteRecord(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	if repo.Repo.Did != req.Repo {
-		logger.Warn("mismatched repo/auth")
-		return helpers.InputError(e, nil)
+	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
+		return recordWriteError(e, logger, err)
 	}
 
 	if !s.hasRepoScope(e, req.Collection, "delete") {

@@ -209,3 +209,79 @@ func TestWritesRefuseBadRecordKeys(t *testing.T) {
 		t.Fatalf("deleting it: %d %v", code, out)
 	}
 }
+
+// repoWrites is one request to each write endpoint, with $REPO for repo.
+func repoWrites(repo string) map[string]string {
+	out := map[string]string{}
+	for method, body := range map[string]string{
+		"createRecord": `{"repo":"$REPO","collection":"com.example.foo","record":{}}`,
+		"putRecord":    `{"repo":"$REPO","collection":"com.example.foo","rkey":"x","record":{}}`,
+		"deleteRecord": `{"repo":"$REPO","collection":"com.example.foo","rkey":"x"}`,
+		"applyWrites":  `{"repo":"$REPO","writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"com.example.foo","value":{}}]}`,
+	} {
+		out[method] = strings.ReplaceAll(body, "$REPO", repo)
+	}
+	return out
+}
+
+// The lexicon allows a handle wherever it takes a repo.
+func TestWritesTakeHandleAsRepo(t *testing.T) {
+	s := newRecordWriteServer(t)
+	handle := mustRepoActor(t, s.Server, s.acct.Did).Handle
+	for _, repo := range []string{handle, strings.ToUpper(handle)} {
+		for method, body := range repoWrites(repo) {
+			code, out := s.post(t, method, body)
+			if code != 200 {
+				t.Errorf("%s with repo %s: %d %v", method, repo, code, out)
+			}
+			if uri, ok := out["uri"].(string); ok && !strings.HasPrefix(uri, "at://"+s.acct.Did+"/") {
+				t.Errorf("%s with repo %s: uri %s", method, repo, uri)
+			}
+		}
+	}
+}
+
+func TestWritesToAnotherRepo(t *testing.T) {
+	s := newRecordWriteServer(t)
+	other := s.createTestAccount(t, "other.pds.test")
+	down := s.createTestAccount(t, "down.pds.test")
+	off := s.createTestAccount(t, "off.pds.test")
+	if err := s.db.Client().Exec("UPDATE repos SET takedown_ref = 'x' WHERE did = ?", down.Did).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Client().Exec("UPDATE repos SET deactivated = true WHERE did = ?", off.Did).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		repo, name, message string
+		code                int
+	}{
+		{other.Did, "AuthenticationRequired", "Authentication Required", 401},
+		{"other.pds.test", "AuthenticationRequired", "Authentication Required", 401},
+		{"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "AccountNotFound", "Account not found", 403},
+		{"nobody.pds.test", "AccountNotFound", "Account not found", 403},
+		{down.Did, "AccountTakedown", "Account has been taken down", 401},
+		{off.Did, "AccountDeactivated", "Account is deactivated", 401},
+		{"nope", "InvalidRequest", `Invalid AT identifier (got "nope") at $.repo`, 400},
+	} {
+		for method, body := range repoWrites(tc.repo) {
+			code, out := s.post(t, method, body)
+			if code != tc.code || out["error"] != tc.name || out["message"] != tc.message {
+				t.Errorf("%s with repo %s: %d %v, want %d %s %q", method, tc.repo, code, out, tc.code, tc.name, tc.message)
+			}
+		}
+	}
+	var n int64
+	if err := s.db.Client().Model(&models.Record{}).Count(&n).Error; err != nil || n != 0 {
+		t.Fatalf("%d records written, %v", n, err)
+	}
+	// Moving an account in relies on writing while it is deactivated.
+	if err := s.db.Client().Exec("UPDATE repos SET deactivated = true WHERE did = ?", s.acct.Did).Error; err != nil {
+		t.Fatal(err)
+	}
+	for method, body := range repoWrites(s.acct.Did) {
+		if code, out := s.post(t, method, body); code != 200 {
+			t.Errorf("%s on the caller's own deactivated repo: %d %v", method, code, out)
+		}
+	}
+}

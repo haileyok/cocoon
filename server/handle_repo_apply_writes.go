@@ -57,7 +57,7 @@ func parseRepoSwap(raw json.RawMessage, nullable bool) (*repoSwap, error) {
 }
 
 type ComAtprotoRepoApplyWritesInput struct {
-	Repo       string                          `json:"repo" validate:"required,atproto-did"`
+	Repo       string                          `json:"repo" validate:"required"`
 	Validate   *bool                           `json:"validate,omitempty"`
 	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes" validate:"dive"`
 	SwapCommit json.RawMessage                 `json:"swapCommit,omitempty"`
@@ -94,9 +94,8 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 
 	repo := e.Get("repo").(*models.RepoActor)
 
-	if repo.Repo.Did != req.Repo {
-		logger.Warn("mismatched repo/auth")
-		return helpers.InputError(e, nil)
+	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
+		return recordWriteError(e, logger, err)
 	}
 
 	swapCommit, err := parseRepoSwap(req.SwapCommit, false)
