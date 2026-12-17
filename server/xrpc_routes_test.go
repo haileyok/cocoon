@@ -18,6 +18,7 @@ func newRoutedTestServer(t *testing.T) *Server {
 	t.Helper()
 	s := newTestServer(t)
 	s.echo = echo.New()
+	s.echo.Pre(removeTrailingSlash)
 	s.echo.Validator = newTestValidator()
 	s.addRoutes()
 	return s
@@ -142,6 +143,21 @@ func TestServiceAuthTakesAFractionalExp(t *testing.T) {
 		s.echo.ServeHTTP(rec, req)
 		if rec.Code != want {
 			t.Errorf("exp=%s: %d %s, want %d", exp, rec.Code, rec.Body, want)
+		}
+	}
+}
+
+// TestTrailingSlashes checks them with the middleware that the server has in
+// front of its routes: one after a method's name is ignored, two are not.
+func TestTrailingSlashes(t *testing.T) {
+	s := newRoutedTestServer(t)
+	account := s.createTestAccount(t, "alice.test")
+	const status = "/xrpc/com.atproto.sync.getRepoStatus"
+	for path, want := range map[string]int{status: 200, status + "/": 200, status + "//": 400, "/robots.txt/": 200, "/xrpc/_health/": 200} {
+		rec := httptest.NewRecorder()
+		s.echo.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?did="+account.Did, nil))
+		if rec.Code != want || want == 400 && !strings.Contains(rec.Body.String(), "invalid xrpc path") {
+			t.Errorf("GET %s: %d %s, want %d", path, rec.Code, rec.Body, want)
 		}
 	}
 }
