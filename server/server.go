@@ -820,8 +820,7 @@ func (s *Server) addRoutes() {
 	method("com.atproto.server.requestEmailUpdate", s.handleServerRequestEmailUpdate, session...)
 	method("com.atproto.server.resetPassword", s.handleServerResetPassword)
 	method("com.atproto.server.updateEmail", s.handleServerUpdateEmail, session...)
-	s.echo.GET("/xrpc/com.atproto.server.getServiceAuth", s.handleServerGetServiceAuth,
-		append([]echo.MiddlewareFunc{wholeServiceAuthExp, xrpc.CheckParams(lexicon.MethodFor("com.atproto.server.getServiceAuth"))}, session...)...)
+	method("com.atproto.server.getServiceAuth", s.handleServerGetServiceAuth, session...)
 	method("com.atproto.server.checkAccountStatus", s.handleServerCheckAccountStatus, session...)
 	method("com.atproto.server.deactivateAccount", s.handleServerDeactivateAccount, session...)
 	method("com.atproto.server.activateAccount", s.handleServerActivateAccount, session...)

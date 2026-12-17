@@ -221,6 +221,8 @@ func TestServiceAuthRefusals(t *testing.T) {
 		{name: "within the minute, without a method", in: 50 * time.Second, want: ok},
 		{name: "after it, without a method", in: 70 * time.Second, want: authAnswer{400, "BadExpiration", "cannot request a method-less token with an expiration more than a minute in the future"}},
 		{name: "not a number", exp: "soon", want: authAnswer{400, "InvalidRequest", `Invalid com.atproto.server.getServiceAuth params: Expected integer value type (got "soon")`}},
+		{name: "a fraction", exp: "1800000000.5", want: authAnswer{400, "InvalidRequest", `Invalid com.atproto.server.getServiceAuth params: Expected integer value type (got "1800000000.5")`}},
+		{name: "a whole number with a point", exp: "1800000000.0", want: authAnswer{400, "InvalidRequest", `Invalid com.atproto.server.getServiceAuth params: Expected integer value type (got "1800000000.0")`}},
 		{name: "not a method", lxm: "timeline", want: authAnswer{400, "InvalidRequest", `Invalid com.atproto.server.getServiceAuth params: Invalid NSID (got "timeline")`}},
 		{name: "protected", lxm: "com.atproto.server.updateEmail", want: authAnswer{400, "InvalidRequest", "cannot request a service auth token for the following protected method: com.atproto.server.updateEmail"}},
 		{name: "protected, and too late", exp: "1", lxm: "com.atproto.server.updateEmail", want: authAnswer{400, "BadExpiration", "expiration is in past"}},
@@ -242,6 +244,67 @@ func TestServiceAuthRefusals(t *testing.T) {
 		}
 		if got, _ := askWith(t, s, "GET", "/xrpc/com.atproto.server.getServiceAuth?"+q.Encode(), "Bearer "+session.AccessToken); got != tc.want {
 			t.Errorf("%s:\n got %v\nwant %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The tokens this server signs as an account have the header the reference's
+// have, and the claims that were asked for.
+func TestServiceTokenContents(t *testing.T) {
+	s := newRoutedTestServer(t)
+	account := s.createTestAccount(t, "alice.test")
+	repo, err := s.getRepoActorByDid(t.Context(), account.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := s.createSession(t.Context(), &repo.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const aud, lxm = "did:web:other.test", "app.bsky.feed.getTimeline"
+	ask := func(query string) string {
+		r := httptest.NewRequest("GET", "/xrpc/com.atproto.server.getServiceAuth?aud="+aud+query, nil)
+		r.Header.Set("Authorization", "Bearer "+session.AccessToken)
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		var res struct{ Token string }
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.Token == "" {
+			t.Fatalf("%s: %d %s", query, w.Code, w.Body)
+		}
+		return res.Token
+	}
+	proxied, err := mintServiceToken(repo, aud, lxm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	soon := float64(time.Now().Unix() + 30)
+	for _, tc := range []struct {
+		name, token string
+		lxm         any
+		exp         float64 // 0 is a minute after iat, -1 is 0
+	}{
+		{"for the proxy", proxied, lxm, 0},
+		{"asked for", ask("&lxm=" + lxm), lxm, 0},
+		{"for any method", ask(""), nil, 0},
+		{"with an expiry", ask(fmt.Sprintf("&exp=%.0f", soon)), nil, soon},
+		{"with none", ask("&exp=0"), nil, -1},
+	} {
+		header, claims, ok := decodeToken(tc.token)
+		if !ok {
+			t.Fatalf("%s: %s", tc.name, tc.token)
+		}
+		if len(header) != 2 || header["typ"] != "JWT" || header["alg"] != "ES256K" {
+			t.Errorf("%s: header %v", tc.name, header)
+		}
+		exp := tc.exp
+		switch exp {
+		case 0:
+			exp = claims["iat"].(float64) + 60
+		case -1:
+			exp = 0
+		}
+		if claims["iss"] != account.Did || claims["aud"] != aud || claims["lxm"] != tc.lxm || claims["exp"] != exp {
+			t.Errorf("%s: claims %v, want lxm %v and exp %v", tc.name, claims, tc.lxm, exp)
 		}
 	}
 }

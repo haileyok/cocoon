@@ -4,10 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/haileyok/cocoon/internal/lexicon"
 	"github.com/labstack/echo/v4"
@@ -121,31 +119,6 @@ func TestHead(t *testing.T) {
 		s.echo.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, path, nil))
 		if rec.Code != want {
 			t.Errorf("HEAD %s: %d, want %d", path, rec.Code, want)
-		}
-	}
-}
-
-// TestServiceAuthTakesAFractionalExp checks that getServiceAuth's parameter
-// check lets a fraction through, and nothing else that isn't an integer.
-func TestServiceAuthTakesAFractionalExp(t *testing.T) {
-	s := newRoutedTestServer(t)
-	account := s.createTestAccount(t, "alice.test")
-	repo, err := s.getRepoActorByDid(t.Context(), account.Did)
-	if err != nil {
-		t.Fatal(err)
-	}
-	session, err := s.createSession(t.Context(), &repo.Repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	soon := strconv.FormatInt(time.Now().Add(30*time.Second).Unix(), 10)
-	for exp, want := range map[string]int{soon: 200, soon + ".25": 200, soon + ".x": 400, "soon": 400} {
-		req := httptest.NewRequest("GET", "/xrpc/com.atproto.server.getServiceAuth?aud=did:web:a.test&lxm=app.bsky.feed.getTimeline&exp="+exp, nil)
-		req.Header.Set("Authorization", "Bearer "+session.AccessToken)
-		rec := httptest.NewRecorder()
-		s.echo.ServeHTTP(rec, req)
-		if rec.Code != want {
-			t.Errorf("exp=%s: %d %s, want %d", exp, rec.Code, rec.Body, want)
 		}
 	}
 }

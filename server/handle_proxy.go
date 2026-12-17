@@ -315,22 +315,32 @@ func (s *Server) doUpstream(req *http.Request) (*http.Response, error) {
 // mintServiceToken signs a token that lets the holder act as repo's account
 // for the method lxm at the service aud, for a minute.
 func mintServiceToken(repo *models.RepoActor, aud, lxm string) (string, error) {
+	now := int(time.Now().Unix())
+	return signTokenAs(repo, aud, lxm, now, now+60)
+}
+
+// signTokenAs signs a token as repo's account, with times in seconds. An
+// empty lxm leaves the claim out. The header has what the reference's has:
+// verifiers go by alg, and by the issuer's DID document for the curve.
+func signTokenAs(repo *models.RepoActor, aud, lxm string, iat, exp int) (string, error) {
 	// this is a little dumb. i should probably figure out a better way to do this, and use
 	// a single way of creating/signing jwts throughout the pds. kinda limited here because
 	// im using the atproto crypto lib for this though. will come back to it
-	header, err := json.Marshal(map[string]string{"alg": "ES256K", "crv": "secp256k1", "typ": "JWT"})
+	header, err := json.Marshal(map[string]string{"alg": "ES256K", "typ": "JWT"})
 	if err != nil {
 		return "", err
 	}
-	now := time.Now().UTC()
-	payload, err := json.Marshal(map[string]any{
+	claims := map[string]any{
 		"iss": repo.Repo.Did,
 		"aud": aud,
-		"lxm": lxm,
 		"jti": uuid.NewString(),
-		"iat": now.Unix(),
-		"exp": now.Add(1 * time.Minute).Unix(),
-	})
+		"iat": iat,
+		"exp": exp,
+	}
+	if lxm != "" {
+		claims["lxm"] = lxm
+	}
+	payload, err := json.Marshal(claims)
 	if err != nil {
 		return "", err
 	}
