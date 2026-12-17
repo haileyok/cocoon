@@ -422,12 +422,15 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 					}
 				}
 
-				// The clean-up must never touch an account that exists.
+				// An older version, after a rollback, doesn't know of unfinished
+				// deletions and can create the account again. The clean-up must
+				// not touch what is stored, and must not try again for ever.
 				if err := w.s.db.Create(ctx, &models.AccountDeletion{Did: did}, nil).Error; err != nil {
 					t.Fatal(err)
 				}
-				if err := w.s.finishAccountDeletions(ctx); err == nil || countWhere(t, w.s, "blocks", "did = ?", did) < 5 {
-					t.Fatalf("cleaning up after an account that exists: %v", err)
+				blocks := countWhere(t, w.s, "blocks", "did = ?", did)
+				if err := w.s.finishAccountDeletions(ctx); err != nil || countWhere(t, w.s, "blocks", "did = ?", did) != blocks || countWhere(t, w.s, "account_deletions", "did = ?", did) != 0 {
+					t.Fatalf("cleaning up after an account that came back: %v", err)
 				}
 
 				for i := range 5 {

@@ -144,12 +144,14 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 	if err := conn.Model(&models.AccountDeletion{}).Where("did = ?", did).Count(&pending).Error; err != nil || pending == 0 {
 		return err
 	}
-	// The account and its deletion are never both stored. Should they be,
-	// going on would destroy a live repo.
+	// This version never stores an account that has an unfinished deletion. An
+	// older one that ran in between doesn't know of them, and may have let the
+	// DID come back. Its data is now that account's.
 	if exists, err := s.accountExists(ctx, did); err != nil {
 		return err
 	} else if exists {
-		return errors.New("the account exists")
+		s.logger.Warn("an account came back before its deletion was finished; leaving what is stored for it", "did", did)
+		return conn.Exec("DELETE FROM account_deletions WHERE did = ?", did).Error
 	}
 
 	if s.s3Config != nil && s.s3Config.BlobstoreEnabled {
