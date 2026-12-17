@@ -222,8 +222,8 @@ func TestCreateAccountSignupEmailCodeConfirms(t *testing.T) {
 		t.Fatal("email not confirmed")
 	}
 	// Same lifetime as requestEmailConfirmation, which the mail states.
-	if left := time.Until(*repo.EmailVerificationCodeExpiresAt); left <= 0 || left > emailVerificationCodeLifetime {
-		t.Fatalf("signup code expiry %s away, want within %s", left, emailVerificationCodeLifetime)
+	if left := time.Until(*repo.EmailVerificationCodeExpiresAt); left <= 0 || left > emailCodeLifetime {
+		t.Fatalf("signup code expiry %s away, want within %s", left, emailCodeLifetime)
 	}
 }
 

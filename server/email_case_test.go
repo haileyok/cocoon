@@ -114,7 +114,6 @@ func TestNormalizeStoredEmails(t *testing.T) {
 func TestEmailLengthIsBounded(t *testing.T) {
 	s := newTestServer(t)
 	s.attachPlcClient(t, newPlcTestServer(t))
-	email := func(c string, n int) string { return strings.Repeat(c, n-len("@example.com")) + "@example.com" }
 	// What precedes the @ has a limit of its own, 64 bytes.
 	domain := strings.Repeat("a", 64) + "@" + strings.Repeat(strings.Repeat("b", 60)+".", 3)
 	domain += strings.Repeat("c", maxEmailBytes-len(domain))
@@ -141,7 +140,7 @@ func TestEmailLengthIsBounded(t *testing.T) {
 		}
 		return rec
 	}
-	long, atBound := email("b", maxEmailBytes+1), email("b", maxEmailBytes)
+	long, atBound := domain+"x", "z"+domain[1:]
 	if w := update(long); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "This email address is not supported") {
 		t.Fatalf("updateEmail to a %d-byte email: %d %s, want 400 and the invalid-address message", len(long), w.Code, w.Body.String())
 	}

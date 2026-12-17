@@ -119,7 +119,7 @@ func (s *Server) signUp(ctx context.Context, in *signup) (*models.Repo, *Session
 		Agent:          in.agent,
 	}
 	if in.verificationCode != "" {
-		expires := time.Now().Add(emailVerificationCodeLifetime).UTC()
+		expires := time.Now().Add(emailCodeLifetime).UTC()
 		repo.EmailVerificationCode, repo.EmailVerificationCodeExpiresAt = &in.verificationCode, &expires
 	}
 	if in.agentPrincipal != "" {

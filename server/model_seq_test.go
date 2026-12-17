@@ -678,8 +678,8 @@ func (w *world) deleteAccount(a *mAccount, counts map[string]int) {
 		return
 	}
 	ctx := context.Background()
-	w.must(w.s.db.Exec(ctx, "UPDATE repos SET account_delete_code = ?, account_delete_code_expires_at = ? WHERE did = ?", nil, "code", time.Now().UTC().Add(time.Hour), a.did).Error, "set code")
-	body := map[string]any{"did": a.did, "password": a.password, "token": "code"}
+	w.must(w.s.db.Exec(ctx, "UPDATE repos SET account_delete_code = ?, account_delete_code_expires_at = ? WHERE did = ?", nil, "CODE", time.Now().UTC().Add(time.Hour), a.did).Error, "set code")
+	body := map[string]any{"did": a.did, "password": a.password, "token": "CODE"}
 	got := w.do(ctx, request{method: "POST", nsid: "com.atproto.server.deleteAccount", body: body})
 	if a.takendown {
 		if got.code != 401 {

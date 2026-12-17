@@ -8,6 +8,8 @@ import (
 	"github.com/haileyok/cocoon/plc"
 )
 
+var errDidTombstoned = xrpc.ErrInvalidRequest("Did is tombstoned")
+
 // plcError is what a client is told when the PLC directory refuses a request
 // made for it: the directory's own reason, as in the reference (the errorParser
 // in pds/src/index.ts). Any other error, such as a directory that can't be

@@ -302,7 +302,7 @@ func (s *Server) publishHandle(ctx context.Context, acct *models.RepoActor, hand
 		return ctx, fmt.Errorf("fetching the last plc operation of %s: %w", did, err)
 	}
 	if lastOp.Type == "plc_tombstone" {
-		return ctx, xrpc.ErrInvalidRequest("Did is tombstoned")
+		return ctx, errDidTombstoned
 	}
 	newAka := updateHandleAlsoKnownAs(lastOp.AlsoKnownAs, acct.Handle, handle)
 	if slices.Equal(newAka, lastOp.AlsoKnownAs) {

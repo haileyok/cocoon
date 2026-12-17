@@ -2,11 +2,9 @@ package server
 
 import (
 	"context"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/internal/xrpc"
@@ -78,7 +76,7 @@ func (s *Server) deleteOwnAccount(ctx context.Context, req *ComAtprotoServerDele
 		if now.Password != acct.Repo.Password {
 			return errBadDidOrPassword
 		}
-		if err := checkAccountDeleteToken(now, req.Token); err != nil {
+		if err := checkEmailCode(now.AccountDeleteCode, now.AccountDeleteCodeExpiresAt, req.Token); err != nil {
 			return err
 		}
 		// As in the reference PDS, a taken-down account can't be deleted by
@@ -92,17 +90,4 @@ func (s *Server) deleteOwnAccount(ctx context.Context, req *ComAtprotoServerDele
 		return err
 	}
 	return s.deleteAccount(ctx, req.Did, allowed)
-}
-
-// checkAccountDeleteToken reports the reference PDS's error if token is not
-// the account's current, unexpired deletion code.
-func checkAccountDeleteToken(repo *models.Repo, token string) error {
-	if repo.AccountDeleteCode == nil || repo.AccountDeleteCodeExpiresAt == nil ||
-		subtle.ConstantTimeCompare([]byte(*repo.AccountDeleteCode), []byte(token)) != 1 {
-		return xrpc.ErrInvalidToken("Token is invalid")
-	}
-	if time.Now().UTC().After(*repo.AccountDeleteCodeExpiresAt) {
-		return xrpc.NewError(http.StatusBadRequest, "ExpiredToken", "Token is expired")
-	}
-	return nil
 }

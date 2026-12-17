@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/identity"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	atcrypto "github.com/jcalabro/atmos/crypto"
@@ -15,42 +17,55 @@ import (
 )
 
 type ComAtprotoSignPlcOperationRequest struct {
-	Token               string                                `json:"token"`
-	VerificationMethods *map[string]string                    `json:"verificationMethods"`
-	RotationKeys        *[]string                             `json:"rotationKeys"`
-	AlsoKnownAs         *[]string                             `json:"alsoKnownAs"`
-	Services            *map[string]identity.OperationService `json:"services"`
+	Token        string    `json:"token"`
+	RotationKeys *[]string `json:"rotationKeys"`
+	AlsoKnownAs  *[]string `json:"alsoKnownAs"`
+	// The lexicon allows any value in these two.
+	VerificationMethods json.RawMessage `json:"verificationMethods"`
+	Services            json.RawMessage `json:"services"`
 }
 
 type ComAtprotoSignPlcOperationResponse struct {
-	Operation plc.Operation `json:"operation"`
+	Operation *plc.Operation `json:"operation"`
 }
 
 func (s *Server) handleSignPlcOperation(e echo.Context) error {
-	logger := s.logger.With("name", "handleSignPlcOperation")
-
-	repo := e.Get("repo").(*models.RepoActor)
-
 	var req ComAtprotoSignPlcOperationRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := xrpc.Bind(e, "com.atproto.identity.signPlcOperation", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
-
-	if !strings.HasPrefix(repo.Repo.Did, "did:plc:") {
-		return helpers.InputError(e, nil)
+	op, err := s.signPlcOperation(e.Request().Context(), e.Get("repo").(*models.RepoActor), &req)
+	if err != nil {
+		return xrpc.Write(e, plcError(err))
 	}
+	return e.JSON(http.StatusOK, ComAtprotoSignPlcOperationResponse{Operation: op})
+}
 
-	if repo.PlcOperationCode == nil || repo.PlcOperationCodeExpiresAt == nil {
-		return helpers.InputError(e, to.StringPtr("InvalidToken"))
+// signPlcOperation signs the next operation of the account's DID, with the
+// changes in req, for someone with the code mailed to the account.
+func (s *Server) signPlcOperation(ctx context.Context, acct *models.RepoActor, req *ComAtprotoSignPlcOperationRequest) (*plc.Operation, error) {
+	did := acct.Repo.Did
+	if req.Token == "" {
+		return nil, xrpc.ErrInvalidRequest("email confirmation token required to sign PLC operations")
 	}
-
-	if *repo.PlcOperationCode != req.Token {
-		return helpers.InvalidTokenError(e)
+	if !strings.HasPrefix(did, "did:plc:") {
+		return nil, xrpc.ErrInvalidRequest("Only a did:plc has PLC operations")
 	}
-
-	if time.Now().UTC().After(*repo.PlcOperationCodeExpiresAt) {
-		return helpers.ExpiredTokenError(e)
+	// Before the code is used up.
+	var verificationMethods map[string]string
+	if req.VerificationMethods != nil {
+		if err := json.Unmarshal(req.VerificationMethods, &verificationMethods); err != nil {
+			return nil, xrpc.ErrInvalidRequest("Invalid verificationMethods").Wrap(err)
+		}
+	}
+	var services map[string]identity.OperationService
+	if req.Services != nil {
+		if err := json.Unmarshal(req.Services, &services); err != nil {
+			return nil, xrpc.ErrInvalidRequest("Invalid services").Wrap(err)
+		}
+	}
+	if err := checkEmailCode(acct.PlcOperationCode, acct.PlcOperationCodeExpiresAt, req.Token); err != nil {
+		return nil, err
 	}
 
 	// Atomically claim (consume) the token BEFORE building the operation.
@@ -59,30 +74,24 @@ func (s *Server) handleSignPlcOperation(e echo.Context) error {
 	// UPDATE that only matches the still-unconsumed, unexpired token ensures
 	// exactly one request wins (fail-closed: a signing failure burns the
 	// token, but the user can simply request a new one).
-	claimed := s.db.Client().Exec(
+	claimed := s.db.Exec(ctx,
 		"UPDATE repos SET plc_operation_code = NULL, plc_operation_code_expires_at = NULL WHERE did = ? AND plc_operation_code = ? AND plc_operation_code_expires_at > ?",
-		repo.Repo.Did, req.Token, time.Now().UTC(),
+		nil, did, acct.PlcOperationCode, time.Now().UTC(),
 	)
 	if claimed.Error != nil {
-		logger.Error("error claiming plc operation token", "error", claimed.Error)
-		return helpers.ServerError(e, nil)
+		return nil, fmt.Errorf("using the code: %w", claimed.Error)
 	}
 	if claimed.RowsAffected != 1 {
-		return helpers.InvalidTokenError(e)
+		return nil, errCodeInvalid
 	}
 
-	ctx := context.WithValue(e.Request().Context(), "skip-cache", true)
-	lastOp, lastCid, err := s.plcClient.GetLastOp(ctx, repo.Repo.Did)
+	lastOp, lastCid, err := s.plcClient.GetLastOp(ctx, did)
 	if err != nil {
-		logger.Error("error fetching last plc operation", "error", err)
-		return helpers.ServerError(e, nil)
+		return nil, fmt.Errorf("fetching the last plc operation of %s: %w", did, err)
 	}
-
-	// Reference parity: refuse to build on a tombstoned DID.
 	if lastOp.Type == "plc_tombstone" {
-		return helpers.InputError(e, to.StringPtr("Did is tombstoned"))
+		return nil, errDidTombstoned
 	}
-
 	op := plc.Operation{
 		Type:                "plc_operation",
 		VerificationMethods: lastOp.VerificationMethods,
@@ -91,8 +100,8 @@ func (s *Server) handleSignPlcOperation(e echo.Context) error {
 		Services:            lastOp.Services,
 		Prev:                &lastCid,
 	}
-	if req.VerificationMethods != nil {
-		op.VerificationMethods = *req.VerificationMethods
+	if verificationMethods != nil {
+		op.VerificationMethods = verificationMethods
 	}
 	if req.RotationKeys != nil {
 		op.RotationKeys = *req.RotationKeys
@@ -100,22 +109,16 @@ func (s *Server) handleSignPlcOperation(e echo.Context) error {
 	if req.AlsoKnownAs != nil {
 		op.AlsoKnownAs = *req.AlsoKnownAs
 	}
-	if req.Services != nil {
-		op.Services = *req.Services
+	if services != nil {
+		op.Services = services
 	}
 
-	k, err := atcrypto.ParsePrivateK256(repo.SigningKey)
+	key, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
-		logger.Error("error parsing signing key", "error", err)
-		return helpers.ServerError(e, nil)
+		return nil, fmt.Errorf("parsing the signing key: %w", err)
 	}
-
-	if err := s.plcClient.SignOp(k, &op); err != nil {
-		logger.Error("error signing plc operation", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := s.plcClient.SignOp(key, &op); err != nil {
+		return nil, fmt.Errorf("signing the plc operation: %w", err)
 	}
-
-	return e.JSON(200, ComAtprotoSignPlcOperationResponse{
-		Operation: op,
-	})
+	return &op, nil
 }

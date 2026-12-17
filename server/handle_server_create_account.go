@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
-	"github.com/haileyok/cocoon/internal/emailaddr"
 	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
@@ -120,10 +119,8 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 	if request.Email == "" {
 		return nil, xrpc.ErrInvalidRequest("Email is required")
 	}
-	// No mailbox has an address longer than maxEmailBytes, and the mail limits
-	// refuse one.
-	if len(request.Email) > maxEmailBytes || !emailaddr.Valid(request.Email) || emailaddr.Disposable(request.Email) {
-		return nil, xrpc.ErrInvalidRequest("This email address is not supported, please use a different email.")
+	if !supportedEmail(request.Email) {
+		return nil, errEmailUnsupported
 	}
 	if isAgentEmail(request.Email) {
 		return nil, xrpc.ErrInvalidRequest("this email domain is reserved")

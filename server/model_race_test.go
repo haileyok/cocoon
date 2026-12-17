@@ -518,8 +518,8 @@ func (r *racer) move(rnd *mrand.Rand, a *raceAccount) {
 	}
 	r.adminSet(a, "deactivated", false)
 	time.Sleep(time.Duration(rnd.IntN(20)) * time.Millisecond)
-	r.must(r.s.db.Exec(ctx, "UPDATE repos SET account_delete_code = ?, account_delete_code_expires_at = ? WHERE did = ?", nil, "code", time.Now().UTC().Add(time.Hour), a.did).Error, "set code")
-	got := r.send(ctx, request{method: "POST", nsid: "com.atproto.server.deleteAccount", body: map[string]any{"did": a.did, "password": a.password, "token": "code"}})
+	r.must(r.s.db.Exec(ctx, "UPDATE repos SET account_delete_code = ?, account_delete_code_expires_at = ? WHERE did = ?", nil, "CODE", time.Now().UTC().Add(time.Hour), a.did).Error, "set code")
+	got := r.send(ctx, request{method: "POST", nsid: "com.atproto.server.deleteAccount", body: map[string]any{"did": a.did, "password": a.password, "token": "CODE"}})
 	if got.code != 200 {
 		r.failf("delete account: %s", got)
 	}

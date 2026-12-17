@@ -39,7 +39,7 @@ func (s *Server) sendPasswordReset(email, handle, code string) error {
 
 	s.mail.To(email)
 	s.mail.Subject("Password reset for " + s.config.Hostname)
-	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your password reset code is %s. This code will expire in ten minutes.", handle, code))
+	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your password reset code is %s. This code will expire in fifteen minutes.", handle, code))
 
 	if err := s.sendMail(email); err != nil {
 		return err
@@ -58,7 +58,7 @@ func (s *Server) sendPlcTokenReset(email, handle, code string) error {
 
 	s.mail.To(email)
 	s.mail.Subject("PLC token for " + s.config.Hostname)
-	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your PLC operation code is %s. This code will expire in ten minutes.", handle, code))
+	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your PLC operation code is %s. This code will expire in fifteen minutes.", handle, code))
 
 	if err := s.sendMail(email); err != nil {
 		return err
@@ -77,7 +77,7 @@ func (s *Server) sendEmailUpdate(email, handle, code string) error {
 
 	s.mail.To(email)
 	s.mail.Subject("Email update for " + s.config.Hostname)
-	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your email update code is %s. This code will expire in ten minutes.", handle, code))
+	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your email update code is %s. This code will expire in fifteen minutes.", handle, code))
 
 	if err := s.sendMail(email); err != nil {
 		return err
@@ -96,7 +96,7 @@ func (s *Server) sendEmailVerification(email, handle, code string) error {
 
 	s.mail.To(email)
 	s.mail.Subject("Email verification for " + s.config.Hostname)
-	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your email verification code is %s. This code will expire in ten minutes.", handle, code))
+	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your email verification code is %s. This code will expire in fifteen minutes.", handle, code))
 
 	if err := s.sendMail(email); err != nil {
 		return err

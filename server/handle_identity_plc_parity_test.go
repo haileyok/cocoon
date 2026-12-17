@@ -447,10 +447,10 @@ func TestSignPlcOpTokenSingleUseUnderRace(t *testing.T) {
 	p := newPlcTestServer(t)
 	s.attachPlcClient(t, p)
 
-	s.setPlcOperationCode(t, acct.Did, "tok123")
+	s.setPlcOperationCode(t, acct.Did, updateEmailTestToken)
 	p.log = identity.DidAuditLog{auditEntry(acct, "plc_operation")}
 	body, _ := json.Marshal(map[string]any{
-		"token":        "tok123",
+		"token":        updateEmailTestToken,
 		"rotationKeys": []string{sampleUserKey, "did:key:zQ3shtCGgexistingRotation"},
 	})
 

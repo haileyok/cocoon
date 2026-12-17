@@ -209,7 +209,7 @@ func TestUpdateEmailFactorPolicy(t *testing.T) {
 		{"disable wrong proof", true, true, false, "false", "WRONG", 400, false},
 		{"omitted same confirmed needs proof", true, false, false, "", "", 400, false},
 		{"omitted same confirmed resets", true, true, false, "", updateEmailTestToken, 200, true},
-		{"null same confirmed resets", true, true, false, "null", updateEmailTestToken, 200, true},
+		{"null is not a toggle", true, true, false, "null", updateEmailTestToken, 400, false},
 		{"omitted same unconfirmed resets", false, false, false, "", "", 200, true},
 		{"unconfirmed enabled change clears factor without proof", false, true, true, "", "", 200, true},
 		{"change clears email factor", true, true, true, "", updateEmailTestToken, 200, true},
@@ -258,6 +258,10 @@ func TestUpdateEmailFactorPolicy(t *testing.T) {
 					want.TwoFactorType = models.TwoFactorTypeNone
 					want.EmailUpdateCode, want.EmailUpdateCodeExpiresAt = nil, nil
 				}
+			}
+			if tc.name == "disable needs proof" {
+				// It is mailed (TestUpdateEmailAnswers).
+				want.EmailUpdateCode, want.EmailUpdateCodeExpiresAt = after.EmailUpdateCode, after.EmailUpdateCodeExpiresAt
 			}
 			if !reflect.DeepEqual(after, want) {
 				// Report field names, not account secrets, on regression.
