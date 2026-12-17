@@ -414,7 +414,7 @@ func (s *Server) resolveNotifyTarget(ctx context.Context, iss, service, lxm stri
 	if err != nil {
 		return nil, err
 	}
-	return &notifyTarget{endpoint: strings.TrimRight(ep, "/"), headers: map[string]string{"Authorization": "Bearer " + tok}}, nil
+	return &notifyTarget{endpoint: ep, headers: map[string]string{"Authorization": "Bearer " + tok}}, nil
 }
 
 var errNoTarget = fmt.Errorf("could not resolve target")

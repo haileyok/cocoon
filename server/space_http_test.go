@@ -101,3 +101,41 @@ func TestSpaceEndpointsOverCleartext(t *testing.T) {
 		t.Errorf("sent over http: %v", sent)
 	}
 }
+
+// The reference serves and calls XRPC methods at the root of an endpoint's
+// origin, whatever else the endpoint holds.
+func TestSpaceEndpointIsItsOrigin(t *testing.T) {
+	n := newSpaceNet(t)
+	pds := n.newPDS()
+	alice, bob := pds.createActor("alice"), pds.createActor("bob")
+	own := createSpace(t, alice, spaceOpts{skey: "own"})
+	for _, suffix := range []string{"", "/", "/base", "/base/", "?x=1", "#frag", "/base?x=1#frag"} {
+		t.Run("endpoint"+suffix, func(t *testing.T) {
+			syncer := newNotifSyncer(n)
+			reg := syncer.reg("")
+			reg.endpoint = syncer.url + suffix
+			mustOK(t, exchangeWith(t, pds, own, delegationTokenFor(t, alice, own), newP256Key(t), "", reg))
+			mustOK(t, doWrite(alice, own, writeOpts{}))
+			n.waitSpaceJobs()
+			if u := syncer.updates(); len(u) != 1 {
+				t.Errorf("the syncer got %d updates, want 1", len(u))
+			}
+
+			app := n.newMockService("app", func(*http.Request, mockCall) (int, any) { return 200, map[string]any{"read": true, "write": true} })
+			doc := *n.dir.get(app.did)
+			doc.Service = append(doc.Service[:0:0], doc.Service...)
+			doc.Service[0].ServiceEndpoint = app.url + suffix
+			n.dir.put(&doc)
+			managed := createSpace(t, alice, spaceOpts{skey: nextTID(""), policy: managedPolicy(app.serviceRef(), nil)})
+			mustOK(t, exchange(t, pds, managed, delegationTokenFor(t, bob, managed), newP256Key(t), ""))
+			if calls := app.callsTo(lxmCheckAccess); len(calls) != 1 || calls[0].body["repo"] != bob.did {
+				t.Errorf("checkAccess calls: %v", calls)
+			}
+		})
+	}
+	for _, bad := range []string{"", "urn:x:y", "https://user:pass@syncer.example", "//syncer.example"} {
+		if u, err := xrpcURL(bad, "a.b.c"); err == nil {
+			t.Errorf("xrpcURL(%q) = %q, want an error", bad, u)
+		}
+	}
+}

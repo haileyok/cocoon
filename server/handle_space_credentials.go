@@ -245,7 +245,7 @@ func (s *Server) confirmRegistration(ctx context.Context, spaceURI string, notif
 	}
 	challenge := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw))
 	// The endpoint is chosen by the requester, so it is fetched as untrusted.
-	out, err := s.postXRPCJSON(ctx, strings.TrimRight(notify.Endpoint, "/"), lxmConfirmRegistration,
+	out, err := s.postXRPCJSON(ctx, notify.Endpoint, lxmConfirmRegistration,
 		map[string]any{"space": spaceURI, "token": notify.Token, "challenge": challenge})
 	if err == nil {
 		var res struct {
@@ -416,7 +416,11 @@ func (s *Server) postXRPCBody(ctx context.Context, target *notifyTarget, lxm str
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.endpoint+"/xrpc/"+lxm, bytesReader(b))
+	u, err := xrpcURL(target.endpoint, lxm)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytesReader(b))
 	if err != nil {
 		return 0, nil, err
 	}

@@ -9,7 +9,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -316,7 +315,7 @@ func (s *Server) forEachSyncer(regs []models.SpaceNotifyRegistration, fn func(mo
 // which is fetched as untrusted. It carries no service auth: the token in the
 // body authenticates it.
 func (s *Server) sendSyncerUpdate(ctx context.Context, endpoint, spaceURI, token string, update map[string]any) error {
-	_, err := s.postXRPC(ctx, &notifyTarget{endpoint: strings.TrimRight(endpoint, "/")}, lxmNotifySpaceUpdate,
+	_, err := s.postXRPC(ctx, &notifyTarget{endpoint: endpoint}, lxmNotifySpaceUpdate,
 		map[string]any{"space": spaceURI, "token": token, "update": update})
 	return err
 }

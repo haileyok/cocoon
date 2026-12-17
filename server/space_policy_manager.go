@@ -582,7 +582,11 @@ func (s *Server) checkManagingApp(ctx context.Context, ref space.Ref, app, repo,
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.endpoint+"/xrpc/"+lxmCheckAccess+"?"+q.Encode(), nil)
+	u, err := xrpcURL(target.endpoint, lxmCheckAccess)
+	if err != nil {
+		return fail(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u+"?"+q.Encode(), nil)
 	if err != nil {
 		return fail(err)
 	}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -340,6 +341,20 @@ func (s *Server) spaceClient() *http.Client {
 		}
 	})
 	return s.spaceHTTP
+}
+
+// xrpcURL is where a service serves a method. As for the reference, that is at
+// the root of the endpoint's origin: a path, query or fragment in the endpoint
+// is ignored, so that both agree on where a syncer is.
+func xrpcURL(endpoint, nsid string) (string, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme == "" || u.Host == "" || u.User != nil {
+		return "", fmt.Errorf("not a service endpoint: %q", endpoint)
+	}
+	return u.Scheme + "://" + u.Host + "/xrpc/" + nsid, nil
 }
 
 var errCleartextURL = errors.New("refusing to send a space request over cleartext http")
