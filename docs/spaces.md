@@ -167,14 +167,18 @@ the reference.
   Cocoon's `space_writers.hash` and `space_notification_retries.hash` columns
   keep their names, so no data migration was needed.
 - **Outbound requests.** Managing-app checks and notifications go to
-  endpoints that DID documents name or that syncers register. Cocoon sends them with its SSRF-guarded
-  client, which refuses private and loopback addresses. The reference fetches
-  them with `safeFetch`.
+  endpoints that DID documents name or that syncers register. Cocoon sends
+  them with its SSRF-guarded client, which refuses private and loopback
+  addresses; the reference uses `safeFetch`. Both send only over https, to the
+  endpoint's origin: a path in the endpoint is ignored. No request to another
+  server is made while an account's writes or the database are held up, so a
+  slow or dead space host delays only the request that needs it.
 - **Client metadata must be JSON.** To check a client attestation, Cocoon
   fetches the app's metadata from its `client_id` and refuses a response that
   isn't `application/json`, so that a file or page one of a site's users
   uploaded can't attest as an app of that site. The reference checks this only
-  for OAuth sign-in. Neither follows redirects.
+  for OAuth sign-in. Neither follows redirects. Both keep an app's metadata
+  and keys for up to an hour, so a key the app removed is accepted that long.
 - **`getRepo` is never torn.** The reference reads the records in pages while
   it sends them, so a write during a large export makes an archive that does
   not match its commit. Cocoon completes the archive first and starts over if
