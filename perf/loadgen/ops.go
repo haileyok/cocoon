@@ -97,6 +97,10 @@ func (lg *loadgen) singleOp(name string) opFunc {
 				return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.getSession", Token: a.Token}, nil)
 			})
 		}
+	case "describeServer":
+		return func(ctx context.Context, r *rand.Rand) {
+			lg.get(ctx, "server.describeServer", "com.atproto.server.describeServer", nil)
+		}
 	case "health":
 		return func(ctx context.Context, r *rand.Rand) { lg.get(ctx, "_health", "_health", nil) }
 	case "getRepo":
@@ -117,6 +121,9 @@ func (lg *loadgen) getRepo(ctx context.Context, a *pclient.Account) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, lg.c.Base+"/xrpc/com.atproto.sync.getRepo?did="+url.QueryEscape(a.DID), nil)
 		if err != nil {
 			return 0, err
+		}
+		if lg.cfg.gzip {
+			req.Header.Set("Accept-Encoding", "gzip")
 		}
 		resp, err := lg.c.HTTP.Do(req)
 		if err != nil {

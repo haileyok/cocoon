@@ -75,7 +75,11 @@ func (lg *loadgen) pickReadAccount(r *rand.Rand) *pclient.Account {
 
 func (lg *loadgen) get(ctx context.Context, name, nsid string, params url.Values) error {
 	return lg.timed(ctx, name, func() (int64, error) {
-		return lg.c.Do(ctx, pclient.Req{NSID: nsid, Params: params}, nil)
+		req := pclient.Req{NSID: nsid, Params: params}
+		if lg.cfg.gzip {
+			req.Headers = map[string]string{"Accept-Encoding": "gzip"}
+		}
+		return lg.c.Do(ctx, req, nil)
 	})
 }
 

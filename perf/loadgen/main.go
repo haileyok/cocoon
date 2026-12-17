@@ -39,6 +39,7 @@ type config struct {
 	verify      bool
 	warmup      time.Duration
 	rate        float64
+	gzip        bool
 	serverPID   int
 	metrics     string
 	wal         string
@@ -61,6 +62,7 @@ func main() {
 	flag.Float64Var(&cfg.bigFrac, "big-frac", 0.02, "writes/sync-reads: fraction of operations on the very large repos")
 	flag.BoolVar(&cfg.verify, "verify", false, "firehose: consumers verify commits (signatures via the stub PLC, MST inversion), as a relay would")
 	flag.DurationVar(&cfg.warmup, "warmup", 0, "run the workload this long before measuring")
+	flag.BoolVar(&cfg.gzip, "gzip", false, "ask for compressed answers to the read operations, as browsers and most relays do")
 	flag.Float64Var(&cfg.rate, "rate", 0, "start this many operations a second at random (Poisson) times, however slow the server is, instead of keeping -concurrency workers busy")
 	flag.IntVar(&cfg.serverPID, "server-pid", 0, "also report what this process used: CPU, disk writes, allocations, GC and peak RSS")
 	flag.StringVar(&cfg.metrics, "metrics", "http://127.0.0.1:2584", "server metrics listener, for -server-pid")
