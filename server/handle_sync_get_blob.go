@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/xrpc"
@@ -107,11 +108,23 @@ type publicBlob struct {
 	Size     *int64  // nil if it isn't known without reading it
 }
 
+// contentType is the type to send the blob as. The reference's server takes text
+// to be UTF-8 where the type doesn't say (Express and its mime package, which
+// tell text by these prefixes).
 func (b *publicBlob) contentType() string {
 	if b.MimeType == nil || *b.MimeType == "" {
 		return genericBlobMime
 	}
-	return *b.MimeType
+	t := *b.MimeType
+	if strings.Contains(strings.ToLower(t), "charset") {
+		return t
+	}
+	for _, text := range []string{"text/", "application/javascript", "application/json"} {
+		if strings.HasPrefix(t, text) {
+			return t + "; charset=utf-8"
+		}
+	}
+	return t
 }
 
 // getPublicBlob returns the account's blob, or errBlobNotFound if there is none

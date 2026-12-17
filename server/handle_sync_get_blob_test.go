@@ -33,20 +33,25 @@ func publishBlob(t *testing.T, s *Server, acct *testAccount, data, contentType s
 	return c
 }
 
-// getBlob sends the type a file was uploaded with. Files that a browser could
+// getBlob sends the type a file was uploaded with, and the charset that the
+// reference adds to text. Files that a browser could
 // run as a page of this origin, which is where accounts sign in, get the
 // headers that stop it, and so do all others.
 func TestGetBlobTypeCannotRunHere(t *testing.T) {
 	const script = `<script>fetch("/account")</script>`
 	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
-		for contentType, data := range map[string]string{
-			"text/html":              "<!doctype html><title>x</title>" + script,
-			"image/svg+xml":          `<svg xmlns="http://www.w3.org/2000/svg">` + script + `</svg>`,
-			"application/xhtml+xml":  `<html xmlns="http://www.w3.org/1999/xhtml">` + script + `</html>`,
-			"text/javascript":        "alert(1)",
-			"text/plain":             "plain text",
-			"application/x-whatever": "\x01\x02\x03",
+		for contentType, file := range map[string]struct{ data, charset string }{
+			"text/html":              {"<!doctype html><title>x</title>" + script, "; charset=utf-8"},
+			"TEXT/HTML":              {script, ""},
+			"image/svg+xml":          {`<svg xmlns="http://www.w3.org/2000/svg">` + script + `</svg>`, ""},
+			"application/xhtml+xml":  {`<html xmlns="http://www.w3.org/1999/xhtml">` + script + `</html>`, ""},
+			"text/javascript":        {"alert(1)", "; charset=utf-8"},
+			"application/javascript": {"alert(2)", "; charset=utf-8"},
+			"application/json":       {"{}", "; charset=utf-8"},
+			"text/plain":             {"plain text", "; charset=utf-8"},
+			"application/x-whatever": {"\x01\x02\x03", ""},
 		} {
+			data := file.data
 			c := publishBlob(t, s, acct, data, contentType)
 			for _, method := range []string{http.MethodGet, http.MethodHead} {
 				w := serve(s, method, "/xrpc/com.atproto.sync.getBlob?did="+acct.Did+"&cid="+c.String(), "", nil)
@@ -58,7 +63,7 @@ func TestGetBlobTypeCannotRunHere(t *testing.T) {
 					t.Errorf("%s %s: %d %q", method, contentType, w.Code, w.Body)
 				}
 				for name, value := range map[string]string{
-					"Content-Type":            contentType,
+					"Content-Type":            contentType + file.charset,
 					"Content-Length":          fmt.Sprint(len(data)),
 					"X-Content-Type-Options":  "nosniff",
 					"Content-Disposition":     `attachment; filename="` + c.String() + `"`,
