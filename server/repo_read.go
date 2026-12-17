@@ -1,8 +1,6 @@
 package server
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
 	"strings"
 
@@ -12,19 +10,6 @@ import (
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
-
-// isAdminBasicAuth reports whether the request carries the admin's basic
-// auth credentials. The password is compared in constant time, over SHA-256
-// digests so that its length doesn't show either.
-func (s *Server) isAdminBasicAuth(e echo.Context) bool {
-	username, password, ok := e.Request().BasicAuth()
-	if !ok || s.config.AdminPassword == "" {
-		return false
-	}
-	got, want := sha256.Sum256([]byte(password)), sha256.Sum256([]byte(s.config.AdminPassword))
-	passwordOK := subtle.ConstantTimeCompare(got[:], want[:]) == 1
-	return passwordOK && username == "admin"
-}
 
 // repoNotServedKey is the echo context key that the read middleware sets for a
 // getRecord whose repo is not here, or is hidden because it is inactive. The
@@ -85,11 +70,16 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 		// elsewhere. The reference PDS's assertRepoAvailability makes the same
 		// exception for a taken-down repo as for a deactivated one.
 		deny := func() error { return helpers.InputError(e, to.StringPtr("RepoDeactivated")) }
-		if repo.Repo.TakenDown() {
-			// The admin can read a taken-down repo through any read method.
-			if s.isAdminBasicAuth(e) {
+		// The admin can read a taken-down repo through any read method.
+		if syncRead || repo.Repo.TakenDown() {
+			switch s.adminLogin(e) {
+			case adminAccepted:
 				return allow(e)
+			case adminBlocked:
+				return rateLimitExceeded(e)
 			}
+		}
+		if repo.Repo.TakenDown() {
 			deny = func() error { return helpers.InputError(e, to.StringPtr("RepoTakendown")) }
 		}
 		if nsid == "com.atproto.repo.getRecord" {
@@ -99,10 +89,7 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 		if !syncRead || e.Request().Header.Get("Authorization") == "" {
 			return deny()
 		}
-		if _, _, ok := e.Request().BasicAuth(); ok {
-			if s.isAdminBasicAuth(e) {
-				return allow(e)
-			}
+		if s.adminLogin(e) == adminRefused {
 			return deny()
 		}
 		parts := strings.Split(e.Request().Header.Get("Authorization"), " ")

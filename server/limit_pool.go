@@ -165,7 +165,7 @@ func (p *limitPool) allow(r limitRule, key string, now time.Time) bool {
 
 // count is allow, with the details.
 func (p *limitPool) count(r limitRule, key string, now time.Time) limitStatus {
-	return p.take(r, now, key, "", false)
+	return p.take(r, now, key, "", false, true)
 }
 
 // allowClient records one event from the client at ip, keyed by prefix and
@@ -184,13 +184,19 @@ func (p *limitPool) allowClient(r limitRule, prefix, ip string, now time.Time) b
 // countClient is allowClient, with the details.
 func (p *limitPool) countClient(r limitRule, prefix, ip string, now time.Time) limitStatus {
 	host, site, ok := clientKeys(ip)
-	if !ok {
-		return p.take(r, now, prefix+host, "", false)
-	}
-	return p.take(r, now, prefix+host, prefix+site, true)
+	return p.take(r, now, prefix+host, prefix+site, ok, true)
 }
 
-func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite bool) limitStatus {
+// peekClient reports whether countClient would allow an event, and if not, the
+// details, without recording one.
+func (p *limitPool) peekClient(r limitRule, prefix, ip string, now time.Time) limitStatus {
+	host, site, ok := clientKeys(ip)
+	return p.take(r, now, prefix+host, prefix+site, ok, false)
+}
+
+// take counts an event for key, and for site if withSite, if there is room for
+// it. Without charge it only says whether there is.
+func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite, charge bool) limitStatus {
 	for _, lim := range r.limits {
 		if lim.limit < 1 {
 			return limitStatus{limit: lim, resets: now.Add(lim.window)}
@@ -231,6 +237,9 @@ func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite 
 				c.tier.touch(c.e)
 			}
 		}
+		return status
+	}
+	if !charge {
 		return status
 	}
 	maxKeys := r.maxKeys

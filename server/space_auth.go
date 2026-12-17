@@ -40,8 +40,8 @@ func (s *Server) spaceAuthFromRequest(e echo.Context) (*spaceAuth, error) {
 		return &spaceAuth{credential: cred}, nil
 	case schemeBasic:
 		setAuthHeaders(e)
-		if !s.isAdminBasicAuth(e) {
-			return nil, errAuthRequired("AuthenticationRequired", "Authentication Required")
+		if err := s.requireAdmin(e); err != nil {
+			return nil, err
 		}
 		return &spaceAuth{admin: true}, nil
 	}

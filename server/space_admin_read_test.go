@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -107,7 +108,10 @@ func TestSpaceAdminReads(t *testing.T) {
 			"what is not base64":       {"Authorization": b64 + "!!!"},
 			"nothing after the scheme": {"Authorization": b64},
 		}
+		client := 0
 		for name, h := range refused {
+			client++ // an address may send only so many wrong passwords
+			h["X-Forwarded-For"] = fmt.Sprintf("203.0.113.%d", client)
 			for _, nsid := range spaceAdminReads {
 				r := p.get(nsid, params(nsid, dan.did), h)
 				// net/http trims the header, so this one has no space after the scheme.
