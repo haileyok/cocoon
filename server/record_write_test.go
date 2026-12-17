@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -174,12 +175,17 @@ func TestWritesAcceptUnusualRecordData(t *testing.T) {
 
 func TestWritesRefuseBadRecordKeys(t *testing.T) {
 	s := newRecordWriteServer(t)
+	slur, err := base64.StdEncoding.DecodeString("bi1pLmdfZ2Vycw==")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for rkey, want := range map[string]string{
 		".":                      "Invalid record key",
 		"..":                     "Invalid record key",
 		"":                       "Invalid record key",
 		"a/b":                    "Invalid record key",
 		strings.Repeat("a", 513): "Invalid record key",
+		string(slur):             "Unacceptable slur in record key",
 	} {
 		for method, body := range map[string]string{
 			"createRecord": `{"repo":"$DID","collection":"com.example.foo","rkey":"` + rkey + `","record":{}}`,
@@ -191,7 +197,15 @@ func TestWritesRefuseBadRecordKeys(t *testing.T) {
 			}
 		}
 	}
+	if code, out := s.post(t, "putRecord", `{"repo":"$DID","collection":"com.example.foo","rkey":"`+string(slur)+`","record":{}}`); code != 400 || out["message"] != "Unacceptable slur in record key" {
+		t.Errorf("putRecord with a slur: %d %v", code, out)
+	}
 	if n := len(s.records(t)); n != 0 {
 		t.Fatalf("%d records were stored", n)
+	}
+	// Records that already have such a key stay deletable.
+	mustApply(t, s.Server, s.acct.Did, Op{Type: OpTypeCreate, Collection: "com.example.foo", Rkey: strPtr(string(slur)), Record: &MarshalableMap{}})
+	if code, out := s.post(t, "deleteRecord", `{"repo":"$DID","collection":"com.example.foo","rkey":"`+string(slur)+`"}`); code != 200 || len(s.records(t)) != 0 {
+		t.Fatalf("deleting it: %d %v", code, out)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/slurs"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
 )
@@ -43,6 +44,9 @@ func prepareRecord(collection string, rkey *string, record *lexdata.Object) (*pr
 	if rkey != nil {
 		if _, err := atmos.ParseRecordKey(*rkey); err != nil {
 			return nil, invalidWriteError("Invalid record key: " + *rkey)
+		}
+		if slurs.Has(*rkey) {
+			return nil, invalidWriteError("Unacceptable slur in record key")
 		}
 	}
 	b, err := lexdata.EncodeInput(record)
