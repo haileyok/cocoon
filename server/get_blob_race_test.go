@@ -31,7 +31,7 @@ func TestGetBlobFreedWhileReading(t *testing.T) {
 	}
 
 	freed := false
-	if err := db.Callback().Row().Before("gorm:row").Register("test:free", func(tx *gorm.DB) {
+	if err := watched(db).Callback().Row().Before("gorm:row").Register("test:free", func(tx *gorm.DB) {
 		if freed || !strings.Contains(tx.Statement.SQL.String(), "blob_parts") {
 			return
 		}

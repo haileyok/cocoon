@@ -513,7 +513,7 @@ func TestIndexRecordsConcurrentSQLiteWriter(t *testing.T) {
 	paused, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	if err := s.db.Client().Callback().Create().Before("gorm:create").Register("pause-index-insert", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Create().Before("gorm:create").Register("pause-index-insert", func(tx *gorm.DB) {
 		if tx.Statement.Table == "records" {
 			close(paused)
 			select {
@@ -581,7 +581,7 @@ func TestUploadPublicationSerializesWithImport(t *testing.T) {
 	paused, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	if err := s.db.Client().Callback().Create().Before("gorm:create").Register("pause-upload-publication", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Create().Before("gorm:create").Register("pause-upload-publication", func(tx *gorm.DB) {
 		if tx.Statement.Table == "blobs" {
 			close(paused)
 			select {

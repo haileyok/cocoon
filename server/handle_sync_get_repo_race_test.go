@@ -77,7 +77,7 @@ func onFirstBlockRead(t *testing.T, s *Server, name string, fn func(db *gorm.DB)
 		}
 		fn(db)
 	}
-	if err := s.db.Client().Callback().Row().Before("gorm:row").Register(name, cb); err != nil {
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register(name, cb); err != nil {
 		t.Fatal(err)
 	}
 	return func() { armed.Store(true) }, func() bool { return !armed.Load() }

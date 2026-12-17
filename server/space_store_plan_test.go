@@ -18,7 +18,7 @@ func TestSpaceListRecordsUsesIndex(t *testing.T) {
 	// Capture the statement listRecords itself runs.
 	var sqlText string
 	var vars []any
-	if err := gdb.Callback().Query().After("gorm:query").Register("test:capture", func(db *gorm.DB) {
+	if err := watched(gdb).Callback().Query().After("gorm:query").Register("test:capture", func(db *gorm.DB) {
 		if db.Statement.Table == "space_records" {
 			sqlText, vars = db.Statement.SQL.String(), db.Statement.Vars
 		}
@@ -73,7 +73,7 @@ func TestSpaceReadsSkipUnusedValues(t *testing.T) {
 			reads = append(reads, sql)
 		}
 	}
-	cb := p.s.db.Client().Callback()
+	cb := watched(p.s.db.Client()).Callback()
 	if err := errors.Join(cb.Query().After("gorm:query").Register("test:capture", capture), cb.Row().After("gorm:row").Register("test:capture", capture)); err != nil {
 		t.Fatal(err)
 	}

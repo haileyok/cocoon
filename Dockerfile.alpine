@@ -4,7 +4,7 @@ FROM golang:1.27.5-alpine AS build-env
 WORKDIR /dockerbuild
 ADD . .
 
-RUN apk add git
+RUN apk add git gcc musl-dev
 
 RUN GIT_VERSION=$(git describe --tags --long --always || echo "dev-local") && \
     go mod tidy && \
