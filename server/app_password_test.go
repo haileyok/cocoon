@@ -605,6 +605,13 @@ func TestAppPasswordLimits(t *testing.T) {
 		t.Errorf("getSession: %d %v", code, body)
 	}
 
+	// It exports the account's repo like the account itself, deactivated or not.
+	mustExec(t, s, "UPDATE repos SET deactivated = ? WHERE did = ?", true, acct.Did)
+	if code, body := get("com.atproto.sync.listBlobs?did="+acct.Did, app, nil); code != 200 {
+		t.Errorf("listBlobs of the deactivated account: %d %v", code, body)
+	}
+	mustExec(t, s, "UPDATE repos SET deactivated = ? WHERE did = ?", false, acct.Did)
+
 	// The birth date is for the account's own session, to see and to change.
 	const birthDate = `{"$type":"app.bsky.actor.defs#personalDetailsPref","birthDate":"2000-01-01T00:00:00.000Z"}`
 	const tags = `{"$type":"app.bsky.actor.defs#interestsPref","tags":["birds"]}`
