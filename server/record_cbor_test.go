@@ -228,8 +228,8 @@ func TestLegacyFloatRecordLifecycle(t *testing.T) {
 		}
 	}
 
-	// 5. Deleting an unrelated record that frees a blob triggers full-repo
-	// recounting (countBlobRefs) and succeeds even while float records exist.
+	// 5. Deleting an unrelated record that frees a blob succeeds even while
+	// float records exist.
 	{
 		body, _ := json.Marshal(map[string]any{
 			"repo":       account.Did,

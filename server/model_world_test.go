@@ -114,6 +114,18 @@ func (l *serverLog) errors(n int) string {
 
 // start builds the server as New and Serve do, less the listeners.
 func (w *world) start() {
+	w.build()
+	s := w.s
+	w.must(s.migrateSinceFloor(context.Background()), "migrate since_floor")
+	w.must(s.closeUnfinishedImports(context.Background()), "close unfinished imports")
+	w.must(s.migratePublicBlobIndexes(context.Background()), "migrate public blob indexes")
+	w.must(s.settleImports(context.Background()), "settle imports")
+	var err error
+	w.evts, w.stopEvts, err = s.evtman.Subscribe(context.Background(), "model", nil, nil)
+	w.must(err, "subscribe")
+}
+
+func (w *world) build() {
 	jwk, kid, err := derivePublicJWK(modelServerKey(), "")
 	w.must(err, "derive jwk")
 	s := &Server{
@@ -136,11 +148,7 @@ func (w *world) start() {
 	s.echo = echo.New()
 	s.echo.Validator = newTestValidator()
 	s.addRoutes()
-	w.must(s.migrateSinceFloor(context.Background()), "migrate since_floor")
-	w.must(s.migratePublicBlobIndexes(context.Background()), "migrate public blob indexes")
 	w.s = s
-	w.evts, w.stopEvts, err = s.evtman.Subscribe(context.Background(), "model", nil, nil)
-	w.must(err, "subscribe")
 }
 
 // restart replaces the server process, keeping the database.
@@ -485,7 +493,7 @@ func (w *world) checkAll() {
 	for _, a := range w.accts {
 		known[a.did] = true
 	}
-	for _, table := range []string{"repos", "actors", "blocks", "records", "blobs", "public_blob_refs", "public_blob_indices", "tokens", "refresh_tokens", "sessions", "session_refresh_tokens", "app_passwords", "account_deletions"} {
+	for _, table := range []string{"repos", "actors", "blocks", "records", "blobs", "public_blob_refs", "public_blob_indices", "tokens", "refresh_tokens", "sessions", "session_refresh_tokens", "app_passwords", "account_deletions", "unfinished_imports"} {
 		w.rows("SELECT DISTINCT did FROM "+table, nil, func(scan func(...any) error) error {
 			var did string
 			if err := scan(&did); err != nil {

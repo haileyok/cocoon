@@ -54,7 +54,7 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 	// than a truncated CAR. Memory is bounded by the dedupe and the cap above.
 	blocks, err := s.readBlocks(ctx, repo.Did, cids)
 	if err != nil {
-		return xrpc.InternalError(e, fmt.Errorf("reading blocks of %s: %w", repo.Did, err))
+		return xrpc.Write(e, fmt.Errorf("reading blocks of %s: %w", repo.Did, err))
 	}
 	var missing []string
 	for _, c := range cids {
@@ -100,8 +100,12 @@ func (s *Server) readBlocks(ctx context.Context, did string, cids []cidutil.Key)
 	for bits.OnesCount(uint(len(list))) > 1 {
 		list = append(list, list[0])
 	}
-	var rows []struct{ Cid, Value []byte }
-	if err := s.db.Raw(ctx, "SELECT cid, value FROM blocks WHERE did = ? AND cid IN ?", nil, did, list).Scan(&rows).Error; err != nil {
+	type block struct{ Cid, Value []byte }
+	rows, err := readRepo(ctx, s, did, func() (rows []block, err error) {
+		err = s.db.Raw(ctx, "SELECT cid, value FROM blocks WHERE did = ? AND cid IN ?", nil, did, list).Scan(&rows).Error
+		return rows, err
+	})
+	if err != nil {
 		return nil, err
 	}
 	blocks := make(map[string][]byte, len(rows))

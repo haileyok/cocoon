@@ -73,8 +73,11 @@ func parseRecordURI(raw string) (did, path string, err error) {
 // recordCid returns the CID of a public record, or "" if it isn't here.
 func (s *Server) recordCid(ctx context.Context, did, path string) (string, error) {
 	collection, rkey, _ := strings.Cut(path, "/")
-	var cid string
-	if err := s.db.Raw(ctx, "SELECT cid FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, collection, rkey).Scan(&cid).Error; err != nil {
+	cid, err := readRepo(ctx, s, did, func() (cid string, err error) {
+		err = s.db.Raw(ctx, "SELECT cid FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, collection, rkey).Scan(&cid).Error
+		return cid, err
+	})
+	if err != nil {
 		return "", fmt.Errorf("looking up a record: %w", err)
 	}
 	return cid, nil
@@ -90,7 +93,10 @@ func (s *Server) hasBlob(ctx context.Context, did string, c cidutil.Key) (bool, 
 
 // setRecordTakedown hides a record, or shows it again.
 func (s *Server) setRecordTakedown(ctx context.Context, did, path string, status adminStatus) error {
-	unlock := s.lockRepoWrite(did)
+	unlock, err := s.lockRepo(ctx, did)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	if !status.Applied {
 		return s.dropTakedown(ctx, did, path)
@@ -98,7 +104,7 @@ func (s *Server) setRecordTakedown(ctx context.Context, did, path string, status
 	if cid, err := s.recordCid(ctx, did, path); err != nil || cid == "" {
 		return err
 	}
-	_, err := s.storeTakedown(ctx, did, path, status.Ref, "")
+	_, err = s.storeTakedown(ctx, did, path, status.Ref, "")
 	return err
 }
 

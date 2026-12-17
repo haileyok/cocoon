@@ -128,11 +128,14 @@ type Server struct {
 	yubiCloud *yubicloud.Client
 
 	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
+	repoGates      repoGates
 	// handleUpdateLocks: DID -> *sync.Mutex; one handle update per account.
 	handleUpdateLocks sync.Map
 	// handleLocks: one signup or update at a time that claims a handle, so
 	// that none publishes in PLC a handle another is about to take.
-	handleLocks  keyedLocks
+	handleLocks keyedLocks
+	// imports lets one importRepo at a time be parsed and stored.
+	imports      importQueue
 	relayStreams relayStreams
 
 	// spaceJobs tracks notification fan-out and post-commit S3 cleanup.
@@ -897,6 +900,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.Repo{},
 		&models.PendingSignup{},
 		&models.AccountDeletion{},
+		&models.UnfinishedImport{},
 		&models.InviteCode{},
 		&models.InviteCodeUse{},
 		&models.Takedown{},
@@ -1101,6 +1105,8 @@ func (s *Server) Serve(ctx context.Context) error {
 	// account.
 	if err = s.migrateSinceFloor(ctx); err != nil {
 		err = fmt.Errorf("checking the stored blocks' revs failed: %w", err)
+	} else if err = s.closeUnfinishedImports(ctx); err != nil {
+		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
 	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
 		err = fmt.Errorf("public blob indexing failed: %w", err)
 	}
@@ -1161,6 +1167,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	// Stop the routines even if HTTP failed while the parent context was still
 	// live.
 	stopRoutines()
+	s.imports.stop()
 	// Drain HTTP and hijacked relay streams within the same budget. Leave the
 	// database open for handlers that outlive the deadline.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)

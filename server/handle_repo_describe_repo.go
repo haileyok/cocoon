@@ -36,14 +36,17 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 
 	// From one collection to the next in the index. DISTINCT reads an entry
 	// for each record.
-	var collections []string
-	if err := s.db.Raw(ctx, `WITH RECURSIVE collection(nsid) AS (
+	collections, err := readRepo(ctx, s, repo.Did, func() (collections []string, err error) {
+		err = s.db.Raw(ctx, `WITH RECURSIVE collection(nsid) AS (
 			SELECT MIN(nsid) FROM records WHERE did = ?
 			UNION ALL
 			SELECT (SELECT MIN(nsid) FROM records WHERE did = ? AND nsid > collection.nsid)
 			FROM collection WHERE collection.nsid IS NOT NULL
-		) SELECT nsid FROM collection WHERE nsid IS NOT NULL ORDER BY nsid`, nil, repo.Did, repo.Did).Scan(&collections).Error; err != nil {
-		return xrpc.InternalError(e, fmt.Errorf("listing the collections of %s: %w", repo.Did, err))
+		) SELECT nsid FROM collection WHERE nsid IS NOT NULL ORDER BY nsid`, nil, repo.Did, repo.Did).Scan(&collections).Error
+		return collections, err
+	})
+	if err != nil {
+		return xrpc.Write(e, fmt.Errorf("listing the collections of %s: %w", repo.Did, err))
 	}
 	if collections == nil {
 		collections = []string{}

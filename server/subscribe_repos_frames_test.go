@@ -223,6 +223,8 @@ func TestSubscribeReposFromTheStart(t *testing.T) {
 		}
 		restart := func() {
 			t.Helper()
+			// A handler goes on after its first frame, and reads s.evtman then.
+			s.relayStreams.handlers.Wait()
 			var err error
 			if s.evtpersister, err = NewDbPersister(s.db.Client(), time.Hour); err != nil {
 				t.Fatal(err)
