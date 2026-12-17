@@ -174,7 +174,7 @@ func (r *repoRepair) store(ctx context.Context, tx *db.DB) error {
 	if res.RowsAffected != 1 {
 		return errRepairConflict
 	}
-	return sqlite_blockstore.New(ctx, r.repo.did, tx).PutMany(r.blocks)
+	return sqlite_blockstore.New(ctx, r.repo.did, tx).AtRev(r.rev).PutMany(r.blocks)
 }
 
 // logRepair logs a repair once it is committed.

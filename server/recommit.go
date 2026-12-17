@@ -12,6 +12,8 @@ import (
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/recording_blockstore"
+	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/gt"
@@ -165,7 +167,8 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 // new head, and returns it. The block store and signing key are unchanged; only
 // the commit (and therefore the rev and head CID) is new.
 func (s *Server) recommitRepo(ctx context.Context, repo models.Repo, head cbor.CID) (cbor.CID, string, error) {
-	bs := s.getBlockstore(ctx, repo.Did)
+	// The commit is stored with its own rev, so sign it before writing it.
+	bs := recording_blockstore.New(sqlite_blockstore.NewReadOnly(ctx, repo.Did, s.db))
 
 	r, err := openRepo(bs, head, repo.Did)
 	if needsRepair(err) {
@@ -189,6 +192,9 @@ func (s *Server) recommitRepo(ctx context.Context, repo models.Repo, head cbor.C
 		return cbor.CID{}, "", fmt.Errorf("minted rev %q is not a valid TID", newRev)
 	}
 
+	if err := s.getBlockstore(ctx, repo.Did).AtRev(newRev).PutMany(bs.GetWriteLog()); err != nil {
+		return cbor.CID{}, "", fmt.Errorf("store commit: %w", err)
+	}
 	if err := s.UpdateRepo(ctx, repo.Did, newHead, newRev); err != nil {
 		return cbor.CID{}, "", fmt.Errorf("update repo head: %w", err)
 	}

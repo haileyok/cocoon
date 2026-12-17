@@ -602,6 +602,18 @@ func (w *world) checkRepo(a *mAccount) {
 	if a.broken {
 		return
 	}
+	// getRepo's since goes by the blocks' revs, so none may be from after the
+	// head, and the head is from its own. (The blocks of a new account's first
+	// commit have revs of their own, and what plant leaves behind has any.)
+	if len(a.recs) > 0 {
+		var late int64
+		w.must(w.mdb.gdb.Raw("SELECT COUNT(*) FROM blocks WHERE did = ? AND rev > ?", a.did, a.rev).Scan(&late).Error, "count blocks")
+		var head string
+		w.must(w.mdb.gdb.Raw("SELECT rev FROM blocks WHERE did = ? AND cid = ?", a.did, []byte(a.root)).Scan(&head).Error, "load the commit's block")
+		if late > 0 && !a.leftovers || head != a.rev {
+			w.failf("%s: %d blocks are from after the head, and the commit has rev %q, want %s", a.did, late, head, a.rev)
+		}
+	}
 	blocks := w.storedBlocks(a.did)
 	if a.leftovers {
 		_, _, reachable, err := repomodel.LoadRepo(blocks, a.root, a.key)
