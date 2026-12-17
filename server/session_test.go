@@ -1,17 +1,21 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	"gorm.io/gorm"
 )
@@ -460,5 +464,53 @@ func TestSignOutWithExpiredToken(t *testing.T) {
 	}
 	if n := countRows(t, s, "SELECT COUNT(*) FROM refresh_tokens WHERE did = ?", acct.Did); n != 0 {
 		t.Fatal("the expired token's row stayed")
+	}
+}
+
+// What the database can't do is logged, but not with the tokens it was asked
+// about: whoever reads the log could use them.
+func TestSessionQueriesDontLogTokens(t *testing.T) {
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		what, method string
+		ctx          context.Context
+		broken       string
+	}{
+		{"a client that hung up", "getSession", gone, ""},
+		{"a broken table", "getSession", context.Background(), "sessions"},
+		{"a broken table", "refreshSession", context.Background(), "session_refresh_tokens"},
+		{"a broken table", "refreshSession", context.Background(), "refresh_tokens"},
+		{"a broken table", "deleteSession", context.Background(), "refresh_tokens"},
+	} {
+		t.Run(strings.TrimSpace(tc.method+" with "+tc.what+" "+tc.broken), func(t *testing.T) {
+			s, _ := setupRefreshTest(t)
+			acct := s.createTestAccount(t, "log.pds.test")
+			sess := legacy{s}.signIn(t, acct.Did, accessScope, time.Now())
+			mustMigrate(t, s)
+			if tc.broken != "" {
+				mustExec(t, s, "DROP TABLE "+tc.broken)
+			}
+			var logs bytes.Buffer
+			s.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			s.db = db.NewDB(s.db.Client().Session(&gorm.Session{Logger: NewGormLogger(s.logger)}))
+
+			verb, token := http.MethodPost, sess.RefreshToken
+			if tc.method == "getSession" {
+				verb, token = http.MethodGet, sess.AccessToken
+			}
+			r := httptest.NewRequest(verb, "/xrpc/com.atproto.server."+tc.method, nil).WithContext(tc.ctx)
+			r.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			s.echo.ServeHTTP(w, r)
+			if w.Code < 499 || !strings.Contains(logs.String(), "id = ?") && !strings.Contains(logs.String(), "token = ?") {
+				t.Fatalf("no failed query was logged: %d %s", w.Code, logs.String())
+			}
+			for what, secret := range map[string]string{"access token": sess.AccessToken, "refresh token": sess.RefreshToken} {
+				if strings.Contains(logs.String(), secret[len(secret)-40:]) {
+					t.Errorf("the log has the %s: %s", what, logs.String())
+				}
+			}
+		})
 	}
 }
