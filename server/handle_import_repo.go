@@ -3,7 +3,7 @@ package server
 import (
 	"context"
 	"errors"
-	"io"
+	"fmt"
 	"net/http"
 	"slices"
 	"time"
@@ -31,41 +31,69 @@ const importRepoMaxBodyBytes = 100 << 20
 
 func (s *Server) handleRepoImportRepo(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleImportRepo")
 
 	urepo := e.Get("repo").(*models.RepoActor)
 	if urepo.Repo.TakenDown() {
 		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
 	}
-
 	if _, err := xrpc.CheckEncoding(e.Request(), "application/vnd.ipld.car"); err != nil {
 		return xrpc.Write(e, err)
 	}
-	body := http.MaxBytesReader(e.Response(), e.Request().Body, importRepoMaxBodyBytes)
-	b, err := io.ReadAll(body)
-	if err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			return e.JSON(http.StatusRequestEntityTooLarge, map[string]string{
-				"error":   "RequestEntityTooLarge",
-				"message": "imported repo CAR exceeds the 100 MB limit",
-			})
-		}
-		logger.Error("could not read bytes in import request", "error", err)
-		return helpers.ServerError(e, nil)
+	if e.Request().ContentLength > importRepoMaxBodyBytes {
+		return refuseImport(e, errImportTooLarge)
 	}
 
+	unlock, err := s.imports.accounts.lock(ctx, urepo.Repo.Did)
+	if err != nil {
+		return xrpc.Write(e, err)
+	}
+	defer unlock()
+	if _, err := s.importTarget(ctx, urepo); err != nil {
+		return refuseImport(e, err)
+	}
+	car, err := s.imports.receive(e.Response(), e.Request().Body)
+	if err != nil {
+		return refuseImport(e, err)
+	}
+	defer car.Close()
+
+	done, err := s.imports.waitForTurn(ctx)
+	if err != nil {
+		return xrpc.Write(e, err)
+	}
+	defer done()
+	if _, err := s.importTarget(ctx, urepo); err != nil {
+		return xrpc.Write(e, err)
+	}
+	body, err := car.bytes()
+	if err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("reading back a received repository: %w", err))
+	}
+	car.Close()
+	if err := s.importRepo(ctx, urepo, body); err != nil {
+		return xrpc.Write(e, err)
+	}
+	return e.NoContent(http.StatusOK)
+}
+
+// importRepo replaces the repo of urepo, as it was when its owner asked for
+// that, by the one in a CAR.
+func (s *Server) importRepo(ctx context.Context, urepo *models.RepoActor, b []byte) error {
+	logger := s.logger.With("name", "handleImportRepo")
 	r, importedBlocks, records, sourceRev, err := readRepoImport(ctx, b, urepo.Repo.Did)
 	if errors.Is(err, repocore.ErrRootCount) {
-		return xrpc.Write(e, xrpc.ErrInvalidRequest(err.Error()))
+		return xrpc.ErrInvalidRequest(err.Error())
 	} else if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		logger.Error("invalid repository import", "error", err)
-		return helpers.InputError(e, nil)
+		return errInvalidImport
 	}
 	// Match Indigo's relay drift tolerance. Adopting an arbitrarily future
 	// clock can make the repository uneditable once its timestamp is exhausted.
 	if atmos.TID(sourceRev).Time().After(time.Now().Add(5 * time.Minute)) {
-		return helpers.InputError(e, nil)
+		return errInvalidImport
 	}
 	// Replacing an existing repository must not move its revision backwards,
 	// including when either side has commits ahead of the local wall clock.
@@ -81,7 +109,7 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 	for _, record := range records {
 		cids, err := storedBlobCids(record)
 		if err != nil {
-			return helpers.InputError(e, nil)
+			return errInvalidImport
 		}
 		for _, c := range cids {
 			refs[c]++
@@ -91,19 +119,20 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 
 	unlock := s.lockRepoWrite(urepo.Repo.Did)
 	defer unlock()
+	// Anything may have changed while this waited.
+	if urepo, err = s.importTarget(ctx, urepo); err != nil {
+		return err
+	}
 	// Preserve Cocoon's policy of re-signing with the destination key. The
 	// blocks are stored with the rev of this commit, so sign it first.
 	signed := recording_blockstore.New(mst.NewMemBlockStore())
 	root, rev, err := commitRepo(signed, r, urepo.Repo.SigningKey)
 	if err != nil {
-		logger.Error("could not sign the imported repository", "error", err)
-		return helpers.ServerError(e, nil)
+		return fmt.Errorf("signing an imported repository: %w", err)
 	}
 	if rev <= floor {
-		logger.Error("import revision cannot advance", "floor", floor)
-		return helpers.ServerError(e, nil)
+		return fmt.Errorf("the revision of an import cannot advance beyond %s", floor)
 	}
-	conflict := errors.New("repository changed during import")
 	err = s.db.Transaction(ctx, func(tx *db.DB) error {
 		bs := sqlite_blockstore.New(ctx, urepo.Repo.Did, tx).AtRev(rev)
 		if err := tx.Exec(ctx, "DELETE FROM records WHERE did = ?", nil, urepo.Repo.Did).Error; err != nil {
@@ -156,18 +185,14 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 			return result.Error
 		}
 		if result.RowsAffected != 1 {
-			return conflict
+			return errImportConflict
 		}
 		return syncPublicBlobIndexRev(ctx, tx, urepo.Repo.Did)
 	})
-	if errors.Is(err, conflict) {
-		return e.JSON(http.StatusConflict, map[string]string{"error": "InvalidSwap", "message": conflict.Error()})
+	if err != nil && !errors.Is(err, errImportConflict) {
+		return fmt.Errorf("storing an imported repository: %w", err)
 	}
-	if err != nil {
-		logger.Error("could not commit repository import", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	return e.NoContent(http.StatusOK)
+	return err
 }
 
 // Validate against the CAR alone, not blocks left over from an earlier repo.

@@ -536,7 +536,7 @@ func TestImportStaleHeadAndCancellation(t *testing.T) {
 			body := importCAR(t, []cid.Cid{root}, all)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			want := 400
+			want := helpers.StatusClientClosedRequest
 			switch mode {
 			case "stale-head":
 				status, _ := callImportRepo(t, s, account, bytes.NewReader(body))
@@ -554,7 +554,6 @@ func TestImportStaleHeadAndCancellation(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				want = helpers.StatusClientClosedRequest
 			}
 			before := importState(t, s, account.Did)
 			c, w := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", map[string]string{"Content-Type": "application/vnd.ipld.car", "Content-Length": "1"})

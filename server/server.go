@@ -132,7 +132,9 @@ type Server struct {
 	handleUpdateLocks sync.Map
 	// handleLocks: one signup or update at a time that claims a handle, so
 	// that none publishes in PLC a handle another is about to take.
-	handleLocks  keyedLocks
+	handleLocks keyedLocks
+	// imports lets one importRepo at a time be parsed and stored.
+	imports      importQueue
 	relayStreams relayStreams
 
 	// spaceJobs tracks notification fan-out and post-commit S3 cleanup.
