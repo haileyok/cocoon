@@ -1056,10 +1056,11 @@ func (s *Server) Serve(ctx context.Context) error {
 	backupCtx, stopBackups := context.WithCancel(ctx)
 	var backups sync.WaitGroup
 	backups.Go(func() { s.backupRoutine(backupCtx) })
+	// Stopped and waited for with them, so that it is done with the database.
+	backups.Go(func() { s.sessionPruneRoutine(backupCtx) })
 	s.startSpaceWorkers()
 	go s.spacesMigrationRoutine(ctx)
 	go s.oauthTokenCleanupRoutine(ctx)
-	go s.sessionPruneRoutine(ctx)
 
 	s.notifyRelays(crawlTriggerStartup)
 
