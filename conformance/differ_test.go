@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -273,5 +274,24 @@ func TestAlign(t *testing.T) {
 		if got := fmt.Sprint(align(strings.Split(c.a, ""), strings.Split(c.b, ""))); got != c.want {
 			t.Errorf("%q and %q: %s, want %s", c.a, c.b, got, c.want)
 		}
+	}
+}
+
+func TestCocoonRoutes(t *testing.T) {
+	src := `
+	s.echo.GET("/robots.txt", s.handleRobots)
+	s.echo.POST("/xrpc/com.atproto.server.one", s.handleOne)
+	query("com.atproto.space.two", s.handleTwo)
+	method("com.atproto.server.three", s.handleThree, session...)
+	xrpc.HandleMethod(s.echo, &lexicon.Method{NSID: "app.bsky.four"}, s.handleFour)
+	xrpc.CheckParams(lexicon.MethodFor("com.atproto.server.notARoute"))`
+	got := cocoonRoutes(src)
+	slices.Sort(got)
+	want := []string{"/robots.txt", "/xrpc/app.bsky.four", "/xrpc/com.atproto.server.one", "/xrpc/com.atproto.server.three", "/xrpc/com.atproto.space.two"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	if len((&routes{}).missed()) != len(endpoints()) {
+		t.Error("a scan that found nothing was believed")
 	}
 }

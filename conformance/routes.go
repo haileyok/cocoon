@@ -25,7 +25,7 @@ var (
 	reRefRouter  = regexp.MustCompile(`(?:router|route)\.(get|post|options|put|delete|use)\(\s*'(/[^']*)'`)
 	reRefEntry   = regexp.MustCompile(`'(/(?:oauth|\.well-known|account)[^']*)'`)
 	reEcho       = regexp.MustCompile(`s\.echo\.(GET|POST|PUT|DELETE)\("([^"]+)"(?:\+([A-Za-z]+))?`)
-	reEchoQuery  = regexp.MustCompile(`\bquery\("([a-zA-Z.]+)"`)
+	reEchoQuery  = regexp.MustCompile(`(?:\b(?:query|procedure|method)\(|NSID: *)"([a-zA-Z.]+)"`)
 	reCreateNSID = regexp.MustCompile(`createAgentNSID\s*=\s*"([^"]+)"`)
 )
 
@@ -39,6 +39,34 @@ func grepTree(dir string, skip func(string) bool, do func(path, text string)) {
 		}
 		return nil
 	})
+}
+
+// cocoonRoutes finds what one of cocoon's source files registers.
+func cocoonRoutes(text string) (out []string) {
+	for _, m := range reEcho.FindAllStringSubmatch(text, -1) {
+		if m[3] == "" {
+			out = append(out, m[2])
+		}
+	}
+	for _, m := range reEchoQuery.FindAllStringSubmatch(text, -1) {
+		out = append(out, "/xrpc/"+m[1])
+	}
+	if m := reCreateNSID.FindStringSubmatch(text); m != nil {
+		out = append(out, "/xrpc/"+m[1])
+	}
+	return out
+}
+
+// missed lists the endpoints in our own table that the scan says one server
+// lacks. The table holds only what both have, so the scan is wrong, or a route
+// is gone. Either way the lists of routes can't be believed.
+func (rt *routes) missed() (out []string) {
+	for _, e := range endpoints() {
+		if !rt.has(e.nsid) {
+			out = append(out, fmt.Sprintf("routes: %s was not found in both sources; if it is still there, routes.go doesn't know how it is registered", e.nsid))
+		}
+	}
+	return out
 }
 
 func compareRoutes() *routes {
@@ -68,16 +96,8 @@ func compareRoutes() *routes {
 	})
 	notGo := func(p string) bool { return !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") }
 	grepTree(filepath.Join(src, "server"), notGo, func(p, text string) {
-		for _, m := range reEcho.FindAllStringSubmatch(text, -1) {
-			if m[3] == "" {
-				ours[m[2]] = true
-			}
-		}
-		for _, m := range reEchoQuery.FindAllStringSubmatch(text, -1) {
-			ours["/xrpc/"+m[1]] = true
-		}
-		if m := reCreateNSID.FindStringSubmatch(text); m != nil {
-			ours["/xrpc/"+m[1]] = true
+		for _, k := range cocoonRoutes(text) {
+			ours[k] = true
 		}
 	})
 	out := &routes{}

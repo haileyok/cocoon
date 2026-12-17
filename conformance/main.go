@@ -133,6 +133,7 @@ func main() {
 			}
 		}
 		rep.Routes = compareRoutes()
+		rep.Broken = append(rep.Broken, rep.Routes.missed()...)
 	}
 	if err := rep.write(*out, *compare); err != nil {
 		fatal(err)
