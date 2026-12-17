@@ -20,10 +20,14 @@ if [ -z "$base" ]; then
 fi
 
 # file | perl substitution | scenario/step path of a NEW line it must cause | what is wrong
+#
+# Where code has been rewritten, a substitution covers both forms, so that this
+# works on old and new branches. Keep each fault to one endpoint: a wrong content
+# type on every CAR would hide the block that is missing from one of them.
 mutants=$(
 	cat <<'END'
 handle_server_create_session.go | s/(json:"status),omitempty"/$1"/ | createSession.* body\.status$|sessions/.* body\.status$ | an absent field is null
-handle_sync_get_repo.go | s{application/vnd.ipld.car}{application/octet-stream} | headers\.content-type$ | a content type
+handle_sync_get_repo.go | s{"application/vnd.ipld.car"|\bcarType\b}{"application/octet-stream"}g | headers\.content-type$ | a content type
 handle_server_get_service_auth.go | s/exp = now \+ 60 /exp = now + 61 / | body\.token\.\$jwt\.lifetime$ | a token lives a second longer
 handle_sync_get_record.go | s/range blocks \{/range blocks[:len(blocks)-1] {/ | sync.* body\.blocks\. | a block is missing from a proof
 repo.go | s/(\n\s*)(event := &firehose\.Event\{\s*RepoCommit:)/$1prevDataLink = lexLink(newroot)$1$2/ | \.relay$ | prevData is wrong, as a relay sees it
@@ -31,8 +35,8 @@ handle_identity_update_handle.go | s/Handle: gt.Some\(req.Handle\),/Handle: gt.S
 handle_repo_list_records.go | s/records\[len\(records\)-1\]\.Rkey/records[0].Rkey/ | body\.cursor$ | a cursor points at the wrong record
 handle_server_resolve_handle.go | s/"Unable to resolve handle"/"Unable to resolve the handle"/ | resolveHandle.* body\.message$|handles/.* body\.message$ | one word of a message
 handle_sync_list_blobs.go | s/ORDER BY blob_cid LIMIT/ORDER BY blob_cid DESC LIMIT/ | body\.cids\[\d+\]$ | a list is in the wrong order
-handle_repo_describe_repo.go | s/HandleIsCorrect: handleIsCorrect/HandleIsCorrect: true/ | body\.handleIsCorrect$ | a check always says yes
-handle_repo_delete_record.go | s/repo\.Repo\.Did != req\.Repo/false/ | deleteRecord.* status$|another account.* status$ | any account may delete in any other
+handle_repo_describe_repo.go | s/HandleIsCorrect: [^\n]+,/HandleIsCorrect: true,/ | body\.handleIsCorrect$ | a check always says yes
+handle_repo_delete_record.go | s/repo\.Repo\.Did != req\.Repo/false/; s/s\.checkWriteRepo\(ctx, req\.Repo, repo\)/error(nil)/ | deleteRecord.* status$|another account.* status$ | any account may delete in any other
 END
 )
 
