@@ -41,6 +41,7 @@ func TestModelCrash(t *testing.T) {
 }
 
 func crash(t *testing.T, runner *seqRunner, seed uint64) string {
+	defer fatalFailure(t)
 	rnd := modelRand(seed)
 	mdb, done := runner.open()
 	w := newWorld(t, mdb, 3)

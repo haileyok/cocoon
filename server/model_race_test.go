@@ -392,6 +392,7 @@ func TestModelRaces(t *testing.T) {
 }
 
 func race(t *testing.T, mdb *modelDB, seed uint64) (failure string) {
+	defer fatalFailure(t)
 	w := newWorld(t, mdb, 4)
 	defer func() { w.stopEvts() }()
 	r := &racer{world: w, stop: make(chan struct{}), seed: seed, n: 60}
