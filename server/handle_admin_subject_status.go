@@ -280,7 +280,7 @@ func (s *Server) emitAccountStatus(ctx context.Context, did string) error {
 
 // setRepoDeactivated applies or clears account deactivation, matching what
 // com.atproto.server.deactivateAccount (and activateAccount) do, and emits the
-// matching #account firehose event.
+// matching firehose events.
 func (s *Server) setRepoDeactivated(ctx context.Context, did string, applied bool) error {
 	unlock := s.lockRepoWrite(did)
 	defer unlock()
@@ -289,7 +289,17 @@ func (s *Server) setRepoDeactivated(ctx context.Context, did string, applied boo
 		return err
 	}
 
-	return s.emitAccountStatus(ctx, did)
+	if err := s.emitAccountStatus(ctx, did); err != nil || applied {
+		return err
+	}
+	urepo, err := s.getRepoActorByDid(ctx, did)
+	if err != nil {
+		return err
+	}
+	if urepo.Active() {
+		s.announceHandleAndHead(ctx, urepo)
+	}
+	return nil
 }
 
 // optString converts a nullable string to an atmos option.

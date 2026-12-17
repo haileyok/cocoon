@@ -91,6 +91,16 @@ func (s *Server) handleServerActivateAccount(e echo.Context) error {
 		})
 	}
 
+	s.announceHandleAndHead(ctx, urepo)
+
+	return e.NoContent(200)
+}
+
+// announceHandleAndHead sends the #identity and #sync that follow #account
+// when an account becomes active again. Writes made while it was inactive sent
+// no events, so relays need its current head (Sync v1.1 #sync) to verify the
+// next #commit against.
+func (s *Server) announceHandleAndHead(ctx context.Context, urepo *models.RepoActor) {
 	s.evtman.AddEvent(ctx, &firehose.Event{
 		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
 			DID:    urepo.Repo.Did,
@@ -99,18 +109,14 @@ func (s *Server) handleServerActivateAccount(e echo.Context) error {
 		},
 	})
 
-	// Announce the repo's current head so relays learn the active account's
-	// authoritative state (Sync v1.1 #sync event).
 	if len(urepo.Repo.Root) > 0 {
 		root, err := cbor.ParseCIDBytes(urepo.Repo.Root)
 		if err != nil {
-			logger.Error("error casting repo root for sync event", "error", err)
+			s.logger.Error("error casting repo root for sync event", "error", err)
 		} else if err := s.emitRepoSync(context.TODO(), urepo.Repo.Did, urepo.Repo.Rev, root); err != nil {
-			logger.Error("error emitting repo sync event", "error", err)
+			s.logger.Error("error emitting repo sync event", "error", err)
 		}
 	}
-
-	return e.NoContent(200)
 }
 
 // sameDIDConfig reports whether two loads of an account agree on everything
