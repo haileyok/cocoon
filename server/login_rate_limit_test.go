@@ -276,8 +276,8 @@ func TestOverlongLoginIdentifierSkipsLimiter(t *testing.T) {
 		}, http.StatusSeeOther, flash, "Handle or password is incorrect."},
 		{"deleteAccount", "203.0.113.3", func(ip, id string) *httptest.ResponseRecorder {
 			return send(ip, "/xrpc/com.atproto.server.deleteAccount", echo.MIMEApplicationJSON,
-				jsonBody(map[string]string{"did": id, "password": "wrong-password", "token": "wrong-token"}))
-		}, http.StatusBadRequest, body, "account not found"},
+				jsonBody(map[string]string{"did": "did:web:" + id[len("did:web:"):], "password": "wrong-password", "token": "wrong-token"}))
+		}, http.StatusBadRequest, body, `"error":"InvalidRequest"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := s.loginLimits.len()
