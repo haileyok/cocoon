@@ -163,19 +163,6 @@ func TestParseInvalid(t *testing.T) {
 	}
 }
 
-func TestParseListRejectsBadToken(t *testing.T) {
-	if _, err := ParseList("atproto repo:app.bsky.feed.post include:not_a_valid_nsid"); err == nil {
-		t.Fatal("expected ParseList to fail on an invalid token")
-	}
-	got, err := ParseList("atproto transition:generic repo:app.bsky.feed.post")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(got) != 3 {
-		t.Fatalf("expected 3 parsed scopes, got %d", len(got))
-	}
-}
-
 func TestAllowsRepoWrite(t *testing.T) {
 	tests := []struct {
 		scope      string

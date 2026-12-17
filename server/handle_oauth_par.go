@@ -9,6 +9,7 @@ import (
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
+	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
 )
 
@@ -76,6 +77,10 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 			"error_description": err.Error(),
 		})
 	}
+
+	// As the reference does, drop what this server doesn't know, so that an
+	// app can ask for newer scopes. The token response says what it got.
+	parRequest.Scope = scopes.FilterSupported(parRequest.Scope)
 
 	if err := s.validateRequestedScopes(ctx, parRequest.Scope); err != nil {
 		logger.Error("invalid requested scope", "client_id", parRequest.ClientID, "scope", parRequest.Scope, "error", err)

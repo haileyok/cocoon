@@ -11,24 +11,22 @@ import (
 	"github.com/haileyok/cocoon/oauth/scopes"
 )
 
-// validateRequestedScopes parses the requested scope string and rejects any
-// syntactically-invalid scope. Each `include:<nsid>` is resolved against the
-// permission-set resolver; an include that does not resolve to a real
-// permission-set lexicon is rejected. When no resolver is configured, include
-// resolution is skipped (parsing/syntactic validation still applies).
+// validateRequestedScopes checks that what the requested scopes refer to
+// exists. They must already have been through scopes.FilterSupported. Each
+// `include:<nsid>` must resolve to a real permission-set lexicon. When no
+// resolver is configured there is nothing to check against.
 //
 // Every concrete space type a scope names, directly or through an include:
 // set, must resolve to a valid space type declaration, as the reference
 // requires before it shows the consent screen: the declaration's name is what
 // the user is asked to approve, and a bare grant takes its collections from it.
 func (s *Server) validateRequestedScopes(ctx context.Context, scope string) error {
-	parsed, err := scopes.ParseList(scope)
-	if err != nil {
-		return err
-	}
-
 	spaceTypes := map[string]bool{}
-	for _, sc := range parsed {
+	for _, raw := range strings.Fields(scope) {
+		sc, err := scopes.Parse(raw)
+		if err != nil {
+			continue // it grants nothing
+		}
 		switch sc.Resource {
 		case scopes.ResourceSpace:
 			if sc.Space != nil {

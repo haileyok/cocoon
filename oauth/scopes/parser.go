@@ -63,21 +63,6 @@ type Scope struct {
 	Space *SpacePermission
 }
 
-// ParseList splits a space-delimited scope string and parses each token. It
-// returns an error on the first token that fails to parse.
-func ParseList(scope string) ([]*Scope, error) {
-	fields := strings.Fields(scope)
-	out := make([]*Scope, 0, len(fields))
-	for _, f := range fields {
-		s, err := Parse(f)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, nil
-}
-
 // Parse parses a single scope token, returning an error if it is syntactically
 // invalid or uses a disallowed wildcard combination.
 func Parse(raw string) (*Scope, error) {
