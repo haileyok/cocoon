@@ -197,7 +197,7 @@ func isSpaceRecordSubject(subject any) bool {
 // spaceRecordSubjectStatus reports a space record as never taken down.
 func (s *Server) spaceRecordSubjectStatus(e echo.Context, uri string) error {
 	var rec models.SpaceRecord
-	if err := s.db.Raw(e.Request().Context(), "SELECT * FROM space_records WHERE uri = ? LIMIT 1", nil, uri).Scan(&rec).Error; err != nil {
+	if err := s.db.Raw(e.Request().Context(), "SELECT * FROM space_records WHERE uri = ? AND did IN (SELECT did FROM repos) LIMIT 1", nil, uri).Scan(&rec).Error; err != nil {
 		return helpers.ServerError(e, nil)
 	}
 	if rec.Uri == "" {

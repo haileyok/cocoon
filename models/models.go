@@ -171,8 +171,8 @@ type PendingSignup struct {
 	Operation []byte
 }
 
-// AccountDeletion is a deleted account whose repo and blobs may still have
-// rows. It goes with the last of them.
+// AccountDeletion is a deleted account that may still have rows in the tables
+// that finishAccountDeletion clears. It goes with the last of them.
 type AccountDeletion struct {
 	Did       string    `gorm:"primaryKey"`
 	CreatedAt time.Time `gorm:"index"`

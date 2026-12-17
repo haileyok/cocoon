@@ -21,12 +21,12 @@ import (
 // An account is deleted in two steps, in the reference's order: unlink it,
 // tell relays, then clean up what it leaves.
 //
-//  1. One transaction removes the account, its sessions, grants, spaces and
-//     past events, stores the #account event that announces this, and records
-//     an AccountDeletion.
-//  2. Its repo and blobs are removed in batches, and then the AccountDeletion.
-//     They can be many, and everyone else's writes would wait for them in the
-//     first step.
+//  1. One transaction removes the account, its sessions, grants and spaces,
+//     stores the #account event that announces this, and records an
+//     AccountDeletion.
+//  2. What there can be a lot of is removed in batches: the repo, blobs, past
+//     events, and the records and members of spaces. Then the AccountDeletion
+//     goes. Everyone else's writes would wait for this in the first step.
 //
 // Once the first is done the account doesn't exist, and nothing reads what is
 // left. If the second is interrupted, accountCleanupRoutine does it again, or
@@ -73,7 +73,7 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 	}
 
 	if err := s.finishAccountDeletion(ctx, did); err != nil {
-		s.logger.Error("removing a deleted account's repo and blobs; will try again", "did", did, "error", err)
+		s.logger.Error("removing what a deleted account left; will try again", "did", did, "error", err)
 	}
 	return nil
 }
@@ -91,11 +91,6 @@ func (s *Server) unlinkAccount(ctx context.Context, did string, repo *models.Rep
 			"DELETE FROM invite_codes WHERE did = ?",
 			"DELETE FROM two_factor_credentials WHERE did = ?",
 			"DELETE FROM two_factor_backup_codes WHERE did = ?",
-			// A consumer replaying from an older cursor no longer gets the
-			// account's commits, record bytes included. The event stored
-			// with this has a higher seq than any of them, so seqs never go
-			// back (see NewDbPersister).
-			"DELETE FROM event_records WHERE did = ?",
 			"DELETE FROM actors WHERE did = ?",
 		); err != nil {
 			return nil, err
@@ -180,16 +175,35 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 		sql string
 		// large rows are removed fewer at a time
 		share int
+		// the space table it is about (see spaceTableExists)
+		space any
 	}{
-		{"DELETE FROM blocks WHERE did = @did AND cid IN (SELECT cid FROM blocks WHERE did = @did LIMIT @n)", 1},
-		{"DELETE FROM records WHERE did = @did AND (nsid, rkey) IN (SELECT nsid, rkey FROM records WHERE did = @did LIMIT @n)", 1},
-		{"DELETE FROM public_blob_refs WHERE did = @did AND (nsid, rkey, blob_cid) IN (SELECT nsid, rkey, blob_cid FROM public_blob_refs WHERE did = @did LIMIT @n)", 1},
-		{"DELETE FROM public_blob_indices WHERE did IN (SELECT did FROM public_blob_indices WHERE did = @did LIMIT @n)", 1},
+		{sql: "DELETE FROM blocks WHERE did = @did AND cid IN (SELECT cid FROM blocks WHERE did = @did LIMIT @n)"},
+		{sql: "DELETE FROM records WHERE did = @did AND (nsid, rkey) IN (SELECT nsid, rkey FROM records WHERE did = @did LIMIT @n)"},
+		{sql: "DELETE FROM public_blob_refs WHERE did = @did AND (nsid, rkey, blob_cid) IN (SELECT nsid, rkey, blob_cid FROM public_blob_refs WHERE did = @did LIMIT @n)"},
+		{sql: "DELETE FROM public_blob_indices WHERE did IN (SELECT did FROM public_blob_indices WHERE did = @did LIMIT @n)"},
 		// Accounts can still have database-backed files after switching to S3.
-		{"DELETE FROM blob_parts WHERE (blob_id, idx) IN (SELECT p.blob_id, p.idx FROM blobs b JOIN blob_parts p ON p.blob_id = b.id WHERE b.did = @did LIMIT @n)", 20},
-		{"DELETE FROM blobs WHERE id IN (SELECT id FROM blobs WHERE did = @did LIMIT @n)", 1},
+		{sql: "DELETE FROM blob_parts WHERE (blob_id, idx) IN (SELECT p.blob_id, p.idx FROM blobs b JOIN blob_parts p ON p.blob_id = b.id WHERE b.did = @did LIMIT @n)", share: 20},
+		{sql: "DELETE FROM blobs WHERE id IN (SELECT id FROM blobs WHERE did = @did LIMIT @n)"},
+		// A consumer replaying from an older cursor no longer gets the
+		// account's commits, record bytes included, but still gets the
+		// deletion: its newest #account event. Keeping that also keeps seqs
+		// from going back (see NewDbPersister).
+		{sql: "DELETE FROM event_records WHERE seq IN (SELECT seq FROM event_records WHERE did = @did AND seq < (SELECT MAX(seq) FROM event_records WHERE did = @did AND type = '" + firehose.TypeAccount + "') LIMIT @n)", share: 4},
+		{sql: "DELETE FROM space_records WHERE uri IN (SELECT uri FROM space_records WHERE did = @did LIMIT @n)", space: &models.SpaceRecord{}},
+		{sql: "DELETE FROM space_record_blobs WHERE (blob_cid, record_uri) IN (SELECT blob_cid, record_uri FROM space_record_blobs WHERE did = @did LIMIT @n)", space: &models.SpaceRecordBlob{}},
+		{sql: "DELETE FROM space_record_oplogs WHERE did = @did AND (space, rev, idx) IN (SELECT space, rev, idx FROM space_record_oplogs WHERE did = @did LIMIT @n)", space: &models.SpaceRecordOplog{}},
+		{sql: "DELETE FROM memberspace_members WHERE did = @did AND (space, member_did) IN (SELECT space, member_did FROM memberspace_members WHERE did = @did LIMIT @n)", space: &models.MemberspaceMember{}},
+		{sql: "DELETE FROM space_writers WHERE did = @did AND (space, writer_did) IN (SELECT space, writer_did FROM space_writers WHERE did = @did LIMIT @n)", space: &models.SpaceWriter{}},
 	} {
-		n := max(accountDeletionBatch/stmt.share, 1)
+		if stmt.space != nil {
+			if exists, err := s.spaceTableExists(conn, stmt.space, did); err != nil {
+				return err
+			} else if !exists {
+				continue
+			}
+		}
+		n := max(accountDeletionBatch/max(stmt.share, 1), 1)
 		for {
 			res := conn.Exec(stmt.sql, map[string]any{"did": did, "n": n})
 			if res.Error != nil {
@@ -255,7 +269,8 @@ func execAll(tx *gorm.DB, did string, stmts ...string) error {
 	return nil
 }
 
-// deleteAccountSpaces removes the account's space data. The reference keeps
+// deleteAccountSpaces removes the account's spaces; finishAccountDeletion
+// removes their records, members and writers. The reference keeps
 // these tables in the account's own store and deletes the store with the
 // account (ActorStore.destroy); here they share one database and carry the
 // account's DID in did, so they are deleted by it. Rows in other accounts'
@@ -263,11 +278,6 @@ func execAll(tx *gorm.DB, did string, stmts ...string) error {
 // space_writers.writer_did) belong to those accounts, as in the reference.
 // revoked_space_credentials and space_used_jtis are global in the reference
 // too and stay.
-//
-// A table the space migration failed to create is skipped with a warning
-// rather than failing every deletion: the migration is not fatal at startup.
-// It is checked up front, not by catching the error, because on Postgres a
-// failed statement aborts the whole transaction.
 func (s *Server) deleteAccountSpaces(tx *gorm.DB, did string) error {
 	prefix := space.SpaceURIPrefix + did + "/"
 	for _, d := range []struct {
@@ -277,12 +287,7 @@ func (s *Server) deleteAccountSpaces(tx *gorm.DB, did string) error {
 	}{
 		{&models.Space{}, "did = ?", []any{did}},
 		{&models.SpacePolicy{}, "did = ?", []any{did}},
-		{&models.MemberspaceMember{}, "did = ?", []any{did}},
-		{&models.SpaceRecord{}, "did = ?", []any{did}},
-		{&models.SpaceRecordBlob{}, "did = ?", []any{did}},
 		{&models.SpaceRepo{}, "did = ?", []any{did}},
-		{&models.SpaceRecordOplog{}, "did = ?", []any{did}},
-		{&models.SpaceWriter{}, "did = ?", []any{did}},
 		{&models.SpaceNotifyRegistration{}, "did = ?", []any{did}},
 		{&models.SpacesMigration{}, "did = ?", []any{did}},
 		// Keys reserved for migrating in, kept with the space tables; the
@@ -298,12 +303,9 @@ func (s *Server) deleteAccountSpaces(tx *gorm.DB, did string) error {
 		// SQLite.
 		{&models.SpaceSyncerNotificationRetry{}, "substr(space, 1, length(?)) = ?", []any{prefix, prefix}},
 	} {
-		exists, err := db.NewDB(tx).HasTable(tx.Statement.Context, d.model)
-		if err != nil {
-			return fmt.Errorf("looking for the table of %T: %w", d.model, err)
-		}
-		if !exists {
-			s.logger.Warn("space table missing; not deleting the account's rows from it", "model", fmt.Sprintf("%T", d.model), "did", did)
+		if exists, err := s.spaceTableExists(tx, d.model, did); err != nil {
+			return err
+		} else if !exists {
 			continue
 		}
 		if err := tx.Where(d.query, d.args...).Delete(d.model).Error; err != nil {
@@ -311,4 +313,20 @@ func (s *Server) deleteAccountSpaces(tx *gorm.DB, did string) error {
 		}
 	}
 	return nil
+}
+
+// spaceTableExists reports whether there is a space table to delete an
+// account's rows from. One that the space migration failed to create is
+// skipped with a warning rather than failing every deletion: the migration is
+// not fatal at startup. It is checked up front, not by catching the error,
+// because on Postgres a failed statement aborts the whole transaction.
+func (s *Server) spaceTableExists(tx *gorm.DB, model any, did string) (bool, error) {
+	exists, err := db.NewDB(tx).HasTable(tx.Statement.Context, model)
+	if err != nil {
+		return false, fmt.Errorf("looking for the table of %T: %w", model, err)
+	}
+	if !exists {
+		s.logger.Warn("space table missing; not deleting the account's rows from it", "model", fmt.Sprintf("%T", model), "did", did)
+	}
+	return exists, nil
 }

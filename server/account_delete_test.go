@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +14,9 @@ import (
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	atcrypto "github.com/jcalabro/atmos/crypto"
+	"github.com/jcalabro/gt"
 	"gorm.io/gorm"
 )
 
@@ -375,7 +378,10 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 	accountDeletionBatch = 2
 	t.Cleanup(func() { accountDeletionBatch = batch })
 	ctx := context.Background()
-	left := []string{"blocks", "records", "public_blob_refs", "public_blob_indices", "blobs", "account_deletions"}
+	left := []string{
+		"blocks", "records", "public_blob_refs", "public_blob_indices", "blobs", "account_deletions",
+		"space_records", "space_record_blobs", "space_record_oplogs", "memberspace_members", "space_writers",
+	}
 	eachBackend(t, func(t *testing.T, backend string) {
 		next := signupDBs(t, backend)
 		for _, returns := range []bool{false, true} {
@@ -397,6 +403,11 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 							&models.Record{Did: owner, Nsid: "a.b.c", Rkey: key},
 							&models.PublicBlobRef{Did: owner, Nsid: "a.b.c", Rkey: key, BlobCid: key},
 							&blob,
+							&models.SpaceRecord{Uri: owner + key, Did: owner, Space: "s", Collection: "a.b.c", Rkey: key, Value: []byte("x")},
+							&models.SpaceRecordBlob{Did: owner, BlobCid: "same", RecordUri: owner + key},
+							&models.SpaceRecordOplog{Did: owner, Space: "s", Rev: "1", Idx: i, Uri: owner + key},
+							&models.MemberspaceMember{Did: owner, Space: "s", MemberDid: key},
+							&models.SpaceWriter{Did: owner, Space: "s", WriterDid: key, Data: []byte("x")},
 						} {
 							if err := w.s.db.Create(ctx, row, nil).Error; err != nil {
 								t.Fatal(err)
@@ -418,7 +429,20 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 					t.Fatalf("cleaning up after an account that exists: %v", err)
 				}
 
+				for i := range 5 {
+					if err := w.s.evtpersister.Persist(ctx, &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did, Handle: gt.Some(fmt.Sprint(i, ".test"))}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := w.s.evtpersister.Persist(ctx, &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: other}}); err != nil {
+					t.Fatal(err)
+				}
+
 				if err := w.s.unlinkAccount(ctx, did, &models.Repo{}, nil); err != nil {
+					t.Fatal(err)
+				}
+				// One that was on its way must not pass for the deletion.
+				if err := w.s.evtpersister.Persist(ctx, &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}}); err != nil {
 					t.Fatal(err)
 				}
 				if n := countWhere(t, w.s, "blocks", "did = ?", did); n < 5 {
@@ -432,6 +456,15 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 				}
 				if err := w.s.finishAccountDeletions(ctx); err != nil {
 					t.Fatal(err)
+				}
+
+				// An account that comes back has no more events until it is
+				// activated.
+				if got, want := eventTypesFor(t, w.s, did), []string{firehose.TypeAccount, firehose.TypeIdentity}; !slices.Equal(got, want) {
+					t.Errorf("the account's events are %v, want the deletion and what came after it", got)
+				}
+				if n := countWhere(t, w.s, "event_records", "did = ?", other); n != 1 {
+					t.Errorf("%d events of another account are left, want 1", n)
 				}
 
 				for _, table := range left {
