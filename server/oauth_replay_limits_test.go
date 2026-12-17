@@ -563,7 +563,7 @@ func TestLoginLimiterGroupsIPv6By64(t *testing.T) {
 	attempt := func(ip string) bool {
 		r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.createSession", nil)
 		r.RemoteAddr = "[" + ip + "]:1234"
-		return l.allow(echo.New().NewContext(r, httptest.NewRecorder()), "alice.test")
+		return l.allow(echo.New().NewContext(r, httptest.NewRecorder()), "alice.test", time.Now())
 	}
 	limit := loginLimits[0].limit
 	for i := 0; i < limit; i++ {

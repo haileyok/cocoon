@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/sha256"
 	"net/http"
 	"strings"
 	"time"
@@ -15,28 +16,72 @@ var loginLimits = []rateLimit{
 	{24 * time.Hour, 300},
 }
 
-// loginLimiter applies loginLimits, one pool per window, so an attempt is
-// counted in every window with room even once another refuses it. Its keys
-// include the identifier, so it has no key cap: any cap would turn into
-// either a cheap sign-in DoS (failing closed) or a brute-force bypass
-// (evicting the key being guessed at).
+// loginClientLimits caps one client's password attempts across all
+// identifiers. The reference PDS allows each IP 3000 requests every five
+// minutes across all routes; here that applies to password attempts, plus
+// 30,000 a day, so that one host can't push enough new keys through the
+// per-identifier pools (defaultPoolKeys each) to evict its own count before
+// the day window would have let it go anyway. As for the other client limits,
+// an IPv6 client is counted by its /64, and its /48 gets siteLimitFactor
+// times the five-minute limit.
+var loginClientLimits = limitRule{limits: []rateLimit{
+	{5 * time.Minute, 3000},
+	{24 * time.Hour, 30_000},
+}}
+
+// maxLoginIdentifierBytes is the longest sign-in identifier worth looking up:
+// the longest DID (2048 bytes, as in the reference PDS's DID syntax and
+// atmos.ParseDID). Handles are at most 253 bytes and emails 254. Callers
+// refuse longer identifiers before the limiter, as no account has one.
+const maxLoginIdentifierBytes = 2048
+
+// loginKeyBytes is the length of a per-identifier key: a truncated SHA-256,
+// so a key costs the same however long the identifier.
+const loginKeyBytes = 16
+
+// loginLimiter applies loginClientLimits per client, then loginLimits per
+// identifier and client, one pool per window, so an attempt is counted in
+// every window with room even once another refuses it. An attempt the client
+// limit refuses is not counted per identifier. Every pool has the default key
+// cap, so the limiter tracks at most 4 × defaultPoolKeys keys (clients' hosts
+// and /48s, and the two per-identifier windows): about 100 MB. Evicting a key
+// only resets that key's count.
 type loginLimiter struct {
+	clients limitPool
 	windows [2]limitPool
 }
 
 // allow records one password attempt for identifier from the request's
 // client IP, and reports whether it is within the limits.
-func (l *loginLimiter) allow(e echo.Context, identifier string) bool {
-	key := strings.ToLower(strings.TrimSpace(identifier)) + "-" + clientAddressKey(e.RealIP())
-	now := time.Now()
+func (l *loginLimiter) allow(e echo.Context, identifier string, now time.Time) bool {
+	ip := e.RealIP()
+	if !l.clients.allowClient(loginClientLimits, "", ip, now) {
+		return false
+	}
+	key := loginKey(identifier, ip)
 	ok := true
 	for i := range loginLimits {
 		// Count the attempt in every window, even once one refuses it.
-		if !l.windows[i].allow(limitRule{limits: loginLimits[i : i+1], maxKeys: noKeyCap}, key, now) {
+		if !l.windows[i].allow(limitRule{limits: loginLimits[i : i+1]}, key, now) {
 			ok = false
 		}
 	}
 	return ok
+}
+
+// loginKey is the per-identifier key for identifier, trimmed and lowercased,
+// from the client at ip (its /64 for IPv6).
+func loginKey(identifier, ip string) string {
+	h := sha256.New()
+	h.Write([]byte(strings.ToLower(strings.TrimSpace(identifier))))
+	h.Write([]byte{0})
+	h.Write([]byte(clientAddressKey(ip)))
+	return string(h.Sum(nil)[:loginKeyBytes])
+}
+
+// len is the number of keys the limiter tracks.
+func (l *loginLimiter) len() int {
+	return l.clients.len() + l.windows[0].len() + l.windows[1].len()
 }
 
 // deleteAccount is limited per client IP as in the reference PDS: 50 calls

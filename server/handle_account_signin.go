@@ -306,7 +306,13 @@ func (s *Server) handleAccountSigninPost(e echo.Context) error {
 		return e.Redirect(303, signinPath(req.QueryParams))
 	}
 
-	if !s.loginLimits.allow(e, req.Username) {
+	// No account has a longer identifier, so don't count one against the
+	// limits (or look it up).
+	if len(req.Username) > maxLoginIdentifierBytes {
+		return back("Handle or password is incorrect.")
+	}
+
+	if !s.loginLimits.allow(e, req.Username, s.limitNow()) {
 		return back("Too many sign-in attempts. Please wait a few minutes and try again.")
 	}
 

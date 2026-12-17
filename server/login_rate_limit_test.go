@@ -171,3 +171,204 @@ func TestDeleteAccountLimitGroupsIPv6(t *testing.T) {
 		t.Fatal("an IPv4 client was limited")
 	}
 }
+
+// loginFrom sends l attempts from a client address.
+func loginFrom(l *loginLimiter) func(ip, identifier string, now time.Time) bool {
+	r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.createSession", nil)
+	c := echo.New().NewContext(r, nil)
+	return func(ip, identifier string, now time.Time) bool {
+		r.RemoteAddr = net.JoinHostPort(ip, "1234")
+		return l.allow(c, identifier, now)
+	}
+}
+
+// A per-identifier key is the same size however long the identifier, so long
+// identifiers can't make the pools grow faster. Keys still tell identifiers
+// and clients apart, ignoring case, surrounding space and the rest of a /64.
+func TestLoginKeysAreFixedSize(t *testing.T) {
+	var l loginLimiter
+	attempt := loginFrom(&l)
+	now := time.Unix(1_000_000, 0)
+	for _, n := range []int{1, 253, maxLoginIdentifierBytes} {
+		if !attempt("192.0.2.1", strings.Repeat("a", n), now) {
+			t.Fatalf("%d-byte identifier refused", n)
+		}
+	}
+	for i := range l.windows {
+		if n := l.windows[i].len(); n != 3 {
+			t.Fatalf("window %d tracks %d keys, want 3", i, n)
+		}
+		for k := range l.windows[i].keys.entries {
+			if len(k) != loginKeyBytes {
+				t.Errorf("window %d has a %d-byte key, want %d", i, len(k), loginKeyBytes)
+			}
+		}
+	}
+	same := [][2][2]string{
+		{{"alice.test", "192.0.2.1"}, {" Alice.TEST\t", "192.0.2.1"}},
+		{{"alice.test", "2001:db8:1:2::1"}, {"alice.test", "2001:db8:1:2:ffff::9"}},
+	}
+	for _, c := range same {
+		if loginKey(c[0][0], c[0][1]) != loginKey(c[1][0], c[1][1]) {
+			t.Errorf("%q from %s and %q from %s have different keys", c[0][0], c[0][1], c[1][0], c[1][1])
+		}
+	}
+	differ := [][2][2]string{
+		{{"alice.test", "192.0.2.1"}, {"bob.test", "192.0.2.1"}},
+		{{"alice.test", "192.0.2.1"}, {"alice.test", "192.0.2.2"}},
+		{{"alice.test", "2001:db8:1:2::1"}, {"alice.test", "2001:db8:1:3::1"}},
+	}
+	for _, c := range differ {
+		if loginKey(c[0][0], c[0][1]) == loginKey(c[1][0], c[1][1]) {
+			t.Errorf("%q from %s and %q from %s share a key", c[0][0], c[0][1], c[1][0], c[1][1])
+		}
+	}
+}
+
+// An identifier longer than any account's is refused before the limiter, at
+// each endpoint that checks a password: it adds no keys and doesn't count
+// against the client. One at the bound is counted as usual.
+func TestOverlongLoginIdentifierSkipsLimiter(t *testing.T) {
+	s := newServerFromArgs(t, "dev")
+	send := func(ip, path, contentType, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "https://"+testHostname+path, strings.NewReader(body))
+		r.Header.Set("Origin", "https://"+testHostname)
+		r.Header.Set("Content-Type", contentType)
+		r.RemoteAddr = net.JoinHostPort(ip, "4000")
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		return w
+	}
+	jsonBody := func(v map[string]string) string {
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+	for _, tc := range []struct {
+		name string
+		ip   string
+		send func(ip, identifier string) *httptest.ResponseRecorder
+		code int
+	}{
+		{"createSession", "203.0.113.1", func(ip, id string) *httptest.ResponseRecorder {
+			return send(ip, "/xrpc/com.atproto.server.createSession", echo.MIMEApplicationJSON,
+				jsonBody(map[string]string{"identifier": id, "password": "wrong-password"}))
+		}, http.StatusBadRequest},
+		{"account sign-in", "203.0.113.2", func(ip, id string) *httptest.ResponseRecorder {
+			return send(ip, "/account/signin", echo.MIMEApplicationForm,
+				url.Values{"username": {id}, "password": {"wrong-password"}}.Encode())
+		}, http.StatusSeeOther},
+		{"deleteAccount", "203.0.113.3", func(ip, id string) *httptest.ResponseRecorder {
+			return send(ip, "/xrpc/com.atproto.server.deleteAccount", echo.MIMEApplicationJSON,
+				jsonBody(map[string]string{"did": id, "password": "wrong-password", "token": "wrong-token"}))
+		}, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := s.loginLimits.len()
+			if w := tc.send(tc.ip, strings.Repeat("a", maxLoginIdentifierBytes+1)); w.Code != tc.code {
+				t.Fatalf("over-long identifier: %d %s, want %d", w.Code, w.Body.String(), tc.code)
+			}
+			if n := s.loginLimits.len() - before; n != 0 {
+				t.Fatalf("an over-long identifier added %d limiter keys, want none", n)
+			}
+			if w := tc.send(tc.ip, strings.Repeat("a", maxLoginIdentifierBytes)); w.Code != tc.code {
+				t.Fatalf("identifier at the bound: %d %s, want %d", w.Code, w.Body.String(), tc.code)
+			}
+			if s.loginLimits.len() == before {
+				t.Fatal("an identifier at the bound was not counted")
+			}
+		})
+	}
+}
+
+// One client gets loginClientLimits' attempts across all identifiers; an
+// attempt over them isn't counted per identifier, and other clients are
+// unaffected. A /48 gets siteLimitFactor times the five-minute limit.
+func TestLoginLimiterClientCeiling(t *testing.T) {
+	if len(loginClientLimits.limits) != 2 {
+		t.Fatalf("loginClientLimits has %d limits, want a five-minute and a daily one", len(loginClientLimits.limits))
+	}
+	five, day := loginClientLimits.limits[0], loginClientLimits.limits[1]
+	now := time.Unix(1_000_000, 0)
+
+	t.Run("host", func(t *testing.T) {
+		var l loginLimiter
+		attempt := loginFrom(&l)
+		n := 0
+		for ; n < five.limit; n++ {
+			if !attempt("192.0.2.1", fmt.Sprintf("user%d.test", n), now) {
+				t.Fatalf("attempt %d refused early", n+1)
+			}
+		}
+		keys := [2]int{l.windows[0].len(), l.windows[1].len()}
+		if attempt("192.0.2.1", "another.test", now) {
+			t.Fatal("an attempt over the client's five-minute limit was allowed")
+		}
+		if got := [2]int{l.windows[0].len(), l.windows[1].len()}; got != keys {
+			t.Fatalf("a refused attempt was counted per identifier: %v keys, want %v", got, keys)
+		}
+		if !attempt("192.0.2.2", "another.test", now) {
+			t.Fatal("another client was limited")
+		}
+		// Fill the day five minutes at a time.
+		for w := 1; n < day.limit; w++ {
+			at := now.Add(time.Duration(w) * five.window)
+			for i := 0; i < five.limit && n < day.limit; i++ {
+				if !attempt("192.0.2.1", fmt.Sprintf("user%d.test", n), at) {
+					t.Fatalf("attempt %d refused before the daily limit", n+1)
+				}
+				n++
+			}
+		}
+		at := now.Add(time.Duration(day.limit/five.limit) * five.window)
+		if attempt("192.0.2.1", "late.test", at) {
+			t.Fatal("an attempt over the client's daily limit was allowed")
+		}
+		if !attempt("192.0.2.1", "late.test", now.Add(day.window)) {
+			t.Fatal("the next day's attempt was refused")
+		}
+	})
+
+	t.Run("/48", func(t *testing.T) {
+		var l loginLimiter
+		attempt := loginFrom(&l)
+		for h := range siteLimitFactor {
+			for i := range five.limit {
+				if !attempt(fmt.Sprintf("2001:db8:1:%x::1", h), fmt.Sprintf("user%d.test", i), now) {
+					t.Fatalf("/64 %d attempt %d refused before the /48 was full", h, i+1)
+				}
+			}
+		}
+		if attempt("2001:db8:1:ff::1", "another.test", now) {
+			t.Fatal("the /48 got more than siteLimitFactor /64s' worth")
+		}
+		if !attempt("2001:db8:2::1", "another.test", now) {
+			t.Fatal("another /48 was limited")
+		}
+		if !attempt("2001:db8:1:ff::1", "another.test", now.Add(five.window)) {
+			t.Fatal("the /48 was limited past its five-minute window")
+		}
+	})
+}
+
+// Every pool has a key cap, so no stream of attempts grows the limiter past
+// defaultPoolKeys keys a pool.
+func TestLoginLimiterKeyCap(t *testing.T) {
+	var l loginLimiter
+	attempt := loginFrom(&l)
+	now := time.Unix(1_000_000, 0)
+	for i := range defaultPoolKeys + 10_000 {
+		ip := fmt.Sprintf("10.%d.%d.%d", i>>16&255, i>>8&255, i&255)
+		if !attempt(ip, fmt.Sprintf("user%d.test", i), now) {
+			t.Fatalf("attempt %d refused", i+1)
+		}
+	}
+	for name, n := range map[string]int{
+		"client":      l.clients.len(),
+		"five-minute": l.windows[0].len(),
+		"day":         l.windows[1].len(),
+	} {
+		if n != defaultPoolKeys {
+			t.Errorf("%s pool tracks %d keys, want its cap of %d", name, n, defaultPoolKeys)
+		}
+	}
+}

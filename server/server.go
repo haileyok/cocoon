@@ -79,7 +79,8 @@ type Server struct {
 
 	// agentLimits counts agents each principal created in the last hour.
 	agentLimits agentLimiter
-	// loginLimits counts password sign-in attempts per identifier and IP.
+	// loginLimits counts password attempts per client, and per identifier
+	// and client.
 	loginLimits loginLimiter
 	// serviceAuthRefresh bounds forced DID refetches after a failed
 	// service-auth signature.
