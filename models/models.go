@@ -44,7 +44,12 @@ type Repo struct {
 	Root   []byte
 	// SinceFloor is the earliest rev that getRepo can tell newer blocks from.
 	// See migrateSinceFloor.
-	SinceFloor  string
+	SinceFloor string
+	// CheckedRev is the rev at which the whole tree was last known to be one that
+	// atmos accepts, with repeated_records right about it. While it is Rev, a
+	// write reads only the part of the tree that it changes. Whatever moves Root
+	// in another way, or an older version, leaves it behind.
+	CheckedRev  string `gorm:"not null;default:''"`
 	Preferences []byte
 	Deactivated bool
 	// DeactivatedAt is when that was last set. It says nothing about an
@@ -365,6 +370,18 @@ type Block struct {
 	Cid   []byte `gorm:"primaryKey"`
 	Rev   string `gorm:"index:idx_blocks_by_rev,sort:desc"`
 	Value []byte
+}
+
+// RepeatedRecord is a block that an account's repo links more than once: a record
+// that several keys hold, or one whose bytes are also a tree node's. Links is the
+// number of keys, plus one if it is a node or the commit too. A block without a
+// row has one link at most. Deleting a link deletes the block only if no other is
+// left. The rows mean something only while the repo's CheckedRev is its Rev. See
+// server/repo_change.go.
+type RepeatedRecord struct {
+	Did   string `gorm:"primaryKey"`
+	Cid   []byte `gorm:"primaryKey"`
+	Links int64  `gorm:"not null"`
 }
 
 type Blob struct {

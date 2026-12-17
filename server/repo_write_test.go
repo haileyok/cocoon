@@ -1,0 +1,454 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	mrand "math/rand/v2"
+	"reflect"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/internal/repomodel"
+	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/recording_blockstore"
+	"github.com/haileyok/cocoon/sqlite_blockstore"
+	"github.com/jcalabro/atmos/cbor"
+	atcrypto "github.com/jcalabro/atmos/crypto"
+	"github.com/jcalabro/atmos/mst"
+	"gorm.io/gorm"
+)
+
+// countTreeReads counts how often a whole tree is read for a write.
+func countTreeReads(t *testing.T, s *Server) *atomic.Int64 {
+	t.Helper()
+	n := new(atomic.Int64)
+	if err := s.db.Client().Callback().Row().After("gorm:row").Register("test:tree-reads", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT cid, value FROM blocks WHERE did = ? AND cid IN") {
+			n.Add(1)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func getRepo(t *testing.T, s *Server, did string) models.Repo {
+	t.Helper()
+	var r models.Repo
+	if err := s.db.Client().First(&r, "did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func repeatedRows(t *testing.T, s *Server, did string) map[cbor.CID]int32 {
+	t.Helper()
+	var rows []models.RepeatedRecord
+	if err := s.db.Client().Find(&rows, "did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+	out := map[cbor.CID]int32{}
+	for _, r := range rows {
+		c, err := cbor.ParseCIDBytes(r.Cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[c] = int32(r.Links)
+	}
+	return out
+}
+
+func uncheck(t *testing.T, s *Server, did string) {
+	t.Helper()
+	if err := s.db.Client().Exec("UPDATE repos SET checked_rev = '' WHERE did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// storedLinks reads the repo at its head and returns its tree nodes, the number
+// of keys of each record and the number of links to each block.
+func storedLinks(t *testing.T, s *Server, did string) (nodes map[cbor.CID]bool, keys, links repocore.LeafRefs) {
+	t.Helper()
+	bs := sqlite_blockstore.NewReadOnly(t.Context(), did, s.db)
+	root, err := cbor.ParseCIDBytes(getRepo(t, s, did).Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := repocore.ReadCommit(bs, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, keys, links = map[cbor.CID]bool{}, repocore.LeafRefs{}, repocore.LeafRefs{root: 1}
+	if err := repocore.WalkNodes(bs, commit.Data, func(c cbor.CID) {
+		nodes[c] = true
+		links[c]++
+	}, func(_ string, c cbor.CID) {
+		keys[c]++
+		links[c]++
+	}); err != nil {
+		t.Fatalf("the tree can't be read: %v", err)
+	}
+	return nodes, keys, links
+}
+
+// checkLinks checks that the account has the blocks that its repo links and no
+// others, and that repeated_records has those with several links.
+func checkLinks(t *testing.T, s *Server, did string) {
+	t.Helper()
+	_, _, links := storedLinks(t, s, did)
+	var blocks []models.Block
+	if err := s.db.Client().Find(&blocks, "did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+	stored := map[cbor.CID]bool{}
+	for _, b := range blocks {
+		c, err := cbor.ParseCIDBytes(b.Cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored[c] = true
+		if links[c] == 0 {
+			t.Errorf("block %s has no link and wasn't deleted", c)
+		}
+	}
+	for c := range links {
+		if !stored[c] {
+			t.Errorf("block %s has %d links and is missing", c, links[c])
+		}
+	}
+	if repo := getRepo(t, s, did); repo.CheckedRev != repo.Rev {
+		t.Errorf("rev %s was checked at %q", repo.Rev, repo.CheckedRev)
+	}
+	if got, want := repeatedRows(t, s, did), repeatedLinks(links); !maps.Equal(got, want) {
+		t.Errorf("repeated_records has %v, want %v", got, want)
+	}
+}
+
+// A client can't have the whole repo read again and again: a write that commits
+// nothing stores that it was read, however the write ended, and nothing else.
+func TestWholeRepoIsReadOnce(t *testing.T) {
+	big := strings.Repeat("x", 900_000)
+	postOp := func(typ OpType, key string, rec *MarshalableMap) Op {
+		return Op{Type: typ, Collection: "app.bsky.feed.post", Rkey: &key, Record: rec}
+	}
+	for name, tc := range map[string]struct {
+		writes    []Op
+		authorize func(string, string) error
+		fail      bool // storing the commit fails
+		gone      bool // the client is, once the repo was read
+		ok        bool
+	}{
+		"exists":       {writes: []Op{postOp(OpTypeCreate, "one", rmPostRecord("x"))}},
+		"missing":      {writes: []Op{postOp(OpTypeUpdate, "none", rmPostRecord("x"))}},
+		"stale swap":   {writes: []Op{{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: rmPostRecord("x"), SwapRecord: &repoSwap{absent: true}}}},
+		"not allowed":  {writes: []Op{postOp(OpTypeUpdate, "one", rmPostRecord("x"))}, authorize: func(string, string) error { return errors.New("no") }},
+		"too big":      {writes: []Op{postOp(OpTypeCreate, "a", rmPostRecord(big+"a")), postOp(OpTypeCreate, "b", rmPostRecord(big+"b")), postOp(OpTypeCreate, "c", rmPostRecord(big+"c"))}},
+		"not stored":   {writes: []Op{postOp(OpTypeCreate, "new", rmPostRecord("x"))}, fail: true},
+		"client gone":  {writes: []Op{postOp(OpTypeCreate, "new", rmPostRecord("x"))}, gone: true},
+		"same content": {writes: []Op{postOp(OpTypeUpdate, "one", rmPostRecord("same"))}, ok: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, did := newApplyWritesServer(t)
+			for _, key := range []string{"one", "two", "three"} {
+				mustApply(t, s, did, postOp(OpTypeCreate, key, rmPostRecord("same")))
+			}
+			if err := s.db.Client().Exec("DELETE FROM repeated_records").Error; err != nil {
+				t.Fatal(err)
+			}
+			uncheck(t, s, did)
+			if tc.fail {
+				if err := s.db.Client().Exec("CREATE TRIGGER fail BEFORE INSERT ON records BEGIN SELECT RAISE(ABORT, 'no'); END").Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := importState(t, s, did)
+			reads := countTreeReads(t, s)
+			for range 3 {
+				ctx, cancel := context.WithCancel(t.Context())
+				authorize := tc.authorize
+				if tc.gone {
+					authorize = func(string, string) error { cancel(); return nil }
+				}
+				writes := slices.Clone(tc.writes)
+				if _, err := s.repoman.applyWritesSkipNoop(ctx, mustRepoActor(t, s, did).Repo, writes, nil, authorize); (err == nil) != tc.ok {
+					t.Fatalf("the write ended with %v", err)
+				}
+				cancel()
+			}
+			if n := reads.Load(); n == 0 || n > 3 {
+				t.Errorf("%d statements read whole levels of the tree, want those of one reading", n)
+			} else if levels := treeLevels(t, s, did); n != levels {
+				t.Errorf("%d statements read whole levels of the tree, want %d", n, levels)
+			}
+			if !reflect.DeepEqual(before, importState(t, s, did)) {
+				t.Error("a write that committed nothing changed more than checked_rev")
+			}
+			checkLinks(t, s, did)
+		})
+	}
+}
+
+// treeLevels returns how many levels of nodes the stored tree has.
+func treeLevels(t *testing.T, s *Server, did string) int64 {
+	t.Helper()
+	bs := sqlite_blockstore.NewReadOnly(t.Context(), did, s.db)
+	root, err := cbor.ParseCIDBytes(getRepo(t, s, did).Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit, err := repocore.ReadCommit(bs, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	levels := int64(0)
+	for level := []cbor.CID{commit.Data}; len(level) > 0; levels++ {
+		var below []cbor.CID
+		for _, c := range level {
+			n, err := repocore.ReadNode(bs, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			below = append(below, n.Children()...)
+		}
+		level = below
+	}
+	return levels
+}
+
+// What was found out about one commit isn't stored once there is another.
+func TestCheckOfOlderCommitIsDropped(t *testing.T) {
+	s, did := newApplyWritesServer(t)
+	for _, key := range []string{"one", "two"} {
+		mustApply(t, s, did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: &key, Record: rmPostRecord("same")})
+	}
+	repo := getRepo(t, s, did)
+	root, err := cbor.ParseCIDBytes(repo.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := s.repoman.openForWrite(t.Context(), repo, root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, s, did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("three"), Record: rmPostRecord("same")})
+	for _, checked := range []bool{true, false} {
+		if !checked {
+			uncheck(t, s, did)
+		}
+		repo, rows := getRepo(t, s, did), repeatedRows(t, s, did)
+		if err := s.repoman.saveCheck(t.Context(), did, old); err != nil {
+			t.Fatal(err)
+		}
+		if got := getRepo(t, s, did); !reflect.DeepEqual(got, repo) || !maps.Equal(repeatedRows(t, s, did), rows) {
+			t.Errorf("checked %t: an older commit's check changed %+v and %v to %+v and %v", checked, repo, rows, got, repeatedRows(t, s, did))
+		}
+	}
+}
+
+// Failing to store that a repo was checked doesn't change the answer.
+func TestFailedCheckKeepsAnswer(t *testing.T) {
+	s, did := newApplyWritesServer(t)
+	key := "one"
+	create := Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: &key, Record: rmPostRecord("x")}
+	mustApply(t, s, did, create)
+	write := func() ([]ApplyWriteResult, error) {
+		uncheck(t, s, did)
+		return s.repoman.applyWrites(t.Context(), mustRepoActor(t, s, did).Repo, []Op{create}, nil, nil)
+	}
+	_, want := write()
+	if want == nil || getRepo(t, s, did).CheckedRev == "" {
+		t.Fatalf("the write was not refused or stored no check: %v", want)
+	}
+	if err := s.db.Client().Exec("CREATE TRIGGER fail BEFORE UPDATE OF checked_rev ON repos WHEN NEW.checked_rev <> '' BEGIN SELECT RAISE(ABORT, 'no'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := write(); err == nil || err.Error() != want.Error() || reflect.TypeOf(err) != reflect.TypeOf(want) {
+		t.Errorf("got %v, want %v", err, want)
+	}
+	if got := getRepo(t, s, did).CheckedRev; got != "" {
+		t.Errorf("the failed check was stored: %q", got)
+	}
+}
+
+// An imported record can have the bytes of one of the repo's tree nodes, of now or
+// of later. Its block is still needed when one of the two goes.
+func TestRecordsThatAreTreeNodes(t *testing.T) {
+	seen := map[string]int{}
+	for seed := range uint64(12) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) { testRecordsThatAreTreeNodes(t, seed, seen) })
+	}
+	for _, want := range []string{"both", "node goes first", "record goes first", "record becomes a node", "both go"} {
+		if seen[want] == 0 {
+			t.Errorf("no write reached %q: %v", want, seen)
+		}
+	}
+	t.Log(seen)
+}
+
+func testRecordsThatAreTreeNodes(t *testing.T, seed uint64, seen map[string]int) {
+	r := mrand.New(mrand.NewPCG(seed, 1))
+	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
+	s.repoman = NewRepoMan(s)
+
+	const posts, nodes = "app.bsky.feed.post", "com.example.node"
+	// A key above all posts and high up in the tree, so that nodes of posts alone
+	// don't depend on what comes after it.
+	fence := ""
+	for i := 0; fence == ""; i++ {
+		if key := fmt.Sprintf("z%d", i); repomodel.KeyHeight(posts+"/"+key) >= 5 {
+			fence = key
+		}
+	}
+	keys := []string{fence}
+	for i := range 40 {
+		keys = append(keys, fmt.Sprintf("k%02d", i))
+	}
+	var steps [][]Op
+	there := map[string]bool{}
+	for _, key := range keys[:21] {
+		there[key] = true
+	}
+	for range 40 {
+		var step []Op
+		for range 1 + r.IntN(3) {
+			key := keys[1+r.IntN(len(keys)-1)]
+			op := Op{Type: OpTypeCreate, Collection: posts, Rkey: &key, Record: rmPostRecord(fmt.Sprint(r.IntN(3)))}
+			if there[key] {
+				op.Type = OpTypeUpdate
+				if r.IntN(3) > 0 {
+					op.Type, op.Record = OpTypeDelete, nil
+				}
+			}
+			there[key] = op.Type != OpTypeDelete
+			step = append(step, op)
+		}
+		steps = append(steps, step)
+	}
+
+	setUp := func(handle string, extra [][]byte) string {
+		acct := s.createTestAccount(t, handle)
+		s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+		base := mst.NewMemBlockStore()
+		bs := recording_blockstore.New(base)
+		tree := mst.NewTree(bs)
+		put := func(path string, data []byte) {
+			c := cbor.ComputeCID(cbor.CodecDagCBOR, data)
+			if err := errors.Join(bs.PutBlock(c, data), tree.Insert(path, c)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i, key := range keys[:21] {
+			var data bytes.Buffer
+			if err := rmPostRecord(fmt.Sprint(i % 3)).MarshalCBOR(&data); err != nil {
+				t.Fatal(err)
+			}
+			put(posts+"/"+key, data.Bytes())
+		}
+		for i, data := range extra {
+			put(fmt.Sprintf("%s/n%03d", nodes, i), data)
+		}
+		key, err := atcrypto.ParsePrivateK256(acct.SigningKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit, data, err := repocore.CommitTree(bs, tree, acct.Did, "3kaaaaaaaaa22", key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		car, err := repocore.CommitCAR(bs, commit, data, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code, body := callImportRepo(t, s, acct, bytes.NewReader(car)); code != 200 {
+			t.Fatalf("import: %d %s", code, body)
+		}
+		return acct.Did
+	}
+
+	// Learn the nodes of all steps from an account without such records.
+	var extra [][]byte
+	known := map[cbor.CID]bool{}
+	learn := func(did string) {
+		bs := sqlite_blockstore.NewReadOnly(t.Context(), did, s.db)
+		found, _, _ := storedLinks(t, s, did)
+		for c := range found {
+			if !known[c] {
+				known[c] = true
+				data, err := bs.GetBlock(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				extra = append(extra, data)
+			}
+		}
+	}
+	first := setUp("learn.pds.test", nil)
+	learn(first)
+	for _, step := range steps {
+		mustApply(t, s, first, slices.Clone(step)...)
+		learn(first)
+	}
+
+	did := setUp("nodes.pds.test", extra)
+	reads := countTreeReads(t, s)
+	for i, step := range steps {
+		step = slices.Clone(step)
+		oldNodes, oldKeys, _ := storedLinks(t, s, did)
+		for range r.IntN(8) {
+			key := fmt.Sprintf("n%03d", r.IntN(len(extra)))
+			if slices.ContainsFunc(step, func(op Op) bool { return *op.Rkey == key }) || !recordExists(t, s, did, nodes, key) {
+				continue
+			}
+			op := Op{Type: OpTypeDelete, Collection: nodes, Rkey: &key}
+			if r.IntN(4) == 0 {
+				op.Type, op.Record = OpTypeUpdate, &MarshalableMap{"$type": nodes}
+			}
+			step = append(step, op)
+		}
+		whole := r.IntN(10) == 0
+		if whole {
+			uncheck(t, s, did)
+		}
+		was := reads.Load()
+		mustApply(t, s, did, step...)
+		if n := reads.Load() - was; i > 0 && n > 0 != whole {
+			t.Errorf("step %d: %d statements read whole levels of the tree", i, n)
+		}
+		checkLinks(t, s, did)
+		if t.Failed() {
+			t.Fatalf("after step %d of %d, whole %t", i, len(steps), whole)
+		}
+		nowNodes, nowKeys, _ := storedLinks(t, s, did)
+		for c := range known {
+			wasBoth, node, keys := oldNodes[c] && oldKeys[c] > 0, nowNodes[c], nowKeys[c] > 0
+			switch {
+			case node && keys && !oldNodes[c]:
+				seen["record becomes a node"]++
+			case node && keys:
+				seen["both"]++
+			case wasBoth && keys:
+				seen["node goes first"]++
+			case wasBoth && node:
+				seen["record goes first"]++
+			case wasBoth:
+				seen["both go"]++
+			}
+		}
+	}
+}
+
+func recordExists(t *testing.T, s *Server, did, coll, key string) bool {
+	t.Helper()
+	var n int64
+	if err := s.db.Client().Model(&models.Record{}).Where("did = ? AND nsid = ? AND rkey = ?", did, coll, key).Count(&n).Error; err != nil {
+		t.Fatal(err)
+	}
+	return n > 0
+}

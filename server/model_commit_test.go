@@ -107,11 +107,6 @@ func (k *commitCheck) check(a *mAccount, ws []resolvedWrite, counts map[string]i
 	if k == nil || a.rev == k.a.rev {
 		return
 	}
-	if len(k.a.recs)+len(a.recs) == 0 {
-		// A tree that was emptied by this process writes its root again, one that
-		// was read from the database doesn't.
-		return
-	}
 	w := k.w
 	// A create can first delete the account's other records of the same subject,
 	// also one at its own key. The #commit's ops are in the order of the first
@@ -156,7 +151,7 @@ func (k *commitCheck) check(a *mAccount, ws []resolvedWrite, counts map[string]i
 	}
 	for c, b := range want {
 		if g, ok := got[c]; !ok {
-			w.failf("%s: block %s was deleted or not stored", a.did, c)
+			w.failf("%s: block %s was deleted or not stored: %.60x, rev %s at %s, before: %v", a.did, c, b.data, b.rev, a.rev, k.before[c].rev)
 		} else if g != b {
 			w.failf("%s: block %s has rev %s and %d bytes, want %s and %d", a.did, c, g.rev, len(g.data), b.rev, len(b.data))
 		}
@@ -196,4 +191,28 @@ func (k *commitCheck) check(a *mAccount, ws []resolvedWrite, counts map[string]i
 func deleteOf(path string) resolvedWrite {
 	coll, rkey, _ := strings.Cut(path, "/")
 	return resolvedWrite{mWrite: mWrite{Action: "delete"}, coll: coll, rkey: rkey}
+}
+
+// olderKind is what an "older-write" does.
+func (op mOp) olderKind() string { return []string{"create", "put", "delete", "batch"}[op.A%4] }
+
+// olderWrite is a write by a version of cocoon from before repos.checked_rev and
+// repeated_records. It does the same to all other tables.
+func (w *world) olderWrite(a *mAccount, op mOp, counts map[string]int) {
+	var repo models.Repo
+	w.must(w.mdb.gdb.First(&repo, "did = ?", a.did).Error, "load the account")
+	var rows []models.RepeatedRecord
+	w.must(w.mdb.gdb.Find(&rows, "did = ?", a.did).Error, "load repeated_records")
+	wasAt := a.rev
+	op.Kind = op.olderKind()
+	w.write(context.Background(), a, op, counts)
+	if a.rev == wasAt {
+		return
+	}
+	w.must(w.mdb.gdb.Exec("UPDATE repos SET checked_rev = ? WHERE did = ?", repo.CheckedRev, a.did).Error, "put checked_rev back")
+	w.must(w.mdb.gdb.Exec("DELETE FROM repeated_records WHERE did = ?", a.did).Error, "put repeated_records back")
+	if len(rows) > 0 {
+		w.must(w.mdb.gdb.Create(&rows).Error, "put repeated_records back")
+	}
+	counts["older-write"]++
 }

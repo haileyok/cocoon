@@ -31,7 +31,6 @@ import (
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
-	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
@@ -523,7 +522,7 @@ func (w *world) checkAll() {
 func (w *world) checkAccount(a *mAccount) {
 	w.checkRepo(a)
 	w.checkBlobs(a)
-	w.checkCache(a)
+	w.checkRepeats(a)
 
 	r := w.live.Repos[a.did]
 	if r == nil {
@@ -728,53 +727,35 @@ func (w *world) checkBlobs(a *mAccount) {
 	}
 }
 
-// checkCache checks that a cached repo the server would use for the next
-// write is the stored one.
-func (w *world) checkCache(a *mAccount) {
-	rm := w.s.repoman
-	rm.cacheMu.Lock()
-	cr := rm.cache[a.did]
-	rm.cacheMu.Unlock()
-	if cr == nil {
-		return
+// checkRepeats checks that repeated_records has exactly the records that several
+// keys hold, if the repo's next write will go by it.
+func (w *world) checkRepeats(a *mAccount) {
+	var repo models.Repo
+	w.must(w.mdb.gdb.First(&repo, "did = ?", a.did).Error, "load the account")
+	if repo.CheckedRev != repo.Rev {
+		return // the next write reads the whole tree
 	}
-	cr.mu.Lock()
-	defer cr.mu.Unlock()
-	if cr.repo == nil || string(cr.root.Bytes()) != string(a.root) {
-		return // the next write reloads it
+	if a.broken {
+		w.failf("%s: a tree that needs repair counts as checked", a.did)
 	}
-	recs := map[string]repomodel.CID{}
-	w.must(cr.repo.tree.Walk(func(key string, val cbor.CID) error {
-		recs[key] = repomodel.CID(val.Bytes())
-		return nil
-	}), "walk cached tree")
-	if !maps.Equal(recs, a.cids()) {
-		w.failf("%s: the cached tree differs: %v", a.did, netOps(a.cids(), recs))
+	want := map[string]int64{}
+	for _, r := range a.recs {
+		want[r.cid.String()]++
 	}
-	root, _ := repomodel.BuildTree(recs)
-	if repomodel.CID(cr.repo.data.Bytes()) != root {
-		w.failf("%s: cached data is %s, want %s", a.did, repomodel.CID(cr.repo.data.Bytes()), root)
+	maps.DeleteFunc(want, func(_ string, n int64) bool { return n < 2 })
+	if got := w.repeats(a.did); !maps.Equal(got, want) && !a.leftovers {
+		w.failf("%s: repeated_records has %v, want %v", a.did, got, want)
 	}
-	if cr.repo.refs != nil {
-		want := map[repomodel.CID]int{}
-		for _, c := range recs {
-			want[c]++
-		}
-		got := map[repomodel.CID]int{}
-		for c, n := range cr.repo.refs {
-			if n != 0 {
-				got[repomodel.CID(c.Bytes())] = int(n)
-			}
-		}
-		if !maps.Equal(got, want) {
-			w.failf("%s: the cached leaf counts differ", a.did)
-		}
+}
+
+func (w *world) repeats(did string) map[string]int64 {
+	var rows []models.RepeatedRecord
+	w.must(w.mdb.gdb.Find(&rows, "did = ?", did).Error, "load repeated_records")
+	counts := map[string]int64{}
+	for _, r := range rows {
+		counts[repomodel.CID(r.Cid).String()] = r.Links
 	}
-	for c, data := range cr.repo.lastWrote {
-		if !repomodel.CID(c.Bytes()).Matches(data) {
-			w.failf("%s: a cached block does not match its CID %s", a.did, c.String())
-		}
-	}
+	return counts
 }
 
 // snapshot keeps a consumer that stops reading here.

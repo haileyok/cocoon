@@ -41,7 +41,7 @@ func TestModelSequences(t *testing.T) {
 		t.Logf("%d sequences: %v", len(seeds), counts)
 		// A run that never reaches the interesting states proves nothing.
 		for _, k := range []string{"commit", "noop", "refused", "repair", "import", "gc", "replay", "inactive-commit", "blob-freed", "account-deleted", "like-replaced",
-			"repeat-written", "repeat-kept", "dropped-in-batch", "dropped-in-batch-kept"} {
+			"repeat-written", "repeat-kept", "dropped-in-batch", "dropped-in-batch-kept", "older-write"} {
 			if counts[k] == 0 && len(seeds) >= 24 {
 				t.Errorf("no sequence reached %q: %v", k, counts)
 			}
@@ -212,11 +212,6 @@ func (w *world) apply(op mOp, counts map[string]int) {
 			w.checkAccount(a)
 		}
 		return
-	case "evict":
-		w.s.repoman.cacheMu.Lock()
-		clear(w.s.repoman.cache)
-		w.s.repoman.cacheMu.Unlock()
-		return
 	case "prune":
 		w.prune()
 		return
@@ -228,6 +223,8 @@ func (w *world) apply(op mOp, counts map[string]int) {
 	switch op.Kind {
 	case "create", "put", "delete", "batch":
 		w.write(context.Background(), a, op, counts)
+	case "older-write":
+		w.olderWrite(a, op, counts)
 	case "upload":
 		w.upload(a, op)
 	case "read":
