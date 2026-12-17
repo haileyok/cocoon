@@ -20,10 +20,11 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("invalid feed uri"))
 	}
 
-	appViewEndpoint, _, audience, err := s.getAtprotoProxyEndpointFromRequest(e)
+	target, err := s.proxyTargetFor(e.Request(), "app.bsky.feed.getFeed")
 	if err != nil {
-		return s.proxyTargetError(e, logger, err)
+		return s.writeProxyError(e, err)
 	}
+	audience := target.audience()
 	// Both operations are authorized against the selected AppView, before
 	// looking up the generator whose DID is used in the outgoing service token.
 	for _, method := range []string{"app.bsky.feed.getFeed", "app.bsky.feed.getFeedSkeleton"} {
@@ -36,8 +37,8 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 	if httpClient == nil {
 		httpClient = defaultProxyHTTPClient
 	}
-	ctx := s.proxyMetricsContext(e.Request().Context(), audience, appViewEndpoint)
-	feedGeneratorDid, err := feedgen.Lookup(ctx, httpClient, appViewEndpoint,
+	ctx := s.proxyMetricsContext(e.Request().Context(), audience, target.endpoint)
+	feedGeneratorDid, err := feedgen.Lookup(ctx, httpClient, target.endpoint,
 		feedUri.Authority().String(), feedUri.Collection().String(), feedUri.RecordKey().String())
 	var xrpcErr *xrpcclient.Error
 	if errors.As(err, &xrpcErr) && xrpcErr.StatusCode >= 400 && xrpcErr.StatusCode < 500 {
@@ -51,8 +52,8 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	e.Set("proxyTokenLxm", "app.bsky.feed.getFeedSkeleton")
-	e.Set("proxyTokenAud", feedGeneratorDid)
-
-	return s.handleProxy(e)
+	if feedGeneratorDid == "" {
+		feedGeneratorDid = target.did
+	}
+	return s.forward(e, target, feedGeneratorDid, "app.bsky.feed.getFeedSkeleton")
 }

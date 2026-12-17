@@ -1,19 +1,21 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
@@ -21,209 +23,225 @@ import (
 	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
 
-// badProxyTargetError is a proxy target the client got wrong: a missing or
-// malformed atproto-proxy header, or a service its DID document does not have.
-type badProxyTargetError struct{ msg string }
-
-func (e *badProxyTargetError) Error() string { return e.msg }
-
-func (s *Server) getAtprotoProxyEndpointFromRequest(e echo.Context) (string, string, string, error) {
-	svc := e.Request().Header.Get("atproto-proxy")
-	if svc == "" && s.config.FallbackProxy != "" {
-		svc = s.config.FallbackProxy
-	}
-
-	// did#serviceId, as the reference PDS's parseProxyHeader requires.
-	svcPts := strings.Split(svc, "#")
-	if len(svcPts) != 2 || svcPts[1] == "" || strings.Contains(svc, " ") {
-		return "", "", "", &badProxyTargetError{"invalid service header"}
-	}
-	if _, err := atmos.ParseDID(svcPts[0]); err != nil {
-		return "", "", "", &badProxyTargetError{"invalid service header: " + err.Error()}
-	}
-
-	svcDid := svcPts[0]
-	svcId := "#" + svcPts[1]
-
-	doc, err := s.passport.FetchDoc(e.Request().Context(), svcDid)
-	if err != nil {
-		return "", "", "", err
-	}
-
-	var endpoint string
-	for _, s := range doc.Service {
-		if s.Id == svcId {
-			endpoint = s.ServiceEndpoint
-		}
-	}
-	if endpoint == "" {
-		return "", "", "", &badProxyTargetError{"could not resolve proxy did service url"}
-	}
-
-	return endpoint, svcDid, svc, nil
+// proxyTarget is a service that requests can be proxied to.
+type proxyTarget struct {
+	did, serviceID string // serviceID has no '#'
+	endpoint       string
 }
 
-// proxyTargetError answers a failed getAtprotoProxyEndpointFromRequest. A
-// client's mistake gets a 400, as in the reference PDS, and only a debug log;
-// a failure to resolve the service DID is ours to look into.
-func (s *Server) proxyTargetError(e echo.Context, logger *slog.Logger, err error) error {
-	attrs := []any{
-		"path", e.Request().URL.Path,
-		"atproto_proxy", e.Request().Header.Get("atproto-proxy"),
-		"error", err,
+// audience is the did#serviceId form that scopes name. Service tokens keep the
+// bare DID, for compatibility with upstream services.
+func (t proxyTarget) audience() string { return t.did + "#" + t.serviceID }
+
+// parseProxyHeader splits a did#serviceId proxy target, as the reference's
+// parseProxyHeader does.
+func parseProxyHeader(header string) (did, serviceID string, err error) {
+	did, serviceID, ok := strings.Cut(header, "#")
+	switch {
+	case ok && did == "":
+		return "", "", badProxyTarget("no did specified in proxy header")
+	case serviceID == "":
+		return "", "", badProxyTarget("no service id specified in proxy header")
+	case strings.Contains(serviceID, "#"):
+		return "", "", badProxyTarget("invalid proxy header format")
+	case strings.Contains(header, " "):
+		return "", "", badProxyTarget("proxy header cannot contain spaces")
 	}
-	var bad *badProxyTargetError
-	if errors.As(err, &bad) {
-		logger.Debug("bad atproto proxy target", attrs...)
-		return e.JSON(http.StatusBadRequest, map[string]string{"error": "InvalidRequest", "message": bad.msg})
+	// The DID goes into a URL to look it up. One that is malformed can't be
+	// resolved, which is what the client is told. (The reference fails with
+	// a 500 here.)
+	if _, err := atmos.ParseDID(did); err != nil {
+		return "", "", badProxyTarget("could not resolve proxy did").because(err)
 	}
-	logger.Error("could not resolve atproto proxy service", attrs...)
-	return helpers.ServerError(e, nil)
+	return did, serviceID, nil
+}
+
+func badProxyTarget(message string) *proxyError {
+	return &proxyError{status: http.StatusBadRequest, name: "InvalidRequest", message: message}
+}
+
+// proxyTargetFor returns the service a request for method goes to: the one its
+// atproto-proxy header names, or else the default.
+func (s *Server) proxyTargetFor(r *http.Request, method string) (proxyTarget, error) {
+	header := r.Header.Get("atproto-proxy")
+	if header == "" {
+		header = s.config.FallbackProxy
+	}
+	if header == "" {
+		return proxyTarget{}, badProxyTarget("No service configured for " + method)
+	}
+	return s.resolveProxyTarget(r.Context(), header)
+}
+
+// resolveProxyTarget finds the endpoint of a did#serviceId in its DID document.
+func (s *Server) resolveProxyTarget(ctx context.Context, header string) (proxyTarget, error) {
+	did, serviceID, err := parseProxyHeader(header)
+	if err != nil {
+		return proxyTarget{}, err
+	}
+	doc, err := s.passport.FetchDoc(ctx, did)
+	if err != nil {
+		// A did:web host that answers with any failure has no document, but
+		// a PLC directory only says so with a 404.
+		var status *identity.FetchStatusError
+		if errors.As(err, &status) && (status.StatusCode == http.StatusNotFound || strings.HasPrefix(did, "did:web:")) {
+			return proxyTarget{}, badProxyTarget("could not resolve proxy did").because(err)
+		}
+		return proxyTarget{}, fmt.Errorf("resolve proxy did: %w", err)
+	}
+	endpoint, ok := didDocService(doc, serviceID)
+	if !ok {
+		return proxyTarget{}, badProxyTarget("could not resolve proxy did service url")
+	}
+	return proxyTarget{did: did, serviceID: serviceID, endpoint: endpoint}, nil
 }
 
 func (s *Server) handleProxy(e echo.Context) error {
-	logger := s.logger.With("name", "handleProxy")
-
-	repo, isAuthed := e.Get("repo").(*models.RepoActor)
-
 	method, ok := xrpcMethod(e)
 	if !ok {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "invalid xrpc method"})
+		return writeInvalidRequest(e, "invalid xrpc method")
 	}
 	// Account management is never proxied, whoever is asking.
 	if isProtectedMethod(method) {
-		return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token method"})
+		return writeXRPCError(e, http.StatusBadRequest, "InvalidToken", "Bad token method")
 	}
-	pts := []string{"", "xrpc", method}
-
-	endpoint, svcDid, audience, err := s.getAtprotoProxyEndpointFromRequest(e)
+	target, err := s.proxyTargetFor(e.Request(), method)
 	if err != nil {
-		return s.proxyTargetError(e, logger, err)
+		return s.writeProxyError(e, err)
 	}
-	// Authorize the selected DID#service, while retaining the bare DID in
-	// the outgoing service token for compatibility with upstream services.
-	if !s.hasRPCScope(e, audience, pts[2]) {
-		return helpers.InsufficientScopeError(e, "rpc:"+pts[2]+"?aud="+url.QueryEscape(audience))
+	if !s.hasRPCScope(e, target.audience(), method) {
+		return helpers.InsufficientScopeError(e, "rpc:"+method+"?aud="+url.QueryEscape(target.audience()))
 	}
+	return s.forward(e, target, target.did, method)
+}
 
-	requrl := e.Request().URL
-	requrl.Host = strings.TrimPrefix(endpoint, "https://")
-	requrl.Scheme = "https"
-
-	body := e.Request().Body
-	if e.Request().Method == "GET" {
-		body = nil
+// forward proxies the request to target and streams the answer back. aud and
+// lxm are what the service token says, which for getFeed is not the AppView and
+// the method it is sent to.
+func (s *Server) forward(e echo.Context, target proxyTarget, aud, lxm string) error {
+	encoding := e.Request().Header.Get("Accept-Encoding")
+	if encoding == "" {
+		encoding = "identity"
 	}
+	resp, err := s.openUpstream(e, target, aud, lxm, encoding)
+	if err != nil {
+		return s.writeProxyError(e, err)
+	}
+	defer resp.Body.Close()
+	return passThrough(e, resp)
+}
 
+// passThrough streams an upstream response to the client without looking at it.
+func passThrough(e echo.Context, resp *http.Response) error {
+	copyProxyHeaders(e.Response().Header(), resp.Header, false)
+	err := e.Stream(resp.StatusCode, e.Response().Header().Get("Content-Type"), resp.Body)
+	if err != nil {
+		// Part of the body may be out already. Make the connection fail, as a
+		// cleanly ended response would pass for a complete one. (A panic with
+		// http.ErrAbortHandler would also do it, but skip the request log.)
+		_ = http.NewResponseController(e.Response()).SetWriteDeadline(time.Unix(1, 0))
+	}
+	return err
+}
+
+// openUpstream sends the client's request on to target, with a service token if
+// the request was authenticated. Its error is a *proxyError when the service
+// can't be reached or answers with an error. Otherwise the caller has to close
+// the response's body.
+func (s *Server) openUpstream(e echo.Context, target proxyTarget, aud, lxm, acceptEncoding string) (*http.Response, error) {
+	in := e.Request()
+	dest, err := url.Parse(target.endpoint)
+	if err != nil || dest.Scheme != "https" || (dest.Path != "" && dest.Path != "/") {
+		return nil, unreachable(fmt.Errorf("unusable service endpoint %q", target.endpoint))
+	}
+	dest = &url.URL{Scheme: dest.Scheme, Host: dest.Host, Path: in.URL.Path, RawPath: in.URL.RawPath, RawQuery: in.URL.RawQuery}
+
+	var body io.Reader
+	if in.Method == http.MethodPost {
+		body = in.Body
+	}
 	// The inbound context is carried over so a client that disconnects cancels
 	// the upstream call, rather than leaving it to run until the connection is
 	// eventually torn down.
-	ctx := s.proxyMetricsContext(e.Request().Context(), audience, endpoint)
-	req, err := http.NewRequestWithContext(ctx, e.Request().Method, requrl.String(), body)
+	ctx := s.proxyMetricsContext(in.Context(), target.audience(), target.endpoint)
+	req, err := http.NewRequestWithContext(ctx, in.Method, dest.String(), body)
 	if err != nil {
-		return err
+		return nil, unreachable(err)
 	}
-
-	copyProxyHeaders(req.Header, e.Request().Header, true)
-	if req.Header.Get("Accept-Encoding") == "" {
-		req.Header.Set("Accept-Encoding", "identity")
-	}
+	copyProxyHeaders(req.Header, in.Header, true)
 	if body != nil {
-		req.ContentLength = e.Request().ContentLength
+		req.ContentLength = in.ContentLength
 	}
-
-	if isAuthed {
-		// this is a little dumb. i should probably figure out a better way to do this, and use
-		// a single way of creating/signing jwts throughout the pds. kinda limited here because
-		// im using the atproto crypto lib for this though. will come back to it
-
-		header := map[string]string{
-			"alg": "ES256K",
-			"crv": "secp256k1",
-			"typ": "JWT",
-		}
-		hj, err := json.Marshal(header)
+	req.Header.Set("Accept-Encoding", acceptEncoding)
+	if repo, ok := e.Get("repo").(*models.RepoActor); ok {
+		token, err := mintServiceToken(repo, aud, lxm)
 		if err != nil {
-			logger.Error("error marshaling header", "error", err)
-			return helpers.ServerError(e, nil)
+			return nil, err
 		}
-
-		encheader := strings.TrimRight(base64.RawURLEncoding.EncodeToString(hj), "=")
-
-		// When proxying app.bsky.feed.getFeed the token is actually issued for the
-		// underlying feed generator and the app view passes it on. This allows the
-		// getFeed implementation to pass in the desired lxm and aud for the token
-		// and then just delegate to the general proxying logic
-		lxm, proxyTokenLxmExists := e.Get("proxyTokenLxm").(string)
-		if !proxyTokenLxmExists || lxm == "" {
-			lxm = pts[2]
-		}
-		aud, proxyTokenAudExists := e.Get("proxyTokenAud").(string)
-		if !proxyTokenAudExists || aud == "" {
-			aud = svcDid
-		}
-
-		now := time.Now().UTC()
-		payload := map[string]any{
-			"iss": repo.Repo.Did,
-			"aud": aud,
-			"lxm": lxm,
-			"jti": uuid.NewString(),
-			"iat": now.Unix(),
-			"exp": now.Add(1 * time.Minute).Unix(),
-		}
-		pj, err := json.Marshal(payload)
-		if err != nil {
-			logger.Error("error marashaling payload", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-
-		encpayload := strings.TrimRight(base64.RawURLEncoding.EncodeToString(pj), "=")
-
-		input := fmt.Sprintf("%s.%s", encheader, encpayload)
-		hash := sha256.Sum256([]byte(input))
-
-		sk, err := secp256k1secec.NewPrivateKey(repo.SigningKey)
-		if err != nil {
-			logger.Error("can't load private key", "error", err)
-			return err
-		}
-
-		R, S, _, err := sk.SignRaw(rand.Reader, hash[:])
-		if err != nil {
-			logger.Error("error signing", "error", err)
-		}
-
-		rBytes := R.Bytes()
-		sBytes := S.Bytes()
-
-		rPadded := make([]byte, 32)
-		sPadded := make([]byte, 32)
-		copy(rPadded[32-len(rBytes):], rBytes)
-		copy(sPadded[32-len(sBytes):], sBytes)
-
-		rawsig := append(rPadded, sPadded...)
-		encsig := strings.TrimRight(base64.RawURLEncoding.EncodeToString(rawsig), "=")
-		token := fmt.Sprintf("%s.%s", input, encsig)
-
-		req.Header.Set("authorization", "Bearer "+token)
-	} else {
-		req.Header.Del("authorization")
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	return s.doUpstream(req)
+}
 
+// doUpstream sends a request to a service. Its error is as openUpstream's.
+func (s *Server) doUpstream(req *http.Request) (*http.Response, error) {
 	client := s.proxyHTTPClient
 	if client == nil {
 		client = defaultProxyHTTPClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err // without the URL, whose query is the user's business
+		}
+		return nil, unreachable(err)
 	}
-	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close()
+		return nil, readUpstreamError(resp)
+	}
+	return resp, nil
+}
 
-	copyProxyHeaders(e.Response().Header(), resp.Header, false)
+// mintServiceToken signs a token that lets the holder act as repo's account
+// for the method lxm at the service aud, for a minute.
+func mintServiceToken(repo *models.RepoActor, aud, lxm string) (string, error) {
+	// this is a little dumb. i should probably figure out a better way to do this, and use
+	// a single way of creating/signing jwts throughout the pds. kinda limited here because
+	// im using the atproto crypto lib for this though. will come back to it
+	header, err := json.Marshal(map[string]string{"alg": "ES256K", "crv": "secp256k1", "typ": "JWT"})
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().UTC()
+	payload, err := json.Marshal(map[string]any{
+		"iss": repo.Repo.Did,
+		"aud": aud,
+		"lxm": lxm,
+		"jti": uuid.NewString(),
+		"iat": now.Unix(),
+		"exp": now.Add(1 * time.Minute).Unix(),
+	})
+	if err != nil {
+		return "", err
+	}
+	input := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
+	hash := sha256.Sum256([]byte(input))
 
-	return e.Stream(resp.StatusCode, e.Response().Header().Get("content-type"), resp.Body)
+	sk, err := secp256k1secec.NewPrivateKey(repo.SigningKey)
+	if err != nil {
+		return "", fmt.Errorf("load signing key: %w", err)
+	}
+	r, s, _, err := sk.SignRaw(rand.Reader, hash[:])
+	if err != nil {
+		return "", fmt.Errorf("sign service token: %w", err)
+	}
+	var sig [64]byte
+	rb, sb := r.Bytes(), s.Bytes()
+	copy(sig[32-len(rb):], rb)
+	copy(sig[64-len(sb):], sb)
+	return input + "." + base64.RawURLEncoding.EncodeToString(sig[:]), nil
 }
 
 // Forward only representation and ATProto protocol headers across the proxy boundary.

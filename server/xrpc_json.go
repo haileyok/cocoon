@@ -13,9 +13,13 @@ import (
 )
 
 // writeXRPCError answers with an XRPC error body. Every error the AppView
-// proxy and the handlers around it make up goes through here.
+// proxy and the handlers around it make up goes through here. An empty name or
+// message is left out.
 func writeXRPCError(e echo.Context, status int, name, message string) error {
-	return e.JSON(status, map[string]string{"error": name, "message": message})
+	return e.JSON(status, struct {
+		Error   string `json:"error,omitempty"`
+		Message string `json:"message,omitempty"`
+	}{name, message})
 }
 
 func writeInvalidRequest(e echo.Context, message string) error {
