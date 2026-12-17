@@ -3,11 +3,16 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/identity"
 )
 
 const testPreferencesAudience = "did:web:appview.test%23view"
@@ -211,5 +216,53 @@ func TestAgeAt(t *testing.T) {
 		if got, ok := ageAt(birthDate, now); !ok || got != want {
 			t.Errorf("%s: %d %v, want %d", birthDate, got, ok, want)
 		}
+	}
+}
+
+// A client that names another AppView gets that AppView's preferences.
+func TestGetPreferencesFromAnotherAppView(t *testing.T) {
+	type request struct{ path, aud, lxm string }
+	seen := make(chan request, 1)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims := jwt.MapClaims{}
+		_, _, _ = new(jwt.Parser).ParseUnverified(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), claims)
+		aud, _ := claims["aud"].(string)
+		lxm, _ := claims["lxm"].(string)
+		seen <- request{r.URL.Path, aud, lxm}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"preferences":[{"$type":"theirs"}]}`)
+	}))
+	t.Cleanup(upstream.Close)
+	s, account := endpointTestServer(t)
+	s.proxyHTTPClient = proxyTestHTTPClient(t, upstream)
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDoc("did:web:other.test", &identity.DidDoc{
+		Id: "did:web:other.test", Service: []identity.DidDocService{{Id: "#bsky_appview", ServiceEndpoint: "https://203.0.113.10"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.passport = identity.NewPassport(upstream.Client(), cache)
+	auth := sessionHeader(t, s, account.Did)
+
+	auth["atproto-proxy"] = "did:web:other.test#bsky_appview"
+	w := serve(s, "GET", "/xrpc/app.bsky.actor.getPreferences", "", auth)
+	if w.Code != 200 || w.Body.String() != `{"preferences":[{"$type":"theirs"}]}` {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if got, want := <-seen, (request{"/xrpc/app.bsky.actor.getPreferences", "did:web:other.test", "app.bsky.actor.getPreferences"}); got != want {
+		t.Fatalf("upstream saw %+v, want %+v", got, want)
+	}
+	if w := serve(s, "POST", "/xrpc/app.bsky.actor.putPreferences", `{"preferences":[]}`, auth); w.Code != 403 {
+		t.Fatalf("put for another AppView: %d %s", w.Code, w.Body)
+	}
+
+	// An OAuth session needs a grant for that AppView.
+	r := httptest.NewRequest("GET", "/xrpc/app.bsky.actor.getPreferences", nil)
+	r.Header.Set("atproto-proxy", auth["atproto-proxy"])
+	setProxyTestOAuth(t, s, r, account.Did, "rpc:app.bsky.actor.getPreferences?aud="+testPreferencesAudience)
+	w = httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	if w.Code != 403 || len(seen) != 0 {
+		t.Fatalf("grant for our AppView only: %d %s", w.Code, w.Body)
 	}
 }

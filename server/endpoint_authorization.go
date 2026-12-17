@@ -79,6 +79,9 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 		// Local preferences belong to the configured AppView, not the proxy audience.
 		aud := s.config.FallbackProxy
 		selected := e.Request().Header.Get("atproto-proxy")
+		if nsid == "app.bsky.actor.getPreferences" && selected != "" {
+			aud = selected // the handler proxies to it unless it is the configured one
+		}
 		if (kind != credentialLegacyAccess && kind != credentialOAuth) ||
 			(selected != "" && selected != aud) || !s.hasRPCScope(e, aud, nsid) {
 			return helpers.InsufficientScopeError(e, "rpc:"+nsid+"?aud="+url.QueryEscape(aud))
