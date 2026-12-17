@@ -13,12 +13,12 @@ import (
 // request objects and prompt=create, which Cocoon has no support for.
 func TestOauthMetadata(t *testing.T) {
 	s, _ := endpointTestServer(t)
-	get := func(path string) map[string]any {
+	get := func(path, cacheControl string) map[string]any {
 		t.Helper()
 		w := httptest.NewRecorder()
 		s.echo.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
-		if got := w.Header().Get("Cache-Control"); w.Code != 200 || got != "max-age=300" {
-			t.Errorf("%s: %d, Cache-Control %q, want 200, max-age=300", path, w.Code, got)
+		if got := w.Header().Get("Cache-Control"); w.Code != 200 || got != cacheControl {
+			t.Errorf("%s: %d, Cache-Control %q, want 200, %q", path, w.Code, got, cacheControl)
 		}
 		var body map[string]any
 		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
@@ -26,9 +26,9 @@ func TestOauthMetadata(t *testing.T) {
 		}
 		return body
 	}
-	get("/.well-known/oauth-protected-resource")
-	get("/oauth/jwks")
-	metadata := get("/.well-known/oauth-authorization-server")
+	get("/.well-known/oauth-protected-resource", "")
+	get("/oauth/jwks", "max-age=300")
+	metadata := get("/.well-known/oauth-authorization-server", "max-age=300")
 
 	algs := []any{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES256K", "ES384", "ES512"}
 	for field, want := range map[string]any{

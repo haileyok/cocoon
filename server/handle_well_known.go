@@ -20,7 +20,7 @@ var (
 	}
 )
 
-// oauthDocumentCacheControl lets clients keep the OAuth metadata documents and
+// oauthDocumentCacheControl lets clients keep the authorization server metadata and
 // the signing keys as long as the reference does.
 const oauthDocumentCacheControl = "max-age=300"
 
@@ -103,7 +103,6 @@ func (s *Server) handleAtprotoDid(e echo.Context) error {
 }
 
 func (s *Server) handleOauthProtectedResource(e echo.Context) error {
-	e.Response().Header().Set("Cache-Control", oauthDocumentCacheControl)
 	return e.JSON(200, map[string]any{
 		"resource": "https://" + s.config.Hostname,
 		"authorization_servers": []string{
