@@ -11,8 +11,8 @@ package server
 // reference actorStore between credential construction and registration;
 // Cocoon exposes no equivalent request-local interposition hook. The durable
 // SpaceDeleted answer and the store's refusal to register a deleted space are
-// covered without that artificial interleaving. Cocoon has no app passwords,
-// lexicon catalog, or reference background-queue/clock implementation to mock.
+// covered without that artificial interleaving. Cocoon has no reference
+// lexicon catalog or background-queue/clock implementation to mock.
 
 import (
 	"context"

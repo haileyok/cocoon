@@ -11,9 +11,6 @@ package server
 // between them is the delegation token.
 //
 // Reference cases that do not apply to Cocoon, and why:
-//   - 'refuses to mint a delegation token on an app password (privileged:
-//     false/true)': Cocoon has no app passwords, so there is no second
-//     credential kind to refuse.
 //   - 'persists revocations for an hour including clock skew, and prunes
 //     expired entries' and 'keeps the revocation when background cleanup
 //     fails': both mock Date.now and the reference's background queue to move
@@ -184,9 +181,8 @@ func (authSpaceTypes) ResolveSpaceCollections(ctx context.Context, nsid string) 
 func TestSpaceAuthRepoBoundary(t *testing.T) {
 	r := newAuthNet(t)
 
-	// N/A in Cocoon: the reference's "refuses to mint a delegation token on an
-	// app password (privileged: false/true)" cases — Cocoon has no app
-	// passwords, so there is no credential kind to refuse.
+	// The reference's "refuses to mint a delegation token on an app password
+	// (privileged: false/true)" cases are in TestAppPasswordAccess.
 
 	t.Run("refuses a co-located non-member reading a member repo", func(t *testing.T) {
 		// Alice and dan share pds1. Dan is not a member; the membership gate
