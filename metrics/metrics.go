@@ -35,7 +35,7 @@ var (
 	BlobVerifyCarriedOverMissing = promauto.NewCounter(prometheus.CounterOpts{
 		Namespace: NAMESPACE,
 		Name:      "blob_verify_carried_over_missing_total",
-		Help:      "blob references a record write carried over from the record's previous version although the account stores no such blob",
+		Help:      "blobs a committed record carries over from its previous version although the account stores no such blob, counted once per committed record and blob",
 	})
 	// OauthReplayUnrecorded counts credentials accepted without their jti
 	// being recorded because a fail-open replay pool was full, by kind
@@ -45,6 +45,17 @@ var (
 		Name:      "oauth_replay_unrecorded",
 		Help:      "credentials accepted without recording their jti because the replay pool was full",
 	}, []string{"kind"})
+	// UnixSocketNoClientIP counts requests on a Unix socket listener that
+	// have no client IP and so share one key in every per-IP rate limit, by
+	// reason: "header_absent" (no X-Forwarded-For, as from a health check
+	// that connects to the socket itself) or "header_unusable" (the entry
+	// where the client should be isn't an IP address, which points at the
+	// proxy setup).
+	UnixSocketNoClientIP = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: NAMESPACE,
+		Name:      "unix_socket_no_client_ip_total",
+		Help:      "requests on a unix socket listener with no client IP, by reason",
+	}, []string{"reason"})
 )
 
 // Outbound HTTP requests, made by cocoon to other services. Every attempt is

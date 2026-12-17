@@ -443,10 +443,13 @@ func New(args *Args) (*Server, error) {
 
 	e := echo.New()
 	// Take the client IP from X-Forwarded-For only when the request came
-	// through a proxy on a loopback, link-local or private address. Without
-	// an extractor echo believes those headers from anyone, and IP-keyed
-	// limits could be dodged by sending a new one each time.
-	e.IPExtractor = echo.ExtractIPFromXFFHeader()
+	// through a proxy on a loopback, link-local or private address, or on a
+	// Unix socket. Without an extractor echo believes those headers from
+	// anyone, and IP-keyed limits could be dodged by sending a new one each
+	// time.
+	clientIP := newClientIPExtractor(args.Logger.With("component", "client-ip"))
+	e.IPExtractor = clientIP.extract
+	e.Pre(clientIP.countMissing)
 
 	e.Pre(middleware.RemoveTrailingSlash())
 	e.Logger = newEchoLogger(args.Logger, e.Logger)
@@ -1010,6 +1013,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		return fmt.Errorf("listen on %q: %w", s.httpd.Addr, err)
 	}
 	logger.Info("listening for HTTP", "network", ln.Addr().Network(), "addr", ln.Addr())
+	if _, ok := ln.Addr().(*net.UnixAddr); ok {
+		logger.Warn(unixSocketTrustWarning, "addr", ln.Addr())
+	}
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.httpd.Serve(ln) }()
