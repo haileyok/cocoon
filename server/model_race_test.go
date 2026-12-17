@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/repomodel"
 	"github.com/haileyok/cocoon/models"
 	"gitlab.com/yawning/secp256k1-voi/secec"
@@ -35,6 +36,7 @@ type raceAck struct {
 	DID, Head, Rev string
 	Floor          string            // the newest rev acknowledged before it was sent
 	Wrote          map[string]string // path to CID, "" if deleted
+	Dedupes        bool              // older likes may be gone as well
 }
 
 // raceRead is what one read saw.
@@ -159,7 +161,7 @@ func (r *racer) writer(rnd *mrand.Rand, a *raceAccount, n int) {
 				ws[i].rkey = uri[strings.LastIndex(uri, "/")+1:]
 			}
 		}
-		ack := raceAck{DID: a.did, Head: commit["cid"].(string), Rev: commit["rev"].(string), Floor: floor, Wrote: map[string]string{}}
+		ack := raceAck{DID: a.did, Head: commit["cid"].(string), Rev: commit["rev"].(string), Floor: floor, Wrote: map[string]string{}, Dedupes: op.dedupes(ws)}
 		for _, w := range ws {
 			ack.Wrote[w.path()] = ""
 			if w.rec != nil {
@@ -180,8 +182,8 @@ const counterPath = "app.model.counter/self"
 
 // count increments a counter record by compare-and-swap, as clients do, and
 // returns how often it succeeded.
-func (r *racer) count(a *raceAccount, n int) (won int) {
-	for range n {
+func (r *racer) count(a *raceAccount, who, n int) (won int) {
+	for i := range n {
 		got := r.call(context.Background(), a, request{method: "GET", nsid: "com.atproto.repo.getRecord", query: map[string][]string{
 			"repo": {a.did}, "collection": {"app.model.counter"}, "rkey": {"self"},
 		}})
@@ -192,7 +194,8 @@ func (r *racer) count(a *raceAccount, n int) (won int) {
 		}
 		got = r.call(context.Background(), a, request{method: "POST", nsid: "com.atproto.repo.putRecord", body: map[string]any{
 			"repo": a.did, "collection": "app.model.counter", "rkey": "self", "swapRecord": swap,
-			"record": map[string]any{"$type": "app.model.counter", "n": value + 1},
+			// by, because a put that changes nothing succeeds whatever it swaps.
+			"record": map[string]any{"$type": "app.model.counter", "n": value + 1, "by": fmt.Sprintf("%d %d", who, i)},
 		}})
 		if got.code == 200 {
 			won++
@@ -340,7 +343,7 @@ func (r *racer) follow(rnd *mrand.Rand, url string, last *atomic.Int64) *repomod
 	for {
 		conn, _, err := websocket.DefaultDialer.Dial(fmt.Sprintf("%s?cursor=%d", url, c.Cursor), nil)
 		r.must(err, "dial")
-		frames := rnd.IntN(60)
+		frames := rnd.IntN(12)
 		for i := 0; ; i++ {
 			if end := last.Load(); end != 0 && c.Cursor >= end {
 				_ = conn.Close()
@@ -377,8 +380,9 @@ func TestModelRaces(t *testing.T) {
 		if backend == "postgres" {
 			n = 1
 		}
+		runner := newSeqRunner(t, backend)
 		for _, seed := range modelSeeds(t, n) {
-			mdb, done := newSeqRunner(t, backend).open()
+			mdb, done := runner.open()
 			if msg := race(t, mdb, seed); msg != "" {
 				t.Errorf("%s\nrerun, though the interleaving varies: COCOON_MODEL_SEED=%d go test ./server -run 'TestModelRaces/%s' -count=20", msg, seed, backend)
 			}
@@ -391,6 +395,7 @@ func TestModelRaces(t *testing.T) {
 }
 
 func race(t *testing.T, mdb *modelDB, seed uint64) (failure string) {
+	defer fatalFailure(t)
 	w := newWorld(t, mdb, 4)
 	defer func() { w.stopEvts() }()
 	r := &racer{world: w, stop: make(chan struct{}), seed: seed, n: 60}
@@ -399,6 +404,17 @@ func race(t *testing.T, mdb *modelDB, seed uint64) (failure string) {
 	}
 	for i, a := range w.accts {
 		r.accts = append(r.accts, &raceAccount{mAccount: a, token: a.token, steady: i < 2})
+	}
+	// Hold some broadcasts back, so that a commit that does not wait its turn
+	// overtakes them, and relays connect while events are stored but not yet
+	// sent. Without this the windows are too short to be hit. Status changes
+	// store several events at once, so they always wait.
+	send := w.s.evtpersister.Broadcast
+	w.s.evtpersister.Broadcast = func(e *firehose.Event) {
+		if e.RepoAccount != nil || mrand.IntN(8) == 0 {
+			time.Sleep(3 * time.Millisecond)
+		}
+		send(e)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -409,7 +425,10 @@ func race(t *testing.T, mdb *modelDB, seed uint64) (failure string) {
 	defer srv.Close()
 	url := "ws://" + ln.Addr().String() + "/xrpc/com.atproto.sync.subscribeRepos"
 
-	return w.try(func() { r.run(url) })
+	if failure = w.try(func() { r.run(url) }); failure != "" {
+		failure += "\nthe server's last errors:\n" + w.log.errors(8)
+	}
+	return failure
 }
 
 func (r *racer) run(url string) {
@@ -424,7 +443,7 @@ func (r *racer) run(url string) {
 	}
 	for i := range 3 {
 		r.goRun(&writers, fmt.Sprintf("writer %d", i), func(rnd *mrand.Rand) { r.writer(rnd, busy, r.n) })
-		r.goRun(&writers, fmt.Sprintf("counter %d", i), func(*mrand.Rand) { won.Add(int64(r.count(busy, r.n/3))) })
+		r.goRun(&writers, fmt.Sprintf("counter %d", i), func(*mrand.Rand) { won.Add(int64(r.count(busy, i, r.n/3))) })
 	}
 	r.goRun(&writers, "second account", func(rnd *mrand.Rand) { r.writer(rnd, busy2, r.n) })
 	r.goRun(&writers, "toggled account", func(rnd *mrand.Rand) { r.writer(rnd, toggled, r.n) })
@@ -615,7 +634,8 @@ func explainAcks(w *world, acks []raceAck, history []raceCommit) {
 			}
 		}
 		for _, op := range c.ops {
-			if _, ok := ack.Wrote[op.Path]; !ok {
+			older := ack.Dedupes && op.Action == "delete" && strings.HasPrefix(op.Path, likeColl+"/")
+			if _, ok := ack.Wrote[op.Path]; !ok && !older {
 				w.failf("rev %s also changed %s", c.rev, op.Path)
 			}
 		}

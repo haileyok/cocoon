@@ -195,7 +195,6 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 
 // The reference's refusals of a handle change (account-manager.ts).
 var (
-	errAccountNotFound  = xrpc.ErrInvalidRequest("Account not found")
 	errDidNotConfigured = xrpc.ErrInvalidRequest("DID is not properly configured for handle")
 	errTakenDownAccount = xrpc.NewError(http.StatusBadRequest, "AccountTakedown", "Account has been taken down")
 )
@@ -229,7 +228,7 @@ func (s *Server) updateHandle(ctx context.Context, acct *models.RepoActor, handl
 
 	current, err := s.getRepoActorByDid(ctx, did)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return errAccountNotFound
+		return xrpc.ErrInvalidRequest("Account not found")
 	}
 	if err != nil {
 		return fmt.Errorf("reloading the account: %w", err)

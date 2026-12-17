@@ -130,6 +130,7 @@ func TestModelFaults(t *testing.T) {
 // faults runs fc once for each statement it executes, with mode at that
 // statement, and returns how many faults it injected.
 func (r *seqRunner) faults(t *testing.T, fc faultCase, mode faultMode) (fired int) {
+	defer fatalFailure(t)
 	mdb, done := r.open()
 	defer func() { done() }()
 	w := newWorld(t, mdb, 1)

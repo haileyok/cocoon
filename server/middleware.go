@@ -286,7 +286,9 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 
 		if repo == nil {
 			maybeRepo, err := s.getRepoActorByDid(ctx, claims["sub"].(string))
-			if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return helpers.InvalidTokenError(e) // deleted since the check above
+			} else if err != nil {
 				logger.Error("error fetching repo", "error", err)
 				return helpers.ServerError(e, nil)
 			}
@@ -360,6 +362,15 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			return helpers.InputError(e, nil)
 		}
 
+		invalid := func() error {
+			e.Response().Header().Set("WWW-Authenticate", `DPoP error="invalid_token", error_description="Token is invalid"`)
+			e.Response().Header().Add("access-control-expose-headers", "WWW-Authenticate")
+			return e.JSON(401, map[string]string{
+				"error":             "invalid_token",
+				"error_description": "Token is invalid",
+			})
+		}
+
 		var oauthToken provider.OauthToken
 		if err := s.db.Raw(ctx, "SELECT * FROM oauth_tokens WHERE token = ?", nil, accessToken).Scan(&oauthToken).Error; err != nil {
 			logger.Error("error finding access token in db", "error", err)
@@ -367,12 +378,7 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 		}
 
 		if oauthToken.Token == "" {
-			e.Response().Header().Set("WWW-Authenticate", `DPoP error="invalid_token", error_description="Token is invalid"`)
-			e.Response().Header().Add("access-control-expose-headers", "WWW-Authenticate")
-			return e.JSON(401, map[string]string{
-				"error":             "invalid_token",
-				"error_description": "Token is invalid",
-			})
+			return invalid()
 		}
 
 		if *oauthToken.Parameters.DpopJkt != proof.JKT {
@@ -390,7 +396,9 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 		}
 
 		repo, err := s.getRepoActorByDid(ctx, oauthToken.Sub)
-		if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return invalid() // deleted since the token was read
+		} else if err != nil {
 			logger.Error("could not find actor in db", "error", err)
 			return helpers.ServerError(e, nil)
 		}

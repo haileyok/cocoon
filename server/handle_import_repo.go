@@ -11,6 +11,7 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/repocore"
@@ -67,9 +68,18 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 		floor = max(floor, urepo.Rev)
 	}
 	r.clock = repocore.ClockFor(floor)
-	refs, err := countBlobRefs(records)
-	if err != nil {
-		return helpers.InputError(e, nil)
+	// Work out the blob references before taking any lock.
+	refs := make(map[cidutil.Key]int)
+	var blobRefs []models.PublicBlobRef
+	for _, record := range records {
+		cids, err := storedBlobCids(record)
+		if err != nil {
+			return helpers.InputError(e, nil)
+		}
+		for _, c := range cids {
+			refs[c]++
+			blobRefs = append(blobRefs, models.PublicBlobRef{Did: record.Did, Nsid: record.Nsid, Rkey: record.Rkey, BlobCid: c.String()})
+		}
 	}
 
 	unlock := s.lockRepoWrite(urepo.Repo.Did)
@@ -83,10 +93,10 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 		if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ?", nil, urepo.Repo.Did).Error; err != nil {
 			return err
 		}
-		for _, block := range importedBlocks {
-			if err := bs.PutBlock(block.CID, block.Data); err != nil {
-				return err
-			}
+		// On SQLite every other write waits for this transaction, so write
+		// rows in batches.
+		if err := bs.PutMany(importedBlocks); err != nil {
+			return err
 		}
 		// Preserve Cocoon's policy of re-signing with the destination key.
 		root, rev, err := commitRepo(bs, r, urepo.Repo.SigningKey)
@@ -106,8 +116,11 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 		if err := tx.Exec(ctx, "DELETE FROM public_blob_refs WHERE did = ?", nil, urepo.Repo.Did).Error; err != nil {
 			return err
 		}
-		for _, record := range records {
-			if _, err := replacePublicBlobRefs(ctx, tx, record, rev); err != nil {
+		if len(blobRefs) > 0 {
+			for i := range blobRefs {
+				blobRefs[i].Rev = rev
+			}
+			if err := tx.Client().WithContext(ctx).CreateInBatches(&blobRefs, 100).Error; err != nil {
 				return err
 			}
 		}
@@ -164,7 +177,11 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*openedRepo, 
 		return nil, nil, nil, "", err
 	}
 	delete(live, im.Root)
-	blocks := slices.DeleteFunc(im.Blocks, func(b carutil.Block) bool { return !live[b.CID] })
+	blocks := slices.DeleteFunc(im.Blocks, func(b carutil.Block) bool {
+		keep := live[b.CID]
+		delete(live, b.CID) // once: PostgreSQL refuses a batch that repeats a row
+		return !keep
+	})
 	r := &openedRepo{did: did, tree: im.Tree, data: im.Commit.Data, clock: repocore.ClockFor(im.Commit.Rev)}
 	return r, blocks, records, im.Commit.Rev, nil
 }

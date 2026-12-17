@@ -40,7 +40,7 @@ func TestModelSequences(t *testing.T) {
 		}
 		t.Logf("%d sequences: %v", len(seeds), counts)
 		// A run that never reaches the interesting states proves nothing.
-		for _, k := range []string{"commit", "noop", "refused", "repair", "import", "gc", "replay", "inactive-commit", "blob-freed", "account-deleted"} {
+		for _, k := range []string{"commit", "noop", "refused", "repair", "import", "gc", "replay", "inactive-commit", "blob-freed", "account-deleted", "like-replaced"} {
 			if counts[k] == 0 && len(seeds) >= 24 {
 				t.Errorf("no sequence reached %q: %v", k, counts)
 			}
@@ -290,6 +290,9 @@ func (w *world) writeRequest(a *mAccount, op mOp) (request, []resolvedWrite) {
 			writes = append(writes, item)
 		}
 		body["writes"] = writes
+		if !op.validates(ws) {
+			body["validate"] = false
+		}
 		return request{method: "POST", nsid: "com.atproto.repo.applyWrites", body: body}, ws
 	}
 	rw := ws[0]
@@ -299,6 +302,9 @@ func (w *world) writeRequest(a *mAccount, op mOp) (request, []resolvedWrite) {
 	}
 	if rw.rec != nil {
 		body["record"] = lexJSON(rw.rec.value)
+		if !op.validates(ws) {
+			body["validate"] = false
+		}
 	}
 	if rw.swapSet {
 		body["swapRecord"] = rw.swap
@@ -320,8 +326,7 @@ func placeholders(ws []resolvedWrite) []resolvedWrite {
 
 func (w *world) write(ctx context.Context, a *mAccount, op mOp, counts map[string]int) {
 	req, ws := w.writeRequest(a, op)
-	single := op.Kind == "put" || op.Kind == "delete"
-	want := a.evalWrites(placeholders(ws), op.Swap, single)
+	want := a.evalWrites(op, placeholders(ws))
 	got := w.session(ctx, a, req)
 	if a.takendown {
 		if got.code/100 != 4 {
@@ -341,11 +346,11 @@ func (w *world) write(ctx context.Context, a *mAccount, op mOp, counts map[strin
 	if got.code != 200 {
 		w.failf("got %s, want success", got)
 	}
-	w.accept(a, ws, op, single, got, counts)
+	w.accept(a, ws, op, got, counts)
 }
 
 // accept applies a successful write to the model and checks the answer.
-func (w *world) accept(a *mAccount, ws []resolvedWrite, op mOp, single bool, got *reply, counts map[string]int) {
+func (w *world) accept(a *mAccount, ws []resolvedWrite, op mOp, got *reply, counts map[string]int) {
 	results := []any{got.json}
 	if op.Kind == "batch" {
 		results = got.json["results"].([]any)
@@ -370,7 +375,7 @@ func (w *world) accept(a *mAccount, ws []resolvedWrite, op mOp, single bool, got
 			w.failf("result %d is %v, want %s %s", i, res, ws[i].path(), ws[i].rec.cid)
 		}
 	}
-	want := a.evalWrites(ws, op.Swap, single)
+	want := a.evalWrites(op, ws)
 	commit, _ := got.json["commit"].(map[string]any)
 	if want.noop {
 		if commit != nil {
@@ -382,6 +387,9 @@ func (w *world) accept(a *mAccount, ws []resolvedWrite, op mOp, single bool, got
 	}
 	if commit == nil {
 		w.failf("no commit in %s", got)
+	}
+	if op.dedupes(ws) && len(want.after) <= len(a.recs) {
+		counts["like-replaced"]++
 	}
 	if len(want.blobs) < len(a.blobs) {
 		counts["blob-freed"]++
@@ -523,6 +531,9 @@ func (w *world) importCAR(a *mAccount, op mOp) (car []byte, recs map[string]*mRe
 	}
 	for _, c := range slices.Sorted(maps.Keys(blocks)) {
 		list = append(list, repomodel.Block{CID: c, Data: blocks[c]})
+		if op.A%4 == 0 { // a CAR may repeat a block
+			list = append(list, repomodel.Block{CID: c, Data: blocks[c]})
+		}
 	}
 	return repomodel.WriteCAR([]repomodel.CID{head}, list), recs
 }

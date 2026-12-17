@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math/bits"
+	"slices"
 	"sort"
+	"strings"
 )
 
 // Blocks are content-addressed blocks.
@@ -317,12 +319,24 @@ func Lookup(blocks Blocks, root CID, key string, visit func(CID)) (CID, bool, er
 
 // Invert undoes ops on the (possibly partial) tree at root and returns the
 // root of the tree before them. It fails if an op does not match the tree,
-// or if blocks does not hold enough of the tree to tell.
+// or if blocks does not hold enough of the tree to tell. As in the relay, the
+// ops are undone one at a time, deletes first and then by path, and the tree
+// in between has to be known too.
 func Invert(blocks Blocks, root CID, ops []RepoOp) (CID, error) {
 	items, err := flatten(blocks, root, true, nil)
 	if err != nil {
 		return "", err
 	}
+	ops = slices.Clone(ops)
+	slices.SortFunc(ops, func(a, b RepoOp) int {
+		if (a.CID == "") != (b.CID == "") {
+			if a.CID == "" {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
 	for _, op := range ops {
 		// at is the first item that is not a leaf below op.Path. A stub
 		// next to it hides keys that may include op.Path.
@@ -348,6 +362,9 @@ func Invert(blocks Blocks, root CID, ops []RepoOp) (CID, error) {
 			items[at].val = op.Prev
 		default: // undo a delete
 			items = append(items[:at:at], append([]item{{key: op.Path, val: op.Prev, layer: KeyHeight(op.Path)}}, items[at:]...)...)
+		}
+		if _, err := buildItems(items, Blocks{}); err != nil {
+			return "", fmt.Errorf("undoing op %s %s: %w", op.Action, op.Path, err)
 		}
 	}
 	return buildItems(items, Blocks{})

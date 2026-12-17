@@ -5,7 +5,9 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/haileyok/cocoon/internal/backlinks"
 	atcrypto "github.com/jcalabro/atmos/crypto"
+	"gorm.io/gorm"
 )
 
 type TwoFactorType string
@@ -226,7 +228,18 @@ type Record struct {
 	Nsid      string `gorm:"primaryKey"`
 	Rkey      string `gorm:"primaryKey"`
 	Cid       string
-	Value     []byte
+	// Backlink is backlinks.Key, which BeforeCreate sets. Its indexes are
+	// made by the server's migrateBacklinks. Rows that a version without it
+	// wrote have NULL until then.
+	Backlink *int64
+	Value    []byte
+}
+
+// BeforeCreate runs for every insert and upsert, so no writer can leave a
+// record out of the backlink index.
+func (r *Record) BeforeCreate(*gorm.DB) error {
+	r.Backlink = backlinks.Key(r.Did, r.Nsid, r.Value)
+	return nil
 }
 
 // PublicBlobRef is one public record's reference, independent of whether the

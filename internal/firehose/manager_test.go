@@ -124,6 +124,32 @@ func TestSubscribeBatchIsNotRepeatedAtCrossover(t *testing.T) {
 	}
 }
 
+// A replay can hand out a whole batch before any of it is broadcast. A consumer
+// that then reconnects from the batch's last event has nothing to replay, and
+// must not get the earlier ones from the live stream.
+func TestSubscribeDeliversNothingAtOrBelowTheCursor(t *testing.T) {
+	p := &memPersister{}
+	em := NewEventManager(p)
+	batch := []*Event{accountEvent(), accountEvent(), accountEvent()}
+	p.store(batch...)
+
+	since := int64(3)
+	ch, cancel, err := em.Subscribe(context.Background(), "test", nil, &since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	awaitSubscribers(t, em, 1)
+	for _, e := range batch {
+		p.broadcast(e)
+	}
+	_ = p.Persist(context.Background(), accountEvent())
+
+	if got := readSeqs(t, ch, 1); !slices.Equal(got, []int64{4}) {
+		t.Fatalf("delivered seq %v after cursor 3, want 4", got)
+	}
+}
+
 // A consumer that disconnects while its replay runs must not disturb the
 // others: it used to join the live stream after its queue was closed, and the
 // send on that closed queue aborted the broadcast for everyone behind it.

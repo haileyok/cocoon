@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -279,6 +280,9 @@ func migrateModelDB(g *gorm.DB) error {
 	if err := g.AutoMigrate(modelTables()...); err != nil {
 		return err
 	}
+	if err := migrateBacklinks(g, discardLogger()); err != nil {
+		return err
+	}
 	return migrateSpaceTables(g, discardLogger())
 }
 
@@ -366,6 +370,9 @@ func pgURL(schema string) (string, error) {
 	if schema != "" {
 		q.Set("search_path", schema)
 	}
+	// The tests kill cocoon, never Postgres, so nothing depends on its fsyncs,
+	// and they were most of the run time.
+	q.Set("synchronous_commit", "off")
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
@@ -424,5 +431,11 @@ func (m *modelDB) empty() error {
 	if err := m.gdb.Raw("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()").Scan(&tables).Error; err != nil {
 		return err
 	}
-	return m.gdb.Exec("TRUNCATE " + strings.Join(tables, ", ") + " RESTART IDENTITY").Error
+	// DELETE, because TRUNCATE makes new files for every table and index. In
+	// order, because blob_parts refers to blobs.
+	slices.Sort(tables)
+	for i, table := range tables {
+		tables[i] = fmt.Sprintf("DELETE FROM %q", table)
+	}
+	return m.gdb.Exec("DO $$ BEGIN " + strings.Join(tables, "; ") + "; END $$").Error
 }

@@ -49,7 +49,6 @@ import (
 	"github.com/jcalabro/atmos/cbor"
 	echo_session "github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	sqlite3 "github.com/mattn/go-sqlite3"
 	"gorm.io/driver/postgres"
@@ -470,7 +469,7 @@ func New(args *Args) (*Server, error) {
 	e.IPExtractor = clientIP.extract
 	e.Pre(clientIP.countMissing)
 
-	e.Pre(middleware.RemoveTrailingSlash())
+	e.Pre(removeTrailingSlash)
 	e.Logger = newEchoLogger(args.Logger, e.Logger)
 	e.Pre(newRequestLogger(args.Logger))
 	store := sessions.NewCookieStore([]byte(args.SessionSecret))
@@ -483,13 +482,8 @@ func New(args *Args) (*Server, error) {
 	e.Use(echo_session.Middleware(store))
 	e.Use(newHTTPMetricsMiddleware(args.Hostname, nil))
 	e.Use(clientClosedRequest)
-	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins:     []string{"*"},
-		AllowHeaders:     []string{"*"},
-		AllowMethods:     []string{"*"},
-		AllowCredentials: true,
-		MaxAge:           100_000_000,
-	}))
+	e.Use(cors)
+	e.Use(compress)
 
 	vdtor := validator.New()
 	vdtor.RegisterValidation("atproto-handle", func(fl validator.FieldLevel) bool {
@@ -520,12 +514,12 @@ func New(args *Args) (*Server, error) {
 	e.Validator = &CustomValidator{validator: vdtor}
 
 	httpd := &http.Server{
-		Addr:    args.Addr,
-		Handler: e,
-		// shitty defaults but okay for now, needed for import repo
-		ReadTimeout:  5 * time.Minute,
-		WriteTimeout: 5 * time.Minute,
-		IdleTimeout:  5 * time.Minute,
+		Addr: args.Addr,
+		// Bodies and responses have limits of their own, which allow for
+		// their size.
+		Handler:           defaultTransferLimits.handler(e),
+		ReadHeaderTimeout: time.Minute,
+		IdleTimeout:       5 * time.Minute,
 	}
 
 	dbType := args.DbType
@@ -714,6 +708,7 @@ func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
 	// with addRoutes get the same limits and errors as production.
 	s.echo.HTTPErrorHandler = xrpc.ErrorHandler
+	s.echo.JSONSerializer = xrpc.JSONSerializer{}
 	s.echo.Use(requestBodyLimit)
 
 	// static
@@ -734,9 +729,10 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/robots.txt", s.handleRobots)
 
 	// method registers an XRPC method. Its lexicon says whether it is a GET or a
-	// POST and what its parameters are.
+	// POST and what its parameters are. The order of checks is the reference's:
+	// parameters, auth, the size of the body, the handler.
 	method := func(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
-		xrpc.Handle(s.echo, nsid, h, auth...)
+		xrpc.Handle(s.echo, nsid, limitBody(h), auth...)
 	}
 	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
 
@@ -897,6 +893,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	}
 	if err := dropUnusedRecordIndexes(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
+	}
+	if err := migrateBacklinks(gdb, s.logger); err != nil {
+		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
@@ -1070,13 +1069,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.httpd.Serve(ln) }()
 
-	backupCtx, stopBackups := context.WithCancel(ctx)
-	var backups sync.WaitGroup
-	backups.Go(func() { s.backupRoutine(backupCtx) })
+	routinesCtx, stopRoutines := context.WithCancel(ctx)
+	var routines sync.WaitGroup
+	routines.Go(func() { s.backupRoutine(routinesCtx) })
+	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
+	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
 	s.startSpaceWorkers()
-	go s.spacesMigrationRoutine(ctx)
-	go s.oauthTokenCleanupRoutine(ctx)
-	go s.accountCleanupRoutine(ctx)
 
 	s.notifyRelays(crawlTriggerStartup)
 
@@ -1089,8 +1088,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "error", httpErr)
 	}
 
-	// Stop backups even if HTTP failed while the parent context was still live.
-	stopBackups()
+	// Stop the routines even if HTTP failed while the parent context was still
+	// live.
+	stopRoutines()
 	// Drain HTTP and hijacked relay streams within the same budget. Leave the
 	// database open for handlers that outlive the deadline.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)
@@ -1115,7 +1115,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	<-streamsDone
 	// SQLite can finish a disk sync after cancellation. Let it release the
 	// snapshot and journal before the process exits, even after HTTP drains.
-	backups.Wait()
+	routines.Wait()
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}
