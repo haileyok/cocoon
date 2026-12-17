@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -44,7 +43,7 @@ func NewManager(args ManagerArgs) *Manager {
 	metadataCache := cache.NewCache[string, *Metadata]().WithLRU().WithMaxKeys(500).WithTTL(5 * time.Minute)
 
 	return &Manager{
-		cli:           args.Cli,
+		cli:           withoutRedirects(args.Cli),
 		logger:        args.Logger,
 		jwksCache:     jwksCache,
 		metadataCache: metadataCache,
@@ -111,26 +110,9 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 
 	cached, ok := cm.metadataCache.Get(clientId)
 	if !ok {
-		req, err := http.NewRequestWithContext(ctx, "GET", clientId, nil)
+		b, err := cm.fetchDocument(ctx, clientId)
 		if err != nil {
 			return nil, err
-		}
-		req.Header.Set("User-Agent", userAgent)
-
-		resp, err := cm.cli.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			io.Copy(io.Discard, resp.Body)
-			return nil, &documentError{reason: http.StatusText(resp.StatusCode)}
-		}
-
-		b, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return nil, fmt.Errorf("reading the response: %w", err)
 		}
 
 		validated, err := validateAndParseMetadata(clientId, b)
@@ -149,24 +131,12 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 func (cm *Manager) getClientJwks(ctx context.Context, clientId, jwksUri string) (jwk.Set, error) {
 	jwks, ok := cm.jwksCache.Get(clientId)
 	if !ok {
-		req, err := http.NewRequestWithContext(ctx, "GET", jwksUri, nil)
+		b, err := cm.fetchDocument(ctx, jwksUri)
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("User-Agent", userAgent)
 
-		resp, err := cm.cli.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			io.Copy(io.Discard, resp.Body)
-			return nil, &documentError{reason: http.StatusText(resp.StatusCode)}
-		}
-
-		s, err := jwk.ParseReader(resp.Body)
+		s, err := jwk.Parse(b)
 		if err != nil {
 			return nil, &documentError{reason: "Unable to parse response as JSON", cause: err}
 		}
