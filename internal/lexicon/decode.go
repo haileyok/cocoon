@@ -3,10 +3,11 @@ package lexicon
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/haileyok/cocoon/internal/jsonscan"
 	"reflect"
 	"strings"
 	"sync"
+
+	"github.com/haileyok/cocoon/internal/jsonscan"
 )
 
 // Decode decodes a JSON object into dst, a pointer to a struct, by the fields'
@@ -14,6 +15,8 @@ import (
 // encoding/json where that would accept what the reference does not see:
 //
 //   - names match exactly, not regardless of case
+//   - of a property given twice the last counts, whole, where encoding/json
+//     merges two objects
 //   - a number such as 1.0 or 1e3 is an integer
 //   - a pointer field is nil if the property is absent or null. Use
 //     json.RawMessage to tell those apart.
@@ -137,8 +140,10 @@ func decodeValue(raw []byte, v reflect.Value) error {
 		if raw[0] != '{' {
 			break
 		}
+		v.SetZero() // of a repeated property only the last counts
 		return decodeStruct(raw, v)
 	case reflect.Interface, reflect.Map:
+		v.SetZero()
 		return json.Unmarshal(raw, v.Addr().Interface())
 	}
 	return fmt.Errorf("cannot decode %s into %s", preview(raw), v.Type())
