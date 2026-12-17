@@ -574,6 +574,59 @@ func TestMigrateAddsAuthorizationRequestIndexes(t *testing.T) {
 	checkSqliteLookupPlans(t, s)
 }
 
+// authorizationRequestIndexes is every index on oauth_authorization_requests.
+// AutoMigrate creates them in this order, the order of the model's fields.
+var authorizationRequestIndexes = []string{
+	"idx_oauth_authorization_requests_deleted_at",
+	"idx_oauth_authorization_requests_client_id",
+	"idx_oauth_authorization_requests_expires_at",
+	authorizationCodeIndex,
+	authorizationRequestIdIndex,
+}
+
+// checkDuplicateRequestIdMigration checks a migration of a table holding two
+// requests with one request_id and none of its indexes. The unique
+// request_id index can't be created and the migration says so, but every
+// other index must be.
+func checkDuplicateRequestIdMigration(t *testing.T, err error, indexes []string) {
+	t.Helper()
+	t.Logf("migration error: %v", err)
+	if err == nil || !strings.Contains(err.Error(), authorizationRequestIdIndex) && !strings.Contains(strings.ToLower(err.Error()), "unique") {
+		t.Errorf("migration error = %v, want the unique index to fail", err)
+	}
+	want := authorizationRequestIndexes[:len(authorizationRequestIndexes)-1]
+	if !slices.Equal(indexes, want) {
+		t.Errorf("after the migration, indexes = %v, want %v", indexes, want)
+	}
+}
+
+// TestMigrateWithDuplicateRequestId runs the production migration on a
+// SQLite table holding a duplicate request_id.
+func TestMigrateWithDuplicateRequestId(t *testing.T) {
+	s := newTestServer(t)
+	ctx := t.Context()
+	for _, index := range authorizationRequestIndexes {
+		if err := s.db.Exec(ctx, "DROP INDEX "+index, nil).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	fillAuthorizationRequests(t, s)
+	insertPruneTestRequest(t, s, "req-fill-0001", true, time.Now())
+	err := s.Migrate(ctx)
+	var indexes []string
+	if err := s.db.Raw(ctx, "SELECT name FROM pragma_index_list('oauth_authorization_requests') WHERE origin = 'c'", nil).Scan(&indexes).Error; err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(indexes, func(a, b string) int {
+		return slices.Index(authorizationRequestIndexes, a) - slices.Index(authorizationRequestIndexes, b)
+	})
+	checkDuplicateRequestIdMigration(t, err, indexes)
+	plan := sqliteQueryPlan(t, s, "SELECT * FROM oauth_authorization_requests WHERE code = ?", "cod-fill-0100")
+	if !searchesIndex(plan, authorizationCodeIndex, "code=?") {
+		t.Errorf("code lookup after the migration:\n%s", plan)
+	}
+}
+
 // postgresTestDB opens a fresh schema in the disposable database named by
 // COCOON_TEST_POSTGRES_URL, and drops it when the test ends.
 func postgresTestDB(t *testing.T) *gorm.DB {
@@ -732,4 +785,32 @@ func TestAuthorizationRequestIndexesPostgres(t *testing.T) {
 	checkPrune(t, s, rows, now)
 	// Postgres compares timestamptz values exactly, at any offset.
 	checkPruneAcrossOffsets(t, s, false)
+}
+
+// TestMigrateWithDuplicateRequestIdPostgres migrates a Postgres table holding
+// a duplicate request_id.
+func TestMigrateWithDuplicateRequestIdPostgres(t *testing.T) {
+	pg := postgresTestDB(t)
+	if err := pg.AutoMigrate(&provider.OauthAuthorizationRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, index := range authorizationRequestIndexes {
+		if err := pg.Exec("DROP INDEX " + index).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pg.Exec(`INSERT INTO oauth_authorization_requests (request_id, client_id, client_auth, parameters, expires_at, code)
+		VALUES ('req-dup', 'http://localhost', '{}', '{}', now(), NULL), ('req-dup', 'http://localhost', '{}', '{}', now(), 'cod-dup')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	err := pg.AutoMigrate(&provider.OauthAuthorizationRequest{})
+	var indexes []string
+	if err := pg.Raw(`SELECT i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid
+		WHERE x.indrelid = 'oauth_authorization_requests'::regclass AND NOT x.indisprimary`).Scan(&indexes).Error; err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(indexes, func(a, b string) int {
+		return slices.Index(authorizationRequestIndexes, a) - slices.Index(authorizationRequestIndexes, b)
+	})
+	checkDuplicateRequestIdMigration(t, err, indexes)
 }
