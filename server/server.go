@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"database/sql"
@@ -222,6 +223,8 @@ type Args struct {
 
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
+	ModProxy          string
+	ReportProxy       string
 
 	// PlcURL is the PLC directory used for creating, updating, and resolving
 	// did:plc identities. Empty defaults to identity.DefaultPlcURL.
@@ -262,6 +265,8 @@ type config struct {
 	SessionCookieKey  string
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
+	ModProxy          string
+	ReportProxy       string
 	AgentPrincipals   []string
 	AgentsPerHour     int
 	SpacesMigration   SpacesMigrationConfig
@@ -625,6 +630,8 @@ func New(args *Args) (*Server, error) {
 			SessionCookieKey:  args.SessionCookieKey,
 			BlockstoreVariant: args.BlockstoreVariant,
 			FallbackProxy:     args.FallbackProxy,
+			ModProxy:          args.ModProxy,
+			ReportProxy:       cmp.Or(args.ReportProxy, args.ModProxy),
 		},
 		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,

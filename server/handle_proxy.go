@@ -65,12 +65,44 @@ func badProxyTarget(message string) *proxyError {
 func (s *Server) proxyTargetFor(r *http.Request, method string) (proxyTarget, error) {
 	header := r.Header.Get("atproto-proxy")
 	if header == "" {
-		header = s.config.FallbackProxy
+		header = s.defaultService(method)
 	}
 	if header == "" {
 		return proxyTarget{}, badProxyTarget("No service configured for " + method)
 	}
 	return s.resolveProxyTarget(r.Context(), header)
+}
+
+// ozoneMethods are the methods that belong to a moderation service, as in the
+// reference's defaultService. Others of tools.ozone.* go to the AppView.
+var ozoneMethods = func() map[string]bool {
+	m := map[string]bool{}
+	for group, names := range map[string]string{
+		"inbox":         "appealActionedSubject",
+		"communication": "createTemplate deleteTemplate listTemplates updateTemplate",
+		"moderation": "cancelScheduledActions emitEvent emitEvents getAccountTimeline getEvent getRecord getRepo " +
+			"listScheduledActions queryEvents queryStatuses scheduleAction searchRepos",
+		"safelink":     "addRule queryEvents queryRules removeRule syncSource updateRule",
+		"team":         "addMember deleteMember listMembers updateMember",
+		"verification": "grantVerifications listVerifications revokeVerifications",
+	} {
+		for _, name := range strings.Fields(names) {
+			m["tools.ozone."+group+"."+name] = true
+		}
+	}
+	return m
+}()
+
+// defaultService is the did#serviceId that requests for method go to when they
+// name no service, or "" if none is configured.
+func (s *Server) defaultService(method string) string {
+	switch {
+	case ozoneMethods[method]:
+		return s.config.ModProxy
+	case method == "com.atproto.moderation.createReport":
+		return s.config.ReportProxy
+	}
+	return s.config.FallbackProxy
 }
 
 // resolveProxyTarget finds the endpoint of a did#serviceId in its DID document.

@@ -409,3 +409,50 @@ func TestProxyRequestHeaders(t *testing.T) {
 		}
 	}
 }
+
+// Moderation requests and reports that name no service go to the configured
+// moderation services. They used to go to the AppView, with its audience.
+func TestProxyDefaultServices(t *testing.T) {
+	const noHeader, labeler = "", "did:web:labeler.test#atproto_labeler"
+	docs := map[string]map[string]string{
+		"did:web:mod.test":     {"#atproto_labeler": "https://203.0.113.11"},
+		"did:web:report.test":  {"#atproto_labeler": "https://203.0.113.11"},
+		"did:web:labeler.test": {"#atproto_labeler": "https://203.0.113.11"},
+	}
+	for _, tc := range []struct {
+		mod, report, method, header, aud string
+	}{
+		{"did:web:mod.test", "did:web:report.test", "tools.ozone.moderation.emitEvent", noHeader, "did:web:mod.test"},
+		{"did:web:mod.test", "did:web:report.test", "tools.ozone.inbox.appealActionedSubject", noHeader, "did:web:mod.test"},
+		{"did:web:mod.test", "did:web:report.test", "com.atproto.moderation.createReport", noHeader, "did:web:report.test"},
+		{"did:web:mod.test", "did:web:report.test", "com.atproto.moderation.createReport", labeler, "did:web:labeler.test"},
+		{"did:web:mod.test", "did:web:report.test", "tools.ozone.server.getConfig", noHeader, "did:web:appview.test"},
+		{"did:web:mod.test", "did:web:report.test", "app.bsky.example.method", noHeader, "did:web:appview.test"},
+		{"", "did:web:report.test", "tools.ozone.team.addMember", noHeader, ""},
+		{"", "", "com.atproto.moderation.createReport", noHeader, ""},
+		{"", "", "com.atproto.moderation.createReport", labeler, "did:web:labeler.test"},
+	} {
+		t.Run(fmt.Sprintf("%s/mod=%s,report=%s,header=%s", tc.method, tc.mod, tc.report, tc.header), func(t *testing.T) {
+			s, _, auth, up := newUpstreamServer(t, docs, answerJSON(`{}`))
+			if tc.mod != "" {
+				s.config.ModProxy = tc.mod + "#atproto_labeler"
+			}
+			if tc.report != "" {
+				s.config.ReportProxy = tc.report + "#atproto_labeler"
+			}
+			auth["atproto-proxy"] = tc.header
+			w := serve(s, "POST", "/xrpc/"+tc.method, `{"a":1}`, auth)
+			calls := up.take()
+			if tc.aud == "" {
+				want := `{"error":"InvalidRequest","message":"No service configured for ` + tc.method + `"}`
+				if w.Code != 400 || strings.TrimSpace(w.Body.String()) != want || len(calls) != 0 {
+					t.Fatalf("%d %s, upstream saw %+v", w.Code, w.Body, calls)
+				}
+				return
+			}
+			if w.Code != 200 || len(calls) != 1 || calls[0].aud != tc.aud || calls[0].lxm != tc.method || calls[0].path != "/xrpc/"+tc.method {
+				t.Fatalf("%d %s, upstream saw %+v, want aud %s", w.Code, w.Body, calls, tc.aud)
+			}
+		})
+	}
+}

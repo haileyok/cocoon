@@ -351,6 +351,22 @@ Back up S3 files alongside the database. A database snapshot alone cannot
 restore deleted S3 files. Do not expire `blobs/` by age alone: older files
 may still be in use.
 
+#### Default services
+
+A request that Cocoon doesn't answer itself is proxied to the service its `atproto-proxy` header names. These settings say where it goes without that header. Each is a DID and a service ID, and the service's address comes from its DID document:
+
+```bash
+# The AppView. Almost everything goes here.
+COCOON_FALLBACK_PROXY="did:web:api.bsky.app#bsky_appview"
+# The moderation service, for tools.ozone.* methods.
+COCOON_MOD_PROXY="did:web:mod.example.com#atproto_labeler"
+# The moderation service that reports (com.atproto.moderation.createReport)
+# go to. Defaults to COCOON_MOD_PROXY.
+COCOON_REPORT_PROXY="did:web:mod.example.com#atproto_labeler"
+```
+
+Without the setting it needs, a request gets `400 No service configured for <method>`. Versions before the two moderation settings existed sent those requests to the AppView, which has no handlers for them. Apps that name a moderation service themselves don't need them.
+
 #### Outbound proxy requests
 
 Requests forwarded to AppViews, chat services and feed generators must use public destinations. Cocoon blocks private and loopback addresses, including DNS answers and redirect targets, and refuses HTTPS-to-HTTP redirects. Service credentials are removed for the rest of a redirect chain once it changes scheme, host or port.
