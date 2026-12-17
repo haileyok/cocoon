@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
+	"regexp"
 	"sync/atomic"
 	"time"
 
@@ -27,11 +27,12 @@ type SQLitePool struct {
 	*sql.DB
 	turn    chan struct{} // holds one while someone has the turn
 	maxWait time.Duration
+	wrote   chan struct{} // holds one: a writer has ended since this was last received
 }
 
 // NewSQLitePool returns a pool of db's connections.
 func NewSQLitePool(db *sql.DB) *SQLitePool {
-	return &SQLitePool{DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait}
+	return &SQLitePool{DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait, wrote: make(chan struct{}, 1)}
 }
 
 // take waits for the turn. Whoever asks first gets it first.
@@ -48,14 +49,25 @@ func (p *SQLitePool) take(ctx context.Context) error {
 	}
 }
 
-func (p *SQLitePool) end() { <-p.turn }
+// end gives the turn back and tells KeepCheckpointed.
+func (p *SQLitePool) end() {
+	<-p.turn
+	select {
+	case p.wrote <- struct{}{}:
+	default:
+	}
+}
+
+// withoutTurn matches what takes long and doesn't need SQLite's write lock: a
+// backup only reads, and a PASSIVE checkpoint lets writers go on. The modes of
+// a checkpoint that do need the lock wait for it as another process would.
+var withoutTurn = regexp.MustCompile(`(?i)^\s*(VACUUM\s+INTO|PRAGMA\s+(\w+\.)?wal_checkpoint)\b`)
 
 // GetDBConn is what gorm.DB.DB returns.
 func (p *SQLitePool) GetDBConn() (*sql.DB, error) { return p.DB, nil }
 
 func (p *SQLitePool) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	if strings.HasPrefix(query, "VACUUM INTO") {
-		// A backup. It only reads, for as long as it takes to copy the database.
+	if withoutTurn.MatchString(query) {
 		return p.DB.ExecContext(ctx, query, args...)
 	}
 	if err := p.take(ctx); err != nil {
