@@ -75,3 +75,32 @@ func TestPutManyMatchesPutBlock(t *testing.T) {
 		}
 	}
 }
+
+// A store made with AtRev writes every block with that rev, also one that was
+// stored before with another.
+func TestAtRev(t *testing.T) {
+	d := openTestDB(t)
+	blocks := make([]carutil.Block, 3)
+	for i := range blocks {
+		data := []byte(fmt.Sprintf("block-%d", i))
+		blocks[i] = carutil.Block{CID: cbor.ComputeCID(cbor.CodecDagCBOR, data), Data: data}
+	}
+	if err := New(t.Context(), "did:plc:a", d).PutMany(blocks[:1]); err != nil {
+		t.Fatal(err)
+	}
+	const rev = "3l3qo2vutsx22"
+	bs := New(t.Context(), "did:plc:a", d).AtRev(rev)
+	if err := bs.PutMany(blocks[:2]); err != nil {
+		t.Fatal(err)
+	}
+	if err := bs.PutBlock(blocks[2].CID, blocks[2].Data); err != nil {
+		t.Fatal(err)
+	}
+	var revs []string
+	if err := d.Client().Raw("SELECT rev FROM blocks").Scan(&revs).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(revs) != 3 || revs[0] != rev || revs[1] != rev || revs[2] != rev {
+		t.Fatalf("revs %v, want three times %s", revs, rev)
+	}
+}

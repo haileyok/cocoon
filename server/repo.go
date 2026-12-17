@@ -731,7 +731,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			}
 			drops = repair.deletes()
 		}
-		persisted := sqlite_blockstore.New(ctx, urepo.Did, tx)
+		persisted := sqlite_blockstore.New(ctx, urepo.Did, tx).AtRev(rev)
 		if err := persisted.PutMany(bs.GetWriteLog()); err != nil {
 			return err
 		}
