@@ -15,6 +15,7 @@ type OauthJwksResponse struct {
 }
 
 func (s *Server) handleOauthJwks(e echo.Context) error {
+	e.Response().Header().Set("Cache-Control", oauthDocumentCacheControl)
 	keys := []any{}
 	if s.publicJwk != nil {
 		keys = append(keys, s.publicJwk)

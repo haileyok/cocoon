@@ -14,7 +14,6 @@ import (
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
-	"golang.org/x/crypto/bcrypt"
 )
 
 type ComAtprotoServerCreateSessionRequest struct {
@@ -38,7 +37,6 @@ type ComAtprotoServerCreateSessionResponse struct {
 
 func (s *Server) handleCreateSession(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerCreateSession")
 
 	var req ComAtprotoServerCreateSessionRequest
 	if err := xrpc.Bind(e, "com.atproto.server.createSession", &req); err != nil {
@@ -89,13 +87,7 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	if repo.Repo.Did == "" {
 		repo.Password = unknownAccountHash
 	}
-	wrong := false
-	if err := bcrypt.CompareHashAndPassword([]byte(repo.Password), []byte(req.Password)); err != nil {
-		if err != bcrypt.ErrMismatchedHashAndPassword {
-			logger.Error("error comparing hash and password", "error", err)
-		}
-		wrong = true
-	}
+	wrong := !password.Matches(repo.Password, req.Password)
 	if repo.Repo.Did == "" {
 		return wrongCredentials(e)
 	}

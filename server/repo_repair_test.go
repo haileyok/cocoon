@@ -639,7 +639,7 @@ func TestRepairRequiresCommittedWrite(t *testing.T) {
 		failCommit bool
 	}{
 		{name: "stale record", code: 400, want: "InvalidSwap", staleSwap: true},
-		{name: "create permission only", code: 403, want: "insufficient_scope", scopes: []string{"repo:app.bsky.feed.post?action=create"}},
+		{name: "create permission only", code: 403, want: "ScopeMissingError", scopes: []string{"repo:app.bsky.feed.post?action=create"}},
 		{name: "no change", code: 200, record: post("old")},
 		{name: "commit event fails", code: 500, failCommit: true},
 		// Refused by blob verification in indexRecords, inside the write's
@@ -656,7 +656,7 @@ func TestRepairRequiresCommittedWrite(t *testing.T) {
 			if record == nil {
 				record = post("new")
 			}
-			req := map[string]any{"repo": acct.Did, "collection": "app.bsky.feed.post", "rkey": "k1", "record": record}
+			req := map[string]any{"repo": acct.Did, "collection": "app.bsky.feed.post", "rkey": "k1", "record": record, "validate": false}
 			if tc.staleSwap {
 				req["swapRecord"] = stale.String()
 			}

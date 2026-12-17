@@ -5,6 +5,7 @@ import (
 
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 type DidCredentials struct {
@@ -51,4 +52,13 @@ func (po *Operation) MarshalCBOR() ([]byte, error) {
 	}
 
 	return b, nil
+}
+
+// CID is the operation's CID in the DID's log, which covers its signature.
+func (po *Operation) CID() (string, error) {
+	b, err := po.MarshalCBOR()
+	if err != nil {
+		return "", err
+	}
+	return cbor.ComputeCID(cbor.CodecDagCBOR, b).String(), nil
 }

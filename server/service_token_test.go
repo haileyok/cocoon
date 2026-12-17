@@ -46,14 +46,14 @@ func TestServiceTokenMethodIsTheRoutedMethod(t *testing.T) {
 		t.Fatal(err)
 	}
 	post := `{"repo":"` + acct.Did + `","collection":"app.bsky.feed.post","record":{"$type":"app.bsky.feed.post","text":"hi","createdAt":"2026-01-01T00:00:00Z"}}`
-	for _, target := range []string{
-		"/xrpc/chat.bsky.convo.sendMessage?x=/app.bsky.feed.getTimeline",
-		"/xrpc/com.atproto.repo.createRecord?x=/app.bsky.feed.getTimeline",
-		"/xrpc/app.bsky.feed%2EgetTimeline",
+	for target, want := range map[string]string{
+		"/xrpc/chat.bsky.convo.sendMessage?x=/app.bsky.feed.getTimeline":   "InvalidToken",
+		"/xrpc/com.atproto.repo.createRecord?x=/app.bsky.feed.getTimeline": "InvalidToken",
+		"/xrpc/app.bsky.feed%2EgetTimeline":                                "InvalidRequest",
 	} {
 		w := serve(s, http.MethodPost, target, post, headers)
-		if w.Code != 400 || errorName(w) != "InvalidRequest" {
-			t.Errorf("%s: %d %s, want 400 InvalidRequest", target, w.Code, w.Body.String())
+		if w.Code != 400 || errorName(w) != want {
+			t.Errorf("%s: %d %s, want 400 %s", target, w.Code, w.Body.String(), want)
 		}
 	}
 

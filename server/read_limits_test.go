@@ -159,11 +159,8 @@ func TestRequestBodyLimit(t *testing.T) {
 			t.Fatalf("%s: 2 MiB body refused by the global limit", path)
 		}
 	}
-	if w, _ := post("/xrpc/com.atproto.space.createRecord", 500<<10, false); w.Code == http.StatusRequestEntityTooLarge {
-		t.Fatal("space.createRecord: 500 KiB body refused under its 1 MB limit")
-	}
-	if w, _ := post("/xrpc/com.atproto.space.createRecord", 2<<20, false); w.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("space.createRecord: 2 MiB body got %d, want 413", w.Code)
+	if w, body := post("/xrpc/com.atproto.space.createRecord", 2<<20, false); w.Code != http.StatusUnauthorized || body.read != 0 {
+		t.Fatalf("space.createRecord: 2 MiB body without a session: %d, read %d bytes", w.Code, body.read)
 	}
 }
 
@@ -188,7 +185,7 @@ func TestRaisedBodyLimitsAcceptLargeWrites(t *testing.T) {
 		"createRecord":   {"/xrpc/com.atproto.repo.createRecord", `{"repo":"` + acct.Did + `","collection":"app.bsky.feed.post","rkey":"big1","validate":false,"record":` + record + `}`},
 		"putRecord":      {"/xrpc/com.atproto.repo.putRecord", `{"repo":"` + acct.Did + `","collection":"app.bsky.feed.post","rkey":"big2","validate":false,"record":` + record + `}`},
 		"applyWrites":    {"/xrpc/com.atproto.repo.applyWrites", `{"repo":"` + acct.Did + `","validate":false,"writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"app.bsky.feed.post","rkey":"big3","value":` + record + `}]}`},
-		"putPreferences": {"/xrpc/app.bsky.actor.putPreferences", `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","note":"` + text + `"}]}`},
+		"putPreferences": {"/xrpc/app.bsky.actor.putPreferences", `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","items":[],"note":"` + text + `"}]}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if w := serve(s, http.MethodPost, tc.path, tc.body, auth); w.Code != 200 {
@@ -197,7 +194,7 @@ func TestRaisedBodyLimitsAcceptLargeWrites(t *testing.T) {
 		})
 	}
 
-	big := `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","note":"` + strings.Repeat("a", 400<<10) + `"}]}`
+	big := `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","items":[],"note":"` + strings.Repeat("a", 400<<10) + `"}]}`
 	if w := serve(s, http.MethodPost, "/xrpc/app.bsky.actor.putPreferences", big, auth); w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("400 KiB preferences: %d, want 413", w.Code)
 	}

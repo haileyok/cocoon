@@ -715,9 +715,18 @@ func TestCreateAccountKeepsKemReservationOnFailure(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("reserve kem: %d %s", code, resp)
 	}
-	// bcrypt refuses passwords over 72 bytes, after the keys are chosen.
-	if rec := createMigratingAccount(t, s, did, k, strings.Repeat("x", 73)); rec.Code != 500 {
-		t.Fatalf("expected the password-hashing failure: %d %s", rec.Code, rec.Body.String())
+	if err := s.db.Exec(t.Context(), "INSERT INTO invite_codes (code, did, remaining_use_count) VALUES ('mover-invite', 'admin', 1)", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	// The database refuses the account, after the keys are chosen.
+	if err := s.db.Client().Exec("CREATE TRIGGER refuse BEFORE INSERT ON repos BEGIN SELECT RAISE(ABORT, 'disk full'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	if rec := createMigratingAccount(t, s, did, k, "correct-horse-battery-staple"); rec.Code != 500 {
+		t.Fatalf("expected the database's refusal: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := s.db.Client().Exec("DROP TRIGGER refuse").Error; err != nil {
+		t.Fatal(err)
 	}
 	if n := countKemReservations(t, s); n != 1 {
 		t.Fatalf("failed createAccount removed the KEM reservation: %d rows", n)

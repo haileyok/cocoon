@@ -2,14 +2,15 @@ package server
 
 import (
 	"errors"
+	"net/http"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
-	"github.com/haileyok/cocoon/internal/lexsyntax"
 )
 
 type ComAtprotoRepoGetRecordResponse struct {
@@ -21,12 +22,13 @@ type ComAtprotoRepoGetRecordResponse struct {
 func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	ctx := e.Request().Context()
 
-	repo := e.QueryParam("repo")
-	collection := e.QueryParam("collection")
-	rkey := e.QueryParam("rkey")
-	cidstr := e.QueryParam("cid")
+	query, err := xrpc.GetParams(e, "com.atproto.repo.getRecord")
+	if err != nil {
+		return xrpc.Write(e, err)
+	}
+	repo, collection, rkey, cidstr := query.String("repo"), query.String("collection"), query.String("rkey"), query.String("cid")
 
-	// repo may be a handle. One no account here holds finds no record.
+	// repo may be a handle.
 	did, err := s.repoParamDid(e, repo)
 	if errors.Is(err, errInvalidRepoIdent) {
 		return helpers.InputError(e, nil)
@@ -34,14 +36,14 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return helpers.ServerError(e, nil)
 	}
+	if err != nil || e.Get(repoNotServedKey) != nil {
+		return s.getRecordElsewhere(e)
+	}
 
 	params := []any{did, collection, rkey}
 	cidquery := ""
 
 	if cidstr != "" {
-		if err := lexsyntax.ValidCID(cidstr); err != nil {
-			return err
-		}
 		params = append(params, cidstr)
 		cidquery = " AND cid = ?"
 	}
@@ -54,11 +56,8 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	// A zero-row Scan leaves record zero-valued without an error, so an empty
 	// Did means the record is not stored on this PDS.
 	if record.Did == "" {
-		uri := "at://" + repo + "/" + collection + "/" + rkey
-		return e.JSON(400, map[string]string{
-			"error":   "RecordNotFound",
-			"message": "Could not locate record: " + uri,
-		})
+		return xrpc.Fail(e, http.StatusBadRequest, "RecordNotFound",
+			"Could not locate record: at://"+did+"/"+collection+"/"+rkey)
 	}
 
 	val, err := lexdata.DecodeStoredRecord(record.Value)
@@ -72,4 +71,19 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 		Cid:   record.Cid,
 		Value: val,
 	})
+}
+
+// getRecordElsewhere asks an AppView for a record of a repo that isn't served
+// here: our own, or the one the client names. It goes without a service token,
+// as the request needs no session.
+func (s *Server) getRecordElsewhere(e echo.Context) error {
+	const method = "com.atproto.repo.getRecord"
+	if s.config.FallbackProxy == "" {
+		return xrpc.InvalidRequest(e, "Could not locate record")
+	}
+	target, err := s.proxyTargetFor(e.Request(), method)
+	if err != nil {
+		return s.writeProxyError(e, err)
+	}
+	return s.forward(e, target, target.did, method)
 }

@@ -1,6 +1,8 @@
 package xrpc
 
 import (
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -104,3 +106,54 @@ func BenchmarkBody(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkJSON compares the serializer with echo's, which sends no ETag and no
+// length.
+func BenchmarkJSON(b *testing.B) {
+	type record struct {
+		URI   string         `json:"uri"`
+		CID   string         `json:"cid"`
+		Value map[string]any `json:"value"`
+	}
+	page := func(n int) any {
+		records := make([]record, n)
+		for i := range records {
+			records[i] = record{
+				URI:   fmt.Sprintf("at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.post/3jzfcijp%05d", i),
+				CID:   "bafyreidfayvfuwqa7qlnopdjiqrxzs6blmoeu4rujcjtnci5beludirz2a",
+				Value: map[string]any{"$type": "app.bsky.feed.post", "text": strings.Repeat("hello ", 40), "createdAt": "2026-01-01T00:00:00.000Z"},
+			}
+		}
+		return map[string]any{"records": records}
+	}
+	e := echo.New()
+	for _, n := range []int{1, 100} {
+		v := page(n)
+		for _, tc := range []struct {
+			name string
+			s    echo.JSONSerializer
+		}{{"xrpc", JSONSerializer{}}, {"echo", echo.DefaultJSONSerializer{}}} {
+			b.Run(fmt.Sprintf("%d records/%s", n, tc.name), func(b *testing.B) {
+				r := httptest.NewRequest("GET", "/xrpc/com.atproto.repo.listRecords", nil)
+				w := discard{}
+				b.ReportAllocs()
+				for b.Loop() {
+					clear(w)
+					c := e.NewContext(r, w)
+					c.Response().Header().Set("Content-Type", echo.MIMEApplicationJSON)
+					c.Response().Status = 200
+					if err := tc.s.Serialize(c, v, ""); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// discard is a response whose body nobody reads.
+type discard http.Header
+
+func (d discard) Header() http.Header         { return http.Header(d) }
+func (d discard) WriteHeader(int)             {}
+func (d discard) Write(b []byte) (int, error) { return len(b), nil }

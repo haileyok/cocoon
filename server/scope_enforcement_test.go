@@ -98,14 +98,14 @@ func repoActorFor(t *testing.T, s *Server, handle string) *models.RepoActor {
 func assertInsufficientScope(t *testing.T, code int, body []byte) {
 	t.Helper()
 	if code != 403 {
-		t.Fatalf("expected 403 insufficient_scope, got %d (body %s)", code, string(body))
+		t.Fatalf("expected 403 ScopeMissingError, got %d (body %s)", code, string(body))
 	}
 	var m map[string]string
 	if err := json.Unmarshal(body, &m); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
-	if m["error"] != "insufficient_scope" {
-		t.Fatalf("expected error insufficient_scope, got %q", m["error"])
+	if m["error"] != "ScopeMissingError" {
+		t.Fatalf("expected error ScopeMissingError, got %q", m["error"])
 	}
 }
 
@@ -185,7 +185,13 @@ func TestRepoWriteActualAction(t *testing.T) {
 			{"update cannot create", "update", "new", false, false},
 			{"update hint cannot create", "update", "new", true, false},
 			{"update hint existing", "update", "existing", true, true},
+			{"both create new", "create&action=update", "new", false, true},
+			{"both update existing", "create&action=update", "existing", false, true},
 		} {
+			if endpoint == "putRecord" {
+				// It may create or replace, so it takes both permissions.
+				tc.allowed = tc.action == "create&action=update"
+			}
 			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
 				s, account := endpointTestServer(t)
 				s.repoman = NewRepoMan(s)
@@ -197,7 +203,7 @@ func TestRepoWriteActualAction(t *testing.T) {
 				uploadTestBlob(t, s, account, "original media")
 				s.evtman = s.newTestEvtman(t)
 				before := importState(t, s, account.Did)
-				body := map[string]any{"repo": account.Did, "collection": "app.bsky.feed.post", "rkey": tc.key, "record": postRecord("replacement")}
+				body := map[string]any{"repo": account.Did, "collection": "app.bsky.feed.post", "rkey": tc.key, "record": postRecord("replacement"), "validate": false}
 				if tc.swap {
 					body["swapRecord"] = walkMstLeaves(t, s, account.Did)["app.bsky.feed.post/existing"].String()
 				}
@@ -206,7 +212,7 @@ func TestRepoWriteActualAction(t *testing.T) {
 					if tc.swap {
 						op = OpTypeUpdate
 					}
-					body = map[string]any{"repo": account.Did, "writes": []any{map[string]any{
+					body = map[string]any{"repo": account.Did, "validate": false, "writes": []any{map[string]any{
 						"$type": op, "collection": "app.bsky.feed.post", "rkey": tc.key, "value": postRecord("replacement"),
 					}}}
 				}
@@ -223,17 +229,16 @@ func TestRepoWriteActualAction(t *testing.T) {
 				// authorize the op as sent; a create of an existing key, or
 				// an update of a missing one, is refused as invalid.
 				refusal := ""
-				if endpoint != "putRecord" {
+				if endpoint == "createRecord" && tc.action == "update" {
+					tc.allowed = false // it only creates, whatever swapRecord says
+				} else if endpoint != "putRecord" {
 					switch tc.name {
-					case "create cannot replace":
+					case "create cannot replace", "both update existing":
 						refusal = "InvalidRequest"
 					case "update existing":
 						tc.allowed = false
 					case "update hint cannot create":
 						refusal = "InvalidRequest"
-						if endpoint == "createRecord" {
-							refusal = "InvalidSwap"
-						}
 					}
 				}
 				if refusal != "" {
@@ -302,9 +307,9 @@ func TestRepoWriteBatchAuthorization(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := importState(t, s, account.Did)
-			body := ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
-				{Type: tc.first.String(), Collection: "app.bsky.feed.post", Rkey: strPtr(tc.firstKey), Value: rmPostRecord("first")},
-				{Type: tc.second.String(), Collection: "app.bsky.feed.post", Rkey: strPtr(tc.secondKey), Value: rmPostRecord("second")},
+			body := ComAtprotoRepoApplyWritesInput{Repo: account.Did, Validate: new(bool), Writes: []ComAtprotoRepoApplyWritesItem{
+				{Type: tc.first.String(), Collection: "app.bsky.feed.post", Rkey: strPtr(tc.firstKey), Value: recordJSON(t, *rmPostRecord("first"))},
+				{Type: tc.second.String(), Collection: "app.bsky.feed.post", Rkey: strPtr(tc.secondKey), Value: recordJSON(t, *rmPostRecord("second"))},
 			}}
 			payload, err := json.Marshal(body)
 			if err != nil {

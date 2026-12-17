@@ -241,6 +241,7 @@ func TestCreateSessionReportsAuthFactorForTOTP(t *testing.T) {
 func signinPost(s *Server, form url.Values) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("POST", "/account/signin", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", "http://"+r.Host)
 	w := httptest.NewRecorder()
 	s.echo.ServeHTTP(w, r)
 	return w

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"database/sql"
@@ -40,7 +41,6 @@ import (
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/client"
-	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/oauth/scopes"
@@ -92,28 +92,33 @@ type Server struct {
 	// space notifications per service-auth issuer.
 	notifyRepoUpdateLimits spaceNotifyLimiter
 	notifyRevokedLimits    spaceNotifyLimiter
+	// spaceWriteLimiter counts each account's space writes, if it is enabled.
+	spaceWriteLimiter spaceWriteLimiter
 	// oauthLimits counts requests to the OAuth endpoints per endpoint and IP.
 	oauthLimits limitPool
 
-	http          *http.Client
-	httpd         *http.Server
-	listen        func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
-	mail          *mailyak.MailYak
-	mailLk        *sync.Mutex
-	echo          *echo.Echo
-	db            *db.DB
-	plcClient     *plc.Client
-	logger        *slog.Logger
-	config        *config
-	privateKey    *ecdsa.PrivateKey
-	publicJwk     jwk.Key
-	publicKid     string
-	repoman       *RepoMan
-	oauthProvider *provider.Provider
-	evtman        *firehose.EventManager
-	evtpersister  *DbPersister
-	passport      *identity.Passport
-	scopeResolver scopes.PermissionSetResolver
+	http   *http.Client
+	httpd  *http.Server
+	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
+	mail   *mailyak.MailYak
+	mailLk *sync.Mutex
+	echo   *echo.Echo
+	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
+	// requestBodyLimit doesn't. It is written only while routes are registered.
+	limitedAfterAuth map[string]bool
+	db               *db.DB
+	plcClient        *plc.Client
+	logger           *slog.Logger
+	config           *config
+	privateKey       *ecdsa.PrivateKey
+	publicJwk        jwk.Key
+	publicKid        string
+	repoman          *RepoMan
+	oauthProvider    *provider.Provider
+	evtman           *firehose.EventManager
+	evtpersister     *DbPersister
+	passport         *identity.Passport
+	scopeResolver    scopes.PermissionSetResolver
 	// spaceTypes resolves space type declarations; nil uses scopeResolver.
 	spaceTypes    scopes.SpaceTypeResolver
 	fallbackProxy string
@@ -125,7 +130,9 @@ type Server struct {
 	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
 	// handleUpdateLocks: DID -> *sync.Mutex; one handle update per account.
 	handleUpdateLocks sync.Map
-	relayStreams      relayStreams
+	// signupLocks: one signup at a time per handle.
+	signupLocks  keyedLocks
+	relayStreams relayStreams
 
 	// spaceJobs tracks notification fan-out and post-commit S3 cleanup.
 	spaceJobs spaceJobs
@@ -133,7 +140,8 @@ type Server struct {
 	spaceWorker spaceWorker
 	// spaceFetchHTTP fetches client metadata and JWKS for client
 	// attestations. Nil uses the SSRF-guarded client.
-	spaceFetchHTTP *http.Client
+	spaceFetchHTTP     *http.Client
+	attestationClients attestationClients
 	// spaceHTTP sends space requests to endpoints DID documents name
 	// (managing apps, notification recipients, space hosts). Nil uses the
 	// SSRF-guarded client.
@@ -223,6 +231,9 @@ type Args struct {
 
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
+	ModProxy          string
+	ReportProxy       string
+	AppViewCDNPattern string
 
 	// PlcURL is the PLC directory used for creating, updating, and resolving
 	// did:plc identities. Empty defaults to identity.DefaultPlcURL.
@@ -245,6 +256,9 @@ type Args struct {
 	// SpacesMigration paces publishing the #atproto_kem keys of accounts
 	// created before they existed.
 	SpacesMigration SpacesMigrationConfig
+
+	// SpaceWriteLimits limits each account's space writes by the hour and day.
+	SpaceWriteLimits bool
 }
 
 type config struct {
@@ -263,6 +277,9 @@ type config struct {
 	SessionCookieKey  string
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
+	ModProxy          string
+	ReportProxy       string
+	AppViewCDNPattern string
 	AgentPrincipals   []string
 	AgentsPerHour     int
 	SpacesMigration   SpacesMigrationConfig
@@ -448,6 +465,10 @@ func New(args *Args) (*Server, error) {
 		panic("SESSION SECRET WAS NOT SET. THIS IS REQUIRED. ")
 	}
 
+	if p := args.AppViewCDNPattern; p != "" && strings.Count(p, "%s") != 3 {
+		return nil, fmt.Errorf("appview cdn url pattern %q must have %%s three times", p)
+	}
+
 	plcURL, err := identity.NormalizePlcURL(args.PlcURL)
 	if err != nil {
 		return nil, err
@@ -478,9 +499,9 @@ func New(args *Args) (*Server, error) {
 	e.Use(browserSecurityHeaders)
 	e.Use(echo_session.Middleware(store))
 	e.Use(newHTTPMetricsMiddleware(args.Hostname, nil))
-	e.Use(clientClosedRequest)
 	e.Use(cors)
 	e.Use(compress)
+	e.Use(clientClosedRequest) // after compress, which answers errors
 
 	vdtor := validator.New()
 	vdtor.RegisterValidation("atproto-handle", func(fl validator.FieldLevel) bool {
@@ -510,14 +531,7 @@ func New(args *Args) (*Server, error) {
 
 	e.Validator = &CustomValidator{validator: vdtor}
 
-	httpd := &http.Server{
-		Addr: args.Addr,
-		// Bodies and responses have limits of their own, which allow for
-		// their size.
-		Handler:           defaultTransferLimits.handler(e),
-		ReadHeaderTimeout: time.Minute,
-		IdleTimeout:       5 * time.Minute,
-	}
+	httpd := newHTTPServer(args.Addr, e)
 
 	dbType := args.DbType
 	if dbType == "" {
@@ -591,14 +605,6 @@ func New(args *Args) (*Server, error) {
 	// OAuth client IDs are URLs chosen by the client, so no host is trusted.
 	oauthCli := outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceOAuthClientMetadata)
 
-	var nonceSecret []byte
-	maybeSecret, err := os.ReadFile("nonce.secret")
-	if err != nil && !os.IsNotExist(err) {
-		logger.Error("error attempting to read nonce secret", "error", err)
-	} else {
-		nonceSecret = maybeSecret
-	}
-
 	evtPersister, err := NewDbPersister(gdb, 72*time.Hour)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create event persister: %w", err)
@@ -633,6 +639,9 @@ func New(args *Args) (*Server, error) {
 			SessionCookieKey:  args.SessionCookieKey,
 			BlockstoreVariant: args.BlockstoreVariant,
 			FallbackProxy:     args.FallbackProxy,
+			ModProxy:          args.ModProxy,
+			ReportProxy:       cmp.Or(args.ReportProxy, args.ModProxy),
+			AppViewCDNPattern: args.AppViewCDNPattern,
 		},
 		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,
@@ -652,18 +661,13 @@ func New(args *Args) (*Server, error) {
 				Logger: args.Logger.With("component", "oauth-client-manager"),
 			},
 			DpopManagerArgs: dpop.ManagerArgs{
-				NonceSecret:           nonceSecret,
-				NonceRotationInterval: constants.NonceMaxRotationInterval / 3,
-				OnNonceSecretCreated: func(newNonce []byte) {
-					if err := os.WriteFile("nonce.secret", newNonce, 0644); err != nil {
-						logger.Error("error writing new nonce secret", "error", err)
-					}
-				},
-				Logger:   args.Logger.With("component", "dpop-manager"),
-				Hostname: args.Hostname,
+				NonceSecret: loadNonceSecret(nonceSecretPath, logger),
+				Logger:      args.Logger.With("component", "dpop-manager"),
+				Hostname:    args.Hostname,
 			},
 		}),
-		spacesMigration: newSpacesMigrationPublisher(args.SpacesMigration),
+		spacesMigration:   newSpacesMigrationPublisher(args.SpacesMigration),
+		spaceWriteLimiter: spaceWriteLimiter{enabled: args.SpaceWriteLimits},
 	}
 
 	// Like the reference PDS, which notifies its crawlers whenever it
@@ -701,12 +705,32 @@ func New(args *Args) (*Server, error) {
 	return s, nil
 }
 
+// handleMethod registers an XRPC method. Its lexicon says whether it is a GET or
+// a POST and what its parameters are. The order of checks is the reference's:
+// parameters, auth, the size of the body, the rate limit, the handler.
+func (s *Server) handleMethod(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
+	s.limitedAfterAuth["/xrpc/"+nsid] = true
+	xrpc.Handle(s.echo, nsid, limitBody(s.limitMethod(nsid, h)), auth...)
+}
+
+// forWebsockets serves a subscription. In the reference one isn't an HTTP route
+// at all, so other requests for it go where those for an unknown method go.
+func forWebsockets(h, others echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		if e.IsWebSocket() {
+			return h(e)
+		}
+		return others(e)
+	}
+}
+
 func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
 	// with addRoutes get the same limits and errors as production.
 	s.echo.HTTPErrorHandler = xrpc.ErrorHandler
 	s.echo.JSONSerializer = xrpc.JSONSerializer{}
-	s.echo.Use(requestBodyLimit)
+	s.limitedAfterAuth = map[string]bool{}
+	s.echo.Use(s.requestBodyLimit)
 
 	// static
 	if s.config.Version == "dev" {
@@ -725,13 +749,10 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/.well-known/oauth-authorization-server", s.handleOauthAuthorizationServer)
 	s.echo.GET("/robots.txt", s.handleRobots)
 
-	// method registers an XRPC method. Its lexicon says whether it is a GET or a
-	// POST and what its parameters are. The order of checks is the reference's:
-	// parameters, auth, the size of the body, the handler.
-	method := func(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
-		xrpc.Handle(s.echo, nsid, limitBody(h), auth...)
-	}
+	method := s.handleMethod
 	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
+	// what the server does with a request for a method it doesn't have
+	proxy := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(s.handleProxy))
 
 	// public
 	method("com.atproto.identity.resolveHandle", s.handleResolveHandle)
@@ -750,30 +771,27 @@ func (s *Server) addRoutes() {
 	method("com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
 	method("com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
-	method("com.atproto.sync.subscribeRepos", s.handleSyncSubscribeRepos)
+	method("com.atproto.sync.subscribeRepos", forWebsockets(s.handleSyncSubscribeRepos, proxy))
 	method("com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
-
-	// labels
-	method("com.atproto.label.queryLabels", s.handleLabelQueryLabels)
 
 	// account
 	s.echo.GET("/account", s.handleAccount)
 	s.echo.POST("/account/revoke", s.handleAccountRevoke)
 	s.echo.POST("/account/switch", s.handleAccountSwitchPost)
 	s.echo.GET("/account/signin", s.handleAccountSigninGet)
-	s.echo.POST("/account/signin", s.handleAccountSigninPost)
+	s.echo.POST("/account/signin", s.handleAccountSigninPost, s.requireSameOrigin)
 	s.echo.GET("/account/signin/verify", s.handleAccountSigninVerifyGet)
-	s.echo.POST("/account/signin/verify", s.handleAccountSigninVerifyPost)
+	s.echo.POST("/account/signin/verify", s.handleAccountSigninVerifyPost, s.requireSameOrigin)
 	s.echo.POST("/account/signout", s.handleAccountSignout)
 	s.echo.GET("/account/2fa", s.handleAccountTwoFactor)
 	s.echo.GET("/account/2fa/totp", s.handleAccountTwoFactorTOTPGet)
-	s.echo.POST("/account/2fa/totp", s.handleAccountTwoFactorTOTPPost)
+	s.echo.POST("/account/2fa/totp", s.handleAccountTwoFactorTOTPPost, s.requireSameOrigin)
 	s.echo.GET("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyGet)
-	s.echo.POST("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyPost)
-	s.echo.POST("/account/2fa/email-code", s.handleAccountTwoFactorEmailCode)
-	s.echo.POST("/account/2fa/remove", s.handleAccountTwoFactorRemove)
-	s.echo.POST("/account/2fa/backup-codes", s.handleAccountTwoFactorBackupCodes)
+	s.echo.POST("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyPost, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/email-code", s.handleAccountTwoFactorEmailCode, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/remove", s.handleAccountTwoFactorRemove, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/backup-codes", s.handleAccountTwoFactorBackupCodes, s.requireSameOrigin)
 
 	// oauth account
 	s.echo.GET("/oauth/jwks", s.handleOauthJwks)
@@ -824,7 +842,19 @@ func (s *Server) addRoutes() {
 	// stupid silly endpoints
 	method("app.bsky.actor.getPreferences", s.handleActorGetPreferences, session...)
 	method("app.bsky.actor.putPreferences", s.handleActorPutPreferences, session...)
+	method("app.bsky.notification.registerPush", s.handlePushRegistration, session...)
+	method("app.bsky.notification.unregisterPush", s.handlePushRegistration, session...)
 	method("app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, session...)
+	for nsid, rule := range readAfterWrites {
+		if !rule.brackets {
+			method(nsid, s.handleReadAfterWrite, session...)
+			continue
+		}
+		// As method does, but with bracketParams before anything else.
+		s.echo.GET("/xrpc/"+nsid, s.handleReadAfterWrite, append(append([]echo.MiddlewareFunc{
+			bracketParams, xrpc.CheckParams(lexicon.MethodFor(nsid)),
+		}, session...), refuseBody)...)
+	}
 	// The reference has no lexicon for this one.
 	xrpc.HandleMethod(s.echo, &lexicon.Method{NSID: "app.bsky.ageassurance.getState"}, s.handleAgeAssurance, session...)
 	// admin routes
@@ -836,8 +866,8 @@ func (s *Server) addRoutes() {
 	s.addSpaceRoutes()
 
 	// are there any routes that we should be allowing without auth? i dont think so but idk
-	s.echo.GET("/xrpc/*", s.handleProxy, session...)
-	s.echo.POST("/xrpc/*", s.handleProxy, session...)
+	s.echo.GET(proxyRoute, proxy)
+	s.echo.POST(proxyRoute, proxy)
 
 	xrpc.CompleteRoutes(s.echo)
 }
@@ -853,6 +883,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := gdb.AutoMigrate(
 		&models.Actor{},
 		&models.Repo{},
+		&models.PendingSignup{},
 		&models.InviteCode{},
 		&models.Session{},
 		&models.SessionRefreshToken{},
@@ -881,6 +912,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	}
 	if err := dropUnusedRecordIndexes(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
+	}
+	if err := migrateBacklinks(gdb, s.logger); err != nil {
+		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
@@ -929,6 +963,22 @@ func parseListenAddr(addr string) (network, address string, err error) {
 	}
 
 	return "tcp", addr, nil
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr: addr,
+		// Bodies and responses have limits of their own, which allow for
+		// their size.
+		Handler:           defaultTransferLimits.handler(handler),
+		ReadHeaderTimeout: time.Minute,
+		IdleTimeout:       5 * time.Minute,
+		// Node's limits, so the reference's: 16 KiB of URL and headers, and 1000
+		// headers. Node doesn't count what separates them. Go does, and allows 4096
+		// bytes more than this, which is room for the separators of 1000 headers.
+		MaxHeaderBytes:      16 << 10,
+		MaxHeaderValueCount: 1000,
+	}
 }
 
 // serveListener binds addr for the HTTP server. TCP listeners explicitly
@@ -1062,14 +1112,14 @@ func (s *Server) Serve(ctx context.Context) error {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.httpd.Serve(ln) }()
 
-	backupCtx, stopBackups := context.WithCancel(ctx)
-	var backups sync.WaitGroup
-	backups.Go(func() { s.backupRoutine(backupCtx) })
-	// Stopped and waited for with them, so that it is done with the database.
-	backups.Go(func() { s.sessionPruneRoutine(backupCtx) })
+	routinesCtx, stopRoutines := context.WithCancel(ctx)
+	var routines sync.WaitGroup
+	routines.Go(func() { s.backupRoutine(routinesCtx) })
+	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
+	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.pendingSignupRoutine(routinesCtx) })
+	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	s.startSpaceWorkers()
-	go s.spacesMigrationRoutine(ctx)
-	go s.oauthTokenCleanupRoutine(ctx)
 
 	s.notifyRelays(crawlTriggerStartup)
 
@@ -1082,8 +1132,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "error", httpErr)
 	}
 
-	// Stop backups even if HTTP failed while the parent context was still live.
-	stopBackups()
+	// Stop the routines even if HTTP failed while the parent context was still
+	// live.
+	stopRoutines()
 	// Drain HTTP and hijacked relay streams within the same budget. Leave the
 	// database open for handlers that outlive the deadline.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)
@@ -1108,7 +1159,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	<-streamsDone
 	// SQLite can finish a disk sync after cancellation. Let it release the
 	// snapshot and journal before the process exits, even after HTTP drains.
-	backups.Wait()
+	routines.Wait()
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}

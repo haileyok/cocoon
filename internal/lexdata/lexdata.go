@@ -4,11 +4,13 @@
 // Bytes on the wire are handled by atmos (strict DAG-CBOR) and encoding/json.
 // The value rules (blobs, legacy blobs, $link/$bytes, size limits, the JSON
 // rendering of CIDLink, Bytes and Blob) are atdata's, so records are parsed
-// and rendered exactly as before. Two entry points differ in how they treat
-// floats:
+// and rendered exactly as before. The entry points differ in what they take:
 //
-//   - ParseJSON (new writes) and DecodeCBOR reject non-integral numbers, as
-//     the atproto data model requires.
+//   - ParseInput (records clients write) follows the reference PDS, with its
+//     error messages.
+//   - ParseJSON (records made inside the server, and space records) and
+//     DecodeCBOR reject non-integral numbers, as the atproto data model
+//     requires.
 //   - DecodeStoredRecord (records already stored, or arriving in an imported
 //     repo) also accepts finite float64 values, which other PDSes have
 //     written in the wild (cocoon #62), the way the reference PDS does.

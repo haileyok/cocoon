@@ -27,21 +27,15 @@ type Nonce struct {
 type NonceArgs struct {
 	RotationInterval time.Duration
 	Secret           []byte
-	OnSecretCreated  func([]byte)
 }
 
 func NewNonce(args NonceArgs) *Nonce {
-	if args.RotationInterval == 0 {
-		args.RotationInterval = constants.NonceMaxRotationInterval / 3
-	}
-
-	if args.RotationInterval > constants.NonceMaxRotationInterval {
+	if args.RotationInterval == 0 || args.RotationInterval > constants.NonceMaxRotationInterval {
 		args.RotationInterval = constants.NonceMaxRotationInterval
 	}
 
 	if args.Secret == nil {
 		args.Secret = helpers.RandomBytes(constants.NonceSecretByteLength)
-		args.OnSecretCreated(args.Secret)
 	}
 
 	n := &Nonce{

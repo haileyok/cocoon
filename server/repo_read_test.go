@@ -120,6 +120,10 @@ func TestInactiveRepoReads(t *testing.T) {
 	if code, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
 		t.Fatalf("import: %d %s", code, msg)
 	}
+	head, err := cid.Cast(mustRepoActor(t, s, account.Did).Root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	uploadTestBlob(t, s, account, "staged media")
 	cache := identity.NewMemCache(10)
 	if err := cache.PutDoc(account.Did, &identity.DidDoc{Id: account.Did}); err != nil {
@@ -136,6 +140,7 @@ func TestInactiveRepoReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.config.AdminPassword = "test-admin-password"
+	s.config.FallbackProxy = ""
 	for _, inactive := range []bool{false, true} {
 		if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", account.Did).Update("deactivated", inactive).Error; err != nil {
 			t.Fatal(err)
@@ -143,7 +148,7 @@ func TestInactiveRepoReads(t *testing.T) {
 		for _, endpoint := range []string{
 			"sync.getRepo?did=" + account.Did,
 			"sync.getRecord?did=" + account.Did + "&collection=app.bsky.feed.post&rkey=one",
-			"sync.getBlocks?did=" + account.Did + "&cids=" + root.String(),
+			"sync.getBlocks?did=" + account.Did + "&cids=" + head.String(),
 			"sync.getLatestCommit?did=" + account.Did,
 			"sync.listBlobs?did=" + account.Did,
 			"sync.getBlob?did=" + account.Did + "&cid=" + blob.String(),
@@ -218,7 +223,11 @@ func TestInactiveRepoReads(t *testing.T) {
 						if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 							t.Fatal(err)
 						}
-						if body["error"] != "RepoDeactivated" {
+						want := "RepoDeactivated"
+						if strings.HasPrefix(endpoint, "repo.getRecord?") {
+							want = "InvalidRequest" // there is no AppView to ask for it
+						}
+						if body["error"] != want {
 							t.Fatalf("wrong error: %s", w.Body.String())
 						}
 					}

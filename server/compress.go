@@ -31,7 +31,7 @@ func compress(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
 		r, res := e.Request(), e.Response()
 		path := r.URL.Path
-		if r.Header.Get("Upgrade") != "" || path == "/account" || strings.HasPrefix(path, "/account/") || strings.HasPrefix(path, "/oauth/") {
+		if r.Header.Get("Upgrade") != "" || usesCookies(path) {
 			return next(e)
 		}
 		w := &compressWriter{
@@ -40,10 +40,16 @@ func compress(next echo.HandlerFunc) echo.HandlerFunc {
 			length:         -1,
 		}
 		res.Writer = w
-		// An error is answered by echo after this returns, to the writer itself.
 		defer func() { res.Writer = w.ResponseWriter }()
 		err := next(e)
-		if cerr := w.finish(err == nil); err == nil {
+		whole := err == nil
+		if err != nil && !res.Committed {
+			// Echo would answer it after this returns, past w. It leaves an
+			// error that has been answered alone.
+			e.Error(err)
+			whole = true
+		}
+		if cerr := w.finish(whole); err == nil {
 			err = cerr
 		}
 		return err

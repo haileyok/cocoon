@@ -82,8 +82,12 @@ func TestRepoReadChecksTheRepoServed(t *testing.T) {
 		for _, ident := range idents {
 			p, v := r.param, url.QueryEscape(ident)
 			named := p + "=" + v
-			if rec := get(r.method, named+r.rest); rec.Code != 400 || !strings.Contains(rec.Body.String(), "RepoTakendown") {
-				t.Errorf("%s?%s: %d %.200s, want RepoTakendown", r.method, named, rec.Code, rec.Body)
+			want := "RepoTakendown"
+			if r.method == "com.atproto.repo.getRecord" {
+				want = "Could not locate record" // it would ask the AppView, if there was one
+			}
+			if rec := get(r.method, named+r.rest); rec.Code != 400 || !strings.Contains(rec.Body.String(), want) {
+				t.Errorf("%s?%s: %d %.200s, want %s", r.method, named, rec.Code, rec.Body, want)
 			}
 			for _, q := range []string{
 				p + "=&" + named, p + "&" + named, named + "&" + p + "=", "=x&" + named, "&&" + named,

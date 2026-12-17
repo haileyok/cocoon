@@ -21,6 +21,7 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/space"
 	atcrypto "github.com/jcalabro/atmos/crypto"
@@ -298,7 +299,10 @@ func (p *spacePDS) newOAuthSession(a *actor, scope string) *dpopSession {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok := "oauth-" + uuid.NewString()
+	// Shaped as the endpoint's: once it is deleted, the shape decides how it is
+	// refused.
+	part := base64.RawURLEncoding.EncodeToString
+	tok := part([]byte(`{"alg":"ES256","typ":"at+jwt"}`)) + "." + part([]byte(`{"cnf":{"jkt":"`+jkt+`"},"jti":"`+uuid.NewString()+`"}`)) + "." + part([]byte("signature"))
 	row := provider.OauthToken{
 		ClientId:       "http://localhost",
 		Parameters:     provider.ParRequest{Scope: p.s.expandScopes(context.Background(), scope, a.did), DpopJkt: &jkt},
@@ -423,7 +427,7 @@ func (n *spaceNet) newMockService(serviceID string, respond func(*http.Request, 
 		t.Fatal(err)
 	}
 	m.key = k
-	m.did = "did:plc:" + strings.ToLower(strings.ReplaceAll(uuid.NewString(), "-", ""))[:24]
+	m.did = "did:plc:" + strings.ToLower(helpers.RandomVarchar(24))
 	doc := didDocFor(m.did, k, "")
 	doc.Service = []identity.DidDocService{{Id: "#" + serviceID, Type: "AtprotoSpaceService", ServiceEndpoint: m.url}}
 	n.dir.put(doc)

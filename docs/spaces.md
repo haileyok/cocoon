@@ -14,6 +14,10 @@ may read and write. Each member who writes keeps a space repo for it on their
 own PDS, and the space is the union of those repos. A record in a space is
 addressed as `at:space/{authority}/{spaceType}/{skey}/{author}/{collection}/{rkey}`.
 
+Records are checked as the account's public ones are: a record of a type whose
+lexicon this PDS has must match it (`validationStatus` is `valid`), and one of
+any other type is accepted as `unknown`, unless the app asked for validation.
+
 A space repo is a flat set of records rather than an MST. Its commit names the
 repo, space and rev and carries the digest of an LtHash set hash (`data`), but
 no signature. Instead the repo host authenticates each commit or record it
@@ -114,6 +118,7 @@ Settings:
 | `COCOON_SPACES_MIGRATION` | `enabled` | `enabled`, `disabled`, or `complete` once every key is published. When complete, `submitPlcOperation` refuses every operation without the key (`IncorrectKemKey`), and activation requires the document to name it. Before that, it refuses one only when the current document lists the key. |
 | `COCOON_SPACES_MIGRATION_PUBLISH_INTERVAL` | `4.5s` | Pause between two accounts. |
 | `COCOON_SPACES_MIGRATION_JITTER_WINDOW` | `24h` | Window the first publish starts within. |
+| `COCOON_SPACE_WRITE_LIMITS` | `false` | Limit each account's space writes, as the reference does with `PDS_RATE_LIMITS_ENABLED`: 5,000 points an hour and 35,000 a day. Creating a record costs 3, putting one or a member 2, and anything else 1. |
 
 ## OAuth
 
@@ -130,24 +135,24 @@ the reference. Sessions begun with an app password can't use spaces at all.
 
 ## Where Cocoon differs from the reference
 
-- **Record validation.** The reference validates space records against its
-  bundled schemas. Cocoon has no lexicon catalog, so a validated space write
-  always reports `unknown`, and `validate: true` refuses it. Every space
-  collection in the reference's tests behaves the same way.
 - **Takedowns.** A taken-down account's space repos aren't served and it
   can't write, manage its spaces or mint delegation tokens, as in the
   reference. A taken-down or deactivated space authority stops issuing
   credentials and listing writers (`RepoTakendown`, `RepoDeactivated`), but
-  keeps accepting repo update notifications. A taken-down account exports its
-  own spaces with its usual session, since Cocoon has no `allowTakendown`
-  sessions. Cocoon does not accept its admin password on the space read
-  methods.
+  keeps accepting repo update notifications. A takedown ends the account's
+  sessions. It can still export its spaces: a session created with
+  `allowTakendown` may call `listSpaces`, `exportSpaceMeta`, `getRepo`,
+  `listBlobs` and `getBlob` for its own repos. Cocoon does not accept its
+  admin password on the space read methods, which the reference does.
 - **One retry worker.** The reference elects a notification retry worker and
   leases spaces migration rows to several publishers. Cocoon runs each once in
   process. The worker also resends syncer notices (deletion and registration
   expiry).
-- **No rate limits.** The reference limits space writes per account and
-  notifications per sender. Cocoon has no rate limiter, for repo writes either.
+- **Rate limits.** `notifyRepoUpdate` and `notifyCredentialsRevoked` are
+  always limited per sender, with the reference's numbers. Space writes are
+  limited only if `COCOON_SPACE_WRITE_LIMITS` is set. In the reference one
+  setting, off by default, turns on every limit. Its limit on public repo
+  writes isn't here.
 - **No import settings.** The reference's `acceptingImports` and
   `maxImportSize` settings aren't here. Space imports take the same size
   limit as `com.atproto.repo.importRepo`.
@@ -160,9 +165,23 @@ the reference. Sessions begun with an app password can't use spaces at all.
   Cocoon's `space_writers.hash` and `space_notification_retries.hash` columns
   keep their names, so no data migration was needed.
 - **Outbound requests.** Managing-app checks and notifications go to
-  endpoints that DID documents name or that syncers register. Cocoon sends them with its SSRF-guarded
-  client, which refuses private and loopback addresses. The reference fetches
-  them with `safeFetch`.
+  endpoints that DID documents name or that syncers register. Cocoon sends
+  them with its SSRF-guarded client, which refuses private and loopback
+  addresses; the reference uses `safeFetch`. Both send only over https, to the
+  endpoint's origin: a path in the endpoint is ignored. No request to another
+  server is made while an account's writes or the database are held up, so a
+  slow or dead space host delays only the request that needs it.
+- **Client metadata must be JSON.** To check a client attestation, Cocoon
+  fetches the app's metadata from its `client_id` and refuses a response that
+  isn't `application/json`, so that a file or page one of a site's users
+  uploaded can't attest as an app of that site. The reference checks this only
+  for OAuth sign-in. Neither follows redirects. Both keep an app's metadata
+  and keys for up to an hour, so a key the app removed is accepted that long.
+- **`getRepo` is never torn.** The reference reads the records in pages while
+  it sends them, so a write during a large export makes an archive that does
+  not match its commit. Cocoon completes the archive first and starts over if
+  the repo changed. Past 4 MB it is kept in a temporary file (in `TMPDIR`),
+  not in memory.
 - **One process per database.** Like Cocoon's public repo writes, space writes
   and blob cleanup are serialized per account within one process. Running
   several Cocoon instances on one Postgres database could let blob cleanup race

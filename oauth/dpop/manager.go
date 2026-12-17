@@ -1,23 +1,19 @@
 package dpop
 
 import (
-	"crypto"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v4"
-	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/oauth/constants"
-	"github.com/lestrrat-go/jwx/v2/jwa"
-	"github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/haileyok/cocoon/oauth/jws"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 )
 
 type Manager struct {
@@ -44,7 +40,6 @@ const (
 type ManagerArgs struct {
 	NonceSecret           []byte
 	NonceRotationInterval time.Duration
-	OnNonceSecretCreated  func([]byte)
 	// Replay cache limits; a zero value means the default from constants.
 	ParProofLimits      ReplayLimits
 	TokenProofLimits    ReplayLimits
@@ -53,9 +48,58 @@ type ManagerArgs struct {
 	Hostname            string
 }
 
-var (
-	ErrUseDpopNonce = errors.New("use_dpop_nonce")
-)
+// ErrUseDpopNonce is wrapped by the error CheckProof returns for a proof
+// without a nonce, or with one that is no longer accepted.
+var ErrUseDpopNonce = errors.New("use_dpop_nonce")
+
+func useNonce(description string) error {
+	return oautherr.New("use_dpop_nonce", description, ErrUseDpopNonce)
+}
+
+// ErrNonceRequired asks for a proof with a nonce. It wraps ErrUseDpopNonce.
+var ErrNonceRequired = useNonce("Authorization server requires nonce in DPoP proof")
+
+// invalidProof is the 401 the reference gives for a proof it refuses.
+func invalidProof(description string, cause error) error {
+	return &oautherr.Error{
+		Code:            oautherr.InvalidDpopProof,
+		Description:     description,
+		Status:          http.StatusUnauthorized,
+		WWWAuthenticate: WWWAuthenticate(oautherr.InvalidDpopProof, description),
+		Cause:           cause,
+	}
+}
+
+// unverifiable is invalidProof for a proof that fails as a signed JWT. detail
+// is the reference's JWT library's message, or "" where that gives none.
+func unverifiable(detail string, cause error) error {
+	description := "Failed to verify DPoP proof"
+	if detail != "" {
+		description += ": " + detail
+	}
+	return invalidProof(description, cause)
+}
+
+// WWWAuthenticate is the DPoP challenge of a 401. Like the reference's, it
+// leaves out a description holding a double quote rather than escape it.
+func WWWAuthenticate(code, description string) string {
+	h := fmt.Sprintf(`DPoP algs="%s", error="%s"`, strings.Join(jws.Algs, " "), code)
+	if description != "" && !strings.Contains(description, `"`) {
+		h += fmt.Sprintf(`, error_description="%s"`, description)
+	}
+	return h
+}
+
+// ErrInvalidKeyBinding refuses a request that names another key than its proof's.
+var ErrInvalidKeyBinding = &oautherr.Error{
+	Code:            "invalid_token",
+	Description:     "Invalid DPoP key binding",
+	Status:          http.StatusUnauthorized,
+	WWWAuthenticate: WWWAuthenticate("invalid_token", "Invalid DPoP key binding"),
+}
+
+// ErrProofRequired refuses a request that needs a proof and has none.
+var ErrProofRequired = invalidProof("DPoP proof required", nil)
 
 func orReplayLimits(l ReplayLimits, max, perNamespace int) ReplayLimits {
 	if l == (ReplayLimits{}) {
@@ -77,7 +121,6 @@ func NewManager(args ManagerArgs) *Manager {
 		nonce: NewNonce(NonceArgs{
 			RotationInterval: args.NonceRotationInterval,
 			Secret:           args.NonceSecret,
-			OnSecretCreated:  args.OnNonceSecretCreated,
 		}),
 		oauthJTIs: NewReplayCache(
 			orReplayLimits(args.ParProofLimits, constants.ParProofReplayMax, constants.ParProofReplayPerClient),
@@ -98,7 +141,7 @@ func NewManager(args ManagerArgs) *Manager {
 }
 
 // ErrProofReplayed is returned when a DPoP proof's jti was already used.
-var ErrProofReplayed = errors.New("dpop proof replay detected")
+var ErrProofReplayed = invalidProof("DPoP proof replayed", nil)
 
 // ConsumeParProof records the jti of a proof accepted at PAR, against
 // clientID's share. Call it once the request has passed client
@@ -130,7 +173,12 @@ func (dm *Manager) RecordedProofs() int {
 }
 
 func consumeProof(c *ReplayCache, pool int, namespace string, p *Proof) error {
-	unique, err := c.Unique(pool, namespace, p.JTI, constants.DpopReplayTTL)
+	ttl := constants.DpopReplayTTL
+	if !p.acceptedUntil.IsZero() {
+		// The extra second covers the boundary.
+		ttl = p.acceptedUntil.Sub(c.now()) + time.Second
+	}
+	unique, err := c.Unique(pool, namespace, p.JTI, ttl)
 	if err != nil {
 		return err
 	}
@@ -140,8 +188,12 @@ func consumeProof(c *ReplayCache, pool int, namespace string, p *Proof) error {
 	return nil
 }
 
-// CheckProof validates the request's DPoP proof, if any. It does not record
-// the proof's jti: the caller must call ConsumeParProof, ConsumeTokenProof or
+// CheckProof validates the request's DPoP proof, if any, with the reference's
+// checks (dpop-manager.ts checkProof). The reference starts with the signature;
+// here it comes last, because anyone can send a proof, and checking a signature
+// costs far more than everything else. That shows only in a proof with several
+// things wrong, which may be told about another of them. The errors it returns for a bad proof are *oautherr.Error. It does not record the proof's
+// jti: the caller must call ConsumeParProof, ConsumeTokenProof or
 // ConsumeResourceProof once the request is otherwise valid, and before acting
 // on it.
 func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, accessToken *string) (*Proof, error) {
@@ -153,191 +205,124 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 		reqUrl = "https://" + dm.hostname + reqUrl
 	}
 
-	proof := extractProof(headers)
-	if proof == "" {
+	values := headers.Values("DPoP")
+	if len(values) == 0 {
 		return nil, nil
 	}
+	// Node joins repeated headers like this, so two proofs are not a JWT.
+	raw := strings.Join(values, ", ")
+	if raw == "" {
+		return nil, invalidProof("DPoP header cannot be empty", nil)
+	}
 
-	parser := jwt.NewParser(jwt.WithoutClaimsValidation())
-	var token *jwt.Token
-
-	token, _, err := parser.ParseUnverified(proof, jwt.MapClaims{})
+	proof, err := parseProofJWT(raw)
 	if err != nil {
-		return nil, fmt.Errorf("could not parse dpop proof jwt: %w", err)
+		return nil, err
 	}
+	claims := proof.claims
 
-	typ, _ := token.Header["typ"].(string)
-	if typ != "dpop+jwt" {
-		return nil, errors.New(`invalid dpop proof jwt: "typ" must be 'dpop+jwt'`)
-	}
-
-	dpopJwk, jwkOk := token.Header["jwk"].(map[string]any)
-	if !jwkOk {
-		return nil, errors.New(`invalid dpop proof jwt: "jwk" is missing in header`)
-	}
-
-	jwkb, err := json.Marshal(dpopJwk)
+	iat, err := dm.checkTimes(claims)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal jwk: %w", err)
+		return nil, err
 	}
 
-	key, err := jwk.ParseKey(jwkb)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse jwk: %w", err)
-	}
-
-	var pubKey any
-	if err := key.Raw(&pubKey); err != nil {
-		return nil, fmt.Errorf("failed to get raw public key: %w", err)
-	}
-
-	// Skip MapClaims.Valid's zero-leeway time checks and enforce iat/exp/nbf
-	// below with DpopCheckTolerance, as client_auth.go does for client assertions.
-	// Signature and algorithm verification still happen here.
-	verifier := jwt.NewParser(
-		jwt.WithValidMethods([]string{"ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"}),
-		jwt.WithoutClaimsValidation(),
-	)
-	token, err = verifier.Parse(proof, func(t *jwt.Token) (any, error) {
-		alg := t.Header["alg"].(string)
-
-		switch key.KeyType() {
-		case jwa.EC:
-			if !strings.HasPrefix(alg, "ES") {
-				return nil, fmt.Errorf("algorithm %s doesn't match EC key type", alg)
-			}
-		case jwa.RSA:
-			if !strings.HasPrefix(alg, "RS") && !strings.HasPrefix(alg, "PS") {
-				return nil, fmt.Errorf("algorithm %s doesn't match RSA key type", alg)
-			}
-		case jwa.OKP:
-			if alg != "EdDSA" {
-				return nil, fmt.Errorf("algorithm %s doesn't match OKP key type", alg)
-			}
-		}
-
-		return pubKey, nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("could not verify dpop proof jwt: %w", err)
-	}
-
-	if !token.Valid {
-		return nil, errors.New("dpop proof jwt is invalid")
-	}
-
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok {
-		return nil, errors.New("no claims in dpop proof jwt")
-	}
-
-	iat, iatOk := claims["iat"].(float64)
-	if !iatOk {
-		return nil, errors.New(`invalid dpop proof jwt: "iat" is missing`)
-	}
-
-	iatTime := time.Unix(int64(iat), 0)
-	now := dm.now()
-
-	if now.Sub(iatTime) > constants.DpopNonceMaxAge+constants.DpopCheckTolerance {
-		return nil, errors.New("dpop proof too old")
-	}
-
-	if iatTime.Sub(now) > constants.DpopCheckTolerance {
-		return nil, errors.New("dpop proof iat is in the future")
-	}
-
-	// DPoP proofs normally carry no exp/nbf, but honour them if present now that
-	// the parser no longer checks them.
-	if exp, ok := claims["exp"].(float64); ok && now.Sub(time.Unix(int64(exp), 0)) > constants.DpopCheckTolerance {
-		return nil, errors.New("dpop proof expired")
-	}
-
-	if nbf, ok := claims["nbf"].(float64); ok && time.Unix(int64(nbf), 0).Sub(now) > constants.DpopCheckTolerance {
-		return nil, errors.New("dpop proof is not valid yet")
+	nonce, isString := claims["nonce"].(string)
+	if _, present := claims["nonce"]; present && !isString {
+		return nil, invalidProof(`Invalid DPoP "nonce" type`, nil)
 	}
 
 	jti, _ := claims["jti"].(string)
 	if jti == "" {
-		return nil, errors.New(`invalid dpop proof jwt: "jti" is missing`)
+		return nil, invalidProof(`DPoP "jti" missing`, nil)
 	}
 
 	htm, _ := claims["htm"].(string)
-	if htm == "" {
-		return nil, errors.New(`invalid dpop proof jwt: "htm" is missing`)
-	}
-
 	if htm != reqMethod {
-		return nil, errors.New(`invalid dpop proof jwt: "htm" mismatch`)
+		return nil, invalidProof(`DPoP "htm" mismatch`, nil)
 	}
 
 	htu, _ := claims["htu"].(string)
 	if htu == "" {
-		return nil, errors.New(`invalid dpop proof jwt: "htu" is missing`)
+		return nil, invalidProof(`Invalid DPoP "htu" type`, nil)
+	}
+	if err := checkHtu(htu, reqUrl); err != nil {
+		return nil, err
 	}
 
-	parsedHtu, err := helpers.OauthParseHtu(htu)
-	if err != nil {
-		return nil, errors.New(`invalid dpop proof jwt: "htu" could not be parsed`)
-	}
-
-	u, _ := url.Parse(reqUrl)
-	if parsedHtu != helpers.OauthNormalizeHtu(u) {
-		return nil, fmt.Errorf(`invalid dpop proof jwt: "htu" mismatch. reqUrl: %s, parsed: %s, normalized: %s`, reqUrl, parsedHtu, helpers.OauthNormalizeHtu(u))
-	}
-
-	nonce, _ := claims["nonce"].(string)
 	if nonce == "" {
-		// reference impl checks if self.nonce is not null before returning an error, but we always have a
-		// nonce so we do not bother checking
-		return nil, ErrUseDpopNonce
+		return nil, ErrNonceRequired
+	}
+	if !dm.nonce.Check(nonce) {
+		return nil, useNonce(`DPoP "nonce" mismatch`)
 	}
 
-	if nonce != "" && !dm.nonce.Check(nonce) {
-		// dpop nonce mismatch
-		return nil, ErrUseDpopNonce
-	}
-
-	ath, _ := claims["ath"].(string)
-
+	ath, hasAth := claims["ath"]
 	if accessToken != nil && *accessToken != "" {
-		if ath == "" {
-			return nil, errors.New(`invalid dpop proof jwt: "ath" is required with access token`)
-		}
-
 		hash := sha256.Sum256([]byte(*accessToken))
 		if ath != base64.RawURLEncoding.EncodeToString(hash[:]) {
-			return nil, errors.New(`invalid dpop proof jwt: "ath" mismatch`)
+			return nil, invalidProof(`DPoP "ath" mismatch`, nil)
 		}
-	} else if ath != "" {
-		return nil, errors.New(`invalid dpop proof jwt: "ath" claim not allowed`)
+	} else if hasAth {
+		return nil, invalidProof(`DPoP "ath" claim not allowed`, nil)
 	}
 
-	thumbBytes, err := key.Thumbprint(crypto.SHA256)
+	jkt, err := proof.verify()
 	if err != nil {
-		return nil, fmt.Errorf("failed to calculate thumbprint: %w", err)
+		return nil, err
 	}
-
-	thumb := base64.RawURLEncoding.EncodeToString(thumbBytes)
 
 	return &Proof{
 		JTI: jti,
-		JKT: thumb,
+		JKT: jkt,
 		HTM: htm,
 		HTU: htu,
+		// Ages are whole seconds, so it passes until the next one.
+		acceptedUntil: time.Unix(int64(math.Floor(iat+maxProofAge.Seconds()))+1, 0),
 	}, nil
 }
 
-func extractProof(headers http.Header) string {
-	dpopHeaders := headers.Values("dpop")
-	switch len(dpopHeaders) {
-	case 0:
-		return ""
-	case 1:
-		return dpopHeaders[0]
-	default:
-		return ""
+// maxProofAge is how old an iat may be.
+const maxProofAge = constants.DpopProofMaxAge + constants.DpopClockTolerance
+
+// checkTimes checks iat, and exp and nbf if the proof has them, with the
+// reference's tolerance, and returns iat. It works in whole seconds, as the
+// reference does.
+func (dm *Manager) checkTimes(claims map[string]any) (iat float64, err error) {
+	now := float64(dm.now().Unix())
+	tolerance := constants.DpopClockTolerance.Seconds()
+
+	if _, ok := claims["iat"]; !ok {
+		return 0, unverifiable(`missing required "iat" claim`, nil)
 	}
+	iat, ok := claims["iat"].(float64)
+	if !ok {
+		return 0, unverifiable(`"iat" claim must be a number`, nil)
+	}
+	if v, ok := claims["nbf"]; ok {
+		nbf, ok := v.(float64)
+		if !ok {
+			return 0, unverifiable(`"nbf" claim must be a number`, nil)
+		}
+		if nbf > now+tolerance {
+			return 0, unverifiable(`"nbf" claim timestamp check failed`, nil)
+		}
+	}
+	if v, ok := claims["exp"]; ok {
+		exp, ok := v.(float64)
+		if !ok {
+			return 0, unverifiable(`"exp" claim must be a number`, nil)
+		}
+		if exp <= now-tolerance {
+			return 0, unverifiable(`"exp" claim timestamp check failed`, nil)
+		}
+	}
+	if now-iat > maxProofAge.Seconds() {
+		return 0, unverifiable(`"iat" claim timestamp check failed (too far in the past)`, nil)
+	}
+	if iat > now+tolerance {
+		return 0, unverifiable(`"iat" claim timestamp check failed (it should be in the past)`, nil)
+	}
+	return iat, nil
 }
 
 func (dm *Manager) NextNonce() string {
