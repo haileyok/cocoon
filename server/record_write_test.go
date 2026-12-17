@@ -191,7 +191,7 @@ func TestWritesRefuseBadRecordKeys(t *testing.T) {
 		"..":                     "Invalid record key",
 		"":                       "Invalid record key",
 		"a/b":                    "Invalid record key",
-		strings.Repeat("a", 513): "Invalid record key",
+		strings.Repeat("a", 513): "string too big (maximum 512, got 513) at $",
 		string(slur):             "Unacceptable slur in record key",
 	} {
 		for method, body := range map[string]string{
@@ -402,5 +402,40 @@ func TestCommitSizeLimit(t *testing.T) {
 	}
 	if !slices.Equal(left, []string{"d", "h"}) {
 		t.Fatalf("records left: %v", left)
+	}
+}
+
+// Bodies are judged by the methods' lexicons, with the reference's messages.
+// These are its answers to the same requests.
+func TestRecordWriteBodies(t *testing.T) {
+	s := newRecordWriteServer(t)
+	create := func(rest string) string {
+		return `{"repo":"$DID","collection":"com.example.foo","rkey":"x",` + rest + `}`
+	}
+	write := func(w string) string { return `{"repo":"$DID","writes":[` + w + `]}` }
+	const actions = `"com.atproto.repo.applyWrites#create", "com.atproto.repo.applyWrites#update" or "com.atproto.repo.applyWrites#delete"`
+	for _, tc := range []struct{ method, body, want string }{
+		{"createRecord", create(`"record":1`), "Expected object value type (got 1) at $.record"},
+		{"createRecord", create(`"record":{},"validate":"x"`), `Expected boolean value type (got "x") at $.validate`},
+		{"createRecord", create(`"record":{},"validate":null`), `Expected boolean value type (got null) at $.validate`},
+		{"createRecord", create(`"record":{},"rkey":null`), `Expected string value type (got null) at $.rkey`},
+		{"createRecord", create(`"Record":{}`), `Missing required key "record" at $`},
+		{"createRecord", create(`"record":{},"swapCommit":""`), `Invalid CID string (got "") at $.swapCommit`},
+		{"createRecord", create(`"record":{"a":1.5},"repo":"nope"`), `Invalid number (got 1.5)`},
+		{"putRecord", create(`"record":{},"repo":"did:"`), `Invalid AT identifier (got "did:") at $.repo`},
+		{"putRecord", create(`"record":{},"collection":"foo"`), `Invalid NSID (got "foo") at $.collection`},
+		{"deleteRecord", create(`"rkey":"."`), `Invalid record key (got ".") at $.rkey`},
+		{"applyWrites", `{"repo":"$DID"}`, `Missing required key "writes" at $`},
+		{"applyWrites", write(`{"$type":"#create"}`), `Expected one of ` + actions + ` (got "#create") at $.writes[0].$type`},
+		{"applyWrites", write(`{"$type":null}`), `Invalid $type property (object)`},
+		{"applyWrites", write(`{"$type":"com.atproto.repo.applyWrites#create","collection":"com.example.foo"}`), `Missing required key "value" at $.writes[0]`},
+		{"applyWrites", write(`{"$type":"com.atproto.repo.applyWrites#delete","collection":"foo","rkey":"x"},{"$type":"com.atproto.repo.applyWrites#delete","collection":"a b","rkey":"x"}`), `Invalid NSID (got "a b") at $.writes[1].collection`},
+	} {
+		if code, out := s.post(t, tc.method, tc.body); code != 400 || out["error"] != "InvalidRequest" || out["message"] != tc.want {
+			t.Errorf("%s %s:\n%d %v, want\n400 %s", tc.method, tc.body, code, out, tc.want)
+		}
+	}
+	if n := len(s.records(t)); n != 0 {
+		t.Fatalf("%d records were stored", n)
 	}
 }

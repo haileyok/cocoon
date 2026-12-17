@@ -286,7 +286,7 @@ func TestApplyWritesUnknownType(t *testing.T) {
 			w["$type"] = "com.atproto.repo.applyWrites#upsert"
 		}
 	}
-	expectRejected(t, s, did, "Action not supported: com.atproto.repo.applyWrites#upsert", func() *httptest.ResponseRecorder {
+	expectRejected(t, s, did, `Expected one of "com.atproto.repo.applyWrites#create", "com.atproto.repo.applyWrites#update" or "com.atproto.repo.applyWrites#delete" (got "com.atproto.repo.applyWrites#upsert") at $.writes[1].$type`, func() *httptest.ResponseRecorder {
 		return applyWritesReq(t, s, did, mustJSON(t, map[string]any{"repo": did, "writes": createOps(2, bogus)}))
 	})
 	t.Run("repoman", func(t *testing.T) {

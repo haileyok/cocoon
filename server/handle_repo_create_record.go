@@ -5,16 +5,17 @@ import (
 	"fmt"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
 type ComAtprotoRepoCreateRecordInput struct {
-	Repo       string          `json:"repo" validate:"required"`
-	Collection string          `json:"collection" validate:"required,atproto-nsid"`
+	Repo       string          `json:"repo"`
+	Collection string          `json:"collection"`
 	Rkey       *string         `json:"rkey,omitempty"`
 	Validate   *bool           `json:"validate,omitempty"`
-	Record     json.RawMessage `json:"record" validate:"required"`
+	Record     json.RawMessage `json:"record"`
 	SwapCommit json.RawMessage `json:"swapCommit,omitempty"`
 }
 
@@ -25,14 +26,8 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 	repo := e.Get("repo").(*models.RepoActor)
 
 	var req ComAtprotoRepoCreateRecordInput
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := e.Validate(req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
+	if err := bindRecordWrite(e, "com.atproto.repo.createRecord", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
 	record, err := parseRecordInput(req.Record, "record")

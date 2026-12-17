@@ -7,6 +7,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
@@ -59,17 +60,15 @@ func parseRepoSwap(raw json.RawMessage, nullable bool) (*repoSwap, error) {
 }
 
 type ComAtprotoRepoApplyWritesInput struct {
-	Repo       string                          `json:"repo" validate:"required"`
+	Repo       string                          `json:"repo"`
 	Validate   *bool                           `json:"validate,omitempty"`
-	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes" validate:"dive"`
+	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes"`
 	SwapCommit json.RawMessage                 `json:"swapCommit,omitempty"`
 }
 
 type ComAtprotoRepoApplyWritesItem struct {
-	Type string `json:"$type"`
-	// Checked by RepoMan.applyWrites: an NSID for creates and updates, any
-	// valid MST key for deletes (older cocoon stored other collections).
-	Collection string          `json:"collection" validate:"required"`
+	Type       string          `json:"$type"`
+	Collection string          `json:"collection"`
 	Rkey       *string         `json:"rkey,omitempty"`
 	Value      json.RawMessage `json:"value,omitempty"`
 }
@@ -84,14 +83,8 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 	logger := s.logger.With("name", "handleRepoApplyWrites")
 
 	var req ComAtprotoRepoApplyWritesInput
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := e.Validate(req); err != nil || req.Writes == nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
+	if err := bindRecordWrite(e, "com.atproto.repo.applyWrites", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
 	repo := e.Get("repo").(*models.RepoActor)

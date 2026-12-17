@@ -96,7 +96,8 @@ func TestRepoSwapPreconditions(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						body[field] = encoded
+						// The lexicon's CIDs are base32, as on the reference.
+						body[field], wantError = encoded, "InvalidRequest"
 					case "stale", "unchanged-stale":
 						body[field], wantError = stale.String(), "InvalidSwap"
 						if mode == "unchanged-stale" && endpoint == "putRecord" {

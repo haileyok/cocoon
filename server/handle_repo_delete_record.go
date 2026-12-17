@@ -5,14 +5,15 @@ import (
 	"fmt"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
 type ComAtprotoRepoDeleteRecordInput struct {
-	Repo       string          `json:"repo" validate:"required"`
-	Collection string          `json:"collection" validate:"required,atproto-nsid"`
-	Rkey       string          `json:"rkey" validate:"required,atproto-rkey"`
+	Repo       string          `json:"repo"`
+	Collection string          `json:"collection"`
+	Rkey       string          `json:"rkey"`
 	SwapRecord json.RawMessage `json:"swapRecord,omitempty"`
 	SwapCommit json.RawMessage `json:"swapCommit,omitempty"`
 }
@@ -24,14 +25,8 @@ func (s *Server) handleDeleteRecord(e echo.Context) error {
 	repo := e.Get("repo").(*models.RepoActor)
 
 	var req ComAtprotoRepoDeleteRecordInput
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := e.Validate(req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
+	if err := xrpc.Bind(e, "com.atproto.repo.deleteRecord", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
 	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
