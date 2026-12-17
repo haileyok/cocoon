@@ -341,7 +341,7 @@ func (r *racer) follow(rnd *mrand.Rand, url string, last *atomic.Int64) *repomod
 	for {
 		conn, _, err := websocket.DefaultDialer.Dial(fmt.Sprintf("%s?cursor=%d", url, c.Cursor), nil)
 		r.must(err, "dial")
-		frames := rnd.IntN(60)
+		frames := rnd.IntN(12)
 		for i := 0; ; i++ {
 			if end := last.Load(); end != 0 && c.Cursor >= end {
 				_ = conn.Close()
@@ -402,10 +402,12 @@ func race(t *testing.T, mdb *modelDB, seed uint64) (failure string) {
 		r.accts = append(r.accts, &raceAccount{mAccount: a, token: a.token, steady: i < 2})
 	}
 	// Hold some broadcasts back, so that a commit that does not wait its turn
-	// overtakes them. Without this the window is too short to be hit.
+	// overtakes them, and relays connect while events are stored but not yet
+	// sent. Without this the windows are too short to be hit. Status changes
+	// store several events at once, so they always wait.
 	send := w.s.evtpersister.Broadcast
 	w.s.evtpersister.Broadcast = func(e *firehose.Event) {
-		if mrand.IntN(8) == 0 {
+		if e.RepoAccount != nil || mrand.IntN(8) == 0 {
 			time.Sleep(3 * time.Millisecond)
 		}
 		send(e)
