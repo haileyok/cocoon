@@ -161,6 +161,8 @@ func (s *Server) deliverNotify(ctx context.Context, body notifyRepoUpdateBody) e
 	}
 	if _, err := s.getRepoActorByDid(ctx, ref.Authority); err == nil {
 		return s.processNotifyRepoUpdate(ctx, body)
+	} else if !notFound(err) {
+		return err
 	}
 	target, err := s.resolveNotifyTarget(ctx, body.Repo, ref.HostAud(), lxmNotifyRepoUpdate)
 	if err != nil {
@@ -649,8 +651,13 @@ func (s *Server) retryNotifyOne(ctx context.Context, r models.SpaceNotificationR
 		return
 	}
 	repo, err := s.getRepoActorByDid(ctx, r.Repo)
-	if err != nil {
+	if notFound(err) {
 		s.clearNotifyRetry(ctx, r.Repo, r.Space, r.RepoRev)
+		return
+	}
+	if err != nil {
+		s.logger.Warn("space notification retry failed", "space", r.Space, "repo", r.Repo, "error", err)
+		s.rescheduleNotify(ctx, r)
 		return
 	}
 	if repo.Repo.Deactivated || repo.Repo.TakedownRef != nil {
