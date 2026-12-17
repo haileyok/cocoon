@@ -32,7 +32,9 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexicon"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
 	"github.com/haileyok/cocoon/metrics"
@@ -358,11 +360,23 @@ func (t *TemplateRenderer) Render(w io.Writer, name string, data any, c echo.Con
 	return t.templates.ExecuteTemplate(w, name, data)
 }
 
+// gorm's Scan takes the statement to log from a package-level recorder, whose
+// filter keeps bound values unless it is replaced. It is set once, here, because
+// it is shared by every gorm connection in the process.
+func init() {
+	gormlogger.RecorderParamsFilter = func(_ context.Context, sql string, _ ...any) (string, []any) {
+		return sql, nil
+	}
+}
+
 // NewGormLogger returns a gorm logger that emits through the given slog logger,
 // so database logs are structured like the rest of the server's output. It
 // logs failed queries and queries slower than 200ms. Record not found is
 // left to callers, which treat it as an ordinary result. SQL is logged with
 // placeholders, never bound values: those can be DIDs, emails, tokens or codes.
+//
+// Scan logs through a recorder of gorm's own, which ignores the logger's
+// ParameterizedQueries. See init.
 func NewGormLogger(logger *slog.Logger) gormlogger.Interface {
 	return gormlogger.NewSlogLogger(logger.With("component", "gorm"), gormlogger.Config{
 		SlowThreshold:             200 * time.Millisecond,
@@ -695,7 +709,8 @@ func New(args *Args) (*Server, error) {
 
 func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
-	// with addRoutes get the same limits as production.
+	// with addRoutes get the same limits and errors as production.
+	s.echo.HTTPErrorHandler = xrpc.ErrorHandler
 	s.echo.Use(requestBodyLimit)
 
 	// static
@@ -715,29 +730,36 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/.well-known/oauth-authorization-server", s.handleOauthAuthorizationServer)
 	s.echo.GET("/robots.txt", s.handleRobots)
 
-	// public
-	s.echo.GET("/xrpc/com.atproto.identity.resolveHandle", s.handleResolveHandle)
-	s.echo.POST("/xrpc/com.atproto.server.createAccount", s.handleCreateAccount)
-	s.echo.POST("/xrpc/com.atproto.server.createSession", s.handleCreateSession)
-	s.echo.GET("/xrpc/com.atproto.server.describeServer", s.handleDescribeServer)
-	s.echo.POST("/xrpc/com.atproto.server.reserveSigningKey", s.handleServerReserveSigningKey)
-	s.echo.POST("/xrpc/com.atproto.server.reserveKemKey", s.handleServerReserveKemKey)
+	// method registers an XRPC method. Its lexicon says whether it is a GET or a
+	// POST and what its parameters are.
+	method := func(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
+		xrpc.Handle(s.echo, nsid, h, auth...)
+	}
+	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
 
-	s.echo.GET("/xrpc/com.atproto.repo.describeRepo", s.handleDescribeRepo, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.listRepos", s.handleListRepos)
-	s.echo.GET("/xrpc/com.atproto.repo.listRecords", s.handleListRecords, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.repo.getRecord", s.handleRepoGetRecord, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getRecord", s.handleSyncGetRecord, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getBlocks", s.handleGetBlocks, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
-	s.echo.GET("/xrpc/com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.subscribeRepos", s.handleSyncSubscribeRepos)
-	s.echo.GET("/xrpc/com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
+	// public
+	method("com.atproto.identity.resolveHandle", s.handleResolveHandle)
+	method("com.atproto.server.createAccount", s.handleCreateAccount)
+	method("com.atproto.server.createSession", s.handleCreateSession)
+	method("com.atproto.server.describeServer", s.handleDescribeServer)
+	method("com.atproto.server.reserveSigningKey", s.handleServerReserveSigningKey)
+	method("com.atproto.server.reserveKemKey", s.handleServerReserveKemKey)
+
+	method("com.atproto.repo.describeRepo", s.handleDescribeRepo, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.listRepos", s.handleListRepos)
+	method("com.atproto.repo.listRecords", s.handleListRecords, s.handleRepoReadMiddleware)
+	method("com.atproto.repo.getRecord", s.handleRepoGetRecord, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getRecord", s.handleSyncGetRecord, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getBlocks", s.handleGetBlocks, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
+	method("com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.subscribeRepos", s.handleSyncSubscribeRepos)
+	method("com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
 
 	// labels
-	s.echo.GET("/xrpc/com.atproto.label.queryLabels", s.handleLabelQueryLabels)
+	method("com.atproto.label.queryLabels", s.handleLabelQueryLabels)
 
 	// account
 	s.echo.GET("/account", s.handleAccount)
@@ -768,53 +790,57 @@ func (s *Server) addRoutes() {
 	s.echo.POST("/oauth/revoke", s.handleOauthRevoke, s.oauthRateLimit("revoke"), s.oauthProvider.BaseMiddleware)
 
 	// authed
-	s.echo.GET("/xrpc/com.atproto.server.getSession", s.handleGetSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.refreshSession", s.handleRefreshSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.deleteSession", s.handleDeleteSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/com.atproto.identity.getRecommendedDidCredentials", s.handleGetRecommendedDidCredentials, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.updateHandle", s.handleIdentityUpdateHandle, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.requestPlcOperationSignature", s.handleIdentityRequestPlcOperationSignature, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.signPlcOperation", s.handleSignPlcOperation, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.submitPlcOperation", s.handleSubmitPlcOperation, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.confirmEmail", s.handleServerConfirmEmail, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.requestEmailConfirmation", s.handleServerRequestEmailConfirmation, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.requestPasswordReset", s.handleServerRequestPasswordReset) // AUTH NOT REQUIRED FOR THIS ONE
-	s.echo.POST("/xrpc/com.atproto.server.requestEmailUpdate", s.handleServerRequestEmailUpdate, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.resetPassword", s.handleServerResetPassword)
-	s.echo.POST("/xrpc/com.atproto.server.updateEmail", s.handleServerUpdateEmail, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/com.atproto.server.getServiceAuth", s.handleServerGetServiceAuth, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/com.atproto.server.checkAccountStatus", s.handleServerCheckAccountStatus, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.deactivateAccount", s.handleServerDeactivateAccount, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.activateAccount", s.handleServerActivateAccount, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.requestAccountDelete", s.handleServerRequestAccountDelete, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.deleteAccount", s.handleServerDeleteAccount)
+	method("com.atproto.server.getSession", s.handleGetSession, session...)
+	method("com.atproto.server.refreshSession", s.handleRefreshSession, session...)
+	method("com.atproto.server.deleteSession", s.handleDeleteSession, session...)
+	method("com.atproto.identity.getRecommendedDidCredentials", s.handleGetRecommendedDidCredentials, session...)
+	method("com.atproto.identity.updateHandle", s.handleIdentityUpdateHandle, session...)
+	method("com.atproto.identity.requestPlcOperationSignature", s.handleIdentityRequestPlcOperationSignature, session...)
+	method("com.atproto.identity.signPlcOperation", s.handleSignPlcOperation, session...)
+	method("com.atproto.identity.submitPlcOperation", s.handleSubmitPlcOperation, session...)
+	method("com.atproto.server.confirmEmail", s.handleServerConfirmEmail, session...)
+	method("com.atproto.server.requestEmailConfirmation", s.handleServerRequestEmailConfirmation, session...)
+	method("com.atproto.server.requestPasswordReset", s.handleServerRequestPasswordReset) // AUTH NOT REQUIRED FOR THIS ONE
+	method("com.atproto.server.requestEmailUpdate", s.handleServerRequestEmailUpdate, session...)
+	method("com.atproto.server.resetPassword", s.handleServerResetPassword)
+	method("com.atproto.server.updateEmail", s.handleServerUpdateEmail, session...)
+	s.echo.GET("/xrpc/com.atproto.server.getServiceAuth", s.handleServerGetServiceAuth,
+		append([]echo.MiddlewareFunc{wholeServiceAuthExp, xrpc.CheckParams(lexicon.MethodFor("com.atproto.server.getServiceAuth"))}, session...)...)
+	method("com.atproto.server.checkAccountStatus", s.handleServerCheckAccountStatus, session...)
+	method("com.atproto.server.deactivateAccount", s.handleServerDeactivateAccount, session...)
+	method("com.atproto.server.activateAccount", s.handleServerActivateAccount, session...)
+	method("com.atproto.server.requestAccountDelete", s.handleServerRequestAccountDelete, session...)
+	method("com.atproto.server.deleteAccount", s.handleServerDeleteAccount)
 
 	// repo
-	s.echo.GET("/xrpc/com.atproto.repo.listMissingBlobs", s.handleListMissingBlobs, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.createRecord", s.handleCreateRecord, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.putRecord", s.handlePutRecord, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/"+createAgentNSID, s.handleCreateAgentXrpc, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.deleteRecord", s.handleDeleteRecord, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.applyWrites", s.handleApplyWrites, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.uploadBlob", s.handleRepoUploadBlob, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.importRepo", s.handleRepoImportRepo, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	method("com.atproto.repo.listMissingBlobs", s.handleListMissingBlobs, session...)
+	method("com.atproto.repo.createRecord", s.handleCreateRecord, session...)
+	method("com.atproto.repo.putRecord", s.handlePutRecord, session...)
+	method(createAgentNSID, s.handleCreateAgentXrpc, session...)
+	method("com.atproto.repo.deleteRecord", s.handleDeleteRecord, session...)
+	method("com.atproto.repo.applyWrites", s.handleApplyWrites, session...)
+	method("com.atproto.repo.uploadBlob", s.handleRepoUploadBlob, session...)
+	method("com.atproto.repo.importRepo", s.handleRepoImportRepo, session...)
 
 	// stupid silly endpoints
-	s.echo.GET("/xrpc/app.bsky.actor.getPreferences", s.handleActorGetPreferences, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/app.bsky.actor.putPreferences", s.handleActorPutPreferences, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/app.bsky.ageassurance.getState", s.handleAgeAssurance, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	method("app.bsky.actor.getPreferences", s.handleActorGetPreferences, session...)
+	method("app.bsky.actor.putPreferences", s.handleActorPutPreferences, session...)
+	method("app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, session...)
+	// The reference has no lexicon for this one.
+	xrpc.HandleMethod(s.echo, &lexicon.Method{NSID: "app.bsky.ageassurance.getState"}, s.handleAgeAssurance, session...)
 	// admin routes
-	s.echo.POST("/xrpc/com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.createInviteCodes", s.handleCreateInviteCodes, s.handleAdminMiddleware)
-	s.echo.GET("/xrpc/com.atproto.admin.getSubjectStatus", s.handleAdminGetSubjectStatus, s.handleModeratorMiddleware)
-	s.echo.POST("/xrpc/com.atproto.admin.updateSubjectStatus", s.handleAdminUpdateSubjectStatus, s.handleModeratorMiddleware)
+	method("com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)
+	method("com.atproto.server.createInviteCodes", s.handleCreateInviteCodes, s.handleAdminMiddleware)
+	method("com.atproto.admin.getSubjectStatus", s.handleAdminGetSubjectStatus, s.handleModeratorMiddleware)
+	method("com.atproto.admin.updateSubjectStatus", s.handleAdminUpdateSubjectStatus, s.handleModeratorMiddleware)
 
 	s.addSpaceRoutes()
 
 	// are there any routes that we should be allowing without auth? i dont think so but idk
-	s.echo.GET("/xrpc/*", s.handleProxy, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/*", s.handleProxy, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	s.echo.GET("/xrpc/*", s.handleProxy, session...)
+	s.echo.POST("/xrpc/*", s.handleProxy, session...)
+
+	xrpc.CompleteRoutes(s.echo)
 }
 
 // Migrate runs the database migrations Serve applies at startup, so offline

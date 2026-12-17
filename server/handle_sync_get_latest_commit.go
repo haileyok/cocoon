@@ -2,9 +2,9 @@ package server
 
 import (
 	"errors"
+	"fmt"
 
-	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -17,18 +17,18 @@ type ComAtprotoSyncGetLatestCommitResponse struct {
 func (s *Server) handleSyncGetLatestCommit(e echo.Context) error {
 	ctx := e.Request().Context()
 
-	did := e.QueryParam("did")
-	if did == "" {
-		return helpers.InputError(e, nil)
+	params, err := xrpc.GetParams(e, "com.atproto.sync.getLatestCommit")
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
+	did := params.String("did")
 
 	urepo, err := s.getRepoActorByDid(ctx, did)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
+		return xrpc.Fail(e, 400, "RepoNotFound", "Could not find repo for DID: "+did)
 	}
 	if err != nil {
-		s.logger.Error("error looking up repo", "endpoint", "com.atproto.sync.getLatestCommit", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("looking up repo: %w", err))
 	}
 
 	c, err := repoRootCID(urepo.Root)

@@ -140,7 +140,7 @@ func TestProtectedMethodsNeedASession(t *testing.T) {
 		"/xrpc/com.atproto.server.createAppPassword",
 		"/xrpc/com.atproto.server.listAppPasswords",
 		"/xrpc/com.atproto.admin.sendEmail",
-		"/xrpc/com.atproto.server.GETSESSION",
+		"/xrpc/com.atproto.server.LISTAPPPASSWORDS",
 	} {
 		h := map[string]string{"atproto-proxy": headers["atproto-proxy"], "Authorization": session["Authorization"]}
 		w := serve(s, http.MethodPost, target, "{}", h)

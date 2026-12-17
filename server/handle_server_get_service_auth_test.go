@@ -115,7 +115,7 @@ func TestGetServiceAuthPermissions(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.want == 400 {
-				if w.Body.String() != "{\"error\":\"InvalidRequest\"}\n" {
+				if w.Body.String() != `{"error":"InvalidRequest","message":"Invalid Request"}` {
 					t.Fatalf("unexpected validation response: %q", w.Body.String())
 				}
 				return
