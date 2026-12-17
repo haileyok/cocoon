@@ -157,7 +157,7 @@ func (s *Server) openUpstream(e echo.Context, target proxyTarget, aud, lxm, acce
 	dest = &url.URL{Scheme: dest.Scheme, Host: dest.Host, Path: in.URL.Path, RawPath: in.URL.RawPath, RawQuery: in.URL.RawQuery}
 
 	var body io.Reader
-	if in.Method == http.MethodPost {
+	if in.Method == http.MethodPost && in.ContentLength != 0 {
 		body = in.Body
 	}
 	// The inbound context is carried over so a client that disconnects cancels
@@ -173,6 +173,7 @@ func (s *Server) openUpstream(e echo.Context, target proxyTarget, aud, lxm, acce
 		req.ContentLength = in.ContentLength
 	}
 	req.Header.Set("Accept-Encoding", acceptEncoding)
+	req.Header.Set("User-Agent", "") // none, rather than Go's
 	if repo, ok := e.Get("repo").(*models.RepoActor); ok {
 		token, err := mintServiceToken(repo, aud, lxm)
 		if err != nil {

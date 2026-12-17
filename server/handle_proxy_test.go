@@ -377,3 +377,35 @@ func TestCopyProxyHeaders(t *testing.T) {
 		})
 	}
 }
+
+// The upstream used to see Go's User-Agent, and a POST without a body arrived
+// without a Content-Length.
+func TestProxyRequestHeaders(t *testing.T) {
+	s, _, auth, up := newUpstreamServer(t, nil, answerJSON(`{}`))
+	auth["User-Agent"] = "client/1.0"
+	for _, tc := range []struct {
+		method, body, length string
+	}{{"GET", "", ""}, {"POST", "", "0"}, {"POST", `{"a":1}`, "7"}} {
+		r := httptest.NewRequest(tc.method, "/xrpc/app.bsky.example.method", strings.NewReader(tc.body))
+		r.Body = io.NopCloser(r.Body) // the request logger wraps it, so an empty one isn't http.NoBody
+		for name, value := range auth {
+			r.Header.Set(name, value)
+		}
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("%s: %d %s", tc.method, w.Code, w.Body)
+		}
+		calls := up.take()
+		if len(calls) != 1 || calls[0].body != tc.body {
+			t.Fatalf("%s: upstream saw %+v", tc.method, calls)
+		}
+		h := calls[0].header
+		if _, sent := h["User-Agent"]; sent {
+			t.Errorf("%s: sent User-Agent %q", tc.method, h.Get("User-Agent"))
+		}
+		if got := h.Get("Content-Length"); got != tc.length {
+			t.Errorf("%s %q: Content-Length %q, want %q", tc.method, tc.body, got, tc.length)
+		}
+	}
+}
