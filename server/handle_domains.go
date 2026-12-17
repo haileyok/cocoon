@@ -2,10 +2,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/labstack/echo/v4"
 )
 
@@ -55,9 +58,13 @@ func (s *Server) isServiceHandle(handle string) bool {
 
 type handleError struct {
 	code, message string
+	serverError   bool
 }
 
 func (e *handleError) respond(c echo.Context) error {
+	if e.serverError {
+		return helpers.ServerError(c, nil)
+	}
 	return c.JSON(400, map[string]string{"error": e.code, "message": e.message})
 }
 
@@ -66,16 +73,16 @@ func (e *handleError) respond(c echo.Context) error {
 func (s *Server) normalizeAndValidateHandle(ctx context.Context, handle, did string) (string, *handleError) {
 	parsed, err := syntax.ParseHandle(strings.TrimSpace(handle))
 	if err != nil {
-		return "", &handleError{"InvalidHandle", "Invalid handle"}
+		return "", &handleError{code: "InvalidHandle", message: "Invalid handle"}
 	}
 	normalized := parsed.Normalize()
 	if !normalized.AllowedTLD() {
-		return "", &handleError{"InvalidHandle", "Handle TLD is invalid or disallowed"}
+		return "", &handleError{code: "InvalidHandle", message: "Handle TLD is invalid or disallowed"}
 	}
 	h := normalized.String()
 	if h == strings.ToLower(s.config.Hostname) {
 		// The hostname can sit under a handle domain, but it names the PDS.
-		return "", &handleError{"InvalidHandle", "Reserved handle"}
+		return "", &handleError{code: "InvalidHandle", message: "Reserved handle"}
 	}
 
 	for _, d := range s.handleDomains() {
@@ -85,21 +92,33 @@ func (s *Server) normalizeAndValidateHandle(ctx context.Context, handle, did str
 		name := strings.TrimSuffix(h, d)
 		switch {
 		case strings.Contains(name, "."):
-			return "", &handleError{"InvalidHandle", "Invalid characters in handle"}
+			return "", &handleError{code: "InvalidHandle", message: "Invalid characters in handle"}
 		case len(name) < 3:
-			return "", &handleError{"InvalidHandle", "Handle too short"}
+			return "", &handleError{code: "InvalidHandle", message: "Handle too short"}
 		case len(name) > 18:
-			return "", &handleError{"InvalidHandle", "Handle too long"}
+			return "", &handleError{code: "InvalidHandle", message: "Handle too long"}
 		}
 		return h, nil
 	}
 
 	if did == "" {
-		return "", &handleError{"UnsupportedDomain", "Not a supported handle domain"}
+		return "", &handleError{code: "UnsupportedDomain", message: "Not a supported handle domain"}
 	}
 	resolved, err := s.passport.ResolveHandle(ctx, h)
-	if err != nil || resolved != did {
-		return "", &handleError{"InvalidRequest", "External handle did not resolve to DID"}
+	if err != nil {
+		if errors.Is(err, identity.ErrHandleNotFound) {
+			if s.logger != nil {
+				s.logger.With("name", "normalizeAndValidateHandle").Debug("handle does not resolve", "handle", h, "error", err)
+			}
+			return "", &handleError{code: "InvalidRequest", message: "External handle did not resolve to DID"}
+		}
+		if s.logger != nil {
+			s.logger.With("name", "normalizeAndValidateHandle").Error("error resolving handle", "handle", h, "error", err)
+		}
+		return "", &handleError{serverError: true}
+	}
+	if resolved != did {
+		return "", &handleError{code: "InvalidRequest", message: "External handle did not resolve to DID"}
 	}
 	return h, nil
 }
