@@ -280,9 +280,32 @@ func TestFailedCheckKeepsAnswer(t *testing.T) {
 // An imported record can have the bytes of one of the repo's tree nodes, of now or
 // of later. Its block is still needed when one of the two goes.
 func TestRecordsThatAreTreeNodes(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		seeds := uint64(12)
+		newServer := newTestServer
+		if backend == "postgres" {
+			seeds = 4
+			m, err := newModelPostgres(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			newServer = func(t *testing.T) *Server {
+				s := newTestServer(t)
+				if err := m.empty(); err != nil {
+					t.Fatal(err)
+				}
+				s.db, s.evtpersister = m.wrap(), &DbPersister{Db: m.gdb}
+				return s
+			}
+		}
+		recordsThatAreTreeNodes(t, seeds, newServer)
+	})
+}
+
+func recordsThatAreTreeNodes(t *testing.T, seeds uint64, newServer func(*testing.T) *Server) {
 	seen := map[string]int{}
-	for seed := range uint64(12) {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) { testRecordsThatAreTreeNodes(t, seed, seen) })
+	for seed := range seeds {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) { testRecordsThatAreTreeNodes(t, newServer(t), seed, seen) })
 	}
 	for _, want := range []string{"both", "node goes first", "record goes first", "record becomes a node", "both go"} {
 		if seen[want] == 0 {
@@ -292,9 +315,8 @@ func TestRecordsThatAreTreeNodes(t *testing.T) {
 	t.Log(seen)
 }
 
-func testRecordsThatAreTreeNodes(t *testing.T, seed uint64, seen map[string]int) {
+func testRecordsThatAreTreeNodes(t *testing.T, s *Server, seed uint64, seen map[string]int) {
 	r := mrand.New(mrand.NewPCG(seed, 1))
-	s := newTestServer(t)
 	s.evtman = s.newTestEvtman(t)
 	s.repoman = NewRepoMan(s)
 
@@ -419,7 +441,7 @@ func testRecordsThatAreTreeNodes(t *testing.T, seed uint64, seen map[string]int)
 		}
 		was := reads.Load()
 		mustApply(t, s, did, step...)
-		if n := reads.Load() - was; i > 0 && n > 0 != whole {
+		if n := reads.Load() - was; i > 0 && n > 0 != whole && s.db.Client().Dialector.Name() == "sqlite" {
 			t.Errorf("step %d: %d statements read whole levels of the tree", i, n)
 		}
 		checkLinks(t, s, did)
