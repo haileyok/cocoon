@@ -33,9 +33,15 @@ func sessionCookieFrom(s *Server, w *httptest.ResponseRecorder, fallback *http.C
 }
 
 func sameOriginPost(s *Server, cookie *http.Cookie, path string, form url.Values) *httptest.ResponseRecorder {
+	return postFrom(s, cookie, "http://example.com", path, form)
+}
+
+// postFrom posts a form as a page on origin would. httptest requests are for
+// example.com.
+func postFrom(s *Server, cookie *http.Cookie, origin, path string, form url.Values) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("POST", path, strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	r.Header.Set("Origin", "http://"+r.Host)
+	r.Header.Set("Origin", origin)
 	if cookie != nil {
 		r.AddCookie(cookie)
 	}
@@ -502,7 +508,7 @@ func TestAccountRevokeOnlyTouchesOwnSessions(t *testing.T) {
 	}
 
 	// Cross-site posts are refused.
-	if w := browserDo(s, cookie, "POST", "/account/revoke", url.Values{"id": {itoa(mine.ID)}}); w.Code != 403 || count(mine.ID) != 1 {
+	if w := postFrom(s, cookie, "http://evil.dev", "/account/revoke", url.Values{"id": {itoa(mine.ID)}}); w.Code != 403 || count(mine.ID) != 1 {
 		t.Fatalf("cross-site revoke: %d", w.Code)
 	}
 

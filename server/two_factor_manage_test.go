@@ -30,6 +30,7 @@ func browserDo(s *Server, cookie *http.Cookie, method, path string, form url.Val
 	if form != nil {
 		r = httptest.NewRequest(method, path, strings.NewReader(form.Encode()))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", "http://"+r.Host)
 	} else {
 		r = httptest.NewRequest(method, path, nil)
 	}
