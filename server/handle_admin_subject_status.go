@@ -232,9 +232,10 @@ func (s *Server) setRepoTakedown(ctx context.Context, did string, applied bool, 
 			if err := tx.Exec(ctx, "UPDATE repos SET takedown_ref = ?, session_version = session_version + 1 WHERE did = ?", nil, r, did).Error; err != nil {
 				return err
 			}
+			if err := tx.EndPasswordSessions(ctx, did); err != nil {
+				return err
+			}
 			for _, query := range []string{
-				"DELETE FROM tokens WHERE did = ?",
-				"DELETE FROM refresh_tokens WHERE did = ?",
 				"DELETE FROM oauth_tokens WHERE sub = ?",
 				"DELETE FROM oauth_authorization_requests WHERE sub = ?",
 			} {

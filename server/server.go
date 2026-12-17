@@ -828,6 +828,8 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.Actor{},
 		&models.Repo{},
 		&models.InviteCode{},
+		&models.Session{},
+		&models.SessionRefreshToken{},
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
@@ -849,6 +851,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	// fail, and a failed probe can read as "table absent".
 	if ctx.Err() != nil {
 		return errors.Join(append(errs, ctx.Err())...)
+	}
+	if err := migrateSessions(gdb, time.Now()); err != nil {
+		errs = append(errs, fmt.Errorf("copying the sessions of an earlier version failed; people will have to sign in again: %w", err))
 	}
 	if err := dropUnusedRecordIndexes(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))

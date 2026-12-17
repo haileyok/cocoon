@@ -19,6 +19,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/logging"
+	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/server"
 	"github.com/jcalabro/atmos"
@@ -482,6 +483,11 @@ var runResetPassword = &cli.Command{
 			return err
 		}
 
+		// The server adds these tables when it starts, which after an upgrade
+		// it may not have done yet.
+		if err := database.AutoMigrate(&models.Session{}, &models.SessionRefreshToken{}); err != nil {
+			return err
+		}
 		if err := db.NewDB(database).ResetPassword(cmd.Context, did.String(), string(hashed), nil); err != nil {
 			return err
 		}

@@ -1,0 +1,391 @@
+package server
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v4"
+	"github.com/google/uuid"
+	"github.com/haileyok/cocoon/models"
+	"gorm.io/gorm"
+)
+
+func mustExec(t *testing.T, s *Server, query string, args ...any) {
+	t.Helper()
+	if err := s.db.Exec(context.Background(), query, nil, args...).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func countRows(t *testing.T, s *Server, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := s.db.Raw(context.Background(), query, nil, args...).Scan(&n).Error; err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func mustEndSession(t *testing.T, s *Server, sess *Session) {
+	t.Helper()
+	claims, err := s.parseSessionToken(sess.AccessToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.endSession(context.Background(), claims); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A used refresh token has two hours left, or what it had if that is less, and
+// using it again doesn't give it more.
+func TestRefreshGracePeriod(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		expiry := func(token string) time.Time {
+			var row models.SessionRefreshToken
+			if err := s.db.Client().Where("id = ?", tokenClaims(t, token)["jti"]).First(&row).Error; err != nil {
+				t.Fatal(err)
+			}
+			return row.ExpiresAt
+		}
+		first := mustCreateSession(t, s, acct.Did)
+		_, second, _ := refresh(s, first.RefreshToken)
+		used := expiry(first.RefreshToken)
+		if left := time.Until(used); left < 2*time.Hour-time.Minute || left > 2*time.Hour {
+			t.Fatalf("a used token has %v left, want 2h", left)
+		}
+		refresh(s, first.RefreshToken)
+		if again := expiry(first.RefreshToken); !again.Equal(used) {
+			t.Fatalf("using it again moved its expiry from %v to %v", used, again)
+		}
+		if left := time.Until(expiry(second.RefreshToken)); left < 89*24*time.Hour {
+			t.Fatalf("the next token has %v left, want 90 days", left)
+		}
+
+		soon := time.Now().UTC().Add(10 * time.Minute).Truncate(time.Millisecond)
+		mustExec(t, s, "UPDATE session_refresh_tokens SET expires_at = ? WHERE id = ?", soon, tokenClaims(t, second.RefreshToken)["jti"])
+		_, third, _ := refresh(s, second.RefreshToken)
+		if got := expiry(second.RefreshToken); !got.Equal(soon) {
+			t.Fatalf("a token with 10 minutes left expires at %v after use, want %v", got, soon)
+		}
+
+		mustExec(t, s, "UPDATE session_refresh_tokens SET expires_at = ? WHERE id = ?", time.Now().UTC().Add(-time.Second), tokenClaims(t, first.RefreshToken)["jti"])
+		if code, _, body := refresh(s, first.RefreshToken); code != 400 || body["error"] != "ExpiredToken" {
+			t.Fatalf("after the grace period: %d %v, want ExpiredToken", code, body)
+		}
+		if code, _, body := refresh(s, third.RefreshToken); code != 200 {
+			t.Fatalf("the session's newest token: %d %v", code, body)
+		}
+	})
+}
+
+// A failed refresh changes nothing, so the client can try again.
+func TestFailedRefreshRollsBack(t *testing.T) {
+	s, session := setupRefreshTest(t)
+	dump := func() string {
+		var rows []models.SessionRefreshToken
+		var sessions []models.Session
+		if err := s.db.Client().Find(&rows).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.Client().Find(&sessions).Error; err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%+v %+v", rows, sessions)
+	}
+	before := dump()
+	mustExec(t, s, `CREATE TRIGGER reject_refresh BEFORE INSERT ON session_refresh_tokens BEGIN SELECT RAISE(ABORT, 'test failure'); END`)
+	if code, _, body := refresh(s, session.RefreshToken); code != 500 {
+		t.Fatalf("refresh with a failing database: %d %v", code, body)
+	}
+	if after := dump(); after != before {
+		t.Fatalf("a failed refresh changed\n%s to\n%s", before, after)
+	}
+	mustExec(t, s, "DROP TRIGGER reject_refresh")
+	if code, _, body := refresh(s, session.RefreshToken); code != 200 {
+		t.Fatalf("refresh after the failure: %d %v", code, body)
+	}
+}
+
+// Every authenticated request pays for this.
+func TestSessionAuthIsOneQuery(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		sess := mustCreateSession(t, s, acct.Did)
+		var queries atomic.Int64
+		count := func(*gorm.DB) { queries.Add(1) }
+		cb := s.db.Client().Callback()
+		for _, err := range []error{
+			cb.Query().Before("gorm:query").Register("test:count", count),
+			cb.Raw().Before("gorm:raw").Register("test:count", count),
+			cb.Row().Before("gorm:row").Register("test:count", count),
+		} {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if called, code := runAccessMiddleware(t, s, sess.AccessToken); !called || code != http.StatusOK {
+			t.Fatalf("authentication failed: %d", code)
+		}
+		if n := queries.Load(); n != 1 {
+			t.Fatalf("authenticating a request took %d queries, want 1", n)
+		}
+	})
+}
+
+// legacy does what the version before this one did, on its tables.
+type legacy struct{ *Server }
+
+func (s legacy) signIn(t *testing.T, did, scope string, at time.Time) *Session {
+	t.Helper()
+	repo := mustRepoActor(t, s.Server, did).Repo
+	jti := uuid.NewString()
+	sign := func(scope string, exp time.Time) string {
+		token, err := s.signSessionToken(jwt.MapClaims{"scope": scope, "aud": s.config.Did, "sub": did, "iat": at.Unix(), "exp": exp.Unix(), "jti": jti})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	accexp, refexp := at.Add(3*time.Hour), at.Add(7*24*time.Hour)
+	sess := &Session{AccessToken: sign(scope, accexp), RefreshToken: sign(refreshScope, refexp)}
+	for _, row := range []any{
+		&models.Token{Token: sess.AccessToken, Did: did, SessionVersion: repo.SessionVersion, RefreshToken: sess.RefreshToken, CreatedAt: at, ExpiresAt: accexp},
+		&models.RefreshToken{Token: sess.RefreshToken, Did: did, SessionVersion: repo.SessionVersion, CreatedAt: at, ExpiresAt: refexp},
+	} {
+		if err := s.db.Create(context.Background(), row, nil).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	return sess
+}
+
+func (s legacy) signOut(t *testing.T, sess *Session) {
+	t.Helper()
+	mustExec(t, s.Server, "DELETE FROM refresh_tokens WHERE token = ?", sess.RefreshToken)
+	mustExec(t, s.Server, "DELETE FROM tokens WHERE refresh_token = ?", sess.RefreshToken)
+}
+
+func (s legacy) refresh(t *testing.T, did string, sess *Session) *Session {
+	t.Helper()
+	s.signOut(t, sess)
+	return s.signIn(t, did, accessScope, time.Now())
+}
+
+// accepts reports which of a session's tokens that version would take.
+func (s legacy) accepts(t *testing.T, sess *Session) (access, refresh bool) {
+	t.Helper()
+	const query = "SELECT COUNT(*) FROM %s t JOIN repos r ON r.did = t.did WHERE t.token = ? AND t.session_version = r.session_version"
+	return countRows(t, s.Server, fmt.Sprintf(query, "tokens"), sess.AccessToken) == 1,
+		countRows(t, s.Server, fmt.Sprintf(query, "refresh_tokens"), sess.RefreshToken) == 1
+}
+
+func mustMigrate(t *testing.T, s *Server) {
+	t.Helper()
+	if err := s.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func expectLive(t *testing.T, s *Server, what string, sess *Session) *Session {
+	t.Helper()
+	if code, body := getSession(s, sess.AccessToken); code != 200 {
+		t.Errorf("%s: access token: %d %v", what, code, body)
+	}
+	code, next, body := refresh(s, sess.RefreshToken)
+	if code != 200 {
+		t.Fatalf("%s: refresh token: %d %v", what, code, body)
+	}
+	return next
+}
+
+// Sessions that exist when the server is upgraded keep working, with both of
+// their tokens, and become like any other at their first refresh.
+func TestUpgradeKeepsSessions(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		old := legacy{s}
+		signedIn := time.Now().Add(-time.Hour)
+		sess := old.signIn(t, acct.Did, accessScope, signedIn)
+		staleAccess := old.signIn(t, acct.Did, accessScope, time.Now().Add(-5*24*time.Hour))
+		stale := old.signIn(t, acct.Did, accessScope, time.Now().Add(-8*24*time.Hour))
+		mustMigrate(t, s)
+
+		var row models.Session
+		if err := s.db.Client().Where("id = ?", tokenClaims(t, sess.RefreshToken)["jti"]).First(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+		if want := signedIn.Add(7 * 24 * time.Hour); !row.Legacy || row.ExpiresAt.Sub(want).Abs() > time.Millisecond {
+			t.Fatalf("copied session: %+v, want it to expire at %v", row, want)
+		}
+		next := expectLive(t, s, "copied session", sess)
+		if got := lifetime(t, next.RefreshToken); got != refreshTokenLifetime {
+			t.Errorf("after its first refresh it lives %v", got)
+		}
+		expectLive(t, s, "the same tokens again", sess)
+		expectLive(t, s, "the next tokens", next)
+
+		if code, body := getSession(s, staleAccess.AccessToken); code != 400 || body["error"] != "ExpiredToken" {
+			t.Errorf("expired access token: %d %v", code, body)
+		}
+		if code, _, body := refresh(s, staleAccess.RefreshToken); code != 200 {
+			t.Errorf("refresh token of a pair whose access token expired: %d %v", code, body)
+		}
+		if code, _, body := refresh(s, stale.RefreshToken); code != 400 || body["error"] != "ExpiredToken" {
+			t.Errorf("expired refresh token: %d %v", code, body)
+		}
+		if n := countRows(t, s, "SELECT COUNT(*) FROM sessions WHERE id = ?", tokenClaims(t, stale.RefreshToken)["jti"]); n != 0 {
+			t.Errorf("an expired session was copied")
+		}
+	})
+}
+
+// A restricted session stays restricted, and can't be refreshed into a whole
+// one after the takedown is lifted.
+func TestUpgradeKeepsTakendownSessionsRestricted(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		sess := legacy{s}.signIn(t, acct.Did, takendownScope, time.Now())
+		mustExec(t, s, "UPDATE repos SET takedown_ref = 'test' WHERE did = ?", acct.Did)
+		mustMigrate(t, s)
+		if code, body := bearer(s, http.MethodGet, "app.bsky.actor.getPreferences", sess.AccessToken); code != 200 {
+			t.Errorf("a method it may call: %d %v", code, body)
+		}
+		if code, body := getSession(s, sess.AccessToken); code != 400 || body["message"] != "Bad token scope" {
+			t.Errorf("a method it may not call: %d %v", code, body)
+		}
+		mustExec(t, s, "UPDATE repos SET takedown_ref = NULL WHERE did = ?", acct.Did)
+		if code, _, body := refresh(s, sess.RefreshToken); code != 400 || body["error"] != "ExpiredToken" {
+			t.Errorf("refresh after the takedown was lifted: %d %v", code, body)
+		}
+	})
+}
+
+// If the server is rolled back, sessions are as the earlier version expects
+// them, and upgrading once more revives none that either version ended.
+func TestUpgradeRollbackUpgrade(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		old := legacy{s}
+		bob := s.createTestAccount(t, "bob.pds.test")
+		carol := s.createTestAccount(t, "carol.pds.test")
+		signIn := func() *Session { return old.signIn(t, acct.Did, accessScope, time.Now()) }
+		idle, refreshedNew, outNew, outNewByAccess := signIn(), signIn(), signIn(), signIn()
+		outOld, refreshedOld := signIn(), signIn()
+		bobs := old.signIn(t, bob.Did, accessScope, time.Now())
+		carols := old.signIn(t, carol.Did, accessScope, time.Now())
+
+		// Upgrade.
+		mustMigrate(t, s)
+		refreshedNewNext := expectLive(t, s, "refreshed by the new version", refreshedNew)
+		begunNew := mustCreateSession(t, s, acct.Did)
+		carolsNew := mustCreateSession(t, s, carol.Did)
+		for _, token := range []string{outNew.RefreshToken, outNewByAccess.AccessToken} {
+			if code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", token); code != 200 {
+				t.Fatalf("deleteSession: %d %v", code, body)
+			}
+		}
+		if err := s.db.ResetPassword(context.Background(), bob.Did, "hash", nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// Restarting without a rollback changes nothing.
+		mustMigrate(t, s)
+		expectEnded(t, s, "ExpiredToken", outNew, outNewByAccess, bobs)
+		if code, body := getSession(s, idle.AccessToken); code != 200 {
+			t.Fatalf("idle session after a restart: %d %v", code, body)
+		}
+
+		// Roll back.
+		for _, tc := range []struct {
+			what string
+			sess *Session
+			want bool
+		}{
+			{"idle", idle, true}, {"to be signed out", outOld, true}, {"to be refreshed", refreshedOld, true},
+			{"refreshed by the new version", refreshedNew, false},
+			{"signed out by the new version", outNew, false},
+			{"signed out by the new version with the access token", outNewByAccess, false},
+			{"ended by a password reset", bobs, false},
+		} {
+			if access, refresh := old.accepts(t, tc.sess); access != tc.want || refresh != tc.want {
+				t.Errorf("after a rollback, %s: access %v, refresh %v, want %v", tc.what, access, refresh, tc.want)
+			}
+		}
+		old.signOut(t, outOld)
+		refreshedOldNext := old.refresh(t, acct.Did, refreshedOld)
+		begunOld := signIn()
+		// A password reset there.
+		mustExec(t, s, "UPDATE repos SET session_version = session_version + 1 WHERE did = ?", carol.Did)
+		mustExec(t, s, "DELETE FROM tokens WHERE did = ?", carol.Did)
+		mustExec(t, s, "DELETE FROM refresh_tokens WHERE did = ?", carol.Did)
+
+		// Upgrade again.
+		mustMigrate(t, s)
+		expectEnded(t, s, "ExpiredToken", outNew, outNewByAccess, bobs, outOld, refreshedOld, carols, carolsNew)
+		for what, sess := range map[string]*Session{
+			"idle": idle, "begun by the new version": begunNew, "refreshed by the new version": refreshedNewNext,
+			"begun during the rollback": begunOld, "refreshed during the rollback": refreshedOldNext,
+		} {
+			expectLive(t, s, what, sess)
+		}
+	})
+}
+
+// Databases have as many rows as people signed in during the last week, more
+// than fit in one statement.
+func TestUpgradeCopiesManySessions(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		const n = 2*legacyTokenPage + 7
+		version := mustRepoActor(t, s, acct.Did).SessionVersion
+		var access []models.Token
+		var refreshes []models.RefreshToken
+		now := time.Now()
+		for i := range n {
+			token := func(scope string) string {
+				enc := base64.RawURLEncoding.EncodeToString
+				return enc([]byte(`{"alg":"ES256"}`)) + "." + enc(fmt.Appendf(nil, `{"jti":"j%d","scope":%q}`, i, scope)) + ".AA"
+			}
+			access = append(access, models.Token{Token: token(accessScope), Did: acct.Did, SessionVersion: version, RefreshToken: token(refreshScope), CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
+			refreshes = append(refreshes, models.RefreshToken{Token: token(refreshScope), Did: acct.Did, SessionVersion: version, CreatedAt: now, ExpiresAt: now.Add(48 * time.Hour)})
+		}
+		if err := s.db.Client().CreateInBatches(access, 500).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.Client().CreateInBatches(refreshes, 500).Error; err != nil {
+			t.Fatal(err)
+		}
+		mustMigrate(t, s)
+		for _, table := range []string{"sessions", "session_refresh_tokens"} {
+			if got := countRows(t, s, "SELECT COUNT(*) FROM "+table); got != n {
+				t.Errorf("%s has %d rows, want %d", table, got, n)
+			}
+		}
+	})
+}
+
+// The same key signs OAuth access tokens. One sent as a bearer token is not a
+// session, whatever its claims.
+func TestBoundTokenIsNotASession(t *testing.T) {
+	s, session := setupRefreshTest(t)
+	claims := tokenClaims(t, session.AccessToken)
+	claims["cnf"] = map[string]string{"jkt": "x"}
+	token, err := s.signSessionToken(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/xrpc/com.atproto.server.getSession", deleteSessionPath} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		if path == deleteSessionPath {
+			r.Method = http.MethodPost
+		}
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s", path, w.Code, w.Body)
+		}
+	}
+}

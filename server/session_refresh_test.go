@@ -1,0 +1,322 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/internal/db"
+	"github.com/labstack/echo/v4"
+)
+
+// eachSessionDB runs a test on SQLite and, if COCOON_TEST_POSTGRES_URL is set,
+// on Postgres, each with a server that has its routes and one account.
+func eachSessionDB(t *testing.T, test func(t *testing.T, s *Server, acct *testAccount)) {
+	t.Helper()
+	run := func(t *testing.T, s *Server) {
+		s.evtman = s.newTestEvtman(t)
+		s.echo = echo.New()
+		s.echo.Validator = newTestValidator()
+		s.addRoutes()
+		test(t, s, s.createTestAccount(t, "alice.pds.test"))
+	}
+	t.Run("sqlite", func(t *testing.T) { run(t, newTestServer(t)) })
+	t.Run("postgres", func(t *testing.T) {
+		pg := postgresTestDB(t)
+		s := newTestServer(t)
+		s.db = db.NewDB(pg)
+		if err := s.Migrate(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		run(t, s)
+	})
+}
+
+func mustCreateSession(t *testing.T, s *Server, did string) *Session {
+	t.Helper()
+	sess, err := s.createSession(context.Background(), &mustRepoActor(t, s, did).Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sess
+}
+
+// bearer calls a method with a session token and returns the status and body.
+func bearer(s *Server, verb, method, token string) (int, map[string]any) {
+	r := httptest.NewRequest(verb, "/xrpc/"+method, nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	var body map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	return w.Code, body
+}
+
+func getSession(s *Server, access string) (int, map[string]any) {
+	return bearer(s, http.MethodGet, "com.atproto.server.getSession", access)
+}
+
+func refresh(s *Server, token string) (int, *Session, map[string]any) {
+	code, body := bearer(s, http.MethodPost, "com.atproto.server.refreshSession", token)
+	access, _ := body["accessJwt"].(string)
+	next, _ := body["refreshJwt"].(string)
+	return code, &Session{AccessToken: access, RefreshToken: next}, body
+}
+
+func tokenClaims(t *testing.T, token string) jwt.MapClaims {
+	t.Helper()
+	claims := jwt.MapClaims{}
+	if _, _, err := new(jwt.Parser).ParseUnverified(token, claims); err != nil {
+		t.Fatal(err)
+	}
+	return claims
+}
+
+func lifetime(t *testing.T, token string) time.Duration {
+	c := tokenClaims(t, token)
+	return time.Duration(c["exp"].(float64)-c["iat"].(float64)) * time.Second
+}
+
+// An app that loses the answer to a refresh, or has two tabs that refresh at
+// once, uses a refresh token twice. Both uses have to work, and lead to one
+// next token.
+func TestRefreshTokenCanBeReused(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		first := mustCreateSession(t, s, acct.Did)
+		code, second, body := refresh(s, first.RefreshToken)
+		if code != 200 {
+			t.Fatalf("refresh: %d %v", code, body)
+		}
+		code, again, body := refresh(s, first.RefreshToken)
+		if code != 200 {
+			t.Fatalf("second use of a refresh token: %d %v", code, body)
+		}
+		if a, b := tokenClaims(t, second.RefreshToken)["jti"], tokenClaims(t, again.RefreshToken)["jti"]; a != b {
+			t.Fatalf("the uses gave different tokens: %v and %v", a, b)
+		}
+		for i, sess := range []*Session{second, again} {
+			if code, third, body := refresh(s, sess.RefreshToken); code != 200 {
+				t.Fatalf("refresh with token %d: %d %v", i, code, body)
+			} else if code, body := getSession(s, third.AccessToken); code != 200 {
+				t.Fatalf("access after refresh with token %d: %d %v", i, code, body)
+			}
+		}
+	})
+}
+
+// Requests already under way when an app refreshes carry the old access token.
+func TestAccessTokenOutlivesRefresh(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		first := mustCreateSession(t, s, acct.Did)
+		code, second, body := refresh(s, first.RefreshToken)
+		if code != 200 {
+			t.Fatalf("refresh: %d %v", code, body)
+		}
+		for i, token := range []string{first.AccessToken, second.AccessToken} {
+			if code, body := getSession(s, token); code != 200 {
+				t.Fatalf("access token %d after a refresh: %d %v", i, code, body)
+			}
+		}
+	})
+}
+
+func TestSessionTokenLifetimes(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		first := mustCreateSession(t, s, acct.Did)
+		_, second, _ := refresh(s, first.RefreshToken)
+		for _, sess := range []*Session{first, second} {
+			if got := lifetime(t, sess.AccessToken); got != 2*time.Hour {
+				t.Errorf("access token lives %v, want 2h", got)
+			}
+			if got := lifetime(t, sess.RefreshToken); got != 90*24*time.Hour {
+				t.Errorf("refresh token lives %v, want 90 days", got)
+			}
+		}
+	})
+}
+
+// Any number of refreshes at once succeed and agree on the next token.
+func TestConcurrentRefreshesAgree(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		const clients, rounds = 16, 5
+		token := mustCreateSession(t, s, acct.Did).RefreshToken
+		for round := range rounds {
+			results := make([]*Session, clients)
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for i := range clients {
+				wg.Go(func() {
+					<-start
+					code, next, body := refresh(s, token)
+					if code != 200 {
+						t.Errorf("round %d: refresh: %d %v", round, code, body)
+						return
+					}
+					if code, body := getSession(s, next.AccessToken); code != 200 {
+						t.Errorf("round %d: access with the new token: %d %v", round, code, body)
+					}
+					results[i] = next
+				})
+			}
+			close(start)
+			wg.Wait()
+			if t.Failed() {
+				return
+			}
+			jtis := map[any]bool{}
+			for _, r := range results {
+				jtis[tokenClaims(t, r.RefreshToken)["jti"]] = true
+			}
+			if len(jtis) != 1 {
+				t.Fatalf("round %d: %d clients were given %d different tokens", round, clients, len(jtis))
+			}
+			token = results[round%clients].RefreshToken
+		}
+	})
+}
+
+// Signing out ends every token of the session, whichever of them is used for
+// it, and however often it was refreshed.
+func TestSignOutEndsWholeSession(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		for _, with := range []string{"first refresh", "last refresh", "first access", "last access"} {
+			t.Run(with, func(t *testing.T) {
+				other := mustCreateSession(t, s, acct.Did)
+				first := mustCreateSession(t, s, acct.Did)
+				_, second, _ := refresh(s, first.RefreshToken)
+				_, last, _ := refresh(s, second.RefreshToken)
+				token := map[string]string{
+					"first refresh": first.RefreshToken, "last refresh": last.RefreshToken,
+					"first access": first.AccessToken, "last access": last.AccessToken,
+				}[with]
+				for range 2 { // a second time changes nothing
+					if code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", token); code != 200 {
+						t.Fatalf("deleteSession: %d %v", code, body)
+					}
+				}
+				expectEnded(t, s, "ExpiredToken", first, second, last)
+				if code, body := getSession(s, other.AccessToken); code != 200 {
+					t.Fatalf("another session after signing out: %d %v", code, body)
+				}
+				if code, _, body := refresh(s, other.RefreshToken); code != 200 {
+					t.Fatalf("another session's refresh after signing out: %d %v", code, body)
+				}
+			})
+		}
+	})
+}
+
+// expectEnded checks that none of the tokens works any more.
+func expectEnded(t *testing.T, s *Server, name string, sessions ...*Session) {
+	t.Helper()
+	for i, sess := range sessions {
+		if code, body := getSession(s, sess.AccessToken); code < 400 || body["error"] != name {
+			t.Errorf("access token %d: %d %v, want %s", i, code, body, name)
+		}
+		if code, _, body := refresh(s, sess.RefreshToken); code < 400 || body["error"] != name {
+			t.Errorf("refresh token %d: %d %v, want %s", i, code, body, name)
+		}
+	}
+}
+
+// A refresh that races a sign-out may win or lose, but it can't leave a
+// session that outlives it.
+func TestSignOutBeatsConcurrentRefresh(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		for range 20 {
+			first := mustCreateSession(t, s, acct.Did)
+			var got []*Session
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					token := first.RefreshToken
+					for range 3 {
+						code, next, body := refresh(s, token)
+						if code != 200 {
+							if body["error"] != "ExpiredToken" {
+								t.Errorf("refresh during a sign-out: %d %v", code, body)
+							}
+							return
+						}
+						mu.Lock()
+						got = append(got, next)
+						mu.Unlock()
+						token = next.RefreshToken
+					}
+				})
+			}
+			wg.Go(func() {
+				if code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", first.RefreshToken); code != 200 {
+					t.Errorf("deleteSession: %d %v", code, body)
+				}
+			})
+			wg.Wait()
+			expectEnded(t, s, "ExpiredToken", append(got, first)...)
+			if t.Failed() {
+				return
+			}
+		}
+	})
+}
+
+// A password reset and a takedown end access at once, not when the access
+// tokens expire.
+func TestRevocationIsImmediate(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		ctx := context.Background()
+		first := mustCreateSession(t, s, acct.Did)
+		_, second, _ := refresh(s, first.RefreshToken)
+		if err := s.db.ResetPassword(ctx, acct.Did, "hash", nil); err != nil {
+			t.Fatal(err)
+		}
+		expectEnded(t, s, "ExpiredToken", first, second)
+
+		first = mustCreateSession(t, s, acct.Did)
+		_, second, _ = refresh(s, first.RefreshToken)
+		if err := s.setRepoTakedown(ctx, acct.Did, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		expectEnded(t, s, "AccountTakedown", first, second)
+		if err := s.setRepoTakedown(ctx, acct.Did, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		expectEnded(t, s, "ExpiredToken", first, second)
+	})
+}
+
+// What the clients act on is the error's name: the official one refreshes when
+// it sees ExpiredToken, and drops the session if refreshing gives it back.
+func TestSessionTokenErrors(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		sess := mustCreateSession(t, s, acct.Did)
+		forged := func(token string) string {
+			return token[:strings.LastIndexByte(token, '.')+1] + strings.Repeat("A", 86)
+		}
+		for _, tc := range []struct {
+			what, verb, method, token string
+			code                      int
+			name, message             string
+		}{
+			{"refresh with an access token", "POST", "refreshSession", sess.AccessToken, 400, "InvalidToken", "Token could not be verified"},
+			{"access with a refresh token", "GET", "getSession", sess.RefreshToken, 400, "InvalidToken", "Token could not be verified"},
+			{"forged access token", "GET", "getSession", forged(sess.AccessToken), 400, "InvalidToken", "Token could not be verified"},
+			{"forged refresh token", "POST", "refreshSession", forged(sess.RefreshToken), 400, "InvalidToken", "Token could not be verified"},
+			{"sign-out with a forged token", "POST", "deleteSession", forged(sess.RefreshToken), 400, "InvalidToken", "Token could not be verified"},
+		} {
+			code, body := bearer(s, tc.verb, "com.atproto.server."+tc.method, tc.token)
+			if code != tc.code || body["error"] != tc.name || body["message"] != tc.message {
+				t.Errorf("%s: %d %v, want %d %s %q", tc.what, code, body, tc.code, tc.name, tc.message)
+			}
+		}
+		if code, _, body := refresh(s, sess.RefreshToken); code != 200 {
+			t.Fatalf("the session itself: %d %v", code, body)
+		}
+	})
+}

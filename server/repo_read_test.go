@@ -252,9 +252,7 @@ func TestInactiveSyncCredentials(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := s.db.Client().Where("token = ?", session.AccessToken).Delete(&models.Token{}).Error; err != nil {
-					t.Fatal(err)
-				}
+				mustEndSession(t, s, session)
 				r.Header.Set("Authorization", "Bearer "+session.AccessToken)
 			case "service":
 				token := mintServiceAuthToken(t, account.SigningKey, account.Did, s.config.Did, "com.atproto.sync.getLatestCommit", time.Now().Add(time.Minute))

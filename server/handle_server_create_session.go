@@ -137,15 +137,15 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	// As in the reference PDS, a taken-down account gets no session unless the
 	// client asks for the restricted one, which can only request a
 	// createAccount service token to migrate away.
-	accessScope := "com.atproto.access"
+	scope := accessScope
 	if repo.Repo.TakenDown() {
 		if !req.AllowTakendown {
 			return accountTakedownError(e)
 		}
-		accessScope = takendownScope
+		scope = takendownScope
 	}
 
-	sess, err := s.createSessionWithScope(ctx, s.db, &repo.Repo, accessScope)
+	sess, err := s.createSessionWithScope(ctx, s.db, &repo.Repo, scope)
 	if err != nil {
 		logger.Error("error creating session", "error", err)
 		return helpers.ServerError(e, nil)

@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
-
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"gorm.io/gorm"
@@ -14,6 +14,9 @@ import (
 // deleteAccountState removes, inside the deleteAccount transaction, the
 // account's rows that the handler's own statements do not cover.
 func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
+	if err := execAll(tx, did, db.EndPasswordSessionsSQL...); err != nil {
+		return err
+	}
 	if err := deleteAccountGrants(tx, did); err != nil {
 		return err
 	}

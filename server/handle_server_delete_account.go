@@ -157,16 +157,6 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	if err := tx.Exec("DELETE FROM tokens WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting tokens", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := tx.Exec("DELETE FROM refresh_tokens WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting refresh tokens", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
 	if err := tx.Exec("DELETE FROM reserved_keys WHERE did = ?", req.Did).Error; err != nil {
 		logger.Error("error deleting reserved keys", "error", err)
 		return helpers.ServerError(e, nil)

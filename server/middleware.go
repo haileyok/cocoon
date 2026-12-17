@@ -61,8 +61,7 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			return helpers.ServerError(e, nil)
 		}
 
-		isRefresh := e.Request().URL.Path == "/xrpc/com.atproto.server.refreshSession"
-		if isRefresh && !strings.EqualFold(pts[0], "Bearer") {
+		if e.Path() == refreshSessionRoute && !strings.EqualFold(pts[0], "Bearer") {
 			return helpers.InvalidTokenError(e)
 		}
 
@@ -91,12 +90,15 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			return helpers.InvalidTokenError(e)
 		}
 
+		// A session token has no lxm and a service token always does.
+		lxm, isService := claims["lxm"]
+		if !isService {
+			return s.authenticateSession(e, next, tokenstr)
+		}
+
 		var did string
 		var repo *models.RepoActor
-
-		// service auth tokens
-		lxm, hasLxm := claims["lxm"]
-		if hasLxm {
+		{
 			// As in the reference's service-auth verifier (xrpc-server
 			// verifyJwt): a service token is none of these.
 			if typ, _ := token.Header["typ"].(string); isRefusedServiceTokenTyp(typ) {
@@ -167,13 +169,8 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			}
 		} else {
 			// A bad signature is the caller's failure, never a server error.
-			// The reference answers a service token's with 401 BadJwtSignature
-			// and a session token's with InvalidToken.
 			badSignature := func() error {
-				if hasLxm {
-					return legacyAuthRequired(e, "BadJwtSignature", "jwt signature does not match jwt issuer")
-				}
-				return helpers.InvalidTokenError(e)
+				return legacyAuthRequired(e, "BadJwtSignature", "jwt signature does not match jwt issuer")
 			}
 
 			// ParseUnverified has already split the token into three parts.
@@ -184,23 +181,6 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			if err != nil {
 				logger.Info("bad ES256K signature encoding", "error", err)
 				return badSignature()
-			}
-
-			if repo == nil {
-				sub, ok := claims["sub"].(string)
-				if !ok {
-					s.logger.Error("no sub claim in ES256K token and repo not set")
-					return helpers.InvalidTokenError(e)
-				}
-				maybeRepo, err := s.getRepoActorByDid(ctx, sub)
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return helpers.InvalidTokenError(e)
-				} else if err != nil {
-					s.logger.Error("error fetching repo for ES256K verification", "error", err)
-					return helpers.ServerError(e, nil)
-				}
-				repo = maybeRepo
-				did = sub
 			}
 
 			sk, err := secp256k1secec.NewPrivateKey(repo.SigningKey)
@@ -223,90 +203,10 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			}
 		}
 
-		scope, _ := claims["scope"].(string)
-
-		// deleteSession revokes the session a refresh token belongs to, as in
-		// the reference PDS, which is what official clients send there. Access
-		// tokens are still accepted on it, and revoke their own session.
-		if !hasLxm && scope == "com.atproto.refresh" && e.Request().URL.Path == "/xrpc/com.atproto.server.deleteSession" {
-			isRefresh = true
-		}
-
-		// A taken-down account signed in with allowTakendown holds a restricted
-		// session, accepted only on the methods the reference PDS opens to its
-		// com.atproto.takendown scope. Endpoint policy is permissive by default,
-		// so the restriction is enforced here, by path, rather than per route.
-		takendown := !hasLxm && !isRefresh && scope == takendownScope
-		if isRefresh && (hasLxm || scope != "com.atproto.refresh") {
-			return helpers.InvalidTokenError(e)
-		} else if !hasLxm && !isRefresh && scope != "com.atproto.access" && !takendown {
-			return helpers.InvalidTokenError(e)
-		}
-		if takendown && !takendownSessionAllowed(e) {
-			return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
-		}
-
-		table := "tokens"
-		if isRefresh {
-			table = "refresh_tokens"
-		}
-
-		// session tokens (access and refresh) must still exist in the db, so that
-		// signout and refresh rotation actually revoke them. service-auth tokens
-		// (lxm) are stateless and are not tracked there.
-		if !hasLxm {
-			type Result struct {
-				Found bool
-			}
-			var result Result
-			if err := s.db.Raw(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+" t JOIN repos r ON r.did = t.did WHERE t.token = ? AND t.session_version = r.session_version) AS found", nil, tokenstr).Scan(&result).Error; err != nil {
-				if err == gorm.ErrRecordNotFound {
-					return helpers.InvalidTokenError(e)
-				}
-
-				logger.Error("error getting token from db", "error", err)
-				return helpers.ServerError(e, nil)
-			}
-
-			if !result.Found {
-				return helpers.InvalidTokenError(e)
-			}
-		}
-
-		exp, ok := claims["exp"].(float64)
-		if !ok {
-			logger.Error("error getting iat from token")
-			return helpers.ServerError(e, nil)
-		}
-
-		if exp < float64(time.Now().UTC().Unix()) {
-			return helpers.ExpiredTokenError(e)
-		}
-
-		if repo == nil {
-			maybeRepo, err := s.getRepoActorByDid(ctx, claims["sub"].(string))
-			if err != nil {
-				logger.Error("error fetching repo", "error", err)
-				return helpers.ServerError(e, nil)
-			}
-			repo = maybeRepo
-			did = repo.Repo.Did
-		}
-
 		e.Set("repo", repo)
 		e.Set("did", did)
 		e.Set("token", tokenstr)
-		e.Set("legacyRefresh", isRefresh)
-		kind := credentialLegacyAccess
-		if isRefresh {
-			kind = credentialLegacyRefresh
-		} else if hasLxm {
-			kind = credentialService
-		}
-		e.Set("credentialKind", kind)
-		// On the methods it may reach, a takendown session acts as an access
-		// session; getServiceAuth narrows what it may mint.
-		e.Set("takendownSession", takendown)
+		e.Set("credentialKind", credentialService)
 
 		// The credential is valid by now, so an error from here on is the
 		// handler's own. Return it as is so echo logs and reports it.
