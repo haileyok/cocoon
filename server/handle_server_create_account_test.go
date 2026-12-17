@@ -187,7 +187,7 @@ func TestCreateAccountSignupEmailCodeConfirms(t *testing.T) {
 	s := newTestServer(t)
 	s.attachPlcClient(t, newPlcTestServer(t))
 
-	const handle = "signup.pds.test"
+	const handle = "newcomer.pds.test"
 	cache := identity.NewMemCache(10)
 	if err := cache.PutDid(handle, ""); err != nil {
 		t.Fatal(err)

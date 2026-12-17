@@ -38,7 +38,7 @@ func TestEmailsAreCaseInsensitive(t *testing.T) {
 
 	// The same address in another case is the same address.
 	if _, code, body := createAccountWithRecoveryKey(t, s, map[string]any{
-		"handle": "other.pds.test", "email": "MIXED.case@example.com", "password": "correct-horse-battery-staple",
+		"handle": "another.pds.test", "email": "MIXED.case@example.com", "password": "correct-horse-battery-staple",
 	}); code != http.StatusBadRequest || bodyErrorName(body) != "EmailNotAvailable" {
 		t.Fatalf("second account with the same email: %d %s", code, body)
 	}

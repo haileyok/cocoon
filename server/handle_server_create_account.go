@@ -12,6 +12,7 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	atcrypto "github.com/jcalabro/atmos/crypto"
@@ -134,9 +135,9 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	}
 
 	// An external handle has to resolve to the DID now, not per a cached answer.
-	handle, herr := s.normalizeAndValidateHandle(context.WithValue(ctx, "skip-cache", true), request.Handle, signupDid)
-	if herr != nil {
-		return herr.respond(e)
+	handle, err := s.normalizeAndValidateHandle(context.WithValue(ctx, "skip-cache", true), request.Handle, signupDid, "")
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
 	request.Handle = handle
 
