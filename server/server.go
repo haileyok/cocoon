@@ -706,10 +706,10 @@ func New(args *Args) (*Server, error) {
 
 // handleMethod registers an XRPC method. Its lexicon says whether it is a GET or
 // a POST and what its parameters are. The order of checks is the reference's:
-// parameters, auth, the size of the body, the handler.
+// parameters, auth, the size of the body, the rate limit, the handler.
 func (s *Server) handleMethod(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
 	s.limitedAfterAuth["/xrpc/"+nsid] = true
-	xrpc.Handle(s.echo, nsid, limitBody(h), auth...)
+	xrpc.Handle(s.echo, nsid, limitBody(s.limitMethod(nsid, h)), auth...)
 }
 
 // forWebsockets serves a subscription. In the reference one isn't an HTTP route

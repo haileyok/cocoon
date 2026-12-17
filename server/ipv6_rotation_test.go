@@ -102,7 +102,7 @@ func TestKeyReservationLimitResistsIPv6Rotation(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", nil)
 	rotateIPv6(t, defaultPoolKeys+64, func(ip string) bool {
 		r.RemoteAddr = net.JoinHostPort(ip, "1234")
-		return s.allowKeyReservation(e.NewContext(r, nil), "signing")
+		return s.allowKeyReservation(e.NewContext(r, httptest.NewRecorder()), "signing")
 	}, func(ip string) bool {
 		_, ok := s.unauthLimits.reserveSigning.keys.entries[clientAddressKey(ip)]
 		return ok
