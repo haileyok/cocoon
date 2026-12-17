@@ -79,7 +79,7 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 		if err := s.handleCreateRecord(c); err != nil {
 			t.Fatalf("handleCreateRecord: %v", err)
 		}
-		if rec.Code != http.StatusBadRequest {
+		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("taken-down account write should be refused, got %d: %s", rec.Code, rec.Body.String())
 		}
 
