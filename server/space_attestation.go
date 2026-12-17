@@ -42,7 +42,7 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 	}
 
 	clients := s.attestationClients.init()
-	client, err := cachedClientDocument(ctx, s, clients.metadata, clientID, parseAttestingClient)
+	client, err := cachedClientDocument(ctx, s.fetchClientMetadata, clients.metadata, clientID, parseAttestingClient)
 	if err != nil {
 		return "", invalid("Could not resolve client metadata for %q", clientID)
 	}
@@ -51,7 +51,7 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 		if client.jwksURI == "" {
 			return "", invalid("Client %q publishes no keys to verify an attestation against", clientID)
 		}
-		if keys, err = cachedClientDocument(ctx, s, clients.jwks, client.jwksURI, parseAttestationKeys); err != nil {
+		if keys, err = cachedClientDocument(ctx, s.fetchClientJWKS, clients.jwks, client.jwksURI, parseAttestationKeys); err != nil {
 			return "", invalid("Could not resolve client JWKS from %q", client.jwksURI)
 		}
 	}
@@ -98,12 +98,12 @@ func (c *attestationClients) init() *attestationClients {
 
 // cachedClientDocument returns a parsed document an app publishes, fetching it
 // if it isn't cached. Only what could be fetched and read is cached.
-func cachedClientDocument[T any](ctx context.Context, s *Server, c cache.Cache[string, T], u string, parse func([]byte) (T, error)) (T, error) {
+func cachedClientDocument[T any](ctx context.Context, fetch func(context.Context, string) ([]byte, error), c cache.Cache[string, T], u string, parse func([]byte) (T, error)) (T, error) {
 	if doc, ok := c.Get(u); ok {
 		return doc, nil
 	}
 	var none T
-	raw, err := s.fetchClientDocument(ctx, u)
+	raw, err := fetch(ctx, u)
 	if err != nil {
 		return none, err
 	}
@@ -325,10 +325,32 @@ func verifyAttestationJWT(token string, keys []attestationKey, parsed *space.Par
 	return nil
 }
 
-// fetchClientDocument fetches a JSON document an app publishes. Redirects are
+// fetchClientMetadata fetches the metadata at a client_id, which must be served
+// as JSON. A client_id may be any URL, and on a site that serves its users'
+// uploads or pages, one of those could otherwise make its author an app of that
+// site. The reference's attestation verifier doesn't check this, but its OAuth
+// provider does, so an app it refuses can't sign anyone in either.
+func (s *Server) fetchClientMetadata(ctx context.Context, clientID string) ([]byte, error) {
+	b, header, err := s.fetchClientDocument(ctx, clientID)
+	if err != nil {
+		return nil, err
+	}
+	if mediaType, _, _ := strings.Cut(header.Get("Content-Type"), ";"); !strings.EqualFold(strings.TrimSpace(mediaType), "application/json") {
+		return nil, fmt.Errorf("unexpected Content-Type %q fetching %q", mediaType, clientID)
+	}
+	return b, nil
+}
+
+// fetchClientJWKS fetches an app's keys, from where its metadata says they are.
+func (s *Server) fetchClientJWKS(ctx context.Context, jwksURI string) ([]byte, error) {
+	b, _, err := s.fetchClientDocument(ctx, jwksURI)
+	return b, err
+}
+
+// fetchClientDocument fetches a document an app publishes. Redirects are
 // refused: a client_id names the document itself, and one that pointed
 // elsewhere would let the other server choose the app's keys.
-func (s *Server) fetchClientDocument(ctx context.Context, u string) ([]byte, error) {
+func (s *Server) fetchClientDocument(ctx context.Context, u string) ([]byte, http.Header, error) {
 	cli := s.spaceFetchHTTP
 	if cli == nil {
 		cli = s.attestationClients.init().http
@@ -337,25 +359,25 @@ func (s *Server) fetchClientDocument(ctx context.Context, u string) ([]byte, err
 	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("unexpected redirect") }
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := direct.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("unexpected status %d fetching %q", resp.StatusCode, u)
+		return nil, nil, fmt.Errorf("unexpected status %d fetching %q", resp.StatusCode, u)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxClientDocument+1))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(b) > maxClientDocument {
-		return nil, fmt.Errorf("%q is too large", u)
+		return nil, nil, fmt.Errorf("%q is too large", u)
 	}
-	return b, nil
+	return b, resp.Header, nil
 }
 
 const maxClientDocument = 512 << 10

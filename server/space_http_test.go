@@ -34,7 +34,7 @@ func TestSpaceClientsRefuseCleartext(t *testing.T) {
 	if _, err := s.spaceClient().Get("http://pds.invalid/"); !errors.Is(err, errCleartextURL) {
 		t.Errorf("space client: want %v, got %v", errCleartextURL, err)
 	}
-	if _, err := s.fetchClientDocument(context.Background(), "http://app.invalid/client.json"); !errors.Is(err, errCleartextURL) {
+	if _, err := s.fetchClientMetadata(context.Background(), "http://app.invalid/client.json"); !errors.Is(err, errCleartextURL) {
 		t.Errorf("client metadata: want %v, got %v", errCleartextURL, err)
 	}
 }

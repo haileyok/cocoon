@@ -166,6 +166,11 @@ the reference.
   endpoints that DID documents name or that syncers register. Cocoon sends them with its SSRF-guarded
   client, which refuses private and loopback addresses. The reference fetches
   them with `safeFetch`.
+- **Client metadata must be JSON.** To check a client attestation, Cocoon
+  fetches the app's metadata from its `client_id` and refuses a response that
+  isn't `application/json`, so that a file or page one of a site's users
+  uploaded can't attest as an app of that site. The reference checks this only
+  for OAuth sign-in. Neither follows redirects.
 - **One process per database.** Like Cocoon's public repo writes, space writes
   and blob cleanup are serialized per account within one process. Running
   several Cocoon instances on one Postgres database could let blob cleanup race

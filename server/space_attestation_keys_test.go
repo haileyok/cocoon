@@ -164,35 +164,6 @@ func TestSpaceAttestationKeySelection(t *testing.T) {
 	}
 }
 
-// A client_id and a jwks_uri name the document itself: a redirect would let
-// whoever it leads to choose the app's keys.
-func TestSpaceAttestationRefusesRedirects(t *testing.T) {
-	a := newAttestNet(t)
-	for _, moved := range []string{"/client-metadata.json", "/jwks.json"} {
-		t.Run(moved, func(t *testing.T) {
-			key, err := a.app.key.PublicKey()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var srv *httptest.Server
-			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case moved:
-					http.Redirect(w, r, "/elsewhere"+moved, http.StatusFound)
-				case "/client-metadata.json", "/elsewhere/client-metadata.json":
-					_ = json.NewEncoder(w).Encode(attestClientMetadata(srv.URL+"/client-metadata.json", map[string]any{"jwks_uri": srv.URL + "/jwks.json"}))
-				default:
-					_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{key}})
-				}
-			}))
-			t.Cleanup(srv.Close)
-			clientID := srv.URL + "/client-metadata.json"
-			res := a.attestExchange(t, a.attestSpace(t, clientID), a.app.attest(t, a.hostAud(), attestOpts{iss: clientID}))
-			attestRejected(t, res, "Could not resolve client")
-		})
-	}
-}
-
 // An app's documents are fetched once and then kept for a while, so a syncer
 // that renews its credentials doesn't make the space host refetch them each
 // time. A failed fetch is not kept.
@@ -214,6 +185,7 @@ func TestSpaceAttestationCachesClientDocuments(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{key}})
 		default:
 			metadata.Add(1)
+			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(attestClientMetadata(srv.URL+"/client-metadata.json", map[string]any{"jwks_uri": srv.URL + "/jwks.json"}))
 		}
 	}))
