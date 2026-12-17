@@ -53,7 +53,7 @@ func TestSpaceListsInByteOrderOnPostgres(t *testing.T) {
 	}
 	for name, next := range map[string]func(cursor string) string{
 		"records, newest first": func(cursor string) string {
-			rows, err := st.listRecords(space, 1, cursor, "")
+			rows, err := st.listRecords(space, 1, cursor, "", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -113,7 +113,7 @@ func TestSpaceListsInByteOrderOnPostgres(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.listRecords(space, 50, space+"/x", ""); err != nil {
+		if _, err := st.listRecords(space, 50, space+"/x", "", false); err != nil {
 			t.Fatal(err)
 		}
 		var plan []string

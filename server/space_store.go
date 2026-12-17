@@ -208,8 +208,12 @@ func (st *spaceStore) getRecord(uri string) (*models.SpaceRecord, error) {
 }
 
 func (st *spaceStore) getRecordCid(uri string) (*cbor.CID, error) {
-	rec, err := st.getRecord(uri)
-	if err != nil || rec == nil {
+	var rec models.SpaceRecord
+	err := st.db.Select("cid").Where("did = ? AND uri = ?", st.did, uri).Take(&rec).Error
+	if notFound(err) {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, err
 	}
 	c, err := cbor.ParseCIDString(rec.Cid)
@@ -219,8 +223,13 @@ func (st *spaceStore) getRecordCid(uri string) (*cbor.CID, error) {
 	return &c, nil
 }
 
-func (st *spaceStore) listRecords(uri string, limit int, cursor string, collection string) ([]models.SpaceRecord, error) {
+// listRecords pages a repo's records, newest rkey first. With excludeValues
+// their values are not read.
+func (st *spaceStore) listRecords(uri string, limit int, cursor string, collection string, excludeValues bool) ([]models.SpaceRecord, error) {
 	q := st.db.Where("did = ? AND space = ?", st.did, uri).Order(st.byBytes("uri") + " desc").Limit(limit)
+	if excludeValues {
+		q = q.Omit("value")
+	}
 	if collection != "" {
 		q = q.Where("collection = ?", collection)
 	}
@@ -247,12 +256,14 @@ type oplogRow struct {
 
 // listRepoOps pages the oplog. Joining on the op's cid as well as its uri
 // leaves out the values of ops a later one superseded.
-func (st *spaceStore) listRepoOps(uri string, limit int, since string, cursorRev string, cursorIdx int, hasCursor bool) ([]oplogRow, error) {
-	q := st.db.Table("space_record_oplogs AS o").
-		Select("o.*, r.value AS value").
-		Joins("LEFT JOIN space_records r ON r.uri = o.uri AND r.cid = o.cid AND r.did = o.did").
+func (st *spaceStore) listRepoOps(uri string, limit int, since string, cursorRev string, cursorIdx int, hasCursor, excludeValues bool) ([]oplogRow, error) {
+	q := st.db.Table("space_record_oplogs AS o").Select("o.*").
 		Where("o.did = ? AND o.space = ?", st.did, uri).
 		Order("o.rev asc").Order("o.idx asc").Limit(limit)
+	if !excludeValues {
+		q = q.Select("o.*, r.value AS value").
+			Joins("LEFT JOIN space_records r ON r.uri = o.uri AND r.cid = o.cid AND r.did = o.did")
+	}
 	if since != "" {
 		q = q.Where("o.rev > ?", since)
 	}

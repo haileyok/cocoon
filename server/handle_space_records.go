@@ -490,7 +490,7 @@ func (s *Server) handleSpaceListRecords(e echo.Context) error {
 		if cursor != "" && !validAtURI(cursor) {
 			return nil, errInvalid("InvalidCursor", "Malformed cursor")
 		}
-		rows, err := s.spaceStore(nil, p.repo).listRecords(p.ref.String(), limit, cursor, p.query.String("collection"))
+		rows, err := s.spaceStore(nil, p.repo).listRecords(p.ref.String(), limit, cursor, p.query.String("collection"), excludeValues)
 		if err != nil {
 			return nil, err
 		}
@@ -540,7 +540,7 @@ func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 			cursorRev, hasCursor = rev, true
 		}
 		st := s.spaceStore(nil, p.repo)
-		ops, err := st.listRepoOps(p.ref.String(), limit, p.query.String("since"), cursorRev, cursorIdx, hasCursor)
+		ops, err := st.listRepoOps(p.ref.String(), limit, p.query.String("since"), cursorRev, cursorIdx, hasCursor, excludeValues)
 		if err != nil {
 			return nil, err
 		}
@@ -558,7 +558,7 @@ func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 		out := make([]map[string]any, 0, len(ops))
 		for _, op := range ops {
 			m := map[string]any{"rev": op.Rev, "collection": op.Collection, "rkey": op.Rkey, "cid": op.Cid, "prev": op.Prev}
-			if !excludeValues && op.Value != nil {
+			if op.Value != nil {
 				v, err := decodeSpaceValue(op.Value)
 				if err != nil {
 					// Keep the op so the rev sequence stays whole; only its
