@@ -17,6 +17,9 @@
 #   RUN_DIR    pidfiles and logs (default /tmp/cocoon-perf, whatever PERF_DIR is)
 #   PORT       cocoon port (default 2583); PLC_PORT (2582); METRICS_PORT (2584)
 #   CPUS       optional taskset CPU list for cocoon, e.g. 0-3
+#   LOAD_CPUS  optional taskset CPU list for plcstub (ab.sh uses it for loadgen)
+#   COCOON_BIN cocoon binary to run (default $PERF_DIR/bin/cocoon)
+#   COCOON_ENV extra environment for cocoon, e.g. "GOGC=200 GODEBUG=gctrace=1"
 #   GOMAXPROCS passed through to cocoon if set
 #   LOG_LEVEL  cocoon log level (default info, as in production)
 set -euo pipefail
@@ -29,6 +32,7 @@ PLC_PORT=${PLC_PORT:-2582}
 METRICS_PORT=${METRICS_PORT:-2584}
 LOG_LEVEL=${LOG_LEVEL:-info}
 BIN=$PERF_DIR/bin
+COCOON_BIN=${COCOON_BIN:-$BIN/cocoon}
 STATE=$PERF_DIR/state
 SNAPS=$PERF_DIR/snapshots
 HOSTNAME_=localhost:$PORT
@@ -42,6 +46,7 @@ build() {
 	go build -o "$BIN/plcstub" ./perf/plcstub
 	go build -o "$BIN/seed" ./perf/seed
 	go build -o "$BIN/loadgen" ./perf/loadgen
+	go build -o "$BIN/abstat" ./perf/abstat
 	echo "built into $BIN"
 }
 
@@ -58,14 +63,14 @@ wait_http() {
 }
 
 start() {
-	[[ -x $BIN/cocoon ]] || build
+	[[ -x $COCOON_BIN ]] || build
 	mkdir -p "$STATE/data" "$STATE/keys"
-	[[ -f $STATE/keys/rotation.key ]] || "$BIN/cocoon" create-rotation-key --out "$STATE/keys/rotation.key" >/dev/null
-	[[ -f $STATE/keys/jwk.key ]] || "$BIN/cocoon" create-private-jwk --out "$STATE/keys/jwk.key" >/dev/null
+	[[ -f $STATE/keys/rotation.key ]] || "$COCOON_BIN" create-rotation-key --out "$STATE/keys/rotation.key" >/dev/null
+	[[ -f $STATE/keys/jwk.key ]] || "$COCOON_BIN" create-private-jwk --out "$STATE/keys/jwk.key" >/dev/null
 	[[ -f $STATE/session.secret ]] || head -c 32 /dev/urandom | base64 | tr -d '\n=' >"$STATE/session.secret"
 
 	if ! alive "$RUN_DIR/plc.pid"; then
-		"$BIN/plcstub" -addr "127.0.0.1:$PLC_PORT" -log "$STATE/plc-ops.jsonl" >>"$RUN_DIR/plcstub.log" 2>&1 &
+		${LOAD_CPUS:+taskset -c $LOAD_CPUS} "$BIN/plcstub" -addr "127.0.0.1:$PLC_PORT" -log "$STATE/plc-ops.jsonl" >>"$RUN_DIR/plcstub.log" 2>&1 &
 		echo $! >"$RUN_DIR/plc.pid"
 		wait_http "http://127.0.0.1:$PLC_PORT/_health"
 	fi
@@ -99,7 +104,8 @@ start() {
 			COCOON_PLC_URL="http://127.0.0.1:$PLC_PORT" \
 			COCOON_LOG_LEVEL="$LOG_LEVEL" \
 			METRICS_LISTEN_ADDRESS="127.0.0.1:$METRICS_PORT" \
-			"${pin[@]}" "$BIN/cocoon" run >>"$RUN_DIR/cocoon.log" 2>&1 &
+			${COCOON_ENV:-} \
+			"${pin[@]}" "$COCOON_BIN" run >>"$RUN_DIR/cocoon.log" 2>&1 &
 		echo $! >"$RUN_DIR/cocoon.pid"
 	)
 	wait_http "http://127.0.0.1:$PORT/xrpc/_health"
@@ -147,6 +153,8 @@ restore)
 	stop
 	rm -rf "$STATE"
 	cp -a "$SNAPS/$2" "$STATE"
+	# Write the copy out now, not during the run that is about to be measured.
+	sync -f "$STATE"
 	echo "restored $2"
 	;;
 reset)
@@ -154,7 +162,7 @@ reset)
 	rm -rf "$STATE"
 	;;
 *)
-	sed -n '2,19p' "$0"
+	sed -n '2,27p' "$0"
 	exit 2
 	;;
 esac
