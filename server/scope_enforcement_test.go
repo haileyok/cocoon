@@ -98,14 +98,14 @@ func repoActorFor(t *testing.T, s *Server, handle string) *models.RepoActor {
 func assertInsufficientScope(t *testing.T, code int, body []byte) {
 	t.Helper()
 	if code != 403 {
-		t.Fatalf("expected 403 insufficient_scope, got %d (body %s)", code, string(body))
+		t.Fatalf("expected 403 ScopeMissingError, got %d (body %s)", code, string(body))
 	}
 	var m map[string]string
 	if err := json.Unmarshal(body, &m); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
-	if m["error"] != "insufficient_scope" {
-		t.Fatalf("expected error insufficient_scope, got %q", m["error"])
+	if m["error"] != "ScopeMissingError" {
+		t.Fatalf("expected error ScopeMissingError, got %q", m["error"])
 	}
 }
 

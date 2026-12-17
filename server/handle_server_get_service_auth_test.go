@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,8 +122,17 @@ func TestGetServiceAuthPermissions(t *testing.T) {
 				return
 			}
 			if tc.want == 403 {
-				if response["error"] != "insufficient_scope" || response["token"] != "" {
-					t.Fatal("expected insufficient_scope without a service token")
+				if response["error"] != "ScopeMissingError" || response["token"] != "" {
+					t.Fatal("expected ScopeMissingError without a service token")
+				}
+				lxm := tc.lxm
+				if lxm == "" {
+					lxm = "*"
+				}
+				// The aud as oauth-scopes writes it: only "#" is escaped.
+				want := `Missing required scope "rpc:` + lxm + "?aud=" + strings.ReplaceAll(tc.aud, "#", "%23") + `"`
+				if response["message"] != want {
+					t.Fatalf("message %s, want %s", response["message"], want)
 				}
 				return
 			}

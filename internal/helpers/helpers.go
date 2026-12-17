@@ -4,7 +4,7 @@ import (
 	crand "crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 
@@ -94,17 +94,17 @@ func InvalidGrantError(e echo.Context, description string) error {
 	})
 }
 
-// InsufficientScopeError responds 403 per RFC 6750 §3.1 when the session's
-// granted scopes do not cover the requested operation. requiredScope is the
-// scope that would have permitted it (e.g. "repo:app.bsky.feed.post?action=create").
+// InsufficientScopeError answers 403, in the reference PDS's form, when the
+// session's scopes do not cover the operation. requiredScope is the scope that
+// would have permitted it (e.g. "repo:app.bsky.feed.post?action=create"); its
+// values may be query-escaped.
 func InsufficientScopeError(e echo.Context, requiredScope string) error {
-	e.Response().Header().Set("WWW-Authenticate", fmt.Sprintf(`DPoP error="insufficient_scope", error_description="Missing required scope %s"`, requiredScope))
-	e.Response().Header().Add("access-control-expose-headers", "WWW-Authenticate")
-	return e.JSON(403, map[string]string{
-		"error":   "insufficient_scope",
-		"message": "Missing required scope " + requiredScope,
-	})
+	return xrpc.Fail(e, http.StatusForbidden, "ScopeMissingError", `Missing required scope "`+plainScope.Replace(requiredScope)+`"`)
 }
+
+// plainScope undoes the escapes that oauth-scopes leaves out of a scope
+// (syntax-string.ts ALLOWED_SCOPE_CHARS).
+var plainScope = strings.NewReplacer("%3A", ":", "%2F", "/", "%2B", "+", "%2C", ",", "%40", "@", "%25", "%")
 
 // ExpiredTokenError writes the 400 for an expired token.
 //
