@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/models"
@@ -56,17 +57,73 @@ func (s *Server) readBlob(ctx context.Context, did string, c cidutil.Key) (data 
 	}
 }
 
-// assertBlobsUploaded checks every blob a write references was uploaded.
-func (st *spaceStore) assertBlobsUploaded(writes []spaceWrite) error {
+// maxQueryKeys bounds the keys bound into one statement's IN list.
+const maxQueryKeys = 500
+
+// claimBlobs checks the blobs a commit's records name, as the reference's
+// verifyBlobAndMakePermanent does: each must have been uploaded, and the first
+// record to name an upload must declare the type and size that uploadBlob
+// recorded. The upload is permanent from then on, and later records naming it,
+// in the same commit too, are only checked for its existence. Uploads from
+// before the type and size were recorded can't be compared.
+func (st *spaceStore) claimBlobs(writes []spaceWrite) error {
+	type upload struct {
+		MimeType   *string
+		Size       *int64
+		Untethered bool
+	}
+	uploads := make(map[cidutil.Key]*upload) // nil until found
+	var cids [][]byte
 	for _, w := range writes {
 		for _, b := range w.Blobs {
-			var n int64
-			if err := st.db.Model(&models.Blob{}).Where("did = ? AND cid = ?", st.did, b.Bytes()).Count(&n).Error; err != nil {
+			c := cidutil.KeyOf(b.Ref.CID())
+			if _, seen := uploads[c]; !seen {
+				uploads[c] = nil
+				cids = append(cids, c.Bytes())
+			}
+		}
+	}
+	for chunk := range slices.Chunk(cids, maxQueryKeys) {
+		var rows []models.Blob
+		if err := st.db.Select("cid", "mime_type", "size", "COALESCE(untethered, false) AS untethered").
+			Where("did = ? AND cid IN ?", st.did, chunk).Find(&rows).Error; err != nil {
+			return err
+		}
+		for _, r := range rows {
+			c, err := cidutil.CastKey(r.Cid)
+			if err != nil {
 				return err
 			}
-			if n == 0 {
-				return errInvalid("BlobNotFound", "Could not find blob: %s", b)
+			// Old databases can hold an upload twice.
+			if uploads[c] == nil || r.Untethered {
+				uploads[c] = &upload{r.MimeType, r.Size, r.Untethered}
 			}
+		}
+	}
+	var claimed [][]byte
+	for _, w := range writes {
+		for _, b := range w.Blobs {
+			c := cidutil.KeyOf(b.Ref.CID())
+			up := uploads[c]
+			if up == nil {
+				return errInvalid("BlobNotFound", "Could not find blob: %s", c)
+			}
+			if !up.Untethered {
+				continue
+			}
+			if up.MimeType != nil && b.MimeType != *up.MimeType {
+				return errInvalid("InvalidMimeType", "Referenced Mimetype does not match stored blob. Expected: %s, Got: %s", *up.MimeType, b.MimeType)
+			}
+			if up.Size != nil && b.Size != *up.Size {
+				return errInvalid("InvalidSize", "Referenced Size does not match stored blob. Expected: %d, Got: %d", *up.Size, b.Size)
+			}
+			up.Untethered = false
+			claimed = append(claimed, c.Bytes())
+		}
+	}
+	for chunk := range slices.Chunk(claimed, maxQueryKeys) {
+		if err := st.db.Model(&models.Blob{}).Where("did = ? AND cid IN ?", st.did, chunk).Update("untethered", false).Error; err != nil {
+			return err
 		}
 	}
 	return nil

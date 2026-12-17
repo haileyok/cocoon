@@ -69,9 +69,7 @@ func prepareSpaceWrite(did string, ref space.Ref, action, collection, rkey strin
 		return w, errInvalid("InvalidRequest", "Record too large: %d bytes, max %d", len(sr.Bytes), space.MaxRecordSize)
 	}
 	w.Record = &sr
-	for _, b := range lexdata.ExtractBlobs(rec) {
-		w.Blobs = append(w.Blobs, b.Ref.CID())
-	}
+	w.Blobs = lexdata.ExtractBlobs(rec)
 	w.Uri = ref.RecordURI(did, collection, w.Rkey)
 	return w, nil
 }

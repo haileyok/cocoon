@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos/cbor"
@@ -310,7 +311,7 @@ type spaceWrite struct {
 	Uri        string
 	Record     *space.SerializedRecord
 	Status     string // validationStatus, empty when not validated
-	Blobs      []cbor.CID
+	Blobs      []lexdata.Blob
 }
 
 type spaceCommit struct {
@@ -345,9 +346,6 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 		return nil, err
 	}
 	rev := nextTID(prevRev)
-	if err := st.assertBlobsUploaded(writes); err != nil {
-		return nil, err
-	}
 	var ops []models.SpaceRecordOplog
 	var dropped []string
 	keep := make(map[string]bool)
@@ -398,7 +396,7 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 				return nil, err
 			}
 			for _, b := range w.Blobs {
-				keep[b.String()] = true
+				keep[b.Ref.String()] = true
 			}
 		}
 		repo.ApplyOp(space.RepoOp{Collection: w.Collection, Rkey: w.Rkey, Cid: cur, Prev: prev})
@@ -418,6 +416,9 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 		return nil, err
 	}
 	if err := st.db.Create(&ops).Error; err != nil {
+		return nil, err
+	}
+	if err := st.claimBlobs(writes); err != nil {
 		return nil, err
 	}
 	// Preserve uploads even when a later write in the batch removes the link.
@@ -447,12 +448,12 @@ func (st *spaceStore) ensureRepo(ref space.Ref) error {
 }
 
 // setRecordBlobs replaces the blobs a space record references.
-func (st *spaceStore) setRecordBlobs(recordURI string, blobs []cbor.CID) error {
+func (st *spaceStore) setRecordBlobs(recordURI string, blobs []lexdata.Blob) error {
 	if err := st.db.Where("record_uri = ?", recordURI).Delete(&models.SpaceRecordBlob{}).Error; err != nil {
 		return err
 	}
 	for _, b := range blobs {
-		if err := st.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.SpaceRecordBlob{Did: st.did, BlobCid: b.String(), RecordUri: recordURI}).Error; err != nil {
+		if err := st.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.SpaceRecordBlob{Did: st.did, BlobCid: b.Ref.String(), RecordUri: recordURI}).Error; err != nil {
 			return err
 		}
 	}
