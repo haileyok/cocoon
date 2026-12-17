@@ -69,7 +69,7 @@ func CompleteRoutes(e *echo.Echo) {
 			e.HEAD(r.Path, c.Handler())
 		}
 		nsid, ok := strings.CutPrefix(r.Path, pathPrefix)
-		if !ok || !validName(nsid) || r.Method != http.MethodGet && r.Method != http.MethodPost {
+		if !ok || !ValidName(nsid) || r.Method != http.MethodGet && r.Method != http.MethodPost {
 			continue
 		}
 		key := strings.ToLower(r.Path)
@@ -115,20 +115,24 @@ func OriginalURI(e echo.Context) string {
 
 // judgePath gives a method its canonical name, so that whatever goes by the path
 // after this (routing, scopes, protected methods) sees one form of it, and
-// notes why a request cannot be served.
+// notes why a request cannot be served. Nothing before it may change the path.
 func judgePath(methods map[string]*route) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(e echo.Context) error {
 			r := e.Request()
-			path := strings.TrimSuffix(r.URL.EscapedPath(), "/")
+			path := strings.TrimSuffix(r.URL.EscapedPath(), "/") // one may follow a name
 			name, ok := strings.CutPrefix(path, pathPrefix)
-			if path+"/" != pathPrefix && !ok || name == "_health" {
+			if path+"/" != pathPrefix && !ok {
 				return next(e)
 			}
 			m := methods[strings.ToLower(path)]
+			if m != nil {
+				path = m.path
+			}
 			verb := r.Method
 			switch {
-			case !validName(name):
+			case name == "_health":
+			case !ValidName(name):
 				e.Set(refusalKey, "invalid xrpc path")
 			case m == nil:
 			case verb == http.MethodPost && !m.post:
@@ -136,12 +140,12 @@ func judgePath(methods map[string]*route) echo.MiddlewareFunc {
 			case (verb == http.MethodGet || verb == http.MethodHead) && !m.get:
 				e.Set(refusalKey, "Incorrect HTTP method ("+verb+") expected POST")
 			}
-			if m != nil && path != m.path {
+			if r.URL.Path != path {
 				e.Set(originalURIKey, r.URL.String())
 				// Echo routes by the request it was called with, so a copy of
 				// it would not do.
 				u := *r.URL
-				u.Path, u.RawPath = m.path, ""
+				u.Path, u.RawPath = path, ""
 				r.URL = &u
 			}
 			return next(e)
@@ -149,9 +153,10 @@ func judgePath(methods map[string]*route) echo.MiddlewareFunc {
 	}
 }
 
-// validName is xrpc-server's extractUrlNsid: letters and digits, with single
-// dots and hyphens between them.
-func validName(name string) bool {
+// ValidName reports whether name can be a method's in a path. It is
+// xrpc-server's extractUrlNsid: letters and digits, with single dots and
+// hyphens between them.
+func ValidName(name string) bool {
 	if len(name) < 2 {
 		return false
 	}

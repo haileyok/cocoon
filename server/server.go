@@ -455,7 +455,7 @@ func New(args *Args) (*Server, error) {
 	e.IPExtractor = clientIP.extract
 	e.Pre(clientIP.countMissing)
 
-	e.Pre(middleware.RemoveTrailingSlash())
+	e.Pre(removeTrailingSlash)
 	e.Logger = newEchoLogger(args.Logger, e.Logger)
 	e.Pre(newRequestLogger(args.Logger))
 	store := sessions.NewCookieStore([]byte(args.SessionSecret))
