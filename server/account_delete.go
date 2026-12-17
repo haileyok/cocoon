@@ -57,20 +57,20 @@ func deleteAccountEvents(tx *gorm.DB, did string) error {
 // deleteAccountEvents had to leave the table's newest row, which may be this
 // account's latest commit (on a quiet PDS, a user who posts and then deletes
 // their account), so this second pass removes it once the deletion event is
-// the newest row. It runs only if that event was persisted: on failure its
-// seq is not a stored row's.
+// the newest row.
 func (s *Server) sequenceAccountDeletion(ctx context.Context, did string, evt *firehose.Event) {
 	if s.evtpersister == nil {
 		// Not the running PDS: nothing stored to prune.
 		s.evtman.AddEvent(ctx, evt)
 		return
 	}
-	// Persist broadcasts as AddEvent does, and reports failure.
+	// Persist broadcasts as AddEvent does, and reports failure. It also fails
+	// if the event was stored but the COMMIT's answer was lost, so prune all the
+	// same, and leave the newest row in case it wasn't.
 	if err := s.evtpersister.Persist(ctx, evt); err != nil {
 		s.logger.Error("error persisting account deletion event", "did", did, "error", err)
-		return
 	}
-	if err := s.db.Client().WithContext(ctx).Exec("DELETE FROM event_records WHERE did = ? AND seq < ?", did, evt.RepoAccount.Seq).Error; err != nil {
+	if err := s.db.Client().WithContext(ctx).Exec("DELETE FROM event_records WHERE did = ? AND seq < ? AND seq < (SELECT MAX(seq) FROM event_records)", did, evt.RepoAccount.Seq).Error; err != nil {
 		s.logger.Error("error pruning deleted account's events", "did", did, "error", err)
 	}
 }
