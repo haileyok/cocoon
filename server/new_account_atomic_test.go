@@ -100,8 +100,8 @@ func TestNewAccountIsWholeAndAnnounced(t *testing.T) {
 				if counts["actors"] != 1 || counts["blocks"] != 2 {
 					t.Fatalf("a half-made account: %v (reported success: %t)", counts, ok)
 				}
-				if got := strings.Join(relay.follow(), " "); got != "#identity #account #sync" {
-					t.Errorf("announced with %q, want #identity #account #sync", got)
+				if got := strings.Join(relay.follow(), " "); got != "#identity #account #commit #sync" {
+					t.Errorf("announced with %q, want #identity #account #commit #sync", got)
 				}
 				actor, err := s.getActorByHandle(context.Background(), handle)
 				if err != nil {

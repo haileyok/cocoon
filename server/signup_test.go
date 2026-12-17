@@ -376,7 +376,7 @@ func (w *signupWorld) check() (did string) {
 	if w.count("pending_signups", "true") != 0 {
 		w.t.Error("the account's pending signup is still there")
 	}
-	want := "identity account sync"
+	want := "identity account commit sync"
 	if w.kind == "brought" {
 		want = ""
 		if reserved != 0 {
@@ -436,7 +436,7 @@ func (w *signupWorld) again(existing string) {
 		for end := time.Now().Add(5 * time.Second); (len(types) == 0 || types[len(types)-1] != "#commit") && time.Now().Before(end); time.Sleep(time.Millisecond) {
 			types = append(types, w.relay.follow()...)
 		}
-		if got := strings.Join(types, " "); got != "#identity #account #sync #commit" {
+		if got := strings.Join(types, " "); got != "#identity #account #commit #sync #commit" {
 			w.t.Errorf("a relay saw %s", got)
 		}
 	}

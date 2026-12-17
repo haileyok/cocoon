@@ -13,6 +13,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/recording_blockstore"
@@ -417,6 +418,7 @@ type genesisRepo struct {
 	root   cbor.CID
 	rev    string
 	blocks []carutil.Block
+	car    []byte // blocks, as the #commit event carries them
 }
 
 func newGenesisRepo(did string, signingKey []byte) (*genesisRepo, error) {
@@ -426,10 +428,15 @@ func newGenesisRepo(did string, signingKey []byte) (*genesisRepo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("committing the genesis repo: %w", err)
 	}
-	return &genesisRepo{root: root, rev: rev, blocks: bs.GetWriteLog()}, nil
+	car, err := repocore.CommitCAR(bs, root, r.data, nil, nil)
+	if err != nil {
+		return nil, fmt.Errorf("writing the genesis commit's CAR: %w", err)
+	}
+	return &genesisRepo{root: root, rev: rev, blocks: bs.GetWriteLog(), car: car}, nil
 }
 
-// newAccountEvents announces a new account. One that brought its DID is
+// newAccountEvents announces a new account, with the events and the order of
+// the reference's sequenceAccountCreation. One that brought its DID is
 // announced when it is activated.
 func newAccountEvents(repo *models.Repo, handle string, genesis *genesisRepo) ([]*firehose.Event, error) {
 	if !repo.Active() {
@@ -451,6 +458,10 @@ func newAccountEvents(repo *models.Repo, handle string, genesis *genesisRepo) ([
 		// Relays learn the account's hosting status without waiting for a
 		// later change of it.
 		{RepoAccount: &comatproto.SyncSubscribeRepos_Account{DID: repo.Did, Active: true, Time: now}},
+		// The first commit follows none: since is null and prevData absent.
+		{RepoCommit: &comatproto.SyncSubscribeRepos_Commit{
+			Repo: repo.Did, Commit: lexLink(genesis.root), Rev: genesis.rev, Blocks: genesis.car, Time: now,
+		}},
 		{RepoSync: &comatproto.SyncSubscribeRepos_Sync{DID: repo.Did, Rev: genesis.rev, Blocks: head, Time: now}},
 	}, nil
 }

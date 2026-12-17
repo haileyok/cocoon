@@ -160,9 +160,8 @@ func TestCreateAccountStaging(t *testing.T) {
 			}
 			if !existingDID {
 				// Reference sequenceAccountCreation: #identity, #account
-				// (active), #commit, #sync. Cocoon announces the genesis
-				// repo with #sync alone.
-				if want := []string{"identity", "account", "sync"}; strings.Join(types, ",") != strings.Join(want, ",") {
+				// (active), #commit, #sync.
+				if want := []string{"identity", "account", "commit", "sync"}; strings.Join(types, ",") != strings.Join(want, ",") {
 					t.Fatalf("account creation events = %v, want %v", types, want)
 				}
 				var rec models.EventRecord
