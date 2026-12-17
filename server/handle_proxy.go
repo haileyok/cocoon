@@ -147,22 +147,32 @@ func hasNoDIDDoc(did string, err error) bool {
 }
 
 func (s *Server) handleProxy(e echo.Context) error {
-	method, ok := xrpcMethod(e)
+	method, target, ok, err := s.authorizeProxy(e)
 	if !ok {
-		return writeInvalidRequest(e, "invalid xrpc method")
+		return err
+	}
+	return s.forward(e, target, target.did, method)
+}
+
+// authorizeProxy returns the service a request goes to, if the session may call
+// the method there. If not, ok is false, and the request has been answered.
+func (s *Server) authorizeProxy(e echo.Context) (method string, target proxyTarget, ok bool, err error) {
+	method, ok = xrpcMethod(e)
+	if !ok {
+		return "", proxyTarget{}, false, writeInvalidRequest(e, "invalid xrpc method")
 	}
 	// Account management is never proxied, whoever is asking.
 	if isProtectedMethod(method) {
-		return writeXRPCError(e, http.StatusBadRequest, "InvalidToken", "Bad token method")
+		return "", proxyTarget{}, false, writeXRPCError(e, http.StatusBadRequest, "InvalidToken", "Bad token method")
 	}
-	target, err := s.proxyTargetFor(e.Request(), method)
+	target, err = s.proxyTargetFor(e.Request(), method)
 	if err != nil {
-		return s.writeProxyError(e, err)
+		return "", proxyTarget{}, false, s.writeProxyError(e, err)
 	}
 	if !s.hasRPCScope(e, target.audience(), method) {
-		return helpers.InsufficientScopeError(e, "rpc:"+method+"?aud="+url.QueryEscape(target.audience()))
+		return "", proxyTarget{}, false, helpers.InsufficientScopeError(e, "rpc:"+method+"?aud="+url.QueryEscape(target.audience()))
 	}
-	return s.forward(e, target, target.did, method)
+	return method, target, true, nil
 }
 
 // forward proxies the request to target and streams the answer back. aud and

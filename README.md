@@ -367,6 +367,16 @@ COCOON_REPORT_PROXY="did:web:mod.example.com#atproto_labeler"
 
 Without the setting it needs, a request gets `400 No service configured for <method>`. Versions before the two moderation settings existed sent those requests to the AppView, which has no handlers for them. Apps that name a moderation service themselves don't need them.
 
+#### Reading your own writes
+
+An AppView takes a moment to pick up what an account writes. Until it has, Cocoon adds the account's newest posts and profile to its own timeline, author feed, threads and profile itself. Their images come from this server, unless you say where the AppView's CDN has them. For Bluesky's:
+
+```bash
+COCOON_APPVIEW_CDN_URL_PATTERN="https://cdn.bsky.app/img/%s/plain/%s/%s@jpeg"
+```
+
+The three `%s` stand for the preset (`avatar`, `banner`, `feed_thumbnail` or `feed_fullsize`), the DID and the CID.
+
 #### Outbound proxy requests
 
 Requests forwarded to AppViews, chat services and feed generators must use public destinations. Cocoon blocks private and loopback addresses, including DNS answers and redirect targets, and refuses HTTPS-to-HTTP redirects. Service credentials are removed for the rest of a redirect chain once it changes scheme, host or port.

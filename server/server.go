@@ -225,6 +225,7 @@ type Args struct {
 	FallbackProxy     string
 	ModProxy          string
 	ReportProxy       string
+	AppViewCDNPattern string
 
 	// PlcURL is the PLC directory used for creating, updating, and resolving
 	// did:plc identities. Empty defaults to identity.DefaultPlcURL.
@@ -267,6 +268,7 @@ type config struct {
 	FallbackProxy     string
 	ModProxy          string
 	ReportProxy       string
+	AppViewCDNPattern string
 	AgentPrincipals   []string
 	AgentsPerHour     int
 	SpacesMigration   SpacesMigrationConfig
@@ -438,6 +440,10 @@ func New(args *Args) (*Server, error) {
 
 	if args.SessionSecret == "" {
 		panic("SESSION SECRET WAS NOT SET. THIS IS REQUIRED. ")
+	}
+
+	if p := args.AppViewCDNPattern; p != "" && strings.Count(p, "%s") != 3 {
+		return nil, fmt.Errorf("appview cdn url pattern %q must have %%s three times", p)
 	}
 
 	plcURL, err := identity.NormalizePlcURL(args.PlcURL)
@@ -632,6 +638,7 @@ func New(args *Args) (*Server, error) {
 			FallbackProxy:     args.FallbackProxy,
 			ModProxy:          args.ModProxy,
 			ReportProxy:       cmp.Or(args.ReportProxy, args.ModProxy),
+			AppViewCDNPattern: args.AppViewCDNPattern,
 		},
 		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,
@@ -811,6 +818,9 @@ func (s *Server) addRoutes() {
 	s.echo.POST("/xrpc/app.bsky.notification.registerPush", s.handlePushRegistration, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
 	s.echo.POST("/xrpc/app.bsky.notification.unregisterPush", s.handlePushRegistration, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
 	s.echo.GET("/xrpc/app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	for method := range readAfterWrites {
+		s.echo.GET("/xrpc/"+method, s.handleReadAfterWrite, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	}
 	s.echo.GET("/xrpc/app.bsky.ageassurance.getState", s.handleAgeAssurance, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
 	// admin routes
 	s.echo.POST("/xrpc/com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)

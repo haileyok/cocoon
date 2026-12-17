@@ -227,6 +227,11 @@ func main() {
 				EnvVars: []string{"COCOON_REPORT_PROXY"},
 			},
 			&cli.StringFlag{
+				Name:    "appview-cdn-url-pattern",
+				Usage:   "where the AppView's CDN has an account's images, with %s for the preset, the DID and the CID",
+				EnvVars: []string{"COCOON_APPVIEW_CDN_URL_PATTERN"},
+			},
+			&cli.StringFlag{
 				Name:    "plc-url",
 				Usage:   "PLC directory used to create, update, and resolve did:plc identities (e.g. a local PLC directory for testing)",
 				EnvVars: []string{"COCOON_PLC_URL"},
@@ -324,6 +329,7 @@ var runServe = &cli.Command{
 			FallbackProxy:     cmd.String("fallback-proxy"),
 			ModProxy:          cmd.String("mod-proxy"),
 			ReportProxy:       cmd.String("report-proxy"),
+			AppViewCDNPattern: cmd.String("appview-cdn-url-pattern"),
 			PlcURL:            cmd.String("plc-url"),
 			YubicoClientID:    cmd.String("yubico-client-id"),
 			YubicoAPIKey:      cmd.String("yubico-api-key"),

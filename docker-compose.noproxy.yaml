@@ -83,6 +83,7 @@ services:
       COCOON_FALLBACK_PROXY: ${COCOON_FALLBACK_PROXY:-}
       COCOON_MOD_PROXY: ${COCOON_MOD_PROXY:-}
       COCOON_REPORT_PROXY: ${COCOON_REPORT_PROXY:-}
+      COCOON_APPVIEW_CDN_URL_PATTERN: ${COCOON_APPVIEW_CDN_URL_PATTERN:-}
       COCOON_PLC_URL: ${COCOON_PLC_URL:-}
 
       # Optional: let YubiKeys be added by tapping them (checked with Yubico)
