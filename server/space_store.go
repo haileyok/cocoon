@@ -148,6 +148,17 @@ func (st *spaceStore) putSpacePolicy(uri string, policy *spacePolicy) error {
 	}).Create(&models.SpacePolicy{Did: st.did, Uri: uri, PolicyJson: j}).Error
 }
 
+// byBytes is a text column ordered and compared by its bytes, as SQLite does.
+// Postgres otherwise goes by the locale the database was created with, and
+// en_US sorts punctuation and case differently. Revs and CIDs, of one case and
+// without punctuation, sort the same either way.
+func (st *spaceStore) byBytes(column string) string {
+	if st.db.Dialector.Name() == "postgres" {
+		return column + ` COLLATE "C"`
+	}
+	return column
+}
+
 // listedSpace is a space the account holds a repo in or governs, with the
 // state of its repo in it. SpaceRev is the latest revision in the space's
 // writer set, which is only kept for the spaces the account governs.
@@ -163,7 +174,7 @@ func (st *spaceStore) listSpaces(limit int, cursor, typ, authority string) ([]li
 		Select("s.uri AS uri, r.rev AS repo_rev, r.set_hash AS set_hash, "+
 			"(SELECT MAX(w.space_rev) FROM space_writers w WHERE w.did = s.did AND w.space = s.uri) AS space_rev").
 		Joins("LEFT JOIN space_repos r ON r.did = s.did AND r.space = s.uri").
-		Where("s.did = ? AND s.deleted_at IS NULL", st.did).Order("s.uri asc").Limit(limit)
+		Where("s.did = ? AND s.deleted_at IS NULL", st.did).Order(st.byBytes("s.uri") + " asc").Limit(limit)
 	if authority != "" {
 		q = q.Where("s.authority = ?", authority)
 	}
@@ -171,7 +182,7 @@ func (st *spaceStore) listSpaces(limit int, cursor, typ, authority string) ([]li
 		q = q.Where("s.type = ?", typ)
 	}
 	if cursor != "" {
-		q = q.Where("s.uri > ?", cursor)
+		q = q.Where(st.byBytes("s.uri")+" > ?", cursor)
 	}
 	var rows []listedSpace
 	qerr := q.Scan(&rows).Error
@@ -209,12 +220,12 @@ func (st *spaceStore) getRecordCid(uri string) (*cbor.CID, error) {
 }
 
 func (st *spaceStore) listRecords(uri string, limit int, cursor string, collection string) ([]models.SpaceRecord, error) {
-	q := st.db.Where("did = ? AND space = ?", st.did, uri).Order("uri desc").Limit(limit)
+	q := st.db.Where("did = ? AND space = ?", st.did, uri).Order(st.byBytes("uri") + " desc").Limit(limit)
 	if collection != "" {
 		q = q.Where("collection = ?", collection)
 	}
 	if cursor != "" {
-		q = q.Where("uri < ?", cursor)
+		q = q.Where(st.byBytes("uri")+" < ?", cursor)
 	}
 	var rows []models.SpaceRecord
 	qerr := q.Find(&rows).Error
@@ -292,12 +303,12 @@ func (st *spaceStore) removeAllMembers(uri string) error {
 
 // listMembers pages the member list. A limit of 0 lists every member.
 func (st *spaceStore) listMembers(uri string, limit int, cursor string) ([]models.MemberspaceMember, error) {
-	q := st.db.Where("did = ? AND space = ?", st.did, uri).Order("member_did asc")
+	q := st.db.Where("did = ? AND space = ?", st.did, uri).Order(st.byBytes("member_did") + " asc")
 	if limit > 0 {
 		q = q.Limit(limit)
 	}
 	if cursor != "" {
-		q = q.Where("member_did > ?", cursor)
+		q = q.Where(st.byBytes("member_did")+" > ?", cursor)
 	}
 	var rows []models.MemberspaceMember
 	qerr := q.Find(&rows).Error
