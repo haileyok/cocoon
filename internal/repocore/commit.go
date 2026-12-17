@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/carutil"
@@ -167,16 +168,17 @@ func (refs LeafRefs) Apply(ops []*Op) {
 	}
 }
 
-// CommitCAR is the firehose #commit's blocks: the new commit, the record
-// each create or update wrote, every block the
-// commit wrote that it did not also supersede (removed, from
-// RemovedBlocks: eg a record version a later op in the batch replaced),
-// and every node on the path to each key an op wrote in the new tree, as
-// the reference PDS sends a covering proof for every write. Those nodes are
-// what a consumer needs to invert the commit, and every commit carries
-// the tree's root, even one that changed no node or has no ops; indigo wrote them because it marked
-// them dirty, atmos writes only nodes whose content changed. Like the
-// reference PDS, it leaves out the records that deletes removed.
+// CommitCAR is the firehose #commit's blocks, in the reference PDS's order:
+// the tree nodes the commit wrote, the record each create or update wrote, the
+// commit, and then the other nodes on the path to each key an op wrote in the
+// new tree, a covering proof for every write. Those nodes are what a consumer
+// needs to invert the commit, and every commit carries the tree's root, even
+// one that changed no node or has no ops; indigo wrote them because it marked
+// them dirty, atmos writes only nodes whose content changed.
+//
+// It leaves out what the commit wrote and also superseded (removed, from
+// RemovedBlocks: eg a record version a later op in the batch replaced) and,
+// like the reference PDS, the records that deletes removed.
 func CommitCAR(bs *recording_blockstore.RecordingBlockstore, newCommit, newData cbor.CID, ops []*Op, removed []cbor.CID) ([]byte, error) {
 	hb, err := carutil.Header(newCommit)
 	if err != nil {
@@ -199,22 +201,29 @@ func CommitCAR(bs *recording_blockstore.RecordingBlockstore, newCommit, newData 
 		}
 		return write(c, data)
 	}
+	notNode := make(map[cbor.CID]bool, len(removed)+len(ops)+1)
+	for _, c := range removed {
+		notNode[c] = true
+	}
+	records := make([]cbor.CID, 0, len(ops)+1)
 	for _, op := range ops {
 		if op.IsCreate() || op.IsUpdate() {
-			if err := put(*op.Value); err != nil {
-				return nil, err
-			}
+			records = append(records, *op.Value)
+			notNode[*op.Value] = true
 		}
 	}
-	superseded := make(map[cbor.CID]bool, len(removed))
-	for _, c := range removed {
-		superseded[c] = true
-	}
-	for _, b := range bs.GetWriteLog() {
-		if written[b.CID] || superseded[b.CID] {
+	notNode[newCommit] = true
+	// A tree is written from the bottom up, and sent from the top down.
+	for _, b := range slices.Backward(bs.GetWriteLog()) {
+		if written[b.CID] || notNode[b.CID] {
 			continue
 		}
 		if err := write(b.CID, b.Data); err != nil {
+			return nil, err
+		}
+	}
+	for _, c := range append(records, newCommit) {
+		if err := put(c); err != nil {
 			return nil, err
 		}
 	}
