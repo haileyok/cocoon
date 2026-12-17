@@ -17,23 +17,24 @@ var loginLimits = []rateLimit{
 }
 
 // loginClientLimits caps one client's password attempts across all
-// identifiers: 3000 every five minutes, as the reference PDS allows each IP
-// across all routes, and 2000 an hour. As for the other client limits, an
-// IPv6 client is counted by its /64, and its /48 gets siteLimitFactor times
-// the five-minute limit (the hourly one applies per host only).
+// identifiers at 2000 an hour. As for the other client limits, an IPv6
+// client is counted by its /64, and its /48 gets siteLimitFactor times that:
+// 16,000 an hour.
 //
-// The hourly limit is the one a host meets. It bounds how fast hosts working
-// together can fill the per-identifier day pool with hot keys (see
-// loginDayHotAt): that takes defaultPoolKeys × 30 = 3M attempts within a day,
-// and a host can send at most 25 × 2000 = 50k in any 24 hours, so 60 hosts.
-// It is hourly rather than daily because a neighbour on the same address or
-// /64 who spends it shuts everyone there out of password sign-in until the
-// window ends: an hour for 2000 junk attempts. A 30,000-a-day limit cost the
-// same neighbour 30,000 attempts for a whole day.
-var loginClientLimits = limitRule{limits: []rateLimit{
-	{5 * time.Minute, 3000},
-	{time.Hour, 2000},
-}}
+// It bounds how fast clients working together can fill the per-identifier
+// day pool with hot keys (see loginDayHotAt), which takes defaultPoolKeys ×
+// 30 = 3M attempts within a day. In any 24 hours a host can send at most 25
+// × 2000 = 50k, and a /48 400k, so that takes 60 IPv4 hosts or 8 /48s.
+//
+// There is no five-minute limit like the reference PDS's 3000 per IP across
+// all routes: under 2000 an hour it could never apply to a host, and
+// allowClient would count the /48 in it alone, which would let one /48 send
+// 8 × 3000 every five minutes, enough to fill the day pool in about ten
+// hours. The cost of an hourly limit falls on neighbours: one who spends it
+// shuts everyone on the same address or /64 out of password sign-in until
+// the hour ends, and one who spends it from 8 or more /64s, everyone in the
+// /48.
+var loginClientLimits = limitRule{limits: []rateLimit{{time.Hour, 2000}}}
 
 // maxLoginIdentifierBytes is the longest sign-in identifier worth looking up:
 // the longest DID (2048 bytes, as in the reference PDS's DID syntax and
@@ -54,6 +55,12 @@ const loginKeyBytes = 16
 // guessing fewer than 30 times per key. A lower bar makes flushing cheap
 // again: at two, ten hosts sending two attempts per fresh identifier got 900
 // a day each.
+//
+// A guesser who stops at 29 is pushed out by as many fresh identifiers as
+// the pool has cold keys: a pool's worth for 29 guesses, until the pool is
+// nearly all hot keys. Clients that can keep it so (see loginClientLimits)
+// push it out almost for free, and the guesser is then bounded only by the
+// five-minute limit: 8640 guesses a day from each host.
 var loginDayHotAt = loginLimits[0].limit
 
 // loginLimiter applies loginClientLimits per client, then loginLimits per

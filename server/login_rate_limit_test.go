@@ -301,84 +301,64 @@ func TestOverlongLoginIdentifierSkipsLimiter(t *testing.T) {
 	}
 }
 
-// One client gets loginClientLimits' attempts across all identifiers; an
-// attempt over them isn't counted per identifier, and other clients are
-// unaffected. A /48 gets siteLimitFactor times the five-minute limit, in
-// that window only.
+// One client gets loginClientLimits' attempts an hour across all
+// identifiers, however fast it sends them; an attempt over them isn't counted
+// per identifier, and other clients are unaffected. A /48 gets
+// siteLimitFactor times that, also for the hour.
 func TestLoginLimiterClientCeiling(t *testing.T) {
-	if len(loginClientLimits.limits) != 2 {
-		t.Fatalf("loginClientLimits has %d limits, want a five-minute one and a longer one", len(loginClientLimits.limits))
+	if len(loginClientLimits.limits) != 1 || loginClientLimits.limits[0].window != time.Hour {
+		t.Fatalf("loginClientLimits is %v, want one hourly limit", loginClientLimits.limits)
 	}
-	five, long := loginClientLimits.limits[0], loginClientLimits.limits[1]
-	// The most one host gets in a single five-minute window.
-	perWindow := min(five.limit, long.limit)
+	lim := loginClientLimits.limits[0]
 	now := time.Unix(1_000_000, 0)
+	late := now.Add(lim.window - time.Second)
 
 	t.Run("host", func(t *testing.T) {
 		var l loginLimiter
 		attempt := loginFrom(&l)
-		n := 0
-		for ; n < perWindow; n++ {
+		for n := range lim.limit {
 			if !attempt("192.0.2.1", fmt.Sprintf("user%d.test", n), now) {
-				t.Fatalf("attempt %d refused early", n+1)
+				t.Fatalf("attempt %d refused before the client's %d", n+1, lim.limit)
 			}
 		}
 		keys := [2]int{l.windows[0].len(), l.windows[1].len()}
-		if attempt("192.0.2.1", "another.test", now) {
-			t.Fatal("an attempt over the client's limits was allowed")
+		if attempt("192.0.2.1", "another.test", late) {
+			t.Fatalf("an attempt over the client's %d an hour was allowed", lim.limit)
 		}
 		if got := [2]int{l.windows[0].len(), l.windows[1].len()}; got != keys {
 			t.Fatalf("a refused attempt was counted per identifier: %v keys, want %v", got, keys)
 		}
-		if !attempt("192.0.2.2", "another.test", now) {
+		if !attempt("192.0.2.2", "another.test", late) {
 			t.Fatal("another client was limited")
 		}
-		// Fill the longer window five minutes at a time.
-		w := 1
-		for ; n < long.limit; w++ {
-			at := now.Add(time.Duration(w) * five.window)
-			for i := 0; i < five.limit && n < long.limit; i++ {
-				if !attempt("192.0.2.1", fmt.Sprintf("user%d.test", n), at) {
-					t.Fatalf("attempt %d refused before the %v limit", n+1, long.window)
-				}
-				n++
-			}
-		}
-		if at := now.Add(time.Duration(w) * five.window); at.Before(now.Add(long.window)) && attempt("192.0.2.1", "late.test", at) {
-			t.Fatalf("an attempt over the client's %v limit was allowed", long.window)
-		}
-		if !attempt("192.0.2.1", "late.test", now.Add(long.window)) {
-			t.Fatalf("an attempt in the next %v window was refused", long.window)
+		if !attempt("192.0.2.1", "another.test", now.Add(lim.window)) {
+			t.Fatal("an attempt in the next hour was refused")
 		}
 	})
 
 	t.Run("/48", func(t *testing.T) {
 		var l loginLimiter
 		attempt := loginFrom(&l)
-		siteBudget := siteLimitFactor * five.limit
-		hosts := (siteBudget + perWindow - 1) / perWindow
-		// Fill the /48's five-minute budget from as many /64s as it takes, then
-		// do it again in the next window from new /64s: over the longer
-		// window the /48 gets more than siteLimitFactor hosts' worth, as only
-		// the five-minute window applies to it.
-		for window := range 2 {
-			at := now.Add(time.Duration(window) * five.window)
-			sent := 0
-			for h := range hosts {
-				for i := 0; i < perWindow && sent < siteBudget; i++ {
-					if !attempt(fmt.Sprintf("2001:db8:1:%x::1", window*hosts+h), fmt.Sprintf("user%d.test", sent), at) {
-						t.Fatalf("five-minute window %d, /64 %d, attempt %d refused before the /48's %d: the /48 is limited past its five-minute window",
-							window+1, h, i+1, siteBudget)
-					}
-					sent++
+		// Fill the /48's budget from siteLimitFactor /64s, one every few
+		// minutes across the hour.
+		sent := 0
+		for h := range siteLimitFactor {
+			at := now.Add(time.Duration(h) * lim.window / siteLimitFactor)
+			for i := range lim.limit {
+				if !attempt(fmt.Sprintf("2001:db8:1:%x::1", h), fmt.Sprintf("user%d.test", sent), at) {
+					t.Fatalf("/64 %d, attempt %d refused before the /48's %d", h, i+1, siteLimitFactor*lim.limit)
 				}
-			}
-			if attempt("2001:db8:1:ffff::1", "another.test", at) {
-				t.Fatalf("five-minute window %d: the /48 got more than siteLimitFactor times the five-minute limit", window+1)
+				sent++
 			}
 		}
-		if !attempt("2001:db8:2::1", "another.test", now) {
+		if attempt("2001:db8:1:ffff::1", "another.test", late) {
+			t.Fatalf("a /48 got more than siteLimitFactor × %d attempts in an hour", lim.limit)
+		}
+		if !attempt("2001:db8:2::1", "another.test", late) {
 			t.Fatal("another /48 was limited")
+		}
+		if !attempt("2001:db8:1:ffff::1", "another.test", now.Add(lim.window)) {
+			t.Fatal("an attempt from the /48 in the next hour was refused")
 		}
 	})
 }
@@ -505,5 +485,90 @@ func TestLoginDayPoolResistsFlushing(t *testing.T) {
 					hosts, perKey, h, n, got, dayLimit, slices.Min(lru), slices.Max(lru))
 			}
 		}
+	}
+}
+
+// loginPollutionAttack runs, for two days, the attack review found against
+// cold-first eviction. One IPv6 /48 sends fresh identifiers, perKey
+// attempts each, as fast as the client limits allow, from as many /64s as it
+// takes: at 30 attempts each it fills the day pool with hot keys. One IPv4
+// host guesses at one account and stops one short of hot, so that, once
+// the pool has few cold keys left, the /48's next fresh identifiers push its
+// key out and its day's count starts again. Each key the /48 sends gives
+// the guesser a turn. Time moves in five-minute steps. It returns the
+// guesses on the second day, and the attempts the /48 got through on the
+// two days.
+func loginPollutionAttack(l *loginLimiter, perKey int) (guesses, sent int) {
+	attempt := loginFrom(l)
+	const guesser, victim = "198.18.0.1", "victim.test"
+	fiveLimit, day := loginLimits[0].limit, loginLimits[1].window
+	start := time.Unix(1_000_000, 0)
+	fresh := 0
+	subnet, fromSubnet := 0, 0 // the /64 sending, and what it has sent
+	for step := time.Duration(0); step < 2*day; step += loginLimits[0].window {
+		now := start.Add(step)
+		// A new step is a new five-minute window for the guesser.
+		stepGuesses := 0
+		guess := func() {
+			for stepGuesses < fiveLimit && loginDayCount(l, victim, guesser, now) < loginDayHotAt-1 {
+				if !attempt(guesser, victim, now) {
+					return
+				}
+				stepGuesses++
+				if step >= day {
+					guesses++
+				}
+			}
+		}
+		// pollute sends one fresh identifier's attempts, and reports false
+		// once the /48 is out of budget for now: a /64 that has sent
+		// nothing yet is refused.
+		pollute := func() bool {
+			for {
+				id := fmt.Sprintf("fill-%d.test", fresh)
+				fresh++
+				complete := true
+				for range perKey {
+					if !attempt(fmt.Sprintf("2001:db8:1:%x::1", subnet&0xffff), id, now) {
+						complete = false
+						break
+					}
+					fromSubnet++
+					sent++
+				}
+				if complete {
+					return true
+				}
+				if fromSubnet == 0 {
+					return false
+				}
+				subnet, fromSubnet = subnet+1, 0
+			}
+		}
+		for {
+			guess()
+			if !pollute() {
+				break
+			}
+		}
+		guess()
+	}
+	return guesses, sent
+}
+
+// One /48 can't fill the day pool with hot keys within a day, so a guesser
+// who stays one short of hot is not pushed out cheaply and gets no more than
+// one who plays straight: the day's 300. With the /48 limited only every five
+// minutes, it filled the pool in about ten hours, and the guesser got the
+// five-minute limit's 8640 a day.
+func TestLoginDayPoolResistsPollution(t *testing.T) {
+	dayLimit := loginLimits[1].limit
+	for _, perKey := range []int{loginDayHotAt, 1} {
+		guesses, sent := loginPollutionAttack(&loginLimiter{}, perKey)
+		if guesses > dayLimit {
+			t.Errorf("a /48 sending %d attempts in two days, %d per fresh identifier, while one IPv4 host stays one short of hot at one account: the host got %d guesses on the second day, want at most the day limit, %d",
+				sent, perKey, guesses, dayLimit)
+		}
+		t.Logf("%d per fresh identifier: %d attempts from the /48 in two days, %d guesses on the second day", perKey, sent, guesses)
 	}
 }
