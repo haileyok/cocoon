@@ -31,7 +31,7 @@ func TestGetHandlersIgnoreBodyParams(t *testing.T) {
 	}
 
 	// Control: naming the taken-down repo in the query is refused.
-	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.listRecords?repo="+victim.Did+"&collection=app.bsky.feed.post", "", nil); errorName(w) != "RepoTakendown" {
+	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.listRecords?repo="+victim.Did+"&collection=app.bsky.feed.post", "", nil); w.Code != 400 || !strings.Contains(w.Body.String(), "Could not find repo") {
 		t.Fatalf("control: %d %s", w.Code, w.Body.String())
 	}
 

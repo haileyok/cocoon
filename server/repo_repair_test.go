@@ -147,7 +147,7 @@ func (l *legacyCocoon) apply(writes ...legacyWrite) {
 	if err := lrepoPersist(ctx, l.db, res); err != nil {
 		l.t.Fatal(err)
 	}
-	if _, _, _, err := indexRecords(ctx, l.s.db, l.did, res.Signed.Rev, entries, nil); err != nil {
+	if _, _, err := indexRecords(ctx, l.s.db, l.did, res.Signed.Rev, entries, nil); err != nil {
 		l.t.Fatal(err)
 	}
 	l.setHead(res.Commit, res.Signed.Rev)
@@ -822,9 +822,6 @@ func TestRepairKeepsBlobUsedByWrite(t *testing.T) {
 	assertListedBlobs(t, s, acct.Did, blob)
 	if len(sent) != 2 || sent[0].RepoSync == nil || sent[1].RepoCommit == nil {
 		t.Fatal("expected #sync followed by #commit")
-	}
-	if links := sent[1].RepoCommit.Blobs; len(links) != 1 || links[0].Link != blob.String() {
-		t.Fatalf("#commit should list the write's blob once, got %v", links)
 	}
 }
 

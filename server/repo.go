@@ -14,6 +14,7 @@ import (
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/metrics"
@@ -364,18 +365,6 @@ func treeGet(t *mst.Tree, path string) (*cbor.CID, error) {
 
 func lexLink(c cbor.CID) lextypes.LexCIDLink { return lextypes.LexCIDLink{Link: c.String()} }
 
-// blobLink is the #commit blobs entry for a blob-accounting key. A key atmos
-// cannot represent (a CIDv0 ref in a record an older cocoon stored) has no
-// atmos link and is left out of the deprecated blobs list rather than failing
-// the write.
-func blobLink(k cidutil.Key) (lextypes.LexCIDLink, bool) {
-	c, ok := k.CID()
-	if !ok {
-		return lextypes.LexCIDLink{}, false
-	}
-	return lexLink(c), true
-}
-
 func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
 	results, _, err := rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, false)
 	return results, err
@@ -671,19 +660,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	// create a buffer for dumping our new cbor into
 	buf, err := repocore.CommitCAR(bs, newroot, newData, ops, removedCids)
 	if err == nil && len(buf) > maxCommitBytes {
-		// The records deletes removed are extra, and the reference never
-		// sends them: without them it may fit. An op without a Prev is
-		// still given its proof.
-		lean := slices.Clone(ops)
-		for i, op := range lean {
-			if op.IsDelete() {
-				lean[i] = &repocore.Op{Path: op.Path}
-			}
-		}
-		buf, err = repocore.CommitCAR(bs, newroot, newData, lean, removedCids)
-		if err == nil && len(buf) > maxCommitBytes {
-			err = errCommitTooBig
-		}
+		err = errCommitTooBig
 	}
 	if err != nil {
 		return nil, nil, err
@@ -731,9 +708,10 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			Since:    since,
 			Commit:   lexLink(newroot),
 			PrevData: gt.Some(prevDataLink),
-			Time:     time.Now().Format(time.RFC3339Nano),
+			Time:     httpclient.FormatISO8601(time.Now()),
 			Ops:      repoOps,
 			TooBig:   false,
+			Blobs:    nil, // deprecated, and always empty in the reference too
 		},
 	}
 	var s3Deletes []cidutil.Key
@@ -746,12 +724,12 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			}
 			drops = repair.deletes()
 		}
-		persisted := sqlite_blockstore.New(ctx, urepo.Did, tx)
+		persisted := sqlite_blockstore.New(ctx, urepo.Did, tx).AtRev(rev)
 		if err := persisted.PutMany(bs.GetWriteLog()); err != nil {
 			return err
 		}
 		var err error
-		event.RepoCommit.Blobs, s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, rev, entries, drops)
+		s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, rev, entries, drops)
 		if err != nil {
 			return err
 		}
@@ -876,8 +854,27 @@ func countBlobRefs(records []models.Record) (map[cidutil.Key]int, error) {
 // loaded in memory, and legacy records can vary substantially in size.
 const publicBlobBackfillBatch = 2048
 
+// headCommitRev is the rev in the signed commit at did's head, or "" if that
+// can't be read. repos.rev should be the same, but applyWrites doesn't trust it
+// either.
+func headCommitRev(ctx context.Context, tx *db.DB, did string) (string, error) {
+	var block models.Block
+	if err := tx.Raw(ctx, "SELECT value FROM blocks WHERE did = ? AND cid = (SELECT root FROM repos WHERE did = ?)", nil, did, did).Scan(&block).Error; err != nil {
+		return "", err
+	}
+	commit, err := repocore.DecodeCommit(block.Value)
+	if err != nil {
+		return "", nil
+	}
+	return commit.Rev, nil
+}
+
+// advancePublicBlobIndex indexes the next batch of did's records. When they
+// were written is not known, so their references get rev, which must be no
+// earlier: a client that has the blobs up to a later rev has theirs.
+//
 // Caller holds the repository write lock and supplies a write transaction.
-func advancePublicBlobIndex(ctx context.Context, tx *db.DB, did string) (bool, error) {
+func advancePublicBlobIndex(ctx context.Context, tx *db.DB, did, rev string) (bool, error) {
 	var state models.PublicBlobIndex
 	result := tx.Client().WithContext(ctx).Where("did = ?", did).Find(&state)
 	if result.Error != nil {
@@ -903,7 +900,7 @@ func advancePublicBlobIndex(ctx context.Context, tx *db.DB, did string) (bool, e
 		records = records[:publicBlobBackfillBatch]
 	}
 	for _, record := range records {
-		if _, err := replacePublicBlobRefs(ctx, tx, record, ""); err != nil {
+		if _, err := replacePublicBlobRefs(ctx, tx, record, rev); err != nil {
 			return false, err
 		}
 		state.Nsid, state.Rkey = record.Nsid, record.Rkey
@@ -932,8 +929,11 @@ func (s *Server) preparePublicBlobIndex(ctx context.Context, did string) error {
 					return err
 				}
 			}
-			var err error
-			complete, err = advancePublicBlobIndex(ctx, tx, did)
+			rev, err := headCommitRev(ctx, tx, did)
+			if err != nil {
+				return err
+			}
+			complete, err = advancePublicBlobIndex(ctx, tx, did, rev)
 			if err != nil {
 				return err
 			}
@@ -952,6 +952,35 @@ func syncPublicBlobIndexRev(ctx context.Context, tx *db.DB, did string) error {
 		Update("rev", gorm.Expr("(SELECT rev FROM repos WHERE repos.did = ?)", did)).Error
 }
 
+// dateBlobRefs gives a rev to the references that an older version indexed
+// without one; see advancePublicBlobIndex. They are in a partial index of
+// their own, so once none is left a start costs one lookup.
+func (s *Server) dateBlobRefs(ctx context.Context) error {
+	if err := s.db.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_public_blob_refs_undated ON public_blob_refs (did) WHERE rev = ''", nil).Error; err != nil {
+		return err
+	}
+	last := ""
+	for {
+		var dids []string
+		if err := s.db.Raw(ctx, undatedBlobRefsQuery, nil, last).Scan(&dids).Error; err != nil {
+			return err
+		}
+		if len(dids) == 0 {
+			return nil
+		}
+		last = dids[0]
+		rev, err := headCommitRev(ctx, s.db, last)
+		if err != nil {
+			return err
+		}
+		if err := s.db.Exec(ctx, "UPDATE public_blob_refs SET rev = ? WHERE did = ? AND rev = ''", nil, rev, last).Error; err != nil {
+			return err
+		}
+	}
+}
+
+const undatedBlobRefsQuery = "SELECT did FROM public_blob_refs WHERE rev = '' AND did > ? ORDER BY did LIMIT 1"
+
 // Migrations run with no other process writing the database.
 func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 	// The covering index also serves unfiltered listings. Retire its redundant
@@ -960,6 +989,11 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 	if migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid_rev") && migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid") {
 		if err := migrator.DropIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid"); err != nil {
 			return err
+		}
+	}
+	if migrator.HasColumn(&models.PublicBlobRef{}, "rev") {
+		if err := s.dateBlobRefs(ctx); err != nil {
+			return fmt.Errorf("dating blob references: %w", err)
 		}
 	}
 	last := ""
@@ -1030,12 +1064,10 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record,
 // "" deletes the record). drops are records a repair removes from the tree
 // (deleted like entries, at keys no write can name). Writes and drops are
 // counted together, so a blob a write reuses keeps its reference when a drop
-// releases it. It returns the writes' blobs for #commit's blobs list (drops
-// are not ops), the blobs whose S3 objects to delete once the transaction
-// commits, and the writes' carried-over references to blobs the account does
-// not store.
-func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries, drops []models.Record) ([]lextypes.LexCIDLink, []cidutil.Key, []carriedOverMissing, error) {
-	var blobs []lextypes.LexCIDLink
+// releases it. It returns the blobs whose S3 objects to delete once the
+// transaction commits, and the writes' carried-over references to blobs the
+// account does not store.
+func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries, drops []models.Record) ([]cidutil.Key, []carriedOverMissing, error) {
 	var s3Deletes []cidutil.Key
 	var missing []carriedOverMissing
 	err := database.Transaction(ctx, func(tx *db.DB) error {
@@ -1045,7 +1077,7 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 				return err
 			}
 		}
-		complete, err := advancePublicBlobIndex(ctx, tx, did)
+		complete, err := advancePublicBlobIndex(ctx, tx, did, rev)
 		if err != nil {
 			return err
 		}
@@ -1059,7 +1091,7 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 		// path the batch ends by deleting.
 		var paths []string
 		pathMissing := make(map[string][]carriedOverMissing)
-		for i, entry := range slices.Concat(entries, drops) {
+		for _, entry := range slices.Concat(entries, drops) {
 			if entry.Did != did {
 				return fmt.Errorf("record DID does not match repository")
 			}
@@ -1096,14 +1128,6 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 				if err := tx.Delete(ctx, &entry, nil).Error; err != nil {
 					return err
 				}
-				if i >= len(entries) {
-					continue // a repair drop: no #commit op
-				}
-				for _, c := range previous {
-					if l, ok := blobLink(c); ok {
-						blobs = append(blobs, l)
-					}
-				}
 				continue
 			}
 			if err := tx.Create(ctx, &entry, []clause.Expression{clause.OnConflict{
@@ -1114,9 +1138,6 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			for _, c := range current {
 				deltas[c]++
 				keep[c] = true
-				if l, ok := blobLink(c); ok {
-					blobs = append(blobs, l)
-				}
 			}
 		}
 		missing = nil
@@ -1166,9 +1187,9 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 		return nil
 	})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	return blobs, s3Deletes, missing, nil
+	return s3Deletes, missing, nil
 }
 
 // swapKey is the key of a CID read from the repo, for comparing with a swap.

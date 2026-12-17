@@ -1,14 +1,12 @@
 package server
 
 import (
+	"context"
 	"fmt"
-	"sort"
-	"strconv"
 
-	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
-	"github.com/jcalabro/atmos/cbor"
 	"github.com/labstack/echo/v4"
 )
 
@@ -24,97 +22,80 @@ type ComAtprotoRepoListMissingBlobsRecordBlob struct {
 
 func (s *Server) handleListMissingBlobs(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleListMissingBlos")
+	did := e.Get("repo").(*models.RepoActor).Repo.Did
 
-	urepo := e.Get("repo").(*models.RepoActor)
-
-	limitStr := e.QueryParam("limit")
-	cursor := e.QueryParam("cursor")
-
-	limit := 500
-	if limitStr != "" {
-		if l, err := strconv.Atoi(limitStr); err == nil && l > 0 && l <= 1000 {
-			limit = l
-		}
+	params, err := xrpc.GetParams(e, "com.atproto.repo.listMissingBlobs")
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
-
-	var records []models.Record
-	if err := s.db.Raw(ctx, "SELECT * FROM records WHERE did = ?", nil, urepo.Repo.Did).Scan(&records).Error; err != nil {
-		logger.Error("failed to get records for listMissingBlobs", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := s.indexPublicBlobs(ctx, did); err != nil {
+		return xrpc.InternalError(e, err)
 	}
-
-	type blobRef struct {
-		cid       cbor.CID
-		recordUri string
+	blobs, err := s.missingBlobs(ctx, did, params.String("cursor"), params.Int("limit"))
+	if err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("listing the missing blobs of %s: %w", did, err))
 	}
-	var allBlobRefs []blobRef
-
-	for _, rec := range records {
-		blobs := getBlobsFromRecord(rec.Value)
-		recordUri := fmt.Sprintf("at://%s/%s/%s", urepo.Repo.Did, rec.Nsid, rec.Rkey)
-		for _, b := range blobs {
-			allBlobRefs = append(allBlobRefs, blobRef{cid: b.Ref.CID(), recordUri: recordUri})
-		}
+	resp := ComAtprotoRepoListMissingBlobsResponse{Blobs: blobs}
+	if len(blobs) > 0 {
+		resp.Cursor = &blobs[len(blobs)-1].Cid
 	}
-	sort.SliceStable(allBlobRefs, func(i, j int) bool {
-		return allBlobRefs[i].cid.String() < allBlobRefs[j].cid.String()
-	})
-
-	missingBlobs := make([]ComAtprotoRepoListMissingBlobsRecordBlob, 0)
-	seenCids := make(map[string]bool)
-
-	for _, ref := range allBlobRefs {
-		cidStr := ref.cid.String()
-
-		if seenCids[cidStr] {
-			continue
-		}
-
-		if cursor != "" && cidStr <= cursor {
-			continue
-		}
-		seenCids[cidStr] = true
-
-		var count int64
-		if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM blobs WHERE did = ? AND cid = ?", nil, urepo.Repo.Did, ref.cid.Bytes()).Scan(&count).Error; err != nil {
-			logger.Error("failed to check blob availability", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-
-		if count == 0 {
-			missingBlobs = append(missingBlobs, ComAtprotoRepoListMissingBlobsRecordBlob{
-				Cid:       cidStr,
-				RecordUri: ref.recordUri,
-			})
-
-			if len(missingBlobs) >= limit {
-				break
-			}
-		}
-	}
-
-	var nextCursor *string
-	if len(missingBlobs) > 0 && len(missingBlobs) >= limit {
-		lastCid := missingBlobs[len(missingBlobs)-1].Cid
-		nextCursor = &lastCid
-	}
-
-	return e.JSON(200, ComAtprotoRepoListMissingBlobsResponse{
-		Cursor: nextCursor,
-		Blobs:  missingBlobs,
-	})
+	return e.JSON(200, resp)
 }
 
-func getBlobsFromRecord(data []byte) []lexdata.Blob {
-	if len(data) == 0 {
-		return nil
+// missingBlobs returns up to limit blobs after cursor that the account's
+// records name and it has not uploaded, each with one of the records.
+func (s *Server) missingBlobs(ctx context.Context, did, cursor string, limit int) ([]ComAtprotoRepoListMissingBlobsRecordBlob, error) {
+	// The index has CIDs as text and the uploads have them as bytes, so the
+	// database can't compare them.
+	var cids [][]byte
+	if err := s.db.Raw(ctx, "SELECT cid FROM blobs WHERE did = ? AND cid IS NOT NULL", nil, did).Scan(&cids).Error; err != nil {
+		return nil, err
+	}
+	stored := make(map[string]bool, len(cids))
+	for _, c := range cids {
+		stored[string(c)] = true
 	}
 
-	decoded, err := lexdata.DecodeStoredRecord(data)
+	rows, err := s.db.Raw(ctx, "SELECT blob_cid, nsid, rkey FROM public_blob_refs WHERE did = ? AND blob_cid > ? ORDER BY blob_cid", nil, did, cursor).Rows()
 	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	missing := []ComAtprotoRepoListMissingBlobsRecordBlob{}
+	last := ""
+	for len(missing) < limit && rows.Next() {
+		var text, nsid, rkey string
+		if err := rows.Scan(&text, &nsid, &rkey); err != nil {
+			return nil, err
+		}
+		if text == last {
+			continue
+		}
+		last = text
+		if c, err := cidutil.DecodeKey(text); err != nil {
+			return nil, err
+		} else if stored[string(c.Bytes())] {
+			continue
+		}
+		missing = append(missing, ComAtprotoRepoListMissingBlobsRecordBlob{Cid: text, RecordUri: "at://" + did + "/" + nsid + "/" + rkey})
+	}
+	return missing, rows.Err()
+}
+
+// indexPublicBlobs completes the account's index of the blobs its records
+// name. It is complete for every account that existed at startup or has
+// written a record since; for the others it has next to nothing to do.
+func (s *Server) indexPublicBlobs(ctx context.Context, did string) error {
+	var complete bool
+	if err := s.db.Raw(ctx, "SELECT complete FROM public_blob_indices WHERE did = ?", nil, did).Scan(&complete).Error; err != nil {
+		return fmt.Errorf("reading the state of the blob index of %s: %w", did, err)
+	}
+	if complete {
 		return nil
 	}
-
-	return lexdata.ExtractBlobs(decoded)
+	defer s.lockRepoWrite(did)()
+	if err := s.preparePublicBlobIndex(ctx, did); err != nil {
+		return fmt.Errorf("indexing the blobs of %s: %w", did, err)
+	}
+	return nil
 }

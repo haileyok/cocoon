@@ -22,6 +22,7 @@ type SqliteBlockstore struct {
 	db       *db.DB
 	did      string
 	readonly bool
+	rev      string // of the blocks written; see AtRev
 	inserts  map[cbor.CID][]byte
 }
 
@@ -34,6 +35,14 @@ func New(ctx context.Context, did string, db *db.DB) *SqliteBlockstore {
 // NewReadOnly returns a store that keeps put blocks in memory only.
 func NewReadOnly(ctx context.Context, did string, db *db.DB) *SqliteBlockstore {
 	return &SqliteBlockstore{ctx: ctx, did: did, db: db, readonly: true, inserts: map[cbor.CID][]byte{}}
+}
+
+// AtRev makes the store write its blocks with the rev of the commit they belong
+// to, and returns it. getRepo's since goes by that rev. Without it each block
+// gets a rev of its own, from the time it is written.
+func (bs *SqliteBlockstore) AtRev(rev string) *SqliteBlockstore {
+	bs.rev = rev
+	return bs
 }
 
 // GetBlock returns a block put to this store or stored for the repo. A
@@ -71,10 +80,14 @@ func (bs *SqliteBlockstore) PutBlock(c cbor.CID, data []byte) error {
 	if bs.readonly {
 		return nil
 	}
+	rev := bs.rev
+	if rev == "" {
+		rev = atmos.NewTIDNow(0).String()
+	}
 	b := models.Block{
 		Did:   bs.did,
 		Cid:   c.Bytes(),
-		Rev:   atmos.NewTIDNow(0).String(), // TODO: WARN, this is bad. don't do this
+		Rev:   rev,
 		Value: data,
 	}
 	return bs.db.Create(bs.ctx, &b, []clause.Expression{clause.OnConflict{
@@ -83,8 +96,7 @@ func (bs *SqliteBlockstore) PutBlock(c cbor.CID, data []byte) error {
 	}}).Error
 }
 
-// PutMany writes blocks as PutBlock would, one row each with its own rev in
-// order, but in multi-row INSERT statements instead of one per block. A
+// PutMany writes blocks as PutBlock would, one row each, but in multi-row INSERT statements instead of one per block. A
 // commit's blocks are written inside the write transaction that holds
 // SQLite's single write lock, so statement count is what the lock waits on.
 func (bs *SqliteBlockstore) PutMany(blocks []carutil.Block) error {
@@ -97,10 +109,14 @@ func (bs *SqliteBlockstore) PutMany(blocks []carutil.Block) error {
 	clock := atmos.NewTIDClock(0)
 	for i, b := range blocks {
 		bs.inserts[b.CID] = b.Data
+		rev := bs.rev
+		if rev == "" {
+			rev = clock.Next().String()
+		}
 		rows[i] = models.Block{
 			Did:   bs.did,
 			Cid:   b.CID.Bytes(),
-			Rev:   clock.Next().String(),
+			Rev:   rev,
 			Value: b.Data,
 		}
 	}

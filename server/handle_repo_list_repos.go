@@ -1,11 +1,12 @@
 package server
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
@@ -148,16 +149,12 @@ func (s *Server) handleListRepos(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleListRepos")
 
-	// The lexicon allows a limit from 1 to 1000, default 500.
-	limit, err := getLimitFromContext(e, 500)
-	if err != nil || limit < 1 || limit > 1000 {
-		return helpers.InputError(e, nil)
+	req, err := xrpc.GetParams(e, "com.atproto.sync.listRepos")
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
-
-	malformed := func() error {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Malformed cursor"})
-	}
-	raw := e.QueryParam("cursor")
+	malformed := func() error { return xrpc.InvalidRequest(e, "Malformed cursor") }
+	raw := req.String("cursor")
 	var after *listReposCursor
 	if raw != "" {
 		c, ok := s.unpackListReposCursor(raw)
@@ -166,12 +163,11 @@ func (s *Server) handleListRepos(e echo.Context) error {
 		}
 		after = &c
 	}
-	query, params := s.listReposQuery(after, limit)
+	query, params := s.listReposQuery(after, req.Int("limit"))
 
 	var rows []listReposRow
 	if err := s.db.Raw(ctx, query, nil, params...).Scan(&rows).Error; err != nil {
-		logger.Error("error listing repos", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("listing repos: %w", err))
 	}
 
 	items := make([]ComAtprotoSyncListReposRepoItem, 0, len(rows))

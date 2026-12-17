@@ -160,12 +160,11 @@ func TestSyncGetRepoDeletedBeforeBlockRead(t *testing.T) {
 	}
 }
 
-// An account without blocks has no repo to export. One without a commit yet
-// is the server error it always was. One whose head names blocks that are
-// gone is a server error too, not a CAR without its root.
+// An account without blocks has no repo to export. One whose head names blocks
+// that are gone is a server error, not a CAR without its root.
 func TestSyncGetRepoWithoutBlocks(t *testing.T) {
 	s, acct := endpointTestServer(t)
-	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did, "", nil); w.Code != http.StatusInternalServerError {
+	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did, "", nil); w.Code != http.StatusBadRequest || errorName(w) != "InvalidRequest" {
 		t.Fatalf("no commit: %d, %d bytes, error %q", w.Code, w.Body.Len(), errorName(w))
 	}
 

@@ -187,6 +187,9 @@ func TestCheckAccountStatusValidDID(t *testing.T) {
 				repo := mustRepoActor(t, s, account.Did)
 				if method == "web" {
 					repo.Repo.Did = "did:web:identity.test"
+					if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", account.Did).Update("did", repo.Repo.Did).Error; err != nil {
+						t.Fatal(err)
+					}
 				}
 				attachStatusDID(t, s, account, repo.Repo.Did, scenario)
 				c, w := newRequestContext("GET", "/xrpc/com.atproto.server.checkAccountStatus", "", nil)
