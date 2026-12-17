@@ -41,7 +41,12 @@ const (
 // migrated database of each server it builds in that test's subtests.
 var testServerHooks sync.Map
 
-func init() { password.LowerCostInTests() }
+func init() {
+	password.LowerCostInTests()
+	// A server can be anywhere, and what it sends must not show it. Set before
+	// any goroutine reads the clock.
+	time.Local = time.FixedZone("elsewhere", 3*60*60)
+}
 
 // onSubtestServers runs hook on the database of every server newTestServer
 // builds in t's subtests, until t ends.
@@ -62,7 +67,7 @@ func newTestServer(t *testing.T) *Server {
 	dbPath := filepath.Join(t.TempDir(), "cocoon-test.db")
 	// Match production: every pooled connection waits for writers, and
 	// transactions reserve the write lock before reading a snapshot.
-	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_busy_timeout=10000&_txlock=immediate"), &gorm.Config{
+	gdb, err := gorm.Open(sqlite.New(sqlite.Config{DriverName: SQLiteDriverName, DSN: dbPath + "?_busy_timeout=10000&_txlock=immediate"}), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
 	})
 	if err != nil {

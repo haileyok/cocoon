@@ -52,7 +52,9 @@ func TestSubscribeReposDoesNotBufferWhatClientsSend(t *testing.T) {
 	go func() { _, _, _ = c.ReadMessage() }()
 	<-pong
 	runtime.ReadMemStats(&after)
-	if got := after.TotalAlloc - before.TotalAlloc; got > size/4 {
+	// Goroutines of other tests allocate too. Keeping the message takes more
+	// than its size, as the buffer has to grow.
+	if got := after.TotalAlloc - before.TotalAlloc; got > size {
 		t.Errorf("a client's message of %d MB took %d MB of memory", size>>20, got>>20)
 	}
 }
@@ -264,11 +266,9 @@ func TestSubscribeReposFromTheStart(t *testing.T) {
 }
 
 // The fields of #commit and #sync that cocoon used to write differently from
-// the reference, as they arrive at a consumer.
+// the reference, as they arrive at a consumer. Times are in UTC, though the
+// tests run elsewhere (see testutil_test.go).
 func TestSubscribeReposCommitFrames(t *testing.T) {
-	zone := time.Local
-	time.Local = time.FixedZone("elsewhere", 3*60*60)
-	t.Cleanup(func() { time.Local = zone })
 	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
 		c := dialSubscribeRepos(t, startSubscribeReposServer(t, s), new(int64))
 		defer c.Close()

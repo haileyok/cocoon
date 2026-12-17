@@ -327,7 +327,7 @@ var sqliteTemplate = sync.OnceValues(func() ([]byte, error) {
 
 // openModelSQLite opens path as New does, through the fault injector.
 func openModelSQLite(path string) (*modelDB, error) {
-	probe, err := sql.Open(sqliteDriverName, "")
+	probe, err := sql.Open(SQLiteDriverName, "")
 	if err != nil {
 		return nil, err
 	}

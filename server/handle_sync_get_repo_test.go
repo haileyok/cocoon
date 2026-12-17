@@ -255,7 +255,7 @@ func TestGetRepoFailureMidwayBreaksTheTransfer(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := conn.Raw(func(c any) error {
-				c.(*sqlite3.SQLiteConn).SetLimit(sqlite3.SQLITE_LIMIT_LENGTH, 200000)
+				c.(sqliteConn).SetLimit(sqlite3.SQLITE_LIMIT_LENGTH, 200000)
 				return nil
 			}); err != nil {
 				t.Fatal(err)
