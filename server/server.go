@@ -49,7 +49,6 @@ import (
 	"github.com/jcalabro/atmos/cbor"
 	echo_session "github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	sqlite3 "github.com/mattn/go-sqlite3"
 	"gorm.io/driver/postgres"
@@ -467,7 +466,7 @@ func New(args *Args) (*Server, error) {
 	e.IPExtractor = clientIP.extract
 	e.Pre(clientIP.countMissing)
 
-	e.Pre(middleware.RemoveTrailingSlash())
+	e.Pre(removeTrailingSlash)
 	e.Logger = newEchoLogger(args.Logger, e.Logger)
 	e.Pre(newRequestLogger(args.Logger))
 	store := sessions.NewCookieStore([]byte(args.SessionSecret))
@@ -480,13 +479,8 @@ func New(args *Args) (*Server, error) {
 	e.Use(echo_session.Middleware(store))
 	e.Use(newHTTPMetricsMiddleware(args.Hostname, nil))
 	e.Use(clientClosedRequest)
-	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins:     []string{"*"},
-		AllowHeaders:     []string{"*"},
-		AllowMethods:     []string{"*"},
-		AllowCredentials: true,
-		MaxAge:           100_000_000,
-	}))
+	e.Use(cors)
+	e.Use(compress)
 
 	vdtor := validator.New()
 	vdtor.RegisterValidation("atproto-handle", func(fl validator.FieldLevel) bool {
@@ -704,6 +698,7 @@ func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
 	// with addRoutes get the same limits and errors as production.
 	s.echo.HTTPErrorHandler = xrpc.ErrorHandler
+	s.echo.JSONSerializer = xrpc.JSONSerializer{}
 	s.echo.Use(requestBodyLimit)
 
 	// static
@@ -724,9 +719,10 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/robots.txt", s.handleRobots)
 
 	// method registers an XRPC method. Its lexicon says whether it is a GET or a
-	// POST and what its parameters are.
+	// POST and what its parameters are. The order of checks is the reference's:
+	// parameters, auth, the size of the body, the handler.
 	method := func(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
-		xrpc.Handle(s.echo, nsid, h, auth...)
+		xrpc.Handle(s.echo, nsid, limitBody(h), auth...)
 	}
 	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
 
@@ -923,12 +919,12 @@ func parseListenAddr(addr string) (network, address string, err error) {
 
 func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
-		Addr:    addr,
-		Handler: handler,
-		// shitty defaults but okay for now, needed for import repo
-		ReadTimeout:  5 * time.Minute,
-		WriteTimeout: 5 * time.Minute,
-		IdleTimeout:  5 * time.Minute,
+		Addr: addr,
+		// Bodies and responses have limits of their own, which allow for
+		// their size.
+		Handler:           defaultTransferLimits.handler(handler),
+		ReadHeaderTimeout: time.Minute,
+		IdleTimeout:       5 * time.Minute,
 		// Node's limits, so the reference's: 16 KiB of URL and headers, and 1000
 		// headers. Node doesn't count what separates them. Go does, and allows 4096
 		// bytes more than this, which is room for the separators of 1000 headers.
