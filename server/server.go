@@ -713,9 +713,10 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/robots.txt", s.handleRobots)
 
 	// method registers an XRPC method. Its lexicon says whether it is a GET or a
-	// POST and what its parameters are.
+	// POST and what its parameters are. The order of checks is the reference's:
+	// parameters, auth, the size of the body, the handler.
 	method := func(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
-		xrpc.Handle(s.echo, nsid, h, auth...)
+		xrpc.Handle(s.echo, nsid, limitBody(h), auth...)
 	}
 	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
 
