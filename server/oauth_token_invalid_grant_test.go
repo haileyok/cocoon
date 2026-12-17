@@ -513,7 +513,7 @@ func TestOauthRefreshRejectionRevokesSession(t *testing.T) {
 			case "account lookup failure":
 				// An outage says nothing about the session, so it is kept, as
 				// in the reference, which reads the account with the token.
-				wantStatus, wantCount, wantError = 500, 2, "Internal server error"
+				wantStatus, wantCount, wantError = 500, 2, "InternalServerError"
 			case "scope failure":
 				// An unresolvable scope may be an outage: retryable, and
 				// the session is kept (see TestRefreshResolutionFailureIsRetryable).
@@ -529,7 +529,7 @@ func TestOauthRefreshRejectionRevokesSession(t *testing.T) {
 			case "unknown token":
 				wantCount = 2
 			case "revocation failure":
-				wantStatus, wantCount, wantError = 500, 2, "Internal server error"
+				wantStatus, wantCount, wantError = 500, 2, "InternalServerError"
 			}
 			if w.Code != wantStatus || countOauthTokens(t, s) != wantCount {
 				t.Fatalf("status=%d sessions=%d, want %d/%d: %s", w.Code, countOauthTokens(t, s), wantStatus, wantCount, w.Body.String())

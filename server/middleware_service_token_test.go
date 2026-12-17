@@ -302,8 +302,8 @@ func TestLegacyServiceTokenBadStoredKeyIsServerError(t *testing.T) {
 	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
 
 	called, rec := runServiceTokenMiddleware(t, s, withSig(input, r, sv))
-	if called || rec.Code != http.StatusInternalServerError || errorName(rec) != "Internal server error" {
-		t.Fatalf("got called=%v %d %s, want 500 Internal server error", called, rec.Code, rec.Body.String())
+	if called || rec.Code != http.StatusInternalServerError || errorName(rec) != "InternalServerError" {
+		t.Fatalf("got called=%v %d %s, want 500 InternalServerError", called, rec.Code, rec.Body.String())
 	}
 	if !strings.Contains(logs.String(), "can't load repo signing key") {
 		t.Fatalf("key failure not logged: %s", logs.String())

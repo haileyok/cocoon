@@ -89,10 +89,15 @@ func TestCLILifecycle(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- cmd.Wait() }()
 			if mode != "bind-failure" {
+				// Wait for the process to say it listens. Dialing addr is not
+				// enough: another process can take the port first, and then the
+				// signal arrives before anything handles it.
 				for {
-					conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
-					if err == nil {
-						conn.Close()
+					logs, err := os.ReadFile(output.Name())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if strings.Contains(string(logs), "listening for HTTP") {
 						break
 					}
 					select {
