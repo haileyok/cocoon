@@ -113,20 +113,24 @@ func TestProxyUpstreamFailsMidway(t *testing.T) {
 		_ = http.NewResponseController(w).Flush()
 		panic(http.ErrAbortHandler)
 	})
-	frontend := httptest.NewServer(s.echo)
+	s.echo.Use(compress)
+	frontend := httptest.NewServer(defaultTransferLimits.handler(s.echo))
 	t.Cleanup(frontend.Close)
-	r, err := http.NewRequest("GET", frontend.URL+"/xrpc/app.bsky.example.method", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Header.Set("Authorization", auth["Authorization"])
-	resp, err := frontend.Client().Do(r)
-	if err != nil {
-		return // failing before the response is as clear
-	}
-	defer resp.Body.Close()
-	if body, err := io.ReadAll(resp.Body); err == nil {
-		t.Fatalf("the cut-off response arrived as a complete one: %d %s", resp.StatusCode, body)
+	for _, accept := range []string{"identity", "gzip"} {
+		r, err := http.NewRequest("GET", frontend.URL+"/xrpc/app.bsky.example.method", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Authorization", auth["Authorization"])
+		r.Header.Set("Accept-Encoding", accept)
+		resp, err := frontend.Client().Do(r)
+		if err != nil {
+			continue // failing before the response is as clear
+		}
+		defer resp.Body.Close()
+		if body, err := io.ReadAll(resp.Body); err == nil {
+			t.Errorf("accepting %s, the cut-off response arrived as a complete one: %d %s", accept, resp.StatusCode, body)
+		}
 	}
 }
 

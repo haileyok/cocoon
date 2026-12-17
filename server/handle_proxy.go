@@ -222,7 +222,11 @@ func passThrough(e echo.Context, resp *http.Response) error {
 		// Part of the body may be out already. Make the connection fail, as a
 		// cleanly ended response would pass for a complete one. (A panic with
 		// http.ErrAbortHandler would also do it, but skip the request log.)
-		_ = http.NewResponseController(e.Response()).SetWriteDeadline(time.Unix(1, 0))
+		// What compress may still hold goes first, or writing that would set a
+		// new deadline.
+		client := http.NewResponseController(e.Response().Writer)
+		_ = client.Flush()
+		_ = client.SetWriteDeadline(time.Unix(1, 0))
 	}
 	return err
 }
