@@ -30,7 +30,7 @@ type SQLitePool struct {
 
 // NewSQLitePool returns a pool of db's connections.
 func NewSQLitePool(db *sql.DB) *SQLitePool {
-	return &SQLitePool{DB: db, turn: turn{wake: make(chan struct{}, 1), maxWait: maxWriteWait}}
+	return &SQLitePool{DB: db, turn: turn{wake: make(chan struct{}, 1), ended: make(chan struct{}, 1), maxWait: maxWriteWait}}
 }
 
 // GetDBConn is what gorm.DB.DB returns.
@@ -99,6 +99,7 @@ type turn struct {
 	waiting atomic.Int32
 	maxWait time.Duration
 	wake    chan struct{} // holds one: it has ended, try again
+	ended   chan struct{} // holds one: there was a turn since this was last received
 }
 
 func (t *turn) take(ctx context.Context) error {
@@ -128,6 +129,10 @@ func (t *turn) take(ctx context.Context) error {
 
 func (t *turn) end() {
 	t.taken.Store(false)
+	select {
+	case t.ended <- struct{}{}:
+	default:
+	}
 	if t.waiting.Load() > 0 {
 		select {
 		case t.wake <- struct{}{}:

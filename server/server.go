@@ -1143,6 +1143,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
 	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
+	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
 	s.startSpaceWorkers()
 
 	s.notifyRelays(crawlTriggerStartup)
@@ -1449,7 +1450,30 @@ func configureSQLitePool(db *sql.DB) {
 // commit that crossed the line and while it held the write lock, and copied
 // the same hot pages again each time. 10000 pages (40 MB) cut disk writes per
 // record write by about 40%.
+//
+// checkpointRoutine usually gets there first. This is the limit for when it
+// can't keep up.
 const sqliteWalAutocheckpoint = 10000
+
+// checkpointRoutine checkpoints SQLite's WAL outside of commits.
+func (s *Server) checkpointRoutine(ctx context.Context) {
+	pool, ok := s.db.Client().ConnPool.(*db.SQLitePool)
+	if !ok {
+		return
+	}
+	for {
+		err := pool.KeepCheckpointed(ctx, db.CheckpointPages)
+		if ctx.Err() != nil {
+			return
+		}
+		s.logger.Error("checkpointing the database in the background", "error", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Minute): // commits checkpoint meanwhile
+		}
+	}
+}
 
 // SQLiteDriverName is mattn/go-sqlite3 with cocoon's per-connection setup and
 // times in UTC. Everything that opens cocoon's database has to use it.
