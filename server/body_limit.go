@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
@@ -39,18 +38,20 @@ func bodyLimitForRoute(path string) int64 {
 }
 
 func payloadTooLarge(e echo.Context) error {
+	if e.Request().ProtoMajor == 1 {
+		// Otherwise net/http waits for the rest of the body before it answers.
+		e.Response().Header().Set("Connection", "close")
+	}
 	return xrpc.Fail(e, http.StatusRequestEntityTooLarge, "PayloadTooLargeError", "request entity too large")
 }
 
-// requestBodyLimit applies limitBody to the routes that don't go through
-// addRoutes' method, which applies it after authentication. It runs after
-// routing, so e.Path() is the matched route pattern.
-func requestBodyLimit(next echo.HandlerFunc) echo.HandlerFunc {
+// requestBodyLimit applies limitBody to every route but those that do so
+// themselves, so that a route has a limit unless someone decides otherwise. It
+// runs after routing, so e.Path() is the matched route pattern.
+func (s *Server) requestBodyLimit(next echo.HandlerFunc) echo.HandlerFunc {
 	limited := limitBody(next)
 	return func(e echo.Context) error {
-		nsid, isMethod := strings.CutPrefix(e.Path(), "/xrpc/")
-		// The Spaces methods have their own registration (space_routes.go).
-		if isMethod && !strings.HasPrefix(nsid, "com.atproto.space.") && !strings.HasPrefix(nsid, "com.atproto.memberspace.") {
+		if s.limitedAfterAuth[e.Path()] {
 			return next(e)
 		}
 		return limited(e)

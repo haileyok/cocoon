@@ -34,7 +34,7 @@ func newTestDpopProof(t *testing.T, s *Server, method, htu string, accessToken *
 	return newTestDpopProofWithKey(t, s, method, htu, accessToken, priv)
 }
 
-func newTestDpopProofWithKey(t *testing.T, s *Server, method, htu string, accessToken *string, priv *ecdsa.PrivateKey) string {
+func newTestDpopProofWithKey(t *testing.T, s *Server, method, htu string, accessToken *string, priv *ecdsa.PrivateKey, edit ...func(jwt.MapClaims)) string {
 	t.Helper()
 	pub, err := jwk.FromRaw(priv.Public())
 	if err != nil {
@@ -59,6 +59,9 @@ func newTestDpopProofWithKey(t *testing.T, s *Server, method, htu string, access
 	if accessToken != nil {
 		hash := sha256.Sum256([]byte(*accessToken))
 		claims["ath"] = base64.RawURLEncoding.EncodeToString(hash[:])
+	}
+	for _, f := range edit {
+		f(claims)
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)

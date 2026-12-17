@@ -62,6 +62,7 @@ func TestCompress(t *testing.T) {
 		{"no-transform", "GET", "/", "gzip", 200, headers{"Content-Type": "application/json", "Cache-Control": "private, no-transform"}, large, true, false, false},
 		{"not modified", "GET", "/", "gzip", 304, headers{"Content-Type": "application/json"}, "", false, false, true},
 		{"account page", "GET", "/account/home", "gzip", 200, headers{"Content-Type": "text/html"}, large, true, false, false},
+		{"OAuth client's request", "POST", "/oauth/token", "gzip", 200, headers{"Content-Type": "application/json"}, large, true, true, true},
 		{"consent page", "GET", "/oauth/authorize", "gzip", 200, headers{"Content-Type": "text/html"}, large, true, false, false},
 	} {
 		url := compressTestServer(t, func(e echo.Context) error {
@@ -128,6 +129,20 @@ func TestCompress(t *testing.T) {
 	}
 }
 
+// TestErrorsVaryToo checks, in the server as New builds it, that an answer
+// echo gives for an error is treated as one a handler gives.
+func TestErrorsVaryToo(t *testing.T) {
+	s := newServerFromArgs(t, "test")
+	s.echo.GET("/failing", func(echo.Context) error { return errors.New("no") })
+	for path, status := range map[string]int{"/xrpc/com.atproto.server.describeServer": 200, "/nothing/here": 404, "/failing": 500} {
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		if w.Code != status || w.Header().Get("Vary") != "Accept-Encoding" || !json.Valid(w.Body.Bytes()) {
+			t.Errorf("%s: %d %v %s", path, w.Code, w.Header(), w.Body)
+		}
+	}
+}
+
 // TestCompressedFailureShows checks that a response cut short by a failure
 // can't be taken for a whole one, now that its length isn't known.
 func TestCompressedFailureShows(t *testing.T) {
@@ -135,10 +150,14 @@ func TestCompressedFailureShows(t *testing.T) {
 		"error":   func() error { return errors.New("the database went away") },
 		"short":   func() error { return nil }, // of what it declared
 		"aborted": func() error { panic(http.ErrAbortHandler) },
+		// as sync.getRepo, which can't declare a length
+		"stream aborted": func() error { panic(http.ErrAbortHandler) },
 	} {
 		url := compressTestServer(t, func(e echo.Context) error {
 			e.Response().Header().Set("Content-Type", "application/vnd.ipld.car")
-			e.Response().Header().Set("Content-Length", "100000")
+			if name != "stream aborted" {
+				e.Response().Header().Set("Content-Length", "100000")
+			}
 			io.WriteString(e.Response(), strings.Repeat("block", 4000))
 			return fail()
 		})

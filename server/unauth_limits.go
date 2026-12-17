@@ -65,7 +65,8 @@ const maxEmailBytes = 254
 // allowPasswordResetFrom records one reset request from the request's client
 // IP and reports whether it is within passwordResetLimits.
 func (s *Server) allowPasswordResetFrom(e echo.Context) bool {
-	return s.unauthLimits.resetIP.allowClient(limitRule{limits: passwordResetLimits}, "", e.RealIP(), s.limitNow())
+	now := s.limitNow()
+	return withinLimit(e, s.unauthLimits.resetIP.countClient(limitRule{limits: passwordResetLimits}, "", e.RealIP(), now), now)
 }
 
 // allowResetMail records one reset mail to email and reports whether the
@@ -85,7 +86,8 @@ func (s *Server) allowResetForAccount(did string) bool {
 // allowResetPasswordAttempt records one resetPassword attempt from the
 // request's client IP and reports whether it is within resetPasswordLimits.
 func (s *Server) allowResetPasswordAttempt(e echo.Context) bool {
-	return s.unauthLimits.resetAttempt.allowClient(limitRule{limits: resetPasswordLimits}, "", e.RealIP(), s.limitNow())
+	now := s.limitNow()
+	return withinLimit(e, s.unauthLimits.resetAttempt.countClient(limitRule{limits: resetPasswordLimits}, "", e.RealIP(), now), now)
 }
 
 // allowKeyReservation records one reservation of kind ("signing" or "kem")
@@ -96,7 +98,8 @@ func (s *Server) allowKeyReservation(e echo.Context, kind string) bool {
 	if kind == "kem" {
 		pool = &s.unauthLimits.reserveKem
 	}
-	return pool.allowClient(limitRule{limits: keyReservationLimits}, "", e.RealIP(), s.limitNow())
+	now := s.limitNow()
+	return withinLimit(e, pool.countClient(limitRule{limits: keyReservationLimits}, "", e.RealIP(), now), now)
 }
 
 // mailboxLogID identifies a mailbox in logs without writing the address.

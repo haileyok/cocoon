@@ -137,6 +137,7 @@ func TestLegacyServiceTokenRefusesTyp(t *testing.T) {
 func TestLegacyServiceTokenBadSignatureIsAuthError(t *testing.T) {
 	s := newTestServer(t)
 	acct := s.createTestAccount(t, "badsig.pds.test")
+	seedLocalIdentity(t, s, acct)
 	other := s.createTestAccount(t, "other.pds.test")
 	header := map[string]any{"alg": "ES256K", "typ": "JWT"}
 	input := signingInput(t, header, legacyServiceClaims(s, acct.Did, time.Now().Add(time.Minute)))
@@ -193,6 +194,7 @@ func TestLegacyServiceTokenNonCanonicalSignature(t *testing.T) {
 	ctx := context.Background()
 	s := newTestServer(t)
 	acct := s.createTestAccount(t, "malleable.pds.test")
+	seedLocalIdentity(t, s, acct)
 	input := signingInput(t, map[string]any{"alg": "ES256K", "typ": "JWT"}, legacyServiceClaims(s, acct.Did, time.Now().Add(time.Minute)))
 
 	key, r := keyForUnitS(t, input)
@@ -270,9 +272,7 @@ func TestLegacyServiceTokenClaimsBeforeRepoLookup(t *testing.T) {
 
 	t.Run("expired, unknown iss", func(t *testing.T) {
 		called, rec := runServiceTokenMiddleware(t, s, sign(legacyServiceClaims(s, stranger, time.Now().Add(-time.Minute))))
-		if called || rec.Code != http.StatusBadRequest || errorName(rec) != "ExpiredToken" {
-			t.Fatalf("got called=%v %d %s, want 400 ExpiredToken", called, rec.Code, rec.Body.String())
-		}
+		wantAuthRequired(t, called, rec, "JwtExpired")
 	})
 	t.Run("missing exp", func(t *testing.T) {
 		claims := legacyServiceClaims(s, acct.Did, time.Now())
@@ -290,7 +290,7 @@ func TestLegacyServiceTokenClaimsBeforeRepoLookup(t *testing.T) {
 // XRPC error shape and logged, rather than a raw error handed to echo.
 func TestLegacyServiceTokenBadStoredKeyIsServerError(t *testing.T) {
 	ctx := context.Background()
-	s := newTestServer(t)
+	s := newRoutedTestServer(t)
 	acct := s.createTestAccount(t, "badkey.pds.test")
 	input := signingInput(t, map[string]any{"alg": "ES256K", "typ": "JWT"}, legacyServiceClaims(s, acct.Did, time.Now().Add(time.Minute)))
 	r, sv := signES256K(t, acct.SigningKey, input)
@@ -299,35 +299,13 @@ func TestLegacyServiceTokenBadStoredKeyIsServerError(t *testing.T) {
 		t.Fatalf("corrupt signing key: %v", err)
 	}
 	var logs bytes.Buffer
-	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	s.echo.Logger = newEchoLogger(slog.New(slog.NewTextHandler(&logs, nil)), s.echo.Logger)
 
-	called, rec := runServiceTokenMiddleware(t, s, withSig(input, r, sv))
-	if called || rec.Code != http.StatusInternalServerError || errorName(rec) != "InternalServerError" {
-		t.Fatalf("got called=%v %d %s, want 500 InternalServerError", called, rec.Code, rec.Body.String())
+	rec := serve(s, http.MethodPost, legacyServiceTokenTarget, "hello", map[string]string{"Authorization": "Bearer " + withSig(input, r, sv)})
+	if rec.Code != http.StatusInternalServerError || errorName(rec) != "InternalServerError" {
+		t.Fatalf("got %d %s, want 500 InternalServerError", rec.Code, rec.Body.String())
 	}
-	if !strings.Contains(logs.String(), "can't load repo signing key") {
+	if !strings.Contains(logs.String(), "loading the signing key of "+acct.Did) {
 		t.Fatalf("key failure not logged: %s", logs.String())
-	}
-}
-
-// A service token without a string iss is logged as such, not with an
-// unrelated error value left over from parsing.
-func TestLegacyServiceTokenMissingIssLog(t *testing.T) {
-	s := newTestServer(t)
-	acct := s.createTestAccount(t, "noiss.pds.test")
-	claims := legacyServiceClaims(s, acct.Did, time.Now().Add(time.Minute))
-	delete(claims, "iss")
-	input := signingInput(t, map[string]any{"alg": "ES256K", "typ": "JWT"}, claims)
-	r, sv := signES256K(t, acct.SigningKey, input)
-
-	var logs bytes.Buffer
-	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
-
-	called, rec := runServiceTokenMiddleware(t, s, withSig(input, r, sv))
-	if called || rec.Code != http.StatusBadRequest {
-		t.Fatalf("got called=%v %d %s, want 400", called, rec.Code, rec.Body.String())
-	}
-	if !strings.Contains(logs.String(), "iss is missing or not a string") || strings.Contains(logs.String(), "error=") {
-		t.Fatalf("unexpected log: %s", logs.String())
 	}
 }

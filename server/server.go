@@ -96,25 +96,28 @@ type Server struct {
 	// oauthLimits counts requests to the OAuth endpoints per endpoint and IP.
 	oauthLimits limitPool
 
-	http          *http.Client
-	httpd         *http.Server
-	listen        func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
-	mail          *mailyak.MailYak
-	mailLk        *sync.Mutex
-	echo          *echo.Echo
-	db            *db.DB
-	plcClient     *plc.Client
-	logger        *slog.Logger
-	config        *config
-	privateKey    *ecdsa.PrivateKey
-	publicJwk     jwk.Key
-	publicKid     string
-	repoman       *RepoMan
-	oauthProvider *provider.Provider
-	evtman        *firehose.EventManager
-	evtpersister  *DbPersister
-	passport      *identity.Passport
-	scopeResolver scopes.PermissionSetResolver
+	http   *http.Client
+	httpd  *http.Server
+	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
+	mail   *mailyak.MailYak
+	mailLk *sync.Mutex
+	echo   *echo.Echo
+	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
+	// requestBodyLimit doesn't. It is written only while routes are registered.
+	limitedAfterAuth map[string]bool
+	db               *db.DB
+	plcClient        *plc.Client
+	logger           *slog.Logger
+	config           *config
+	privateKey       *ecdsa.PrivateKey
+	publicJwk        jwk.Key
+	publicKid        string
+	repoman          *RepoMan
+	oauthProvider    *provider.Provider
+	evtman           *firehose.EventManager
+	evtpersister     *DbPersister
+	passport         *identity.Passport
+	scopeResolver    scopes.PermissionSetResolver
 	// spaceTypes resolves space type declarations; nil uses scopeResolver.
 	spaceTypes    scopes.SpaceTypeResolver
 	fallbackProxy string
@@ -489,9 +492,9 @@ func New(args *Args) (*Server, error) {
 	e.Use(browserSecurityHeaders)
 	e.Use(echo_session.Middleware(store))
 	e.Use(newHTTPMetricsMiddleware(args.Hostname, nil))
-	e.Use(clientClosedRequest)
 	e.Use(cors)
 	e.Use(compress)
+	e.Use(clientClosedRequest) // after compress, which answers errors
 
 	vdtor := validator.New()
 	vdtor.RegisterValidation("atproto-handle", func(fl validator.FieldLevel) bool {
@@ -715,12 +718,32 @@ func New(args *Args) (*Server, error) {
 	return s, nil
 }
 
+// handleMethod registers an XRPC method. Its lexicon says whether it is a GET or
+// a POST and what its parameters are. The order of checks is the reference's:
+// parameters, auth, the size of the body, the rate limit, the handler.
+func (s *Server) handleMethod(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
+	s.limitedAfterAuth["/xrpc/"+nsid] = true
+	xrpc.Handle(s.echo, nsid, limitBody(s.limitMethod(nsid, h)), auth...)
+}
+
+// forWebsockets serves a subscription. In the reference one isn't an HTTP route
+// at all, so other requests for it go where those for an unknown method go.
+func forWebsockets(h, others echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		if e.IsWebSocket() {
+			return h(e)
+		}
+		return others(e)
+	}
+}
+
 func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
 	// with addRoutes get the same limits and errors as production.
 	s.echo.HTTPErrorHandler = xrpc.ErrorHandler
 	s.echo.JSONSerializer = xrpc.JSONSerializer{}
-	s.echo.Use(requestBodyLimit)
+	s.limitedAfterAuth = map[string]bool{}
+	s.echo.Use(s.requestBodyLimit)
 
 	// static
 	if s.config.Version == "dev" {
@@ -739,13 +762,10 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/.well-known/oauth-authorization-server", s.handleOauthAuthorizationServer)
 	s.echo.GET("/robots.txt", s.handleRobots)
 
-	// method registers an XRPC method. Its lexicon says whether it is a GET or a
-	// POST and what its parameters are. The order of checks is the reference's:
-	// parameters, auth, the size of the body, the handler.
-	method := func(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
-		xrpc.Handle(s.echo, nsid, limitBody(h), auth...)
-	}
+	method := s.handleMethod
 	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
+	// what the server does with a request for a method it doesn't have
+	proxy := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(s.handleProxy))
 
 	// public
 	method("com.atproto.identity.resolveHandle", s.handleResolveHandle)
@@ -764,7 +784,7 @@ func (s *Server) addRoutes() {
 	method("com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
 	method("com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
-	method("com.atproto.sync.subscribeRepos", s.handleSyncSubscribeRepos)
+	method("com.atproto.sync.subscribeRepos", forWebsockets(s.handleSyncSubscribeRepos, proxy))
 	method("com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
 
@@ -856,8 +876,8 @@ func (s *Server) addRoutes() {
 	s.addSpaceRoutes()
 
 	// are there any routes that we should be allowing without auth? i dont think so but idk
-	s.echo.GET(proxyRoute, s.handleProxy, session...)
-	s.echo.POST(proxyRoute, s.handleProxy, session...)
+	s.echo.GET(proxyRoute, proxy)
+	s.echo.POST(proxyRoute, proxy)
 
 	xrpc.CompleteRoutes(s.echo)
 }
