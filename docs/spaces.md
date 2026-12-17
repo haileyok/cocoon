@@ -175,6 +175,11 @@ the reference.
   isn't `application/json`, so that a file or page one of a site's users
   uploaded can't attest as an app of that site. The reference checks this only
   for OAuth sign-in. Neither follows redirects.
+- **`getRepo` is never torn.** The reference reads the records in pages while
+  it sends them, so a write during a large export makes an archive that does
+  not match its commit. Cocoon completes the archive first and starts over if
+  the repo changed. Past 4 MB it is kept in a temporary file (in `TMPDIR`),
+  not in memory.
 - **One process per database.** Like Cocoon's public repo writes, space writes
   and blob cleanup are serialized per account within one process. Running
   several Cocoon instances on one Postgres database could let blob cleanup race

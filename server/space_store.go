@@ -240,14 +240,6 @@ func (st *spaceStore) listCollections(uri string) ([]string, error) {
 	return cols, qerr
 }
 
-// allRecords returns every record of this account's repo in a space, ordered
-// by uri.
-func (st *spaceStore) allRecords(uri string) ([]models.SpaceRecord, error) {
-	var rows []models.SpaceRecord
-	qerr := st.db.Where("did = ? AND space = ?", st.did, uri).Order("uri asc").Find(&rows).Error
-	return rows, qerr
-}
-
 type oplogRow struct {
 	models.SpaceRecordOplog
 	Value []byte

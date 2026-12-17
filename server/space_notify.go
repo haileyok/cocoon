@@ -1,14 +1,11 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net/http"
-	"sort"
 	"sync"
 	"time"
 
@@ -16,7 +13,6 @@ import (
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
-	"github.com/jcalabro/atmos/cbor"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -548,41 +544,16 @@ func (s *Server) handleSpaceGetRepo(e echo.Context) error {
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
-	st := s.spaceStore(nil, p.repo)
-	state, err := st.getRepoState(p.ref.String())
-	if err != nil {
-		return writeSpaceResult(e, nil, err)
-	}
-	commit, err := buildCommit(p.ref, p.repo, state)
+	out, commit, err := s.exportSpaceRepo(e.Request().Context(), p.ref, p.repo)
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
 	if commit == nil {
 		return writeSpaceResult(e, nil, errInvalid("RepoNotFound", "Could not find repo for space: %s", p.ref))
 	}
-	rows, err := st.allRecords(p.ref.String())
-	if err != nil {
-		return writeSpaceResult(e, nil, err)
-	}
-	recs := make([]space.SerializedRecord, 0, len(rows))
-	for _, r := range rows {
-		c, err := cbor.ParseCIDString(r.Cid)
-		if err != nil {
-			return writeSpaceResult(e, nil, err)
-		}
-		recs = append(recs, space.SerializedRecord{Collection: r.Collection, Rkey: r.Rkey, Cid: c, Bytes: r.Value})
-	}
-	// The archive needs strict path order. Sorting here rather than in SQL
-	// keeps the order bytewise whatever the database's collation.
-	sort.Slice(recs, func(i, j int) bool {
-		return space.FormatRecordPath(recs[i].Collection, recs[i].Rkey) < space.FormatRecordPath(recs[j].Collection, recs[j].Rkey)
-	})
-	var buf bytes.Buffer
-	if err := space.SerializeRepo(&buf, *commit, recs); err != nil {
-		return writeSpaceResult(e, nil, err)
-	}
+	defer out.Close()
 	setCommitMac(e, mac, *commit)
-	return e.Blob(http.StatusOK, starContentType, buf.Bytes())
+	return out.send(e, starContentType)
 }
 
 // The retry worker -------------------------------------------------------

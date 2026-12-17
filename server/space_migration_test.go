@@ -537,9 +537,9 @@ func TestSpaceMigrationRejectsNonCanonicalRecord(t *testing.T) {
 		ToCommit(space.CommitCtx{Space: spaceURI, Repo: alice.did, Rev: nextTID("")})
 
 	var buf bytes.Buffer
-	if err := space.SerializeRepo(&buf, commit, []space.SerializedRecord{{
-		Collection: testCollection, Rkey: rkey, Cid: space.CidForCBOR(rec), Bytes: rec,
-	}}); err != nil {
+	if err := space.SerializeRepo(&buf, commit, func(yield func(space.SerializedRecord, error) bool) {
+		yield(space.SerializedRecord{Collection: testCollection, Rkey: rkey, Bytes: rec}, nil)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	res := migrationImportRepo(t, newAlice, buf.Bytes())
