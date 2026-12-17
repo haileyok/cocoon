@@ -3,9 +3,12 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/labstack/echo/v4"
@@ -101,5 +104,49 @@ func TestNormalizeStoredEmails(t *testing.T) {
 		if r.Email != want {
 			t.Errorf("%s: email %q, want %q", did, r.Email, want)
 		}
+	}
+}
+
+// An address longer than maxEmailBytes is refused when creating an account or
+// changing an account's address, as an invalid one is: the validator's email
+// rule has no length bound, and no mailbox has a longer address. One at the
+// bound is accepted.
+func TestEmailLengthIsBounded(t *testing.T) {
+	s := newTestServer(t)
+	s.attachPlcClient(t, newPlcTestServer(t))
+	email := func(c string, n int) string { return strings.Repeat(c, n-len("@example.com")) + "@example.com" }
+	long, atBound := email("a", maxEmailBytes+1), email("a", maxEmailBytes)
+
+	if _, code, body := createAccountWithRecoveryKey(t, s, map[string]any{
+		"handle": "long.pds.test", "email": long, "password": "correct-horse-battery-staple",
+	}); code != http.StatusBadRequest || bodyErrorName(body) != "InvalidEmail" {
+		t.Fatalf("createAccount with a %d-byte email: %d %s, want 400 InvalidEmail", len(long), code, body)
+	}
+	if _, code, body := createAccountWithRecoveryKey(t, s, map[string]any{
+		"handle": "bound.pds.test", "email": atBound, "password": "correct-horse-battery-staple",
+	}); code != http.StatusOK {
+		t.Fatalf("createAccount with a %d-byte email: %d %s, want 200", len(atBound), code, body)
+	}
+
+	acct := s.createTestAccount(t, "change.pds.test")
+	update := func(addr string) *httptest.ResponseRecorder {
+		t.Helper()
+		c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.updateEmail", fmt.Sprintf(`{"email":%q}`, addr), nil)
+		c.Set("repo", mustRepoActor(t, s, acct.Did))
+		c.Set("credentialKind", credentialLegacyAccess)
+		if err := s.handleServerUpdateEmail(c); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+	long, atBound = email("b", maxEmailBytes+1), email("b", maxEmailBytes)
+	if w := update(long); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "This email address is not supported") {
+		t.Fatalf("updateEmail to a %d-byte email: %d %s, want 400 and the invalid-address message", len(long), w.Code, w.Body.String())
+	}
+	if got := mustRepoActor(t, s, acct.Did).Repo.Email; got == long {
+		t.Fatal("updateEmail stored the over-long address")
+	}
+	if w := update(atBound); w.Code != http.StatusOK {
+		t.Fatalf("updateEmail to a %d-byte email: %d %s, want 200", len(atBound), w.Code, w.Body.String())
 	}
 }

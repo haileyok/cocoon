@@ -65,6 +65,12 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	request.Handle = strings.ToLower(request.Handle)
 	request.Email = normalizeEmail(request.Email)
 
+	// The validator's email rule has no length bound, and no mailbox has an
+	// address longer than maxEmailBytes.
+	if len(request.Email) > maxEmailBytes {
+		return helpers.InputError(e, to.StringPtr("InvalidEmail"))
+	}
+
 	if err := e.Validate(request); err != nil {
 		logger.Error("error validating request", "endpoint", "com.atproto.server.createAccount", "error", err)
 

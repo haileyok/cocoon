@@ -59,7 +59,13 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 		}
 	}
 
-	if !s.loginLimits.allow(e, req.Identifier) {
+	// No account has a longer identifier, so don't count one against the
+	// limits (or look it up).
+	if len(req.Identifier) > maxLoginIdentifierBytes {
+		return helpers.InputError(e, to.StringPtr("InvalidRequest"))
+	}
+
+	if !s.loginLimits.allow(e, req.Identifier, s.limitNow()) {
 		return rateLimitExceeded(e)
 	}
 

@@ -44,8 +44,10 @@ var keyReservationLimits = []rateLimit{
 }
 
 // unauthLimiters holds one limitPool per limit family, so no family's keys
-// can sweep, evict or crowd out another's, and mailbox keys never compete
-// with client IPs for room.
+// can evict or crowd out another's, and mailbox keys never compete with
+// client IPs for room. The per-IP families count an IPv6 client by its /64
+// and its /48, which is allowed siteLimitFactor times the limit of the
+// family's shortest window, in that window only (see limitPool.allowClient).
 type unauthLimiters struct {
 	resetIP        limitPool
 	resetMailbox   limitPool
@@ -60,46 +62,30 @@ type unauthLimiters struct {
 // is consulted, so they never become limiter keys.
 const maxEmailBytes = 254
 
-// limitKey is the rate limit key for a client IP: IPv6 addresses are
-// grouped by /64, as for the OAuth and deleteAccount limits (see
-// clientAddressKey).
-func limitKey(ip string) string {
-	return clientAddressKey(ip)
-}
-
-// limitNow is the time limits are counted at, and reset codes issued at, so
-// tests can move both on one clock by setting limitClock.
-func (s *Server) limitNow() time.Time {
-	if s.limitClock != nil {
-		return s.limitClock()
-	}
-	return time.Now()
-}
-
 // allowPasswordResetFrom records one reset request from the request's client
 // IP and reports whether it is within passwordResetLimits.
 func (s *Server) allowPasswordResetFrom(e echo.Context) bool {
-	return s.unauthLimits.resetIP.allow(passwordResetLimits, limitKey(e.RealIP()), s.limitNow())
+	return s.unauthLimits.resetIP.allowClient(limitRule{limits: passwordResetLimits}, "", e.RealIP(), s.limitNow())
 }
 
 // allowResetMail records one reset mail to email and reports whether the
 // mailbox is within resetMailboxLimits. Call it only for requests that are
 // otherwise allowed, so refused requests don't use up a mailbox's budget.
 func (s *Server) allowResetMail(email string) bool {
-	return s.unauthLimits.resetMailbox.allow(resetMailboxLimits, normalizeEmail(email), s.limitNow())
+	return s.unauthLimits.resetMailbox.allow(limitRule{limits: resetMailboxLimits}, normalizeEmail(email), s.limitNow())
 }
 
 // allowResetForAccount records one reset request by a signed-in account and
 // reports whether it is within passwordResetLimits. It is keyed by the
 // account, not the mailbox, so requests naming the mailbox can't use it up.
 func (s *Server) allowResetForAccount(did string) bool {
-	return s.unauthLimits.resetAccount.allow(passwordResetLimits, did, s.limitNow())
+	return s.unauthLimits.resetAccount.allow(limitRule{limits: passwordResetLimits}, did, s.limitNow())
 }
 
 // allowResetPasswordAttempt records one resetPassword attempt from the
 // request's client IP and reports whether it is within resetPasswordLimits.
 func (s *Server) allowResetPasswordAttempt(e echo.Context) bool {
-	return s.unauthLimits.resetAttempt.allow(resetPasswordLimits, limitKey(e.RealIP()), s.limitNow())
+	return s.unauthLimits.resetAttempt.allowClient(limitRule{limits: resetPasswordLimits}, "", e.RealIP(), s.limitNow())
 }
 
 // allowKeyReservation records one reservation of kind ("signing" or "kem")
@@ -110,7 +96,7 @@ func (s *Server) allowKeyReservation(e echo.Context, kind string) bool {
 	if kind == "kem" {
 		pool = &s.unauthLimits.reserveKem
 	}
-	return pool.allow(keyReservationLimits, limitKey(e.RealIP()), s.limitNow())
+	return pool.allowClient(limitRule{limits: keyReservationLimits}, "", e.RealIP(), s.limitNow())
 }
 
 // mailboxLogID identifies a mailbox in logs without writing the address.

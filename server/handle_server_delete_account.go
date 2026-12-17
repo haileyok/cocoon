@@ -43,9 +43,15 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
+	// No account has a longer DID, so don't count one against the limits
+	// (or look it up).
+	if len(req.Did) > maxLoginIdentifierBytes {
+		return echo.NewHTTPError(400, "account not found")
+	}
+
 	// This checks the account's password, so it shares createSession's
 	// per-identifier limit: guessing here must not get around it.
-	if !s.loginLimits.allow(e, req.Did) {
+	if !s.loginLimits.allow(e, req.Did, s.limitNow()) {
 		return rateLimitExceeded(e)
 	}
 

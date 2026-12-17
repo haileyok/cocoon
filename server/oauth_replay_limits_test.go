@@ -515,22 +515,23 @@ func TestRevokeDoesNotRecordProofs(t *testing.T) {
 // At its key cap the limiter evicts rather than refuses: a new address is
 // admitted, and the least recently charged key is the one forgotten.
 func TestWindowLimiterKeyCapEvicts(t *testing.T) {
-	var l windowLimiter
+	var l limitPool
 	now := time.Unix(1_700_000_000, 0)
 	const limit, cap = 2, 2
+	rule := limitRule{limits: []rateLimit{{time.Minute, limit}}, maxKeys: cap}
 	for _, k := range []string{"a", "b", "a"} {
-		if !l.takeCapped(k, time.Minute, limit, cap, now) {
+		if !l.allow(rule, k, now) {
 			t.Fatalf("key %s refused", k)
 		}
 	}
-	if !l.takeCapped("c", time.Minute, limit, cap, now) {
+	if !l.allow(rule, "c", now) {
 		t.Fatal("a full limiter refused a new address")
 	}
-	if len(l.windows) != cap {
-		t.Fatalf("limiter tracks %d keys, cap %d", len(l.windows), cap)
+	if l.len() != cap {
+		t.Fatalf("limiter tracks %d keys, cap %d", l.len(), cap)
 	}
 	// "a" was charged after "b", so "b" went and "a" keeps its count.
-	if l.takeCapped("a", time.Minute, limit, cap, now) {
+	if l.allow(rule, "a", now) {
 		t.Fatal("the most recently charged key was evicted instead of the least")
 	}
 }
@@ -539,19 +540,19 @@ func TestWindowLimiterKeyCapEvicts(t *testing.T) {
 // window has finished, all of them, not just one, before it would evict a
 // live key.
 func TestWindowLimiterKeyCapDropsFinishedFirst(t *testing.T) {
-	var l windowLimiter
+	var l limitPool
+	rule := limitRule{limits: []rateLimit{{time.Minute, 1}}, maxKeys: 3}
 	t0 := time.Unix(1_700_000_000, 0)
-	l.takeCapped("old-1", time.Minute, 1, 3, t0)                    // windows end at t0+60s, t0+61s
-	l.takeCapped("old-2", time.Minute, 1, 3, t0.Add(time.Second))   //
-	l.takeCapped("live", time.Minute, 1, 3, t0.Add(30*time.Second)) // still live at t0+70s
-	l.lastSweep = t0.Add(65 * time.Second)                          // no periodic sweep due
-	if !l.takeCapped("new", time.Minute, 1, 3, t0.Add(70*time.Second)) {
+	l.allow(rule, "old-1", t0)                    // windows end at t0+60s, t0+61s
+	l.allow(rule, "old-2", t0.Add(time.Second))   //
+	l.allow(rule, "live", t0.Add(30*time.Second)) // still live at t0+70s
+	if !l.allow(rule, "new", t0.Add(70*time.Second)) {
 		t.Fatal("new address refused")
 	}
-	if _, ok := l.windows["old-2"]; ok || len(l.windows) != 2 {
-		t.Fatalf("finished keys not all dropped: %d keys tracked, want 2 (live, new)", len(l.windows))
+	if _, ok := l.keys.entries["old-2"]; ok || l.len() != 2 {
+		t.Fatalf("finished keys not all dropped: %d keys tracked, want 2 (live, new)", l.len())
 	}
-	if l.takeCapped("live", time.Minute, 1, 3, t0.Add(70*time.Second)) {
+	if l.allow(rule, "live", t0.Add(70*time.Second)) {
 		t.Fatal("a live key was evicted while finished ones were available")
 	}
 }
@@ -562,7 +563,7 @@ func TestLoginLimiterGroupsIPv6By64(t *testing.T) {
 	attempt := func(ip string) bool {
 		r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.createSession", nil)
 		r.RemoteAddr = "[" + ip + "]:1234"
-		return l.allow(echo.New().NewContext(r, httptest.NewRecorder()), "alice.test")
+		return l.allow(echo.New().NewContext(r, httptest.NewRecorder()), "alice.test", time.Now())
 	}
 	limit := loginLimits[0].limit
 	for i := 0; i < limit; i++ {

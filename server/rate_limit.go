@@ -1,11 +1,9 @@
 package server
 
 import (
-	"container/list"
+	"crypto/sha256"
 	"net/http"
-	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -13,139 +11,129 @@ import (
 
 // Password sign-in limits, as in the reference PDS's createSession: per
 // identifier and client IP, 30 attempts every five minutes and 300 a day.
-var loginLimits = []struct {
-	window time.Duration
-	limit  int
-}{
+var loginLimits = []rateLimit{
 	{5 * time.Minute, 30},
 	{24 * time.Hour, 300},
 }
 
-// windowLimiter counts events per key in fixed windows. The zero value is
-// ready to use.
-type windowLimiter struct {
-	mu        sync.Mutex
-	windows   map[string]*list.Element // of *limitWindow
-	order     *list.List               // front: most recently charged
-	lastSweep time.Time
-}
+// loginClientLimits caps one client's password attempts across all
+// identifiers at 2000 an hour. As for the other client limits, an IPv6
+// client is counted by its /64, and its /48 gets siteLimitFactor times that:
+// 16,000 an hour.
+//
+// It bounds how fast clients working together can fill the per-identifier
+// day pool with hot keys (see loginDayHotAt), which takes defaultPoolKeys ×
+// 30 = 3M attempts within a day. In any 24 hours a host can send at most 25
+// × 2000 = 50k, and a /48 400k, so that takes 60 IPv4 hosts or 8 /48s.
+//
+// There is no five-minute limit like the reference PDS's 3000 per IP across
+// all routes: under 2000 an hour it could never apply to a host, and
+// allowClient would count the /48 in it alone, which would let one /48 send
+// 8 × 3000 every five minutes, enough to fill the day pool in about ten
+// hours. The cost of an hourly limit falls on neighbours: one who spends it
+// shuts everyone on the same address or /64 out of password sign-in until
+// the hour ends, and one who spends it from 8 or more /64s, everyone in the
+// /48.
+var loginClientLimits = limitRule{limits: []rateLimit{{time.Hour, 2000}}}
 
-type limitWindow struct {
-	key   string
-	start time.Time
-	n     int
-}
+// maxLoginIdentifierBytes is the longest sign-in identifier worth looking up:
+// the longest DID (2048 bytes, as in the reference PDS's DID syntax and
+// atmos.ParseDID). Handles are at most 253 bytes and emails 254. Callers
+// refuse longer identifiers before the limiter, as no account has one.
+const maxLoginIdentifierBytes = 2048
 
-// take records one event for key unless the key has reached limit in its
-// current window, in which case it reports false.
-func (l *windowLimiter) take(key string, window time.Duration, limit int, now time.Time) bool {
-	return l.takeCapped(key, window, limit, 0, now)
-}
+// loginKeyBytes is the length of a per-identifier key: a truncated SHA-256,
+// so a key costs the same however long the identifier.
+const loginKeyBytes = 16
 
-// takeCapped is take with at most maxKeys keys tracked (0 for no cap). It
-// never refuses a key for want of room: at the cap it drops keys whose window
-// has finished, least recently charged first, and if none has, it evicts the
-// least recently charged key. Eviction only resets that key's count, so the
-// cap bounds memory without turning a flood of addresses into a refusal of
-// everyone else.
-func (l *windowLimiter) takeCapped(key string, window time.Duration, limit, maxKeys int, now time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.windows == nil {
-		l.windows = map[string]*list.Element{}
-		l.order = list.New()
-	}
-	// Drop finished windows now and then so the map tracks only recent keys.
-	if now.Sub(l.lastSweep) >= window {
-		for k, el := range l.windows {
-			if now.Sub(el.Value.(*limitWindow).start) >= window {
-				l.order.Remove(el)
-				delete(l.windows, k)
-			}
-		}
-		l.lastSweep = now
-	}
-	el := l.windows[key]
-	if el == nil {
-		if maxKeys > 0 && len(l.windows) >= maxKeys {
-			// Finished windows first; each key is dropped once, so this is
-			// amortised O(1).
-			for back := l.order.Back(); back != nil && now.Sub(back.Value.(*limitWindow).start) >= window; back = l.order.Back() {
-				l.evict(back)
-			}
-			if len(l.windows) >= maxKeys {
-				l.evict(l.order.Back())
-			}
-		}
-		el = l.order.PushFront(&limitWindow{key: key, start: now})
-		l.windows[key] = el
-	} else {
-		l.order.MoveToFront(el)
-	}
-	w := el.Value.(*limitWindow)
-	if now.Sub(w.start) >= window {
-		w.start, w.n = now, 0
-	}
-	if w.n >= limit {
-		return false
-	}
-	w.n++
-	return true
-}
+// loginDayHotAt is how many attempts in its day window make a per-identifier
+// key hot: the five-minute limit. The day pool evicts hot keys only when no
+// cold key is left. Under plain LRU, hosts working together could push a
+// guesser's key out with fresh identifiers, one attempt each, and get the
+// day's 300 guesses again each time (ten hosts got 1380 to 1500 a day each).
+// Now that takes filling the pool with hot keys, 30 attempts each, or
+// guessing fewer than 30 times per key. A lower bar makes flushing cheap
+// again: at two, ten hosts sending two attempts per fresh identifier got 900
+// a day each.
+//
+// A guesser who stops at 29 is pushed out by as many fresh identifiers as
+// the pool has cold keys: a pool's worth for 29 guesses, until the pool is
+// nearly all hot keys. Clients that can keep it so (see loginClientLimits)
+// push it out almost for free, and the guesser is then bounded only by the
+// five-minute limit: 8640 guesses a day from each host.
+var loginDayHotAt = loginLimits[0].limit
 
-func (l *windowLimiter) evict(el *list.Element) {
-	l.order.Remove(el)
-	delete(l.windows, el.Value.(*limitWindow).key)
-}
-
-// loginLimiter applies loginLimits, one windowLimiter per window.
+// loginLimiter applies loginClientLimits per client, then loginLimits per
+// identifier and client, one pool per window, so an attempt is counted in
+// every window with room even once another refuses it. An attempt the client
+// limit refuses is not counted per identifier. Every pool has the default key
+// cap, so the limiter tracks at most 4 × defaultPoolKeys keys (clients' hosts
+// and /48s, and the two per-identifier windows): about 100 MB. Evicting a key
+// only resets that key's count; the day pool evicts hot keys last (see
+// loginDayHotAt).
 type loginLimiter struct {
-	windows [2]windowLimiter
+	clients limitPool
+	windows [2]limitPool
 }
 
 // allow records one password attempt for identifier from the request's
 // client IP, and reports whether it is within the limits.
-func (l *loginLimiter) allow(e echo.Context, identifier string) bool {
-	key := strings.ToLower(strings.TrimSpace(identifier)) + "-" + clientAddressKey(e.RealIP())
-	now := time.Now()
-	ok := true
-	for i, lim := range loginLimits {
-		// Count the attempt in every window, even once one refuses it.
-		if !l.windows[i].take(key, lim.window, lim.limit, now) {
-			ok = false
-		}
+func (l *loginLimiter) allow(e echo.Context, identifier string, now time.Time) bool {
+	ip := e.RealIP()
+	if !l.clients.allowClient(loginClientLimits, "", ip, now) {
+		return false
 	}
-	return ok
+	key := loginKey(identifier, ip)
+	// Count the attempt in both windows, even if one refuses it.
+	five := l.windows[0].allow(limitRule{limits: loginLimits[:1]}, key, now)
+	day := l.windows[1].allow(limitRule{limits: loginLimits[1:], hotAt: loginDayHotAt}, key, now)
+	return five && day
+}
+
+// loginKey is the per-identifier key for identifier, trimmed and lowercased,
+// from the client at ip (its /64 for IPv6).
+func loginKey(identifier, ip string) string {
+	h := sha256.New()
+	h.Write([]byte(strings.ToLower(strings.TrimSpace(identifier))))
+	h.Write([]byte{0})
+	h.Write([]byte(clientAddressKey(ip)))
+	return string(h.Sum(nil)[:loginKeyBytes])
+}
+
+// len is the number of keys the limiter tracks.
+func (l *loginLimiter) len() int {
+	return l.clients.len() + l.windows[0].len() + l.windows[1].len()
 }
 
 // deleteAccount is limited per client IP as in the reference PDS: 50 calls
-// every five minutes.
+// every five minutes. As for the other client limits, an IPv6 client is
+// counted by its /64, and its /48 gets siteLimitFactor times that.
 const (
 	deleteAccountWindow = 5 * time.Minute
 	deleteAccountLimit  = 50
 )
 
+var deleteAccountRule = limitRule{limits: []rateLimit{{deleteAccountWindow, deleteAccountLimit}}}
+
 // allowDeleteAccount records one deleteAccount call from the request's client
 // IP and reports whether it is within the limit.
 func (s *Server) allowDeleteAccount(e echo.Context) bool {
-	return s.deleteAccountLimits.take(e.RealIP(), deleteAccountWindow, deleteAccountLimit, time.Now())
+	return s.deleteAccountLimits.allowClient(deleteAccountRule, "", e.RealIP(), s.limitNow())
 }
 
 // Space notification limits, as in the reference PDS's notifyRepoUpdate and
 // notifyCredentialsRevoked: per service-auth issuer, 1500 an hour and 10000 a
 // day. The endpoints take no session, and a revocation writes up to 100 rows.
-var spaceNotifyLimits = [2]struct {
-	window time.Duration
-	limit  int
-}{
+var spaceNotifyLimits = [2]rateLimit{
 	{time.Hour, 1500},
 	{24 * time.Hour, 10000},
 }
 
-// spaceNotifyLimiter applies spaceNotifyLimits to one endpoint. Each endpoint
-// has its own, as the reference's route limits are per method.
+// spaceNotifyLimiter applies spaceNotifyLimits to one endpoint, one pool per
+// window. Each endpoint has its own, as the reference's route limits are per
+// method.
 type spaceNotifyLimiter struct {
-	windows [2]windowLimiter
+	windows [2]limitPool
 }
 
 // allow records one notification from iss and reports whether it is within
@@ -153,12 +141,17 @@ type spaceNotifyLimiter struct {
 func (l *spaceNotifyLimiter) allow(iss string, now time.Time) bool {
 	key := spaceNotifyKey(iss)
 	ok := true
-	for i, lim := range spaceNotifyLimits {
-		if !l.windows[i].take(key, lim.window, lim.limit, now) {
+	for i := range spaceNotifyLimits {
+		if !l.windows[i].allow(spaceNotifyRule(i), key, now) {
 			ok = false
 		}
 	}
 	return ok
+}
+
+// spaceNotifyRule is the rule for window i of spaceNotifyLimits.
+func spaceNotifyRule(i int) limitRule {
+	return limitRule{limits: spaceNotifyLimits[i : i+1], maxKeys: noKeyCap}
 }
 
 // spaceNotifyKey is the budget an issuer draws on: its bare DID, lowercased.
@@ -183,15 +176,19 @@ func rateLimitExceeded(e echo.Context) error {
 // each), and a session refreshes about once per access-token lifetime, so
 // real clients use a small fraction of these even several to an address.
 // They bound how fast one address can add entries to the OAuth DPoP and
-// client assertion replay caches.
+// client assertion replay caches. An IPv6 /48 is allowed siteLimitFactor
+// times each.
 const oauthLimitWindow = time.Minute
 
 // oauthLimiterMaxKeys caps the addresses (IPv4) and /64s (IPv6) the OAuth
-// limiter tracks, about 100 bytes each. At the cap the least recently charged
-// key is evicted rather than a new address refused: a single /48 holds 65k
-// /64s, so failing closed would let one host refuse every address it had not
-// seen recently. Eviction can reset a flooding address's own count, but only
-// after it has pushed out the whole cap of other keys.
+// limiter tracks, and separately the /48s, about 200 bytes each. At the cap
+// the least recently used key is evicted rather than a new address refused:
+// a single /48 holds 65k /64s, so failing closed would let one host refuse
+// every address it had not seen recently. Cycling through more /64s than the
+// cap resets each one's count, but every /64 is also counted against its
+// /48. The three endpoints share the /48 tier, so resetting a /48's count by
+// eviction would take about a third of the cap in other /48s (33.4k), each
+// sending to all three.
 const oauthLimiterMaxKeys = 100_000
 
 var oauthEndpointLimits = map[string]int{
@@ -200,39 +197,22 @@ var oauthEndpointLimits = map[string]int{
 	"revoke": 30,
 }
 
-// oauthRateLimit limits requests to an OAuth endpoint per client IP.
+// oauthRateLimit limits requests to an OAuth endpoint per client IP. The
+// endpoints share one pool, keyed by endpoint and address.
 func (s *Server) oauthRateLimit(endpoint string) echo.MiddlewareFunc {
 	limit, ok := oauthEndpointLimits[endpoint]
 	if !ok {
 		panic("no OAuth rate limit for " + endpoint)
 	}
+	rule := limitRule{limits: []rateLimit{{oauthLimitWindow, limit}}, maxKeys: oauthLimiterMaxKeys}
+	prefix := endpoint + "-"
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(e echo.Context) error {
-			if !s.oauthLimits.takeCapped(endpoint+"-"+clientAddressKey(e.RealIP()), oauthLimitWindow, limit, oauthLimiterMaxKeys, time.Now()) {
+			if !s.oauthLimits.allowClient(rule, prefix, e.RealIP(), s.limitNow()) {
 				e.Response().Header().Set("Retry-After", "60")
 				return rateLimitExceeded(e)
 			}
 			return next(e)
 		}
 	}
-}
-
-// clientAddressKey is the rate-limit key for a client address: an IPv4
-// address as is, an IPv6 address by its /64, since a single host or site is
-// usually given a whole /64 and could otherwise rotate through it freely.
-// An unparseable value is used as is.
-func clientAddressKey(ip string) string {
-	addr, err := netip.ParseAddr(ip)
-	if err != nil {
-		return ip
-	}
-	addr = addr.Unmap()
-	if addr.Is4() {
-		return addr.String()
-	}
-	prefix, err := addr.WithZone("").Prefix(64)
-	if err != nil {
-		return ip
-	}
-	return prefix.String()
 }
