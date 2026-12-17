@@ -3,9 +3,12 @@ package server
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
 
@@ -88,4 +91,55 @@ func (s *Server) requireAdmin(e echo.Context) error {
 		return errRateLimited()
 	}
 	return errAuthRequired("AuthenticationRequired", "Authentication Required")
+}
+
+// logAdminUse logs each request that the admin password was accepted for, once
+// it was answered. It goes around every route, so none has to remember to.
+func (s *Server) logAdminUse(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) (err error) {
+		status := http.StatusInternalServerError // if the handler panics
+		defer func() {
+			if e.Get(adminLoginKey) != adminAccepted {
+				return
+			}
+			attrs := []any{"method", strings.TrimPrefix(e.Path(), "/xrpc/"), "ip", e.RealIP(), "status", status}
+			if accounts := inputAccounts(xrpc.Input(e)); len(accounts) > 0 {
+				attrs = append(attrs, "accounts", accounts)
+			}
+			s.logger.Info("admin password used", attrs...)
+		}()
+		err = next(e)
+		status = httpMetricsStatusResolver(e, err)
+		return err
+	}
+}
+
+// inputAccounts returns the accounts, or the records of theirs, that a method's
+// input names. It takes only the fields that hold one: others hold passwords
+// and the text of emails.
+func inputAccounts(in map[string]any) []string {
+	var out []string
+	add := func(v any) {
+		switch v := v.(type) {
+		case string:
+			out = append(out, v)
+		case []string:
+			out = append(out, v...)
+		case []any:
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					out = append(out, s)
+				}
+			}
+		}
+	}
+	for _, name := range []string{"did", "dids", "repo", "uri", "account", "accounts", "forAccount", "forAccounts", "recipientDid"} {
+		add(in[name])
+	}
+	// updateSubjectStatus has an object here, and sendEmail the subject line.
+	if subject, ok := in["subject"].(map[string]any); ok {
+		add(subject["did"])
+		add(subject["uri"])
+	}
+	return out
 }

@@ -161,6 +161,8 @@ It also logs a warning for each reason at most every ten minutes, with the numbe
 
 An address that sends 30 wrong admin passwords within five minutes, or 300 within a day, gets a `429` until that time is over, even for the right password. Requests with the right password are never counted. The addresses are kept in memory, so a restart forgets them. If your proxy doesn't pass on client addresses, anyone can lock you out this way.
 
+Each request that the admin password was accepted for is logged as `admin password used`, with its `method`, the `accounts` it named, the client's `ip` and the response's `status`.
+
 > **Upgrading with `unix:` from v0.16.0 or later**: those versions gave every request on the socket the same, empty client IP, so the per-IP limits applied to the whole server whatever the proxy sent. Cocoon now trusts the proxy's `X-Forwarded-For`, so check the proxy configuration before upgrading. A proxy that passes a client's header through unchanged now lets each request choose its own client IP.
 
 > **Note**: The bundled Docker Compose files set `COCOON_ADDR` to `:8080` and proxy and health-check over TCP. To use a socket there, override `COCOON_ADDR`, share a socket directory between the Cocoon and Caddy containers, point Caddy at `unix//path/to/socket`, and change the health check.

@@ -733,6 +733,7 @@ func (s *Server) addRoutes() {
 	s.echo.JSONSerializer = xrpc.JSONSerializer{}
 	s.limitedAfterAuth = map[string]bool{}
 	s.echo.Use(s.requestBodyLimit)
+	s.echo.Use(s.logAdminUse)
 
 	// static
 	if s.config.Version == "dev" {
