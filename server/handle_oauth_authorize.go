@@ -50,9 +50,38 @@ func (s *Server) authorizeFailed(e echo.Context, logger *slog.Logger, msg string
 
 const requestAlreadyAuthorized = "This request was already authorized"
 
+// oauthDeviceCookie names the cookie by which the authorize endpoint knows a
+// browser again. It is not the account session: that one goes away when the
+// user signs out, which they may do to change accounts half-way.
+const oauthDeviceCookie = "oauth_device"
+
+// oauthDevice returns the id of the browser, or "" if it has none yet.
+func oauthDevice(e echo.Context) string {
+	if c, err := e.Cookie(oauthDeviceCookie); err == nil && strings.HasPrefix(c.Value, constants.DeviceIdPrefix) {
+		return c.Value
+	}
+	return ""
+}
+
+func (s *Server) newOauthDevice(e echo.Context) string {
+	id := oauth.GenerateDeviceId()
+	e.SetCookie(&http.Cookie{
+		Name:     oauthDeviceCookie,
+		Value:    id,
+		Path:     "/oauth/authorize",
+		HttpOnly: true,
+		Secure:   s.config.Version != "dev",
+		SameSite: http.SameSiteLaxMode,
+	})
+	return id
+}
+
+const requestFromAnotherDevice = "This request was initiated from another device"
+
 // authorizationRefusal says why the user can't continue with a request, or
-// "". clientID is nil if the browser didn't name one.
-func authorizationRefusal(req *provider.OauthAuthorizationRequest, clientID *string) string {
+// "". clientID is nil if the browser didn't name one. A request without a
+// device hasn't been opened, or was before requests were bound to one.
+func authorizationRefusal(req *provider.OauthAuthorizationRequest, clientID *string, device string) string {
 	switch {
 	case req.Sub != nil || req.Code != nil:
 		return requestAlreadyAuthorized
@@ -60,6 +89,8 @@ func authorizationRefusal(req *provider.OauthAuthorizationRequest, clientID *str
 		return "This request has expired"
 	case clientID != nil && *clientID != req.ClientId:
 		return "This request was initiated for another client"
+	case req.DeviceId != nil && *req.DeviceId != device:
+		return requestFromAnotherDevice
 	default:
 		return ""
 	}
@@ -75,7 +106,11 @@ func (s *Server) denyAuthorization(e echo.Context, logger *slog.Logger, req *pro
 			logger.Error("deleting refused authorization request", "error", err)
 		}
 	}
-	return s.sendToClient(e, &req.Parameters, url.Values{"error": {"access_denied"}, "error_description": {description}})
+	return s.sendToClient(e, &req.Parameters, accessDenied(description))
+}
+
+func accessDenied(description string) url.Values {
+	return url.Values{"error": {"access_denied"}, "error_description": {description}}
 }
 
 func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
@@ -122,13 +157,23 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 	if err != nil {
 		return s.authorizeFailed(e, logger, "finding authorization request", err)
 	}
-	if refusal := authorizationRefusal(req, &clientId); refusal != "" {
+	device := oauthDevice(e)
+	if refusal := authorizationRefusal(req, &clientId, device); refusal != "" {
 		return s.denyAuthorization(e, logger, req, refusal)
 	}
+	if device == "" {
+		device = s.newOauthDevice(e)
+	}
+	// The browser that opens a request first is the only one that can answer
+	// it, so that nobody can have another person finish a sign-in they began.
 	// The request stays valid while someone is working through sign-in and
 	// consent, however long a second factor takes.
-	if err := s.db.Exec(ctx, "UPDATE oauth_authorization_requests SET expires_at = ? WHERE request_id = ? AND sub IS NULL", nil, time.Now().Add(constants.ParExpiresIn), req.RequestId).Error; err != nil {
-		logger.Error("extending authorization request", "error", err)
+	res := s.db.Exec(ctx, "UPDATE oauth_authorization_requests SET device_id = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND (device_id IS NULL OR device_id = ?)", nil, device, time.Now().Add(constants.ParExpiresIn), req.RequestId, device)
+	if res.Error != nil {
+		return s.authorizeFailed(e, logger, "binding authorization request to the browser", res.Error)
+	}
+	if res.RowsAffected == 0 { // another browser came first just now
+		return s.sendToClient(e, &req.Parameters, accessDenied(requestFromAnotherDevice))
 	}
 
 	client, err := s.oauthProvider.ClientManager.GetClient(ctx, req.ClientId)
@@ -215,7 +260,7 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 	if err != nil {
 		return s.authorizeFailed(e, logger, "finding authorization request", err)
 	}
-	if refusal := authorizationRefusal(authReq, nil); refusal != "" {
+	if refusal := authorizationRefusal(authReq, nil, oauthDevice(e)); refusal != "" {
 		return s.denyAuthorization(e, logger, authReq, refusal)
 	}
 	if req.AcceptOrRejct == "reject" {

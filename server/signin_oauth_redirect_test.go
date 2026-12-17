@@ -296,9 +296,21 @@ func TestAuthorizeAccountActionsKeepOAuthRequest(t *testing.T) {
 		}
 		cookie = sessionCookieFrom(s, w, cookie)
 	}
+	var device *http.Cookie // what the request is bound to
 	getPage := func(path string) string {
 		t.Helper()
-		w := browserDo(s, cookie, "GET", path, nil)
+		r := httptest.NewRequest("GET", path, nil)
+		r.AddCookie(cookie)
+		if device != nil {
+			r.AddCookie(device)
+		}
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		for _, c := range w.Result().Cookies() {
+			if c.Name == oauthDeviceCookie {
+				device = c
+			}
+		}
 		if w.Code != http.StatusOK {
 			t.Fatalf("GET %s = %d %s", path, w.Code, w.Body.String())
 		}

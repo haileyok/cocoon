@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -56,6 +57,76 @@ func TestAuthorizeTellsClientWhyItRefuses(t *testing.T) {
 			assertDenied(t, browserDo(s, cookie, "GET", authorizePath(tt.clientID, "req-1"), nil), tt.want)
 			if n := countAuthRequests(t, s); n != tt.kept {
 				t.Errorf("%d requests left, want %d", n, tt.kept)
+			}
+		})
+	}
+}
+
+// Only the browser that opened a request first can answer it.
+func TestAuthorizeBindsRequestToBrowser(t *testing.T) {
+	s, _, session := manageServer(t)
+	attachOauthProvider(t, s)
+	const clientID = "http://localhost"
+	path := authorizePath(clientID, "req-1")
+	// do sends a request from the browser that holds device, if any.
+	do := func(device *http.Cookie, method, path string, form url.Values) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "https://"+testHostname+path, strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", "https://"+testHostname)
+		r.AddCookie(session)
+		if device != nil {
+			r.AddCookie(device)
+		}
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		return w
+	}
+	open := func() *http.Cookie {
+		t.Helper()
+		for _, req := range []string{"req-1", "req-2"} {
+			insertAuthRequest(t, s, req, func(r *provider.OauthAuthorizationRequest) { r.ClientId = clientID })
+		}
+		w := do(nil, "GET", path, nil)
+		for _, c := range w.Result().Cookies() {
+			if c.Name == oauthDeviceCookie && w.Code == 200 {
+				if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode {
+					t.Errorf("cookie is %s", c)
+				}
+				return c
+			}
+		}
+		t.Fatalf("no device cookie: %d %v %s", w.Code, w.Header(), w.Body.String())
+		return nil
+	}
+	accept := url.Values{"request_uri": {oauth.EncodeRequestUri("req-1")}, "accept_or_reject": {"accept"}}
+
+	device := open()
+	// The browser keeps its id for other requests.
+	if w := do(device, "GET", authorizePath(clientID, "req-2"), nil); w.Code != 200 || strings.Contains(strings.Join(w.Header().Values("Set-Cookie"), ""), oauthDeviceCookie) {
+		t.Errorf("second request: %d %v", w.Code, w.Header())
+	}
+	if w := do(device, "GET", path, nil); w.Code != 200 {
+		t.Errorf("reload: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(device, "POST", "/oauth/authorize", accept); w.Code != 303 || !strings.Contains(w.Header().Get("Location"), "code=") {
+		t.Errorf("accept: %d %v", w.Code, w.Header())
+	}
+
+	other := &http.Cookie{Name: oauthDeviceCookie, Value: oauth.GenerateDeviceId()}
+	for name, try := range map[string]func() *httptest.ResponseRecorder{
+		"opened by another browser":                func() *httptest.ResponseRecorder { return do(other, "GET", path, nil) },
+		"opened by a browser without a cookie":     func() *httptest.ResponseRecorder { return do(nil, "GET", path, nil) },
+		"accepted in another browser":              func() *httptest.ResponseRecorder { return do(other, "POST", "/oauth/authorize", accept) },
+		"accepted in a browser without the cookie": func() *httptest.ResponseRecorder { return do(nil, "POST", "/oauth/authorize", accept) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := s.db.Exec(t.Context(), "DELETE FROM oauth_authorization_requests", nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			open()
+			assertDenied(t, try(), "This request was initiated from another device")
+			if n := countAuthRequests(t, s); n != 1 {
+				t.Errorf("%d requests left, want only req-2", n)
 			}
 		})
 	}
