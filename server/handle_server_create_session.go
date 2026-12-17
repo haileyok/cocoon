@@ -10,10 +10,10 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -99,10 +99,7 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(repo.Password), []byte(req.Password)); err != nil {
-		if err != bcrypt.ErrMismatchedHashAndPassword {
-			logger.Error("erorr comparing hash and password", "error", err)
-		}
+	if !password.Matches(repo.Password, req.Password) {
 		return helpers.InputError(e, to.StringPtr("InvalidRequest"))
 	}
 

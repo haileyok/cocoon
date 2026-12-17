@@ -11,13 +11,13 @@ import (
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/jcalabro/atmos"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/jcalabro/gt"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // agentEmailDomain is the placeholder domain for agent account emails. It is
@@ -98,8 +98,8 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 	}
 
 	// A random password the agent never needs (it signs in via OAuth).
-	password := fmt.Sprintf("%s-%s", helpers.RandomVarchar(12), helpers.RandomVarchar(12))
-	hashed, err := bcrypt.GenerateFromPassword([]byte(password), 10)
+	pw := fmt.Sprintf("%s-%s", helpers.RandomVarchar(12), helpers.RandomVarchar(12))
+	hashed, err := password.Hash(pw)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +129,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 		CreatedAt:             time.Now(),
 		Email:                 email,
 		EmailVerificationCode: nil, // no email to verify
-		Password:              string(hashed),
+		Password:              hashed,
 		SigningKey:            k.Bytes(),
 		KemKey:                kemKey.Bytes(),
 		Agent:                 true,
@@ -169,5 +169,5 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 		}
 	}
 
-	return &CreateAgentResult{Did: did, Handle: handle, Password: password}, nil
+	return &CreateAgentResult{Did: did, Handle: handle, Password: pw}, nil
 }

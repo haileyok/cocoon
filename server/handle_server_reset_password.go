@@ -5,9 +5,9 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -45,13 +45,16 @@ func (s *Server) handleServerResetPassword(e echo.Context) error {
 		return helpers.ServerError(e, nil)
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), 10)
+	hash, err := password.Hash(req.Password)
+	if errors.Is(err, password.ErrTooLong) {
+		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Invalid password length."})
+	}
 	if err != nil {
 		logger.Error("error creating hash", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 
-	err = s.db.ResetPassword(ctx, repo.Did, string(hash), &req.Token)
+	err = s.db.ResetPassword(ctx, repo.Did, hash, &req.Token)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return helpers.InvalidTokenError(e)
 	}

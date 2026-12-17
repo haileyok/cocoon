@@ -10,13 +10,13 @@ import (
 
 	"github.com/gorilla/sessions"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -325,11 +325,8 @@ func (s *Server) handleAccountSigninPost(e echo.Context) error {
 		return back("Something went wrong. Please try again.")
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(repo.Password), []byte(req.Password)); err != nil {
-		if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
-			return back("Handle or password is incorrect.")
-		}
-		return back("Something went wrong. Please try again.")
+	if !password.Matches(repo.Password, req.Password) {
+		return back("Handle or password is incorrect.")
 	}
 
 	res, err := s.checkSecondFactor(ctx, repo, req.AuthFactorToken)

@@ -9,11 +9,11 @@ import (
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
-	"golang.org/x/crypto/bcrypt"
 )
 
 type ComAtprotoServerDeleteAccountRequest struct {
@@ -63,8 +63,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 		return echo.NewHTTPError(400, "account not found")
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(urepo.Repo.Password), []byte(req.Password)); err != nil {
-		logger.Error("password mismatch", "error", err)
+	if !password.Matches(urepo.Repo.Password, req.Password) {
 		return echo.NewHTTPError(401, "Invalid did or password")
 	}
 

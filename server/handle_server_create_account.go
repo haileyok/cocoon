@@ -13,6 +13,7 @@ import (
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/jcalabro/atmos"
@@ -22,7 +23,6 @@ import (
 	"github.com/jcalabro/atmos/mst"
 	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -289,7 +289,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		signupDid = did
 	}
 
-	hashed, err := bcrypt.GenerateFromPassword([]byte(request.Password), 10)
+	hashed, err := password.Hash(request.Password)
 	if err != nil {
 		logger.Error("error hashing password", "error", err)
 		return helpers.ServerError(e, nil)
@@ -304,7 +304,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		// confirmEmail treats a code without an expiry as expired, so the
 		// code mailed at signup needs one to be usable at all.
 		EmailVerificationCodeExpiresAt: &verificationExpiry,
-		Password:                       string(hashed),
+		Password:                       hashed,
 		SigningKey:                     k.Bytes(),
 		KemKey:                         kemKey.Bytes(),
 		Deactivated:                    request.Did != nil,
