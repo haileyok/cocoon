@@ -359,14 +359,16 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	}
 	defer evtManCancel()
 
-	// drop the connection whenever a subscriber disconnects from the socket, we should get errors
+	// Reading handles the client's control frames, and fails once it is gone.
+	// NextReader skips what else it sends: ReadMessage would hold all of a
+	// message in memory, of any size and from anyone.
 	go func() {
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			default:
-				if _, _, err := conn.ReadMessage(); err != nil {
+				if _, _, err := conn.NextReader(); err != nil {
 					logger.Warn("websocket error", "error", err)
 					cancel()
 					return
