@@ -233,35 +233,48 @@ func TestApplyWritesTooManyWrites(t *testing.T) {
 	expectRejected(t, s, did, "Too many writes. Max: 200", func() *httptest.ResponseRecorder {
 		return applyWritesReq(t, s, did, mustJSON(t, map[string]any{"repo": did, "writes": createOps(201, nil)}))
 	})
-	rec := applyWritesReq(t, s, did, mustJSON(t, map[string]any{"repo": did, "writes": createOps(200, nil)}))
+	rec := applyWritesReq(t, s, did, mustJSON(t, map[string]any{"repo": did, "validate": false, "writes": createOps(200, nil)}))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("200 writes: got %d %s", rec.Code, rec.Body.String())
 	}
 }
 
-// TestApplyWritesEmpty: an empty or missing writes list is refused before a
-// commit is made, even for a client with no repo scope.
+// TestApplyWritesEmpty: an empty batch makes a commit that changes nothing,
+// as it does on the reference PDS, but not for a client with no repo scope.
+// The writes list itself is required.
 func TestApplyWritesEmpty(t *testing.T) {
 	s, did := newApplyWritesServer(t)
-	for name, body := range map[string]string{
-		"empty":   fmt.Sprintf(`{"repo":%q,"writes":[]}`, did),
-		"omitted": fmt.Sprintf(`{"repo":%q}`, did),
-	} {
-		t.Run(name, func(t *testing.T) {
-			expectRejected(t, s, did, "", func() *httptest.ResponseRecorder {
-				return applyWritesReq(t, s, did, body, "atproto")
-			})
-		})
-	}
-	t.Run("repoman", func(t *testing.T) {
+	empty := fmt.Sprintf(`{"repo":%q,"writes":[]}`, did)
+	refuse := func(body string, code int, scopes ...string) {
+		t.Helper()
 		before := importState(t, s, did)
-		if _, err := s.repoman.applyWrites(context.Background(), mustRepoActor(t, s, did).Repo, nil, nil, nil); err == nil {
-			t.Fatal("applyWrites with no writes succeeded")
+		if rec := applyWritesReq(t, s, did, body, scopes...); rec.Code != code {
+			t.Errorf("%s with scopes %v: %d %s, want %d", body, scopes, rec.Code, rec.Body, code)
 		}
-		if after := importState(t, s, did); !reflect.DeepEqual(after, before) {
-			t.Fatal("empty applyWrites changed the stored repo")
+		if !reflect.DeepEqual(importState(t, s, did), before) {
+			t.Error("a refused batch changed the stored repo")
 		}
-	})
+	}
+	refuse(fmt.Sprintf(`{"repo":%q}`, did), 400)
+	refuse(fmt.Sprintf(`{"repo":%q,"writes":null}`, did), 400)
+	refuse(empty, 403, "atproto")
+	refuse(empty, 403, "atproto", "blob:*/*", "rpc:*?aud=did:web:x.test%23y")
+
+	for _, scopes := range [][]string{nil, {"atproto", "transition:generic"}, {"atproto", "repo:com.example.foo?action=delete"}} {
+		before := mustRepoActor(t, s, did).Repo
+		rec := applyWritesReq(t, s, did, empty, scopes...)
+		var out struct {
+			Commit  RepoCommit
+			Results *[]any
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != 200 {
+			t.Fatalf("empty batch with scopes %v: %d %s", scopes, rec.Code, rec.Body)
+		}
+		after := mustRepoActor(t, s, did).Repo
+		if out.Results == nil || len(*out.Results) != 0 || out.Commit.Rev != after.Rev || after.Rev <= before.Rev {
+			t.Fatalf("empty batch: %s, rev %s to %s", rec.Body, before.Rev, after.Rev)
+		}
+	}
 }
 
 // TestApplyWritesUnknownType: the writes union is closed, so an unknown
@@ -273,7 +286,7 @@ func TestApplyWritesUnknownType(t *testing.T) {
 			w["$type"] = "com.atproto.repo.applyWrites#upsert"
 		}
 	}
-	expectRejected(t, s, did, "Action not supported: com.atproto.repo.applyWrites#upsert", func() *httptest.ResponseRecorder {
+	expectRejected(t, s, did, `Expected one of "com.atproto.repo.applyWrites#create", "com.atproto.repo.applyWrites#update" or "com.atproto.repo.applyWrites#delete" (got "com.atproto.repo.applyWrites#upsert") at $.writes[1].$type`, func() *httptest.ResponseRecorder {
 		return applyWritesReq(t, s, did, mustJSON(t, map[string]any{"repo": did, "writes": createOps(2, bogus)}))
 	})
 	t.Run("repoman", func(t *testing.T) {

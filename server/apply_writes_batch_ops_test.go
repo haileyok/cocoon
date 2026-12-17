@@ -472,10 +472,9 @@ func mustCID(t *testing.T, s string) cbor.CID {
 	return c
 }
 
-// A batch whose writes cancel out (create then delete one key) commits a
-// new rev that lists no ops, and its CAR still carries the tree's root, so
-// both verifiers accept it. (An empty batch is refused before RepoMan
-// commits; CommitCAR with no ops at all is checked in repocore.)
+// An empty batch, or one whose writes cancel out (create then delete one
+// key), commits a new rev that lists no ops, and its CAR still carries the
+// tree's root, so both verifiers accept it.
 func TestApplyWritesZeroOpCommitVerifies(t *testing.T) {
 	for _, name := range []string{"empty-tree", "with-record"} {
 		t.Run(name, func(t *testing.T) {
@@ -486,15 +485,18 @@ func TestApplyWritesZeroOpCommitVerifies(t *testing.T) {
 				mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("existing"), Record: rmPostRecord("x")})
 			}
 			before := mustRepoActor(t, s, acct.Did).Repo
-			evt, blocks := applyCapture(t, s, acct,
-				Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("transient"), Record: rmPostRecord("gone")},
-				Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr("transient")},
-			)
-			if len(evt.Ops) != 0 || evt.Rev <= before.Rev {
-				t.Fatalf("rev %s ops %+v, want a new rev and no ops", evt.Rev, evt.Ops)
-			}
-			if !blocks[mustCID(t, evt.PrevData.Val().Link)] {
-				t.Fatal("CAR lacks the (unchanged) tree root")
+			for _, ops := range [][]Op{nil, {
+				{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("transient"), Record: rmPostRecord("gone")},
+				{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr("transient")},
+			}} {
+				evt, blocks := applyCapture(t, s, acct, ops...)
+				if len(evt.Ops) != 0 || evt.Rev <= before.Rev {
+					t.Fatalf("%d writes: rev %s ops %+v, want a new rev and no ops", len(ops), evt.Rev, evt.Ops)
+				}
+				if !blocks[mustCID(t, evt.PrevData.Val().Link)] {
+					t.Fatalf("%d writes: CAR lacks the (unchanged) tree root", len(ops))
+				}
+				before = mustRepoActor(t, s, acct.Did).Repo
 			}
 		})
 	}
