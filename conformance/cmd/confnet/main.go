@@ -5,12 +5,13 @@
 //
 // It provides:
 //
-//   - DNS on :53. Every name under .test resolves to one address, except a few
-//     with special behaviour (see dns.go). Everything else is NXDOMAIN.
+//   - DNS on :53. Every name in its zones (see zones) resolves to one address,
+//     except a few with special behaviour (see dns.go). Everything else is
+//     NXDOMAIN.
 //   - HTTP on :80 and HTTPS on :443, with certificates from a throwaway CA.
 //     Requests for a PDS's hostname, or a handle under it, are forwarded to
-//     that PDS, as a reverse proxy in production would. plc.test is forwarded
-//     to the PLC directory. Every other host is a programmable upstream that
+//     that PDS, as a reverse proxy in production would. plc.<zone> is
+//     forwarded to the PLC directory. Every other host is a programmable upstream that
 //     records what it was sent and echoes it back.
 //   - SMTP on :1025, keeping every message.
 //   - A control API (see control.go) that the differ uses to program
@@ -24,7 +25,8 @@ import (
 )
 
 func main() {
-	addr := flag.String("ip", "1.2.3.4", "address that names under .test resolve to")
+	addr := flag.String("ip", "1.2.3.4", "address that names resolve to; both servers must consider it public")
+	zone := flag.String("zone", "zz", "zone the servers and built-in services live in")
 	control := flag.String("control", ":9000", "control API listen address")
 	caPath := flag.String("ca", "ca.pem", "where to write the CA certificate")
 	backends := flag.String("backends", "", "host=url pairs to forward to, comma separated")
@@ -37,8 +39,8 @@ func main() {
 		}
 	}
 
-	w := newWorld(*addr, fwd)
-	ca, err := newCA(*caPath)
+	w := newWorld(*addr, *zone, fwd)
+	ca, err := newCA(*caPath, w.zones)
 	if err != nil {
 		log.Fatal(err)
 	}

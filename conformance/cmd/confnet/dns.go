@@ -11,15 +11,28 @@ import (
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-// Names with special behaviour. Labels may precede them, so a scenario can
-// use a fresh name each time (a1.refused.test) and dodge resolver caches.
+// Names with special behaviour, in every zone. Labels may precede them, so a
+// scenario can use a fresh name each time (a1.refused.zz) and dodge resolver
+// caches.
 const (
-	suffixNXDomain = ".nx.test"       // NXDOMAIN for everything
-	suffixServFail = ".servfail.test" // SERVFAIL for everything
-	suffixRefused  = ".refused.test"  // resolves to an address nothing listens on
-	suffixPrivate  = ".private.test"  // resolves to a private address (SSRF)
-	suffixLoopback = ".loopback.test" // resolves to 127.0.0.1 (SSRF)
+	nxdomain = ".nx"       // NXDOMAIN for everything
+	servfail = ".servfail" // SERVFAIL for everything
+	refused  = ".refused"  // resolves to an address nothing listens on
+	private  = ".private"  // resolves to a private address (SSRF)
+	loopback = ".loopback" // resolves to 127.0.0.1 (SSRF)
+	badTLS   = ".badtls"   // presents a certificate for another name
 )
+
+// cutZone splits name into the labels before its zone, with a leading dot,
+// and reports whether it is in one of confnet's zones.
+func (w *world) cutZone(name string) (string, bool) {
+	for _, z := range w.zones {
+		if rest, ok := strings.CutSuffix("."+name, "."+z); ok {
+			return rest, true
+		}
+	}
+	return "", false
+}
 
 func (w *world) serveDNS() error {
 	pc, err := net.ListenPacket("udp", ":53")
@@ -88,25 +101,25 @@ func (w *world) answerDNS(q []byte) []byte {
 		},
 		Questions: []dnsmessage.Question{question},
 	}
-	has := func(suffix string) bool { return strings.HasSuffix("."+name, suffix) }
+	local, ours := w.cutZone(name)
+	has := func(suffix string) bool { return strings.HasSuffix(local, suffix) }
 	txts, hasTXT := w.txt(name)
 	switch {
-	case !has(".test") || has(suffixNXDomain):
+	case !ours:
 		out.RCode = dnsmessage.RCodeNameError
-		if has(".test") {
-			break
-		}
-		log.Printf("dns: %s %s is outside .test: NXDOMAIN", question.Type, name)
-	case has(suffixServFail):
+		log.Printf("dns: %s %s is outside every zone: NXDOMAIN", question.Type, name)
+	case has(nxdomain):
+		out.RCode = dnsmessage.RCodeNameError
+	case has(servfail):
 		out.RCode = dnsmessage.RCodeServerFailure
 	case question.Type == dnsmessage.TypeA:
 		ip := w.ip
 		switch {
-		case has(suffixRefused):
+		case has(refused):
 			ip = netip.MustParseAddr("1.2.3.5")
-		case has(suffixPrivate):
+		case has(private):
 			ip = netip.MustParseAddr("10.0.0.1")
-		case has(suffixLoopback):
+		case has(loopback):
 			ip = netip.MustParseAddr("127.0.0.1")
 		}
 		rh.Type = dnsmessage.TypeA

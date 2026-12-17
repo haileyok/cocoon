@@ -49,8 +49,14 @@ type Mail struct {
 	At   time.Time `json:"at"`
 }
 
+// extraZones resolve besides the zone the pair lives in. Both servers refuse
+// to fetch from, or accept OAuth clients under, the TLDs test, local,
+// localhost, invalid and example, so .test is for checking exactly that.
+var extraZones = []string{"test", "conftest.app"}
+
 type world struct {
 	ip       netip.Addr
+	zones    []string // the pair's own zone first
 	backends map[string]*httputil.ReverseProxy
 
 	mu        sync.Mutex
@@ -60,11 +66,17 @@ type world struct {
 	mails     []Mail
 }
 
-func newWorld(ip string, backends map[string]string) *world {
+func newWorld(ip, zone string, backends map[string]string) *world {
 	w := &world{
 		ip:       netip.MustParseAddr(ip),
+		zones:    []string{zone},
 		backends: map[string]*httputil.ReverseProxy{},
 		txts:     map[string][]string{},
+	}
+	for _, z := range extraZones {
+		if z != zone {
+			w.zones = append(w.zones, z)
+		}
 	}
 	for host, raw := range backends {
 		u, err := url.Parse(raw)
@@ -83,10 +95,10 @@ func newWorld(ip string, backends map[string]string) *world {
 	// Service DIDs that exist from the start: the AppView both servers are
 	// configured with, and the others clients commonly proxy to.
 	for _, svc := range []struct{ host, id, typ string }{
-		{"appview.test", "#bsky_appview", "BskyAppView"},
-		{"chat.test", "#bsky_chat", "BskyChatService"},
-		{"mod.test", "#atproto_labeler", "AtprotoLabeler"},
-		{"feedgen.test", "#bsky_fg", "BskyFeedGenerator"},
+		{"appview." + zone, "#bsky_appview", "BskyAppView"},
+		{"chat." + zone, "#bsky_chat", "BskyChatService"},
+		{"mod." + zone, "#atproto_labeler", "AtprotoLabeler"},
+		{"feedgen." + zone, "#bsky_fg", "BskyFeedGenerator"},
 	} {
 		doc, _ := json.Marshal(map[string]any{
 			"@context": []string{"https://www.w3.org/ns/did/v1"},

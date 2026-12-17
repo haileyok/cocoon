@@ -18,14 +18,15 @@ import (
 
 // ca issues a certificate for whatever name a client asks for.
 type ca struct {
-	cert *x509.Certificate
-	key  *ecdsa.PrivateKey
+	cert  *x509.Certificate
+	key   *ecdsa.PrivateKey
+	zones []string
 
 	mu    sync.Mutex
 	leafs map[string]*tls.Certificate
 }
 
-func newCA(path string) (*ca, error) {
+func newCA(path string, zones []string) (*ca, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -38,9 +39,9 @@ func newCA(path string) (*ca, error) {
 		IsCA:                  true,
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign,
-		// Only good for .test names, whoever ends up trusting it.
+		// Only good for confnet's own names, whoever ends up trusting it.
 		PermittedDNSDomainsCritical: true,
-		PermittedDNSDomains:         []string{"test"},
+		PermittedDNSDomains:         zones,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -54,7 +55,7 @@ func newCA(path string) (*ca, error) {
 	if err := os.WriteFile(path, out, 0o644); err != nil {
 		return nil, err
 	}
-	return &ca{cert: cert, key: key, leafs: map[string]*tls.Certificate{}}, nil
+	return &ca{cert: cert, key: key, zones: zones, leafs: map[string]*tls.Certificate{}}, nil
 }
 
 func (c *ca) get(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -63,8 +64,10 @@ func (c *ca) get(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		return nil, errors.New("no SNI")
 	}
 	// A host whose certificate nobody trusts, to exercise TLS failures.
-	if strings.HasSuffix("."+name, ".badtls.test") {
-		name = "wrong-name.test"
+	for _, z := range c.zones {
+		if strings.HasSuffix("."+name, badTLS+"."+z) {
+			name = "wrong-name." + z
+		}
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

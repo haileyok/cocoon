@@ -7,6 +7,7 @@
 #   pair.sh stop              stop it and keep its logs
 #   pair.sh restart           stop + start: fresh, empty state
 #   pair.sh restart-b         rebuild cocoon and restart only it, keeping its data
+#   pair.sh check             prove both servers can resolve DIDs and fetch URLs
 #   pair.sh status            ports and health
 #   pair.sh env               print the settings as shell variables
 #   pair.sh logs a|b|plc|net  follow a log
@@ -19,6 +20,8 @@
 #   COCOON_SRC  cocoon worktree to build (default: the one this script is in)
 #   A, B        what runs in each slot: ref or cocoon (default A=ref B=cocoon)
 #   COCOON_BIN  use this cocoon binary instead of building one
+#   CONF_ZONE   domain everything lives in (default zz). Not test: the reference
+#               refuses to fetch from .test names, and both refuse OAuth clients there
 #   REF_RATE_LIMITS=true turns the reference's rate limits on (default false)
 #   COCOON_ENV  extra NAME=value words for cocoon's environment
 #   REF_ENV     extra NAME=value words for the reference's environment
@@ -34,6 +37,7 @@ B=${B:-cocoon}
 REF_RATE_LIMITS=${REF_RATE_LIMITS:-false}
 C=cocoon-conf-$CONF_NAME
 STATE=$CONF_HOME/state/$CONF_NAME
+CONF_ZONE=${CONF_ZONE:-zz}
 REF=$CONF_HOME/atproto
 ADMIN_PASSWORD=conf-admin
 PA=$CONF_PORT PB=$((CONF_PORT + 1)) PPLC=$((CONF_PORT + 2)) PCTL=$((CONF_PORT + 3))
@@ -42,6 +46,9 @@ PA=$CONF_PORT PB=$((CONF_PORT + 1)) PPLC=$((CONF_PORT + 2)) PCTL=$((CONF_PORT + 
 IMAGE=${CONF_IMAGE:-$(. /etc/os-release && echo "$ID:$VERSION_ID")}
 
 die() { echo "pair.sh: $*" >&2; exit 1; }
+# The zone of the pair that is running, whatever the environment says now. Pairs
+# started before zones existed are on .test.
+running_zone() { cat "$STATE/zone" 2>/dev/null || echo test; }
 running() { [[ $(docker inspect -f '{{.State.Running}}' "$C" 2>/dev/null) == true ]]; }
 
 build_ref() { [[ -f $CONF_HOME/ref.built ]] || "$here/pair/build-ref.sh"; cp "$here/pair/plc.mjs" "$REF/packages/dev-env/conformance-plc.mjs"; }
@@ -84,10 +91,10 @@ start_ref() { # slot, hostname, port
 		PDS_JWT_SECRET=conformance-jwt-secret-0123456789abcdef PDS_DPOP_SECRET="$(printf '%064d' 7)" \
 		PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX="$(cat "$d/rotation.hex")" \
 		PDS_DATA_DIRECTORY="/state/$1/data" PDS_BLOBSTORE_DISK_LOCATION="/state/$1/blobs" PDS_BLOB_UPLOAD_LIMIT=5242880 \
-		PDS_DID_PLC_URL=https://plc.test PDS_CONTACT_EMAIL_ADDRESS=contact@conf.test PDS_INVITE_REQUIRED=false \
-		PDS_BSKY_APP_VIEW_URL=https://appview.test PDS_BSKY_APP_VIEW_DID=did:web:appview.test \
-		PDS_MOD_SERVICE_URL=https://mod.test PDS_MOD_SERVICE_DID=did:web:mod.test \
-		PDS_EMAIL_SMTP_URL=smtp://127.0.0.1:1025 PDS_EMAIL_FROM_ADDRESS=noreply@conf.test \
+		PDS_DID_PLC_URL=https://plc.$CONF_ZONE PDS_CONTACT_EMAIL_ADDRESS=contact@conf.$CONF_ZONE PDS_INVITE_REQUIRED=false \
+		PDS_BSKY_APP_VIEW_URL=https://appview.$CONF_ZONE PDS_BSKY_APP_VIEW_DID=did:web:appview.$CONF_ZONE \
+		PDS_MOD_SERVICE_URL=https://mod.$CONF_ZONE PDS_MOD_SERVICE_DID=did:web:mod.$CONF_ZONE \
+		PDS_EMAIL_SMTP_URL=smtp://127.0.0.1:1025 PDS_EMAIL_FROM_ADDRESS=noreply@conf.$CONF_ZONE \
 		PDS_RATE_LIMITS_ENABLED="$REF_RATE_LIMITS" ${REF_ENV:-} \
 		node --enable-source-maps index.ts
 }
@@ -103,16 +110,16 @@ start_cocoon() { # slot, hostname, port
 		COCOON_DB_TYPE=sqlite COCOON_DB_NAME="/state/$1/data/cocoon.db" \
 		COCOON_ROTATION_KEY_PATH="/state/$1/rotation.key" COCOON_JWK_PATH="/state/$1/jwk.key" \
 		COCOON_SESSION_SECRET=conformance-session-secret-0123456789 COCOON_BLOB_UPLOAD_LIMIT=5242880 \
-		COCOON_PLC_URL=https://plc.test COCOON_CONTACT_EMAIL=contact@conf.test COCOON_REQUIRE_INVITE=false \
-		COCOON_FALLBACK_PROXY=did:web:appview.test#bsky_appview \
+		COCOON_PLC_URL=https://plc.$CONF_ZONE COCOON_CONTACT_EMAIL=contact@conf.$CONF_ZONE COCOON_REQUIRE_INVITE=false \
+		COCOON_FALLBACK_PROXY=did:web:appview.$CONF_ZONE#bsky_appview \
 		COCOON_SMTP_HOST=127.0.0.1 COCOON_SMTP_PORT=1025 COCOON_SMTP_USER=conf COCOON_SMTP_PASS=conf \
-		COCOON_SMTP_EMAIL=noreply@conf.test COCOON_SMTP_NAME=conf \
+		COCOON_SMTP_EMAIL=noreply@conf.$CONF_ZONE COCOON_SMTP_NAME=conf \
 		COCOON_LOG_LEVEL=info ${COCOON_ENV:-} \
 		/state/bin/cocoon run
 }
 
 start_slot() { # slot, kind
-	local host=$1.test port=3000
+	local host=$1.$CONF_ZONE port=3000
 	[[ $1 == b ]] && port=3001
 	case $2 in
 	ref) start_ref "$1" "$host" "$port" ;;
@@ -126,6 +133,7 @@ start() {
 	build
 	rm -rf "${STATE:?}/a" "${STATE:?}/b" "${STATE:?}/logs" "${STATE:?}/run"
 	mkdir -p "$STATE"/{a,b,logs,run}
+	echo "$CONF_ZONE" >"$STATE/zone"
 	docker rm -f "$C" >/dev/null 2>&1 || true
 	# node comes from the nix store on this machine.
 	local opts=()
@@ -139,8 +147,8 @@ start() {
 	# Give confnet its public-looking address, and take away the way out.
 	docker run --rm --network "container:$C" --cap-add NET_ADMIN busybox:1.37 \
 		sh -c 'ip addr add 1.2.3.4/32 dev lo && ip addr add 1.2.3.5/32 dev lo && ip route del default'
-	spawn net /state /state/bin/confnet -ca /state/ca.pem \
-		-backends a.test=http://127.0.0.1:3000,b.test=http://127.0.0.1:3001,plc.test=http://127.0.0.1:2582
+	spawn net /state /state/bin/confnet -ca /state/ca.pem -zone "$CONF_ZONE" \
+		-backends "a.$CONF_ZONE=http://127.0.0.1:3000,b.$CONF_ZONE=http://127.0.0.1:3001,plc.$CONF_ZONE=http://127.0.0.1:2582"
 	wait_for "http://127.0.0.1:$PCTL/health"
 	spawn plc /ref/packages/dev-env env -i PATH="$NODE_DIR" NODE_ENV=production PLC_PORT=2582 node conformance-plc.mjs
 	wait_for "http://127.0.0.1:$PPLC/_health"
@@ -155,11 +163,18 @@ stop() { docker rm -f "$C" >/dev/null 2>&1 || true; }
 
 restart_b() {
 	running || die "$C is not running"
+	CONF_ZONE=$(running_zone)
 	[[ $B == cocoon ]] && build_cocoon
 	docker exec "$C" sh -c 'p=$(cat /state/run/b.pid); kill $p; while kill -0 $p 2>/dev/null; do sleep 0.1; done'
 	start_slot b "$B"
 	wait_for "http://127.0.0.1:$PB/xrpc/_health"
 	status
+}
+
+check() {
+	running || die "$C is not running"
+	# shellcheck disable=SC2046
+	(cd "$here" && env $(print_env) go run ./cmd/check)
 }
 
 print_env() {
@@ -168,6 +183,7 @@ print_env() {
 		CONF_B=http://127.0.0.1:$PB
 		CONF_A_KIND=$A
 		CONF_B_KIND=$B
+		CONF_ZONE=$(running_zone)
 		CONF_PLC=http://127.0.0.1:$PPLC
 		CONF_CONTROL=http://127.0.0.1:$PCTL
 		CONF_ADMIN_PASSWORD=$ADMIN_PASSWORD
@@ -178,8 +194,8 @@ print_env() {
 status() {
 	running || { echo "$C: stopped"; return 1; }
 	print_env
-	echo "A ($A, a.test): $(curl -s "http://127.0.0.1:$PA/xrpc/_health")"
-	echo "B ($B, b.test): $(curl -s "http://127.0.0.1:$PB/xrpc/_health")"
+	echo "A ($A, a.$(running_zone)): $(curl -s "http://127.0.0.1:$PA/xrpc/_health")"
+	echo "B ($B, b.$(running_zone)): $(curl -s "http://127.0.0.1:$PB/xrpc/_health")"
 }
 
 NODE_DIR=$(dirname "$(readlink -f "$(command -v node)")")
@@ -191,7 +207,8 @@ stop) stop ;;
 restart) stop; start ;;
 restart-b) restart_b ;;
 status) status ;;
+check) check ;;
 env) print_env ;;
 logs) tail -n 50 -f "$STATE/logs/${2:?a, b, plc or net}.log" ;;
-*) sed -n '2,28p' "$0"; exit 2 ;;
+*) sed -n '2,31p' "$0"; exit 2 ;;
 esac
