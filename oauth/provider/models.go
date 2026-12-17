@@ -108,9 +108,12 @@ type OauthAuthorizationRequest struct {
 	// primary key, so the key stays. Request ids are 16 bytes from
 	// crypto/rand, so the index can be unique.
 	//
-	// It is the last field because AutoMigrate creates indexes in field
-	// order and stops at the first that fails. A unique index fails on a
-	// table that already holds a duplicate, and declared last it can't keep
-	// the code or expires_at index from being created.
+	// It is the last field because, on an existing table, AutoMigrate adds
+	// missing indexes in field order and stops at the first that fails. A
+	// unique index fails on a table that already holds a duplicate, and
+	// declared last it can't keep the code or expires_at index from being
+	// created. On a new table, gorm's CreateTable defers each CREATE INDEX,
+	// so they run in reverse field order and this one comes first. That is
+	// harmless: a new table is empty and can't hold a duplicate.
 	RequestId string `gorm:"primaryKey;uniqueIndex:idx_oauth_authorization_requests_request_id"`
 }

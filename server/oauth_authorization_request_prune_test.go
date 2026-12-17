@@ -193,21 +193,24 @@ type offsetChangeRow struct {
 	delayedOnSQLite bool
 }
 
-// liveAndExpired is requests that have not expired at now, and requests that
-// expired longer ago than the delay.
+// liveAndExpired is requests that have not expired at now, requests that
+// expired within the delay, which are kept, and requests that expired longer
+// ago than the delay.
 func liveAndExpired(now time.Time) []offsetChangeRow {
 	return []offsetChangeRow{
 		{id: "live-last-moment", expiresAt: now.Add(time.Millisecond), keep: true},
 		{id: "live-code", expiresAt: now.Add(constants.AuthorizationInactivityTimeout - time.Minute), keep: true},
 		{id: "live-par", expiresAt: now.Add(constants.ParExpiresIn), keep: true},
+		{id: "grace-newest", expiresAt: now.Add(-time.Millisecond), keep: true},
+		{id: "grace-oldest", expiresAt: now.Add(-authorizationRequestPruneDelay + time.Millisecond), keep: true},
 		{id: "expired-recently", expiresAt: now.Add(-authorizationRequestPruneDelay - time.Minute)},
 		{id: "expired-days-ago", expiresAt: now.Add(-48 * time.Hour)},
 	}
 }
 
-// offsetChangeCases are prunes in the minutes after clocks go back, in a
-// zone that goes back an hour and in one that goes back two, and after a
-// restart in another zone.
+// offsetChangeCases are prunes in the minutes after clocks go back, in zones
+// that go back half an hour, an hour and two hours, and after a restart in
+// another zone.
 func offsetChangeCases(t *testing.T) []offsetChangeCase {
 	t.Helper()
 	load := func(name string) *time.Location {
@@ -227,6 +230,8 @@ func offsetChangeCases(t *testing.T) []offsetChangeCase {
 		{"America/New_York", time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC), time.Hour},
 		// 03:00 +02 becomes 01:00 +00.
 		{"Antarctica/Troll", time.Date(2026, 10, 25, 1, 0, 0, 0, time.UTC), 2 * time.Hour},
+		// 02:00 +11 becomes 01:30 +10:30.
+		{"Australia/Lord_Howe", time.Date(2026, 4, 4, 15, 0, 0, 0, time.UTC), 30 * time.Minute},
 	} {
 		loc := load(fallBack.zone)
 		_, before := fallBack.change.Add(-time.Second).In(loc).Zone()
@@ -539,8 +544,9 @@ func TestMigrateAddsAuthorizationRequestIndexes(t *testing.T) {
 	checkSqliteLookupPlans(t, s)
 }
 
-// authorizationRequestIndexes is every index on oauth_authorization_requests.
-// AutoMigrate creates them in this order, the order of the model's fields.
+// authorizationRequestIndexes is every index on oauth_authorization_requests,
+// in the order of the model's fields. AutoMigrate adds the ones an existing
+// table lacks in this order.
 var authorizationRequestIndexes = []string{
 	"idx_oauth_authorization_requests_deleted_at",
 	"idx_oauth_authorization_requests_client_id",

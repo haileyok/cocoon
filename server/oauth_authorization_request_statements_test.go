@@ -5,6 +5,8 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -17,12 +19,12 @@ import (
 )
 
 // authorizationRequestStatementsNotRun are the statements on
-// oauth_authorization_requests in the server's code that no flow in
+// oauth_authorization_requests in the module's code that no flow in
 // TestAuthorizationRequestStatementsChecked runs, and why each may go
 // unchecked there.
 var authorizationRequestStatementsNotRun = map[string]string{
 	pruneAuthorizationRequestsBatchSQL:                       "the prune on Postgres; TestAuthorizationRequestIndexesPostgres plans and runs it",
-	"DELETE FROM oauth_authorization_requests WHERE sub = ?": "account deletion and takedown, which find an account's requests by sub, not by code or request_id",
+	"DELETE FROM oauth_authorization_requests WHERE sub = ?": "account deletion, takedown and password reset, which find an account's requests by sub, not by code or request_id",
 }
 
 // capturedStatement is a statement on oauth_authorization_requests that
@@ -104,13 +106,14 @@ func statementCaller() (string, bool) {
 	}
 }
 
-// serverStatementStrings is every string constant in the package's non-test
-// files that names oauth_authorization_requests, and where it is. Literals
-// joined with + count as one string.
-func serverStatementStrings(t *testing.T) map[string]string {
+// moduleStatementStrings is every string constant in the module's non-test
+// Go files that names oauth_authorization_requests, and where each is.
+// Literals joined with + count as one string. Struct tags, such as the
+// model's index names, are not statements and are skipped.
+func moduleStatementStrings(t *testing.T) map[string][]string {
 	t.Helper()
-	files, err := filepath.Glob("*.go")
-	if err != nil {
+	const root = ".." // This test runs in server/, in the module's root.
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
 		t.Fatal(err)
 	}
 	var join func(ast.Expr) (string, bool)
@@ -132,32 +135,60 @@ func serverStatementStrings(t *testing.T) map[string]string {
 		return "", false
 	}
 	fset := token.NewFileSet()
-	found := map[string]string{}
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, name, nil, 0)
+	found := map[string][]string{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			t.Fatal(err)
+			return err
 		}
+		if d.IsDir() {
+			if path == root {
+				return nil
+			}
+			if name := d.Name(); strings.HasPrefix(name, ".") || name == "testdata" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			// Another module, such as compat.
+			if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			return err
+		}
+		tags := map[ast.Node]bool{}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if field, ok := n.(*ast.Field); ok && field.Tag != nil {
+				tags[field.Tag] = true
+			}
+			return true
+		})
 		ast.Inspect(f, func(n ast.Node) bool {
 			e, ok := n.(ast.Expr)
-			if !ok {
-				return true
+			if !ok || tags[n] {
+				return !tags[n]
 			}
 			s, ok := join(e)
 			if !ok {
 				return true
 			}
 			if strings.Contains(strings.ToLower(s), "oauth_authorization_requests") {
-				found[s] = fset.Position(e.Pos()).String()
+				pos := fset.Position(e.Pos())
+				found[s] = append(found[s], fmt.Sprintf("%s:%d", strings.TrimPrefix(filepath.ToSlash(pos.Filename), "../"), pos.Line))
 			}
 			return false
 		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	if len(found) == 0 {
-		t.Fatal("found no statements; is the scan reading the server package?")
+		t.Fatal("found no statements; is the scan reading the module?")
 	}
 	return found
 }
@@ -167,7 +198,7 @@ func serverStatementStrings(t *testing.T) map[string]string {
 // and checks each. It must be in authorizationRequestLookups, so the
 // Postgres plan test covers it, and SQLite must plan it on an index rather
 // than read every request. Every listed lookup must have run, and every
-// statement on the table in the server's code must have run or be in
+// statement on the table in the module's code must have run or be in
 // authorizationRequestStatementsNotRun.
 func TestAuthorizationRequestStatementsChecked(t *testing.T) {
 	rec := &statementRecorder{stmts: map[string]*capturedStatement{}}
@@ -216,15 +247,18 @@ func TestAuthorizationRequestStatementsChecked(t *testing.T) {
 		}
 	}
 
-	inCode := serverStatementStrings(t)
-	for sql, pos := range inCode {
+	inCode := moduleStatementStrings(t)
+	for sql, where := range inCode {
+		if why := authorizationRequestStatementsNotRun[sql]; why != "" {
+			t.Logf("not run, %s: %s (%s)", strings.Join(where, ", "), sql, why)
+		}
 		if rec.stmts[sql] == nil && authorizationRequestStatementsNotRun[sql] == "" {
-			t.Errorf("%s: %q names oauth_authorization_requests, but no flow ran it", pos, sql)
+			t.Errorf("%s: %q names oauth_authorization_requests, but no flow ran it", strings.Join(where, ", "), sql)
 		}
 	}
 	for sql := range authorizationRequestStatementsNotRun {
 		if _, ok := inCode[sql]; !ok {
-			t.Errorf("%q is in authorizationRequestStatementsNotRun, but the server's code no longer has it", sql)
+			t.Errorf("%q is in authorizationRequestStatementsNotRun, but the module's code no longer has it", sql)
 		}
 	}
 }
