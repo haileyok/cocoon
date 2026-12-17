@@ -48,7 +48,7 @@ func init() {
 	flag.IntVar(&pt.behind, "behind", 1, "pt:timeline.merge: posts of every account that the AppView hasn't seen yet")
 	flag.IntVar(&pt.blobBytes, "blob-bytes", 500_000, "pt:upload, pt:getblob: size of a blob")
 	flag.IntVar(&pt.blobs, "blobs", 64, "pt:getblob: how many different blobs")
-	flag.Float64Var(&pt.probeRate, "probe-rate", 0, "pt: also send this many getSession and, at a tenth of the rate, createRecord a second, to see what other clients notice")
+	flag.Float64Var(&pt.probeRate, "probe-rate", 0, "pt: also send this many getSession, listRecords and getTimeline a second each and, at a tenth of the rate, createRecord, to see what other clients notice")
 	flag.IntVar(&pt.sessions, "sessions", 64, "pt:oauth: OAuth sessions to open (at least -concurrency for pt:oauth.refresh)")
 	flag.IntVar(&pt.active, "active", 0, "pt: how many accounts, picked at random, the load comes from (0 = all normal ones)")
 	flag.IntVar(&pt.idleConns, "idle-conns", 0, "pt: client connections that stay open beside the load, each after one request")
@@ -130,6 +130,9 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 	case "pt:getblob":
 		return lg.storeBlobs(ctx)
 	}
+	if pt.probeRate > 0 { // its timelines
+		return lg.plainStub(ctx)
+	}
 	return nil
 }
 
@@ -167,6 +170,13 @@ func (lg *loadgen) withProbe(ctx context.Context, fn func()) {
 	}
 	every(pt.probeRate, func(r *rand.Rand) {
 		probe("getSession", pclient.Req{NSID: "com.atproto.server.getSession", Token: lg.anyone(r).Token})
+	})
+	every(pt.probeRate, func(r *rand.Rand) {
+		probe("listRecords", pclient.Req{NSID: "com.atproto.repo.listRecords",
+			Params: url.Values{"repo": {lg.anyone(r).DID}, "collection": {"app.bsky.feed.post"}, "limit": {"50"}}})
+	})
+	every(pt.probeRate, func(r *rand.Rand) {
+		probe("getTimeline", pclient.Req{NSID: "app.bsky.feed.getTimeline", Params: url.Values{"limit": {"50"}}, Token: lg.anyone(r).Token})
 	})
 	every(pt.probeRate/10, func(r *rand.Rand) {
 		a := lg.anyone(r)
