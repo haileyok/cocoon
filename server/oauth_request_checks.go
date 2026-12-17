@@ -32,8 +32,8 @@ func checkAtprotoAuthorizationRequest(req provider.ParRequest) (string, string) 
 }
 
 // replayCacheRetryAfter is the Retry-After given when a replay cache is full.
-// Entries live about four minutes (DpopReplayTTL), so room appears within
-// that; two minutes is a reasonable first retry.
+// Entries live a little over three minutes, or six for clients whose clock is
+// fast (DpopReplayTTL), so two minutes is a reasonable first retry.
 const replayCacheRetryAfter = "120"
 
 // replayCacheFull answers a request refused because a replay cache is full:

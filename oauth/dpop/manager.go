@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -130,7 +131,12 @@ func (dm *Manager) RecordedProofs() int {
 }
 
 func consumeProof(c *ReplayCache, pool int, namespace string, p *Proof) error {
-	unique, err := c.Unique(pool, namespace, p.JTI, constants.DpopReplayTTL)
+	ttl := constants.DpopReplayTTL
+	if !p.acceptedUntil.IsZero() {
+		// The extra second covers the boundary.
+		ttl = p.acceptedUntil.Sub(c.now()) + time.Second
+	}
+	unique, err := c.Unique(pool, namespace, p.JTI, ttl)
 	if err != nil {
 		return err
 	}
@@ -192,7 +198,7 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 	}
 
 	// Skip MapClaims.Valid's zero-leeway time checks and enforce iat/exp/nbf
-	// below with DpopCheckTolerance, as client_auth.go does for client assertions.
+	// below with DpopClockTolerance, as client_auth.go does for client assertions.
 	// Signature and algorithm verification still happen here.
 	verifier := jwt.NewParser(
 		jwt.WithValidMethods([]string{"ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"}),
@@ -236,25 +242,27 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 		return nil, errors.New(`invalid dpop proof jwt: "iat" is missing`)
 	}
 
-	iatTime := time.Unix(int64(iat), 0)
-	now := dm.now()
+	// Whole seconds throughout, as the reference compares them.
+	now := float64(dm.now().Unix())
+	tolerance := constants.DpopClockTolerance.Seconds()
+	maxAge := constants.DpopProofMaxAge.Seconds() + tolerance
 
-	if now.Sub(iatTime) > constants.DpopNonceMaxAge+constants.DpopCheckTolerance {
-		return nil, errors.New("dpop proof too old")
+	if now-iat > maxAge {
+		return nil, errors.New(`"iat" claim timestamp check failed (too far in the past)`)
 	}
 
-	if iatTime.Sub(now) > constants.DpopCheckTolerance {
-		return nil, errors.New("dpop proof iat is in the future")
+	if iat > now+tolerance {
+		return nil, errors.New(`"iat" claim timestamp check failed (it should be in the past)`)
 	}
 
 	// DPoP proofs normally carry no exp/nbf, but honour them if present now that
 	// the parser no longer checks them.
-	if exp, ok := claims["exp"].(float64); ok && now.Sub(time.Unix(int64(exp), 0)) > constants.DpopCheckTolerance {
-		return nil, errors.New("dpop proof expired")
+	if exp, ok := claims["exp"].(float64); ok && exp <= now-tolerance {
+		return nil, errors.New(`"exp" claim timestamp check failed`)
 	}
 
-	if nbf, ok := claims["nbf"].(float64); ok && time.Unix(int64(nbf), 0).Sub(now) > constants.DpopCheckTolerance {
-		return nil, errors.New("dpop proof is not valid yet")
+	if nbf, ok := claims["nbf"].(float64); ok && nbf > now+tolerance {
+		return nil, errors.New(`"nbf" claim timestamp check failed`)
 	}
 
 	jti, _ := claims["jti"].(string)
@@ -325,6 +333,8 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 		JKT: thumb,
 		HTM: htm,
 		HTU: htu,
+		// The second after the last whole one in which it passes.
+		acceptedUntil: time.Unix(int64(math.Floor(iat+maxAge))+1, 0),
 	}, nil
 }
 

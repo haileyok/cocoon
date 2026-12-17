@@ -3,11 +3,17 @@ package constants
 import "time"
 
 const (
-	MaxDpopAge         = 10 * time.Second
-	DpopCheckTolerance = 30 * time.Second
+	// A DPoP proof is accepted while its iat is at most
+	// DpopProofMaxAge+DpopClockTolerance in the past and DpopClockTolerance in
+	// the future: the reference's maxTokenAge and clockTolerance. Devices whose
+	// clock is off by minutes are common, and the server's nonce, not iat, is
+	// what shows that a proof is fresh.
+	DpopProofMaxAge    = 10 * time.Second
+	DpopClockTolerance = DpopNonceMaxAge
 
 	NonceSecretByteLength = 32
 
+	// A nonce is accepted for three rotation intervals.
 	NonceMaxRotationInterval = DpopNonceMaxAge / 3
 	NonceMinRotationInterval = 1 * time.Second
 
@@ -32,11 +38,12 @@ const (
 	ClientAssertionReplayMax       = 100_000
 	ClientAssertionReplayPerClient = 10_000
 
-	// DpopReplayTTL is how long a DPoP proof's jti is remembered: a proof is
-	// accepted while its iat is at most DpopNonceMaxAge+DpopCheckTolerance
-	// old, and iat may be up to DpopCheckTolerance in the future. The extra
-	// second covers the boundary, as for client assertions.
-	DpopReplayTTL = DpopNonceMaxAge + 2*DpopCheckTolerance + time.Second
+	// DpopReplayTTL is the longest a DPoP proof's jti is remembered. Each is
+	// kept until its own proof's iat is too old, so a proof from a correct
+	// clock takes a little over half of this; only one from a clock that is
+	// DpopClockTolerance fast takes all of it. The extra second covers the
+	// boundary, as for client assertions.
+	DpopReplayTTL = DpopProofMaxAge + 2*DpopClockTolerance + time.Second
 
 	ClientAssertionTypeJwtBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 	ParExpiresIn                 = 5 * time.Minute

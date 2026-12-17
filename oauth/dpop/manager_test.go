@@ -17,9 +17,10 @@ import (
 	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
-// TestCheckProofClockSkew verifies DPoP proofs tolerate small clock skew
-// between client and server instead of failing golang-jwt's zero-leeway
-// "Token used before issued" check.
+// TestCheckProofClockSkew checks how far a client's clock may be off: the
+// reference accepts a proof whose iat is up to 190 seconds old or 180 seconds
+// ahead (maxTokenAge 10, clockTolerance 180), and gives exp and nbf the same
+// 180 seconds.
 func TestCheckProofClockSkew(t *testing.T) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -66,18 +67,25 @@ func TestCheckProofClockSkew(t *testing.T) {
 		return s
 	}
 
-	now := time.Now()
+	now := time.Unix(time.Now().Unix(), 0)
+	dm.now = func() time.Time { return now }
+	at := func(seconds int) time.Time { return now.Add(time.Duration(seconds) * time.Second) }
 	tests := []struct {
 		name      string
 		iat       time.Time
 		extra     jwt.MapClaims
 		wantError bool
 	}{
-		{name: "client clock 4s ahead", iat: now.Add(4 * time.Second)},
-		{name: "client clock 45s ahead", iat: now.Add(45 * time.Second), wantError: true},
-		{name: "too old", iat: now.Add(-10 * time.Minute), wantError: true},
-		{name: "expired exp", iat: now, extra: jwt.MapClaims{"exp": now.Add(-time.Minute).Unix()}, wantError: true},
-		{name: "future nbf within tolerance", iat: now, extra: jwt.MapClaims{"nbf": now.Add(3 * time.Second).Unix()}},
+		{name: "client clock 4s ahead", iat: at(4)},
+		{name: "client clock 150s ahead", iat: at(150)},
+		{name: "client clock 180s ahead", iat: at(180)},
+		{name: "client clock 181s ahead", iat: at(181), wantError: true},
+		{name: "190s old", iat: at(-190)},
+		{name: "191s old", iat: at(-191), wantError: true},
+		{name: "exp 179s ago", iat: now, extra: jwt.MapClaims{"exp": at(-179).Unix()}},
+		{name: "exp 180s ago", iat: now, extra: jwt.MapClaims{"exp": at(-180).Unix()}, wantError: true},
+		{name: "nbf in 180s", iat: now, extra: jwt.MapClaims{"nbf": at(180).Unix()}},
+		{name: "nbf in 181s", iat: now, extra: jwt.MapClaims{"nbf": at(181).Unix()}, wantError: true},
 	}
 
 	for _, tt := range tests {
@@ -145,46 +153,50 @@ func (s *testProofSigner) headerFor(t *testing.T, dm *Manager, iat time.Time, ht
 }
 
 // A DPoP proof's jti must be remembered for as long as CheckProof would accept
-// the proof: until its iat is DpopNonceMaxAge+DpopCheckTolerance old, where
-// iat may be DpopCheckTolerance in the future. Checked at the exact boundary.
+// the proof, which depends on its iat. Checked at the exact boundary, for a
+// client whose clock is right and for the latest iat CheckProof tolerates,
+// which stays acceptable the longest.
 func TestCheckProofReplayWindow(t *testing.T) {
-	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
-	t0 := time.Unix(time.Now().Unix(), 0)
-	clock := &fakeClock{t: t0}
-	dm.now = clock.now
+	for _, ahead := range []time.Duration{-time.Minute, 0, constants.DpopClockTolerance} {
+		t.Run(ahead.String(), func(t *testing.T) {
+			dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+			t0 := time.Unix(time.Now().Unix(), 0)
+			clock := &fakeClock{t: t0}
+			dm.now = clock.now
 
-	// Issued at the latest iat CheckProof tolerates, so it stays acceptable
-	// for the longest possible time.
-	h := newTestProofSigner(t).header(t, dm, t0.Add(constants.DpopCheckTolerance))
-	proof, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil)
-	if err != nil {
-		t.Fatalf("first use: %v", err)
-	}
-	if err := dm.ConsumeParProof(proof, "client"); err != nil {
-		t.Fatalf("first use: %v", err)
-	}
+			h := newTestProofSigner(t).header(t, dm, t0.Add(ahead))
+			proof, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil)
+			if err != nil {
+				t.Fatalf("first use: %v", err)
+			}
+			if err := dm.ConsumeParProof(proof, "client"); err != nil {
+				t.Fatalf("first use: %v", err)
+			}
 
-	// The last instant the proof is acceptable on iat grounds.
-	clock.advance(constants.DpopNonceMaxAge + 2*constants.DpopCheckTolerance)
-	proof, err = dm.CheckProof(http.MethodPost, "/oauth/par", h, nil)
-	if err != nil {
-		t.Fatalf("proof should still pass its iat check at the boundary: %v", err)
-	}
-	if err := dm.ConsumeParProof(proof, "client"); !errors.Is(err, ErrProofReplayed) {
-		t.Fatalf("replay at the boundary: err = %v, want ErrProofReplayed", err)
-	}
+			// The last instant the proof is acceptable on iat grounds: ages
+			// are whole seconds, so it lasts until just before the next one.
+			clock.advance(ahead + constants.DpopProofMaxAge + constants.DpopClockTolerance + time.Second - time.Nanosecond)
+			proof, err = dm.CheckProof(http.MethodPost, "/oauth/par", h, nil)
+			if err != nil {
+				t.Fatalf("proof should still pass its iat check at the boundary: %v", err)
+			}
+			if err := dm.ConsumeParProof(proof, "client"); !errors.Is(err, ErrProofReplayed) {
+				t.Fatalf("replay at the boundary: err = %v, want ErrProofReplayed", err)
+			}
 
-	// One second later CheckProof itself refuses it.
-	clock.advance(time.Second)
-	if _, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil); err == nil || !strings.Contains(err.Error(), "too old") {
-		t.Fatalf("after the window: err = %v, want too old", err)
-	}
+			// From then on CheckProof itself refuses it.
+			clock.advance(time.Nanosecond)
+			if _, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil); err == nil || !strings.Contains(err.Error(), "too far in the past") {
+				t.Fatalf("after the window: err = %v, want too far in the past", err)
+			}
 
-	// And the caches follow the manager's clock: once the entry's TTL has
-	// passed, the jti is forgotten.
-	clock.advance(time.Second)
-	if err := dm.ConsumeParProof(proof, "client"); err != nil {
-		t.Fatalf("jti still held after its TTL on the manager's clock: %v", err)
+			// And the caches follow the manager's clock: once the proof can no
+			// longer be accepted, the jti is soon forgotten.
+			clock.advance(time.Second)
+			if err := dm.ConsumeParProof(proof, "client"); err != nil {
+				t.Fatalf("jti still held after its TTL on the manager's clock: %v", err)
+			}
+		})
 	}
 }
 
