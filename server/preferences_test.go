@@ -3,16 +3,20 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/models"
 )
 
 const testPreferencesAudience = "did:web:appview.test%23view"
@@ -264,5 +268,44 @@ func TestGetPreferencesFromAnotherAppView(t *testing.T) {
 	s.echo.ServeHTTP(w, r)
 	if w.Code != 403 || len(seen) != 0 {
 		t.Fatalf("grant for our AppView only: %d %s", w.Code, w.Body)
+	}
+}
+
+// A client that may not see the birth date keeps the stored one when it writes
+// the rest. If the owner changes it at that moment, the client must not put the
+// old one back.
+func TestReplacePreferencesConcurrently(t *testing.T) {
+	for _, backend := range []string{"sqlite", "postgres"} {
+		t.Run(backend, func(t *testing.T) {
+			s := newTestServer(t)
+			if backend == "postgres" {
+				pg := postgresTestDB(t)
+				if err := pg.AutoMigrate(&models.Actor{}, &models.Repo{}); err != nil {
+					t.Fatal(err)
+				}
+				s.db = db.NewDB(pg)
+			}
+			did := s.createTestAccount(t, "race.pds.test").Did
+			for i := range 100 {
+				birthDate := fmt.Sprintf(`"birthDate":"2000-01-01T00:00:00.%03dZ"`, i)
+				owner := parsePreferences([]byte(`{"preferences":[{"$type":"` + personalDetailsPref + `",` + birthDate + `}]}`))
+				client := parsePreferences([]byte(`{"preferences":[{"$type":"app.bsky.actor.defs#adultContentPref","enabled":true}]}`))
+				var wg sync.WaitGroup
+				for _, put := range []struct {
+					prefs []preference
+					full  bool
+				}{{owner, true}, {client, false}} {
+					wg.Go(func() {
+						if err := s.replacePreferences(t.Context(), did, put.prefs, put.full); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+				wg.Wait()
+				if stored := string(mustRepoActor(t, s, did).Preferences); !strings.Contains(stored, birthDate) {
+					t.Fatalf("round %d: %s lost: %s", i, birthDate, stored)
+				}
+			}
+		})
 	}
 }
