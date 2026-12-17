@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -60,9 +61,9 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 		}
 	}
 
-	car := s.readRepoCAR(ctx, repo.Did, since)
+	car := newSpool(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, repo.Did, since) })
 	defer car.stop()
-	chunk, err := car.next()
+	err = car.wait()
 	if errors.Is(err, errNoRepoBlocks) {
 		// Either the account was deleted just now, or its blocks are missing.
 		if _, gone := s.repoForRead(e, did); gone != nil {
@@ -72,23 +73,5 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
-	res := e.Response()
-	res.Header().Set(echo.HeaderContentType, carType)
-	res.WriteHeader(http.StatusOK)
-	for err == nil {
-		if _, err := res.Write(chunk); err != nil {
-			return nil // the client went away
-		}
-		car.free(chunk)
-		chunk, err = car.next()
-	}
-	if err != io.EOF {
-		// A CAR doesn't say how long it is, so one that just ended here would
-		// look whole. Break the connection instead.
-		if ctx.Err() == nil {
-			s.logger.Error("reading a repo failed after part of it was sent", "did", repo.Did, "error", err)
-		}
-		panic(http.ErrAbortHandler)
-	}
-	return nil
+	return s.sendSpool(e, carType, car)
 }

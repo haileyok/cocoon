@@ -1,28 +1,32 @@
 package server
 
 import (
-	"bytes"
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
-	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/xrpc"
-	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
+// errBlobNotFound is the answer for a blob that no public record refers to, or
+// whose bytes aren't here.
+var errBlobNotFound = xrpc.NewError(http.StatusBadRequest, "BlobNotFound", "Blob not found")
+
 func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleSyncGetBlob")
 
 	params, err := xrpc.GetParams(e, "com.atproto.sync.getBlob")
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
 	// A key, so a well-formed CID cocoon can't store (a CIDv0, say) is looked
-	// up and not found, as before.
+	// up and not found.
 	c, err := cidutil.ParseKey(params.String("cid"))
 	if err != nil {
 		return xrpc.InvalidRequest(e, "Invalid CID")
@@ -31,73 +35,130 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
-	did := repo.Did
-
-	// Use the same public references as listBlobs. An upload alone isn't public.
-	var blob models.Blob
-	if err := s.db.Raw(ctx, `SELECT id, storage FROM blobs
-		WHERE did = ? AND cid = ? AND EXISTS (
-			SELECT 1 FROM public_blob_refs WHERE did = blobs.did AND blob_cid = ?
-		)`, nil, did, c.Bytes(), c.String()).Scan(&blob).Error; err != nil {
-		logger.Error("error looking up blob", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	if blob.ID == 0 {
-		return e.JSON(400, map[string]string{"error": "BlobNotFound", "message": "Blob not found"})
+	blob, err := s.getPublicBlob(ctx, repo.Did, c)
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
 
-	buf := new(bytes.Buffer)
-
-	if blob.Storage == "sqlite" {
-		var parts []models.BlobPart
-		if err := s.db.Raw(ctx, "SELECT * FROM blob_parts WHERE blob_id = ? ORDER BY idx", nil, blob.ID).Scan(&parts).Error; err != nil {
-			logger.Error("error getting blob parts", "error", err)
-			return helpers.ServerError(e, nil)
+	h := e.Response().Header()
+	head := e.Request().Method == http.MethodHead
+	if blob.Storage == "s3" && !head {
+		if s.s3Config == nil || !s.s3Config.BlobstoreEnabled {
+			return xrpc.InternalError(e, errors.New("the blob is on S3, which is not configured"))
 		}
-
-		// TODO: we can just stream this, don't need to make a buffer
-		for _, p := range parts {
-			buf.Write(p.Data)
-		}
-	} else if blob.Storage == "s3" {
-		if !(s.s3Config != nil && s.s3Config.BlobstoreEnabled) {
-			logger.Error("s3 storage disabled")
-			return helpers.ServerError(e, nil)
-		}
-
-		blobKey := fmt.Sprintf("blobs/%s/%s", did, c.String())
-
 		if s.s3Config.CDNUrl != "" {
-			redirectUrl := fmt.Sprintf("%s/%s", s.s3Config.CDNUrl, blobKey)
-			return e.Redirect(302, redirectUrl)
+			h.Set(echo.HeaderCacheControl, "no-store")
+			return e.Redirect(http.StatusTemporaryRedirect, s.s3Config.CDNUrl+"/"+s3BlobKey(repo.Did, c))
 		}
+	}
 
-		body, err := s.getS3Blob(ctx, did, c)
+	var send func() error
+	switch {
+	case head:
+		// The answer is in the metadata; the bytes are not read.
+		send = func() error { return e.NoContent(http.StatusOK) }
+	case blob.Storage == "sqlite":
+		body := newSpool(ctx, func(ctx context.Context, w io.Writer) error { return s.writeStoredBlob(ctx, w, blob.ID) })
+		defer body.stop()
+		if err := body.wait(); err != nil {
+			return xrpc.Write(e, err)
+		}
+		send = func() error { return s.sendSpool(e, blob.contentType(), body) }
+	case blob.Storage == "s3":
+		body, err := s.getS3Blob(ctx, repo.Did, c)
+		if isS3NoSuchKey(err) {
+			return xrpc.Write(e, errBlobNotFound)
+		}
 		if err != nil {
-			logger.Error("error getting blob from s3", "error", err)
-			return helpers.ServerError(e, nil)
+			return xrpc.InternalError(e, fmt.Errorf("reading blob from S3: %w", err))
 		}
 		defer body.Close()
-
-		if _, err := io.Copy(buf, body); err != nil {
-			logger.Error("error reading blob", "error", err)
-			return helpers.ServerError(e, nil)
+		send = func() error {
+			e.Response().WriteHeader(http.StatusOK)
+			if _, err := io.Copy(e.Response(), body); err != nil {
+				s.abortResponse(e, err)
+			}
+			return nil
 		}
-	} else {
-		logger.Error("unknown storage", "storage", blob.Storage)
-		return helpers.ServerError(e, nil)
+	default:
+		return xrpc.InternalError(e, fmt.Errorf("blob has unknown storage %q", blob.Storage))
 	}
 
-	// The reference's getBlob security headers: no content sniffing, a
-	// download rather than a rendered page, and a sandbox with nothing
-	// allowed in case a browser renders it anyway, so an uploaded HTML or SVG
-	// file can't run script on this origin. Cocoon keeps no trustworthy
-	// mime type per blob, so the type stays application/octet-stream.
-	h := e.Response().Header()
-	h.Set("X-Content-Type-Options", "nosniff")
+	// An uploaded file can claim to be HTML, SVG or anything else. These
+	// headers, the reference's, keep it from running as a page of this
+	// origin: the browser must not guess another type, it downloads the file
+	// instead of showing it, and if it did show it, it would be in a sandbox
+	// that allows nothing.
+	h.Set(echo.HeaderXContentTypeOptions, "nosniff")
 	h.Set(echo.HeaderContentDisposition, fmt.Sprintf("attachment; filename=%q", c.String()))
-	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	h.Set(echo.HeaderContentLength, strconv.Itoa(buf.Len())) // HEAD asks for this
+	h.Set(echo.HeaderContentSecurityPolicy, "default-src 'none'; sandbox")
+	h.Set(echo.HeaderContentType, blob.contentType())
+	if blob.Size != nil {
+		h.Set(echo.HeaderContentLength, strconv.FormatInt(*blob.Size, 10))
+	}
+	return send()
+}
 
-	return e.Stream(200, "application/octet-stream", buf)
+// publicBlob is an uploaded blob that a public record refers to.
+type publicBlob struct {
+	ID       uint
+	Storage  string
+	MimeType *string // nil if it was uploaded before types were kept
+	Size     *int64  // nil if it isn't known without reading it
+}
+
+func (b *publicBlob) contentType() string {
+	if b.MimeType == nil || *b.MimeType == "" {
+		return genericBlobMime
+	}
+	return *b.MimeType
+}
+
+// getPublicBlob returns the account's blob, or errBlobNotFound if there is none
+// that anyone may read. It goes by the same references as listBlobs: an upload
+// alone isn't public.
+func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key) (*publicBlob, error) {
+	var blob publicBlob
+	if err := s.db.Raw(ctx, `SELECT id, storage, mime_type,
+			COALESCE(size, (SELECT SUM(LENGTH(data)) FROM blob_parts WHERE blob_id = blobs.id)) AS size
+		FROM blobs
+		WHERE did = ? AND cid = ? AND EXISTS (
+			SELECT 1 FROM public_blob_refs WHERE did = blobs.did AND blob_cid = ?
+		) ORDER BY id LIMIT 1`, nil, did, c.Bytes(), c.String()).Scan(&blob).Error; err != nil {
+		return nil, fmt.Errorf("looking up blob: %w", err)
+	}
+	if blob.ID == 0 {
+		return nil, errBlobNotFound
+	}
+	return &blob, nil
+}
+
+// writeStoredBlob writes a database-backed blob to w. The parts are read in the
+// statement that finds the blob, so one that was freed since it was looked up
+// is errBlobNotFound and not an empty file.
+func (s *Server) writeStoredBlob(ctx context.Context, w io.Writer, id uint) error {
+	rows, err := s.db.Raw(ctx, `SELECT p.data FROM blobs b LEFT JOIN blob_parts p ON p.blob_id = b.id
+		WHERE b.id = ? ORDER BY p.idx`, nil, id).Rows()
+	if err != nil {
+		return fmt.Errorf("reading blob: %w", err)
+	}
+	defer rows.Close()
+	found := false
+	for rows.Next() {
+		found = true
+		var data sql.RawBytes
+		if err := rows.Scan(&data); err != nil {
+			return fmt.Errorf("reading blob: %w", err)
+		}
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading blob: %w", err)
+	}
+	if !found {
+		return errBlobNotFound
+	}
+	return nil
 }

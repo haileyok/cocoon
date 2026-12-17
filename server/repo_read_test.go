@@ -83,7 +83,7 @@ func TestGetBlobRequiresPublicReferenceAndMetadata(t *testing.T) {
 			mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("public"), Record: &record})
 			w := get(account.Did)
 			if storage == "cdn" {
-				if w.Code != 302 || w.Header().Get("Location") != s.s3Config.CDNUrl+"/"+key {
+				if w.Code != 307 || w.Header().Get("Location") != s.s3Config.CDNUrl+"/"+key || w.Header().Get("Cache-Control") != "no-store" {
 					t.Fatalf("CDN redirect: %d %q", w.Code, w.Header().Get("Location"))
 				}
 			} else if w.Code != 200 || w.Body.String() != payload {

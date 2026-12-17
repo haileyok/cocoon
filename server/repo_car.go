@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync"
 
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/repocore"
@@ -121,108 +120,4 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 		return errors.New("the repo's head is not among its blocks")
 	}
 	return nil
-}
-
-const carChunkSize = 256 << 10
-
-type carChunk = [carChunkSize]byte
-
-var carChunks = sync.Pool{New: func() any { return new(carChunk) }}
-
-// carReader reads a repo's CAR from the database in a goroutine of its own and
-// keeps what the client hasn't taken yet, however much that is. The read has
-// to end as soon as it can, not when a slow client is done: an open read keeps
-// SQLite from reusing its WAL, which grows with every write until then.
-type carReader struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-
-	mu     sync.Mutex
-	more   *sync.Cond // chunks or err changed
-	chunks [][]byte   // oldest first
-	err    error      // io.EOF once all of it was read
-
-	filling []byte // the chunk being written, used only by the goroutine
-}
-
-func (s *Server) readRepoCAR(ctx context.Context, did, since string) *carReader {
-	ctx, cancel := context.WithCancel(ctx)
-	r := &carReader{cancel: cancel, done: make(chan struct{})}
-	r.more = sync.NewCond(&r.mu)
-	go func() {
-		defer close(r.done)
-		// Outside the handler's goroutine a panic would end the process.
-		defer func() {
-			if p := recover(); p != nil {
-				r.finish(fmt.Errorf("reading a repo panicked: %v", p))
-			}
-		}()
-		r.finish(s.writeRepoCAR(ctx, r, did, since))
-	}()
-	return r
-}
-
-// Write adds to the CAR. It never waits for the client.
-func (r *carReader) Write(p []byte) (int, error) {
-	n := len(p)
-	for len(p) > 0 {
-		if len(r.filling) == cap(r.filling) {
-			r.push()
-			r.filling = carChunks.Get().(*carChunk)[:0]
-		}
-		k := copy(r.filling[len(r.filling):cap(r.filling)], p)
-		r.filling = r.filling[:len(r.filling)+k]
-		p = p[k:]
-	}
-	return n, nil
-}
-
-func (r *carReader) push() {
-	if len(r.filling) == 0 {
-		return
-	}
-	r.mu.Lock()
-	r.chunks = append(r.chunks, r.filling)
-	r.mu.Unlock()
-	r.more.Signal()
-	r.filling = nil
-}
-
-func (r *carReader) finish(err error) {
-	if err == nil {
-		r.push()
-		err = io.EOF
-	}
-	r.mu.Lock()
-	r.err = err
-	r.mu.Unlock()
-	r.more.Signal()
-}
-
-// next waits for the next piece of the CAR. After the last it returns io.EOF.
-// A failed read is reported at once, even if some pieces are left.
-func (r *carReader) next() ([]byte, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for len(r.chunks) == 0 && r.err == nil {
-		r.more.Wait()
-	}
-	if len(r.chunks) == 0 || (r.err != nil && r.err != io.EOF) {
-		return nil, r.err
-	}
-	chunk := r.chunks[0]
-	r.chunks[0] = nil
-	r.chunks = r.chunks[1:]
-	return chunk, nil
-}
-
-// free lets a piece's memory be used again.
-func (r *carReader) free(chunk []byte) {
-	carChunks.Put((*carChunk)(chunk[:carChunkSize]))
-}
-
-// stop ends the read and waits until the database is done with it.
-func (r *carReader) stop() {
-	r.cancel()
-	<-r.done
 }
