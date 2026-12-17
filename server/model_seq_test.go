@@ -440,7 +440,12 @@ func (w *world) upload(a *mAccount, op mOp) {
 			b.untethered = false
 		}
 	}
-	want := map[string]any{"$type": "blob", "ref": map[string]any{"$link": c.String()}, "mimeType": b.mime, "size": json.Number(fmt.Sprint(len(data)))}
+	// Until a record names the blob, the answer is the type that the first one
+	// has to declare. After that it is this upload's, as in the reference.
+	if b.untethered {
+		mime = b.mime
+	}
+	want := map[string]any{"$type": "blob", "ref": map[string]any{"$link": c.String()}, "mimeType": mime, "size": json.Number(fmt.Sprint(len(data)))}
 	if !reflect.DeepEqual(got.json["blob"], want) {
 		w.failf("upload answered %v, want %v", got.json["blob"], want)
 	}
@@ -763,6 +768,14 @@ func (w *world) read(a *mAccount, op mOp) {
 		got = w.do(context.Background(), request{method: "GET", nsid: "com.atproto.sync.getBlocks", query: q})
 	case 8:
 		w.accountStatus(a)
+		return
+	}
+	if kind <= 1 && !a.active() {
+		// As in the reference, the repo methods don't tell an inactive
+		// account from an unknown one.
+		if got.code != 400 || got.error() != "InvalidRequest" {
+			w.failf("read %d of an inactive account: %s, want InvalidRequest", kind, got)
+		}
 		return
 	}
 	if !a.active() {

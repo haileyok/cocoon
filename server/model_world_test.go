@@ -271,6 +271,10 @@ func (w *world) send(ctx context.Context, r request) *reply {
 		mime = "application/json"
 	}
 	req := httptest.NewRequest(r.method, target, bytes.NewReader(body)).WithContext(ctx)
+	if r.body != nil {
+		// As over HTTP, also for an empty body.
+		req.Header.Set("Content-Length", fmt.Sprint(len(body)))
+	}
 	if mime != "" {
 		req.Header.Set("Content-Type", mime)
 	}
