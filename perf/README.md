@@ -13,6 +13,7 @@ cocoon binary.
   `state/plc-ops.jsonl` so snapshots keep DIDs resolvable.
 - `seed/`: creates accounts, records, blobs and spaces, and writes `state/seed.json`.
 - `loadgen/`: the workloads.
+- `appviewstub/`, `s3stub/`, `pt.sh`: an AppView and an S3 that answer at once, or as late as told, and `ab.sh` with both.
 - `baseline.sh`: runs each workload once from a fresh snapshot restore.
 - `ab.sh`: compares builds or settings with alternating runs; `abstat/`
   summarises what it wrote.
@@ -59,6 +60,7 @@ All of them use `-duration` (default 90s, so a 45s recording fits) and
 | `creates` | `createRecord` only, spread evenly over the normal repos. |
 | `prod` | Production's shape: 80% spaces, 17% sync reads, 3% creates, with 20 live firehose consumers. Use it with a low `-rate`. |
 | `op:NAME` | One operation only, such as `op:createRecord` or `op:getRepo.big` (the names are in `loadgen/ops.go`). With `-concurrency 1` it gives a request's own latency. |
+| `pt:NAME` | What clients ask for besides records; see "AppView, sessions, blobs and many consumers". |
 
 Each run prints per-operation count, rate, p50/p90/p99/max latency, MB/s and
 errors, plus any firehose stats. `-warmup` leaves the start of a run out of
@@ -98,6 +100,37 @@ perf/net.sh perf/ab.sh ratio 3 "creates sync-reads" ref=ref@ref new=$PERF_DIR/bi
 `REF_ENV` adds to its environment as `COCOON_ENV` does. Its answers to
 `-metrics` questions (allocations, GC) are missing; CPU, disk and memory come
 from /proc for both.
+
+## AppView, sessions, blobs and many consumers
+
+The `pt:` workloads need an AppView, and an S3 if blobs are to go there.
+`pt.sh` takes `ab.sh`'s arguments and starts both (`appviewstub`, `s3stub`):
+
+```bash
+perf/net.sh perf/pt.sh mytag 3 "pt:timeline pt:app" ref=ref@ref new=$PERF_DIR/bin/cocoon@base ref2=ref@ref
+S3=1 LOADGEN_FLAGS="-blob-bytes 50000000" perf/net.sh perf/pt.sh video 3 pt:post-image ref=ref@ref new=...
+```
+
+| workload | what it does |
+|---|---|
+| `pt:timeline` | getTimeline, passed on. `-limit` sets the size, `-gzip` asks for it compressed, `-stub-delay` makes the AppView slow. With `-concurrency 10000 -stub-delay 2s` there are 10,000 requests waiting. |
+| `pt:timeline.merge` | The same with `-behind` new posts in each account that the AppView hasn't seen, so the server puts them in. |
+| `pt:app` | A guess at an open app's requests: notification counts, chat log, timelines, feeds, profiles. No measurement of a real app is behind the shares. |
+| `pt:unread` | getUnreadCount: the smallest answer, so the cost of passing on itself. |
+| `pt:login`, `pt:refresh` | createSession with a password, refreshSession. |
+| `pt:oauth.par`, `.refresh`, `.getSession`, `.timeline` | OAuth with DPoP proofs, on `-sessions` sessions opened through the sign-in page. |
+| `pt:comeback` | All clients reconnect, refresh and load an app's first screen `-within` a minute, as after a restart. A client that waits longer than a minute for an answer gives up. |
+| `pt:upload`, `pt:post-image`, `pt:getblob` | Blobs of `-blob-bytes`; `post-image` also makes the post. More than 900 KB is a video. |
+| `pt:fanout` | `-consumers` firehose consumers that only count, while `-writers` write (at `-write-rate`, or as fast as they can). `-stalled` more never read. |
+| `pt:probe` | Only the probe below. |
+
+Each can also take `-active N` (that many accounts send the load),
+`-idle-conns N` (that many more connections stay open) and `-probe-rate N`
+(other clients, on connections of their own, send N getSession and N/10
+createRecord a second; `probe.*` is what they notice).
+
+cocoon connects only to public addresses. Inside `net.sh` the stubs have such
+addresses on the loopback interface, so the server needs no switch for it.
 
 ## Settings that matter
 
