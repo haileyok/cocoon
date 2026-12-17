@@ -62,6 +62,7 @@ func TestCompress(t *testing.T) {
 		{"no-transform", "GET", "/", "gzip", 200, headers{"Content-Type": "application/json", "Cache-Control": "private, no-transform"}, large, true, false, false},
 		{"not modified", "GET", "/", "gzip", 304, headers{"Content-Type": "application/json"}, "", false, false, true},
 		{"account page", "GET", "/account/home", "gzip", 200, headers{"Content-Type": "text/html"}, large, true, false, false},
+		{"OAuth client's request", "POST", "/oauth/token", "gzip", 200, headers{"Content-Type": "application/json"}, large, true, true, true},
 		{"consent page", "GET", "/oauth/authorize", "gzip", 200, headers{"Content-Type": "text/html"}, large, true, false, false},
 	} {
 		url := compressTestServer(t, func(e echo.Context) error {

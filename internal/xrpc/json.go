@@ -38,11 +38,11 @@ func (JSONSerializer) Serialize(e echo.Context, v any, _ string) error {
 
 	r, w := e.Request(), e.Response()
 	h := w.Header()
-	// The reference's OAuth provider writes its own JSON, without the charset.
-	if h.Get("Content-Type") == echo.MIMEApplicationJSON && !strings.HasPrefix(r.URL.Path, "/oauth/") {
+	oauth := IsOAuth(r.URL.Path)
+	if h.Get("Content-Type") == echo.MIMEApplicationJSON && !oauth {
 		h.Set("Content-Type", contentTypeJSON)
 	}
-	if w.Status == http.StatusOK && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+	if w.Status == http.StatusOK && !oauth && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		if h.Get("ETag") == "" {
 			h.Set("ETag", etag(body))
 		}

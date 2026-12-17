@@ -77,6 +77,8 @@ func TestErrorHandler(t *testing.T) {
 		var v struct{ N int }
 		return c.Bind(&v)
 	})
+	oauthErr := error(nil)
+	e.POST("/oauth/token", func(echo.Context) error { return oauthErr })
 	e.GET("/xrpc/a.b.written", func(c echo.Context) error {
 		c.String(200, "fine")
 		return errors.New("late")
@@ -103,6 +105,26 @@ func TestErrorHandler(t *testing.T) {
 		e.ServeHTTP(rec, r)
 		if rec.Code != tc.status || rec.Body.String() != tc.want {
 			t.Errorf("%s %s: got %d %s, want %d %s", tc.method, tc.path, rec.Code, rec.Body, tc.status, tc.want)
+		}
+	}
+
+	// The OAuth provider's endpoints have errors of their own form.
+	for _, tc := range []struct {
+		err    error
+		status int
+		want   string
+	}{
+		{errors.New("pq: secret table"), 500, `{"error":"server_error","error_description":"Server error"}`},
+		{NewError(503, "", "secret host"), 503, `{"error":"server_error","error_description":"Server error"}`},
+		{NewError(413, "PayloadTooLargeError", "request entity too large"), 413, `{"error":"invalid_request","error_description":"request entity too large"}`},
+		{NewError(400, "invalid_grant", "Invalid code"), 400, `{"error":"invalid_grant","error_description":"Invalid code"}`},
+		{echo.NewHTTPError(http.StatusForbidden, "go away"), 403, `{"error":"invalid_request","error_description":"go away"}`},
+	} {
+		oauthErr = tc.err
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest("POST", "/oauth/token", nil))
+		if rec.Code != tc.status || rec.Body.String() != tc.want || rec.Header().Get("Content-Type") != "application/json" {
+			t.Errorf("OAuth, %v: got %d %s %v, want %d %s", tc.err, rec.Code, rec.Body, rec.Header(), tc.status, tc.want)
 		}
 	}
 }
@@ -307,7 +329,7 @@ func TestJSONSerializer(t *testing.T) {
 	h := func(c echo.Context) error { return c.JSON(status, map[string]string{"a": "<b>&"}) }
 	e.GET("/xrpc/a.b", h)
 	e.POST("/xrpc/a.b", h)
-	e.GET("/oauth/x", h)
+	e.GET("/oauth/jwks", h)
 	e.GET("/ld", func(c echo.Context) error {
 		c.Response().Header().Set("Content-Type", "application/ld+json")
 		return h(c)
@@ -324,7 +346,7 @@ func TestJSONSerializer(t *testing.T) {
 		{"plain", "GET", "/xrpc/a.b", nil, 200, 200, charset, tag},
 		{"post", "POST", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 200, charset, ""},
 		{"error", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 400, 400, charset, ""},
-		{"oauth", "GET", "/oauth/x", nil, 200, 200, "application/json", tag},
+		{"oauth", "GET", "/oauth/jwks", headers{"If-None-Match": "*"}, 200, 200, "application/json", ""},
 		{"own type", "GET", "/ld", nil, 200, 200, "application/ld+json", tag},
 		{"same tag", "GET", "/xrpc/a.b", headers{"If-None-Match": tag}, 200, 304, "", tag},
 		{"one of several, strong", "GET", "/xrpc/a.b", headers{"If-None-Match": `"x", ` + tag[2:]}, 200, 304, "", tag},

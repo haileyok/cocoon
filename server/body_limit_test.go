@@ -103,3 +103,26 @@ func (c *countingReader) Read(b []byte) (int, error) {
 	c.n += int64(n)
 	return n, err
 }
+
+// TestOauthEndpointRefusals checks that what the server itself refuses on an
+// OAuth endpoint is in the form OAuth clients read.
+func TestOauthEndpointRefusals(t *testing.T) {
+	s := newRoutedTestServer(t)
+	for _, tc := range []struct {
+		method, path string
+		size, status int
+		want         string
+	}{
+		{"POST", "/oauth/par", defaultBodyLimit + 1, 413, `{"error":"invalid_request","error_description":"request entity too large"}`},
+		{"POST", "/oauth/token", defaultBodyLimit + 1, 413, `{"error":"invalid_request","error_description":"request entity too large"}`},
+		{"GET", "/oauth/token", 0, 405, `{"error":"invalid_request","error_description":"Method Not Allowed"}`},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(strings.Repeat("a", tc.size)))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		if w.Code != tc.status || w.Body.String() != tc.want || w.Header().Get("Content-Type") != "application/json" {
+			t.Errorf("%s %s: %d %s %v", tc.method, tc.path, w.Code, w.Body, w.Header())
+		}
+	}
+}

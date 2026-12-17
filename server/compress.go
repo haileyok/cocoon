@@ -31,7 +31,7 @@ func compress(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
 		r, res := e.Request(), e.Response()
 		path := r.URL.Path
-		if r.Header.Get("Upgrade") != "" || path == "/account" || strings.HasPrefix(path, "/account/") || strings.HasPrefix(path, "/oauth/") {
+		if r.Header.Get("Upgrade") != "" || usesCookies(path) {
 			return next(e)
 		}
 		w := &compressWriter{

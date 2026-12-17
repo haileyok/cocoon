@@ -156,8 +156,9 @@ func ExpiredToken(e echo.Context) error { return Write(e, ErrExpiredToken()) }
 // the caller is told nothing about it.
 func InternalError(e echo.Context, cause error) error { return Write(e, ErrInternal(cause)) }
 
-// Write writes err as an XRPC error response. An error that is not an *Error,
-// or wraps none, is logged and becomes a 500.
+// Write writes err as an XRPC error response, or on an endpoint of the OAuth
+// provider as an OAuth one. An error that is not an *Error, or wraps none, is
+// logged and becomes a 500.
 func Write(e echo.Context, err error) error {
 	var xe *Error
 	if !errors.As(err, &xe) {
@@ -173,7 +174,11 @@ func Write(e echo.Context, err error) error {
 			e.Logger().Errorf("%s %s: %v", e.Request().Method, e.Request().URL.Path, xe.cause)
 		}
 	}
-	return writeJSON(e.Response(), status, body)
+	contentType := contentTypeJSON
+	if IsOAuth(e.Request().URL.Path) {
+		contentType, body = echo.MIMEApplicationJSON, oauthErrorBody(status, xe.Name, xe.Message)
+	}
+	return writeJSON(e.Response(), status, contentType, body)
 }
 
 func errorBody(name, message string) []byte {
@@ -187,9 +192,9 @@ func errorBody(name, message string) []byte {
 
 const contentTypeJSON = "application/json; charset=utf-8"
 
-func writeJSON(w http.ResponseWriter, status int, body []byte) error {
+func writeJSON(w http.ResponseWriter, status int, contentType string, body []byte) error {
 	h := w.Header()
-	h.Set("Content-Type", contentTypeJSON)
+	h.Set("Content-Type", contentType)
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
 	_, err := w.Write(body)
