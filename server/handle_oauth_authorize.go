@@ -122,7 +122,8 @@ func (s *Server) endAuthorization(e echo.Context, logger *slog.Logger, req *prov
 var accountPrompts = []string{"login", "select_account", "create"}
 
 // promptedParam is added to the authorize page's address once the user has
-// been asked, which the sign-in pages then send them back to.
+// been asked, which the sign-in pages then send them back to. Anyone can add
+// it, so it doesn't count for "login": see canContinueAs.
 const promptedParam = "prompted"
 
 func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
@@ -208,6 +209,10 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 	if err != nil && !errors.Is(err, ErrSessionUnauthenticated) {
 		return s.authorizeFailed(e, logger, "reading signed-in accounts", err)
 	}
+	accounts = accountsFor(sess, req, accounts)
+	if repo != nil && !canContinueAs(sess, req, repo.Repo.Did) {
+		repo = nil
+	}
 	prompt := ""
 	if req.Parameters.Prompt != nil {
 		prompt = *req.Parameters.Prompt
@@ -243,13 +248,14 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 		return s.endAuthorization(e, logger, req, "login_required", "Login is required")
 	}
 
-	if slices.Contains(accountPrompts, prompt) && !e.QueryParams().Has(promptedParam) {
+	asked := e.QueryParams().Has(promptedParam)
+	if prompt == "login" {
+		asked = repo != nil
+	}
+	if slices.Contains(accountPrompts, prompt) && !asked {
 		username := ""
 		if hasLoginHint {
 			username = *req.Parameters.LoginHint
-		}
-		if prompt == "login" {
-			accounts = nil // being signed in already isn't enough
 		}
 		q := e.QueryParams()
 		q.Set(promptedParam, "1")
@@ -282,6 +288,7 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 		"ActiveDid":    repo.Repo.Did,
 		"HasLoginHint": hasLoginHint,
 		"Hostname":     s.config.Hostname,
+		"flashes":      getFlashesFromSession(e, sess),
 	}
 
 	return e.Render(200, "authorize.html", data)
@@ -315,21 +322,30 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 	if refusal := authorizationRefusal(authReq, nil, oauthDevice(e)); refusal != "" {
 		return s.denyAuthorization(e, logger, authReq, refusal)
 	}
+	// This is for no account in particular, so it doesn't matter which is
+	// active, or whether one is.
 	if req.AcceptOrRejct == "reject" {
 		return s.denyAuthorization(e, logger, authReq, "The user rejected the request")
 	}
 
-	repo, _, err := s.getSessionRepoOrErr(e)
-	if err != nil {
-		if !errors.Is(err, ErrSessionUnauthenticated) {
-			return s.authorizeFailed(e, logger, "reading signed-in account", err)
-		}
-		// Keep the OAuth request so signing in again returns to it.
-		q := url.Values{"client_id": {authReq.ClientId}, "request_uri": {req.RequestUri}}
-		if authReq.Parameters.Prompt != nil && slices.Contains(accountPrompts, *authReq.Parameters.Prompt) {
-			q.Set(promptedParam, "1")
-		}
+	repo, sess, err := s.getSessionRepoOrErr(e)
+	if err != nil && !errors.Is(err, ErrSessionUnauthenticated) {
+		return s.authorizeFailed(e, logger, "reading signed-in account", err)
+	}
+	// Keep the OAuth request so that the user returns to it.
+	q := url.Values{"client_id": {authReq.ClientId}, "request_uri": {req.RequestUri}}
+	if authReq.Parameters.Prompt != nil && slices.Contains(accountPrompts, *authReq.Parameters.Prompt) {
+		q.Set(promptedParam, "1")
+	}
+	// The form may be from before the user changed accounts, or made by hand,
+	// so check again that this account will do.
+	if err != nil || !canContinueAs(sess, authReq, repo.Repo.Did) {
 		return e.Redirect(303, "/account/signin?"+q.Encode())
+	}
+	// The user agreed as the account that the page named. The reference's page
+	// sends that account too.
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/oauth/authorize?"+q.Encode())
 	}
 
 	if repo.Repo.Deactivated {
