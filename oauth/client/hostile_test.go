@@ -1,6 +1,9 @@
 package client
 
 import (
+	"bytes"
+	"encoding/base64"
+	"errors"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -141,4 +144,19 @@ func TestLongHosts(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+}
+
+// A client can publish a key as large as its document allows. This one is a quarter
+// of that, and took more than six seconds for each assertion.
+func TestHugeRSAKeysAreCheap(t *testing.T) {
+	huge := bytes.Repeat([]byte{0xff}, 800_000/8)
+	key := Key{"kty": "RSA", "e": "AQAB", "n": base64.RawURLEncoding.EncodeToString(huge)}
+	signature := base64.RawURLEncoding.EncodeToString(append([]byte{0x7f}, huge[1:]...))
+	wantCheap(t, func() {
+		for _, alg := range []string{"RS256", "PS256"} {
+			if _, err := key.Verify(alg, "signed", signature); !errors.Is(err, ErrBadSignature) {
+				t.Errorf("%s: %v", alg, err)
+			}
+		}
+	})
 }

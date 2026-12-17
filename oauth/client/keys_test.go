@@ -1,9 +1,15 @@
 package client
 
 import (
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"maps"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -154,5 +160,29 @@ func TestKeysFollowJWKSURI(t *testing.T) {
 	m.metadataCache.Purge()
 	if kid := get(); kid != "k2" {
 		t.Errorf("kid = %v after jwks_uri changed, want k2", kid)
+	}
+}
+
+// The reference verifies with a modulus of up to 16384 bits, which is OpenSSL's
+// limit, and calls the signature bad beyond that, even a good one.
+func TestRSAKeySizeLimit(t *testing.T) {
+	for bits, want := range map[int]error{16384: nil, 16385: ErrBadSignature} {
+		t.Run(strconv.Itoa(bits), func(t *testing.T) {
+			t.Parallel()
+			// Many small primes: not secure, but quick to find.
+			private, err := rsa.GenerateMultiPrimeKey(rand.Reader, 32, bits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256([]byte("signed"))
+			signature, err := rsa.SignPKCS1v15(nil, private, crypto.SHA256, digest[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := Key{"kty": "RSA", "e": "AQAB", "n": base64.RawURLEncoding.EncodeToString(private.N.Bytes())}
+			if _, err := key.Verify("RS256", "signed", base64.RawURLEncoding.EncodeToString(signature)); !errors.Is(err, want) {
+				t.Errorf("err = %v, want %v", err, want)
+			}
+		})
 	}
 }

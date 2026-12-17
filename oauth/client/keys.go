@@ -30,6 +30,10 @@ var (
 	ErrUnusableKey = errors.New("unusable key")
 )
 
+// The sizes of RSA key the reference verifies with: jose sets the lower limit, and
+// OpenSSL the upper one (OPENSSL_RSA_MAX_MODULUS_BITS).
+const minRSABits, maxRSABits = 2048, 16384
+
 var ecCurves = map[string]string{"ES256": "P-256", "ES256K": "secp256k1", "ES384": "P-384", "ES512": "P-521"}
 
 // SelectKey finds the key a JWT with this header was signed with, by jose's rules.
@@ -86,8 +90,12 @@ func (k Key) Verify(alg, signed, signature string) (thumbprint string, err error
 	}
 	switch p := public.(type) {
 	case *rsa.PublicKey:
-		if p.N.BitLen() < 2048 {
-			return "", fmt.Errorf("%w: RSA key of %d bits", ErrUnusableKey, p.N.BitLen())
+		// Go verifies with a modulus of any size, in time that grows with more than
+		// its square. OpenSSL, and so the reference, calls the signature bad.
+		if bits := p.N.BitLen(); bits < minRSABits {
+			return "", fmt.Errorf("%w: RSA key of %d bits", ErrUnusableKey, bits)
+		} else if bits > maxRSABits {
+			return "", fmt.Errorf("%w: RSA key of %d bits", ErrBadSignature, bits)
 		}
 	case *ecdsa.PublicKey:
 		if _, err := p.ECDH(); err != nil { // is it on the curve?
