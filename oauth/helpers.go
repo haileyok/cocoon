@@ -31,6 +31,11 @@ func GenerateRequestId() string {
 	return constants.RequestIdPrefix + h
 }
 
+func GenerateDeviceId() string {
+	h, _ := helpers.RandomHex(constants.DeviceIdBytesLength)
+	return constants.DeviceIdPrefix + h
+}
+
 func EncodeRequestUri(reqId string) string {
 	return constants.RequestUriPrefix + url.QueryEscape(reqId)
 }

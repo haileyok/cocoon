@@ -49,8 +49,8 @@ var authorizationRequestLookups = []authorizationRequestLookup{
 	{"DELETE FROM oauth_authorization_requests WHERE code = ?", authorizationCodeIndex, "code"},
 	// Authorize GET, consent POST and the sign-in page read the request.
 	{"SELECT * FROM oauth_authorization_requests WHERE request_id = ?", authorizationRequestIdIndex, "request_id"},
-	// Authorize GET extends a request before consent.
-	{"UPDATE oauth_authorization_requests SET expires_at = ? WHERE request_id = ? AND sub IS NULL", authorizationRequestIdIndex, "request_id"},
+	// Authorize GET binds a request to the browser and extends it.
+	{"UPDATE oauth_authorization_requests SET device_id = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND (device_id IS NULL OR device_id = ?)", authorizationRequestIdIndex, "request_id"},
 	// Consent POST rejects or accepts it.
 	{"DELETE FROM oauth_authorization_requests WHERE request_id = ?", authorizationRequestIdIndex, "request_id"},
 	{"UPDATE oauth_authorization_requests SET sub = ?, session_version = ?, code = ?, accepted = ?, ip = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND code IS NULL", authorizationRequestIdIndex, "request_id"},

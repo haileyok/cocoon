@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,6 +46,7 @@ func TestGetServiceAuthPermissions(t *testing.T) {
 		{"bare grant cannot authorize service ref", "rpc:" + method + "?aud=did:web:appview.test", "did:web:appview.test#view", method, false, 403},
 		{"service grant cannot authorize bare DID", "rpc:" + method + "?aud=did:web:appview.test%23view", "did:web:appview.test", method, false, 403},
 		{"malformed DID", "transition:generic", "did:WEB:appview.test#view", method, false, 400},
+		{"DID of another method", "transition:generic", "did:key:zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme", method, false, 400},
 		{"empty fragment", "transition:generic", "did:web:appview.test#", method, false, 400},
 		{"multiple fragments", "transition:generic", "did:web:appview.test#view#other", method, false, 400},
 		{"path before fragment", "transition:generic", "did:web:appview.test/path#view", method, false, 400},
@@ -115,14 +117,23 @@ func TestGetServiceAuthPermissions(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.want == 400 {
-				if w.Body.String() != "{\"error\":\"InvalidRequest\"}\n" {
+				if w.Body.String() != `{"error":"InvalidRequest","message":"aud must be a valid atproto DID or did#serviceId reference"}` {
 					t.Fatalf("unexpected validation response: %q", w.Body.String())
 				}
 				return
 			}
 			if tc.want == 403 {
-				if response["error"] != "insufficient_scope" || response["token"] != "" {
-					t.Fatal("expected insufficient_scope without a service token")
+				if response["error"] != "ScopeMissingError" || response["token"] != "" {
+					t.Fatal("expected ScopeMissingError without a service token")
+				}
+				lxm := tc.lxm
+				if lxm == "" {
+					lxm = "*"
+				}
+				// The aud as oauth-scopes writes it: only "#" is escaped.
+				want := `Missing required scope "rpc:` + lxm + "?aud=" + strings.ReplaceAll(tc.aud, "#", "%23") + `"`
+				if response["message"] != want {
+					t.Fatalf("message %s, want %s", response["message"], want)
 				}
 				return
 			}
@@ -142,5 +153,95 @@ func TestGetServiceAuthPermissions(t *testing.T) {
 				t.Fatal("service token changed method")
 			}
 		})
+	}
+}
+
+// TestServiceAuthAudience holds verdicts of the reference's isAtprotoDid and
+// isAtprotoDidRefAbsolute.
+func TestServiceAuthAudience(t *testing.T) {
+	for aud, want := range map[string]bool{
+		"did:plc:ewvi7nxzyoun6zhxrhs64oiz":         true,
+		"did:plc:ewvi7nxzyoun6zhxrhs64oiz#a":       true,
+		"did:plc:ewvi7nxzyoun6zhxrhs64oi":          false,
+		"did:plc:ewvi7nxzyoun6zhxrhs64oi1":         false,
+		"did:plc:Ewvi7nxzyoun6zhxrhs64oiz":         false,
+		"did:web:example.com":                      true,
+		"did:web:example.com:path":                 false,
+		"did:web:example.com%3A8080":               false,
+		"did:web:localhost":                        true,
+		"did:web:localhost%3A8080":                 true,
+		"did:web:localhost%3A8080:path":            false,
+		"did:web:localhost%3Aabc":                  false,
+		"did:web:localhost%3A99999":                false,
+		"did:web:localhost:8080":                   false,
+		"did:web::example.com":                     false,
+		"did:web:exa%20mple.com":                   false,
+		"did:web:":                                 false,
+		"did:example:a":                            false,
+		"example.com":                              false,
+		"did:web:example.com#a%2":                  false,
+		"did:web:example.com#atproto_pds?x=/y%2Fz": true,
+	} {
+		if got := validServiceAuthAudience(aud); got != want {
+			t.Errorf("%s: %v, want %v", aud, got, want)
+		}
+	}
+}
+
+// TestServiceAuthRefusals checks what getServiceAuth says when it makes no
+// token. The last two are cocoon's own.
+func TestServiceAuthRefusals(t *testing.T) {
+	s := newRoutedTestServer(t)
+	account := s.createTestAccount(t, "alice.test")
+	repo, err := s.getRepoActorByDid(t.Context(), account.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := s.createSession(t.Context(), &repo.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const timeline = "app.bsky.feed.getTimeline"
+	ok := authAnswer{status: 200}
+	tooFar := authAnswer{400, "BadExpiration", "cannot request a token with an expiration more than an hour in the future"}
+	for _, tc := range []struct {
+		name, aud, lxm, exp string
+		in                  time.Duration // sets exp
+		want                authAnswer
+	}{
+		{name: "no exp", lxm: timeline, want: ok},
+		{name: "no exp or method", want: ok},
+		{name: "exp 0", exp: "0", want: ok},
+		{name: "past", exp: "1", lxm: timeline, want: authAnswer{400, "BadExpiration", "expiration is in past"}},
+		{name: "negative", exp: "-1", lxm: timeline, want: authAnswer{400, "BadExpiration", "expiration is in past"}},
+		{name: "in milliseconds", exp: "1800000000000", lxm: timeline, want: tooFar},
+		{name: "within the hour", in: 59 * time.Minute, lxm: timeline, want: ok},
+		{name: "after it", in: 61 * time.Minute, lxm: timeline, want: tooFar},
+		{name: "after it, without a method", in: 61 * time.Minute, want: tooFar},
+		{name: "within the minute, without a method", in: 50 * time.Second, want: ok},
+		{name: "after it, without a method", in: 70 * time.Second, want: authAnswer{400, "BadExpiration", "cannot request a method-less token with an expiration more than a minute in the future"}},
+		{name: "not a number", exp: "soon", want: authAnswer{400, "InvalidRequest", `Invalid com.atproto.server.getServiceAuth params: Expected integer value type (got "soon")`}},
+		{name: "not a method", lxm: "timeline", want: authAnswer{400, "InvalidRequest", `Invalid com.atproto.server.getServiceAuth params: Invalid NSID (got "timeline")`}},
+		{name: "protected", lxm: "com.atproto.server.updateEmail", want: authAnswer{400, "InvalidRequest", "cannot request a service auth token for the following protected method: com.atproto.server.updateEmail"}},
+		{name: "protected, and too late", exp: "1", lxm: "com.atproto.server.updateEmail", want: authAnswer{400, "BadExpiration", "expiration is in past"}},
+		{name: "for itself", lxm: "com.atproto.server.GetServiceAuth", want: authAnswer{400, "InvalidRequest", "may not generate auth tokens recursively"}},
+		{name: "for an account here", aud: s.config.Did + "#atproto_pds", lxm: "com.atproto.server.createAccount", want: authAnswer{400, "InvalidRequest", "may not generate createAccount tokens for this server"}},
+	} {
+		q := url.Values{"aud": {"did:web:other.test"}}
+		if tc.aud != "" {
+			q.Set("aud", tc.aud)
+		}
+		if tc.lxm != "" {
+			q.Set("lxm", tc.lxm)
+		}
+		if tc.in != 0 {
+			tc.exp = fmt.Sprint(time.Now().Add(tc.in).Unix())
+		}
+		if tc.exp != "" {
+			q.Set("exp", tc.exp)
+		}
+		if got, _ := askWith(t, s, "GET", "/xrpc/com.atproto.server.getServiceAuth?"+q.Encode(), "Bearer "+session.AccessToken); got != tc.want {
+			t.Errorf("%s:\n got %v\nwant %v", tc.name, got, tc.want)
+		}
 	}
 }

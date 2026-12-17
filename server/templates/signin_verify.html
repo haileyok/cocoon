@@ -12,7 +12,7 @@
           <span class="avatar avatar-lg avatar-center" aria-hidden="true">{{ initial .Handle }}</span>
           <h1>Two-factor authentication</h1>
           <p>
-            Signing in as <b>{{ .Handle }}</b>{{ if .AppName }} to continue to <b>{{ .AppName }}</b>{{ end }}.
+            Signing in as <b>{{ .Handle }}</b>{{ if .AppName }} to continue to <b>{{ .AppName }}</b>{{ if .AppHost }} ({{ .AppHost }}){{ end }}{{ end }}.
           </p>
         </div>
 

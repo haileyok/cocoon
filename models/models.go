@@ -5,7 +5,9 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/haileyok/cocoon/internal/backlinks"
 	atcrypto "github.com/jcalabro/atmos/crypto"
+	"gorm.io/gorm"
 )
 
 type TwoFactorType string
@@ -157,6 +159,20 @@ type RepoActor struct {
 	Actor
 }
 
+// PendingSignup is a new account's DID and keys, stored before the DID is
+// published in the PLC directory and deleted with the account's creation. One
+// that stays behind is a signup that stopped between the two: the next one for
+// the handle continues it, and the DID is retired if none does.
+type PendingSignup struct {
+	Did        string    `gorm:"primaryKey"`
+	CreatedAt  time.Time `gorm:"index"`
+	Handle     string    `gorm:"index"`
+	SigningKey []byte
+	KemKey     []byte
+	// Operation is the signed genesis operation, as JSON.
+	Operation []byte
+}
+
 type InviteCode struct {
 	Code              string `gorm:"primaryKey"`
 	Did               string `gorm:"index"`
@@ -186,7 +202,18 @@ type Record struct {
 	Nsid      string `gorm:"primaryKey"`
 	Rkey      string `gorm:"primaryKey"`
 	Cid       string
-	Value     []byte
+	// Backlink is backlinks.Key, which BeforeCreate sets. Its indexes are
+	// made by the server's migrateBacklinks. Rows that a version without it
+	// wrote have NULL until then.
+	Backlink *int64
+	Value    []byte
+}
+
+// BeforeCreate runs for every insert and upsert, so no writer can leave a
+// record out of the backlink index.
+func (r *Record) BeforeCreate(*gorm.DB) error {
+	r.Backlink = backlinks.Key(r.Did, r.Nsid, r.Value)
+	return nil
 }
 
 // PublicBlobRef is one public record's reference, independent of whether the

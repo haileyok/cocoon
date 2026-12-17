@@ -1,14 +1,16 @@
 package server
 
 import (
+	"fmt"
+
 	"github.com/google/uuid"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
 type ComAtprotoServerCreateInviteCodeRequest struct {
-	UseCount   int     `json:"useCount" validate:"required"`
+	UseCount   int     `json:"useCount"`
 	ForAccount *string `json:"forAccount,omitempty"`
 }
 
@@ -18,21 +20,14 @@ type ComAtprotoServerCreateInviteCodeResponse struct {
 
 func (s *Server) handleCreateInviteCode(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerCreateInviteCode")
 
 	var req ComAtprotoServerCreateInviteCodeRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := e.Validate(req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
+	if err := xrpc.Bind(e, "com.atproto.server.createInviteCode", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
 	if req.UseCount < 1 {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "useCount must be at least 1"})
+		return xrpc.InvalidRequest(e, "useCount must be at least 1")
 	}
 
 	ic := uuid.NewString()
@@ -49,8 +44,7 @@ func (s *Server) handleCreateInviteCode(e echo.Context) error {
 		Did:               acc,
 		RemainingUseCount: req.UseCount,
 	}, nil).Error; err != nil {
-		logger.Error("error creating invite code", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("creating invite code: %w", err))
 	}
 
 	return e.JSON(200, ComAtprotoServerCreateInviteCodeResponse{

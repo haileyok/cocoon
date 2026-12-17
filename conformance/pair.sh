@@ -115,6 +115,7 @@ start_cocoon() { # slot, hostname, port
 		COCOON_SESSION_SECRET=conformance-session-secret-0123456789 COCOON_BLOB_UPLOAD_LIMIT=5242880 \
 		COCOON_PLC_URL=https://plc.$CONF_ZONE COCOON_CONTACT_EMAIL=contact@conf.$CONF_ZONE COCOON_REQUIRE_INVITE=false \
 		COCOON_FALLBACK_PROXY=did:web:appview.$CONF_ZONE#bsky_appview \
+		COCOON_MOD_PROXY=did:web:mod.$CONF_ZONE#atproto_labeler \
 		COCOON_SMTP_HOST=127.0.0.1 COCOON_SMTP_PORT=1025 COCOON_SMTP_USER=conf COCOON_SMTP_PASS=conf \
 		COCOON_SMTP_EMAIL=noreply@conf.$CONF_ZONE COCOON_SMTP_NAME=conf \
 		COCOON_LOG_LEVEL=info ${COCOON_ENV:-} \

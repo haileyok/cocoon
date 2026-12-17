@@ -1,39 +1,49 @@
 package server
 
 import (
+	"context"
 	"errors"
-	"slices"
-	"strings"
+	"log/slog"
 
+	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/oauth/dpop"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo/v4"
 )
 
-// checkAtprotoAuthorizationRequest applies the reference's atproto checks on
-// an authorization request (request-manager.ts validate()): only the "code"
-// response_type, the "atproto" scope is required, and OpenID Connect is
-// refused. It returns the OAuth error code and description, or "" if the
-// request passes. Pushed authorization requests are the only way requests are
-// created, so this runs at PAR.
-func checkAtprotoAuthorizationRequest(req provider.ParRequest) (string, string) {
-	if req.ResponseType != "code" {
-		return "invalid_request", `atproto only supports the "code" response_type`
+// setOauthResponseHeaders sets the headers the reference puts on every PAR,
+// token and revocation response, errors included (create-oauth-middleware.ts
+// oauthHandler). A client that gets a nonce with each response seldom needs
+// to be refused for lack of one.
+func (s *Server) setOauthResponseHeaders(e echo.Context) {
+	h := e.Response().Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Pragma", "no-cache")
+	h.Set("DPoP-Nonce", s.oauthProvider.NextNonce())
+	h.Set("Access-Control-Expose-Headers", "DPoP-Nonce") // not Add: BaseMiddleware may have
+}
+
+// oauthError answers a PAR, token or revocation request that failed with err,
+// and logs it. Only an *oautherr.Error says anything about itself to the client.
+func oauthError(e echo.Context, logger *slog.Logger, msg string, err error) error {
+	var oe *oautherr.Error
+	if errors.As(err, &oe) {
+		logger.Warn(msg, "error", err)
+		return oautherr.Respond(e, err)
 	}
-	requested := strings.Fields(req.Scope)
-	if !slices.Contains(requested, "atproto") {
-		return "invalid_scope", `The "atproto" scope is required`
+	logger.Error(msg, "error", err)
+	if errors.Is(e.Request().Context().Err(), context.Canceled) {
+		// The client left: not our failure. ServerError answers 499.
+		return helpers.ServerError(e, nil)
 	}
-	if slices.Contains(requested, "openid") {
-		return "invalid_scope", "OpenID Connect is not compatible with atproto"
-	}
-	return "", ""
+	return oautherr.Respond(e, err)
 }
 
 // replayCacheRetryAfter is the Retry-After given when a replay cache is full.
-// Entries live about four minutes (DpopReplayTTL), so room appears within
-// that; two minutes is a reasonable first retry.
+// Entries live a little over three minutes, or six for clients whose clock is
+// fast (DpopReplayTTL), so two minutes is a reasonable first retry.
 const replayCacheRetryAfter = "120"
 
 // replayCacheFull answers a request refused because a replay cache is full:
@@ -55,7 +65,7 @@ func replayRecordError(e echo.Context, err error) error {
 	case errors.Is(err, dpop.ErrReplayCacheFull):
 		return replayCacheFull(e)
 	case errors.Is(err, dpop.ErrProofReplayed):
-		return e.JSON(400, map[string]string{"error": "invalid_dpop_proof", "error_description": err.Error()})
+		return oautherr.Respond(e, err)
 	default:
 		// As the reference: a reused client assertion jti is invalid_grant.
 		return e.JSON(400, map[string]string{"error": "invalid_grant", "error_description": err.Error()})

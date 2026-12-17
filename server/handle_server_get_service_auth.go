@@ -6,88 +6,93 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
 
-type ServerGetServiceAuthRequest struct {
-	Aud string `query:"aud" validate:"required"`
-	// exp should be a float, as some clients will send a non-integer expiration
-	Exp float64 `query:"exp"`
-	Lxm string  `query:"lxm"`
+// wholeServiceAuthExp drops the fraction from getServiceAuth's exp. The lexicon
+// says it is an integer and the reference refuses a fraction, but cocoon has
+// accepted one since 5f0d713, for clients that send it.
+func wholeServiceAuthExp(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		q := e.Request().URL.Query()
+		if whole, fraction, ok := strings.Cut(q.Get("exp"), "."); ok && strings.Trim(fraction, "0123456789") == "" {
+			q.Set("exp", whole)
+			xrpc.SetQuery(e, q.Encode())
+		}
+		return next(e)
+	}
 }
 
 func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 	logger := s.logger.With("name", "handleServerGetServiceAuth")
 
-	var req ServerGetServiceAuthRequest
-	if err := bindQuery(e, &req); err != nil {
-		logger.Error("could not bind service auth request", "error", err)
-		return helpers.ServerError(e, nil)
+	params, err := xrpc.GetParams(e, "com.atproto.server.getServiceAuth")
+	if err != nil {
+		return err
+	}
+	aud, lxm, exp := params.String("aud"), params.String("lxm"), int64(params.Int("exp"))
+
+	if !s.hasRPCScope(e, aud, lxm) {
+		asked := lxm
+		if asked == "" {
+			asked = "*"
+		}
+		return helpers.InsufficientScopeError(e, "rpc:"+asked+"?aud="+url.QueryEscape(aud))
 	}
 
-	if err := e.Validate(req); err != nil || !validServiceAuthAudience(req.Aud) {
-		return helpers.InputError(e, nil)
+	if !validServiceAuthAudience(aud) {
+		return xrpc.ErrInvalidRequest("aud must be a valid atproto DID or did#serviceId reference")
 	}
 
 	// As in the reference PDS, a taken-down account may only mint the token it
 	// needs to create its account elsewhere.
-	if e.Get("takendownSession") == true && req.Lxm != "com.atproto.server.createAccount" {
-		return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
+	if e.Get("takendownSession") == true && lxm != "com.atproto.server.createAccount" {
+		return xrpc.ErrInvalidToken("Bad token scope")
 	}
 
-	if !s.hasRPCScope(e, req.Aud, req.Lxm) {
-		lxm := req.Lxm
-		if lxm == "" {
-			lxm = "*"
-		}
-		return helpers.InsufficientScopeError(e, "rpc:"+lxm+"?aud="+url.QueryEscape(req.Aud))
-	}
-
-	exp := int64(req.Exp)
 	now := time.Now().Unix()
-	if exp == 0 {
+	badExpiration := func(message string) error {
+		return xrpc.NewError(http.StatusBadRequest, "BadExpiration", message)
+	}
+	switch {
+	case exp == 0:
 		exp = now + 60 // default
+	case exp < now:
+		return badExpiration("expiration is in past")
+	case exp > now+60*60:
+		return badExpiration("cannot request a token with an expiration more than an hour in the future")
+	case lxm == "" && exp > now+60:
+		return badExpiration("cannot request a method-less token with an expiration more than a minute in the future")
 	}
 
-	if req.Lxm != "" {
-		if _, err := atmos.ParseNSID(req.Lxm); err != nil {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "lxm must be a valid NSID"})
-		}
-		if isProtectedMethod(req.Lxm) {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "cannot request a service auth token for the following protected method: " + req.Lxm})
-		}
+	if isProtectedMethod(lxm) {
+		return xrpc.ErrInvalidRequest("cannot request a service auth token for the following protected method: " + lxm)
 	}
 
-	if req.Lxm == "com.atproto.server.getServiceAuth" {
-		return helpers.InputError(e, to.StringPtr("may not generate auth tokens recursively"))
+	// The reference makes the next two. A token for this method would let its
+	// holder make tokens for any other.
+	if strings.EqualFold(lxm, "com.atproto.server.getServiceAuth") {
+		return xrpc.ErrInvalidRequest("may not generate auth tokens recursively")
 	}
 
 	// A createAccount token proves control of the DID to the PDS an account
 	// is moving to. This PDS already hosts the account, so a token for it
 	// has no legitimate use and would only let the holder impersonate the
 	// account owner at signup.
-	if audDid, _, _ := strings.Cut(req.Aud, "#"); audDid == s.config.Did && req.Lxm == "com.atproto.server.createAccount" {
-		return helpers.InputError(e, to.StringPtr("may not generate createAccount tokens for this server"))
-	}
-
-	var maxExp int64
-	if req.Lxm != "" {
-		maxExp = now + (60 * 60)
-	} else {
-		maxExp = now + 60
-	}
-	if exp > maxExp {
-		return helpers.InputError(e, to.StringPtr("expiration too big. smoller please"))
+	if audDid, _, _ := strings.Cut(aud, "#"); audDid == s.config.Did && strings.EqualFold(lxm, "com.atproto.server.createAccount") {
+		return xrpc.ErrInvalidRequest("may not generate createAccount tokens for this server")
 	}
 
 	repo := e.Get("repo").(*models.RepoActor)
@@ -107,13 +112,13 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 
 	payload := map[string]any{
 		"iss": repo.Repo.Did,
-		"aud": req.Aud,
+		"aud": aud,
 		"jti": uuid.NewString(),
 		"exp": exp,
 		"iat": now,
 	}
-	if req.Lxm != "" {
-		payload["lxm"] = req.Lxm
+	if lxm != "" {
+		payload["lxm"] = lxm
 	}
 	pj, err := json.Marshal(payload)
 	if err != nil {
@@ -155,21 +160,17 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 	})
 }
 
-// Service-auth audiences may name a service fragment, unlike account DIDs.
-// Keep the original string for exact OAuth grant matching and the signed claim.
+// validServiceAuthAudience reports whether aud is a DID of a method that
+// atproto uses, or a reference to a service in such a DID's document
+// (isAtprotoDid and isAtprotoDidRefAbsolute in the reference's packages/did).
+// The original string stays in use, for exact OAuth grant matching and for the
+// signed claim.
 func validServiceAuthAudience(aud string) bool {
 	did, fragment, hasFragment := strings.Cut(aud, "#")
-	if _, err := atmos.ParseDID(did); err != nil {
+	if !isAtprotoDid(did) || hasFragment && fragment == "" {
 		return false
 	}
-	if !hasFragment {
-		return true
-	}
-	if fragment == "" {
-		return false
-	}
-	// RFC 3986 section 3.5: fragment = *(pchar / "/" / "?"). Indigo's
-	// ParseDID intentionally excludes fragments; it has no DID-reference parser.
+	// RFC 3986 section 3.5: fragment = *(pchar / "/" / "?").
 	// PathUnescape validates percent triplets without normalizing the audience.
 	if _, err := url.PathUnescape(fragment); err != nil {
 		return false
@@ -186,4 +187,21 @@ func validServiceAuthAudience(aud string) bool {
 		return false
 	}
 	return true
+}
+
+// isAtprotoDid reports whether did is a did:plc, or a did:web without a path
+// and, unless it is localhost's, without a port.
+func isAtprotoDid(did string) bool {
+	if id, ok := strings.CutPrefix(did, "did:plc:"); ok {
+		return len(id) == 24 && strings.Trim(id, "abcdefghijklmnopqrstuvwxyz234567") == ""
+	}
+	host, ok := strings.CutPrefix(did, "did:web:")
+	if _, err := atmos.ParseDID(did); err != nil || !ok || strings.Contains(host, ":") {
+		return false
+	}
+	if port, ok := strings.CutPrefix(host, "localhost%3A"); ok {
+		n, err := strconv.ParseUint(port, 10, 16)
+		return err == nil && n > 0
+	}
+	return !strings.Contains(host, "%")
 }

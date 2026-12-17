@@ -297,12 +297,17 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 	}
 	request := func(nsid string, body any) *httptest.ResponseRecorder {
 		t.Helper()
-		data, err := json.Marshal(body)
-		if err != nil {
-			t.Fatal(err)
+		var r *http.Request
+		if body == nil {
+			r = httptest.NewRequest("POST", "/xrpc/com.atproto."+nsid, nil)
+		} else {
+			data, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r = httptest.NewRequest("POST", "/xrpc/com.atproto."+nsid, bytes.NewReader(data))
+			r.Header.Set("Content-Type", "application/json")
 		}
-		r := httptest.NewRequest("POST", "/xrpc/com.atproto."+nsid, bytes.NewReader(data))
-		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Bearer "+session.AccessToken)
 		w := httptest.NewRecorder()
 		s.echo.ServeHTTP(w, r)
@@ -322,16 +327,16 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 		}
 		return got
 	}
-	write := ComAtprotoRepoPutRecordInput{Repo: account.Did, Collection: "app.bsky.feed.post", Rkey: "kept", Record: postRecord("draft")}
+	write := ComAtprotoRepoPutRecordInput{Repo: account.Did, Collection: "app.bsky.feed.post", Rkey: "kept", Record: recordJSON(t, postRecord("draft")), Validate: new(bool)}
 	request("repo.createRecord", write)
-	write.Record = postRecord("staged")
+	write.Record = recordJSON(t, postRecord("staged"))
 	w := request("repo.putRecord", write)
 	var saved ApplyWriteResult
 	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil {
 		t.Fatal(err)
 	}
-	request("repo.applyWrites", ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
-		{Type: OpTypeCreate.String(), Collection: write.Collection, Rkey: strPtr("removed"), Value: rmPostRecord("temporary")},
+	request("repo.applyWrites", ComAtprotoRepoApplyWritesInput{Repo: account.Did, Validate: new(bool), Writes: []ComAtprotoRepoApplyWritesItem{
+		{Type: OpTypeCreate.String(), Collection: write.Collection, Rkey: strPtr("removed"), Value: recordJSON(t, *rmPostRecord("temporary"))},
 	}})
 	request("repo.deleteRecord", ComAtprotoRepoDeleteRecordInput{Repo: account.Did, Collection: write.Collection, Rkey: "removed"})
 	staged := mustRepoActor(t, s, account.Did)
@@ -342,7 +347,7 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 	if got := readEvents(); len(got) != 0 {
 		t.Fatalf("inactive writes published %d events", len(got))
 	}
-	request("server.activateAccount", map[string]any{})
+	request("server.activateAccount", nil)
 	got := readEvents()
 	if len(got) != 3 || got[0].RepoAccount == nil || !got[0].RepoAccount.Active || got[1].RepoIdentity == nil || got[2].RepoSync == nil {
 		t.Fatalf("expected account, identity, sync after activation: %+v", got)
@@ -358,14 +363,14 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 	if len(cr.Header.Roots) != 1 || !bytes.Equal(cr.Header.Roots[0].Bytes(), staged.Root) {
 		t.Fatal("activation announced the wrong head")
 	}
-	write.Record = postRecord("public")
+	write.Record = recordJSON(t, postRecord("public"))
 	request("repo.putRecord", write)
 	got = readEvents()
 	if len(got) != 4 || got[3].RepoCommit == nil || got[3].RepoCommit.Rev != currentRev(t, s, account.Did) {
 		t.Fatal("active write did not publish its commit")
 	}
 	request("server.deactivateAccount", map[string]any{})
-	write.Record = postRecord("private again")
+	write.Record = recordJSON(t, postRecord("private again"))
 	request("repo.putRecord", write)
 	got = readEvents()
 	if len(got) != 5 || got[4].RepoAccount == nil || got[4].RepoAccount.Active {

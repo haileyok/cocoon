@@ -111,8 +111,12 @@ func TestClientAssertionClockSkew(t *testing.T) {
 	if err := key.Set(jwk.KeyIDKey, "test-key"); err != nil {
 		t.Fatal(err)
 	}
-	keys := jwk.NewSet()
-	if err := keys.AddKey(key); err != nil {
+	b, err := json.Marshal(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var published client.Key
+	if err := json.Unmarshal(b, &published); err != nil {
 		t.Fatal(err)
 	}
 
@@ -128,7 +132,7 @@ func TestClientAssertionClockSkew(t *testing.T) {
 			ClientID:                clientID,
 			TokenEndpointAuthMethod: "private_key_jwt",
 		},
-		JWKS: keys,
+		Keys: []client.Key{published},
 	}
 
 	sign := func(t *testing.T, issuedAt time.Time) string {

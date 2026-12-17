@@ -1,11 +1,7 @@
 package server
 
 import (
-	"encoding/json"
 	"net/http"
-	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 
@@ -152,46 +148,14 @@ func TestSpaceMethodDistinctFromUnknownMethod(t *testing.T) {
 	}
 }
 
-// Every space and memberspace query in the lexicons has param checks, and
-// every space GET route goes through them.
+// Every space query this PDS serves has a case above, so its params are checked
+// before auth.
 func TestSpaceQueryParamsCoverEveryQuery(t *testing.T) {
-	var lexQueries []string
-	for _, dir := range []string{"space", "memberspace"} {
-		files, err := filepath.Glob(filepath.Join("..", "lexicons", "com", "atproto", dir, "*.json"))
-		if err != nil || len(files) == 0 {
-			t.Fatalf("no lexicons in %s: %v", dir, err)
-		}
-		for _, f := range files {
-			b, err := os.ReadFile(f)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var doc struct {
-				ID   string `json:"id"`
-				Defs map[string]struct {
-					Type string `json:"type"`
-				} `json:"defs"`
-			}
-			if err := json.Unmarshal(b, &doc); err != nil {
-				t.Fatalf("%s: %v", f, err)
-			}
-			if doc.Defs["main"].Type == "query" {
-				lexQueries = append(lexQueries, doc.ID)
-			}
-		}
+	p := newSpaceNet(t).newPDS()
+	cases := map[string]spaceParamsCase{}
+	for _, c := range spaceParamsCases {
+		cases[c.nsid] = c
 	}
-	var checked []string
-	for nsid := range spaceQueryParams {
-		checked = append(checked, nsid)
-	}
-	sort.Strings(lexQueries)
-	sort.Strings(checked)
-	if strings.Join(lexQueries, " ") != strings.Join(checked, " ") {
-		t.Fatalf("lexicon queries %v, param checks %v", lexQueries, checked)
-	}
-
-	n := newSpaceNet(t)
-	p := n.newPDS()
 	for _, r := range p.s.echo.Routes() {
 		nsid, ok := strings.CutPrefix(r.Path, "/xrpc/")
 		if r.Method != http.MethodGet || !ok {
@@ -200,23 +164,12 @@ func TestSpaceQueryParamsCoverEveryQuery(t *testing.T) {
 		if !strings.HasPrefix(nsid, "com.atproto.space.") && !strings.HasPrefix(nsid, "com.atproto.memberspace.") {
 			continue
 		}
-		if _, ok := spaceQueryParams[nsid]; !ok {
-			t.Errorf("GET %s has no param checks", r.Path)
-		}
-		var invalid map[string]string
-		for _, c := range spaceParamsCases {
-			if c.nsid == nsid {
-				invalid = c.invalid
-			}
-		}
-		if invalid == nil {
+		if _, ok := cases[nsid]; !ok {
 			t.Errorf("GET %s has no case in spaceParamsCases", r.Path)
-			continue
 		}
-		// A route registered outside the query helper has no param
-		// middleware, so its bad params get past it to auth.
-		if res := p.get(nsid, invalid, nil); res.status != http.StatusBadRequest {
-			t.Errorf("GET %s with bad params: want 400, got %d: %s", r.Path, res.status, res.raw)
-		}
+		delete(cases, nsid)
+	}
+	for nsid := range cases {
+		t.Errorf("%s is not served", nsid)
 	}
 }

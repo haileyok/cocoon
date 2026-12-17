@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"database/sql"
@@ -32,13 +33,14 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexicon"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/client"
-	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/oauth/scopes"
@@ -47,7 +49,6 @@ import (
 	"github.com/jcalabro/atmos/cbor"
 	echo_session "github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	sqlite3 "github.com/mattn/go-sqlite3"
 	"gorm.io/driver/postgres"
@@ -91,28 +92,33 @@ type Server struct {
 	// space notifications per service-auth issuer.
 	notifyRepoUpdateLimits spaceNotifyLimiter
 	notifyRevokedLimits    spaceNotifyLimiter
+	// spaceWriteLimiter counts each account's space writes, if it is enabled.
+	spaceWriteLimiter spaceWriteLimiter
 	// oauthLimits counts requests to the OAuth endpoints per endpoint and IP.
 	oauthLimits limitPool
 
-	http          *http.Client
-	httpd         *http.Server
-	listen        func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
-	mail          *mailyak.MailYak
-	mailLk        *sync.Mutex
-	echo          *echo.Echo
-	db            *db.DB
-	plcClient     *plc.Client
-	logger        *slog.Logger
-	config        *config
-	privateKey    *ecdsa.PrivateKey
-	publicJwk     jwk.Key
-	publicKid     string
-	repoman       *RepoMan
-	oauthProvider *provider.Provider
-	evtman        *firehose.EventManager
-	evtpersister  *DbPersister
-	passport      *identity.Passport
-	scopeResolver scopes.PermissionSetResolver
+	http   *http.Client
+	httpd  *http.Server
+	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
+	mail   *mailyak.MailYak
+	mailLk *sync.Mutex
+	echo   *echo.Echo
+	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
+	// requestBodyLimit doesn't. It is written only while routes are registered.
+	limitedAfterAuth map[string]bool
+	db               *db.DB
+	plcClient        *plc.Client
+	logger           *slog.Logger
+	config           *config
+	privateKey       *ecdsa.PrivateKey
+	publicJwk        jwk.Key
+	publicKid        string
+	repoman          *RepoMan
+	oauthProvider    *provider.Provider
+	evtman           *firehose.EventManager
+	evtpersister     *DbPersister
+	passport         *identity.Passport
+	scopeResolver    scopes.PermissionSetResolver
 	// spaceTypes resolves space type declarations; nil uses scopeResolver.
 	spaceTypes    scopes.SpaceTypeResolver
 	fallbackProxy string
@@ -124,7 +130,9 @@ type Server struct {
 	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
 	// handleUpdateLocks: DID -> *sync.Mutex; one handle update per account.
 	handleUpdateLocks sync.Map
-	relayStreams      relayStreams
+	// signupLocks: one signup at a time per handle.
+	signupLocks  keyedLocks
+	relayStreams relayStreams
 
 	// spaceJobs tracks notification fan-out and post-commit S3 cleanup.
 	spaceJobs spaceJobs
@@ -132,7 +140,8 @@ type Server struct {
 	spaceWorker spaceWorker
 	// spaceFetchHTTP fetches client metadata and JWKS for client
 	// attestations. Nil uses the SSRF-guarded client.
-	spaceFetchHTTP *http.Client
+	spaceFetchHTTP     *http.Client
+	attestationClients attestationClients
 	// spaceHTTP sends space requests to endpoints DID documents name
 	// (managing apps, notification recipients, space hosts). Nil uses the
 	// SSRF-guarded client.
@@ -222,6 +231,9 @@ type Args struct {
 
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
+	ModProxy          string
+	ReportProxy       string
+	AppViewCDNPattern string
 
 	// PlcURL is the PLC directory used for creating, updating, and resolving
 	// did:plc identities. Empty defaults to identity.DefaultPlcURL.
@@ -244,6 +256,9 @@ type Args struct {
 	// SpacesMigration paces publishing the #atproto_kem keys of accounts
 	// created before they existed.
 	SpacesMigration SpacesMigrationConfig
+
+	// SpaceWriteLimits limits each account's space writes by the hour and day.
+	SpaceWriteLimits bool
 }
 
 type config struct {
@@ -262,6 +277,9 @@ type config struct {
 	SessionCookieKey  string
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
+	ModProxy          string
+	ReportProxy       string
+	AppViewCDNPattern string
 	AgentPrincipals   []string
 	AgentsPerHour     int
 	SpacesMigration   SpacesMigrationConfig
@@ -358,11 +376,23 @@ func (t *TemplateRenderer) Render(w io.Writer, name string, data any, c echo.Con
 	return t.templates.ExecuteTemplate(w, name, data)
 }
 
+// gorm's Scan takes the statement to log from a package-level recorder, whose
+// filter keeps bound values unless it is replaced. It is set once, here, because
+// it is shared by every gorm connection in the process.
+func init() {
+	gormlogger.RecorderParamsFilter = func(_ context.Context, sql string, _ ...any) (string, []any) {
+		return sql, nil
+	}
+}
+
 // NewGormLogger returns a gorm logger that emits through the given slog logger,
 // so database logs are structured like the rest of the server's output. It
 // logs failed queries and queries slower than 200ms. Record not found is
 // left to callers, which treat it as an ordinary result. SQL is logged with
 // placeholders, never bound values: those can be DIDs, emails, tokens or codes.
+//
+// Scan logs through a recorder of gorm's own, which ignores the logger's
+// ParameterizedQueries. See init.
 func NewGormLogger(logger *slog.Logger) gormlogger.Interface {
 	return gormlogger.NewSlogLogger(logger.With("component", "gorm"), gormlogger.Config{
 		SlowThreshold:             200 * time.Millisecond,
@@ -435,6 +465,10 @@ func New(args *Args) (*Server, error) {
 		panic("SESSION SECRET WAS NOT SET. THIS IS REQUIRED. ")
 	}
 
+	if p := args.AppViewCDNPattern; p != "" && strings.Count(p, "%s") != 3 {
+		return nil, fmt.Errorf("appview cdn url pattern %q must have %%s three times", p)
+	}
+
 	plcURL, err := identity.NormalizePlcURL(args.PlcURL)
 	if err != nil {
 		return nil, err
@@ -453,7 +487,7 @@ func New(args *Args) (*Server, error) {
 	e.IPExtractor = clientIP.extract
 	e.Pre(clientIP.countMissing)
 
-	e.Pre(middleware.RemoveTrailingSlash())
+	e.Pre(removeTrailingSlash)
 	e.Logger = newEchoLogger(args.Logger, e.Logger)
 	e.Pre(newRequestLogger(args.Logger))
 	store := sessions.NewCookieStore([]byte(args.SessionSecret))
@@ -465,14 +499,9 @@ func New(args *Args) (*Server, error) {
 	e.Use(browserSecurityHeaders)
 	e.Use(echo_session.Middleware(store))
 	e.Use(newHTTPMetricsMiddleware(args.Hostname, nil))
-	e.Use(clientClosedRequest)
-	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins:     []string{"*"},
-		AllowHeaders:     []string{"*"},
-		AllowMethods:     []string{"*"},
-		AllowCredentials: true,
-		MaxAge:           100_000_000,
-	}))
+	e.Use(cors)
+	e.Use(compress)
+	e.Use(clientClosedRequest) // after compress, which answers errors
 
 	vdtor := validator.New()
 	vdtor.RegisterValidation("atproto-handle", func(fl validator.FieldLevel) bool {
@@ -502,14 +531,7 @@ func New(args *Args) (*Server, error) {
 
 	e.Validator = &CustomValidator{validator: vdtor}
 
-	httpd := &http.Server{
-		Addr:    args.Addr,
-		Handler: e,
-		// shitty defaults but okay for now, needed for import repo
-		ReadTimeout:  5 * time.Minute,
-		WriteTimeout: 5 * time.Minute,
-		IdleTimeout:  5 * time.Minute,
-	}
+	httpd := newHTTPServer(args.Addr, e)
 
 	dbType := args.DbType
 	if dbType == "" {
@@ -583,14 +605,6 @@ func New(args *Args) (*Server, error) {
 	// OAuth client IDs are URLs chosen by the client, so no host is trusted.
 	oauthCli := outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceOAuthClientMetadata)
 
-	var nonceSecret []byte
-	maybeSecret, err := os.ReadFile("nonce.secret")
-	if err != nil && !os.IsNotExist(err) {
-		logger.Error("error attempting to read nonce secret", "error", err)
-	} else {
-		nonceSecret = maybeSecret
-	}
-
 	evtPersister, err := NewDbPersister(gdb, 72*time.Hour)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create event persister: %w", err)
@@ -625,6 +639,9 @@ func New(args *Args) (*Server, error) {
 			SessionCookieKey:  args.SessionCookieKey,
 			BlockstoreVariant: args.BlockstoreVariant,
 			FallbackProxy:     args.FallbackProxy,
+			ModProxy:          args.ModProxy,
+			ReportProxy:       cmp.Or(args.ReportProxy, args.ModProxy),
+			AppViewCDNPattern: args.AppViewCDNPattern,
 		},
 		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,
@@ -644,18 +661,13 @@ func New(args *Args) (*Server, error) {
 				Logger: args.Logger.With("component", "oauth-client-manager"),
 			},
 			DpopManagerArgs: dpop.ManagerArgs{
-				NonceSecret:           nonceSecret,
-				NonceRotationInterval: constants.NonceMaxRotationInterval / 3,
-				OnNonceSecretCreated: func(newNonce []byte) {
-					if err := os.WriteFile("nonce.secret", newNonce, 0644); err != nil {
-						logger.Error("error writing new nonce secret", "error", err)
-					}
-				},
-				Logger:   args.Logger.With("component", "dpop-manager"),
-				Hostname: args.Hostname,
+				NonceSecret: loadNonceSecret(nonceSecretPath, logger),
+				Logger:      args.Logger.With("component", "dpop-manager"),
+				Hostname:    args.Hostname,
 			},
 		}),
-		spacesMigration: newSpacesMigrationPublisher(args.SpacesMigration),
+		spacesMigration:   newSpacesMigrationPublisher(args.SpacesMigration),
+		spaceWriteLimiter: spaceWriteLimiter{enabled: args.SpaceWriteLimits},
 	}
 
 	// Like the reference PDS, which notifies its crawlers whenever it
@@ -693,10 +705,32 @@ func New(args *Args) (*Server, error) {
 	return s, nil
 }
 
+// handleMethod registers an XRPC method. Its lexicon says whether it is a GET or
+// a POST and what its parameters are. The order of checks is the reference's:
+// parameters, auth, the size of the body, the rate limit, the handler.
+func (s *Server) handleMethod(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
+	s.limitedAfterAuth["/xrpc/"+nsid] = true
+	xrpc.Handle(s.echo, nsid, limitBody(s.limitMethod(nsid, h)), auth...)
+}
+
+// forWebsockets serves a subscription. In the reference one isn't an HTTP route
+// at all, so other requests for it go where those for an unknown method go.
+func forWebsockets(h, others echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		if e.IsWebSocket() {
+			return h(e)
+		}
+		return others(e)
+	}
+}
+
 func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
-	// with addRoutes get the same limits as production.
-	s.echo.Use(requestBodyLimit)
+	// with addRoutes get the same limits and errors as production.
+	s.echo.HTTPErrorHandler = xrpc.ErrorHandler
+	s.echo.JSONSerializer = xrpc.JSONSerializer{}
+	s.limitedAfterAuth = map[string]bool{}
+	s.echo.Use(s.requestBodyLimit)
 
 	// static
 	if s.config.Version == "dev" {
@@ -715,47 +749,49 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/.well-known/oauth-authorization-server", s.handleOauthAuthorizationServer)
 	s.echo.GET("/robots.txt", s.handleRobots)
 
+	method := s.handleMethod
+	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
+	// what the server does with a request for a method it doesn't have
+	proxy := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(s.handleProxy))
+
 	// public
-	s.echo.GET("/xrpc/com.atproto.identity.resolveHandle", s.handleResolveHandle)
-	s.echo.POST("/xrpc/com.atproto.server.createAccount", s.handleCreateAccount)
-	s.echo.POST("/xrpc/com.atproto.server.createSession", s.handleCreateSession)
-	s.echo.GET("/xrpc/com.atproto.server.describeServer", s.handleDescribeServer)
-	s.echo.POST("/xrpc/com.atproto.server.reserveSigningKey", s.handleServerReserveSigningKey)
-	s.echo.POST("/xrpc/com.atproto.server.reserveKemKey", s.handleServerReserveKemKey)
+	method("com.atproto.identity.resolveHandle", s.handleResolveHandle)
+	method("com.atproto.server.createAccount", s.handleCreateAccount)
+	method("com.atproto.server.createSession", s.handleCreateSession)
+	method("com.atproto.server.describeServer", s.handleDescribeServer)
+	method("com.atproto.server.reserveSigningKey", s.handleServerReserveSigningKey)
+	method("com.atproto.server.reserveKemKey", s.handleServerReserveKemKey)
 
-	s.echo.GET("/xrpc/com.atproto.repo.describeRepo", s.handleDescribeRepo, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.listRepos", s.handleListRepos)
-	s.echo.GET("/xrpc/com.atproto.repo.listRecords", s.handleListRecords, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.repo.getRecord", s.handleRepoGetRecord, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getRecord", s.handleSyncGetRecord, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getBlocks", s.handleGetBlocks, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
-	s.echo.GET("/xrpc/com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.subscribeRepos", s.handleSyncSubscribeRepos)
-	s.echo.GET("/xrpc/com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
-
-	// labels
-	s.echo.GET("/xrpc/com.atproto.label.queryLabels", s.handleLabelQueryLabels)
+	method("com.atproto.repo.describeRepo", s.handleDescribeRepo, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.listRepos", s.handleListRepos)
+	method("com.atproto.repo.listRecords", s.handleListRecords, s.handleRepoReadMiddleware)
+	method("com.atproto.repo.getRecord", s.handleRepoGetRecord, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getRecord", s.handleSyncGetRecord, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getBlocks", s.handleGetBlocks, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
+	method("com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.subscribeRepos", forWebsockets(s.handleSyncSubscribeRepos, proxy))
+	method("com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
 
 	// account
 	s.echo.GET("/account", s.handleAccount)
 	s.echo.POST("/account/revoke", s.handleAccountRevoke)
 	s.echo.POST("/account/switch", s.handleAccountSwitchPost)
 	s.echo.GET("/account/signin", s.handleAccountSigninGet)
-	s.echo.POST("/account/signin", s.handleAccountSigninPost)
+	s.echo.POST("/account/signin", s.handleAccountSigninPost, s.requireSameOrigin)
 	s.echo.GET("/account/signin/verify", s.handleAccountSigninVerifyGet)
-	s.echo.POST("/account/signin/verify", s.handleAccountSigninVerifyPost)
+	s.echo.POST("/account/signin/verify", s.handleAccountSigninVerifyPost, s.requireSameOrigin)
 	s.echo.POST("/account/signout", s.handleAccountSignout)
 	s.echo.GET("/account/2fa", s.handleAccountTwoFactor)
 	s.echo.GET("/account/2fa/totp", s.handleAccountTwoFactorTOTPGet)
-	s.echo.POST("/account/2fa/totp", s.handleAccountTwoFactorTOTPPost)
+	s.echo.POST("/account/2fa/totp", s.handleAccountTwoFactorTOTPPost, s.requireSameOrigin)
 	s.echo.GET("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyGet)
-	s.echo.POST("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyPost)
-	s.echo.POST("/account/2fa/email-code", s.handleAccountTwoFactorEmailCode)
-	s.echo.POST("/account/2fa/remove", s.handleAccountTwoFactorRemove)
-	s.echo.POST("/account/2fa/backup-codes", s.handleAccountTwoFactorBackupCodes)
+	s.echo.POST("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyPost, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/email-code", s.handleAccountTwoFactorEmailCode, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/remove", s.handleAccountTwoFactorRemove, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/backup-codes", s.handleAccountTwoFactorBackupCodes, s.requireSameOrigin)
 
 	// oauth account
 	s.echo.GET("/oauth/jwks", s.handleOauthJwks)
@@ -768,53 +804,69 @@ func (s *Server) addRoutes() {
 	s.echo.POST("/oauth/revoke", s.handleOauthRevoke, s.oauthRateLimit("revoke"), s.oauthProvider.BaseMiddleware)
 
 	// authed
-	s.echo.GET("/xrpc/com.atproto.server.getSession", s.handleGetSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.refreshSession", s.handleRefreshSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.deleteSession", s.handleDeleteSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/com.atproto.identity.getRecommendedDidCredentials", s.handleGetRecommendedDidCredentials, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.updateHandle", s.handleIdentityUpdateHandle, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.requestPlcOperationSignature", s.handleIdentityRequestPlcOperationSignature, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.signPlcOperation", s.handleSignPlcOperation, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.submitPlcOperation", s.handleSubmitPlcOperation, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.confirmEmail", s.handleServerConfirmEmail, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.requestEmailConfirmation", s.handleServerRequestEmailConfirmation, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.requestPasswordReset", s.handleServerRequestPasswordReset) // AUTH NOT REQUIRED FOR THIS ONE
-	s.echo.POST("/xrpc/com.atproto.server.requestEmailUpdate", s.handleServerRequestEmailUpdate, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.resetPassword", s.handleServerResetPassword)
-	s.echo.POST("/xrpc/com.atproto.server.updateEmail", s.handleServerUpdateEmail, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/com.atproto.server.getServiceAuth", s.handleServerGetServiceAuth, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/com.atproto.server.checkAccountStatus", s.handleServerCheckAccountStatus, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.deactivateAccount", s.handleServerDeactivateAccount, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.activateAccount", s.handleServerActivateAccount, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.requestAccountDelete", s.handleServerRequestAccountDelete, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.deleteAccount", s.handleServerDeleteAccount)
+	method("com.atproto.server.getSession", s.handleGetSession, session...)
+	method("com.atproto.server.refreshSession", s.handleRefreshSession, session...)
+	method("com.atproto.server.deleteSession", s.handleDeleteSession, session...)
+	method("com.atproto.identity.getRecommendedDidCredentials", s.handleGetRecommendedDidCredentials, session...)
+	method("com.atproto.identity.updateHandle", s.handleIdentityUpdateHandle, session...)
+	method("com.atproto.identity.requestPlcOperationSignature", s.handleIdentityRequestPlcOperationSignature, session...)
+	method("com.atproto.identity.signPlcOperation", s.handleSignPlcOperation, session...)
+	method("com.atproto.identity.submitPlcOperation", s.handleSubmitPlcOperation, session...)
+	method("com.atproto.server.confirmEmail", s.handleServerConfirmEmail, session...)
+	method("com.atproto.server.requestEmailConfirmation", s.handleServerRequestEmailConfirmation, session...)
+	method("com.atproto.server.requestPasswordReset", s.handleServerRequestPasswordReset) // AUTH NOT REQUIRED FOR THIS ONE
+	method("com.atproto.server.requestEmailUpdate", s.handleServerRequestEmailUpdate, session...)
+	method("com.atproto.server.resetPassword", s.handleServerResetPassword)
+	method("com.atproto.server.updateEmail", s.handleServerUpdateEmail, session...)
+	s.echo.GET("/xrpc/com.atproto.server.getServiceAuth", s.handleServerGetServiceAuth,
+		append([]echo.MiddlewareFunc{wholeServiceAuthExp, xrpc.CheckParams(lexicon.MethodFor("com.atproto.server.getServiceAuth"))}, session...)...)
+	method("com.atproto.server.checkAccountStatus", s.handleServerCheckAccountStatus, session...)
+	method("com.atproto.server.deactivateAccount", s.handleServerDeactivateAccount, session...)
+	method("com.atproto.server.activateAccount", s.handleServerActivateAccount, session...)
+	method("com.atproto.server.requestAccountDelete", s.handleServerRequestAccountDelete, session...)
+	method("com.atproto.server.deleteAccount", s.handleServerDeleteAccount)
 
 	// repo
-	s.echo.GET("/xrpc/com.atproto.repo.listMissingBlobs", s.handleListMissingBlobs, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.createRecord", s.handleCreateRecord, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.putRecord", s.handlePutRecord, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/"+createAgentNSID, s.handleCreateAgentXrpc, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.deleteRecord", s.handleDeleteRecord, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.applyWrites", s.handleApplyWrites, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.uploadBlob", s.handleRepoUploadBlob, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.importRepo", s.handleRepoImportRepo, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	method("com.atproto.repo.listMissingBlobs", s.handleListMissingBlobs, session...)
+	method("com.atproto.repo.createRecord", s.handleCreateRecord, session...)
+	method("com.atproto.repo.putRecord", s.handlePutRecord, session...)
+	method(createAgentNSID, s.handleCreateAgentXrpc, session...)
+	method("com.atproto.repo.deleteRecord", s.handleDeleteRecord, session...)
+	method("com.atproto.repo.applyWrites", s.handleApplyWrites, session...)
+	method("com.atproto.repo.uploadBlob", s.handleRepoUploadBlob, session...)
+	method("com.atproto.repo.importRepo", s.handleRepoImportRepo, session...)
 
 	// stupid silly endpoints
-	s.echo.GET("/xrpc/app.bsky.actor.getPreferences", s.handleActorGetPreferences, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/app.bsky.actor.putPreferences", s.handleActorPutPreferences, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/app.bsky.ageassurance.getState", s.handleAgeAssurance, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	method("app.bsky.actor.getPreferences", s.handleActorGetPreferences, session...)
+	method("app.bsky.actor.putPreferences", s.handleActorPutPreferences, session...)
+	method("app.bsky.notification.registerPush", s.handlePushRegistration, session...)
+	method("app.bsky.notification.unregisterPush", s.handlePushRegistration, session...)
+	method("app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, session...)
+	for nsid, rule := range readAfterWrites {
+		if !rule.brackets {
+			method(nsid, s.handleReadAfterWrite, session...)
+			continue
+		}
+		// As method does, but with bracketParams before anything else.
+		s.echo.GET("/xrpc/"+nsid, s.handleReadAfterWrite, append(append([]echo.MiddlewareFunc{
+			bracketParams, xrpc.CheckParams(lexicon.MethodFor(nsid)),
+		}, session...), refuseBody)...)
+	}
+	// The reference has no lexicon for this one.
+	xrpc.HandleMethod(s.echo, &lexicon.Method{NSID: "app.bsky.ageassurance.getState"}, s.handleAgeAssurance, session...)
 	// admin routes
-	s.echo.POST("/xrpc/com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.createInviteCodes", s.handleCreateInviteCodes, s.handleAdminMiddleware)
-	s.echo.GET("/xrpc/com.atproto.admin.getSubjectStatus", s.handleAdminGetSubjectStatus, s.handleModeratorMiddleware)
-	s.echo.POST("/xrpc/com.atproto.admin.updateSubjectStatus", s.handleAdminUpdateSubjectStatus, s.handleModeratorMiddleware)
+	method("com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)
+	method("com.atproto.server.createInviteCodes", s.handleCreateInviteCodes, s.handleAdminMiddleware)
+	method("com.atproto.admin.getSubjectStatus", s.handleAdminGetSubjectStatus, s.handleModeratorMiddleware)
+	method("com.atproto.admin.updateSubjectStatus", s.handleAdminUpdateSubjectStatus, s.handleModeratorMiddleware)
 
 	s.addSpaceRoutes()
 
 	// are there any routes that we should be allowing without auth? i dont think so but idk
-	s.echo.GET("/xrpc/*", s.handleProxy, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/*", s.handleProxy, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	s.echo.GET(proxyRoute, proxy)
+	s.echo.POST(proxyRoute, proxy)
+
+	xrpc.CompleteRoutes(s.echo)
 }
 
 // Migrate runs the database migrations Serve applies at startup, so offline
@@ -827,6 +879,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := gdb.AutoMigrate(
 		&models.Actor{},
 		&models.Repo{},
+		&models.PendingSignup{},
 		&models.InviteCode{},
 		&models.Token{},
 		&models.RefreshToken{},
@@ -852,6 +905,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	}
 	if err := dropUnusedRecordIndexes(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
+	}
+	if err := migrateBacklinks(gdb, s.logger); err != nil {
+		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
@@ -900,6 +956,22 @@ func parseListenAddr(addr string) (network, address string, err error) {
 	}
 
 	return "tcp", addr, nil
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr: addr,
+		// Bodies and responses have limits of their own, which allow for
+		// their size.
+		Handler:           defaultTransferLimits.handler(handler),
+		ReadHeaderTimeout: time.Minute,
+		IdleTimeout:       5 * time.Minute,
+		// Node's limits, so the reference's: 16 KiB of URL and headers, and 1000
+		// headers. Node doesn't count what separates them. Go does, and allows 4096
+		// bytes more than this, which is room for the separators of 1000 headers.
+		MaxHeaderBytes:      16 << 10,
+		MaxHeaderValueCount: 1000,
+	}
 }
 
 // serveListener binds addr for the HTTP server. TCP listeners explicitly
@@ -1022,12 +1094,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.httpd.Serve(ln) }()
 
-	backupCtx, stopBackups := context.WithCancel(ctx)
-	var backups sync.WaitGroup
-	backups.Go(func() { s.backupRoutine(backupCtx) })
+	routinesCtx, stopRoutines := context.WithCancel(ctx)
+	var routines sync.WaitGroup
+	routines.Go(func() { s.backupRoutine(routinesCtx) })
+	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
+	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.pendingSignupRoutine(routinesCtx) })
 	s.startSpaceWorkers()
-	go s.spacesMigrationRoutine(ctx)
-	go s.oauthTokenCleanupRoutine(ctx)
 
 	s.notifyRelays(crawlTriggerStartup)
 
@@ -1040,8 +1113,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "error", httpErr)
 	}
 
-	// Stop backups even if HTTP failed while the parent context was still live.
-	stopBackups()
+	// Stop the routines even if HTTP failed while the parent context was still
+	// live.
+	stopRoutines()
 	// Drain HTTP and hijacked relay streams within the same budget. Leave the
 	// database open for handlers that outlive the deadline.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)
@@ -1066,7 +1140,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	<-streamsDone
 	// SQLite can finish a disk sync after cancellation. Let it release the
 	// snapshot and journal before the process exits, even after HTTP drains.
-	backups.Wait()
+	routines.Wait()
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}

@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/haileyok/cocoon/identity"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/handles"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/jcalabro/atmos"
-	"github.com/labstack/echo/v4"
 )
 
 // handleDomainsFor normalizes the configured handle domains, defaulting to
@@ -56,69 +57,64 @@ func (s *Server) isServiceHandle(handle string) bool {
 	return false
 }
 
-type handleError struct {
-	code, message string
-	serverError   bool
+func errInvalidHandle(message string) error {
+	return xrpc.NewError(http.StatusBadRequest, "InvalidHandle", message)
 }
 
-func (e *handleError) respond(c echo.Context) error {
-	if e.serverError {
-		return helpers.ServerError(c, nil)
-	}
-	return c.JSON(400, map[string]string{"error": e.code, "message": e.message})
-}
-
-// normalizeAndValidateHandle runs the reference PDS's handle checks. A handle
-// off the handle domains needs an existing did that it already resolves to.
-func (s *Server) normalizeAndValidateHandle(ctx context.Context, handle, did string) (string, *handleError) {
-	parsed, err := atmos.ParseHandle(strings.TrimSpace(handle))
+// normalizeAndValidateHandle runs the reference PDS's checks of a handle that
+// an account asks for (account-manager.ts, handle/index.ts), and returns it in
+// lower case. A handle off the handle domains needs an existing did that it
+// already resolves to. keep is the handle the account has, if any: it stays
+// valid although names like it are no longer given out.
+func (s *Server) normalizeAndValidateHandle(ctx context.Context, handle, did, keep string) (string, error) {
+	parsed, err := atmos.ParseHandle(handle)
 	if err != nil {
-		return "", &handleError{code: "InvalidHandle", message: "Invalid handle"}
+		return "", errInvalidHandle("Invalid handle")
 	}
 	normalized := parsed.Normalize()
 	if !normalized.AllowedTLD() {
-		return "", &handleError{code: "InvalidHandle", message: "Handle TLD is invalid or disallowed"}
+		return "", errInvalidHandle("Handle TLD is invalid or disallowed")
 	}
 	h := normalized.String()
-	if h == strings.ToLower(s.config.Hostname) {
+	if h != keep && handles.HasSlur(h) {
+		return "", errInvalidHandle("Inappropriate language in handle")
+	}
+	errReserved := xrpc.NewError(http.StatusBadRequest, "HandleNotAvailable", "Reserved handle")
+	if h != keep && h == strings.ToLower(s.config.Hostname) {
 		// The hostname can sit under a handle domain, but it names the PDS.
-		return "", &handleError{code: "InvalidHandle", message: "Reserved handle"}
+		return "", errReserved
 	}
 
 	for _, d := range s.handleDomains() {
-		if !strings.HasSuffix(h, d) {
+		name, ok := strings.CutSuffix(h, d)
+		if !ok {
 			continue
 		}
-		name := strings.TrimSuffix(h, d)
 		switch {
 		case strings.Contains(name, "."):
-			return "", &handleError{code: "InvalidHandle", message: "Invalid characters in handle"}
+			return "", errInvalidHandle("Invalid characters in handle")
 		case len(name) < 3:
-			return "", &handleError{code: "InvalidHandle", message: "Handle too short"}
+			return "", errInvalidHandle("Handle too short")
 		case len(name) > 18:
-			return "", &handleError{code: "InvalidHandle", message: "Handle too long"}
+			return "", errInvalidHandle("Handle too long")
+		case h != keep && handles.Reserved(name):
+			return "", errReserved
 		}
 		return h, nil
 	}
 
 	if did == "" {
-		return "", &handleError{code: "UnsupportedDomain", message: "Not a supported handle domain"}
+		return "", xrpc.NewError(http.StatusBadRequest, "UnsupportedDomain", "Not a supported handle domain")
 	}
 	resolved, err := s.passport.ResolveHandle(ctx, h)
-	if err != nil {
-		if errors.Is(err, identity.ErrHandleNotFound) {
-			if s.logger != nil {
-				s.logger.With("name", "normalizeAndValidateHandle").Debug("handle does not resolve", "handle", h, "error", err)
-			}
-			return "", &handleError{code: "InvalidRequest", message: "External handle did not resolve to DID"}
-		}
-		if s.logger != nil {
-			s.logger.With("name", "normalizeAndValidateHandle").Error("error resolving handle", "handle", h, "error", err)
-		}
-		return "", &handleError{serverError: true}
+	if err != nil && !errors.Is(err, identity.ErrHandleNotFound) {
+		return "", xrpc.ErrInternal(fmt.Errorf("resolving handle %s: %w", h, err))
 	}
-	if resolved != did {
-		return "", &handleError{code: "InvalidRequest", message: "External handle did not resolve to DID"}
+	if err != nil {
+		s.logger.Debug("handle does not resolve", "handle", h, "error", err)
+	}
+	if err != nil || resolved != did {
+		return "", xrpc.ErrInvalidRequest("External handle did not resolve to DID")
 	}
 	return h, nil
 }

@@ -10,6 +10,7 @@ import (
 
 	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/hako/durafmt"
@@ -151,13 +152,7 @@ func (s *Server) liveOauthTokens(ctx context.Context, did string, sessionVersion
 	return live, nil
 }
 
-func clientHost(clientID string) string {
-	u, err := url.Parse(clientID)
-	if err != nil || u.Host == "" {
-		return clientID
-	}
-	return u.Hostname()
-}
+func clientHost(clientID string) string { return client.Host(clientID) }
 
 func (s *Server) clientDisplayCache() cache.Cache[string, clientDisplay] {
 	s.clientDisplayOnce.Do(func() {

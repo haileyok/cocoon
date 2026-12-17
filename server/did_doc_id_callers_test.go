@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/space"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -101,7 +103,7 @@ func TestSpaceTokenIssuerDidDocIdMismatch(t *testing.T) {
 	s.passport = mismatchedDidDocPassport(t)
 
 	_, err = s.verifySpaceToken(context.Background(), space.TokenCredential, credential)
-	var xe *xrpcError
+	var xe *xrpc.Error
 	if !errors.As(err, &xe) || xe.Status != 401 || xe.Name != "BadJwt" || !strings.HasPrefix(xe.Message, "Invalid credential token: ") {
 		t.Fatalf("credential: %#v", err)
 	}
@@ -116,5 +118,22 @@ func TestSpaceTokenIssuerDidDocIdMismatch(t *testing.T) {
 	_, err = s.verifySpaceToken(context.Background(), space.TokenCredential, credential)
 	if !errors.As(err, &xe) || xe.Status != 401 || xe.Name != "BadJwtIss" {
 		t.Fatalf("unresolvable issuer: %#v", err)
+	}
+}
+
+// Anyone can publish a DID document, and decoding base58 takes time that grows
+// with the square of its length: seconds for this one. didDocKey doesn't say why
+// it refuses a key, so only the time shows whether it was decoded.
+func TestDidDocKeyLongKeyIsCheap(t *testing.T) {
+	const did = "did:web:long.example"
+	doc := &identity.DidDoc{Id: did, VerificationMethods: []identity.DidDocVerificationMethod{{
+		Id: did + "#atproto", Type: "Multikey", Controller: did, PublicKeyMultibase: "z" + strings.Repeat("9", 900_000),
+	}}}
+	start := time.Now()
+	if _, ok := didDocKey(doc, "atproto"); ok {
+		t.Error("accepted")
+	}
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Errorf("took %v", took)
 	}
 }

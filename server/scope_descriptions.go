@@ -36,6 +36,7 @@ func describeScopes(scope string) []scopePermission {
 		rpc     []string
 		blob    []string
 		account []string
+		status  []string
 		ident   []string
 		include []string
 		other   []string
@@ -78,6 +79,10 @@ func describeScopes(scope string) []scopePermission {
 		case scopes.ResourceBlob:
 			blob = append(blob, raw)
 		case scopes.ResourceAccount:
+			if sc.AllowsAccount("status", "manage") {
+				status = append(status, raw)
+				continue
+			}
 			account = append(account, raw)
 		case scopes.ResourceIdentity:
 			ident = append(ident, raw)
@@ -132,6 +137,9 @@ func describeScopes(scope string) []scopePermission {
 	}
 	if len(account) > 0 {
 		add(scopePermission{Title: "Manage account settings", Detail: "Access account-level settings such as email or status.", Sensitive: true, Raw: account})
+	}
+	if len(status) > 0 {
+		add(scopePermission{Title: "Deactivate your account", Detail: "Take your account offline. To bring it back you need an app that signs in with your password.", Sensitive: true, Raw: status})
 	}
 	if len(ident) > 0 {
 		add(scopePermission{Title: "Change your identity", Detail: "Change your handle or DID document.", Sensitive: true, Raw: ident})

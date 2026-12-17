@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -27,16 +29,22 @@ func seedLocalIdentity(t *testing.T, s *Server, acct *testAccount) {
 	if err := cache.PutDid(acct.Handle, acct.Did); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.PutDoc(acct.Did, &identity.DidDoc{
+	doc := &identity.DidDoc{
 		Id:          acct.Did,
 		AlsoKnownAs: []string{"at://" + acct.Handle},
 		VerificationMethods: []identity.DidDocVerificationMethod{{
 			Id: acct.Did + "#atproto", Type: "Multikey", Controller: acct.Did, PublicKeyMultibase: pub.Multibase(),
 		}},
-	}); err != nil {
+	}
+	if err := cache.PutDoc(acct.Did, doc); err != nil {
 		t.Fatal(err)
 	}
-	s.passport = identity.NewPassport(nil, cache)
+	// A signature that fails is tried again with a fresh document.
+	plc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(doc)
+	}))
+	t.Cleanup(plc.Close)
+	s.passport = identity.NewPassport(nil, cache, identity.WithPlcURL(plc.URL))
 }
 
 // A createAccount service token for a DID this PDS already hosts must not
@@ -122,7 +130,8 @@ func TestGetServiceAuthRefusesSelfCreateAccount(t *testing.T) {
 			c.Set("scopes", scopes)
 		}
 		if err := s.authorizeEndpoint(c, s.handleServerGetServiceAuth); err != nil {
-			t.Fatalf("getServiceAuth: %v", err)
+			c.Echo().HTTPErrorHandler = xrpc.ErrorHandler
+			c.Error(err)
 		}
 		return rec.Code
 	}
