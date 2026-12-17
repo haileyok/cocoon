@@ -126,6 +126,9 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 		if err != nil {
 			return nil, err
 		}
+		if err := validateForClientID(u, metadata); err != nil {
+			return nil, err
+		}
 
 		cm.metadataCache.Set(u.href(), metadata, 10*time.Minute)
 	}
@@ -198,27 +201,11 @@ func validateAndParseMetadata(clientId string, b []byte) (*Metadata, error) {
 		return nil, &documentError{reason: "Unable to parse response as JSON", cause: err}
 	}
 
-	if metadata.ClientURI == "" {
-		u, err := url.Parse(metadata.ClientID)
-		if err != nil {
-			return nil, invalidMetadata("client_id does not match")
+	if metadata.ClientURI != "" {
+		u, err := parseWebURL(metadata.ClientURI)
+		if err != nil || isLocalHostname(u.host) {
+			return nil, invalidMetadata("client_uri hostname is invalid")
 		}
-		u.RawPath = ""
-		u.RawQuery = ""
-		metadata.ClientURI = u.String()
-	}
-
-	u, err := url.Parse(metadata.ClientURI)
-	if err != nil {
-		return nil, invalidMetadata("client_uri hostname is invalid")
-	}
-
-	if metadata.ClientName == "" {
-		metadata.ClientName = metadata.ClientURI
-	}
-
-	if isLocalHostname(u.Hostname()) {
-		return nil, invalidMetadata("client_uri hostname is invalid")
 	}
 
 	if metadata.Scope == "" {

@@ -34,3 +34,30 @@ func parseClientID(clientID string) (*webURL, error) {
 	}
 	return u, nil
 }
+
+// validateForClientID checks what metadata says about whose client it is against
+// where it was found (client-manager.ts validateDiscoverableClientMetadata).
+// Serving the document proves control of the client_id's site, and of no other.
+func validateForClientID(id *webURL, metadata *Metadata) error {
+	if metadata.ClientURI != "" {
+		u, err := parseWebURL(metadata.ClientURI)
+		if err != nil || u.origin() != id.origin() {
+			return invalidMetadata("client_uri must have the same origin as the client_id")
+		}
+		if u.path != id.path && !strings.HasPrefix(id.path, strings.TrimSuffix(u.path, "/")+"/") {
+			return invalidMetadata("client_uri must be a parent URL of the client_id")
+		}
+	}
+	return nil
+}
+
+// Host is the host of a client_id, to show to users. It is what a browser would
+// go to: an internationalised name is in its "xn--" form, so that it can't pass
+// for a name it looks like.
+func Host(clientID string) string {
+	u, err := parseWebURL(clientID)
+	if err != nil {
+		return clientID
+	}
+	return u.host
+}
