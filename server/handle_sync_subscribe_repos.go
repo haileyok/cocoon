@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/btcsuite/websocket"
+	"github.com/gorilla/websocket"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/metrics"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
@@ -50,7 +50,7 @@ var (
 // writeFrame writes one complete frame — the CBOR header followed by the body,
 // already encoded — to the relay connection.
 //
-// btcsuite/websocket buffers each frame inside the connection and flushes it
+// The websocket package buffers each frame inside the connection and flushes it
 // only when the writer is closed. A writer abandoned without Close is flushed
 // by the *next* NextWriter call rather than discarded, so a partial frame would
 // reach the relay and be read as a malformed event. Every error path here
@@ -182,7 +182,12 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 
 	logger := s.logger.With("component", "subscribe-repos-websocket")
 
-	conn, err := websocket.Upgrade(e.Response().Writer, e.Request(), e.Response().Header(), 1<<10, 1<<10)
+	upgrader := websocket.Upgrader{
+		ReadBufferSize: 1 << 10, WriteBufferSize: 1 << 10,
+		// The stream is public: a page of any origin may read it.
+		CheckOrigin: func(*http.Request) bool { return true },
+	}
+	conn, err := upgrader.Upgrade(e.Response().Writer, e.Request(), e.Response().Header())
 	if err != nil {
 		logger.Error("unable to establish websocket with relay", "error", err)
 		return err
@@ -253,6 +258,11 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	}
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(wsPongTimeout))
+	})
+	// Answer a close with its own code and reason, as the reference does.
+	conn.SetCloseHandler(func(code int, reason string) error {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(wsWriteTimeout))
+		return nil
 	})
 	// Mirrors the ping handler indigo's own relay uses downstream: keep
 	// answering pings, and treat transient write failures as survivable rather
