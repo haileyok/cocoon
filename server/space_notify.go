@@ -100,6 +100,9 @@ func (s *Server) fireNotifyRepoUpdate(ref space.Ref, did string, commit *spaceCo
 // retryably. It returns an error only when the retry could not be queued.
 func (s *Server) notifyAndQueue(ctx context.Context, body notifyRepoUpdateBody) error {
 	err := s.deliverNotify(ctx, body)
+	// A delivery that used up the deadline must still be queued.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	if err == nil {
 		s.clearNotifyRetry(ctx, body.Repo, body.Space, body.RepoRev)
 		return nil

@@ -114,6 +114,29 @@ func TestSpaceNotificationSurvivesAFailedAccountRead(t *testing.T) {
 	})
 }
 
+// A delivery that runs until its deadline leaves no time to queue the retry
+// with, and a slow DID lookup followed by a slow host does.
+func TestSpaceNotificationIsQueuedAfterItsDeadline(t *testing.T) {
+	n := newNotifNet(t)
+	n.pds1.s.spaceHTTP = &http.Client{Transport: backupTransport(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	commit := makeNotifCommit()
+	body, ok := n.notifyBody(n.spaceURI, n.writer.did, commit)
+	if !ok {
+		t.Fatal("could not build the notification body")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := n.pds1.s.notifyAndQueue(ctx, body); err != nil {
+		t.Error(err)
+	}
+	if row := notifRetryRow(t, n); row.RepoRev != commit.rev {
+		t.Fatalf("queued %+v, want %s", row, commit.rev)
+	}
+}
+
 // A pass that can't write down what came of a retry must not try it again and
 // again: the database may stay full for a while.
 func TestSpaceRetryPassEndsWhenTheDatabaseIsFull(t *testing.T) {
