@@ -53,7 +53,7 @@ func scopeRead(a *actor, sp, repo string) xres {
 // come back with is the missing record's.
 func scopeReadOK(t *testing.T, r xres) {
 	t.Helper()
-	if r.status == 403 && r.errName() == "InsufficientScope" {
+	if r.status == 403 && r.errName() == "ScopeMissingError" {
 		t.Fatalf("read was refused for scope, not for repo: %s", r.raw)
 	}
 	if r.status == 400 && r.errName() == "RepoNotFound" {
@@ -185,7 +185,7 @@ func TestSpaceScopeManagementGrants(t *testing.T) {
 
 	t.Run("creates a space only with manage=create", func(t *testing.T) {
 		body := map[string]any{"spaceType": testSpaceType, "skey": "oauth-create", "policy": memberPolicy(nil)}
-		expectErr(t, authOAuth(alice, grant("manage=update")).post("com.atproto.space.createSpace", body), 403, "InsufficientScope")
+		expectErr(t, authOAuth(alice, grant("manage=update")).post("com.atproto.space.createSpace", body), 403, "ScopeMissingError")
 		mustOK(t, authOAuth(alice, grant("manage=create")).post("com.atproto.space.createSpace", body))
 	})
 
@@ -193,7 +193,7 @@ func TestSpaceScopeManagementGrants(t *testing.T) {
 		sp := createSpace(t, alice, spaceOpts{})
 		body := map[string]any{"space": sp, "policy": memberPolicy(map[string]any{"publicRead": true})}
 
-		expectErr(t, authOAuth(alice, grant("manage=create")).post("com.atproto.space.updateSpace", body), 403, "InsufficientScope")
+		expectErr(t, authOAuth(alice, grant("manage=create")).post("com.atproto.space.updateSpace", body), 403, "ScopeMissingError")
 		mustOK(t, authOAuth(alice, grant("manage=update")).post("com.atproto.space.updateSpace", body))
 
 		// The policy really changed, so the grant gated the write rather than
@@ -208,7 +208,7 @@ func TestSpaceScopeManagementGrants(t *testing.T) {
 		sp := createSpace(t, alice, spaceOpts{skey: "oauth-delete"})
 		body := map[string]any{"space": sp}
 
-		expectErr(t, authOAuth(alice, grant("manage=update")).post("com.atproto.space.deleteSpace", body), 403, "InsufficientScope")
+		expectErr(t, authOAuth(alice, grant("manage=update")).post("com.atproto.space.deleteSpace", body), 403, "ScopeMissingError")
 		mustOK(t, authOAuth(alice, grant("manage=delete")).post("com.atproto.space.deleteSpace", body))
 		n.waitSpaceJobs()
 	})
@@ -216,10 +216,10 @@ func TestSpaceScopeManagementGrants(t *testing.T) {
 	t.Run("manages the member list and writer set only with manage=update", func(t *testing.T) {
 		sp := createSpace(t, alice, spaceOpts{members: []*actor{dan}})
 
-		expectErr(t, putMemberRes(authOAuth(alice, grant("manage=create")), sp, dan, true, false), 403, "InsufficientScope")
-		expectErr(t, removeWriter(authOAuth(alice, grant("manage=create")), sp, dan), 403, "InsufficientScope")
+		expectErr(t, putMemberRes(authOAuth(alice, grant("manage=create")), sp, dan, true, false), 403, "ScopeMissingError")
+		expectErr(t, removeWriter(authOAuth(alice, grant("manage=create")), sp, dan), 403, "ScopeMissingError")
 		expectErr(t, authOAuth(alice, grant("manage=create")).post("com.atproto.memberspace.removeMembers",
-			map[string]any{"space": sp, "dids": []string{dan.did}}), 403, "InsufficientScope")
+			map[string]any{"space": sp, "dids": []string{dan.did}}), 403, "ScopeMissingError")
 
 		oa := authOAuth(alice, grant("manage=update"))
 		mustOK(t, putMemberRes(oa, sp, dan, true, false))
@@ -234,8 +234,8 @@ func TestSpaceScopeManagementGrants(t *testing.T) {
 		// A write grant confers no read of the policy, and the export is the
 		// authority's own state too.
 		writeOnly := authOAuth(alice, grant("collection=*&action=create"))
-		expectErr(t, writeOnly.get("com.atproto.space.getSpace", map[string]string{"space": sp}), 403, "InsufficientScope")
-		expectErr(t, writeOnly.get("com.atproto.space.exportSpaceMeta", map[string]string{"space": sp}), 403, "InsufficientScope")
+		expectErr(t, writeOnly.get("com.atproto.space.getSpace", map[string]string{"space": sp}), 403, "ScopeMissingError")
+		expectErr(t, writeOnly.get("com.atproto.space.exportSpaceMeta", map[string]string{"space": sp}), 403, "ScopeMissingError")
 
 		reader := authOAuth(alice, grant("action=read_self"))
 		got := mustOK(t, reader.get("com.atproto.space.getSpace", map[string]string{"space": sp}))
@@ -253,7 +253,7 @@ func TestSpaceScopeManagementGrants(t *testing.T) {
 		// configuration, so it asks for both grants.
 		for _, params := range []string{"manage=create", "manage=update"} {
 			res := scopeRawPost(t, authOAuth(alice, grant(params)), "com.atproto.space.importSpaceMeta", starContentType, archive)
-			expectErr(t, res, 403, "InsufficientScope")
+			expectErr(t, res, 403, "ScopeMissingError")
 		}
 		mustOK(t, scopeRawPost(t, authOAuth(alice, grant("manage=create&manage=update")), "com.atproto.space.importSpaceMeta", starContentType, archive))
 	})
@@ -272,7 +272,7 @@ func TestSpaceScopeManagementGrants(t *testing.T) {
 			"collection=" + testCollection + "&collection=" + testCollectionAlt,
 		} {
 			res := scopeRawPost(t, authOAuth(alice, grant(params)), "com.atproto.space.importRepo", starContentType, archive)
-			expectErr(t, res, 403, "InsufficientScope")
+			expectErr(t, res, 403, "ScopeMissingError")
 		}
 		mustOK(t, scopeRawPost(t, authOAuth(alice, grant("collection=*")), "com.atproto.space.importRepo", starContentType, archive))
 	})
@@ -291,8 +291,8 @@ func TestSpaceScopeManagementGrants(t *testing.T) {
 			"the old type parameter": "atproto space?type=" + testSpaceType + "&authority=" + alice.did + "&collection=*&action=create",
 			"an empty positional":    "atproto space:?spaceType=" + testSpaceType + "&authority=" + alice.did + "&collection=*&action=create",
 		} {
-			if res := doWrite(authOAuth(alice, scope), sp, writeOpts{rkey: "unnamed-type"}); res.status != 403 || res.errName() != "InsufficientScope" {
-				t.Errorf("%s: want 403 InsufficientScope, got %d: %s", name, res.status, res.raw)
+			if res := doWrite(authOAuth(alice, scope), sp, writeOpts{rkey: "unnamed-type"}); res.status != 403 || res.errName() != "ScopeMissingError" {
+				t.Errorf("%s: want 403 ScopeMissingError, got %d: %s", name, res.status, res.raw)
 			}
 		}
 	})

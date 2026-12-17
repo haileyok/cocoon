@@ -69,7 +69,7 @@ func verifyRecordBlobs(ctx context.Context, tx *db.DB, entry models.Record, prev
 			Size       *int64
 			Untethered bool
 		}
-		if err := tx.Raw(ctx, "SELECT mime_type, size, COALESCE(untethered, false) AS untethered FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&rows).Error; err != nil {
+		if err := tx.Raw(ctx, "SELECT mime_type, size, COALESCE(untethered, false) AS untethered FROM blobs WHERE did = ? AND cid = ? AND "+notTakenDown, nil, did, c.Bytes(), did, c.String()).Scan(&rows).Error; err != nil {
 			return nil, err
 		}
 		if len(rows) == 0 {

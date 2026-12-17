@@ -32,8 +32,7 @@ func TestProxyHeaderDidReachesNoOtherPath(t *testing.T) {
 		"did:plc:abcdefghijklmnopqrstuvwx #svc",
 		"#svc",
 	} {
-		e, _ := newRequestContext(http.MethodGet, "/xrpc/app.bsky.actor.getProfile", "", map[string]string{"atproto-proxy": header})
-		if _, _, _, err := s.getAtprotoProxyEndpointFromRequest(e); err == nil {
+		if _, err := s.resolveProxyTarget(t.Context(), header); err == nil {
 			t.Errorf("%q: accepted", header)
 		}
 	}
@@ -44,9 +43,8 @@ func TestProxyHeaderDidReachesNoOtherPath(t *testing.T) {
 	}
 
 	// A well-formed DID is still looked up, at its own path.
-	e, _ := newRequestContext(http.MethodGet, "/xrpc/app.bsky.actor.getProfile", "", map[string]string{"atproto-proxy": "did:plc:abcdefghijklmnopqrstuvwx#svc"})
 	mu.Unlock()
-	_, _, _, _ = s.getAtprotoProxyEndpointFromRequest(e)
+	_, _ = s.resolveProxyTarget(t.Context(), "did:plc:abcdefghijklmnopqrstuvwx#svc")
 	mu.Lock()
 	if len(seen) != 1 || seen[0] != "/did:plc:abcdefghijklmnopqrstuvwx" {
 		t.Fatalf("PLC host was asked for %q, want /did:plc:abcdefghijklmnopqrstuvwx", seen)

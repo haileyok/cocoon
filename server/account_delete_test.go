@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +14,9 @@ import (
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	atcrypto "github.com/jcalabro/atmos/crypto"
+	"github.com/jcalabro/gt"
 	"gorm.io/gorm"
 )
 
@@ -27,17 +30,20 @@ func countWhere(t *testing.T, s *Server, table, cond string, args ...any) int64 
 	return n
 }
 
-// TestDeleteAccountRemovesOauthGrants: deleteAccount must remove the
-// account's OAuth tokens, their refresh-token replay history and its
+// TestDeleteAccountRemovesGrants: deleteAccount must remove the account's
+// sessions, its OAuth tokens, their refresh-token replay history and its
 // authorization requests. They are checked against session_version, which
 // restarts at 0 if the DID is recreated, so leftovers would work again.
-func TestDeleteAccountRemovesOauthGrants(t *testing.T) {
+func TestDeleteAccountRemovesGrants(t *testing.T) {
 	s := newTestServer(t)
 	s.evtman = s.newTestEvtman(t)
 	gone := s.createTestAccount(t, "gone.test")
 	kept := s.createTestAccount(t, "kept.test")
 
 	for _, a := range []*testAccount{gone, kept} {
+		mustCreateSession(t, s, a.Did)
+		legacy{s}.signIn(t, a.Did, accessScope, time.Now())
+		addAppPassword(t, s, a.Did, "app", false)
 		sub := a.Did
 		tok := provider.OauthToken{Sub: a.Did, ClientId: "https://client.example", Token: "at-" + a.Did, RefreshToken: "rt-" + a.Did, ExpiresAt: time.Now().Add(time.Hour)}
 		if err := s.db.Client().Create(&tok).Error; err != nil {
@@ -56,6 +62,11 @@ func TestDeleteAccountRemovesOauthGrants(t *testing.T) {
 	for _, c := range []struct {
 		table, cond string
 	}{
+		{"sessions", "did = ?"},
+		{"session_refresh_tokens", "did = ?"},
+		{"tokens", "did = ?"},
+		{"refresh_tokens", "did = ?"},
+		{"app_passwords", "did = ?"},
 		{"oauth_tokens", "sub = ?"},
 		{"oauth_authorization_requests", "sub = ?"},
 		{"oauth_used_refresh_tokens", "token_hash = 'used-' || ?"},
@@ -297,59 +308,11 @@ func TestRecreatedAccountRejectsOldCookie(t *testing.T) {
 	}
 }
 
-// TestDeleteAccountKeepsNewestEvent: if the deleted account owns the newest
-// event and the process dies (or persisting fails) before the #account
-// deleted event is written, the persister must still resume from the same
-// seq. Deleting the newest row would make it reuse seqs relays have seen,
-// or restart from the clock on an emptied table.
-func TestDeleteAccountKeepsNewestEvent(t *testing.T) {
-	ctx := context.Background()
-	s, did := newApplyWritesServer(t)
-	urepo, err := s.getRepoActorByDid(ctx, did)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range 2 {
-		rec := postRecord(fmt.Sprintf("post %d", i))
-		if _, err := s.repoman.applyWrites(ctx, urepo.Repo, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Record: &rec}}, nil, nil); err != nil {
-			t.Fatalf("applyWrites: %v", err)
-		}
-		if urepo, err = s.getRepoActorByDid(ctx, did); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var before []int64
-	if err := s.db.Client().Raw("SELECT seq FROM event_records ORDER BY seq").Scan(&before).Error; err != nil || len(before) != 2 {
-		t.Fatalf("setup: seqs %v, %v", before, err)
-	}
-
-	// The deletion transaction commits; the deletion event is never written.
-	if err := s.db.Client().Transaction(func(tx *gorm.DB) error { return s.deleteAccountState(tx, did) }); err != nil {
-		t.Fatal(err)
-	}
-
-	var after []int64
-	if err := s.db.Client().Raw("SELECT seq FROM event_records ORDER BY seq").Scan(&after).Error; err != nil {
-		t.Fatal(err)
-	}
-	if len(after) != 1 || after[0] != before[1] {
-		t.Fatalf("event seqs after deletion = %v, want only the newest %d", after, before[1])
-	}
-	restarted, err := NewDbPersister(s.db.Client(), time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if restarted.Seq != before[1] {
-		t.Fatalf("restarted persister resumes at %d, want %d", restarted.Seq, before[1])
-	}
-}
-
-// TestDeleteAccountLastWriterEventsPruned: on a quiet PDS a user posts and
-// then deletes their account, so their commit is the newest event when the
-// deletion transaction runs and survives its prune. Once the #account
-// deleted event is stored, replay must carry only that event. If storing it
-// fails, the commit must stay as the high-water mark.
-func TestDeleteAccountLastWriterEventsPruned(t *testing.T) {
+// TestDeleteAccountEventsAreWhole: on a quiet PDS a user posts and then deletes
+// their account, so their commit is the newest event. Replay must then carry
+// only the #account event, whose seq follows the ones relays have seen, also
+// after a restart. If the event can't be stored, nothing is deleted.
+func TestDeleteAccountEventsAreWhole(t *testing.T) {
 	for _, persistFails := range []bool{false, true} {
 		t.Run(map[bool]string{false: "persisted", true: "persist-fails"}[persistFails], func(t *testing.T) {
 			ctx := context.Background()
@@ -362,33 +325,29 @@ func TestDeleteAccountLastWriterEventsPruned(t *testing.T) {
 			if _, err := s.repoman.applyWrites(ctx, urepo.Repo, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Record: &rec}}, nil, nil); err != nil {
 				t.Fatalf("applyWrites: %v", err)
 			}
+			newest := s.evtpersister.Seq
+			want, code := "[account]", http.StatusOK
 			if persistFails {
+				want, code = "[commit]", http.StatusInternalServerError
 				if err := s.db.Client().Exec(`CREATE TRIGGER fail_event BEFORE INSERT ON event_records BEGIN SELECT RAISE(ABORT, 'test failure'); END`).Error; err != nil {
 					t.Fatal(err)
 				}
 			}
 
-			deleteTestAccount(t, s, &testAccount{Did: did, Password: "correct-horse-battery-staple"}, http.StatusOK)
+			deleteTestAccount(t, s, &testAccount{Did: did, Password: "correct-horse-battery-staple"}, code)
 
-			var types []string
-			if err := s.evtpersister.Playback(ctx, 0, func(e *firehose.Event) error {
-				typ, d, _, err := e.MarshalStored()
-				if err != nil {
-					return err
-				}
-				if d == did {
-					types = append(types, typ)
-				}
-				return nil
-			}); err != nil {
+			if got := fmt.Sprint(eventTypesFor(t, s, did)); got != want {
+				t.Errorf("replay for the deleted account = %s, want %s", got, want)
+			}
+			if n := countWhere(t, s, "records", "did = ?", did); (n == 1) != persistFails {
+				t.Errorf("%d records are left", n)
+			}
+			restarted, err := NewDbPersister(s.db.Client(), time.Hour)
+			if err != nil {
 				t.Fatal(err)
 			}
-			want := "[account]"
-			if persistFails {
-				want = "[commit]"
-			}
-			if got := fmt.Sprint(types); got != want {
-				t.Fatalf("replay for the deleted account = %s, want %s", got, want)
+			if restarted.Seq < newest || !persistFails && restarted.Seq != newest+1 {
+				t.Errorf("a restarted persister resumes at %d after %d", restarted.Seq, newest)
 			}
 		})
 	}
@@ -417,4 +376,125 @@ func TestDeleteAccountMissingSpaceTable(t *testing.T) {
 	if n := countWhere(t, s, "repos", "did = ?", a.Did); n != 0 {
 		t.Fatal("account not deleted")
 	}
+}
+
+// TestInterruptedDeletionIsFinished: if the server stops once an account is
+// gone and before its repo and blobs are, they are removed later, and not
+// after the DID has come back with a new repo.
+func TestInterruptedDeletionIsFinished(t *testing.T) {
+	batch := accountDeletionBatch
+	accountDeletionBatch = 2
+	t.Cleanup(func() { accountDeletionBatch = batch })
+	ctx := context.Background()
+	left := []string{
+		"blocks", "records", "public_blob_refs", "public_blob_indices", "blobs", "takedowns", "account_deletions",
+		"space_records", "space_record_blobs", "space_record_oplogs", "memberspace_members", "space_writers",
+	}
+	eachBackend(t, func(t *testing.T, backend string) {
+		next := signupDBs(t, backend)
+		for _, returns := range []bool{false, true} {
+			t.Run(map[bool]string{false: "gone", true: "returns"}[returns], func(t *testing.T) {
+				w := newSignupWorld(t, next(), "brought")
+				defer w.stopRelay()
+				did, failure := w.signUp(ctx, nil)
+				if failure != "" {
+					t.Fatal(failure)
+				}
+				// More rows than one batch removes, for it and for another.
+				const other = "did:plc:otheraccountotheraccount"
+				for _, owner := range []string{did, other} {
+					for i := range 5 {
+						key := fmt.Sprint(i)
+						blob := models.Blob{Did: owner, Cid: []byte("blob " + key), CreatedAt: "now", Storage: "sqlite"}
+						for _, row := range []any{
+							&models.Block{Did: owner, Cid: []byte("block " + key), Rev: "1", Value: []byte("x")},
+							&models.Record{Did: owner, Nsid: "a.b.c", Rkey: key},
+							&models.PublicBlobRef{Did: owner, Nsid: "a.b.c", Rkey: key, BlobCid: key},
+							&blob,
+							&models.Takedown{Did: owner, Subject: key},
+							&models.SpaceRecord{Uri: owner + key, Did: owner, Space: "s", Collection: "a.b.c", Rkey: key, Value: []byte("x")},
+							&models.SpaceRecordBlob{Did: owner, BlobCid: "same", RecordUri: owner + key},
+							&models.SpaceRecordOplog{Did: owner, Space: "s", Rev: "1", Idx: i, Uri: owner + key},
+							&models.MemberspaceMember{Did: owner, Space: "s", MemberDid: key},
+							&models.SpaceWriter{Did: owner, Space: "s", WriterDid: key, Data: []byte("x")},
+						} {
+							if err := w.s.db.Create(ctx, row, nil).Error; err != nil {
+								t.Fatal(err)
+							}
+						}
+						for idx := range 3 {
+							if err := w.s.db.Client().Exec("INSERT INTO blob_parts (blob_id, idx, data) VALUES (?, ?, ?)", blob.ID, idx, []byte("x")).Error; err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				}
+
+				// An older version, after a rollback, doesn't know of unfinished
+				// deletions and can create the account again. The clean-up must
+				// not touch what is stored, and must not try again for ever.
+				if err := w.s.db.Create(ctx, &models.AccountDeletion{Did: did}, nil).Error; err != nil {
+					t.Fatal(err)
+				}
+				blocks := countWhere(t, w.s, "blocks", "did = ?", did)
+				if err := w.s.finishAccountDeletions(ctx); err != nil || countWhere(t, w.s, "blocks", "did = ?", did) != blocks || countWhere(t, w.s, "account_deletions", "did = ?", did) != 0 {
+					t.Fatalf("cleaning up after an account that came back: %v", err)
+				}
+
+				for i := range 5 {
+					if err := w.s.evtpersister.Persist(ctx, &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did, Handle: gt.Some(fmt.Sprint(i, ".test"))}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := w.s.evtpersister.Persist(ctx, &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: other}}); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := w.s.unlinkAccount(ctx, did, &models.Repo{}, nil); err != nil {
+					t.Fatal(err)
+				}
+				// One that was on its way must not pass for the deletion.
+				if err := w.s.evtpersister.Persist(ctx, &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}}); err != nil {
+					t.Fatal(err)
+				}
+				if n := countWhere(t, w.s, "blocks", "did = ?", did); n < 5 {
+					t.Fatalf("setup: %d blocks are left to remove", n)
+				}
+				if returns {
+					w.reserveBroughtKeys()
+					if _, failure := w.signUp(ctx, nil); failure != "" {
+						t.Fatalf("signing up again: %s", failure)
+					}
+				}
+				if err := w.s.finishAccountDeletions(ctx); err != nil {
+					t.Fatal(err)
+				}
+
+				// An account that comes back has no more events until it is
+				// activated.
+				if got, want := eventTypesFor(t, w.s, did), []string{firehose.TypeAccount, firehose.TypeIdentity}; !slices.Equal(got, want) {
+					t.Errorf("the account's events are %v, want the deletion and what came after it", got)
+				}
+				if n := countWhere(t, w.s, "event_records", "did = ?", other); n != 1 {
+					t.Errorf("%d events of another account are left, want 1", n)
+				}
+
+				for _, table := range left {
+					want := int64(0)
+					if returns && table == "blocks" {
+						want = 2 // the empty repo's commit and tree
+					}
+					if n := countWhere(t, w.s, table, "did = ?", did); n != want {
+						t.Errorf("%s has %d rows of the account, want %d", table, n, want)
+					}
+					if n := countWhere(t, w.s, table, "did = ?", other); n != 5 && table != "public_blob_indices" && table != "account_deletions" {
+						t.Errorf("%s has %d rows of another account, want 5", table, n)
+					}
+				}
+				if n := countWhere(t, w.s, "blob_parts", "1 = 1"); n != 15 {
+					t.Errorf("%d blob parts are left, want the other account's 15", n)
+				}
+			})
+		}
+	})
 }

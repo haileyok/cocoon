@@ -133,10 +133,39 @@ func (l *entryList) remove(e *limitEntry, slot int) {
 	e.links[slot] = entryLink{}
 }
 
+// limitStatus is what came of one event, and where that leaves the limit that
+// is nearest to refusing the next.
+type limitStatus struct {
+	ok        bool
+	limit     rateLimit
+	remaining int
+	resets    time.Time // when the window ends
+}
+
+// tighter returns whichever of a and b says more about when the client may
+// call: the refusal that lasts longer, or else the one with less left.
+func (a limitStatus) tighter(b limitStatus) limitStatus {
+	switch {
+	case a.ok != b.ok:
+		if a.ok {
+			return b
+		}
+		return a
+	case !a.ok && b.resets.After(a.resets), a.ok && b.remaining < a.remaining:
+		return b
+	}
+	return a
+}
+
 // allow records one event for key if every limit in r allows it, and reports
 // whether it did.
 func (p *limitPool) allow(r limitRule, key string, now time.Time) bool {
-	return p.take(r, now, key, "", false)
+	return p.count(r, key, now).ok
+}
+
+// count is allow, with the details.
+func (p *limitPool) count(r limitRule, key string, now time.Time) limitStatus {
+	return p.take(r, now, key, "", false, true)
 }
 
 // allowClient records one event from the client at ip, keyed by prefix and
@@ -149,17 +178,28 @@ func (p *limitPool) allow(r limitRule, key string, now time.Time) bool {
 // neighbour who spends the /48's budget blocks the others for that window at
 // most, not for a day.
 func (p *limitPool) allowClient(r limitRule, prefix, ip string, now time.Time) bool {
-	host, site, ok := clientKeys(ip)
-	if !ok {
-		return p.take(r, now, prefix+host, "", false)
-	}
-	return p.take(r, now, prefix+host, prefix+site, true)
+	return p.countClient(r, prefix, ip, now).ok
 }
 
-func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite bool) bool {
+// countClient is allowClient, with the details.
+func (p *limitPool) countClient(r limitRule, prefix, ip string, now time.Time) limitStatus {
+	host, site, ok := clientKeys(ip)
+	return p.take(r, now, prefix+host, prefix+site, ok, true)
+}
+
+// peekClient reports whether countClient would allow an event, and if not, the
+// details, without recording one.
+func (p *limitPool) peekClient(r limitRule, prefix, ip string, now time.Time) limitStatus {
+	host, site, ok := clientKeys(ip)
+	return p.take(r, now, prefix+host, prefix+site, ok, false)
+}
+
+// take counts an event for key, and for site if withSite, if there is room for
+// it. Without charge it only says whether there is.
+func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite, charge bool) limitStatus {
 	for _, lim := range r.limits {
 		if lim.limit < 1 {
-			return false
+			return limitStatus{limit: lim, resets: now.Add(lim.window)}
 		}
 	}
 	p.mu.Lock()
@@ -180,36 +220,46 @@ func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite 
 	if withSite {
 		n = 2
 	}
-	ok := true
+	status := limitStatus{ok: true}
 	for i := range counts[:n] {
 		c := &counts[i]
 		c.tier.dropFinished(p.windows[:p.nwin], now)
 		c.e = c.tier.entries[c.key]
-		if c.e != nil && !c.e.hasRoom(r.limits, c.windows, c.factor, now) {
-			ok = false
+		if c.e != nil {
+			if st := c.e.status(r.limits, c.windows, c.factor, 0, now); !st.ok {
+				status = st.tighter(status)
+			}
 		}
 	}
-	if !ok {
+	if !status.ok {
 		for _, c := range counts[:n] {
 			if c.e != nil {
 				c.tier.touch(c.e)
 			}
 		}
-		return false
+		return status
+	}
+	if !charge {
+		return status
 	}
 	maxKeys := r.maxKeys
 	if maxKeys == 0 {
 		maxKeys = defaultPoolKeys
 	}
-	for _, c := range counts[:n] {
+	for i, c := range counts[:n] {
 		if c.e == nil {
 			c.e = c.tier.admit(c.key, maxKeys)
 		}
 		c.tier.charge(c.e, r.limits, c.windows, now)
 		c.tier.heat(c.e, r.hotAt, now, r.limits)
 		c.tier.touch(c.e)
+		if st := c.e.status(r.limits, c.windows, c.factor, 1, now); i == 0 {
+			status = st
+		} else {
+			status = status.tighter(st)
+		}
 	}
-	return true
+	return status
 }
 
 // checkRule panics if r can't be used with the pool. A rule with a hotAt
@@ -284,18 +334,29 @@ func shortestWindow(limits []rateLimit) int {
 	return s
 }
 
-// hasRoom reports whether each live window of e in windows (a bit per
-// window) is under its limit times factor.
-func (e *limitEntry) hasRoom(limits []rateLimit, windows uint8, factor int, now time.Time) bool {
+// status is the state of e's windows (a bit per window), each allowed its limit
+// times factor. The events counted just now are not held against it.
+func (e *limitEntry) status(limits []rateLimit, windows uint8, factor, counted int, now time.Time) limitStatus {
+	var tightest limitStatus
+	first := true
 	for i, lim := range limits {
 		if windows&(1<<i) == 0 {
 			continue
 		}
-		if now.Sub(e.starts[i]) < lim.window && e.counts[i] >= lim.limit*factor {
-			return false
+		lim.limit *= factor
+		st := limitStatus{ok: true, limit: lim, remaining: lim.limit, resets: now.Add(lim.window)}
+		if now.Sub(e.starts[i]) < lim.window {
+			st.remaining = max(lim.limit-e.counts[i], 0)
+			st.ok = e.counts[i]-counted < lim.limit
+			st.resets = e.starts[i].Add(lim.window)
+		}
+		if first {
+			tightest, first = st, false
+		} else {
+			tightest = tightest.tighter(st)
 		}
 	}
-	return true
+	return tightest
 }
 
 // charge counts one event in each window of e in windows (a bit per

@@ -4,19 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/smtp"
-	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/domodwyer/mailyak/v3"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
 	atcrypto "github.com/jcalabro/atmos/crypto"
@@ -164,7 +163,7 @@ func TestRequestPasswordResetCannotLockOutVictim(t *testing.T) {
 	}
 
 	// A sustained attacker asks for the victim's address every minute, from
-	// fresh clients, for two hours: past the code's ten-minute TTL and its
+	// fresh clients, for two hours: past the code's fifteen-minute TTL and its
 	// one-hour lifetime. A mail goes out every two minutes, so at every
 	// moment the victim's mailbox holds a code that is still valid.
 	for minute := 1; minute <= 120; minute++ {
@@ -312,43 +311,66 @@ func TestResetPasswordLimitsAttempts(t *testing.T) {
 	}
 }
 
-// Reset mail for requests without a session waits in a bounded queue: a mail
-// server that stalls holds up one sender, not a goroutine per request.
+// Reset mail for requests without a session waits in a queue. While the mail
+// server stalls there is one connection to it, however many ask, and one mail
+// waiting for each address, so nobody can fill the queue by naming one address
+// again and again.
 func TestRequestPasswordResetMailIsBounded(t *testing.T) {
 	s, _ := recoveryServer(t)
-	s.mail = mailyak.New("127.0.0.1:1", smtp.PlainAuth("", "u", "p", "127.0.0.1"))
-	s.mailLk = &sync.Mutex{}
-	// Hold the mail lock, as a slow SMTP send would.
-	s.mailLk.Lock()
-	unlocked := false
-	defer func() {
-		if !unlocked {
-			s.mailLk.Unlock()
-		}
-	}()
-
-	const accounts, perAccount = 10, 10
+	s.smtpAddr = "127.0.0.1:1"
+	dialled, release := make(chan struct{}, 1000), make(chan struct{})
+	s.smtpDial = func(context.Context, string, string) (net.Conn, error) {
+		dialled <- struct{}{}
+		<-release // a mail server that stalls
+		return nil, errors.New("no mail server")
+	}
+	now := time.Now()
+	s.limitClock = func() time.Time { return now }
+	const accounts, rounds = 3, resetMailQueueSize + 5
 	var emails []string
 	for i := range accounts {
 		emails = append(emails, s.createTestAccount(t, fmt.Sprintf("mailbound%d.pds.test", i)).Email)
 	}
-	before := runtime.NumGoroutine()
-	for i := range accounts * perAccount {
-		addr := fmt.Sprintf("192.0.2.%d:4000", i)
-		if code := resetRequestFrom(s, addr, emails[i%accounts]); code != 200 {
-			t.Fatalf("request %d: %d, want 200", i+1, code)
+	ask := func(client int, email string) {
+		t.Helper()
+		if code := resetRequestFrom(s, fmt.Sprintf("192.0.%d.%d:4000", client/250, client%250), email); code != 200 {
+			t.Fatalf("a request for %s: %d, want 200", email, code)
 		}
 	}
-	if grown := runtime.NumGoroutine() - before; grown > 5 {
-		t.Fatalf("%d goroutines left waiting to send mail for %d requests", grown, accounts*perAccount)
+	ask(0, emails[0])
+	<-dialled // the sender is busy with the first mail from here on
+
+	// Each round is past the pause that an address has between two mails.
+	for round := 1; round <= rounds; round++ {
+		now = now.Add(resetMailboxLimits[0].window + time.Second)
+		ask(round, emails[0])
+		if n := len(s.resetMail.mailboxes); n != 1 {
+			t.Fatalf("%d requests for one address left %d mails waiting, want 1", round, n)
+		}
 	}
-	s.mailLk.Unlock()
-	unlocked = true
+	for i, email := range emails[1:] {
+		ask(rounds+1+i, email)
+	}
+	if n := len(s.resetMail.mailboxes); n != accounts {
+		t.Errorf("%d mails wait, want one for each of %d addresses", n, accounts)
+	}
+	if n := len(dialled); n != 0 {
+		t.Errorf("%d more connections while the first stalls, want none", n)
+	}
+
+	// Then each address gets its mail.
+	close(release)
+	for i := range accounts {
+		select {
+		case <-dialled:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d mails sent after the first, want %d", i, accounts)
+		}
+	}
 }
 
-// The queue's one sender survives a send that fails or panics, and holds at
-// most one message per mailbox.
-func TestMailQueueSurvivesFailuresAndDropsDuplicates(t *testing.T) {
+// The queue's one sender survives a send that fails or panics.
+func TestMailQueueSurvivesFailures(t *testing.T) {
 	var q mailQueue
 	release := make(chan struct{})
 	started := make(chan struct{})
@@ -356,11 +378,8 @@ func TestMailQueueSurvivesFailuresAndDropsDuplicates(t *testing.T) {
 		t.Fatal("first mail refused")
 	}
 	<-started
-	if !q.enqueue("dup@test.invalid", func() { panic("smtp library bug") }) {
+	if !q.enqueue("panics@test.invalid", func() { panic("smtp library bug") }) {
 		t.Fatal("mail refused")
-	}
-	if q.enqueue("DUP@test.invalid", func() {}) {
-		t.Fatal("a second mail for a mailbox already queued was accepted")
 	}
 	done := make(chan struct{})
 	if !q.enqueue("after@test.invalid", func() { close(done) }) {
@@ -374,7 +393,7 @@ func TestMailQueueSurvivesFailuresAndDropsDuplicates(t *testing.T) {
 	}
 	// Once sent, a mailbox can be queued again.
 	again := make(chan struct{})
-	if !q.enqueue("dup@test.invalid", func() { close(again) }) {
+	if !q.enqueue("panics@test.invalid", func() { close(again) }) {
 		t.Fatal("mailbox still marked queued after its mail was sent")
 	}
 	select {
@@ -384,8 +403,8 @@ func TestMailQueueSurvivesFailuresAndDropsDuplicates(t *testing.T) {
 	}
 }
 
-// An SMTP server that accepts and then says nothing can't hold the sender,
-// and mailLk with it, for good.
+// An SMTP server that accepts and then says nothing can't hold the sender for
+// good.
 func TestSendMailTimesOut(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -414,8 +433,6 @@ func TestSendMailTimesOut(t *testing.T) {
 	})
 
 	s := newTestServer(t)
-	s.mail = mailyak.New(ln.Addr().String(), nil)
-	s.mailLk = &sync.Mutex{}
 	s.smtpAddr = ln.Addr().String()
 	s.smtpTimeout = 200 * time.Millisecond
 	result := make(chan error, 1)
@@ -715,9 +732,18 @@ func TestCreateAccountKeepsKemReservationOnFailure(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("reserve kem: %d %s", code, resp)
 	}
-	// bcrypt refuses passwords over 72 bytes, after the keys are chosen.
-	if rec := createMigratingAccount(t, s, did, k, strings.Repeat("x", 73)); rec.Code != 500 {
-		t.Fatalf("expected the password-hashing failure: %d %s", rec.Code, rec.Body.String())
+	if err := s.db.Exec(t.Context(), "INSERT INTO invite_codes (code, did, remaining_use_count) VALUES ('mover-invite', 'admin', 1)", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	// The database refuses the account, after the keys are chosen.
+	if err := s.db.Client().Exec("CREATE TRIGGER refuse BEFORE INSERT ON repos BEGIN SELECT RAISE(ABORT, 'disk full'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	if rec := createMigratingAccount(t, s, did, k, "correct-horse-battery-staple"); rec.Code != 500 {
+		t.Fatalf("expected the database's refusal: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := s.db.Client().Exec("DROP TRIGGER refuse").Error; err != nil {
+		t.Fatal(err)
 	}
 	if n := countKemReservations(t, s); n != 1 {
 		t.Fatalf("failed createAccount removed the KEM reservation: %d rows", n)
@@ -727,5 +753,31 @@ func TestCreateAccountKeepsKemReservationOnFailure(t *testing.T) {
 	}
 	if n := countKemReservations(t, s); n != 0 {
 		t.Fatalf("consumed KEM reservation kept: %d rows", n)
+	}
+}
+
+// While one mail waits, another for the same mailbox replaces it. They carry
+// the same code, except that a code an hour old is replaced by the request
+// that finds it: the mail that waited then took the dead code to the mailbox,
+// and the new code was never sent.
+func TestMailQueueSendsTheLatestMail(t *testing.T) {
+	var q mailQueue
+	busy, sent := make(chan struct{}), make(chan string, 10)
+	if !q.enqueue("first@test.invalid", func() { <-busy; sent <- "first" }) {
+		t.Fatal("not queued")
+	}
+	for _, code := range []string{"old", "new"} {
+		if !q.enqueue("victim@test.invalid", func() { sent <- code }) {
+			t.Errorf("the mail with the %s code was not queued", code)
+		}
+	}
+	q.enqueue("last@test.invalid", func() { sent <- "last" })
+	close(busy)
+	var got []string
+	for len(got) == 0 || got[len(got)-1] != "last" {
+		got = append(got, <-sent)
+	}
+	if want := []string{"first", "new", "last"}; !slices.Equal(got, want) {
+		t.Errorf("sent %v, want %v", got, want)
 	}
 }

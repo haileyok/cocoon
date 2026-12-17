@@ -10,6 +10,7 @@ import (
 
 	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/hako/durafmt"
@@ -59,8 +60,9 @@ const pruneAuthorizationRequestsBatchSQL = "DELETE FROM oauth_authorization_requ
 	"SELECT id FROM oauth_authorization_requests WHERE expires_at < ? ORDER BY expires_at LIMIT ?)"
 
 // pruneAuthorizationRequestsBatchSQLite is the batch for SQLite, which stores
-// expires_at as text: the time in its own zone, the server's local zone for
-// a time from time.Now, with the offset, as in "2026-11-01 01:10:00.5-05:00".
+// expires_at as text. Cocoon writes it in UTC (see sqliteDriver), but rows
+// from earlier versions have the server's local zone with its offset, as in
+// "2026-11-01 01:10:00.5-05:00", and a rollback brings more of them.
 // A text comparison misorders times written at different offsets. After
 // clocks go back, a request that expires at 01:10 EST sorts before a cutoff
 // of 01:50 EDT, 20 minutes earlier, and a server moved from
@@ -151,13 +153,7 @@ func (s *Server) liveOauthTokens(ctx context.Context, did string, sessionVersion
 	return live, nil
 }
 
-func clientHost(clientID string) string {
-	u, err := url.Parse(clientID)
-	if err != nil || u.Host == "" {
-		return clientID
-	}
-	return u.Hostname()
-}
+func clientHost(clientID string) string { return client.Host(clientID) }
 
 func (s *Server) clientDisplayCache() cache.Cache[string, clientDisplay] {
 	s.clientDisplayOnce.Do(func() {

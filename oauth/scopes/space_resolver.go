@@ -191,6 +191,16 @@ func SpaceCollectionsFromLexicon(doc map[string]any) ([]string, error) {
 	return d.Collections, nil
 }
 
+// UnresolvedError is returned for a lexicon that a scope names and that could
+// not be used.
+type UnresolvedError struct {
+	Nsid string
+	Err  error
+}
+
+func (e *UnresolvedError) Error() string { return fmt.Sprintf("lexicon %s: %v", e.Nsid, e.Err) }
+func (e *UnresolvedError) Unwrap() error { return e.Err }
+
 // ExpandSpaceCollections rewrites bare space:<type> grants to carry the
 // type's declared collections, as the reference's token issuance does.
 //
@@ -211,7 +221,7 @@ func ExpandSpaceCollections(ctx context.Context, r SpaceTypeResolver, grants []s
 		cols, err := r.ResolveSpaceCollections(ctx, p.Type)
 		if err != nil {
 			if firstErr == nil {
-				firstErr = fmt.Errorf("space type %q: %w", p.Type, err)
+				firstErr = &UnresolvedError{Nsid: p.Type, Err: err}
 			}
 			continue
 		}

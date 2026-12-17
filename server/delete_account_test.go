@@ -25,10 +25,11 @@ func deleteAccountFrom(s *Server, remoteAddr, did, password, token string) *http
 	return w
 }
 
+// setDeleteCode stores code in upper case, as the server does.
 func setDeleteCode(t *testing.T, s *Server, did, code string) {
 	t.Helper()
 	if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", did).Updates(map[string]any{
-		"account_delete_code": code, "account_delete_code_expires_at": time.Now().Add(time.Hour),
+		"account_delete_code": strings.ToUpper(code), "account_delete_code_expires_at": time.Now().Add(time.Hour),
 	}).Error; err != nil {
 		t.Fatal(err)
 	}

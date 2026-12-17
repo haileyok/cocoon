@@ -18,9 +18,12 @@ import (
 	"github.com/go-playground/validator"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
+	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
@@ -37,6 +40,13 @@ const (
 // testServerHooks holds, by test name, a function newTestServer runs on the
 // migrated database of each server it builds in that test's subtests.
 var testServerHooks sync.Map
+
+func init() {
+	password.LowerCostInTests()
+	// A server can be anywhere, and what it sends must not show it. Set before
+	// any goroutine reads the clock.
+	time.Local = time.FixedZone("elsewhere", 3*60*60)
+}
 
 // onSubtestServers runs hook on the database of every server newTestServer
 // builds in t's subtests, until t ends.
@@ -57,7 +67,7 @@ func newTestServer(t *testing.T) *Server {
 	dbPath := filepath.Join(t.TempDir(), "cocoon-test.db")
 	// Match production: every pooled connection waits for writers, and
 	// transactions reserve the write lock before reading a snapshot.
-	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_busy_timeout=10000&_txlock=immediate"), &gorm.Config{
+	gdb, err := gorm.Open(sqlite.New(sqlite.Config{DriverName: SQLiteDriverName, DSN: dbPath + "?_busy_timeout=10000&_txlock=immediate"}), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
 	})
 	if err != nil {
@@ -70,7 +80,14 @@ func newTestServer(t *testing.T) *Server {
 	if err := dbw.AutoMigrate(
 		&models.Actor{},
 		&models.Repo{},
+		&models.PendingSignup{},
+		&models.AccountDeletion{},
 		&models.InviteCode{},
+		&models.InviteCodeUse{},
+		&models.Takedown{},
+		&models.Session{},
+		&models.SessionRefreshToken{},
+		&models.AppPassword{},
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
@@ -85,8 +102,12 @@ func newTestServer(t *testing.T) *Server {
 		&provider.OauthToken{},
 		&provider.OauthUsedRefreshToken{},
 		&provider.OauthAuthorizationRequest{},
+		&models.EventRecord{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
+	}
+	if err := migrateBacklinks(gdb, slog.Default()); err != nil {
+		t.Fatalf("migrate backlinks: %v", err)
 	}
 	if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
 		t.Fatalf("migrate spaces: %v", err)
@@ -115,11 +136,12 @@ func newTestServer(t *testing.T) *Server {
 	}
 
 	return &Server{
-		db:         dbw,
-		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		privateKey: pkey,
-		publicJwk:  publicJwk,
-		publicKid:  publicKid,
+		evtpersister: &DbPersister{Db: gdb},
+		db:           dbw,
+		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		privateKey:   pkey,
+		publicJwk:    publicJwk,
+		publicKid:    publicKid,
 		config: &config{
 			Version:          "test",
 			Did:              testDid,
@@ -261,11 +283,35 @@ func TestHarnessSmoke(t *testing.T) {
 func TestRequestContextValidatorWired(t *testing.T) {
 	c, _ := newRequestContext(http.MethodPost, "/", `{}`, nil)
 
-	var req ComAtprotoServerCreateSessionRequest
+	var req struct {
+		Name string `json:"name" validate:"required"`
+	}
 	if err := c.Bind(&req); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
 	if err := c.Validate(req); err == nil {
-		t.Fatal("expected validation error for empty identifier/password")
+		t.Fatal("expected validation error for an empty name")
 	}
+}
+
+// initializeGenesisRepo gives an account a test stored by itself the empty
+// repo that signing up gives it.
+func (s *Server) initializeGenesisRepo(ctx context.Context, did string, signingKey []byte) (cbor.CID, string, error) {
+	genesis, err := newGenesisRepo(did, signingKey)
+	if err != nil {
+		return cbor.CID{}, "", err
+	}
+	if err := sqlite_blockstore.New(ctx, did, s.db).PutMany(genesis.blocks); err != nil {
+		return cbor.CID{}, "", err
+	}
+	return genesis.root, genesis.rev, s.UpdateRepo(ctx, did, genesis.root, genesis.rev)
+}
+
+// registerSpacesMigration and consumeInviteCode outside a transaction.
+func (s *Server) registerSpacesMigration(ctx context.Context, did string, deactivated bool) error {
+	return registerSpacesMigration(ctx, s.db, did, deactivated)
+}
+
+func (s *Server) consumeInviteCode(ctx context.Context, code string) (bool, error) {
+	return consumeInviteCode(ctx, s.db, code, "did:plc:"+code)
 }

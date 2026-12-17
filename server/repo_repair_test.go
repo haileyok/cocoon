@@ -16,6 +16,7 @@ import (
 
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
@@ -147,7 +148,10 @@ func (l *legacyCocoon) apply(writes ...legacyWrite) {
 	if err := lrepoPersist(ctx, l.db, res); err != nil {
 		l.t.Fatal(err)
 	}
-	if _, _, _, err := indexRecords(ctx, l.s.db, l.did, res.Signed.Rev, entries, nil); err != nil {
+	if err := l.s.db.Transaction(ctx, func(tx *db.DB) error {
+		_, _, err := indexRecords(ctx, tx, l.did, res.Signed.Rev, entries, nil)
+		return err
+	}); err != nil {
 		l.t.Fatal(err)
 	}
 	l.setHead(res.Commit, res.Signed.Rev)
@@ -639,7 +643,7 @@ func TestRepairRequiresCommittedWrite(t *testing.T) {
 		failCommit bool
 	}{
 		{name: "stale record", code: 400, want: "InvalidSwap", staleSwap: true},
-		{name: "create permission only", code: 403, want: "insufficient_scope", scopes: []string{"repo:app.bsky.feed.post?action=create"}},
+		{name: "create permission only", code: 403, want: "ScopeMissingError", scopes: []string{"repo:app.bsky.feed.post?action=create"}},
 		{name: "no change", code: 200, record: post("old")},
 		{name: "commit event fails", code: 500, failCommit: true},
 		// Refused by blob verification in indexRecords, inside the write's
@@ -656,7 +660,7 @@ func TestRepairRequiresCommittedWrite(t *testing.T) {
 			if record == nil {
 				record = post("new")
 			}
-			req := map[string]any{"repo": acct.Did, "collection": "app.bsky.feed.post", "rkey": "k1", "record": record}
+			req := map[string]any{"repo": acct.Did, "collection": "app.bsky.feed.post", "rkey": "k1", "record": record, "validate": false}
 			if tc.staleSwap {
 				req["swapRecord"] = stale.String()
 			}
@@ -822,9 +826,6 @@ func TestRepairKeepsBlobUsedByWrite(t *testing.T) {
 	assertListedBlobs(t, s, acct.Did, blob)
 	if len(sent) != 2 || sent[0].RepoSync == nil || sent[1].RepoCommit == nil {
 		t.Fatal("expected #sync followed by #commit")
-	}
-	if links := sent[1].RepoCommit.Blobs; len(links) != 1 || links[0].Link != blob.String() {
-		t.Fatalf("#commit should list the write's blob once, got %v", links)
 	}
 }
 

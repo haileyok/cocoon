@@ -67,17 +67,21 @@ func TestCreateAccountStaging(t *testing.T) {
 				if err := s.db.Client().Create(&[]models.ReservedKey{reserved, sibling}).Error; err != nil {
 					t.Fatal(err)
 				}
-				request["password"] = strings.Repeat("x", 73)
+				if err := s.db.Client().Exec("CREATE TRIGGER refuse BEFORE INSERT ON repos BEGIN SELECT RAISE(ABORT, 'disk full'); END").Error; err != nil {
+					t.Fatal(err)
+				}
 				badBody, _ := json.Marshal(request)
 				c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.createAccount", string(badBody), map[string]string{"authorization": "Bearer " + tok})
 				if err := s.handleCreateAccount(c); err != nil || rec.Code != 500 {
-					t.Fatalf("expected password-hashing failure: %d %v", rec.Code, err)
+					t.Fatalf("expected the database's refusal: %d %v", rec.Code, err)
+				}
+				if err := s.db.Client().Exec("DROP TRIGGER refuse").Error; err != nil {
+					t.Fatal(err)
 				}
 				var kept models.ReservedKey
 				if err := s.db.Client().Where("key_did = ?", reserved.KeyDid).First(&kept).Error; err != nil || !bytes.Equal(kept.PrivateKey, k.Bytes()) {
 					t.Fatalf("failed migration discarded reserved private key: %v", err)
 				}
-				request["password"] = "correct-horse-battery-staple"
 			}
 			body, err := json.Marshal(request)
 			if err != nil {
@@ -156,9 +160,8 @@ func TestCreateAccountStaging(t *testing.T) {
 			}
 			if !existingDID {
 				// Reference sequenceAccountCreation: #identity, #account
-				// (active), #commit, #sync. Cocoon announces the genesis
-				// repo with #sync alone.
-				if want := []string{"identity", "account", "sync"}; strings.Join(types, ",") != strings.Join(want, ",") {
+				// (active), #commit, #sync.
+				if want := []string{"identity", "account", "commit", "sync"}; strings.Join(types, ",") != strings.Join(want, ",") {
 					t.Fatalf("account creation events = %v, want %v", types, want)
 				}
 				var rec models.EventRecord
@@ -184,7 +187,7 @@ func TestCreateAccountSignupEmailCodeConfirms(t *testing.T) {
 	s := newTestServer(t)
 	s.attachPlcClient(t, newPlcTestServer(t))
 
-	const handle = "signup.pds.test"
+	const handle = "newcomer.pds.test"
 	cache := identity.NewMemCache(10)
 	if err := cache.PutDid(handle, ""); err != nil {
 		t.Fatal(err)
@@ -219,8 +222,8 @@ func TestCreateAccountSignupEmailCodeConfirms(t *testing.T) {
 		t.Fatal("email not confirmed")
 	}
 	// Same lifetime as requestEmailConfirmation, which the mail states.
-	if left := time.Until(*repo.EmailVerificationCodeExpiresAt); left <= 0 || left > emailVerificationCodeLifetime {
-		t.Fatalf("signup code expiry %s away, want within %s", left, emailVerificationCodeLifetime)
+	if left := time.Until(*repo.EmailVerificationCodeExpiresAt); left <= 0 || left > emailCodeLifetime {
+		t.Fatalf("signup code expiry %s away, want within %s", left, emailCodeLifetime)
 	}
 }
 

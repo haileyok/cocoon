@@ -106,6 +106,10 @@ type Token struct {
 // signature check.
 type ParsedToken struct {
 	Token
+	// Audience lists the token's audiences. Payload.Aud is set only if "aud" is
+	// a single string, which is all that a token other than a client
+	// attestation may have.
+	Audience     []string
 	SigningInput []byte
 	Sig          []byte
 }
@@ -293,8 +297,12 @@ func ParseSpaceToken(typ TokenType, jwt string) (*ParsedToken, error) {
 		return nil, tokErr("BadJwt", `missing token "exp"`)
 	}
 	p.Exp = int64(exp)
-	p.Aud, _ = strField(pm, "aud")
-	if spec.RequireAud && p.Aud == "" {
+	if p.Aud, _ = strField(pm, "aud"); p.Aud != "" {
+		t.Audience = []string{p.Aud}
+	} else if json.Unmarshal(pm["aud"], &t.Audience) != nil {
+		t.Audience = nil
+	}
+	if spec.RequireAud && len(t.Audience) == 0 {
 		return nil, tokErr("BadJwtAudience", `missing token "aud"`)
 	}
 	if raw, ok := pm["cnf"]; ok {
@@ -401,7 +409,7 @@ func VerifySpaceToken(typ TokenType, jwt string, opts VerifyTokenOpts) (*Token, 
 }
 
 func matchesSignature(didKey string, t *ParsedToken) (bool, error) {
-	pub, err := atcrypto.ParsePublicDIDKey(didKey)
+	pub, err := ParseDIDKey(didKey)
 	if err != nil {
 		return false, tokErr("BadJwtSignature", "could not verify token signature: %v", err)
 	}

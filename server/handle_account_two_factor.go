@@ -12,12 +12,12 @@ import (
 
 	"github.com/gorilla/sessions"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/internal/totp"
 	"github.com/haileyok/cocoon/internal/yubiotp"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 	qrcode "github.com/skip2/go-qrcode"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // Pages under /account/2fa for adding and removing authenticator apps,
@@ -53,8 +53,8 @@ func credentialName(name, fallback string) string {
 // authorizeTwoFactorChange checks the password and, if the account already
 // has an authenticator or YubiKey, a current code from one of them. It
 // returns a message for the user when the check fails.
-func (s *Server) authorizeTwoFactorChange(ctx context.Context, repo *models.RepoActor, creds []models.TwoFactorCredential, password, currentCode string) (string, error) {
-	if bcrypt.CompareHashAndPassword([]byte(repo.Password), []byte(password)) != nil {
+func (s *Server) authorizeTwoFactorChange(ctx context.Context, repo *models.RepoActor, creds []models.TwoFactorCredential, pw, currentCode string) (string, error) {
+	if !password.Matches(repo.Password, pw) {
 		return "Password is incorrect.", nil
 	}
 	emailOnly := len(creds) == 0 && repo.TwoFactorType != models.TwoFactorTypeNone
@@ -249,6 +249,9 @@ func (s *Server) handleAccountTwoFactorTOTPPost(e echo.Context) error {
 	if err != nil {
 		return s.twoFactorSessionError(e, err)
 	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account/2fa")
+	}
 	var req twoFactorManageInput
 	if err := e.Bind(&req); err != nil {
 		return helpers.InputError(e, nil)
@@ -316,6 +319,9 @@ func (s *Server) handleAccountTwoFactorYubiKeyPost(e echo.Context) error {
 	repo, sess, creds, err := s.twoFactorSession(e)
 	if err != nil {
 		return s.twoFactorSessionError(e, err)
+	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account/2fa")
 	}
 	var req twoFactorManageInput
 	if err := e.Bind(&req); err != nil {
@@ -388,7 +394,7 @@ func (s *Server) addYubiCloudKey(e echo.Context, sess *sessions.Session, repo *m
 	// tap, since each tap is spent once Yubico sees it but is the cheapest
 	// thing to redo; then the current code, which may be a single-use backup
 	// code (authorizeTwoFactorChange repeats the password check, harmlessly).
-	if bcrypt.CompareHashAndPassword([]byte(repo.Password), []byte(req.Password)) != nil {
+	if !password.Matches(repo.Password, req.Password) {
 		return s.renderYubiKeySetup(e, http.StatusBadRequest, repo, hasCreds, "Password is incorrect.", nil)
 	}
 	ok, err := s.yubiCloud.Verify(ctx, token)
@@ -427,6 +433,9 @@ func (s *Server) handleAccountTwoFactorEmailCode(e echo.Context) error {
 	if err != nil {
 		return s.twoFactorSessionError(e, err)
 	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account/2fa")
+	}
 	next := e.FormValue("next")
 	if next != "/account/2fa/totp" && next != "/account/2fa/yubikey" {
 		next = "/account/2fa"
@@ -448,6 +457,9 @@ func (s *Server) handleAccountTwoFactorRemove(e echo.Context) error {
 	repo, sess, creds, err := s.twoFactorSession(e)
 	if err != nil {
 		return s.twoFactorSessionError(e, err)
+	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account/2fa")
 	}
 	var req twoFactorManageInput
 	if err := e.Bind(&req); err != nil {
@@ -496,6 +508,9 @@ func (s *Server) handleAccountTwoFactorBackupCodes(e echo.Context) error {
 	repo, sess, creds, err := s.twoFactorSession(e)
 	if err != nil {
 		return s.twoFactorSessionError(e, err)
+	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account/2fa")
 	}
 	var req twoFactorManageInput
 	if err := e.Bind(&req); err != nil {

@@ -557,7 +557,7 @@ func TestImportStaleHeadAndCancellation(t *testing.T) {
 				want = helpers.StatusClientClosedRequest
 			}
 			before := importState(t, s, account.Did)
-			c, w := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", nil)
+			c, w := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", map[string]string{"Content-Type": "application/vnd.ipld.car", "Content-Length": "1"})
 			c.Request().Body = io.NopCloser(bytes.NewReader(body))
 			c.SetRequest(c.Request().WithContext(ctx))
 			c.Set("repo", repo)
@@ -650,7 +650,7 @@ func TestImportSerializesWithWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	root, all, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/imported"})
-	c, response := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", nil)
+	c, response := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", map[string]string{"Content-Type": "application/vnd.ipld.car", "Content-Length": "1"})
 	c.Request().Body = io.NopCloser(bytes.NewReader(importCAR(t, []cid.Cid{root}, all)))
 	c.Set("repo", repo)
 	paused, resume := make(chan struct{}), make(chan struct{})

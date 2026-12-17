@@ -21,6 +21,7 @@ import (
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/mattn/go-sqlite3"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -49,8 +50,8 @@ var authorizationRequestLookups = []authorizationRequestLookup{
 	{"DELETE FROM oauth_authorization_requests WHERE code = ?", authorizationCodeIndex, "code"},
 	// Authorize GET, consent POST and the sign-in page read the request.
 	{"SELECT * FROM oauth_authorization_requests WHERE request_id = ?", authorizationRequestIdIndex, "request_id"},
-	// Authorize GET extends a request before consent.
-	{"UPDATE oauth_authorization_requests SET expires_at = ? WHERE request_id = ? AND sub IS NULL", authorizationRequestIdIndex, "request_id"},
+	// Authorize GET binds a request to the browser and extends it.
+	{"UPDATE oauth_authorization_requests SET device_id = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND (device_id IS NULL OR device_id = ?)", authorizationRequestIdIndex, "request_id"},
 	// Consent POST rejects or accepts it.
 	{"DELETE FROM oauth_authorization_requests WHERE request_id = ?", authorizationRequestIdIndex, "request_id"},
 	{"UPDATE oauth_authorization_requests SET sub = ?, session_version = ?, code = ?, accepted = ?, ip = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND code IS NULL", authorizationRequestIdIndex, "request_id"},
@@ -187,10 +188,6 @@ type offsetChangeRow struct {
 	// expiresAt is in the zone the request was written in.
 	expiresAt time.Time
 	keep      bool
-	// delayedOnSQLite marks an expired request written at an offset that
-	// sorts after now's. SQLite deletes it once the text range reaches it,
-	// and Postgres at once.
-	delayedOnSQLite bool
 }
 
 // liveAndExpired is requests that have not expired at now, requests that
@@ -262,12 +259,10 @@ func offsetChangeCases(t *testing.T) []offsetChangeCase {
 		}
 		return rows
 	}
-	toUTC := offsetChangeCase{"written in America/Los_Angeles, pruned in UTC", now, writtenIn(la)}
-	toLA := offsetChangeCase{"written in UTC, pruned in America/Los_Angeles", now.In(la), writtenIn(time.UTC)}
-	// Written 8 hours ahead of the cutoff's text, this one is deleted when
-	// the cutoff's text passes it.
-	toLA.rows[slices.IndexFunc(toLA.rows, func(r offsetChangeRow) bool { return r.id == "expired-recently" })].delayedOnSQLite = true
-	return append(cases, toUTC, toLA)
+	return append(cases,
+		offsetChangeCase{"written in America/Los_Angeles, pruned in UTC", now, writtenIn(la)},
+		offsetChangeCase{"written in UTC, pruned in America/Los_Angeles", now.In(la), writtenIn(time.UTC)},
+		offsetChangeCase{"written in Asia/Tokyo, pruned in UTC", now, writtenIn(load("Asia/Tokyo"))})
 }
 
 // checkPruneAcrossOffsets runs every offsetChangeCase on s. No request that
@@ -282,7 +277,21 @@ func checkPruneAcrossOffsets(t *testing.T, s *Server, sqlite bool) {
 			var want []string
 			for _, r := range c.rows {
 				insertPruneTestRequest(t, s, r.id, false, r.expiresAt)
-				if r.keep || r.delayedOnSQLite && sqlite {
+				keep := r.keep
+				if sqlite {
+					// Cocoon stores UTC now. Earlier versions stored the
+					// server's zone, and their rows are still there. One that
+					// reads as later than the cutoff is deleted when the
+					// cutoff's text passes it.
+					if err := s.db.Exec(t.Context(), "UPDATE oauth_authorization_requests SET expires_at = ? WHERE request_id = ?", nil,
+						r.expiresAt.Format(sqlite3.SQLiteTimestampFormats[0]), r.id).Error; err != nil {
+						t.Fatal(err)
+					}
+					_, offset := r.expiresAt.Zone()
+					reads := r.expiresAt.Add(time.Duration(offset) * time.Second)
+					keep = keep || !reads.Before(c.now.Add(-authorizationRequestPruneDelay))
+				}
+				if keep {
 					want = append(want, r.id)
 				}
 			}
@@ -374,7 +383,7 @@ func TestPruneKeepsIssuedCodeExchangeable(t *testing.T) {
 
 	prune(time.Now())
 	w := sameOriginPost(s, cookie, "/oauth/authorize", url.Values{
-		"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "accept_or_reject": {"accept"},
+		"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "did": {account.Did}, "accept_or_reject": {"accept"},
 	})
 	if w.Code != 303 {
 		t.Fatalf("accept: %d %s", w.Code, w.Body.String())

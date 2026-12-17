@@ -3,149 +3,101 @@ package server
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"net"
 	"net/smtp"
 	"time"
+
+	"github.com/domodwyer/mailyak/v3"
 )
 
+// message is one mail. html is empty for a plain one.
+type message struct {
+	to, subject, text, html string
+}
+
+// sendsMail reports whether there is a mail server. Without one sendMail does
+// nothing.
+func (s *Server) sendsMail() bool { return s.smtpAddr != "" }
+
 func (s *Server) sendWelcomeMail(email, handle string) error {
-	if s.mail == nil {
-		return nil
-	}
-
-	s.mailLk.Lock()
-	defer s.mailLk.Unlock()
-
-	s.mail.To(email)
-	s.mail.Subject("Welcome to " + s.config.Hostname)
-	s.mail.Plain().Set(fmt.Sprintf("Welcome to %s! Your handle is %s.", email, handle))
-
-	if err := s.sendMail(email); err != nil {
-		return err
-	}
-
-	return nil
+	return s.sendMail(message{
+		to:      email,
+		subject: "Welcome to " + s.config.Hostname,
+		text:    fmt.Sprintf("Welcome to %s! Your handle is %s.", email, handle),
+	})
 }
 
 func (s *Server) sendPasswordReset(email, handle, code string) error {
-	if s.mail == nil {
-		return nil
-	}
-
-	s.mailLk.Lock()
-	defer s.mailLk.Unlock()
-
-	s.mail.To(email)
-	s.mail.Subject("Password reset for " + s.config.Hostname)
-	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your password reset code is %s. This code will expire in ten minutes.", handle, code))
-
-	if err := s.sendMail(email); err != nil {
-		return err
-	}
-
-	return nil
+	return s.sendMail(message{
+		to:      email,
+		subject: "Password reset for " + s.config.Hostname,
+		text:    fmt.Sprintf("Hello %s. Your password reset code is %s. This code will expire in fifteen minutes.", handle, code),
+	})
 }
 
 func (s *Server) sendPlcTokenReset(email, handle, code string) error {
-	if s.mail == nil {
-		return nil
-	}
-
-	s.mailLk.Lock()
-	defer s.mailLk.Unlock()
-
-	s.mail.To(email)
-	s.mail.Subject("PLC token for " + s.config.Hostname)
-	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your PLC operation code is %s. This code will expire in ten minutes.", handle, code))
-
-	if err := s.sendMail(email); err != nil {
-		return err
-	}
-
-	return nil
+	return s.sendMail(message{
+		to:      email,
+		subject: "PLC token for " + s.config.Hostname,
+		text:    fmt.Sprintf("Hello %s. Your PLC operation code is %s. This code will expire in fifteen minutes.", handle, code),
+	})
 }
 
 func (s *Server) sendEmailUpdate(email, handle, code string) error {
-	if s.mail == nil {
-		return nil
-	}
-
-	s.mailLk.Lock()
-	defer s.mailLk.Unlock()
-
-	s.mail.To(email)
-	s.mail.Subject("Email update for " + s.config.Hostname)
-	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your email update code is %s. This code will expire in ten minutes.", handle, code))
-
-	if err := s.sendMail(email); err != nil {
-		return err
-	}
-
-	return nil
+	return s.sendMail(message{
+		to:      email,
+		subject: "Email update for " + s.config.Hostname,
+		text:    fmt.Sprintf("Hello %s. Your email update code is %s. This code will expire in fifteen minutes.", handle, code),
+	})
 }
 
 func (s *Server) sendEmailVerification(email, handle, code string) error {
-	if s.mail == nil {
-		return nil
-	}
-
-	s.mailLk.Lock()
-	defer s.mailLk.Unlock()
-
-	s.mail.To(email)
-	s.mail.Subject("Email verification for " + s.config.Hostname)
-	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your email verification code is %s. This code will expire in ten minutes.", handle, code))
-
-	if err := s.sendMail(email); err != nil {
-		return err
-	}
-
-	return nil
+	return s.sendMail(message{
+		to:      email,
+		subject: "Email verification for " + s.config.Hostname,
+		text:    fmt.Sprintf("Hello %s. Your email verification code is %s. This code will expire in fifteen minutes.", handle, code),
+	})
 }
 
 func (s *Server) sendTwoFactorCode(email, handle, code string) error {
-	if s.mail == nil {
-		return nil
-	}
-
-	s.mailLk.Lock()
-	defer s.mailLk.Unlock()
-
-	s.mail.To(email)
-	s.mail.Subject("2FA code for " + s.config.Hostname)
-	s.mail.Plain().Set(fmt.Sprintf("Hello %s. Your 2FA code is %s. This code will expire in ten minutes.", handle, code))
-
-	if err := s.sendMail(email); err != nil {
-		return err
-	}
-
-	return nil
+	return s.sendMail(message{
+		to:      email,
+		subject: "2FA code for " + s.config.Hostname,
+		text:    fmt.Sprintf("Hello %s. Your 2FA code is %s. This code will expire in ten minutes.", handle, code),
+	})
 }
 
 // defaultSMTPTimeout bounds one message's whole SMTP conversation, from
-// dialling to QUIT, so a server that stalls can't hold mailLk, and the reset
+// dialling to QUIT, so a server that stalls can't hold a request, or the reset
 // mail queue's one sender, for good. mailyak dials and talks with no deadline
 // of its own.
 const defaultSMTPTimeout = 30 * time.Second
 
-// sendMail delivers s.mail, already addressed to to, as mailyak's STARTTLS
-// sender would, but under one deadline for the whole exchange. Callers hold
-// mailLk.
-func (s *Server) sendMail(to string) error {
-	if s.smtpAddr == "" {
-		return errors.New("smtp is not configured")
+// sendMail delivers m as mailyak's STARTTLS sender would, but under one
+// deadline for the whole exchange. As in the reference, each message has a
+// connection of its own and waits for no other.
+func (s *Server) sendMail(m message) error {
+	if !s.sendsMail() {
+		return nil
 	}
+	mail := mailyak.New(s.smtpAddr, nil) // builds the message; sends nothing
+	mail.From(s.config.SmtpEmail)
+	mail.FromName(s.config.SmtpName)
+	mail.To(m.to)
+	mail.Subject(m.subject)
+	mail.Plain().Set(m.text)
+	mail.HTML().Set(m.html)
+	body, err := mail.MimeBuf()
+	if err != nil {
+		return err
+	}
+
 	timeout := s.smtpTimeout
 	if timeout <= 0 {
 		timeout = defaultSMTPTimeout
 	}
 	deadline := time.Now().Add(timeout)
-	body, err := s.mail.MimeBuf()
-	if err != nil {
-		return err
-	}
 	host, _, err := net.SplitHostPort(s.smtpAddr)
 	if err != nil {
 		host = s.smtpAddr
@@ -182,7 +134,7 @@ func (s *Server) sendMail(to string) error {
 	if err := c.Mail(s.config.SmtpEmail); err != nil {
 		return err
 	}
-	if err := c.Rcpt(to); err != nil {
+	if err := c.Rcpt(m.to); err != nil {
 		return err
 	}
 	w, err := c.Data()

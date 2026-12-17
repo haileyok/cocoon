@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/carutil"
@@ -167,16 +169,17 @@ func (refs LeafRefs) Apply(ops []*Op) {
 	}
 }
 
-// CommitCAR is the firehose #commit's blocks: the new commit, the record
-// each create or update wrote and each delete removed, every block the
-// commit wrote that it did not also supersede (removed, from
-// RemovedBlocks: eg a record version a later op in the batch replaced),
-// and every node on the path to each key an op wrote in the new tree, as
-// the reference PDS sends a covering proof for every write. Those nodes are
-// what a consumer needs to invert the commit, and every commit carries
-// the tree's root, even one that changed no node or has no ops; indigo wrote them because it marked
-// them dirty, atmos writes only nodes whose content changed. bs must still
-// hold the records deletes removed.
+// CommitCAR is the firehose #commit's blocks, in the reference PDS's order:
+// the tree nodes the commit wrote, the record each create or update wrote, the
+// commit, and then the other nodes on the path to each key an op wrote in the
+// new tree and to its neighbours, a covering proof for every write. A consumer
+// inverts the commit with them, and every commit carries the tree's root, even
+// one that changed no node or has no ops; indigo wrote them because it marked
+// them dirty, atmos writes only nodes whose content changed.
+//
+// It leaves out what the commit wrote and also superseded (removed, from
+// RemovedBlocks: eg a record version a later op in the batch replaced) and,
+// like the reference PDS, the records that deletes removed.
 func CommitCAR(bs *recording_blockstore.RecordingBlockstore, newCommit, newData cbor.CID, ops []*Op, removed []cbor.CID) ([]byte, error) {
 	hb, err := carutil.Header(newCommit)
 	if err != nil {
@@ -199,27 +202,29 @@ func CommitCAR(bs *recording_blockstore.RecordingBlockstore, newCommit, newData 
 		}
 		return write(c, data)
 	}
+	notNode := make(map[cbor.CID]bool, len(removed)+len(ops)+1)
+	for _, c := range removed {
+		notNode[c] = true
+	}
+	records := make([]cbor.CID, 0, len(ops)+1)
 	for _, op := range ops {
-		switch {
-		case op.IsCreate() || op.IsUpdate():
-			if err := put(*op.Value); err != nil {
-				return nil, err
-			}
-		case op.IsDelete():
-			if err := put(*op.Prev); err != nil {
-				return nil, err
-			}
+		if op.IsCreate() || op.IsUpdate() {
+			records = append(records, *op.Value)
+			notNode[*op.Value] = true
 		}
 	}
-	superseded := make(map[cbor.CID]bool, len(removed))
-	for _, c := range removed {
-		superseded[c] = true
-	}
-	for _, b := range bs.GetWriteLog() {
-		if written[b.CID] || superseded[b.CID] {
+	notNode[newCommit] = true
+	// A tree is written from the bottom up, and sent from the top down.
+	for _, b := range slices.Backward(bs.GetWriteLog()) {
+		if written[b.CID] || notNode[b.CID] {
 			continue
 		}
 		if err := write(b.CID, b.Data); err != nil {
+			return nil, err
+		}
+	}
+	for _, c := range append(records, newCommit) {
+		if err := put(c); err != nil {
 			return nil, err
 		}
 	}
@@ -229,11 +234,11 @@ func CommitCAR(bs *recording_blockstore.RecordingBlockstore, newCommit, newData 
 		return nil, err
 	}
 	for _, op := range ops {
-		path, _, err := PathNodes(bs, newData, op.Path)
+		nodes, err := coveringNodes(bs, newData, op.Path)
 		if err != nil {
 			return nil, err
 		}
-		for _, c := range path {
+		for _, c := range nodes {
 			if err := put(c); err != nil {
 				return nil, err
 			}
@@ -332,6 +337,9 @@ type ImportRecord struct {
 	Data       []byte
 }
 
+// ErrRootCount means that a CAR names no root, or several.
+var ErrRootCount = errors.New("expected one root")
+
 // ReadImport checks a repository CAR for import into did's account, using
 // the CAR alone: well-framed sections, one root, a version 3 commit for
 // did, a complete and canonical tree, and record keys and records cocoon
@@ -349,12 +357,15 @@ func ReadImport(ctx context.Context, body []byte, did string) (*Import, error) {
 		}
 		remaining = remaining[n+int(size):]
 	}
+	if rootless, _ := carutil.Header(); bytes.HasPrefix(body, rootless) { // which atmos doesn't read
+		return nil, ErrRootCount
+	}
 	cs, err := carutil.NewReader(bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	if len(cs.Roots) != 1 {
-		return nil, fmt.Errorf("expected one CAR root")
+		return nil, ErrRootCount
 	}
 	im := &Import{Root: cs.Roots[0], Store: mst.NewMemBlockStore()}
 	for {

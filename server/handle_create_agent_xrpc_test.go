@@ -115,4 +115,33 @@ func TestCreateAgentEndpoint(t *testing.T) {
 			t.Fatalf("with no principals configured: %d", code)
 		}
 	})
+	// The bodies that Engram's agent/principal.go sends are {} and one with
+	// only a recoveryKey; both are used above.
+	t.Run("input", func(t *testing.T) {
+		s, p, principal := setup(t)
+		for _, tc := range []struct {
+			body    map[string]any
+			message string
+		}{
+			{nil, `Unexpected token 'n', "null" is not valid JSON`},
+			{map[string]any{"handle": ""}, `Invalid handle (got "") at $.handle`},
+			{map[string]any{"handle": 7}, "Expected string value type (got 7) at $.handle"},
+			{map[string]any{"recoveryKey": true}, "Expected string value type (got true) at $.recoveryKey"},
+		} {
+			code, _, body := call(t, s, principal, credentialLegacyAccess, nil, tc.body)
+			var got struct{ Error, Message string }
+			if err := json.Unmarshal([]byte(body), &got); err != nil {
+				t.Fatal(err)
+			}
+			if code != 400 || got.Message != tc.message {
+				t.Errorf("%v: %d %s, want %q", tc.body, code, body, tc.message)
+			}
+		}
+		if len(p.ops) != 0 {
+			t.Fatal("bad input created an account")
+		}
+		if code, out, body := call(t, s, principal, credentialLegacyAccess, nil, map[string]any{"handle": "Helper." + testHostname}); code != 200 || out.Handle != "helper."+testHostname {
+			t.Fatalf("a chosen handle: %d %s", code, body)
+		}
+	})
 }

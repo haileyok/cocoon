@@ -76,27 +76,6 @@ func (s *Server) resolveRepoIdent(ctx context.Context, ident string) (string, er
 	return actor.Did, nil
 }
 
-// resolvedRepoKey is the echo context key under which the read middleware
-// records how it resolved the request's repo parameter.
-const resolvedRepoKey = "resolvedRepo"
-
-type resolvedRepo struct {
-	ident, did string
-	err        error
-}
-
-// repoParamDid resolves a handler's repo parameter. Behind the read
-// middleware it reuses the middleware's resolution of that same parameter,
-// so the handler serves exactly the account the middleware checked (a
-// handle moved to another account between two lookups can't slip past the
-// inactive-repo check) and the handle isn't looked up twice.
-func (s *Server) repoParamDid(e echo.Context, ident string) (string, error) {
-	if r, ok := e.Get(resolvedRepoKey).(resolvedRepo); ok && r.ident == ident {
-		return r.did, r.err
-	}
-	return s.resolveRepoIdent(e.Request().Context(), ident)
-}
-
 // accountExists reports whether the DID has a repo or an actor row here.
 func (s *Server) accountExists(ctx context.Context, did string) (bool, error) {
 	var n int64
@@ -130,18 +109,6 @@ func (s *Server) getRepoActorByEmail(ctx context.Context, email string) (*models
 		return nil, gorm.ErrRecordNotFound
 	}
 	return &repo, nil
-}
-
-// consumeInviteCode atomically claims one use of an invite code. It returns
-// false when the code does not exist or has no remaining uses. The conditional
-// update guarantees a single-use code can be consumed at most once, even under
-// concurrent createAccount requests, and never drives the count below zero.
-func (s *Server) consumeInviteCode(ctx context.Context, code string) (bool, error) {
-	res := s.db.Exec(ctx, "UPDATE invite_codes SET remaining_use_count = remaining_use_count - 1 WHERE code = ? AND remaining_use_count > 0", nil, code)
-	if res.Error != nil {
-		return false, res.Error
-	}
-	return res.RowsAffected > 0, nil
 }
 
 func (s *Server) getRepoActorByDid(ctx context.Context, did string) (*models.RepoActor, error) {

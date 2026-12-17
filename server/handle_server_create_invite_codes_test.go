@@ -11,9 +11,9 @@ import (
 )
 
 // An out-of-range codeCount used to size make() directly: a huge one is a
-// fatal out-of-memory that kills the process (recover cannot catch it), a
-// negative one a makeslice panic. Each must be refused before any allocation
-// or insert. The handler cases stay small enough that a missing check
+// fatal out-of-memory that kills the process (recover cannot catch it), and
+// must be refused before any allocation or insert. A negative one was a
+// makeslice panic; it makes no codes, as in the reference. The handler cases stay small enough that a missing check
 // panics or over-inserts instead of exhausting memory; the huge value is
 // checked against validateInviteCodesRequest alone, so it is never allocated.
 func TestCreateInviteCodesBounds(t *testing.T) {
@@ -51,11 +51,7 @@ func TestCreateInviteCodesBounds(t *testing.T) {
 	}
 
 	for _, body := range []string{
-		`{"codeCount":-1,"useCount":1}`,
-		`{"codeCount":0,"useCount":1}`,
 		`{"codeCount":1001,"useCount":1}`,
-		`{"codeCount":1,"useCount":-5}`,
-		`{"codeCount":1,"useCount":1,"forAccounts":[]}`,
 		`{"codeCount":1,"useCount":1,"forAccounts":` + accounts(1001) + `}`,
 		`{"codeCount":2,"useCount":1,"forAccounts":` + accounts(501) + `}`,
 	} {
@@ -77,35 +73,73 @@ func TestCreateInviteCodesBounds(t *testing.T) {
 			t.Fatalf("want 200, got %d: %s", code, raw)
 		}
 		var out ComAtprotoServerCreateInviteCodesResponse
-		if err := json.Unmarshal([]byte(raw), &out); err != nil || len(out) != 500 || len(out[0].Codes) != 2 {
+		if err := json.Unmarshal([]byte(raw), &out); err != nil || len(out.Codes) != 500 || len(out.Codes[0].Codes) != 2 {
 			t.Fatalf("unexpected response (%v): %.200s", err, raw)
 		}
 	})
 
-	t.Run("createInviteCode rejects a non-positive useCount", func(t *testing.T) {
-		before := countCodes(t)
-		c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.createInviteCode", `{"useCount":-1}`, nil)
-		if err := s.handleCreateInviteCode(c); err != nil || rec.Code != http.StatusBadRequest {
-			t.Fatalf("want 400, got %d %v: %s", rec.Code, err, rec.Body.String())
-		}
-		if countCodes(t) != before {
-			t.Fatal("refused request created a code")
+	for body, want := range map[string]string{
+		`{"codeCount":-1,"useCount":1}`:                                       `{"codes":[{"account":"admin","codes":[]}]}`,
+		`{"codeCount":0,"useCount":1,"forAccounts":["did:plc:a"]}`:            `{"codes":[{"account":"did:plc:a","codes":[]}]}`,
+		`{"codeCount":1,"useCount":1,"forAccounts":[]}`:                       `{"codes":[]}`,
+		`{"codeCount":-1,"useCount":1,"forAccounts":["did:plc:a","did:b:b"]}`: `{"codes":[{"account":"did:plc:a","codes":[]},{"account":"did:b:b","codes":[]}]}`,
+	} {
+		t.Run("makes none for "+body, func(t *testing.T) {
+			before := countCodes(t)
+			if code, raw := post(t, body); code != 200 || strings.TrimSpace(raw) != want {
+				t.Errorf("%d %s, want %s", code, raw, want)
+			}
+			if after := countCodes(t); after != before {
+				t.Errorf("%d codes made", after-before)
+			}
+		})
+	}
+}
+
+// TestInviteCodeWithoutUses: as in the reference, a code can be made with no
+// uses, or fewer. It is listed as such and can't be used.
+func TestInviteCodeWithoutUses(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		w := newSignupWorld(t, signupDBs(t, backend)(), "new")
+		defer w.stopRelay()
+		w.s.config.RequireInvite = true
+		for _, uses := range []int{0, -5} {
+			var made struct {
+				Code  string
+				Codes []struct{ Codes []string }
+			}
+			_, one := w.admin("com.atproto.server.createInviteCode", map[string]any{"useCount": uses})
+			if err := json.Unmarshal([]byte(one), &made); err != nil || made.Code == "" {
+				t.Fatalf("createInviteCode: %s", one)
+			}
+			_, many := w.admin("com.atproto.server.createInviteCodes", map[string]any{"codeCount": 1, "useCount": uses})
+			if err := json.Unmarshal([]byte(many), &made); err != nil || len(made.Codes) != 1 || len(made.Codes[0].Codes) != 1 {
+				t.Fatalf("createInviteCodes: %s", many)
+			}
+			for _, code := range []string{made.Code, made.Codes[0].Codes[0]} {
+				if _, failure := w.signUp(t.Context(), map[string]any{"inviteCode": code}); failure != signupInviteTaken {
+					t.Errorf("signing up with %d uses: %q", uses, failure)
+				}
+				if _, list := w.admin("com.atproto.admin.getInviteCodes", nil); !strings.Contains(list, fmt.Sprintf(`{"code":"%s","available":%d,"disabled":false,`, code, uses)) {
+					t.Errorf("with %d uses, %s is listed as %s", uses, code, list)
+				}
+			}
 		}
 	})
 }
 
 func TestValidateInviteCodesRequestHugeCount(t *testing.T) {
-	for _, tc := range []struct{ codeCount, useCount, accounts int }{
-		{4398046511104, 1, 1}, // the fatal out-of-memory from the report
-		{1 << 62, 1, 1},
-		{1, 1, 1 << 62},
-		{1 << 31, 1, 1 << 31}, // product overflows int32 and would wrap in a naive check
+	for _, tc := range []struct{ codeCount, accounts int }{
+		{4398046511104, 1}, // the fatal out-of-memory from the report
+		{1 << 62, 1},
+		{1, 1 << 62},
+		{1 << 31, 1 << 31}, // product overflows int32 and would wrap in a naive check
 	} {
-		if msg := validateInviteCodesRequest(tc.codeCount, tc.useCount, tc.accounts); msg == "" {
+		if msg := validateInviteCodesRequest(tc.codeCount, tc.accounts); msg == "" {
 			t.Errorf("accepted codeCount=%d accounts=%d", tc.codeCount, tc.accounts)
 		}
 	}
-	if msg := validateInviteCodesRequest(maxInviteCodesPerRequest, 1, 1); msg != "" {
+	if msg := validateInviteCodesRequest(maxInviteCodesPerRequest, 1); msg != "" {
 		t.Errorf("refused the cap: %s", msg)
 	}
 }

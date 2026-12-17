@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/xrpc"
 )
 
 func TestHandleDomainsFor(t *testing.T) {
@@ -252,7 +254,7 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
 			},
 			wantCode: http.StatusInternalServerError,
-			wantSub:  "Internal server error",
+			wantSub:  "InternalServerError",
 		},
 		{
 			name:   "transient HTTP 421 misdirected request returns 500",
@@ -261,7 +263,7 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusMisdirectedRequest, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
 			},
 			wantCode: http.StatusInternalServerError,
-			wantSub:  "Internal server error",
+			wantSub:  "InternalServerError",
 		},
 		{
 			name:   "transient HTTP 425 too early returns 500",
@@ -270,7 +272,7 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusTooEarly, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
 			},
 			wantCode: http.StatusInternalServerError,
-			wantSub:  "Internal server error",
+			wantSub:  "InternalServerError",
 		},
 		{
 			name:   "transient HTTP 503 returns 500",
@@ -279,7 +281,7 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("boom")), Header: make(http.Header)}, nil
 			},
 			wantCode: http.StatusInternalServerError,
-			wantSub:  "Internal server error",
+			wantSub:  "InternalServerError",
 		},
 		{
 			name:   "transient HTTP transport timeout returns 500",
@@ -288,7 +290,7 @@ func TestResolveHandleClassifiesNotFoundAndServerErrors(t *testing.T) {
 				return nil, http.ErrHandlerTimeout
 			},
 			wantCode: http.StatusInternalServerError,
-			wantSub:  "Internal server error",
+			wantSub:  "InternalServerError",
 		},
 		{
 			name:   "well-known succeeds despite broken DNS",
@@ -345,6 +347,10 @@ func TestNormalizeAndValidateHandle(t *testing.T) {
 	cases := []struct {
 		handle, did, want, code string
 	}{
+		{"admin.example.social", "", "", "HandleNotAvailable"},
+		{"Support.example.social", "", "", "HandleNotAvailable"},
+		{"k1ke.example.social", "", "", "InvalidHandle"},
+		{"k1ke.custom.com", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "", "InvalidHandle"},
 		{"Alice.Example.Social", "", "alice.example.social", ""},
 		{"al.example.social", "", "", "InvalidHandle"},
 		{"averyveryverylonghandle.example.social", "", "", "InvalidHandle"},
@@ -359,10 +365,10 @@ func TestNormalizeAndValidateHandle(t *testing.T) {
 		{"example.social", "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", "", "InvalidRequest"},
 	}
 	for _, c := range cases {
-		got, herr := s.normalizeAndValidateHandle(ctx, c.handle, c.did)
+		got, err := s.normalizeAndValidateHandle(ctx, c.handle, c.did, "")
 		code := ""
-		if herr != nil {
-			code = herr.code
+		if err != nil {
+			code = xrpcErrorName(t, err)
 		}
 		if code != c.code || (c.code == "" && got != c.want) {
 			t.Errorf("%q (did %q): got %q, %q, want %q, %q", c.handle, c.did, got, code, c.want, c.code)
@@ -373,12 +379,40 @@ func TestNormalizeAndValidateHandle(t *testing.T) {
 func TestNormalizeAndValidateHandleRefusesTheHostname(t *testing.T) {
 	s := handleDomainsServer(t)
 	s.config.Hostname = "pds.example.social"
-	if _, herr := s.normalizeAndValidateHandle(context.Background(), "PDS.example.social", ""); herr == nil || herr.code != "InvalidHandle" {
-		t.Fatalf("the PDS hostname was accepted as a handle: %v", herr)
+	if _, err := s.normalizeAndValidateHandle(context.Background(), "PDS.example.social", "", ""); err == nil || xrpcErrorName(t, err) != "HandleNotAvailable" {
+		t.Fatalf("the PDS hostname was accepted as a handle: %v", err)
 	}
-	if got, herr := s.normalizeAndValidateHandle(context.Background(), "alice.example.social", ""); herr != nil || got != "alice.example.social" {
-		t.Fatalf("a handle beside the hostname was refused: %q %v", got, herr)
+	if got, err := s.normalizeAndValidateHandle(context.Background(), "alice.example.social", "", ""); err != nil || got != "alice.example.social" {
+		t.Fatalf("a handle beside the hostname was refused: %q %v", got, err)
 	}
+	// Outside the handle domains it is like any other name.
+	s.config.Hostname = "pds.elsewhere.social"
+	if _, err := s.normalizeAndValidateHandle(context.Background(), "pds.elsewhere.social", "", ""); err == nil || xrpcErrorName(t, err) != "UnsupportedDomain" {
+		t.Fatalf("the PDS hostname outside the handle domains: %v", err)
+	}
+}
+
+// An account whose handle is one that is no longer given out keeps it: setting
+// it again, which repairs a DID document, must work.
+func TestNormalizeAndValidateHandleKeepsAnAccountsOwn(t *testing.T) {
+	s := handleDomainsServer(t)
+	for _, handle := range []string{"admin.example.social", "k1ke.example.social"} {
+		if got, err := s.normalizeAndValidateHandle(context.Background(), handle, "did:plc:x", handle); err != nil || got != handle {
+			t.Errorf("%s, which the account has: %q, %v", handle, got, err)
+		}
+		if _, err := s.normalizeAndValidateHandle(context.Background(), handle, "did:plc:x", "alice.example.social"); err == nil {
+			t.Errorf("%s was given to an account with another handle", handle)
+		}
+	}
+}
+
+func xrpcErrorName(t *testing.T, err error) string {
+	t.Helper()
+	var xe *xrpc.Error
+	if !errors.As(err, &xe) {
+		t.Fatalf("not an XRPC error: %v", err)
+	}
+	return xe.Name
 }
 
 func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
@@ -399,6 +433,7 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 		wantErr      string
 		wantMsg      string
 		wantLogLevel string
+		wantCause    bool
 	}{
 		{
 			name:    "matching DID succeeds",
@@ -434,18 +469,20 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 			webRT: func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
 			},
-			wantCode:     http.StatusInternalServerError,
-			wantErr:      "Internal server error",
-			wantLogLevel: "level=ERROR",
+			wantCode:  http.StatusInternalServerError,
+			wantErr:   "InternalServerError",
+			wantMsg:   "Internal Server Error",
+			wantCause: true,
 		},
 		{
 			name: "transient HTTP 503 returns 500",
 			webRT: func(r *http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("unavailable")), Header: make(http.Header)}, nil
 			},
-			wantCode:     http.StatusInternalServerError,
-			wantErr:      "Internal server error",
-			wantLogLevel: "level=ERROR",
+			wantCode:  http.StatusInternalServerError,
+			wantErr:   "InternalServerError",
+			wantMsg:   "Internal Server Error",
+			wantCause: true,
 		},
 		{
 			name:   "canceled context returns 500",
@@ -453,9 +490,10 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 			webRT: func(r *http.Request) (*http.Response, error) {
 				return nil, r.Context().Err()
 			},
-			wantCode:     http.StatusInternalServerError,
-			wantErr:      "Internal server error",
-			wantLogLevel: "level=ERROR",
+			wantCode:  http.StatusInternalServerError,
+			wantErr:   "InternalServerError",
+			wantMsg:   "Internal Server Error",
+			wantCause: true,
 		},
 	}
 
@@ -480,7 +518,7 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			}
-			got, herr := s.normalizeAndValidateHandle(ctx, "Alice.Custom.Com", did)
+			got, err := s.normalizeAndValidateHandle(ctx, "Alice.Custom.Com", did, "")
 			logs := logBuf.String()
 			if tc.wantLogLevel == "" {
 				if logs != "" {
@@ -490,16 +528,20 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 				t.Fatalf("logs = %q, want %s and handle=alice.custom.com", logs, tc.wantLogLevel)
 			}
 			if tc.wantOK {
-				if herr != nil || got != "alice.custom.com" {
-					t.Fatalf("got (%q, %+v), want (%q, nil)", got, herr, "alice.custom.com")
+				if err != nil || got != "alice.custom.com" {
+					t.Fatalf("got (%q, %v), want (%q, nil)", got, err, "alice.custom.com")
 				}
 				return
 			}
-			if herr == nil {
+			if err == nil {
 				t.Fatalf("got nil error (handle %q), want %d", got, tc.wantCode)
 			}
 			e, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.updateHandle", "", nil)
-			if err := herr.respond(e); err != nil {
+			// What went wrong is for the log, which Write puts it in.
+			if cause := errors.Unwrap(err); (cause != nil) != tc.wantCause || tc.wantCause && !strings.Contains(cause.Error(), "alice.custom.com") {
+				t.Fatalf("cause = %v, want one: %t", cause, tc.wantCause)
+			}
+			if err := xrpc.Write(e, err); err != nil {
 				t.Fatal(err)
 			}
 			if rec.Code != tc.wantCode {
@@ -509,10 +551,7 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 				t.Fatalf("unmarshal response %q: %v", rec.Body.String(), err)
 			}
-			wantBody := map[string]string{"error": tc.wantErr}
-			if tc.wantMsg != "" {
-				wantBody["message"] = tc.wantMsg
-			}
+			wantBody := map[string]string{"error": tc.wantErr, "message": tc.wantMsg}
 			if !reflect.DeepEqual(body, wantBody) {
 				t.Fatalf("respond body = %v, want %v", body, wantBody)
 			}
@@ -547,7 +586,7 @@ func TestNormalizeAndValidateHandleClassifiesResolutionErrors(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 			t.Fatalf("unmarshal response %q: %v", rec.Body.String(), err)
 		}
-		wantBody := map[string]string{"error": "Internal server error"}
+		wantBody := map[string]string{"error": "InternalServerError", "message": "Internal Server Error"}
 		if !reflect.DeepEqual(body, wantBody) {
 			t.Fatalf("updateHandle body = %v, want %v", body, wantBody)
 		}

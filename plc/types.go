@@ -5,12 +5,13 @@ import (
 
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 type DidCredentials struct {
 	VerificationMethods map[string]string                    `json:"verificationMethods"`
-	RotationKeys        []string                             `json:"rotationKeys"`
-	AlsoKnownAs         []string                             `json:"alsoKnownAs"`
+	RotationKeys        []string                             `json:"rotationKeys,omitempty"`
+	AlsoKnownAs         []string                             `json:"alsoKnownAs,omitempty"`
 	Services            map[string]identity.OperationService `json:"services"`
 }
 
@@ -51,4 +52,13 @@ func (po *Operation) MarshalCBOR() ([]byte, error) {
 	}
 
 	return b, nil
+}
+
+// CID is the operation's CID in the DID's log, which covers its signature.
+func (po *Operation) CID() (string, error) {
+	b, err := po.MarshalCBOR()
+	if err != nil {
+		return "", err
+	}
+	return cbor.ComputeCID(cbor.CodecDagCBOR, b).String(), nil
 }

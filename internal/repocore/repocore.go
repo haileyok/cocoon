@@ -17,11 +17,13 @@ package repocore
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/atmos/mst"
 	"github.com/jcalabro/atmos/repo"
+	"github.com/jcalabro/gt"
 )
 
 // Version is the repo commit version cocoon writes and accepts.
@@ -249,6 +251,49 @@ func PathNodes(store mst.BlockStore, root cbor.CID, key string) ([]cbor.CID, *cb
 		c = child.Val()
 	}
 	return nil, nil, fmt.Errorf("%w: deeper than %d nodes", mst.ErrInvalidTree, maxDepth)
+}
+
+// coveringNodes returns the nodes that prove key under root and the keys on
+// either side of it, as the reference's MST.getCoveringProof does.
+func coveringNodes(store mst.BlockStore, root cbor.CID, key string) ([]cbor.CID, error) {
+	nodes, val, err := PathNodes(store, root, key)
+	if err != nil || val == nil {
+		return nodes, err // the way to an absent key passes both
+	}
+	at, err := ReadNode(store, nodes[len(nodes)-1])
+	if err != nil {
+		return nil, err
+	}
+	last := func(n *Node, entries int) gt.Option[cbor.CID] {
+		if entries == 0 {
+			return n.Data.Left
+		}
+		return n.Data.Entries[entries-1].Right
+	}
+	i, _ := slices.BinarySearch(at.Keys, key)
+	before, after := last(at, i), at.Data.Entries[i].Right
+	for before.HasVal() || after.HasVal() {
+		if len(nodes) > 2*maxDepth {
+			return nil, fmt.Errorf("%w: deeper than %d nodes", mst.ErrInvalidTree, maxDepth)
+		}
+		if before.HasVal() {
+			nodes = append(nodes, before.Val())
+			n, err := ReadNode(store, before.Val())
+			if err != nil {
+				return nil, err
+			}
+			before = last(n, len(n.Data.Entries))
+		}
+		if after.HasVal() {
+			nodes = append(nodes, after.Val())
+			n, err := ReadNode(store, after.Val())
+			if err != nil {
+				return nil, err
+			}
+			after = n.Data.Left
+		}
+	}
+	return nodes, nil
 }
 
 // WalkNodes visits every node reachable from root and every leaf value, in

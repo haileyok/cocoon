@@ -122,8 +122,12 @@ COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # Optional: fsync on every commit (SQLite synchronous=FULL). The default,
 # NORMAL, is what the reference PDS runs; with it a power loss or OS crash
 # can roll back the last few commits, but never corrupts the database.
+# With FULL the write-ahead log is not checkpointed in the background: now and
+# then a commit does it, and writers wait for that (seconds on a slow disk).
 COCOON_SQLITE_SYNCHRONOUS_FULL=true
 ```
+
+> **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB, and while a backup runs it grows by everything that is written meanwhile. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
 
 > **Note**: When using PostgreSQL, database backups to S3 are not handled by Cocoon. Use `pg_dump` or your database provider's backup solution instead.
 
@@ -150,7 +154,7 @@ Some requests have no client IP:
 - requests that reach the socket without `X-Forwarded-For`;
 - requests where, reading from the right, the first entry that isn't a proxy address isn't an IP address at all. Unusable entries further left don't matter: `junk, 203.0.113.7` gives `203.0.113.7`, but `203.0.113.7, junk` gives no client IP.
 
-All such requests share one key in every per-IP rate limit. For them, those limits (password sign-in attempts per account, OAuth requests, password resets, account deletion, key reservations) apply to the whole server rather than to each client, and an OAuth sign-in made that way shows its IP address as unknown.
+All such requests share one key in every per-IP rate limit. For them, those limits (password sign-in attempts per account, wrong admin passwords, OAuth requests, password resets, account deletion, key reservations) apply to the whole server rather than to each client, and an OAuth sign-in made that way shows its IP address as unknown.
 
 Cocoon counts these requests in `cocoon_unix_socket_no_client_ip_total`, by `reason`:
 
@@ -158,6 +162,10 @@ Cocoon counts these requests in `cocoon_unix_socket_no_client_ip_total`, by `rea
 - `header_unusable`: an unusable entry, which points at the proxy setup.
 
 It also logs a warning for each reason at most every ten minutes, with the number of such requests since the last warning.
+
+An address that sends 30 wrong admin passwords within five minutes, or 300 within a day, gets a `429` until that time is over, even for the right password. Requests with the right password are never counted. The addresses are kept in memory, so a restart forgets them. If your proxy doesn't pass on client addresses, anyone can lock you out this way.
+
+Each request that the admin password was accepted for is logged as `admin password used`, with its `method`, the `accounts` it named, the client's `ip` and the response's `status`.
 
 > **Upgrading with `unix:` from v0.16.0 or later**: those versions gave every request on the socket the same, empty client IP, so the per-IP limits applied to the whole server whatever the proxy sent. Cocoon now trusts the proxy's `X-Forwarded-For`, so check the proxy configuration before upgrading. A proxy that passes a client's header through unchanged now lets each request choose its own client IP.
 
@@ -351,6 +359,32 @@ Back up S3 files alongside the database. A database snapshot alone cannot
 restore deleted S3 files. Do not expire `blobs/` by age alone: older files
 may still be in use.
 
+#### Default services
+
+A request that Cocoon doesn't answer itself is proxied to the service its `atproto-proxy` header names. These settings say where it goes without that header. Each is a DID and a service ID, and the service's address comes from its DID document:
+
+```bash
+# The AppView. Almost everything goes here.
+COCOON_FALLBACK_PROXY="did:web:api.bsky.app#bsky_appview"
+# The moderation service, for tools.ozone.* methods.
+COCOON_MOD_PROXY="did:web:mod.example.com#atproto_labeler"
+# The moderation service that reports (com.atproto.moderation.createReport)
+# go to. Defaults to COCOON_MOD_PROXY.
+COCOON_REPORT_PROXY="did:web:mod.example.com#atproto_labeler"
+```
+
+Without the setting it needs, a request gets `400 No service configured for <method>`. Versions before the two moderation settings existed sent those requests to the AppView, which has no handlers for them. Apps that name a moderation service themselves don't need them.
+
+#### Reading your own writes
+
+An AppView takes a moment to pick up what an account writes. Until it has, Cocoon adds the account's newest posts and profile to its own timeline, author feed, threads and profile itself. Their images come from this server, unless you say where the AppView's CDN has them. For Bluesky's:
+
+```bash
+COCOON_APPVIEW_CDN_URL_PATTERN="https://cdn.bsky.app/img/%s/plain/%s/%s@jpeg"
+```
+
+The three `%s` stand for the preset (`avatar`, `banner`, `feed_thumbnail` or `feed_fullsize`), the DID and the CID.
+
 #### Outbound proxy requests
 
 Requests forwarded to AppViews, chat services and feed generators must use public destinations. Cocoon blocks private and loopback addresses, including DNS answers and redirect targets, and refuses HTTPS-to-HTTP redirects. Service credentials are removed for the rest of a redirect chain once it changes scheme, host or port.
@@ -460,6 +494,7 @@ Just because something is implemented doesn't mean it is finished. Tons of these
 - [x] `com.atproto.server.checkAccountStatus`
 - [x] `com.atproto.server.confirmEmail`
 - [x] `com.atproto.server.createAccount`
+- [x] `com.atproto.server.createAppPassword`
 - [x] `com.atproto.server.createInviteCode`
 - [x] `com.atproto.server.createInviteCodes`
 - [x] `com.atproto.server.deactivateAccount`
@@ -468,7 +503,7 @@ Just because something is implemented doesn't mean it is finished. Tons of these
 - [x] `com.atproto.server.describeServer`
 - [ ] `com.atproto.server.getAccountInviteCodes`
 - [x] `com.atproto.server.getServiceAuth`
-- ~~[ ] `com.atproto.server.listAppPasswords`~~ - not going to add app passwords
+- [x] `com.atproto.server.listAppPasswords`
 - [x] `com.atproto.server.refreshSession`
 - [x] `com.atproto.server.requestAccountDelete`
 - [x] `com.atproto.server.requestEmailConfirmation`
@@ -476,7 +511,7 @@ Just because something is implemented doesn't mean it is finished. Tons of these
 - [x] `com.atproto.server.requestPasswordReset`
 - [x] `com.atproto.server.reserveSigningKey`
 - [x] `com.atproto.server.resetPassword`
-- ~~[] `com.atproto.server.revokeAppPassword`~~ - not going to add app passwords
+- [x] `com.atproto.server.revokeAppPassword`
 - [x] `com.atproto.server.updateEmail`
 
 ### Sync
@@ -508,10 +543,12 @@ Cocoon implements the ATProto Spaces alpha. See [docs/spaces.md](docs/spaces.md)
 
 ### Other
 
-- [x] `com.atproto.label.queryLabels`
+- [x] `com.atproto.label.queryLabels` (proxied, not implemented in the PDS)
 - [x] `com.atproto.moderation.createReport` (Note: this should be handled by proxying, not actually implemented in the PDS)
 - [x] `app.bsky.actor.getPreferences`
 - [x] `app.bsky.actor.putPreferences`
+- [x] `app.bsky.notification.registerPush`
+- [x] `app.bsky.notification.unregisterPush`
 
 ## License
 

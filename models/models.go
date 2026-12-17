@@ -5,7 +5,9 @@ import (
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/haileyok/cocoon/internal/backlinks"
 	atcrypto "github.com/jcalabro/atmos/crypto"
+	"gorm.io/gorm"
 )
 
 type TwoFactorType string
@@ -37,11 +39,20 @@ type Repo struct {
 	SigningKey                     []byte
 	// KemKey is the account's #atproto_kem P-256 private key, with which it
 	// establishes shared secrets for space repo MACs. Nil until created.
-	KemKey      []byte
-	Rev         string
-	Root        []byte
+	KemKey []byte
+	Rev    string
+	Root   []byte
+	// SinceFloor is the earliest rev that getRepo can tell newer blocks from.
+	// See migrateSinceFloor.
+	SinceFloor  string
 	Preferences []byte
 	Deactivated bool
+	// DeactivatedAt is when that was last set. It says nothing about an
+	// account that isn't deactivated.
+	DeactivatedAt *time.Time
+	// InvitesDisabled is an operator's decision that the account should have
+	// no invite codes of its own making.
+	InvitesDisabled bool `gorm:"not null;default:false"`
 	// TakedownRef marks an account taken down. Space data of a taken-down
 	// account is neither served nor written.
 	TakedownRef            *string
@@ -157,12 +168,127 @@ type RepoActor struct {
 	Actor
 }
 
+// PendingSignup is a new account's DID and keys, stored before the DID is
+// published in the PLC directory and deleted with the account's creation. One
+// that stays behind is a signup that stopped between the two: the next one for
+// the handle continues it, and the DID is retired if none does.
+type PendingSignup struct {
+	Did        string    `gorm:"primaryKey"`
+	CreatedAt  time.Time `gorm:"index"`
+	Handle     string    `gorm:"index"`
+	SigningKey []byte
+	KemKey     []byte
+	// Operation is the signed genesis operation, as JSON.
+	Operation []byte
+	// Retiring is set before the DID's tombstone is sent. Nothing continues
+	// the signup after that.
+	Retiring bool `gorm:"not null;default:false"`
+}
+
+// AccountDeletion is a deleted account that may still have rows in the tables
+// that finishAccountDeletion clears. It goes with the last of them.
+type AccountDeletion struct {
+	Did       string    `gorm:"primaryKey"`
+	CreatedAt time.Time `gorm:"index"`
+}
+
+// Takedown hides one public record or one blob of an account. It is about the
+// record's path and not a version of it, and it outlives the record: neither
+// writing it again nor importing the repo brings it back, only the operator.
+type Takedown struct {
+	Did string `gorm:"primaryKey"`
+	// Subject is "<collection>/<rkey>", or a blob's CID.
+	Subject   string `gorm:"primaryKey"`
+	Ref       string
+	CreatedAt time.Time
+	// S3Key is where the blob's file is kept if it is on S3.
+	S3Key string
+}
+
+// InviteCode is an invite code. Did is whose it is, or "admin".
 type InviteCode struct {
 	Code              string `gorm:"primaryKey"`
 	Did               string `gorm:"index"`
 	RemainingUseCount int
+	Disabled          bool   `gorm:"not null;default:false"`
+	CreatedBy         string `gorm:"not null;default:admin"`
+	// CreatedAt is a datetime with milliseconds, so it sorts as text. The
+	// default is for codes from before it was recorded.
+	CreatedAt string `gorm:"not null;default:1970-01-01T00:00:00.000Z"`
 }
 
+// InviteCodeUse is an account created with an invite code. One that was deleted
+// can come back with the same DID and the same code.
+type InviteCodeUse struct {
+	Code   string `gorm:"primaryKey"`
+	UsedBy string `gorm:"primaryKey;index"`
+	UsedAt string `gorm:"primaryKey"`
+}
+
+// Session is one password sign-in. It lasts as long as it keeps being
+// refreshed, and every token issued for it names it: deleting the row ends all
+// of them at once. Neither table holds a token, only the IDs inside them, which
+// are worth nothing without the server's signature.
+type Session struct {
+	ID  string `gorm:"primaryKey"`
+	Did string `gorm:"index;not null"`
+	// SessionVersion is the account's when the session began. The session is
+	// over once the account's has moved on.
+	SessionVersion int64 `gorm:"not null;default:0"`
+	// Scope is the access tokens' scope.
+	Scope string `gorm:"not null"`
+	// AppPassword is the name of the app password it began with, if it did.
+	// Revoking that ends the session.
+	AppPassword *string
+	// Legacy means the session's tokens are still the pair an earlier version
+	// issued, whose rows are in tokens and refresh_tokens as well. Its first
+	// refresh ends that.
+	Legacy    bool      `gorm:"not null;default:false"`
+	CreatedAt time.Time `gorm:"not null"`
+	// ExpiresAt is when the last token issued for the session expires.
+	ExpiresAt time.Time `gorm:"index;not null"`
+}
+
+// SessionRefreshToken is a refresh token that can still be used: a session's
+// newest, or one exchanged a short while ago.
+type SessionRefreshToken struct {
+	ID        string `gorm:"primaryKey"` // the token's jti
+	SessionID string `gorm:"not null"`
+	Did       string `gorm:"index;not null"`
+	// NextID is the token this one was exchanged for. Exchanging it again gives
+	// that same token, so clients that refresh at once, or that lost the
+	// answer, stay in one session.
+	NextID    *string
+	CreatedAt time.Time `gorm:"not null"`
+	ExpiresAt time.Time `gorm:"index;not null"`
+}
+
+// AppPassword is a password made for one app, which lets it do less than the
+// account's own. It stays when that one changes.
+type AppPassword struct {
+	Did          string `gorm:"primaryKey"`
+	Name         string `gorm:"primaryKey"`
+	PasswordHash string `gorm:"not null"`
+	// Tag is a few bits of a fast hash of the password, so that signing in
+	// doesn't have to compare the slow hash of every one the account has.
+	Tag        int       `gorm:"not null"`
+	Privileged bool      `gorm:"not null;default:false"`
+	CreatedAt  time.Time `gorm:"not null"`
+}
+
+// Scope is the scope of access tokens from signing in with it.
+func (p *AppPassword) Scope() string {
+	if p.Privileged {
+		return "com.atproto.appPassPrivileged"
+	}
+	return "com.atproto.appPass"
+}
+
+// Token and RefreshToken are where versions before Session kept session tokens.
+// Nothing signs in to them any more. They stay for one release so that a
+// rollback finds its sessions: migrateSessions copies from them at startup, and
+// whatever ends or refreshes a session removes its rows here too. A later
+// release can drop both tables, Session.Legacy and migrateSessions.
 type Token struct {
 	Token          string `gorm:"primaryKey"`
 	Did            string `gorm:"index"`
@@ -172,6 +298,7 @@ type Token struct {
 	ExpiresAt      time.Time `gorm:"index:,sort:asc"`
 }
 
+// RefreshToken is the other half; see Token.
 type RefreshToken struct {
 	Token          string `gorm:"primaryKey"`
 	Did            string `gorm:"index"`
@@ -186,7 +313,18 @@ type Record struct {
 	Nsid      string `gorm:"primaryKey"`
 	Rkey      string `gorm:"primaryKey"`
 	Cid       string
-	Value     []byte
+	// Backlink is backlinks.Key, which BeforeCreate sets. Its indexes are
+	// made by the server's migrateBacklinks. Rows that a version without it
+	// wrote have NULL until then.
+	Backlink *int64
+	Value    []byte
+}
+
+// BeforeCreate runs for every insert and upsert, so no writer can leave a
+// record out of the backlink index.
+func (r *Record) BeforeCreate(*gorm.DB) error {
+	r.Backlink = backlinks.Key(r.Did, r.Nsid, r.Value)
+	return nil
 }
 
 // PublicBlobRef is one public record's reference, independent of whether the
@@ -247,6 +385,14 @@ type ReservedKey struct {
 	Did        *string `gorm:"index"`
 	PrivateKey []byte
 	CreatedAt  time.Time `gorm:"index"`
+}
+
+// EventLogStart is the seq of the first event that this database could hold,
+// in one row. If the oldest event stored has it, none was pruned. A database
+// from before this was recorded has no row.
+type EventLogStart struct {
+	ID  int64 `gorm:"primaryKey;autoIncrement:false"`
+	Seq int64
 }
 
 type EventRecord struct {

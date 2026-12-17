@@ -2,21 +2,21 @@ package server
 
 import (
 	"fmt"
+	"net/http"
 
-	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/google/uuid"
-	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
 
 type ComAtprotoServerCreateInviteCodesRequest struct {
-	CodeCount   *int      `json:"codeCount,omitempty"`
-	UseCount    int       `json:"useCount" validate:"required"`
+	CodeCount   int       `json:"codeCount"`
+	UseCount    int       `json:"useCount"`
 	ForAccounts *[]string `json:"forAccounts,omitempty"`
 }
 
-type ComAtprotoServerCreateInviteCodesResponse []ComAtprotoServerCreateInviteCodesItem
+type ComAtprotoServerCreateInviteCodesResponse struct {
+	Codes []ComAtprotoServerCreateInviteCodesItem `json:"codes"`
+}
 
 type ComAtprotoServerCreateInviteCodesItem struct {
 	Account string   `json:"account"`
@@ -30,15 +30,14 @@ type ComAtprotoServerCreateInviteCodesItem struct {
 const maxInviteCodesPerRequest = 1000
 
 // validateInviteCodesRequest returns why a createInviteCodes request is
-// refused, or "" when it is acceptable.
-func validateInviteCodesRequest(codeCount, useCount, accounts int) string {
+// refused, or "" when it is acceptable. As in the reference, numbers below one
+// make no codes, or codes that can't be used.
+func validateInviteCodesRequest(codeCount, accounts int) string {
 	switch {
-	case codeCount < 1 || codeCount > maxInviteCodesPerRequest:
-		return fmt.Sprintf("codeCount must be between 1 and %d", maxInviteCodesPerRequest)
-	case useCount < 1:
-		return "useCount must be at least 1"
-	case accounts < 1 || accounts > maxInviteCodesPerRequest:
-		return fmt.Sprintf("forAccounts must hold between 1 and %d accounts", maxInviteCodesPerRequest)
+	case codeCount > maxInviteCodesPerRequest:
+		return fmt.Sprintf("codeCount must be at most %d", maxInviteCodesPerRequest)
+	case accounts > maxInviteCodesPerRequest:
+		return fmt.Sprintf("forAccounts must hold at most %d accounts", maxInviteCodesPerRequest)
 	case codeCount*accounts > maxInviteCodesPerRequest:
 		// Both factors are at most maxInviteCodesPerRequest, so this cannot overflow.
 		return fmt.Sprintf("codeCount times the number of forAccounts must be at most %d", maxInviteCodesPerRequest)
@@ -47,56 +46,21 @@ func validateInviteCodesRequest(codeCount, useCount, accounts int) string {
 }
 
 func (s *Server) handleCreateInviteCodes(e echo.Context) error {
-	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerCreateInviteCodes")
-
 	var req ComAtprotoServerCreateInviteCodesRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := xrpc.Bind(e, "com.atproto.server.createInviteCodes", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
-	if err := e.Validate(req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
+	accounts := []string{adminInviteOwner}
+	if req.ForAccounts != nil {
+		accounts = *req.ForAccounts
 	}
-
-	if req.CodeCount == nil {
-		req.CodeCount = to.IntPtr(1)
+	if msg := validateInviteCodesRequest(req.CodeCount, len(accounts)); msg != "" {
+		return xrpc.InvalidRequest(e, msg)
 	}
-
-	if req.ForAccounts == nil {
-		req.ForAccounts = to.StringSlicePtr([]string{"admin"})
+	codes, err := s.storeInviteCodes(e.Request().Context(), accounts, req.CodeCount, req.UseCount)
+	if err != nil {
+		return xrpc.InternalError(e, err)
 	}
-
-	if msg := validateInviteCodesRequest(*req.CodeCount, req.UseCount, len(*req.ForAccounts)); msg != "" {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": msg})
-	}
-
-	codes := make([]ComAtprotoServerCreateInviteCodesItem, 0, len(*req.ForAccounts))
-
-	for _, did := range *req.ForAccounts {
-		ics := make([]string, 0, *req.CodeCount)
-
-		for range *req.CodeCount {
-			ic := uuid.NewString()
-			ics = append(ics, ic)
-
-			if err := s.db.Create(ctx, &models.InviteCode{
-				Code:              ic,
-				Did:               did,
-				RemainingUseCount: req.UseCount,
-			}, nil).Error; err != nil {
-				logger.Error("error creating invite code", "error", err)
-				return helpers.ServerError(e, nil)
-			}
-		}
-
-		codes = append(codes, ComAtprotoServerCreateInviteCodesItem{
-			Account: did,
-			Codes:   ics,
-		})
-	}
-
-	return e.JSON(200, codes)
+	return e.JSON(http.StatusOK, ComAtprotoServerCreateInviteCodesResponse{Codes: codes})
 }

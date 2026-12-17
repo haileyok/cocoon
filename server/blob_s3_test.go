@@ -314,11 +314,11 @@ func TestS3CleanupDeleteAccount(t *testing.T) {
 func deleteTestAccount(t *testing.T, s *Server, a *testAccount, want int) {
 	t.Helper()
 	if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", a.Did).Updates(map[string]any{
-		"account_delete_code": "confirm", "account_delete_code_expires_at": time.Now().Add(time.Hour),
+		"account_delete_code": "CONFIRM", "account_delete_code_expires_at": time.Now().Add(time.Hour),
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
-	body, err := json.Marshal(ComAtprotoServerDeleteAccountRequest{Did: a.Did, Password: a.Password, Token: "confirm"})
+	body, err := json.Marshal(ComAtprotoServerDeleteAccountRequest{Did: a.Did, Password: a.Password, Token: "CONFIRM"})
 	if err != nil {
 		t.Fatal(err)
 	}

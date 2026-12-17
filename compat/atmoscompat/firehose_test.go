@@ -623,22 +623,25 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 		}, func(t *testing.T, got []string) { wantSeqs(t, got, "3", "4", "5", "6") })
 	})
 
+	// A deliberate difference. From a cursor above every event, indigo takes
+	// the first live event (seq 2) as its marker, expects the second playback
+	// to deliver it, and so drops it and resumes at seq 3. Cocoon's manager
+	// delivers nothing at or below a cursor, and subscribeRepos moves a cursor
+	// like this one to the newest event before it subscribes, so its clients
+	// get seq 2 as well.
 	t.Run("future-cursor", func(t *testing.T) {
-		runScenario(t, func(t *testing.T, b broadcaster) []string {
+		sides := newSides()
+		want := [][]string{{"3"}, {}}
+		for i, b := range sides {
 			b.emit("did:plc:a", "identity")
 			since := int64(100)
 			recv, cancel := b.subscribe(&since)
 			defer cancel()
-			// Nothing replays and the stream stays live. Indigo's crossover
-			// takes the first live event (seq 2) as its marker and expects
-			// the second playback, from the cursor, to deliver it; from a
-			// future cursor that playback is empty, so seq 2 is dropped and
-			// delivery resumes at seq 3. The copy keeps that quirk.
 			out := drain(recv, 1, quiet)
 			b.emit("did:plc:a", "account")
 			b.emit("did:plc:a", "account")
-			return append(out, drain(recv, 2, quiet)...)
-		}, func(t *testing.T, got []string) { wantSeqs(t, got, "3") })
+			wantSeqs(t, append(out, drain(recv, 2, quiet)...), want[i]...)
+		}
 	})
 
 	t.Run("cursor-zero-replays-all", func(t *testing.T) {
@@ -670,7 +673,9 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 	})
 
 	// Events emitted while playback runs are neither lost nor duplicated
-	// across the switch to the live stream.
+	// across the switch to the live stream. A deliberate difference: indigo's
+	// second playback waits for a live event, and cocoon's starts at once. So
+	// the last three events are emitted in another order, and look the same.
 	t.Run("emit-during-playback", func(t *testing.T) {
 		runScenario(t, func(t *testing.T, b broadcaster) []string {
 			for range 10 {
@@ -699,24 +704,25 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 			recv, cancel := b.subscribe(&since)
 			defer cancel()
 			out := drain(recv, 12, quiet)
-			// The second playback runs once the subscriber sees its first live
-			// event; send one to start the crossover.
-			b.emit("did:plc:c", "identity")
-			out = append(out, drain(recv, 10, quiet)...)
-			return out
+			// indigo's second playback runs once the subscriber sees its first
+			// live event; send one to start the crossover.
+			b.emit("did:plc:b", "account")
+			return append(out, drain(recv, 10, quiet)...)
 		}, func(t *testing.T, got []string) {
 			wantSeqs(t, got, "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15")
 		})
 	})
 
 	// A subscriber that stops reading is sent ConsumerTooSlow once its 16384
-	// buffer fills, then its channel is closed.
+	// buffer fills, then its channel is closed. A deliberate difference: the
+	// frame has the reference PDS's message, where indigo's has none.
 	t.Run("slow-consumer", func(t *testing.T) {
 		if testing.Short() {
 			t.Skip("emits 16k events")
 		}
 		const buffer = 16 << 10
-		runScenario(t, func(t *testing.T, b broadcaster) []string {
+		for i, message := range []string{"", "Stream consumer too slow"} {
+			b := newSides()[i]
 			recv, cancel := b.subscribe(nil)
 			defer cancel()
 			for range buffer + 5 {
@@ -729,13 +735,12 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 					t.Fatalf("buffered event %d has seq %s", i, v)
 				}
 			}
-			return out[buffer:]
-		}, func(t *testing.T, got []string) {
-			wantFrame, _ := (&firehose.Event{Error: &firehose.ErrorFrame{Error: "ConsumerTooSlow"}}).AppendFrame(nil)
+			got := out[buffer:]
+			wantFrame, _ := (&firehose.Event{Error: &firehose.ErrorFrame{Error: "ConsumerTooSlow", Message: message}}).AppendFrame(nil)
 			if len(got) != 2 || got[0] != fmt.Sprintf("-1:%x", wantFrame) || got[1] != "closed" {
 				t.Fatalf("after the buffer: %v, want ConsumerTooSlow then close", seqsOf(got))
 			}
-		})
+		}
 	})
 }
 

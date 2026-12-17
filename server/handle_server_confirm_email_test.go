@@ -142,12 +142,8 @@ func TestEmailChallengeControls(t *testing.T) {
 				otherBefore := emailUpdateState(t, s, other.Did)
 				start := time.Now().UTC()
 				status := callEmailChallenge(t, s, repo, action, strings.ToLower(acct.Email), updateEmailTestToken)
-				wantStatus := 200
-				if action == "requestEmailConfirmation" && confirmed {
-					wantStatus = 400
-				}
-				if status != wantStatus {
-					t.Fatalf("status = %d, want %d", status, wantStatus)
+				if status != 200 {
+					t.Fatalf("status = %d, want 200", status)
 				}
 				got := emailUpdateState(t, s, acct.Did)
 				switch {
@@ -157,7 +153,7 @@ func TestEmailChallengeControls(t *testing.T) {
 					}
 					want.EmailConfirmedAt = got.EmailConfirmedAt
 					want.EmailVerificationCode, want.EmailVerificationCodeExpiresAt = nil, nil
-				case action == "requestEmailConfirmation" && !confirmed:
+				case action == "requestEmailConfirmation":
 					if got.EmailVerificationCode == nil || *got.EmailVerificationCode == updateEmailTestToken || got.EmailVerificationCodeExpiresAt == nil || !got.EmailVerificationCodeExpiresAt.After(start) {
 						t.Fatal("missing fresh confirmation challenge")
 					}

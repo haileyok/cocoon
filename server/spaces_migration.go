@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
@@ -384,23 +385,27 @@ func (s *Server) publishPlcKemKey(ctx context.Context, did, kemDidKey, signingDi
 // registerSpacesMigration records a new account. One whose genesis operation
 // published its key needs nothing. One that brought its DID is published once
 // activated.
-func (s *Server) registerSpacesMigration(ctx context.Context, did string, deactivated bool) error {
+func registerSpacesMigration(ctx context.Context, tx *db.DB, did string, deactivated bool) error {
 	var next *time.Time
 	if !deactivated {
 		now := time.Now()
 		next = &now
 	}
 	row := models.SpacesMigration{Did: did, NextAttemptAt: next}
-	return s.db.Client().WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error
+	return tx.Create(ctx, &row, []clause.Expression{clause.OnConflict{UpdateAll: true}}).Error
 }
 
-// unparkSpacesMigration makes an activated account's key due.
-func (s *Server) unparkSpacesMigration(ctx context.Context, did string) error {
-	err := s.db.Client().WithContext(ctx).Model(&models.SpacesMigration{}).
+// unparkSpacesMigration makes an activated account's key due. The caller wakes
+// the publisher once tx has committed.
+func unparkSpacesMigration(ctx context.Context, tx *db.DB, did string) error {
+	// As in deleteAccountSpaces: the server runs without the space tables if
+	// it couldn't make them.
+	if exists, err := tx.HasTable(ctx, &models.SpacesMigration{}); err != nil || !exists {
+		return err
+	}
+	return tx.Client().WithContext(ctx).Model(&models.SpacesMigration{}).
 		Where("did = ? AND next_attempt_at IS NULL", did).
 		Update("next_attempt_at", time.Now()).Error
-	s.wakeSpacesMigration()
-	return err
 }
 
 // bumpSpacesMigration publishes an account's key ahead of others and before

@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -371,7 +372,7 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 		t.Fatal("timed out waiting for retry RepoIdentity event")
 	}
 
-	// PLC rejection on SendOperation returns 500 without touching DB, cache, or firehose.
+	// PLC rejection on SendOperation is passed on without touching DB, cache, or firehose.
 	rejectedHandle := "alice4." + testHostname
 	p.status = http.StatusBadRequest
 	p.ops = nil
@@ -387,8 +388,8 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	if err := s.handleIdentityUpdateHandle(e); err != nil {
 		t.Fatal(err)
 	}
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("PLC rejection got %d %s, want 500", rec.Code, rec.Body.String())
+	if want := `{"error":"InvalidRequest","message":"Unable to perform PLC operation"}`; rec.Code != http.StatusBadRequest || rec.Body.String() != want {
+		t.Fatalf("PLC rejection got %d %s, want 400 %s", rec.Code, rec.Body.String(), want)
 	}
 	if actor, err := s.getActorByHandle(context.Background(), retryHandle); err != nil || actor.Did != alice.Did {
 		t.Fatalf("DB handle changed on PLC rejection: %v %v", actor, err)
@@ -811,13 +812,13 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			name:       "transient 429 returns 500 instead of 400",
 			status:     http.StatusTooManyRequests,
 			wantCode:   http.StatusInternalServerError,
-			wantSubstr: "Internal server error",
+			wantSubstr: "InternalServerError",
 		},
 		{
 			name:       "transient 503 returns 500 instead of 400",
 			status:     http.StatusServiceUnavailable,
 			wantCode:   http.StatusInternalServerError,
-			wantSubstr: "Internal server error",
+			wantSubstr: "InternalServerError",
 		},
 	}
 
@@ -1298,6 +1299,7 @@ func TestUpdateHandleHoldsOnlyTheHandleLockAcrossPLC(t *testing.T) {
 
 func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) {
 	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
 	sqlDB, err := s.db.Client().DB()
 	if err != nil {
 		t.Fatal(err)
@@ -1308,13 +1310,10 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	bob := s.createTestAccount(t, "bob."+testHostname)
 	target := "contested." + testHostname
 
-	// Synchronize both accounts inside PLC SendOperation so both pass the
-	// pre-PLC availability check and race at the DB UPDATE.
-	var (
-		mu       sync.Mutex
-		arrived  int
-		bothHere = make(chan struct{})
-	)
+	// Hold the first account inside PLC's SendOperation, with the target not
+	// yet its own here, while the second asks for the same handle.
+	var arrived atomic.Int32
+	secondAsked := make(chan struct{})
 	plcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/log/audit"):
@@ -1332,15 +1331,9 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 				},
 			}})
 		case r.Method == http.MethodPost:
-			mu.Lock()
-			arrived++
-			if arrived == 2 {
-				close(bothHere)
-			}
-			mu.Unlock()
-			select {
-			case <-bothHere:
-			case <-time.After(3 * time.Second):
+			if arrived.Add(1) == 1 {
+				<-secondAsked
+				time.Sleep(200 * time.Millisecond)
 			}
 			w.WriteHeader(http.StatusOK)
 		default:
@@ -1368,11 +1361,7 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	_ = cache.PutDoc(alice.Did, &identity.DidDoc{Id: alice.Did})
 	_ = cache.PutDoc(bob.Did, &identity.DidDoc{Id: bob.Did})
 
-	// Both accounts can still submit PLC operations when racing concurrently
-	// under separate per-DID locks. The database UNIQUE index enforces
-	// exclusive local ownership and returns HandleNotAvailable to the loser,
-	// whose cached DID doc is busted; the losing account may need to reassert
-	// its previous handle on PLC.
+	// The loser is told so before it has put the handle in its own document.
 	aliceRepo := mustRepoActor(t, s, alice.Did)
 	bobRepo := mustRepoActor(t, s, bob.Did)
 
@@ -1392,7 +1381,11 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	}
 
 	go run(aliceRepo)
+	for arrived.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
 	go run(bobRepo)
+	close(secondAsked)
 
 	r1, r2 := <-results, <-results
 	var winner, loser outcome
@@ -1412,12 +1405,11 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	if err != nil || actor.Did != winner.did {
 		t.Fatalf("target handle owner = %+v (%v), want %s", actor, err, winner.did)
 	}
-	// Both accounts posted to PLC, so both cached DID docs must have been busted.
+	if n := arrived.Load(); n != 1 {
+		t.Fatalf("%d PLC operations were sent for one handle", n)
+	}
 	if _, ok := cache.GetDoc(alice.Did); ok {
 		t.Fatalf("expected alice cached DID doc to be evicted")
-	}
-	if _, ok := cache.GetDoc(bob.Did); ok {
-		t.Fatalf("expected bob cached DID doc to be evicted")
 	}
 }
 
@@ -1469,6 +1461,7 @@ func TestIsDidDocMisconfiguredError(t *testing.T) {
 func TestUpdateHandlePostPLCCancellationAndMissingRow(t *testing.T) {
 	t.Run("commits local DB update even if client cancels right after PLC accepts", func(t *testing.T) {
 		s := newTestServer(t)
+		s.evtman = s.newTestEvtman(t)
 		alice := s.createTestAccount(t, "alice."+testHostname)
 		newHandle := "alice2." + testHostname
 
@@ -1543,6 +1536,7 @@ func TestUpdateHandlePostPLCCancellationAndMissingRow(t *testing.T) {
 
 	t.Run("busts cached DID doc when RowsAffected is not 1 after PLC commit", func(t *testing.T) {
 		s := newTestServer(t)
+		s.evtman = s.newTestEvtman(t)
 		alice := s.createTestAccount(t, "alice."+testHostname)
 		newHandle := "alice2." + testHostname
 

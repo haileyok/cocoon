@@ -1,13 +1,18 @@
-AT Protocol Spaces lexicons, copied unmodified from the reference
-implementation:
+Lexicons, copied unmodified from the reference implementation:
 
   repo:   https://github.com/bluesky-social/atproto
-  tag:    @atproto/pds@0.6.0 (the first release with spaces)
-  commit: fd0f815af
-  paths:  lexicons/com/atproto/space/*.json         (methods, defs and records)
-          lexicons/com/atproto/memberspace/*.json   (policy, member list)
-          lexicons/com/atproto/managedspace/*.json  (policy, checkAccess)
-          lexicons/com/atproto/personalspace/*.json (policy)
+  commit: 941254a (2026-12-16)
+  paths:  packages/pds/lexicons/{app,chat,com,place,site,social}, after its
+          prebuild has added com/atproto from lexicons/com/atproto
 
-License: MIT (bluesky-social/atproto). Upstream changes weekly; to update,
-copy those directories from a newer commit and update this file.
+That is every record type the reference PDS validates, some of them other
+projects' (place.stream, site.standard, social.grain, com.germnetwork). Its
+internal and tools directories hold only methods cocoon does not have.
+at/hailey/cocoon is cocoon's own.
+
+embed.go compiles them into the server. internal/lexicon checks request
+parameters, request bodies and records against them.
+
+License: MIT (bluesky-social/atproto). Upstream changes weekly; to update, copy
+the directories from a newer commit, update this file, and regenerate
+internal/xrpc/testdata/vectors.json.gz (see oracle.mjs there).

@@ -83,7 +83,7 @@ func TestGetBlobRequiresPublicReferenceAndMetadata(t *testing.T) {
 			mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("public"), Record: &record})
 			w := get(account.Did)
 			if storage == "cdn" {
-				if w.Code != 302 || w.Header().Get("Location") != s.s3Config.CDNUrl+"/"+key {
+				if w.Code != 307 || w.Header().Get("Location") != s.s3Config.CDNUrl+"/"+key || w.Header().Get("Cache-Control") != "no-store" {
 					t.Fatalf("CDN redirect: %d %q", w.Code, w.Header().Get("Location"))
 				}
 			} else if w.Code != 200 || w.Body.String() != payload {
@@ -120,6 +120,10 @@ func TestInactiveRepoReads(t *testing.T) {
 	if code, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
 		t.Fatalf("import: %d %s", code, msg)
 	}
+	head, err := cid.Cast(mustRepoActor(t, s, account.Did).Root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	uploadTestBlob(t, s, account, "staged media")
 	cache := identity.NewMemCache(10)
 	if err := cache.PutDoc(account.Did, &identity.DidDoc{Id: account.Did}); err != nil {
@@ -136,6 +140,7 @@ func TestInactiveRepoReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.config.AdminPassword = "test-admin-password"
+	s.config.FallbackProxy = ""
 	for _, inactive := range []bool{false, true} {
 		if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", account.Did).Update("deactivated", inactive).Error; err != nil {
 			t.Fatal(err)
@@ -143,7 +148,7 @@ func TestInactiveRepoReads(t *testing.T) {
 		for _, endpoint := range []string{
 			"sync.getRepo?did=" + account.Did,
 			"sync.getRecord?did=" + account.Did + "&collection=app.bsky.feed.post&rkey=one",
-			"sync.getBlocks?did=" + account.Did + "&cids=" + root.String(),
+			"sync.getBlocks?did=" + account.Did + "&cids=" + head.String(),
 			"sync.getLatestCommit?did=" + account.Did,
 			"sync.listBlobs?did=" + account.Did,
 			"sync.getBlob?did=" + account.Did + "&cid=" + blob.String(),
@@ -177,7 +182,11 @@ func TestInactiveRepoReads(t *testing.T) {
 					}
 					w := httptest.NewRecorder()
 					s.echo.ServeHTTP(w, r)
-					allowed := !inactive || (strings.HasPrefix(endpoint, "sync.") && (auth == "owner" || auth == "admin"))
+					sync := strings.HasPrefix(endpoint, "sync.")
+					allowed := !inactive || (sync && (auth == "owner" || auth == "admin"))
+					if sync && (auth == "refresh" || auth == "invalid") {
+						allowed = false // credentials have to be good even where none are needed
+					}
 					if allowed {
 						if w.Code != 200 || w.Body.Len() == 0 {
 							t.Fatalf("read: %d %s", w.Code, w.Body.String())
@@ -218,7 +227,11 @@ func TestInactiveRepoReads(t *testing.T) {
 						if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 							t.Fatal(err)
 						}
-						if body["error"] != "RepoDeactivated" {
+						want := "RepoDeactivated"
+						if strings.HasPrefix(endpoint, "repo.getRecord") || strings.HasPrefix(endpoint, "repo.listRecords") {
+							want = "InvalidRequest"
+						}
+						if body["error"] != want {
 							t.Fatalf("wrong error: %s", w.Body.String())
 						}
 					}
@@ -252,9 +265,7 @@ func TestInactiveSyncCredentials(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := s.db.Client().Where("token = ?", session.AccessToken).Delete(&models.Token{}).Error; err != nil {
-					t.Fatal(err)
-				}
+				mustEndSession(t, s, session)
 				r.Header.Set("Authorization", "Bearer "+session.AccessToken)
 			case "service":
 				token := mintServiceAuthToken(t, account.SigningKey, account.Did, s.config.Did, "com.atproto.sync.getLatestCommit", time.Now().Add(time.Minute))

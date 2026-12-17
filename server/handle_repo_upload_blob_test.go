@@ -57,7 +57,7 @@ func TestUploadBlobRejectsIncompleteOversizedBody(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Deliberately withhold the remaining body and keep the connection open.
-			if _, err := fmt.Fprint(conn, "POST / HTTP/1.1\r\nHost: test\r\n"+tc.body); err != nil {
+			if _, err := fmt.Fprint(conn, "POST / HTTP/1.1\r\nHost: test\r\nContent-Type: image/png\r\n"+tc.body); err != nil {
 				t.Fatal(err)
 			}
 			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -66,8 +66,8 @@ func TestUploadBlobRejectsIncompleteOversizedBody(t *testing.T) {
 			}
 			defer resp.Body.Close()
 			var response struct{ Error string }
-			if err := json.NewDecoder(resp.Body).Decode(&response); err != nil || resp.StatusCode != 400 || response.Error != "BlobTooLarge" || !resp.Close {
-				t.Fatalf("expected BlobTooLarge and connection close: status=%d, body=%+v, close=%v, err=%v", resp.StatusCode, response, resp.Close, err)
+			if err := json.NewDecoder(resp.Body).Decode(&response); err != nil || resp.StatusCode != 413 || response.Error != "PayloadTooLarge" || !resp.Close {
+				t.Fatalf("expected PayloadTooLarge and connection close: status=%d, body=%+v, close=%v, err=%v", resp.StatusCode, response, resp.Close, err)
 			}
 			select {
 			case <-done:
@@ -92,9 +92,9 @@ func TestUploadBlobBoundsAndAtomicity(t *testing.T) {
 		{name: "empty", want: 200},
 		{name: "at limit", size: limit, want: 200},
 		{name: "below limit", size: limit - 1, want: 200},
-		{name: "above limit unknown length", size: limit + 1, want: 400},
-		{name: "above limit known length", size: limit + 1, knownLength: true, want: 400},
-		{name: "interrupted after chunk", size: blockSize, interrupted: true, want: 500},
+		{name: "above limit unknown length", size: limit + 1, want: 413},
+		{name: "above limit known length", size: limit + 1, knownLength: true, want: 413},
+		{name: "interrupted after chunk", size: blockSize, interrupted: true, want: 400},
 		{name: "second chunk persistence failure", size: limit, failPart: true, want: 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,7 +117,7 @@ func TestUploadBlobBoundsAndAtomicity(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.uploadBlob", "", nil)
+			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.uploadBlob", "", map[string]string{"Content-Type": "application/octet-stream"})
 			c.Set("repo", mustRepoActor(t, s, acct.Did))
 			c.Request().Body = io.NopCloser(body)
 			c.Request().ContentLength = -1
@@ -180,7 +180,7 @@ func TestUploadBlobS3Publication(t *testing.T) {
 		want                                     int
 	}{
 		{name: "success", want: 200},
-		{name: "oversized", oversize: true, want: 400},
+		{name: "oversized", oversize: true, want: 413},
 		{name: "failed put after storing object", failPut: true, want: 500},
 		{name: "failed database insert", failDB: true, want: 500},
 		// A repeated upload reuses the stored object: no PUT, no new row
@@ -262,7 +262,7 @@ func TestUploadBlobS3Publication(t *testing.T) {
 			}))
 			defer endpoint.Close()
 			s.s3Config = &S3Config{BlobstoreEnabled: true, Bucket: "uploads", Region: "us-east-1", Endpoint: endpoint.URL, AccessKey: "test", SecretKey: "test"}
-			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.uploadBlob", "", nil)
+			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.uploadBlob", "", map[string]string{"Content-Type": "application/octet-stream"})
 			c.Set("repo", mustRepoActor(t, s, acct.Did))
 			c.SetRequest(c.Request().WithContext(ctx))
 			c.Request().Body = io.NopCloser(bytes.NewReader(payload))
@@ -348,10 +348,10 @@ func TestUploadBlobDefaultLimit(t *testing.T) {
 		// Video uploads (forwarded by the video service) routinely exceed 5 MiB.
 		{"6 MiB video-sized upload", 6 * 1024 * 1024, 200, -1},
 		// Declared oversize is rejected before reading, so no body is needed.
-		{"declared one byte over default", 0, 400, DefaultBlobUploadLimit + 1},
+		{"declared one byte over default", 0, 413, DefaultBlobUploadLimit + 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.uploadBlob", "", nil)
+			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.uploadBlob", "", map[string]string{"Content-Type": "application/octet-stream"})
 			c.Set("repo", mustRepoActor(t, s, acct.Did))
 			c.Request().Body = io.NopCloser(bytes.NewReader(make([]byte, tc.size)))
 			c.Request().ContentLength = tc.contentLength
@@ -361,12 +361,12 @@ func TestUploadBlobDefaultLimit(t *testing.T) {
 			if w.Code != tc.want {
 				t.Fatalf("status=%d, want %d: %s", w.Code, tc.want, w.Body.String())
 			}
-			if tc.want == 400 {
+			if tc.want == 413 {
 				var response struct {
 					Error string `json:"error"`
 				}
-				if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Error != "BlobTooLarge" {
-					t.Fatalf("expected BlobTooLarge: %s, %v", w.Body.String(), err)
+				if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Error != "PayloadTooLarge" {
+					t.Fatalf("expected PayloadTooLarge: %s, %v", w.Body.String(), err)
 				}
 			}
 		})

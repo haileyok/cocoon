@@ -1,24 +1,15 @@
 package server
 
 import (
-	"errors"
-	"strconv"
+	"fmt"
+	"net/http"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
-	"gorm.io/gorm"
 )
-
-type ComAtprotoRepoListRecordsRequest struct {
-	Repo       string `query:"repo" validate:"required"`
-	Collection string `query:"collection" validate:"required,atproto-nsid"`
-	Limit      int64  `query:"limit"`
-	Cursor     string `query:"cursor"`
-	Reverse    bool   `query:"reverse"`
-}
 
 type ComAtprotoRepoListRecordsResponse struct {
 	Cursor  *string                               `json:"cursor,omitempty"`
@@ -31,79 +22,38 @@ type ComAtprotoRepoListRecordsRecordItem struct {
 	Value map[string]any `json:"value"`
 }
 
-func getLimitFromContext(e echo.Context, def int) (int, error) {
-	limit := def
-	limitstr := e.QueryParam("limit")
-
-	if limitstr != "" {
-		l64, err := strconv.ParseInt(limitstr, 10, 32)
-		if err != nil {
-			return 0, err
-		}
-		limit = int(l64)
-	}
-
-	return limit, nil
-}
-
 func (s *Server) handleListRecords(e echo.Context) error {
-	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleListRecords")
-
-	var req ComAtprotoRepoListRecordsRequest
-	if err := bindQuery(e, &req); err != nil {
-		logger.Error("could not bind list records request", "error", err)
-		return helpers.ServerError(e, nil)
+	params, err := xrpc.GetParams(e, "com.atproto.repo.listRecords")
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
+	ident := params.String("repo")
 
-	if err := e.Validate(req); err != nil {
-		return helpers.InputError(e, nil)
-	}
-
-	// The lexicon allows a limit from 1 to 100.
-	limit, err := getLimitFromContext(e, 50)
-	if err != nil || limit < 1 || limit > 100 {
-		return helpers.InputError(e, nil)
-	}
-
-	sort := "DESC"
-	dir := "<"
-	cursorquery := ""
-
-	if req.Reverse {
-		sort = "ASC"
-		dir = ">"
-	}
-
-	// A repo this PDS doesn't host is InvalidRequest, as in the reference
+	// A repo that isn't served here is an error, as in the reference
 	// (repo/listRecords.ts), not an empty page: an empty page says the
-	// collection is empty, which nobody here can know.
-	did, err := s.repoParamDid(e, req.Repo)
-	if err == nil {
-		_, err = s.getRepoActorByDid(ctx, did)
-	}
-	if errors.Is(err, errInvalidRepoIdent) {
-		return helpers.InputError(e, nil)
+	// collection is empty, which nobody here can know. Why it isn't served is
+	// not said.
+	repo, err := s.repoForRead(e, ident)
+	if isRepoUnavailable(err) {
+		return xrpc.InvalidRequest(e, "Could not find repo: "+ident)
 	}
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Could not find repo: " + req.Repo})
-		}
-		logger.Error("error looking up repo", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.Write(e, err)
 	}
 
-	params := []any{did, req.Collection}
-	if req.Cursor != "" {
-		params = append(params, req.Cursor)
-		cursorquery = "AND rkey " + dir + " ?"
+	order, after := "DESC", "<"
+	if params.Bool("reverse") {
+		order, after = "ASC", ">"
 	}
-	params = append(params, limit)
+	query, args := "SELECT * FROM records WHERE did = ? AND nsid = ? AND "+recordNotTakenDown, []any{repo.Did, params.String("collection"), repo.Did}
+	if cursor := params.String("cursor"); cursor != "" {
+		query, args = query+" AND rkey "+after+" ?", append(args, cursor)
+	}
+	query, args = query+" ORDER BY rkey "+order+" LIMIT ?", append(args, params.Int("limit"))
 
 	var records []models.Record
-	if err := s.db.Raw(ctx, "SELECT * FROM records WHERE did = ? AND nsid = ? "+cursorquery+" ORDER BY rkey "+sort+" limit ?", nil, params...).Scan(&records).Error; err != nil {
-		logger.Error("error getting records", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := s.db.Raw(e.Request().Context(), query, nil, args...).Scan(&records).Error; err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("listing records: %w", err))
 	}
 
 	items := []ComAtprotoRepoListRecordsRecordItem{}
@@ -113,7 +63,7 @@ func (s *Server) handleListRecords(e echo.Context) error {
 			// Written by an older version and refused by the current reader
 			// (see storedBlobCids). Leave it out rather than fail the page;
 			// the cursor still advances past it.
-			logger.Warn("skipping unreadable stored record", "did", r.Did, "collection", r.Nsid, "rkey", r.Rkey, "error", err)
+			s.logger.Warn("skipping unreadable stored record", "did", r.Did, "collection", r.Nsid, "rkey", r.Rkey, "error", err)
 			continue
 		}
 
@@ -131,7 +81,7 @@ func (s *Server) handleListRecords(e echo.Context) error {
 		newcursor = to.StringPtr(records[len(records)-1].Rkey)
 	}
 
-	return e.JSON(200, ComAtprotoRepoListRecordsResponse{
+	return e.JSON(http.StatusOK, ComAtprotoRepoListRecordsResponse{
 		Cursor:  newcursor,
 		Records: items,
 	})

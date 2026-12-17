@@ -187,6 +187,9 @@ func TestCheckAccountStatusValidDID(t *testing.T) {
 				repo := mustRepoActor(t, s, account.Did)
 				if method == "web" {
 					repo.Repo.Did = "did:web:identity.test"
+					if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", account.Did).Update("did", repo.Repo.Did).Error; err != nil {
+						t.Fatal(err)
+					}
 				}
 				attachStatusDID(t, s, account, repo.Repo.Did, scenario)
 				c, w := newRequestContext("GET", "/xrpc/com.atproto.server.checkAccountStatus", "", nil)
@@ -198,7 +201,8 @@ func TestCheckAccountStatusValidDID(t *testing.T) {
 				if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
 					t.Fatal(err)
 				}
-				want := scenario == "valid" || scenario == "full-ids" || (method == "web" && scenario == "rotation")
+				// The reference doesn't look at the type of a did:plc's service.
+				want := scenario == "valid" || scenario == "full-ids" || (method == "web" && scenario == "rotation") || (method == "plc" && scenario == "type")
 				if status.ValidDid != want {
 					t.Fatalf("validDid = %t, want %t", status.ValidDid, want)
 				}

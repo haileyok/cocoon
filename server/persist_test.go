@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -190,4 +192,47 @@ func TestPruneBatchUsesCreatedAtIndex(t *testing.T) {
 	if !strings.Contains(joined, "idx_event_records_created_at") {
 		t.Fatal("prune batch does not use the created_at index (plan above)")
 	}
+}
+
+// Storing an event looks at the newest one, and must not read others for it.
+func TestInsertEventPlan(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		mdb := signupDBs(t, backend)()
+		if err := mdb.gdb.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+			INSERT INTO event_records (seq, created_at, did, type, data) SELECT i, ?, 'did:plc:x', 'identity', ? FROM n`, time.Now(), []byte("x")).Error; err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		if backend == "sqlite" {
+			var steps []struct{ Detail string }
+			if err := mdb.gdb.Raw("EXPLAIN QUERY PLAN "+insertEventSQL, 5001, time.Now(), "did:plc:x", "identity", []byte("x"), 5001).Scan(&steps).Error; err != nil {
+				t.Fatal(err)
+			}
+			for _, step := range steps {
+				plan = append(plan, step.Detail)
+			}
+		} else {
+			// The plan for any arguments, which Postgres soon keeps for a
+			// statement that runs often.
+			numbered := insertEventSQL
+			for i := 1; strings.Contains(numbered, "?"); i++ {
+				numbered = strings.Replace(numbered, "?", fmt.Sprintf("$%d", i), 1)
+			}
+			if err := mdb.gdb.Transaction(func(tx *gorm.DB) error {
+				return errors.Join(
+					tx.Exec("SET LOCAL plan_cache_mode = force_generic_plan").Error,
+					tx.Exec("PREPARE insert_event AS "+numbered).Error,
+					tx.Raw("EXPLAIN EXECUTE insert_event (5001, now(), 'did:plc:x', 'identity', 'x', 5001)").Scan(&plan).Error,
+					tx.Exec("DEALLOCATE insert_event").Error,
+				)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := strings.Join(plan, "\n")
+		want := map[string]string{"sqlite": "SEARCH event_records", "postgres": "Index Only Scan Backward"}[backend]
+		if !strings.Contains(got, want) || strings.Contains(got, "SCAN event_records") || strings.Contains(got, "Seq Scan") {
+			t.Errorf("plan:\n%s", got)
+		}
+	})
 }

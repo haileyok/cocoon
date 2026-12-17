@@ -1,0 +1,121 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"regexp"
+	"sync/atomic"
+	"time"
+
+	"gorm.io/gorm"
+)
+
+// SQLitePool is a connection pool for a SQLite database whose writers take
+// turns. SQLite has one write lock and no queue for it: whoever finds it taken
+// sleeps, up to 100 ms at a time, and tries again, while others that happen to
+// ask at the right moment go first. Here a writer is woken as soon as the one
+// before it is done, and it takes a connection only then.
+//
+// Other processes don't know of the turns. Between them and this one SQLite's
+// own lock decides, as before.
+//
+// Every transaction counts as a writer, since cocoon's begin with the write
+// lock, and so does every Exec. A statement that writes and returns rows does
+// not: run it in a transaction.
+type SQLitePool struct {
+	*sql.DB
+	turn    chan struct{} // holds one while someone has the turn
+	maxWait time.Duration
+	wrote   chan struct{} // holds one: a writer has ended since this was last received
+}
+
+// NewSQLitePool returns a pool of db's connections.
+func NewSQLitePool(db *sql.DB) *SQLitePool {
+	return &SQLitePool{DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait, wrote: make(chan struct{}, 1)}
+}
+
+// take waits for the turn. Whoever asks first gets it first.
+func (p *SQLitePool) take(ctx context.Context) error {
+	timeout := time.NewTimer(p.maxWait)
+	defer timeout.Stop()
+	select {
+	case p.turn <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timeout.C:
+		return ErrWriteWait
+	}
+}
+
+// end gives the turn back and tells KeepCheckpointed.
+func (p *SQLitePool) end() {
+	<-p.turn
+	select {
+	case p.wrote <- struct{}{}:
+	default:
+	}
+}
+
+// withoutTurn matches what takes long and doesn't need SQLite's write lock: a
+// backup only reads, and a PASSIVE checkpoint lets writers go on. The modes of
+// a checkpoint that do need the lock wait for it as another process would.
+var withoutTurn = regexp.MustCompile(`(?i)^\s*(VACUUM\s+INTO|PRAGMA\s+(\w+\.)?wal_checkpoint)\b`)
+
+// GetDBConn is what gorm.DB.DB returns.
+func (p *SQLitePool) GetDBConn() (*sql.DB, error) { return p.DB, nil }
+
+func (p *SQLitePool) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if withoutTurn.MatchString(query) {
+		return p.DB.ExecContext(ctx, query, args...)
+	}
+	if err := p.take(ctx); err != nil {
+		return nil, err
+	}
+	defer p.end()
+	return p.DB.ExecContext(ctx, query, args...)
+}
+
+func (p *SQLitePool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	if err := p.take(ctx); err != nil {
+		return nil, err
+	}
+	tx, err := p.DB.BeginTx(ctx, opts)
+	if err != nil {
+		p.end()
+		return nil, err
+	}
+	return &sqliteTx{Tx: tx, pool: p}, nil
+}
+
+// sqliteTx gives the turn back at its end. If its context ends, database/sql
+// rolls it back at once, but the turn lasts until Commit or Rollback is called.
+type sqliteTx struct {
+	*sql.Tx
+	pool  *SQLitePool
+	ended atomic.Bool
+}
+
+func (t *sqliteTx) end() {
+	if t.ended.CompareAndSwap(false, true) {
+		t.pool.end()
+	}
+}
+
+func (t *sqliteTx) Commit() error {
+	defer t.end()
+	return t.Tx.Commit()
+}
+
+func (t *sqliteTx) Rollback() error {
+	defer t.end()
+	return t.Tx.Rollback()
+}
+
+// ErrWriteWait is the error for a writer whose turn did not come. One cause is
+// a transaction that was opened inside another: it waits for itself.
+var ErrWriteWait = errors.New("database is locked: waited too long for the write lock")
+
+// maxWriteWait is how long a writer waits, the same as for SQLite's lock.
+const maxWriteWait = 10 * time.Second

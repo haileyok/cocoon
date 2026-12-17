@@ -519,7 +519,7 @@ func TestSubscribeReposPingsAnIdleStream(t *testing.T) {
 	var pings atomic.Int32
 	c.SetPingHandler(func(string) error {
 		pings.Add(1)
-		return nil
+		return errors.New("seen") // ends the read below
 	})
 
 	// No events are emitted at all: the ping must arrive on its own.
@@ -774,6 +774,33 @@ func TestSubscribeReposFutureCursorStaysLive(t *testing.T) {
 	}
 	if f.header.Op != events.EvtKindMessage || f.header.MsgType != "#account" {
 		t.Fatalf("frame = {op:%d t:%q}, want a live #account event", f.header.Op, f.header.MsgType)
+	}
+}
+
+// TestSubscribeReposFutureCursorKeepsFirstEvent: the first event broadcast
+// after such a consumer joins must reach it. The event manager replays up to
+// that event rather than forwarding it, and a replay from a cursor above the
+// tip finds nothing, so the event was dropped: after a database restore every
+// reconnect cost the relay one event, and that account a resync.
+func TestSubscribeReposFutureCursorKeepsFirstEvent(t *testing.T) {
+	s := newSubscribeTestServer(t)
+	_, newest := seedEvents(t, s, 3)
+
+	ahead := newest + 1_000_000
+	c := dialSubscribeRepos(t, startSubscribeReposServer(t, s), &ahead)
+	defer c.Close()
+	time.Sleep(200 * time.Millisecond) // let it join the live stream
+	emitAccountEvent(s)
+	emitAccountEvent(s)
+
+	for want := newest + 1; want <= newest+2; want++ {
+		var evt comatproto.SyncSubscribeRepos_Account
+		if err := evt.UnmarshalCBOR(bytes.NewReader(readWSFrame(t, c).body)); err != nil {
+			t.Fatal(err)
+		}
+		if evt.Seq != want {
+			t.Fatalf("got seq %d, want %d", evt.Seq, want)
+		}
 	}
 }
 

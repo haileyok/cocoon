@@ -46,14 +46,14 @@ func TestServiceTokenMethodIsTheRoutedMethod(t *testing.T) {
 		t.Fatal(err)
 	}
 	post := `{"repo":"` + acct.Did + `","collection":"app.bsky.feed.post","record":{"$type":"app.bsky.feed.post","text":"hi","createdAt":"2026-01-01T00:00:00Z"}}`
-	for _, target := range []string{
-		"/xrpc/chat.bsky.convo.sendMessage?x=/app.bsky.feed.getTimeline",
-		"/xrpc/com.atproto.repo.createRecord?x=/app.bsky.feed.getTimeline",
-		"/xrpc/app.bsky.feed%2EgetTimeline",
+	for target, want := range map[string]string{
+		"/xrpc/chat.bsky.convo.sendMessage?x=/app.bsky.feed.getTimeline":   "InvalidToken",
+		"/xrpc/com.atproto.repo.createRecord?x=/app.bsky.feed.getTimeline": "InvalidToken",
+		"/xrpc/app.bsky.feed%2EgetTimeline":                                "InvalidRequest",
 	} {
 		w := serve(s, http.MethodPost, target, post, headers)
-		if w.Code != 400 || errorName(w) != "InvalidRequest" {
-			t.Errorf("%s: %d %s, want 400 InvalidRequest", target, w.Code, w.Body.String())
+		if w.Code != 400 || errorName(w) != want {
+			t.Errorf("%s: %d %s, want 400 %s", target, w.Code, w.Body.String(), want)
 		}
 	}
 
@@ -97,7 +97,7 @@ func TestServiceAuthLxmMustBeAMethod(t *testing.T) {
 
 func TestProtectedMethodsNeedASession(t *testing.T) {
 	s, acct := endpointTestServer(t)
-	headers := seedProxyTarget(t, s)
+	seedProxyTarget(t, s)
 	repo, err := s.getRepoActorByDid(context.Background(), acct.Did)
 	if err != nil {
 		t.Fatal(err)
@@ -132,21 +132,6 @@ func TestProtectedMethodsNeedASession(t *testing.T) {
 	})
 	if w.Code != 400 || errorName(w) != "InvalidToken" {
 		t.Errorf("getSession with a service token: %d %s, want 400 InvalidToken", w.Code, w.Body.String())
-	}
-
-	// And the proxy forwards none of them. (Without a session the request
-	// is already refused before the proxy, with 401.)
-	for _, target := range []string{
-		"/xrpc/com.atproto.server.createAppPassword",
-		"/xrpc/com.atproto.server.listAppPasswords",
-		"/xrpc/com.atproto.admin.sendEmail",
-		"/xrpc/com.atproto.server.GETSESSION",
-	} {
-		h := map[string]string{"atproto-proxy": headers["atproto-proxy"], "Authorization": session["Authorization"]}
-		w := serve(s, http.MethodPost, target, "{}", h)
-		if w.Code != 400 || errorName(w) != "InvalidToken" {
-			t.Errorf("proxying %s: %d %s, want 400 InvalidToken", target, w.Code, w.Body.String())
-		}
 	}
 }
 

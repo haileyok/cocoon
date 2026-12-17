@@ -142,7 +142,7 @@ func TestDeleteAccountLimitGroupsIPv6(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.deleteAccount", nil)
 	call := func(ip string) bool {
 		r.RemoteAddr = net.JoinHostPort(ip, "1234")
-		return s.allowDeleteAccount(e.NewContext(r, nil))
+		return s.allowDeleteAccount(e.NewContext(r, httptest.NewRecorder()))
 	}
 	for i := range deleteAccountLimit {
 		if !call(fmt.Sprintf("2001:db8:1:0::%x", i+1)) {
@@ -176,7 +176,7 @@ func TestDeleteAccountLimitGroupsIPv6(t *testing.T) {
 // loginFrom sends l attempts from a client address.
 func loginFrom(l *loginLimiter) func(ip, identifier string, now time.Time) bool {
 	r := httptest.NewRequest(http.MethodPost, "/xrpc/com.atproto.server.createSession", nil)
-	c := echo.New().NewContext(r, nil)
+	c := echo.New().NewContext(r, httptest.NewRecorder())
 	return func(ip, identifier string, now time.Time) bool {
 		r.RemoteAddr = net.JoinHostPort(ip, "1234")
 		return l.allow(c, identifier, now)
@@ -269,15 +269,15 @@ func TestOverlongLoginIdentifierSkipsLimiter(t *testing.T) {
 		{"createSession", "203.0.113.1", func(ip, id string) *httptest.ResponseRecorder {
 			return send(ip, "/xrpc/com.atproto.server.createSession", echo.MIMEApplicationJSON,
 				jsonBody(map[string]string{"identifier": id, "password": "wrong-password"}))
-		}, http.StatusBadRequest, body, `"error":"InvalidRequest"`},
+		}, http.StatusUnauthorized, body, `"error":"AuthenticationRequired"`},
 		{"account sign-in", "203.0.113.2", func(ip, id string) *httptest.ResponseRecorder {
 			return send(ip, "/account/signin", echo.MIMEApplicationForm,
 				url.Values{"username": {id}, "password": {"wrong-password"}}.Encode())
 		}, http.StatusSeeOther, flash, "Handle or password is incorrect."},
 		{"deleteAccount", "203.0.113.3", func(ip, id string) *httptest.ResponseRecorder {
 			return send(ip, "/xrpc/com.atproto.server.deleteAccount", echo.MIMEApplicationJSON,
-				jsonBody(map[string]string{"did": id, "password": "wrong-password", "token": "wrong-token"}))
-		}, http.StatusBadRequest, body, "account not found"},
+				jsonBody(map[string]string{"did": "did:web:" + id[len("did:web:"):], "password": "wrong-password", "token": "wrong-token"}))
+		}, http.StatusBadRequest, body, `"error":"InvalidRequest"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := s.loginLimits.len()

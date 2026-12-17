@@ -10,13 +10,13 @@ import (
 
 	"github.com/gorilla/sessions"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -172,13 +172,14 @@ func getFlashesFromSession(e echo.Context, sess *sessions.Session) map[string]an
 	}
 }
 
-// oauthRequestAppName names the app behind an in-progress OAuth request, so
-// the sign-in pages can say where the user is headed. It returns "" when the
-// query isn't an OAuth request or the app can't be identified quickly.
-func (s *Server) oauthRequestAppName(ctx context.Context, query string) (string, *provider.OauthAuthorizationRequest) {
+// oauthRequestApp names the app behind an in-progress OAuth request, so the
+// sign-in pages can say where the user is headed. The app chose its name, so host,
+// which it can't choose, has to be shown along with it; host is "" when it is
+// the name. Both are "" when the query isn't an OAuth request.
+func (s *Server) oauthRequestApp(ctx context.Context, query string) (name, host string, _ *provider.OauthAuthorizationRequest) {
 	q, err := url.ParseQuery(strings.TrimPrefix(query, "?"))
 	if err != nil {
-		return "", nil
+		return "", "", nil
 	}
 	var clientID string
 	var authReq *provider.OauthAuthorizationRequest
@@ -195,13 +196,14 @@ func (s *Server) oauthRequestAppName(ctx context.Context, query string) (string,
 		clientID = q.Get("client_id")
 	}
 	if clientID == "" {
-		return "", authReq
+		return "", "", authReq
 	}
 	d := s.describeClients(ctx, []string{clientID})[clientID]
-	if d.Name != "" {
-		return d.Name, authReq
+	host = clientHost(clientID)
+	if d.Name == "" || d.Name == host {
+		return host, "", authReq
 	}
-	return clientHost(clientID), authReq
+	return d.Name, host, authReq
 }
 
 func (s *Server) handleAccountSigninGet(e echo.Context) error {
@@ -224,7 +226,14 @@ func (s *Server) handleAccountSigninGet(e echo.Context) error {
 	}
 
 	queryParams := oauthReturnQuery(e.QueryParams().Encode())
-	appName, authReq := s.oauthRequestAppName(ctx, queryParams)
+	appName, appHost, authReq := s.oauthRequestApp(ctx, queryParams)
+	switch {
+	case authReq != nil:
+		accounts = accountsFor(sess, authReq, accounts)
+	case queryParams != "":
+		// What can't be read may ask for a new sign-in.
+		accounts = nil
+	}
 	username := e.QueryParam("login_hint")
 	if username == "" && authReq != nil && authReq.Parameters.LoginHint != nil {
 		username = *authReq.Parameters.LoginHint
@@ -236,6 +245,7 @@ func (s *Server) handleAccountSigninGet(e echo.Context) error {
 		"Accounts":    accounts,
 		"ActiveDid":   activeDid,
 		"AppName":     appName,
+		"AppHost":     appHost,
 		"Username":    username,
 		"Hostname":    s.config.Hostname,
 	})
@@ -276,6 +286,7 @@ func (s *Server) finishSignin(e echo.Context, sess *sessions.Session, repo *mode
 	s.applyAccountSessionOptions(sess, int(AccountSessionMaxAge.Seconds()))
 	setActiveSessionDid(sess, repo.Repo.Did)
 	sess.Values["version:"+repo.Repo.Did] = repo.SessionVersion
+	recordSigninRequest(sess, repo.Repo.Did, returnQuery)
 	if err := sess.Save(e.Request(), e.Response()); err != nil {
 		return err
 	}
@@ -317,19 +328,22 @@ func (s *Server) handleAccountSigninPost(e echo.Context) error {
 	}
 
 	repo, err := s.lookupSigninRepo(ctx, req.Username)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return back("Handle or password is incorrect.")
-		}
+	unknown := errors.Is(err, gorm.ErrRecordNotFound)
+	if err != nil && !unknown {
 		logger.Error("looking up account for sign in", "error", err)
 		return back("Something went wrong. Please try again.")
 	}
+	// Compare a password for an account that doesn't exist too, so that the
+	// time it takes doesn't tell.
+	if unknown {
+		repo = &models.RepoActor{Repo: models.Repo{Password: unknownAccountHash}}
+	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(repo.Password), []byte(req.Password)); err != nil {
-		if errors.Is(err, bcrypt.ErrMismatchedHashAndPassword) {
-			return back("Handle or password is incorrect.")
-		}
-		return back("Something went wrong. Please try again.")
+	if !password.Matches(repo.Password, req.Password) {
+		return back("Handle or password is incorrect.")
+	}
+	if unknown {
+		return back("Handle or password is incorrect.")
 	}
 
 	res, err := s.checkSecondFactor(ctx, repo, req.AuthFactorToken)
@@ -437,14 +451,16 @@ func (s *Server) handleAccountSigninVerifyGet(e echo.Context) error {
 		}
 	}
 
-	appName, _ := s.oauthRequestAppName(ctx, p.Return)
+	appName, appHost, _ := s.oauthRequestApp(ctx, p.Return)
 	return e.Render(200, "signin_verify.html", map[string]any{
 		"flashes":    getFlashesFromSession(e, sess),
 		"Handle":     repo.Handle,
+		"Did":        repo.Repo.Did,
 		"EmailCode":  len(creds) == 0,
 		"HasTOTP":    hasTOTP,
 		"HasYubiKey": hasYubiKey,
 		"AppName":    appName,
+		"AppHost":    appHost,
 		"RestartURL": signinPath(p.Return),
 		"Hostname":   s.config.Hostname,
 	})
@@ -472,6 +488,11 @@ func (s *Server) handleAccountSigninVerifyPost(e echo.Context) error {
 		sess.AddFlash(msg, kind)
 		sess.Save(e.Request(), e.Response())
 		return e.Redirect(303, "/account/signin/verify")
+	}
+	// A browser has one sign-in waiting for a code. Another tab may have begun
+	// one to another account since this page was shown.
+	if !formIsFor(e, repo) {
+		return again("That page was out of date, so nothing was done. You're signing in as "+repo.Handle+" now.", "error")
 	}
 
 	res, err := s.checkSecondFactor(ctx, repo, req.Token)

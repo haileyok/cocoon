@@ -30,6 +30,7 @@ func browserDo(s *Server, cookie *http.Cookie, method, path string, form url.Val
 	if form != nil {
 		r = httptest.NewRequest(method, path, strings.NewReader(form.Encode()))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", "http://"+r.Host)
 	} else {
 		r = httptest.NewRequest(method, path, nil)
 	}
@@ -101,7 +102,7 @@ func TestAddTOTP(t *testing.T) {
 	encoded, secret := startTOTPSetup(t, s, cookie)
 	code := totp.Code(secret, time.Now())
 
-	w := browserDo(s, cookie, "POST", "/account/2fa/totp", url.Values{"secret": {encoded}, "name": {"phone"}, "code": {code}, "password": {"wrong"}})
+	w := browserDo(s, cookie, "POST", "/account/2fa/totp", url.Values{"did": {acct.Did}, "secret": {encoded}, "name": {"phone"}, "code": {code}, "password": {"wrong"}})
 	if w.Code != 400 || s.countCreds(t, acct.Did) != 0 {
 		t.Fatalf("wrong password must not add an authenticator: %d", w.Code)
 	}
@@ -109,12 +110,12 @@ func TestAddTOTP(t *testing.T) {
 		t.Fatal("error page should keep the same secret so the user needn't rescan")
 	}
 
-	w = browserDo(s, cookie, "POST", "/account/2fa/totp", url.Values{"secret": {encoded}, "name": {"phone"}, "code": {"000000"}, "password": {acct.Password}})
+	w = browserDo(s, cookie, "POST", "/account/2fa/totp", url.Values{"did": {acct.Did}, "secret": {encoded}, "name": {"phone"}, "code": {"000000"}, "password": {acct.Password}})
 	if w.Code != 400 || s.countCreds(t, acct.Did) != 0 {
 		t.Fatalf("wrong code must not add an authenticator: %d", w.Code)
 	}
 
-	w = browserDo(s, cookie, "POST", "/account/2fa/totp", url.Values{"secret": {encoded}, "name": {"phone"}, "code": {code}, "password": {acct.Password}})
+	w = browserDo(s, cookie, "POST", "/account/2fa/totp", url.Values{"did": {acct.Did}, "secret": {encoded}, "name": {"phone"}, "code": {code}, "password": {acct.Password}})
 	if w.Code != 200 || s.countCreds(t, acct.Did) != 1 {
 		t.Fatalf("valid setup failed: %d %s", w.Code, w.Body.String())
 	}
@@ -136,7 +137,7 @@ func TestAddFirstMethodWithEmailTwoFactorNeedsEmailedCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	encoded, secret := startTOTPSetup(t, s, cookie)
-	form := url.Values{"secret": {encoded}, "code": {totp.Code(secret, time.Now())}, "password": {acct.Password}}
+	form := url.Values{"did": {acct.Did}, "secret": {encoded}, "code": {totp.Code(secret, time.Now())}, "password": {acct.Password}}
 	if page := browserDo(s, cookie, "GET", "/account/2fa/yubikey", nil).Body.String(); !strings.Contains(page, "Email me a code") || !strings.Contains(page, `name="current_code"`) {
 		t.Fatal("setup page should offer an emailed code to email-2FA accounts")
 	}
@@ -170,12 +171,12 @@ func TestAddFirstMethodWithEmailTwoFactorNeedsEmailedCode(t *testing.T) {
 func TestSendEmailCodeForTwoFactorSetup(t *testing.T) {
 	s, acct, cookie := manageServer(t)
 	// No email 2FA: nothing to send, and nothing is stored.
-	w := browserDo(s, cookie, "POST", "/account/2fa/email-code", url.Values{"next": {"/account/2fa/totp"}})
+	w := browserDo(s, cookie, "POST", "/account/2fa/email-code", url.Values{"did": {acct.Did}, "next": {"/account/2fa/totp"}})
 	if w.Code != 303 || s.twoFactorCode(t, acct.Did) != nil {
 		t.Fatalf("got %d", w.Code)
 	}
 	// Only local setup pages are valid redirect targets.
-	w = browserDo(s, cookie, "POST", "/account/2fa/email-code", url.Values{"next": {"https://evil.example/"}})
+	w = browserDo(s, cookie, "POST", "/account/2fa/email-code", url.Values{"did": {acct.Did}, "next": {"https://evil.example/"}})
 	if w.Header().Get("Location") != "/account/2fa" {
 		t.Fatalf("open redirect: %s", w.Header().Get("Location"))
 	}
@@ -188,7 +189,7 @@ func TestAddSecondMethodRequiresCurrentCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	form := url.Values{
-		"name": {"key"}, "password": {acct.Password},
+		"did": {acct.Did}, "name": {"key"}, "password": {acct.Password},
 		"aes_key": {hex.EncodeToString(testYubiKey)}, "otp": {yubiOTP(t, 1, 1)},
 	}
 	w := browserDo(s, cookie, "POST", "/account/2fa/yubikey", form)
@@ -222,7 +223,7 @@ func TestAddSecondMethodAcceptsDashedCurrentCode(t *testing.T) {
 	existing := s.addTOTP(t, acct.Did)
 	code := totp.Code(existing, time.Now())
 	form := url.Values{
-		"name": {"key"}, "password": {acct.Password},
+		"did": {acct.Did}, "name": {"key"}, "password": {acct.Password},
 		"aes_key": {hex.EncodeToString(testYubiKey)}, "otp": {yubiOTP(t, 1, 1)},
 		"current_code": {code[:3] + "-" + code[3:]},
 	}
@@ -234,7 +235,7 @@ func TestAddSecondMethodAcceptsDashedCurrentCode(t *testing.T) {
 func TestAddYubiKeyRejectsMismatchedKey(t *testing.T) {
 	s, acct, cookie := manageServer(t)
 	form := url.Values{
-		"name": {"key"}, "password": {acct.Password},
+		"did": {acct.Did}, "name": {"key"}, "password": {acct.Password},
 		"aes_key": {"ffffffffffffffffffffffffffffffff"}, "otp": {yubiOTP(t, 1, 1)},
 	}
 	if w := browserDo(s, cookie, "POST", "/account/2fa/yubikey", form); w.Code != 400 || s.countCreds(t, acct.Did) != 0 {
@@ -258,17 +259,17 @@ func TestRemoveTwoFactorCredential(t *testing.T) {
 	// Another account can't remove it, even with its own valid credentials.
 	other := s.createTestAccount(t, "other-2fa.pds.test")
 	otherCookie := browserSignin(t, s, other, other.Password)
-	browserDo(s, otherCookie, "POST", "/account/2fa/remove", url.Values{"id": {id}, "password": {other.Password}})
+	browserDo(s, otherCookie, "POST", "/account/2fa/remove", url.Values{"did": {other.Did}, "id": {id}, "password": {other.Password}})
 	if s.countCreds(t, acct.Did) != 1 {
 		t.Fatal("another account removed this credential")
 	}
 
-	w := browserDo(s, cookie, "POST", "/account/2fa/remove", url.Values{"id": {id}, "password": {acct.Password}})
+	w := browserDo(s, cookie, "POST", "/account/2fa/remove", url.Values{"did": {acct.Did}, "id": {id}, "password": {acct.Password}})
 	if s.countCreds(t, acct.Did) != 1 {
 		t.Fatalf("removal without a current code must fail: %d", w.Code)
 	}
 
-	w = browserDo(s, cookie, "POST", "/account/2fa/remove", url.Values{"id": {id}, "password": {acct.Password}, "current_code": {totp.Code(secret, time.Now())}})
+	w = browserDo(s, cookie, "POST", "/account/2fa/remove", url.Values{"did": {acct.Did}, "id": {id}, "password": {acct.Password}, "current_code": {totp.Code(secret, time.Now())}})
 	if w.Code != 303 || s.countCreds(t, acct.Did) != 0 {
 		t.Fatalf("removal failed: %d %s", w.Code, w.Body.String())
 	}
@@ -286,7 +287,7 @@ func TestRegenerateBackupCodes(t *testing.T) {
 	secret := s.addTOTP(t, acct.Did)
 	old, _ := s.regenerateBackupCodes(context.Background(), acct.Did)
 
-	w := browserDo(s, cookie, "POST", "/account/2fa/backup-codes", url.Values{"password": {acct.Password}, "current_code": {totp.Code(secret, time.Now())}})
+	w := browserDo(s, cookie, "POST", "/account/2fa/backup-codes", url.Values{"did": {acct.Did}, "password": {acct.Password}, "current_code": {totp.Code(secret, time.Now())}})
 	if w.Code != 200 {
 		t.Fatalf("regenerate: %d %s", w.Code, w.Body.String())
 	}

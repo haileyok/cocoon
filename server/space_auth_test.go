@@ -11,9 +11,6 @@ package server
 // between them is the delegation token.
 //
 // Reference cases that do not apply to Cocoon, and why:
-//   - 'refuses to mint a delegation token on an app password (privileged:
-//     false/true)': Cocoon has no app passwords, so there is no second
-//     credential kind to refuse.
 //   - 'persists revocations for an hour including clock skew, and prunes
 //     expired entries' and 'keeps the revocation when background cleanup
 //     fails': both mock Date.now and the reference's background queue to move
@@ -22,12 +19,8 @@ package server
 //     addRevokedSpaceCredentials; neither the clock nor the prune is
 //     injectable, and asserting on direct storage writes would test the
 //     assertion rather than the PDS.
-//   - 'lets an admin read any space repo, including a taken-down one': no admin
-//     credential reaches a space read in Cocoon (the reference's admin_token).
-//   - 'lets a taken-down account export its spaces' is ported with the
-//     account's ordinary session, since com.atproto.server.createSession has
-//     no allowTakendown. Reads beyond export answer RepoTakendown, where the
-//     reference refuses the takendown session itself with InvalidToken.
+//
+// 'lets an admin read a taken-down repo' is in space_admin_read_test.go.
 
 import (
 	"context"
@@ -184,9 +177,8 @@ func (authSpaceTypes) ResolveSpaceCollections(ctx context.Context, nsid string) 
 func TestSpaceAuthRepoBoundary(t *testing.T) {
 	r := newAuthNet(t)
 
-	// N/A in Cocoon: the reference's "refuses to mint a delegation token on an
-	// app password (privileged: false/true)" cases — Cocoon has no app
-	// passwords, so there is no credential kind to refuse.
+	// The reference's "refuses to mint a delegation token on an app password
+	// (privileged: false/true)" cases are in TestAppPasswordAccess.
 
 	t.Run("refuses a co-located non-member reading a member repo", func(t *testing.T) {
 		// Alice and dan share pds1. Dan is not a member; the membership gate
@@ -667,12 +659,19 @@ func TestSpaceAuthTakedowns(t *testing.T) {
 
 	t.Run("lets a taken-down account export its spaces", func(t *testing.T) {
 		josie := r.pds1.createActor("josie")
+		other := createSpace(t, r.alice, spaceOpts{skey: "josies", members: []*actor{josie, r.dan}})
+		mustOK(t, doWrite(r.dan, other, writeOpts{}))
 		sp := createSpace(t, josie, spaceOpts{})
 		blob, blobCid := spaceBlobsUpload(t, josie, []byte{4, 5, 6})
 		mustOK(t, doWrite(josie, sp, writeOpts{record: spaceBlobsRecord("hi", blob)}))
 
+		// A takedown ends the account's sessions. It signs in again for one
+		// that may do little more than export what it holds.
 		takedown(t, josie, true)
 		defer takedown(t, josie, false)
+		before := *josie
+		josie.access = mustOK(t, r.pds1.post("com.atproto.server.createSession",
+			map[string]any{"identifier": "josie.test", "password": "correct-horse-battery-staple", "allowTakendown": true}, nil)).str("accessJwt")
 		params := map[string]string{"space": sp, "repo": josie.did}
 		if got := mustOK(t, josie.get("com.atproto.space.listSpaces", nil)).list("spaces"); len(got) != 1 || got[0]["space"] != sp {
 			t.Fatalf("listSpaces: %+v", got)
@@ -684,9 +683,16 @@ func TestSpaceAuthTakedowns(t *testing.T) {
 		}
 		mustOK(t, josie.get("com.atproto.space.getBlob", map[string]string{"space": sp, "repo": josie.did, "cid": blobCid}))
 
-		// Nothing beyond export.
-		expectErr(t, josie.get("com.atproto.space.listRecords", params), 400, "RepoTakendown")
-		authExpectMsg(t, doWrite(josie, sp, writeOpts{text: "no"}), 401, "AccountTakedown", "taken down")
+		// Nothing beyond export, and nobody else's repo.
+		expectErr(t, josie.get("com.atproto.space.getRepo", map[string]string{"space": other, "repo": r.dan.did}), 400, "RepoNotFound")
+		for _, nsid := range []string{"listRecords", "listRepoOps", "getLatestCommit", "getDelegationToken", "getSpace"} {
+			authExpectMsg(t, josie.get("com.atproto.space."+nsid, params), 400, "InvalidToken", "Bad token scope")
+		}
+		authExpectMsg(t, doWrite(josie, sp, writeOpts{text: "no"}), 400, "InvalidToken", "Bad token scope")
+
+		// A full session of a taken-down account reaches no further.
+		expectErr(t, before.get("com.atproto.space.listRecords", params), 400, "RepoTakendown")
+		authExpectMsg(t, doWrite(&before, sp, writeOpts{text: "no"}), 401, "AccountTakedown", "taken down")
 	})
 
 	t.Run("refuses a space record as a takedown subject", func(t *testing.T) {
@@ -841,7 +847,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		mustOK(t, doWrite(oa, sp, writeOpts{collection: allowed, rkey: "ok"}))
 
 		// Same space, same action, a collection the grant doesn't name.
-		expectErr(t, doWrite(oa, sp, writeOpts{collection: forbidden, rkey: "no"}), 403, "InsufficientScope")
+		expectErr(t, doWrite(oa, sp, writeOpts{collection: forbidden, rkey: "no"}), 403, "ScopeMissingError")
 	})
 
 	t.Run("enforces the action a grant names", func(t *testing.T) {
@@ -851,7 +857,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		mustOK(t, doWrite(alice, sp, writeOpts{collection: collection, rkey: "seeded"}))
 
 		oa := authOAuth(alice, grant("collection="+collection+"&action=create"))
-		expectErr(t, doDel(oa, sp, collection, "seeded"), 403, "InsufficientScope")
+		expectErr(t, doDel(oa, sp, collection, "seeded"), 403, "ScopeMissingError")
 	})
 
 	t.Run("requires delete on every collection a clear removes", func(t *testing.T) {
@@ -863,7 +869,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		// A grant that covers one of the two collections is not enough: a
 		// clear removes records from every collection, so it needs delete on
 		// all of them.
-		expectErr(t, clearRecords(authOAuth(alice, grant("collection="+first+"&action=delete")), sp), 403, "InsufficientScope")
+		expectErr(t, clearRecords(authOAuth(alice, grant("collection="+first+"&action=delete")), sp), 403, "ScopeMissingError")
 		kept := mustOK(t, alice.get("com.atproto.space.listRecords", map[string]string{"space": sp, "repo": alice.did}))
 		if len(kept.list("records")) != 2 {
 			t.Fatalf("%s", kept.raw)
@@ -884,14 +890,14 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		mustOK(t, doPut(oa, sp, writeOpts{collection: collection, rkey: "self", text: "second"}))
 
 		// ...but not create one that doesn't exist yet.
-		expectErr(t, doPut(oa, sp, writeOpts{collection: collection, rkey: "fresh"}), 403, "InsufficientScope")
+		expectErr(t, doPut(oa, sp, writeOpts{collection: collection, rkey: "fresh"}), 403, "ScopeMissingError")
 	})
 
 	t.Run("refuses a space of a type the grant does not name", func(t *testing.T) {
 		sp := createSpace(t, alice, spaceOpts{spaceType: "com.example.otherGroup"})
 
 		oa := authOAuth(alice, grant("collection=*&action=create"))
-		expectErr(t, doWrite(oa, sp, writeOpts{rkey: "wrong-type"}), 403, "InsufficientScope")
+		expectErr(t, doWrite(oa, sp, writeOpts{rkey: "wrong-type"}), 403, "ScopeMissingError")
 	})
 
 	t.Run("refuses a space under an authority the grant does not name", func(t *testing.T) {
@@ -900,7 +906,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		// so this isolates the authority check from any cross-PDS concern.
 		danSpace := createSpace(t, dan, spaceOpts{skey: "dan-governed"})
 		oa := authOAuth(dan, grant("collection=*&action=create"))
-		expectErr(t, doWrite(oa, danSpace, writeOpts{rkey: "other-authority"}), 403, "InsufficientScope")
+		expectErr(t, doWrite(oa, danSpace, writeOpts{rkey: "other-authority"}), 403, "ScopeMissingError")
 	})
 
 	t.Run("reads own repo on read_self, and refuses whole-space read", func(t *testing.T) {
@@ -915,7 +921,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 
 		// read_self buys no delegation token: that is the whole-space read
 		// grant.
-		expectErr(t, oa.get("com.atproto.space.getDelegationToken", map[string]string{"space": sp}), 403, "InsufficientScope")
+		expectErr(t, oa.get("com.atproto.space.getDelegationToken", map[string]string{"space": sp}), 403, "ScopeMissingError")
 	})
 
 	t.Run("exchanges a whole-space read grant for a delegation token", func(t *testing.T) {
@@ -932,7 +938,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 		// listSpaces has no one space to check against, so the filters are
 		// the target: an unfiltered listing is a request to see everything.
 		oa := authOAuth(alice, grant("action=read_self"))
-		expectErr(t, oa.get("com.atproto.space.listSpaces", nil), 403, "InsufficientScope")
+		expectErr(t, oa.get("com.atproto.space.listSpaces", nil), 403, "ScopeMissingError")
 
 		// Narrowed to what the grant covers, it is allowed.
 		listed := mustOK(t, oa.get("com.atproto.space.listSpaces", map[string]string{"spaceType": testSpaceType, "spaceDid": alice.did}))
@@ -944,7 +950,7 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 			t.Fatalf("listing misses %s: %s", sp, listed.raw)
 		}
 
-		expectErr(t, oa.get("com.atproto.space.listSpaces", map[string]string{"spaceType": "com.example.otherGroup", "spaceDid": alice.did}), 403, "InsufficientScope")
+		expectErr(t, oa.get("com.atproto.space.listSpaces", map[string]string{"spaceType": "com.example.otherGroup", "spaceDid": alice.did}), 403, "ScopeMissingError")
 	})
 
 	t.Run("materializes the space type declared collections into a bare grant", func(t *testing.T) {
@@ -970,6 +976,6 @@ func TestSpaceAuthOAuthScopes(t *testing.T) {
 			mustOK(t, doWrite(oa, sp, writeOpts{collection: collection, rkey: "decl-" + lastSegment(collection)}))
 		}
 		// A collection the space type never declared stays out of reach.
-		expectErr(t, doWrite(oa, sp, writeOpts{rkey: "undeclared"}), 403, "InsufficientScope")
+		expectErr(t, doWrite(oa, sp, writeOpts{rkey: "undeclared"}), 403, "ScopeMissingError")
 	})
 }

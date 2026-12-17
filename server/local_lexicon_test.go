@@ -121,13 +121,13 @@ func TestReadLocalLexiconFailsClosed(t *testing.T) {
 }
 
 func TestReadLocalLexiconPostgresConcurrentCommit(t *testing.T) {
-	dsn := os.Getenv("COCOON_TEST_POSTGRES_DSN")
+	dsn := os.Getenv("COCOON_TEST_POSTGRES_URL")
 	if dsn == "" {
-		t.Skip("set COCOON_TEST_POSTGRES_DSN to run the PostgreSQL snapshot regression")
+		t.Skip("set COCOON_TEST_POSTGRES_URL to run the PostgreSQL snapshot regression")
 	}
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
-		t.Fatal("invalid COCOON_TEST_POSTGRES_DSN") // Do not print credentials.
+		t.Fatal("invalid COCOON_TEST_POSTGRES_URL") // Do not print credentials.
 	}
 	admin := stdlib.OpenDB(*cfg)
 	t.Cleanup(func() { _ = admin.Close() })
@@ -159,7 +159,7 @@ func TestReadLocalLexiconPostgresConcurrentCommit(t *testing.T) {
 	if err := pg.Raw("SELECT current_schema()").Scan(&currentSchema).Error; err != nil || currentSchema != schemaName {
 		t.Fatalf("isolated schema not selected: schema=%q err=%v", currentSchema, err)
 	}
-	if err := pg.AutoMigrate(&models.Repo{}, &models.Record{}, &models.Block{}); err != nil {
+	if err := pg.AutoMigrate(&models.Repo{}, &models.Record{}, &models.Takedown{}, &models.Block{}); err != nil {
 		t.Fatal(err)
 	}
 

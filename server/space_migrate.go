@@ -59,6 +59,14 @@ func migrateSpaceTables(db *gorm.DB, logger *slog.Logger) error {
 	if err := migrateSpaceURIs(db, logger); err != nil {
 		errs = append(errs, fmt.Errorf("space uris: %w", err))
 	}
+	// On Postgres idx_space_record_uri has the database's collation, so it
+	// can't serve a query in byte order (spaceStore.byBytes). SQLite has only
+	// byte order, and no collation called "C".
+	if db.Dialector.Name() == "postgres" {
+		if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_space_record_uri_bytes ON space_records (did, space, uri COLLATE "C")`).Error; err != nil {
+			errs = append(errs, fmt.Errorf("space record index: %w", err))
+		}
+	}
 	return errors.Join(errs...)
 }
 

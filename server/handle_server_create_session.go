@@ -8,18 +8,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
-	"golang.org/x/crypto/bcrypt"
-	"gorm.io/gorm"
 )
 
 type ComAtprotoServerCreateSessionRequest struct {
-	Identifier      string  `json:"identifier" validate:"required"`
-	Password        string  `json:"password" validate:"required"`
+	Identifier      string  `json:"identifier"`
+	Password        string  `json:"password"`
 	AuthFactorToken *string `json:"authFactorToken,omitempty"`
 	AllowTakendown  bool    `json:"allowTakendown,omitempty"`
 }
@@ -38,35 +37,24 @@ type ComAtprotoServerCreateSessionResponse struct {
 
 func (s *Server) handleCreateSession(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerCreateSession")
 
 	var req ComAtprotoServerCreateSessionRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding request", "endpoint", "com.atproto.server.serverCreateSession", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := e.Validate(req); err != nil {
-		var verr ValidationError
-		if errors.As(err, &verr) {
-			if verr.Field == "Identifier" {
-				return helpers.InputError(e, to.StringPtr("InvalidRequest"))
-			}
-
-			if verr.Field == "Password" {
-				return helpers.InputError(e, to.StringPtr("InvalidRequest"))
-			}
-		}
+	if err := xrpc.Bind(e, "com.atproto.server.createSession", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
 	// No account has a longer identifier, so don't count one against the
 	// limits (or look it up).
 	if len(req.Identifier) > maxLoginIdentifierBytes {
-		return helpers.InputError(e, to.StringPtr("InvalidRequest"))
+		return wrongCredentials(e)
 	}
 
 	if !s.loginLimits.allow(e, req.Identifier, s.limitNow()) {
 		return rateLimitExceeded(e)
+	}
+
+	if password.Length(req.Password) > password.MaxLength {
+		return xrpc.Fail(e, http.StatusUnauthorized, "AuthenticationRequired", "Password too long. Consider resetting your password.")
 	}
 
 	req.Identifier = strings.ToLower(req.Identifier)
@@ -91,19 +79,33 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	}
 
 	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return helpers.InputError(e, to.StringPtr("InvalidRequest"))
-		}
-
-		logger.Error("erorr looking up repo", "endpoint", "com.atproto.server.createSession", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("looking up repo: %w", err))
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(repo.Password), []byte(req.Password)); err != nil {
-		if err != bcrypt.ErrMismatchedHashAndPassword {
-			logger.Error("erorr comparing hash and password", "error", err)
+	// Compare a password for an account that doesn't exist too, so that the
+	// time it takes doesn't tell.
+	if repo.Repo.Did == "" {
+		repo.Password = unknownAccountHash
+	}
+	wrong := !password.Matches(repo.Password, req.Password)
+	if repo.Repo.Did == "" {
+		return wrongCredentials(e)
+	}
+	// As in the reference PDS, an app password doesn't open a taken-down
+	// account, not even for a restricted session.
+	var app *models.AppPassword
+	if wrong && !repo.Repo.TakenDown() {
+		if app, err = s.findAppPassword(ctx, repo.Repo.Did, req.Password); err != nil {
+			return xrpc.InternalError(e, fmt.Errorf("looking up app password: %w", err))
 		}
-		return helpers.InputError(e, to.StringPtr("InvalidRequest"))
+	}
+	if wrong && app == nil {
+		return wrongCredentials(e)
+	}
+
+	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo.Repo)
+	if err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
 	}
 
 	// The Bluesky app shows its "check your email" code box for any
@@ -113,42 +115,59 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	if req.AuthFactorToken != nil {
 		token = *req.AuthFactorToken
 	}
-	res, err := s.checkSecondFactor(ctx, &repo, token)
+	// An app password needs no code. It is for apps that can't ask for one, and
+	// only a session that has been past this check can make one. The reference
+	// PDS checks a code that is sent all the same. Here it is refused, right or
+	// wrong: checking it would let an app lock the account's owner out with
+	// wrong ones, or replace the code in their mail.
+	res := secondFactorOK
+	if token != "" && (app != nil || !hasSecondFactor) {
+		res = secondFactorInvalid
+	} else if app == nil {
+		res, err = s.checkSecondFactor(ctx, &repo, token)
+	}
 	if errors.Is(err, errYubiCloudUnavailable) {
-		return e.JSON(http.StatusServiceUnavailable, map[string]string{
-			"error":   "YubiKeyCheckUnavailable",
-			"message": "Couldn't check your YubiKey with Yubico right now. Try again shortly, or use another sign-in method.",
-		})
+		return xrpc.Fail(e, http.StatusServiceUnavailable, "YubiKeyCheckUnavailable",
+			"Couldn't check your YubiKey with Yubico right now. Try again shortly, or use another sign-in method.")
 	}
 	if err != nil {
-		logger.Error("checking second factor", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
 	}
 	if res != secondFactorOK {
-		return secondFactorXrpcError(e, res)
-	}
-
-	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo.Repo)
-	if err != nil {
-		logger.Error("checking second factor", "error", err)
-		return helpers.ServerError(e, nil)
+		prompt := "Enter the code from your authenticator app or security key, or a backup code"
+		if res == secondFactorRequired {
+			creds, err := s.getTwoFactorCredentials(ctx, repo.Repo.Did)
+			if err != nil {
+				return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
+			}
+			if len(creds) == 0 {
+				prompt = "A sign in code has been sent to your email address"
+			}
+		}
+		return secondFactorXrpcError(e, res, prompt)
 	}
 
 	// As in the reference PDS, a taken-down account gets no session unless the
 	// client asks for the restricted one, which can only request a
 	// createAccount service token to migrate away.
-	accessScope := "com.atproto.access"
+	scope := accessScope
 	if repo.Repo.TakenDown() {
 		if !req.AllowTakendown {
 			return accountTakedownError(e)
 		}
-		accessScope = takendownScope
+		scope = takendownScope
 	}
 
-	sess, err := s.createSessionWithScope(ctx, s.db, &repo.Repo, accessScope)
+	if app != nil {
+		scope = app.Scope()
+	}
+
+	sess, err := s.beginSession(ctx, s.db, &repo.Repo, scope, app)
+	if errors.Is(err, errAppPasswordRevoked) {
+		return wrongCredentials(e)
+	}
 	if err != nil {
-		logger.Error("error creating session", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("creating session: %w", err))
 	}
 
 	return e.JSON(200, ComAtprotoServerCreateSessionResponse{
@@ -164,10 +183,19 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	})
 }
 
+// unknownAccountHash is the hash of a random password nobody has kept.
+const unknownAccountHash = "$2a$10$pv9sg7aftxy1xG60abwUSOKQEfYivz1q3vQTKfxUybF9oBZXtjqoK"
+
+// wrongCredentials is the one answer to a sign-in that names no account and to
+// one with the wrong password.
+func wrongCredentials(e echo.Context) error {
+	return xrpc.Fail(e, http.StatusUnauthorized, "AuthenticationRequired", "Invalid identifier or password")
+}
+
 // accountTakedownError is the reference PDS's AuthRequiredError for a
 // taken-down account.
 func accountTakedownError(e echo.Context) error {
-	return e.JSON(http.StatusUnauthorized, map[string]string{"error": "AccountTakedown", "message": "Account has been taken down"})
+	return xrpc.Fail(e, http.StatusUnauthorized, "AccountTakedown", "Account has been taken down")
 }
 
 func (s *Server) clearTwoFactorCode(ctx context.Context, did string) error {

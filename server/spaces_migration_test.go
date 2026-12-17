@@ -235,7 +235,7 @@ func TestSpacesMigrationParksDeactivatedAccounts(t *testing.T) {
 	if err := m.s.db.Exec(m.ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, false, acct.Did).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := m.s.unparkSpacesMigration(m.ctx, acct.Did); err != nil {
+	if err := unparkSpacesMigration(m.ctx, m.s.db, acct.Did); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.step(t); err != nil {
@@ -257,7 +257,7 @@ func TestSpacesMigrationBroughtDid(t *testing.T) {
 	if row := m.row(t, acct.Did); row.NextAttemptAt != nil || row.KemPublishedAt != nil {
 		t.Fatalf("row %+v", row)
 	}
-	if err := m.s.unparkSpacesMigration(m.ctx, acct.Did); err != nil {
+	if err := unparkSpacesMigration(m.ctx, m.s.db, acct.Did); err != nil {
 		t.Fatal(err)
 	}
 	if m.row(t, acct.Did).NextAttemptAt == nil {

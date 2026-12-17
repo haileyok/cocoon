@@ -18,7 +18,10 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/logging"
+	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/server"
 	"github.com/jcalabro/atmos"
@@ -26,9 +29,7 @@ import (
 	_ "github.com/joho/godotenv/autoload"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/urfave/cli/v2"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/postgres"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -58,7 +59,7 @@ func main() {
 			},
 			&cli.BoolFlag{
 				Name:    "sqlite-synchronous-full",
-				Usage:   "Run SQLite with synchronous=FULL (an fsync on every commit) instead of the default NORMAL, as the reference PDS's PDS_SQLITE_SYNCHRONOUS_FULL does. With NORMAL a power loss or OS crash can roll back the last commits; the database is not corrupted either way.",
+				Usage:   "Run SQLite with synchronous=FULL (an fsync on every commit) instead of the default NORMAL, as the reference PDS's PDS_SQLITE_SYNCHRONOUS_FULL does. With NORMAL a power loss or OS crash can roll back the last commits; the database is not corrupted either way. With FULL the write-ahead log is not checkpointed in the background: now and then a commit does it, and writers wait for that.",
 				EnvVars: []string{"COCOON_SQLITE_SYNCHRONOUS_FULL"},
 			},
 			&cli.StringFlag{
@@ -140,6 +141,11 @@ func main() {
 				EnvVars: []string{"COCOON_SPACES_MIGRATION_JITTER_WINDOW"},
 				Value:   24 * time.Hour,
 			},
+			&cli.BoolFlag{
+				Name:    "space-write-limits",
+				Usage:   "limit each account's space writes to 5,000 points an hour and 35,000 a day (a create costs 3, a put 2, a delete 1)",
+				EnvVars: []string{"COCOON_SPACE_WRITE_LIMITS"},
+			},
 			&cli.StringFlag{
 				Name:    "smtp-user",
 				EnvVars: []string{"COCOON_SMTP_USER"},
@@ -213,7 +219,23 @@ func main() {
 			},
 			&cli.StringFlag{
 				Name:    "fallback-proxy",
+				Usage:   "AppView that requests go to when they name no service, as did#service_id (e.g. did:web:api.bsky.app#bsky_appview)",
 				EnvVars: []string{"COCOON_FALLBACK_PROXY"},
+			},
+			&cli.StringFlag{
+				Name:    "mod-proxy",
+				Usage:   "moderation service that tools.ozone.* requests go to when they name none, as did#service_id",
+				EnvVars: []string{"COCOON_MOD_PROXY"},
+			},
+			&cli.StringFlag{
+				Name:    "report-proxy",
+				Usage:   "moderation service that reports go to when they name none, as did#service_id (default: the mod-proxy)",
+				EnvVars: []string{"COCOON_REPORT_PROXY"},
+			},
+			&cli.StringFlag{
+				Name:    "appview-cdn-url-pattern",
+				Usage:   "where the AppView's CDN has an account's images, with %s for the preset, the DID and the CID",
+				EnvVars: []string{"COCOON_APPVIEW_CDN_URL_PATTERN"},
 			},
 			&cli.StringFlag{
 				Name:    "plc-url",
@@ -311,9 +333,13 @@ var runServe = &cli.Command{
 			BlobUploadLimit:   cmd.Int64("blob-upload-limit"),
 			BlockstoreVariant: server.MustReturnBlockstoreVariant(cmd.String("blockstore-variant")),
 			FallbackProxy:     cmd.String("fallback-proxy"),
+			ModProxy:          cmd.String("mod-proxy"),
+			ReportProxy:       cmd.String("report-proxy"),
+			AppViewCDNPattern: cmd.String("appview-cdn-url-pattern"),
 			PlcURL:            cmd.String("plc-url"),
 			YubicoClientID:    cmd.String("yubico-client-id"),
 			YubicoAPIKey:      cmd.String("yubico-api-key"),
+			SpaceWriteLimits:  cmd.Bool("space-write-limits"),
 			SpacesMigration: server.SpacesMigrationConfig{
 				State:           cmd.String("spaces-migration"),
 				PublishInterval: cmd.Duration("spaces-migration-publish-interval"),
@@ -426,7 +452,7 @@ var runCreateInviteCode = &cli.Command{
 			return err
 		}
 
-		forDid := "did:plc:123"
+		forDid := "admin"
 		if cmd.String("for") != "" {
 			did, err := atmos.ParseDID(cmd.String("for"))
 			if err != nil {
@@ -440,7 +466,11 @@ var runCreateInviteCode = &cli.Command{
 
 		code := fmt.Sprintf("%s-%s", helpers.RandomVarchar(8), helpers.RandomVarchar(8))
 
-		if err := db.Exec("INSERT INTO invite_codes (did, code, remaining_use_count) VALUES (?, ?, ?)", forDid, code, uses).Error; err != nil {
+		// The server may not have run since this version was installed.
+		if err := db.AutoMigrate(&models.InviteCode{}); err != nil {
+			return err
+		}
+		if err := db.Create(&models.InviteCode{Code: code, Did: forDid, RemainingUseCount: uses, CreatedAt: httpclient.FormatISO8601(time.Now())}).Error; err != nil {
 			return err
 		}
 
@@ -477,12 +507,17 @@ var runResetPassword = &cli.Command{
 		}
 
 		newPass := fmt.Sprintf("%s-%s", helpers.RandomVarchar(12), helpers.RandomVarchar(12))
-		hashed, err := bcrypt.GenerateFromPassword([]byte(newPass), 10)
+		hashed, err := password.Hash(newPass)
 		if err != nil {
 			return err
 		}
 
-		if err := db.NewDB(database).ResetPassword(cmd.Context, did.String(), string(hashed), nil); err != nil {
+		// The server adds these tables when it starts, which after an upgrade
+		// it may not have done yet.
+		if err := database.AutoMigrate(&models.Session{}, &models.SessionRefreshToken{}); err != nil {
+			return err
+		}
+		if err := db.NewDB(database).ResetPassword(cmd.Context, did.String(), hashed, nil); err != nil {
 			return err
 		}
 
@@ -498,8 +533,8 @@ var runRecommitRepos = &cli.Command{
 	Description: "Re-commits each listed repo so its rev becomes a valid 13-char TID (producing a new head), " +
 		"then emits #sync, #identity, and #account events for active repos. Inactive and taken-down repos " +
 		"are repaired locally without emitting events.\n\n" +
-		"Dry-run by default; pass --confirm to apply. Because firehose events use an in-memory sequence " +
-		"counter, the PDS MUST be stopped while this runs, or sequence numbers will collide with the live server.",
+		"Dry-run by default; pass --confirm to apply. The PDS MUST be stopped while this runs: it doesn't know " +
+		"of the repos being changed, and a write to one of them at the same time could be lost.",
 	Flags: []cli.Flag{
 		&cli.StringSliceFlag{
 			Name:     "dids",
@@ -667,7 +702,8 @@ var runCreateAgent = &cli.Command{
 		"The genesis PLC operation's rotationKeys put --recovery-key FIRST, before the PDS's own key, so the operator " +
 		"holds identity recovery offline. It writes no records.\n\n" +
 		"Uses the same config as `run` (COCOON_* env vars): needs the database, rotation key, JWK, and PLC settings. " +
-		"Run with the PDS stopped (it opens the same database).",
+		"It opens the PDS's database and can run while the PDS does, if the PDS has this version or a later one. " +
+		"Stop an older one first: its next writes would fail, and no relay would hear of the new account.",
 	Flags: []cli.Flag{
 		&cli.StringFlag{
 			Name:     "handle",
@@ -776,7 +812,8 @@ func newDb(cmd *cli.Context) (*gorm.DB, error) {
 		if dbName == "" {
 			dbName = "cocoon.db"
 		}
-		return gorm.Open(sqlite.Open(dbName), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
+		// Commands write a little and then exit, so wait for the disk.
+		return gorm.Open(server.SQLiteDialector(dbName, true), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
 	}
 }
 

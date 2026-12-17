@@ -1,15 +1,14 @@
 package helpers
 
 import (
-	"context"
 	crand "crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 
-	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 )
@@ -18,48 +17,69 @@ import (
 // /^[A-Z2-7]{5}-[A-Z2-7]{5}$/
 var letters = []rune("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
 
+// The error writers below predate internal/xrpc, which new code should use: they
+// take a string that some callers fill with an error's name and others with its
+// message. They put it where it belongs and fill in the other half, so that a
+// response always has both, as the reference's do.
+
+// InputError writes a 400. custom is the error's name ("InvalidToken") or, if
+// it is not one word, its message.
+//
+// Deprecated: use xrpc.Fail or xrpc.InvalidRequest.
 func InputError(e echo.Context, custom *string) error {
-	msg := "InvalidRequest"
-	if custom != nil {
-		msg = *custom
-	}
-	return genericError(e, 400, msg)
+	name, message := split(custom)
+	return xrpc.Fail(e, 400, name, message)
 }
 
-// StatusClientClosedRequest is nginx's status for a request whose client went
-// away before the server answered. Nobody receives it; it keeps those
-// requests out of the server-error logs and metrics.
-const StatusClientClosedRequest = 499
+// StatusClientClosedRequest is xrpc.StatusClientClosedRequest.
+const StatusClientClosedRequest = xrpc.StatusClientClosedRequest
 
+// ServerError writes a 500, or a 499 if the client has gone. suffix is logged.
+// The response does not include it.
+//
+// Deprecated: use xrpc.InternalError.
 func ServerError(e echo.Context, suffix *string) error {
-	if errors.Is(e.Request().Context().Err(), context.Canceled) {
-		return genericError(e, StatusClientClosedRequest, "Client closed request")
-	}
-	msg := "Internal server error"
+	var cause error
 	if suffix != nil {
-		msg += ". " + *suffix
+		cause = errors.New(*suffix)
 	}
-	return genericError(e, 500, msg)
+	return xrpc.InternalError(e, cause)
 }
 
+// UnauthorizedError writes a 401.
+//
+// Deprecated: use xrpc.Fail or xrpc.AuthMissing.
 func UnauthorizedError(e echo.Context, suffix *string) error {
-	msg := "Unauthorized"
-	if suffix != nil {
-		msg += ". " + *suffix
-	}
-	return genericError(e, 401, msg)
+	name, message := split(suffix)
+	return xrpc.Fail(e, 401, name, message)
 }
 
+// ForbiddenError writes a 403.
+//
+// Deprecated: use xrpc.Fail.
 func ForbiddenError(e echo.Context, suffix *string) error {
-	msg := "Forbidden"
-	if suffix != nil {
-		msg += ". " + *suffix
-	}
-	return genericError(e, 403, msg)
+	name, message := split(suffix)
+	return xrpc.Fail(e, 403, name, message)
 }
 
+// split tells an error's name from a message by its form.
+func split(custom *string) (name, message string) {
+	if custom == nil {
+		return "", ""
+	}
+	for _, c := range *custom {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+			return "", *custom
+		}
+	}
+	return *custom, ""
+}
+
+// InvalidTokenError writes the 400 for an unusable token.
+//
+// Deprecated: use xrpc.InvalidToken, which takes the reason.
 func InvalidTokenError(e echo.Context) error {
-	return InputError(e, to.StringPtr("InvalidToken"))
+	return xrpc.InvalidToken(e, "Token is invalid")
 }
 
 // InvalidGrantError responds with the RFC 6749 §5.2 invalid_grant error from
@@ -74,30 +94,23 @@ func InvalidGrantError(e echo.Context, description string) error {
 	})
 }
 
-// InsufficientScopeError responds 403 per RFC 6750 §3.1 when the session's
-// granted scopes do not cover the requested operation. requiredScope is the
-// scope that would have permitted it (e.g. "repo:app.bsky.feed.post?action=create").
+// InsufficientScopeError answers 403, in the reference PDS's form, when the
+// session's scopes do not cover the operation. requiredScope is the scope that
+// would have permitted it (e.g. "repo:app.bsky.feed.post?action=create"); its
+// values may be query-escaped.
 func InsufficientScopeError(e echo.Context, requiredScope string) error {
-	e.Response().Header().Set("WWW-Authenticate", fmt.Sprintf(`DPoP error="insufficient_scope", error_description="Missing required scope %s"`, requiredScope))
-	e.Response().Header().Add("access-control-expose-headers", "WWW-Authenticate")
-	return e.JSON(403, map[string]string{
-		"error":   "insufficient_scope",
-		"message": "Missing required scope " + requiredScope,
-	})
+	return xrpc.Fail(e, http.StatusForbidden, "ScopeMissingError", `Missing required scope "`+plainScope.Replace(requiredScope)+`"`)
 }
 
+// plainScope undoes the escapes that oauth-scopes leaves out of a scope
+// (syntax-string.ts ALLOWED_SCOPE_CHARS).
+var plainScope = strings.NewReplacer("%3A", ":", "%2F", "/", "%2B", "+", "%2C", ",", "%40", "@", "%25", "%")
+
+// ExpiredTokenError writes the 400 for an expired token.
+//
+// Deprecated: use xrpc.ExpiredToken.
 func ExpiredTokenError(e echo.Context) error {
-	// WARN: See https://github.com/bluesky-social/atproto/discussions/3319
-	return e.JSON(400, map[string]string{
-		"error":   "ExpiredToken",
-		"message": "*",
-	})
-}
-
-func genericError(e echo.Context, code int, msg string) error {
-	return e.JSON(code, map[string]string{
-		"error": msg,
-	})
+	return xrpc.ExpiredToken(e)
 }
 
 func RandomVarchar(length int) string {

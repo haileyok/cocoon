@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -298,6 +299,14 @@ func (s *Server) queueS3Deletes(did string, cids []cidutil.Key) {
 // deleteS3Blobs reports whether S3 answered every request, even with an
 // error. A request that got no answer may still be applied.
 func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cidutil.Key) bool {
+	keys := make([]string, len(cids))
+	for i, c := range cids {
+		keys[i] = s3BlobKey(did, c)
+	}
+	return s.deleteS3Objects(ctx, did, keys)
+}
+
+func (s *Server) deleteS3Objects(ctx context.Context, did string, keys []string) bool {
 	logger := s.logger.With("did", did)
 	svc, err := s.s3Client(ctx)
 	if err != nil {
@@ -305,10 +314,10 @@ func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cidutil.K
 		return true
 	}
 	answered := true
-	for batch := range slices.Chunk(cids, 500) {
+	for batch := range slices.Chunk(keys, 500) {
 		objects := make([]types.ObjectIdentifier, len(batch))
-		for i, c := range batch {
-			objects[i] = types.ObjectIdentifier{Key: aws.String(s3BlobKey(did, c))}
+		for i, key := range batch {
+			objects[i] = types.ObjectIdentifier{Key: aws.String(key)}
 		}
 		batchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		out, err := svc.DeleteObjects(batchCtx, &s3.DeleteObjectsInput{
@@ -350,12 +359,15 @@ func isS3NoSuchKey(err error) bool {
 // fall back to the first object under that prefix. The caller must close the
 // returned body. A missing blob yields a NoSuchKey error (see isS3NoSuchKey).
 func (s *Server) getS3Blob(ctx context.Context, did string, c cidutil.Key) (io.ReadCloser, error) {
+	return s.getS3Object(ctx, s3BlobKey(did, c))
+}
+
+func (s *Server) getS3Object(ctx context.Context, key string) (io.ReadCloser, error) {
 	svc, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	key := s3BlobKey(did, c)
 	out, err := svc.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key)})
 	if err == nil {
 		return out.Body, nil
@@ -364,19 +376,59 @@ func (s *Server) getS3Blob(ctx context.Context, did string, c cidutil.Key) (io.R
 		return nil, err
 	}
 
-	list, lerr := svc.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-		Bucket:  aws.String(s.s3Config.Bucket),
-		Prefix:  aws.String(key + "/"),
-		MaxKeys: aws.Int32(1),
-	})
-	if lerr != nil || len(list.Contents) == 0 || list.Contents[0].Key == nil {
+	nested, lerr := s.nestedS3Key(ctx, svc, key)
+	if lerr != nil || nested == nil {
 		// report the original miss, not the listing outcome
 		return nil, err
 	}
 
-	out, err = svc.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: list.Contents[0].Key})
+	out, err = svc.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: nested})
 	if err != nil {
 		return nil, err
 	}
 	return out.Body, nil
+}
+
+// nestedS3Key finds a blob that is a file inside the directory key, or nil.
+func (s *Server) nestedS3Key(ctx context.Context, svc *s3.Client, key string) (*string, error) {
+	list, err := svc.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:  aws.String(s.s3Config.Bucket),
+		Prefix:  aws.String(key + "/"),
+		MaxKeys: aws.Int32(1),
+	})
+	if err != nil || len(list.Contents) == 0 {
+		return nil, err
+	}
+	return list.Contents[0].Key, nil
+}
+
+// moveS3Blob renames a blob's file. It is no error if there is none: it may
+// have been moved already.
+func (s *Server) moveS3Blob(ctx context.Context, from, to string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	svc, err := s.s3Client(ctx)
+	if err != nil {
+		return err
+	}
+	bucket := s.s3Config.Bucket
+	move := func(from string) error {
+		source := (&url.URL{Path: bucket + "/" + from}).EscapedPath()
+		if _, err := svc.CopyObject(ctx, &s3.CopyObjectInput{Bucket: &bucket, CopySource: &source, Key: &to}); err != nil {
+			return err
+		}
+		_, err := svc.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &from})
+		return err
+	}
+	err = move(from)
+	if isS3NoSuchKey(err) {
+		var nested *string
+		if nested, err = s.nestedS3Key(ctx, svc, from); err == nil && nested != nil {
+			err = move(*nested)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("moving a blob on S3: %w", err)
+	}
+	return nil
 }

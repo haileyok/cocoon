@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -286,6 +288,16 @@ func TestServeReturnsHTTPServerFailure(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve kept running after the HTTP server failed")
+	}
+
+	// What it started must not use the database any more. The stack names
+	// this test's server, since others may be serving at the same time.
+	stacks := make([]byte, 1<<20)
+	stacks = stacks[:runtime.Stack(stacks, true)]
+	for _, routine := range []string{"backupRoutine", "oauthTokenCleanupRoutine", "accountCleanupRoutine"} {
+		if running := fmt.Sprintf("(*Server).%s(%p", routine, s); bytes.Contains(stacks, []byte(running)) {
+			t.Errorf("Serve returned while %s was running", routine)
+		}
 	}
 }
 

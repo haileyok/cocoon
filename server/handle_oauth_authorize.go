@@ -1,16 +1,17 @@
 package server
 
 import (
+	"context"
 	"errors"
-	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/provider"
@@ -18,9 +19,112 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-type HandleOauthAuthorizeGetInput struct {
-	RequestUri string `query:"request_uri"`
+// errUnknownAuthorizationRequest is returned for a request_uri that isn't
+// valid or names no request.
+var errUnknownAuthorizationRequest = errors.New("unknown request_uri")
+
+func (s *Server) findAuthorizationRequest(ctx context.Context, requestURI string) (*provider.OauthAuthorizationRequest, error) {
+	id, err := oauth.DecodeRequestUri(requestURI)
+	if err != nil {
+		return nil, errUnknownAuthorizationRequest
+	}
+	var req provider.OauthAuthorizationRequest
+	if err := s.db.Raw(ctx, "SELECT * FROM oauth_authorization_requests WHERE request_id = ?", nil, id).Scan(&req).Error; err != nil {
+		return nil, err
+	}
+	if req.RequestId == "" {
+		return nil, errUnknownAuthorizationRequest
+	}
+	return &req, nil
 }
+
+// authorizeFailed shows the user that a request can't go on, for failures
+// that can't be reported to the client. err is only logged: it can be a
+// database error.
+func (s *Server) authorizeFailed(e echo.Context, logger *slog.Logger, msg string, err error) error {
+	if errors.Is(err, errUnknownAuthorizationRequest) {
+		return s.renderMessage(e, http.StatusBadRequest, "Sign-in request not found", "This sign-in request doesn't exist or has already been used. Go back to the app and start again.")
+	}
+	logger.Error(msg, "error", err)
+	return s.renderMessage(e, http.StatusInternalServerError, "Something went wrong", "Please try again in a few minutes.")
+}
+
+const requestAlreadyAuthorized = "This request was already authorized"
+
+// oauthDeviceCookie names the cookie by which the authorize endpoint knows a
+// browser again. It is not the account session: that one goes away when the
+// user signs out, which they may do to change accounts half-way.
+const oauthDeviceCookie = "oauth_device"
+
+// oauthDevice returns the id of the browser, or "" if it has none yet.
+func oauthDevice(e echo.Context) string {
+	if c, err := e.Cookie(oauthDeviceCookie); err == nil && strings.HasPrefix(c.Value, constants.DeviceIdPrefix) {
+		return c.Value
+	}
+	return ""
+}
+
+func (s *Server) newOauthDevice(e echo.Context) string {
+	id := oauth.GenerateDeviceId()
+	e.SetCookie(&http.Cookie{
+		Name:     oauthDeviceCookie,
+		Value:    id,
+		Path:     "/oauth/authorize",
+		HttpOnly: true,
+		Secure:   s.config.Version != "dev",
+		SameSite: http.SameSiteLaxMode,
+	})
+	return id
+}
+
+const requestFromAnotherDevice = "This request was initiated from another device"
+
+// authorizationRefusal says why the user can't continue with a request, or
+// "". clientID is nil if the browser didn't name one. A request without a
+// device hasn't been opened, or was before requests were bound to one.
+func authorizationRefusal(req *provider.OauthAuthorizationRequest, clientID *string, device string) string {
+	switch {
+	case req.Sub != nil || req.Code != nil:
+		return requestAlreadyAuthorized
+	case time.Now().After(req.ExpiresAt):
+		return "This request has expired"
+	case clientID != nil && *clientID != req.ClientId:
+		return "This request was initiated for another client"
+	case req.DeviceId != nil && *req.DeviceId != device:
+		return requestFromAnotherDevice
+	default:
+		return ""
+	}
+}
+
+// denyAuthorization ends a request by telling the client that access was
+// denied, and why.
+func (s *Server) denyAuthorization(e echo.Context, logger *slog.Logger, req *provider.OauthAuthorizationRequest, description string) error {
+	return s.endAuthorization(e, logger, req, "access_denied", description)
+}
+
+// endAuthorization deletes a request and tells the client why. The reference
+// also deletes a request that was already authorized. Keep that one: its code
+// may be on its way to the client, and the user may only have reloaded the
+// page.
+func (s *Server) endAuthorization(e echo.Context, logger *slog.Logger, req *provider.OauthAuthorizationRequest, code, description string) error {
+	if description != requestAlreadyAuthorized {
+		if err := s.db.Exec(e.Request().Context(), "DELETE FROM oauth_authorization_requests WHERE request_id = ?", nil, req.RequestId).Error; err != nil {
+			logger.Error("deleting refused authorization request", "error", err)
+		}
+	}
+	return s.sendToClient(e, &req.Parameters, url.Values{"error": {code}, "error_description": {description}})
+}
+
+// accountPrompts are the values of prompt with which a client asks that the
+// user sign in or choose an account, even if one is signed in already. Cocoon
+// has no page to create an account, so for "create" the user signs in too.
+var accountPrompts = []string{"login", "select_account", "create"}
+
+// promptedParam is added to the authorize page's address once the user has
+// been asked, which the sign-in pages then send them back to. Anyone can add
+// it, so it doesn't count for "login": see canContinueAs.
+const promptedParam = "prompted"
 
 func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 	ctx := e.Request().Context()
@@ -28,21 +132,8 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 	logger := s.logger.With("name", "handleOauthAuthorizeGet")
 	queryParams := e.QueryParams().Encode()
 
-	var input HandleOauthAuthorizeGetInput
-	if err := e.Bind(&input); err != nil {
-		logger.Error("error binding request", "error", err)
-		return fmt.Errorf("error binding request")
-	}
-
-	var reqId string
-	if input.RequestUri != "" {
-		id, err := oauth.DecodeRequestUri(input.RequestUri)
-		if err != nil {
-			logger.Error("no request uri found in input", "url", e.Request().URL.String())
-			return helpers.InputError(e, to.StringPtr("no request uri"))
-		}
-		reqId = id
-	} else {
+	requestURI := e.QueryParam("request_uri")
+	if requestURI == "" {
 		// render page for logged out dev
 		if s.config.Version == "dev" && e.QueryParam("client_id") == "" {
 			return e.Render(200, "authorize.html", map[string]any{
@@ -71,46 +162,42 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 		})
 	}
 
-	var req provider.OauthAuthorizationRequest
-	if err := s.db.Raw(ctx, "SELECT * FROM oauth_authorization_requests WHERE request_id = ?", nil, reqId).Scan(&req).Error; err != nil {
-		return helpers.ServerError(e, to.StringPtr(err.Error()))
-	}
-
 	clientId := e.QueryParam("client_id")
-	if clientId != req.ClientId {
-		return helpers.InputError(e, to.StringPtr("client id does not match the client id for the supplied request"))
+	if clientId == "" {
+		return s.renderMessage(e, http.StatusBadRequest, "Sign-in request incomplete", "The app didn't say who it is (client_id is missing). Go back to the app and start again.")
+	}
+	req, err := s.findAuthorizationRequest(ctx, requestURI)
+	if err != nil {
+		return s.authorizeFailed(e, logger, "finding authorization request", err)
+	}
+	device := oauthDevice(e)
+	if refusal := authorizationRefusal(req, &clientId, device); refusal != "" {
+		return s.denyAuthorization(e, logger, req, refusal)
+	}
+	if device == "" {
+		device = s.newOauthDevice(e)
+	}
+	// The browser that opens a request first is the only one that can answer
+	// it, so that nobody can have another person finish a sign-in they began.
+	// The request stays valid while someone is working through sign-in and
+	// consent, however long a second factor takes.
+	res := s.db.Exec(ctx, "UPDATE oauth_authorization_requests SET device_id = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND (device_id IS NULL OR device_id = ?)", nil, device, time.Now().Add(constants.ParExpiresIn), req.RequestId, device)
+	if res.Error != nil {
+		return s.authorizeFailed(e, logger, "binding authorization request to the browser", res.Error)
+	}
+	if res.RowsAffected == 0 { // another browser came first just now
+		return s.sendToClient(e, &req.Parameters, url.Values{"error": {"access_denied"}, "error_description": {requestFromAnotherDevice}})
 	}
 
-	client, err := s.oauthProvider.ClientManager.GetClient(e.Request().Context(), req.ClientId)
+	client, err := s.oauthProvider.ClientManager.GetClient(ctx, req.ClientId)
 	if err != nil {
-		return helpers.ServerError(e, to.StringPtr(err.Error()))
+		logger.Warn("getting the client of an authorization request", "client_id", req.ClientId, "error", err)
+		return s.renderMessage(e, http.StatusBadRequest, "Can't identify the app", "The app at "+clientHost(req.ClientId)+" didn't describe itself as it should. Go back to it and start again.")
 	}
 
 	sess, err := session.Get(s.config.SessionCookieKey, e)
 	if err != nil {
-		return helpers.ServerError(e, to.StringPtr(err.Error()))
-	}
-
-	hasLoginHint := req.Parameters.LoginHint != nil && *req.Parameters.LoginHint != ""
-	if hasLoginHint {
-		did, err := s.resolveLoginHintToDid(ctx, *req.Parameters.LoginHint)
-		if err != nil || !slices.Contains(getSessionDids(sess), did) {
-			return e.Redirect(303, "/account/signin?"+e.QueryParams().Encode())
-		}
-
-		setActiveSessionDid(sess, did)
-		s.applyAccountSessionOptions(sess, int(AccountSessionMaxAge.Seconds()))
-		if err := sess.Save(e.Request(), e.Response()); err != nil {
-			return helpers.ServerError(e, to.StringPtr(err.Error()))
-		}
-	}
-
-	repo, _, accounts, err := s.getSessionRepoAndAccountsFromSessionOrErr(e, ctx, sess)
-	if err != nil {
-		if !errors.Is(err, ErrSessionUnauthenticated) {
-			return helpers.ServerError(e, to.StringPtr(err.Error()))
-		}
-		return e.Redirect(303, "/account/signin?"+e.QueryParams().Encode())
+		return s.authorizeFailed(e, logger, "reading browser session", err)
 	}
 
 	appName := strings.TrimSpace(client.Metadata.ClientName)
@@ -118,17 +205,71 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 		appName = clientHost(client.Metadata.ClientID)
 	}
 
-	if req.Sub != nil || req.Code != nil {
-		return s.renderMessage(e, 400, "Already signed in", "This sign-in request has already been used. Go back to "+appName+" and start again.")
+	repo, _, accounts, err := s.getSessionRepoAndAccountsFromSessionOrErr(e, ctx, sess)
+	if err != nil && !errors.Is(err, ErrSessionUnauthenticated) {
+		return s.authorizeFailed(e, logger, "reading signed-in accounts", err)
 	}
-	now := time.Now()
-	if now.After(req.ExpiresAt) {
-		return s.renderMessage(e, 400, "Sign-in request expired", "This sign-in request timed out. Go back to "+appName+" and start again.")
+	accounts = accountsFor(sess, req, accounts)
+	if repo != nil && !canContinueAs(sess, req, repo.Repo.Did) {
+		repo = nil
 	}
-	// The request stays valid while someone is working through sign-in and
-	// consent, however long a second factor takes.
-	if err := s.db.Exec(ctx, "UPDATE oauth_authorization_requests SET expires_at = ? WHERE request_id = ? AND sub IS NULL", nil, now.Add(constants.ParExpiresIn), reqId).Error; err != nil {
-		logger.Error("extending authorization request", "error", err)
+	prompt := ""
+	if req.Parameters.Prompt != nil {
+		prompt = *req.Parameters.Prompt
+	}
+	// Public clients get the sign-in page instead: on the reference their
+	// select_account counts as "consent".
+	if prompt == "select_account" && len(accounts) == 0 && req.ClientAuth.Method != "none" {
+		return s.endAuthorization(e, logger, req, "account_selection_required", "Account selection required")
+	}
+
+	hasLoginHint := req.Parameters.LoginHint != nil && *req.Parameters.LoginHint != ""
+	if hasLoginHint {
+		// Only the account the client named will do.
+		did, err := s.resolveLoginHintToDid(ctx, *req.Parameters.LoginHint)
+		accounts = slices.DeleteFunc(accounts, func(a models.RepoActor) bool { return err != nil || a.Repo.Did != did })
+		repo = nil
+		if len(accounts) == 1 {
+			repo = &accounts[0]
+			setActiveSessionDid(sess, did)
+			s.applyAccountSessionOptions(sess, int(AccountSessionMaxAge.Seconds()))
+			if err := sess.Save(e.Request(), e.Response()); err != nil {
+				return s.authorizeFailed(e, logger, "saving browser session", err)
+			}
+		}
+	}
+
+	// The client asks for an answer without any page. It never gets a code
+	// this way, because consent isn't remembered.
+	if prompt == "none" {
+		if hasLoginHint && repo != nil && !repo.Repo.Deactivated {
+			return s.endAuthorization(e, logger, req, "consent_required", "User consent required")
+		}
+		return s.endAuthorization(e, logger, req, "login_required", "Login is required")
+	}
+
+	asked := e.QueryParams().Has(promptedParam)
+	if prompt == "login" {
+		asked = repo != nil
+	}
+	if slices.Contains(accountPrompts, prompt) && !asked {
+		username := ""
+		if hasLoginHint {
+			username = *req.Parameters.LoginHint
+		}
+		q := e.QueryParams()
+		q.Set(promptedParam, "1")
+		return e.Render(200, "signin.html", map[string]any{
+			"QueryParams": q.Encode(),
+			"Accounts":    accounts,
+			"AppName":     appName,
+			"AppHost":     clientHost(client.Metadata.ClientID),
+			"Username":    username,
+			"Hostname":    s.config.Hostname,
+		})
+	}
+	if repo == nil {
+		return e.Redirect(303, "/account/signin?"+queryParams)
 	}
 
 	consentScopes, permissions := s.consentScopes(ctx, req.Parameters.Scope, repo.Repo.Did)
@@ -138,7 +279,7 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 		"AppName":      appName,
 		"AppHost":      clientHost(client.Metadata.ClientID),
 		"AppURI":       safeClientURI(client.Metadata.ClientURI),
-		"RequestUri":   input.RequestUri,
+		"RequestUri":   requestURI,
 		"QueryParams":  queryParams,
 		"SigninURL":    "/account/signin?" + queryParams,
 		"SignoutURL":   "/account/signout?" + queryParams,
@@ -147,35 +288,10 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 		"ActiveDid":    repo.Repo.Did,
 		"HasLoginHint": hasLoginHint,
 		"Hostname":     s.config.Hostname,
+		"flashes":      getFlashesFromSession(e, sess),
 	}
 
 	return e.Render(200, "authorize.html", data)
-}
-
-// authorizeRedirectURL builds the redirect back to the client, using the
-// response mode the client asked for.
-func (s *Server) authorizeRedirectURL(authReq *provider.OauthAuthorizationRequest, q url.Values) string {
-	q.Set("state", authReq.Parameters.State)
-	q.Set("iss", "https://"+s.config.Hostname)
-
-	hashOrQuestion := "?"
-	if authReq.Parameters.ResponseMode != nil {
-		switch *authReq.Parameters.ResponseMode {
-		case "fragment":
-			hashOrQuestion = "#"
-		case "query":
-		default:
-			if authReq.Parameters.ResponseType != "code" {
-				hashOrQuestion = "#"
-			}
-		}
-	} else if authReq.Parameters.ResponseType != "code" {
-		hashOrQuestion = "#"
-	}
-	if hashOrQuestion == "?" && strings.Contains(authReq.Parameters.RedirectURI, "?") {
-		hashOrQuestion = "&"
-	}
-	return authReq.Parameters.RedirectURI + hashOrQuestion + q.Encode()
 }
 
 type OauthAuthorizePostRequest struct {
@@ -199,61 +315,54 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	reqId, err := oauth.DecodeRequestUri(req.RequestUri)
+	authReq, err := s.findAuthorizationRequest(ctx, req.RequestUri)
 	if err != nil {
-		return helpers.InputError(e, to.StringPtr(err.Error()))
+		return s.authorizeFailed(e, logger, "finding authorization request", err)
+	}
+	if refusal := authorizationRefusal(authReq, nil, oauthDevice(e)); refusal != "" {
+		return s.denyAuthorization(e, logger, authReq, refusal)
+	}
+	// This is for no account in particular, so it doesn't matter which is
+	// active, or whether one is.
+	if req.AcceptOrRejct == "reject" {
+		return s.denyAuthorization(e, logger, authReq, "The user rejected the request")
 	}
 
-	var authReq provider.OauthAuthorizationRequest
-	if err := s.db.Raw(ctx, "SELECT * FROM oauth_authorization_requests WHERE request_id = ?", nil, reqId).Scan(&authReq).Error; err != nil {
-		return helpers.ServerError(e, to.StringPtr(err.Error()))
+	repo, sess, err := s.getSessionRepoOrErr(e)
+	if err != nil && !errors.Is(err, ErrSessionUnauthenticated) {
+		return s.authorizeFailed(e, logger, "reading signed-in account", err)
 	}
-	if authReq.RequestId == "" {
-		return s.renderMessage(e, 400, "Sign-in request not found", "This sign-in request doesn't exist or has already been used. Go back to the app and start again.")
+	// Keep the OAuth request so that the user returns to it.
+	q := url.Values{"client_id": {authReq.ClientId}, "request_uri": {req.RequestUri}}
+	if authReq.Parameters.Prompt != nil && slices.Contains(accountPrompts, *authReq.Parameters.Prompt) {
+		q.Set(promptedParam, "1")
 	}
-
-	repo, _, err := s.getSessionRepoOrErr(e)
-	if err != nil {
-		if !errors.Is(err, ErrSessionUnauthenticated) {
-			return helpers.ServerError(e, to.StringPtr(err.Error()))
-		}
-		// Keep the OAuth request so signing in again returns to it.
-		q := url.Values{"client_id": {authReq.ClientId}, "request_uri": {req.RequestUri}}
+	// The form may be from before the user changed accounts, or made by hand,
+	// so check again that this account will do.
+	if err != nil || !canContinueAs(sess, authReq, repo.Repo.Did) {
 		return e.Redirect(303, "/account/signin?"+q.Encode())
 	}
-
-	if authReq.Sub != nil || authReq.Code != nil {
-		return s.renderMessage(e, 400, "Already signed in", "This sign-in request has already been used. Go back to the app and start again.")
+	// The user agreed as the account that the page named. The reference's page
+	// sends that account too.
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/oauth/authorize?"+q.Encode())
 	}
 
-	if req.AcceptOrRejct == "reject" {
-		if err := s.db.Exec(ctx, "DELETE FROM oauth_authorization_requests WHERE request_id = ?", nil, reqId).Error; err != nil {
-			logger.Error("error deleting rejected authorization request", "error", err)
-		}
-		q := url.Values{}
-		q.Set("error", "access_denied")
-		q.Set("error_description", "The user denied the request")
-		return e.Redirect(303, s.authorizeRedirectURL(&authReq, q))
-	}
-
-	if time.Now().After(authReq.ExpiresAt) {
-		return s.renderMessage(e, 400, "Sign-in request expired", "This sign-in request timed out. Go back to the app and start again.")
+	if repo.Repo.Deactivated {
+		return s.denyAuthorization(e, logger, authReq, "This account has been deactivated")
 	}
 
 	code := oauth.GenerateCode()
 
 	// Only the first accept wins, even if the form is submitted twice.
 	// Start the code's exchange window at consent, not at request creation.
-	res := s.db.Exec(ctx, "UPDATE oauth_authorization_requests SET sub = ?, session_version = ?, code = ?, accepted = ?, ip = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND code IS NULL", nil, repo.Repo.Did, repo.SessionVersion, code, true, e.RealIP(), time.Now().Add(constants.AuthorizationInactivityTimeout), reqId)
+	res := s.db.Exec(ctx, "UPDATE oauth_authorization_requests SET sub = ?, session_version = ?, code = ?, accepted = ?, ip = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND code IS NULL", nil, repo.Repo.Did, repo.SessionVersion, code, true, e.RealIP(), time.Now().Add(constants.AuthorizationInactivityTimeout), authReq.RequestId)
 	if res.Error != nil {
-		logger.Error("error updating authorization request", "error", res.Error)
-		return helpers.ServerError(e, nil)
+		return s.authorizeFailed(e, logger, "updating authorization request", res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return s.renderMessage(e, 400, "Already signed in", "This sign-in request has already been used. Go back to the app and start again.")
+		return s.denyAuthorization(e, logger, authReq, requestAlreadyAuthorized)
 	}
 
-	q := url.Values{}
-	q.Set("code", code)
-	return e.Redirect(303, s.authorizeRedirectURL(&authReq, q))
+	return s.sendToClient(e, &authReq.Parameters, url.Values{"code": {code}})
 }
