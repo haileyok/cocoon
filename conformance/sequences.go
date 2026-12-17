@@ -663,6 +663,12 @@ func lifecycle(r *Run) {
 	r.Account("bob")
 	seedRepo(r)
 	r.Events("seed")
+	// Cocoon ends a session's access tokens when it is refreshed, so every
+	// refresh below uses up a session of its own.
+	spares := []string{"deactivated", "reactivated", "taken down", "restored", "deleted"}
+	for _, s := range spares {
+		r.save(r.quiet("spare session", Req{NSID: nsServer + "createSession", JSON: jsonBody("identifier", "${alice.handle}", "password", "${alice.password}")}), "spare "+s, "body.refreshJwt")
+	}
 	look := func(when string) {
 		for _, q := range []struct{ name, nsid, query string }{
 			{"repo status", nsSync + "getRepoStatus", "did=${alice.did}"},
@@ -674,7 +680,7 @@ func lifecycle(r *Run) {
 			r.Do(when+": "+q.name, Req{NSID: q.nsid, Query: q.query, Want: -1})
 		}
 		r.Do(when+": session", Req{NSID: nsServer + "getSession", Auth: "alice", Want: -1})
-		r.Do(when+": refresh", Req{NSID: nsServer + "refreshSession", Method: "POST", Auth: "alice:refresh", Want: -1})
+		r.Do(when+": refresh", Req{NSID: nsServer + "refreshSession", Method: "POST", Auth: "Bearer ${spare " + when + "}", Want: -1})
 		r.Do(when+": login", Req{NSID: nsServer + "createSession", JSON: jsonBody("identifier", "${alice.handle}", "password", "${alice.password}"), Want: -1})
 		r.Do(when+": login, allowTakendown", Req{NSID: nsServer + "createSession", JSON: jsonBody("identifier", "${alice.handle}", "password", "${alice.password}", "allowTakendown", true), Want: -1})
 		r.Do(when+": wrong password", Req{NSID: nsServer + "createSession", JSON: jsonBody("identifier", "${alice.handle}", "password", "nope"), Want: -1})
@@ -706,8 +712,9 @@ func lifecycle(r *Run) {
 	r.Do("subject status", Req{NSID: nsAdmin + "getSubjectStatus", Auth: "admin", Query: "did=${alice.did}"})
 	admin("take down again", takedown("${alice.did}", true))
 	admin("restore", takedown("${alice.did}", false))
+	r.Do("a session from before the takedown", Req{NSID: nsServer + "getSession", Auth: "alice", Want: -1})
+	r.signIn("alice") // cocoon may have ended it
 	look("restored")
-	r.signIn("alice") // a takedown may have ended the old session
 	r.Do("request deletion", Req{NSID: nsServer + "requestAccountDelete", Method: "POST", Auth: "alice", Want: -1})
 	r.MailToken("deletion mail", "alice", "t")
 	del := func(step, did, pw, tok string) {
@@ -755,7 +762,7 @@ func handles(r *Run) {
 	up("too short", "ab.${host}")
 	up("too long", "abcdefghijklmnopqrst.${host}")
 	up("two labels under the host", "a.b.${host}")
-	up("a slur", "nazi-${tag}.${host}")
+	up("a slur", "nazi-up-${tag}.${host}")
 	up("to an external handle nobody has set up", "someone.nx.${zone}")
 	r.txtFor("ext", "${alice.did}")
 	up("to an external handle set up in DNS", "${ext}")

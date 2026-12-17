@@ -165,9 +165,9 @@ func (e endpoint) transport(r *Run) {
 		m := q.Method
 		noBody(q)
 		q.Method, q.Auth = "OPTIONS", ""
-		q.Headers = map[string]string{"Origin": "https://app.zz", "Access-Control-Request-Method": m, "Access-Control-Request-Headers": "authorization,content-type,dpop"}
+		q.Headers = map[string]string{"Access-Control-Request-Method": m, "Access-Control-Request-Headers": "authorization,content-type,dpop"}
 	})
-	do("CORS request", func(q *Req) { q.Headers = map[string]string{"Origin": "https://app.zz"} })
+	do("without an Origin", func(q *Req) { q.Headers = map[string]string{"Origin": ""} })
 	do("accept-encoding gzip", func(q *Req) { q.Headers = map[string]string{"Accept-Encoding": "gzip"} })
 
 	if !r.lex.isProcedure(e.nsid) {

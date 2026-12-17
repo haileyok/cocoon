@@ -78,7 +78,7 @@ type Req struct {
 	Path    string // any path
 	Query   string // raw, after expansion (values are not escaped for you)
 	Auth    string // "", "admin", an account name, "name:refresh", or a whole header value
-	Headers map[string]string
+	Headers map[string]string // an empty value removes a default header
 	JSON    any    // marshalled, then expanded
 	Body    string // raw body, expanded
 	Bytes   []byte // raw body, not expanded
@@ -233,7 +233,14 @@ func (r *Run) build(i int, path string, q Req, hasBody bool) (out struct {
 	} else if ct != "" && ct != "-" {
 		out.hdr.Set("Content-Type", ct)
 	}
+	// Browsers send Origin with every cross-origin request, and cocoon leaves
+	// CORS headers out without it.
+	out.hdr.Set("Origin", "https://app."+r.env.zone)
 	for k, v := range q.Headers {
+		if v == "" {
+			out.hdr.Del(k)
+			continue
+		}
 		out.hdr.Set(k, x(v))
 	}
 	for k, v := range q.Both {

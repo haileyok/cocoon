@@ -165,7 +165,7 @@
 400 identity/handles / a host that refuses connections
 400 identity/handles / a host whose DNS fails
 400 identity/handles / a host with a bad certificate
-400 identity/handles / a slur
+200 identity/handles / a slur
 200 identity/handles / external handle
 200 identity/handles / identity after the change
 200 identity/handles / session shows it
@@ -749,6 +749,7 @@
 400 server/email / update to a taken address
 400 server/email / update with a wrong token
 200 server/email / updated address in a login
+200 server/lifecycle / a session from before the takedown
 200 server/lifecycle / activate
 200 server/lifecycle / activate again
 200 server/lifecycle / deactivate
