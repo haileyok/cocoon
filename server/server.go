@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"database/sql"
@@ -223,6 +224,9 @@ type Args struct {
 
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
+	ModProxy          string
+	ReportProxy       string
+	AppViewCDNPattern string
 
 	// PlcURL is the PLC directory used for creating, updating, and resolving
 	// did:plc identities. Empty defaults to identity.DefaultPlcURL.
@@ -263,6 +267,9 @@ type config struct {
 	SessionCookieKey  string
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
+	ModProxy          string
+	ReportProxy       string
+	AppViewCDNPattern string
 	AgentPrincipals   []string
 	AgentsPerHour     int
 	SpacesMigration   SpacesMigrationConfig
@@ -446,6 +453,10 @@ func New(args *Args) (*Server, error) {
 
 	if args.SessionSecret == "" {
 		panic("SESSION SECRET WAS NOT SET. THIS IS REQUIRED. ")
+	}
+
+	if p := args.AppViewCDNPattern; p != "" && strings.Count(p, "%s") != 3 {
+		return nil, fmt.Errorf("appview cdn url pattern %q must have %%s three times", p)
 	}
 
 	plcURL, err := identity.NormalizePlcURL(args.PlcURL)
@@ -633,6 +644,9 @@ func New(args *Args) (*Server, error) {
 			SessionCookieKey:  args.SessionCookieKey,
 			BlockstoreVariant: args.BlockstoreVariant,
 			FallbackProxy:     args.FallbackProxy,
+			ModProxy:          args.ModProxy,
+			ReportProxy:       cmp.Or(args.ReportProxy, args.ModProxy),
+			AppViewCDNPattern: args.AppViewCDNPattern,
 		},
 		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,
@@ -754,9 +768,6 @@ func (s *Server) addRoutes() {
 	method("com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
 
-	// labels
-	method("com.atproto.label.queryLabels", s.handleLabelQueryLabels)
-
 	// account
 	s.echo.GET("/account", s.handleAccount)
 	s.echo.POST("/account/revoke", s.handleAccountRevoke)
@@ -821,7 +832,19 @@ func (s *Server) addRoutes() {
 	// stupid silly endpoints
 	method("app.bsky.actor.getPreferences", s.handleActorGetPreferences, session...)
 	method("app.bsky.actor.putPreferences", s.handleActorPutPreferences, session...)
+	method("app.bsky.notification.registerPush", s.handlePushRegistration, session...)
+	method("app.bsky.notification.unregisterPush", s.handlePushRegistration, session...)
 	method("app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, session...)
+	for nsid, rule := range readAfterWrites {
+		if !rule.brackets {
+			method(nsid, s.handleReadAfterWrite, session...)
+			continue
+		}
+		// As method does, but with bracketParams before anything else.
+		s.echo.GET("/xrpc/"+nsid, s.handleReadAfterWrite, append(append([]echo.MiddlewareFunc{
+			bracketParams, xrpc.CheckParams(lexicon.MethodFor(nsid)),
+		}, session...), refuseBody)...)
+	}
 	// The reference has no lexicon for this one.
 	xrpc.HandleMethod(s.echo, &lexicon.Method{NSID: "app.bsky.ageassurance.getState"}, s.handleAgeAssurance, session...)
 	// admin routes
@@ -833,8 +856,8 @@ func (s *Server) addRoutes() {
 	s.addSpaceRoutes()
 
 	// are there any routes that we should be allowing without auth? i dont think so but idk
-	s.echo.GET("/xrpc/*", s.handleProxy, session...)
-	s.echo.POST("/xrpc/*", s.handleProxy, session...)
+	s.echo.GET(proxyRoute, s.handleProxy, session...)
+	s.echo.POST(proxyRoute, s.handleProxy, session...)
 
 	xrpc.CompleteRoutes(s.echo)
 }

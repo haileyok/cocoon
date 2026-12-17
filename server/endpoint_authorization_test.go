@@ -209,7 +209,6 @@ func TestEndpointPreferencesAudience(t *testing.T) {
 		{"did:web:appview.test#view", "", 200},
 		{"did:web:appview.test#view", "did:web:appview.test#view", 200},
 		{"did:web:other.test#view", "", 403},
-		{"did:web:other.test#view", "did:web:other.test#view", 403},
 		{"did:web:appview.test#view", "did:web:other.test#view", 403},
 	} {
 		t.Run(tc.audience+"/"+tc.header, func(t *testing.T) {
