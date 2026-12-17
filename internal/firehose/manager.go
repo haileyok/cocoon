@@ -208,9 +208,6 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 
 	go func() {
 		lastSeq := *since
-		// The last event replayed. Not lastSeq: a cursor may be above every
-		// event there is.
-		var replayed int64
 		// run playback to get through *most* of the events, getting our
 		// current cursor close to realtime
 		if err := em.persister.Playback(ctx, *since, func(e *Event) error {
@@ -220,7 +217,7 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 			case out <- e:
 				seq := e.Sequence()
 				if seq > 0 {
-					lastSeq, replayed = seq, seq
+					lastSeq = seq
 				}
 				return nil
 			}
@@ -272,7 +269,7 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 			case <-done:
 				return ErrPlaybackShutdown
 			case out <- e:
-				lastSeq, replayed = e.Sequence(), e.Sequence()
+				lastSeq = e.Sequence()
 				return nil
 			}
 		}); err != nil {
@@ -283,10 +280,13 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 		}
 
 		// now that we are caught up, just copy events from the channel over,
-		// except those replayed already: events stored in one transaction are
-		// all in the store before the first of them is broadcast
+		// except those at or below its cursor or replayed already: events
+		// stored in one transaction are all in the store, and can be replayed,
+		// before the first of them is broadcast. So a cursor above every event
+		// there is gets nothing until the stream passes it; subscribeRepos
+		// moves such a cursor to the newest event first.
 		for evt := range sub.outgoing {
-			if seq := evt.Sequence(); seq > 0 && seq <= replayed {
+			if seq := evt.Sequence(); seq > 0 && seq <= lastSeq {
 				continue
 			}
 			select {
