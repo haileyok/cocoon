@@ -152,34 +152,6 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 	return e.Render(200, "authorize.html", data)
 }
 
-// authorizeRedirectURL builds the redirect back to the client, using the
-// response mode the client asked for.
-func (s *Server) authorizeRedirectURL(authReq *provider.OauthAuthorizationRequest, q url.Values) string {
-	if state := authReq.Parameters.State; state != nil {
-		q.Set("state", *state)
-	}
-	q.Set("iss", "https://"+s.config.Hostname)
-
-	hashOrQuestion := "?"
-	if authReq.Parameters.ResponseMode != nil {
-		switch *authReq.Parameters.ResponseMode {
-		case "fragment":
-			hashOrQuestion = "#"
-		case "query":
-		default:
-			if authReq.Parameters.ResponseType != "code" {
-				hashOrQuestion = "#"
-			}
-		}
-	} else if authReq.Parameters.ResponseType != "code" {
-		hashOrQuestion = "#"
-	}
-	if hashOrQuestion == "?" && strings.Contains(authReq.Parameters.RedirectURI, "?") {
-		hashOrQuestion = "&"
-	}
-	return authReq.Parameters.RedirectURI + hashOrQuestion + q.Encode()
-}
-
 type OauthAuthorizePostRequest struct {
 	RequestUri    string `form:"request_uri"`
 	AcceptOrRejct string `form:"accept_or_reject"`
@@ -235,7 +207,7 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 		q := url.Values{}
 		q.Set("error", "access_denied")
 		q.Set("error_description", "The user denied the request")
-		return e.Redirect(303, s.authorizeRedirectURL(&authReq, q))
+		return e.Redirect(303, s.authorizeRedirectURL(&authReq.Parameters, q))
 	}
 
 	if time.Now().After(authReq.ExpiresAt) {
@@ -257,5 +229,5 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 
 	q := url.Values{}
 	q.Set("code", code)
-	return e.Redirect(303, s.authorizeRedirectURL(&authReq, q))
+	return e.Redirect(303, s.authorizeRedirectURL(&authReq.Parameters, q))
 }

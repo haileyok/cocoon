@@ -204,7 +204,7 @@ func TestParStoredRequest(t *testing.T) {
 		t.Errorf("stored prompt %v, want consent", got.Prompt)
 	}
 	// With nothing to say about state, the redirect back says nothing.
-	redirect := s.authorizeRedirectURL(&provider.OauthAuthorizationRequest{Parameters: got}, url.Values{"code": {"c"}})
+	redirect := s.authorizeRedirectURL(&got, url.Values{"code": {"c"}})
 	if strings.Contains(redirect, "state") {
 		t.Errorf("redirect %s mentions a state the client didn't send", redirect)
 	}
