@@ -258,6 +258,7 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 			case <-done:
 				return ErrPlaybackShutdown
 			case out <- e:
+				lastSeq = e.Sequence()
 				return nil
 			}
 		}); err != nil {
@@ -267,8 +268,13 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 			}
 		}
 
-		// now that we are caught up, just copy events from the channel over
+		// now that we are caught up, just copy events from the channel over,
+		// except those replayed already: events stored in one transaction are
+		// all in the store before the first of them is broadcast
 		for evt := range sub.outgoing {
+			if seq := evt.Sequence(); seq > 0 && seq <= lastSeq {
+				continue
+			}
 			select {
 			case out <- evt:
 			case <-done:
