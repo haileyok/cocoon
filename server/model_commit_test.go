@@ -193,6 +193,11 @@ func deleteOf(path string) resolvedWrite {
 	return resolvedWrite{mWrite: mWrite{Action: "delete"}, coll: coll, rkey: rkey}
 }
 
+// uncheck makes the account's next write read the whole tree.
+func (w *world) uncheck(a *mAccount) {
+	w.must(w.mdb.gdb.Exec("UPDATE repos SET checked_rev = '' WHERE did = ?", a.did).Error, "clear checked_rev")
+}
+
 // olderKind is what an "older-write" does.
 func (op mOp) olderKind() string { return []string{"create", "put", "delete", "batch"}[op.A%4] }
 
