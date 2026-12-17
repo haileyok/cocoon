@@ -71,7 +71,7 @@ func writeSpaceResult(e echo.Context, body any, err error) error {
 		return helpers.ServerError(e, nil)
 	}
 	if body == nil {
-		return e.JSON(http.StatusOK, map[string]any{})
+		return e.NoContent(http.StatusOK)
 	}
 	return e.JSON(http.StatusOK, body)
 }

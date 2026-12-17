@@ -269,7 +269,10 @@ func (s *Server) handleSpaceDeleteRecord(e echo.Context) error {
 			}
 			return []spaceWrite{w}, nil
 		})
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{}, nil
 	}()
 	return writeSpaceResult(e, body, err)
 }
