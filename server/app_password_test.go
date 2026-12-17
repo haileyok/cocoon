@@ -515,10 +515,8 @@ func TestAppPasswordLimits(t *testing.T) {
 	expectError(t, "createAppPassword", code, body, 400, "InvalidToken", "Bad token scope")
 	code, body = get("com.atproto.space.listSpaces", privileged, nil)
 	expectError(t, "listSpaces", code, body, 400, "InvalidToken", "Bad token scope")
-	code, body = get("com.atproto.space.getRepo?space=at://"+acct.Did+"/space/com.example.s/self&repo="+acct.Did, privileged, nil)
-	if body["message"] != "Bad token scope" && code != 400 {
-		t.Errorf("space.getRepo: %d %v", code, body)
-	}
+	code, body = get("com.atproto.space.getRepo?space=at:space/"+acct.Did+"/com.example.s/self&repo="+acct.Did, privileged, nil)
+	expectError(t, "space.getRepo", code, body, 400, "InvalidToken", "Bad token scope")
 
 	// The proxy target has no such service, so a request let through ends there.
 	code, body = get("chat.bsky.convo.listConvos", app, proxy)
