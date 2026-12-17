@@ -516,14 +516,7 @@ func New(args *Args) (*Server, error) {
 
 	e.Validator = &CustomValidator{validator: vdtor}
 
-	httpd := &http.Server{
-		Addr:    args.Addr,
-		Handler: e,
-		// shitty defaults but okay for now, needed for import repo
-		ReadTimeout:  5 * time.Minute,
-		WriteTimeout: 5 * time.Minute,
-		IdleTimeout:  5 * time.Minute,
-	}
+	httpd := newHTTPServer(args.Addr, e)
 
 	dbType := args.DbType
 	if dbType == "" {
@@ -926,6 +919,22 @@ func parseListenAddr(addr string) (network, address string, err error) {
 	}
 
 	return "tcp", addr, nil
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:    addr,
+		Handler: handler,
+		// shitty defaults but okay for now, needed for import repo
+		ReadTimeout:  5 * time.Minute,
+		WriteTimeout: 5 * time.Minute,
+		IdleTimeout:  5 * time.Minute,
+		// Node's limits, so the reference's: 16 KiB of URL and headers, and 1000
+		// headers. Node doesn't count what separates them. Go does, and allows 4096
+		// bytes more than this, which is room for the separators of 1000 headers.
+		MaxHeaderBytes:      16 << 10,
+		MaxHeaderValueCount: 1000,
+	}
 }
 
 // serveListener binds addr for the HTTP server. TCP listeners explicitly
