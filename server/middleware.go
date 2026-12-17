@@ -59,13 +59,15 @@ func (s *Server) handleModeratorMiddleware(next echo.HandlerFunc) echo.HandlerFu
 // passed on for handleOauthSessionMiddleware, which follows it on every route.
 func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
+		isRefresh := e.Path() == "/xrpc/com.atproto.server.refreshSession"
+		isDelete := e.Path() == "/xrpc/com.atproto.server.deleteSession"
 		scheme, token, err := parseAuthorization(e.Request())
+		if err == nil || isRefresh || isDelete {
+			setAuthHeaders(e)
+		}
 		if err != nil {
 			return xrpc.Write(e, err)
 		}
-		setAuthHeaders(e)
-		isRefresh := e.Path() == "/xrpc/com.atproto.server.refreshSession"
-		isDelete := e.Path() == "/xrpc/com.atproto.server.deleteSession"
 		switch {
 		case scheme == "", isRefresh && scheme != schemeBearer:
 			return xrpc.AuthMissing(e)
@@ -296,8 +298,9 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			if strings.Count(accessToken, ".") != 2 {
 				return refuseOauthRequest(e, "invalid_token", "Malformed token")
 			}
-			if _, claims, ok := decodeToken(accessToken); ok && claims["iss"] == nil {
-				// a password session's token, sent with the wrong scheme
+			if _, claims, ok := decodeToken(accessToken); ok && claims["iss"] == nil && claims["cnf"] == nil {
+				// A password session's token, sent with the wrong scheme. (Our
+				// OAuth tokens name no issuer either, but are bound to a key.)
 				return refuseOauthRequest(e, "invalid_token", `missing required "iss" claim`)
 			}
 			return refuseOauthRequest(e, "invalid_token", "Invalid token")

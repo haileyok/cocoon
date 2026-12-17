@@ -88,6 +88,7 @@ func TestAuthorizationHeader(t *testing.T) {
 		{"GET", getSessionPath, "Bearer abc", authAnswer{400, "InvalidToken", "Token could not be verified"}},
 		{"POST", "/xrpc/com.atproto.server.refreshSession", "", missing},
 		{"POST", "/xrpc/com.atproto.server.refreshSession", "Basic YWRtaW46Y29ycmVjdA==", missing},
+		{"POST", "/xrpc/com.atproto.server.refreshSession", "Bearer", malformed},
 		{"POST", "/xrpc/com.atproto.server.deleteSession", "Basic YWRtaW46Y29ycmVjdA==", missing},
 
 		// Whatever is wrong with an admin's credentials, the answer is one.
@@ -106,8 +107,9 @@ func TestAuthorizationHeader(t *testing.T) {
 			t.Errorf("%s with %.40q:\n got %v\nwant %v", tc.path, tc.header, got, tc.want)
 		}
 		// As in the reference, a header that can't be read is refused before
-		// these are set. No cache keeps a 400 unasked.
-		unread := got == malformed || strings.HasPrefix(got.Message, "Unsupported")
+		// these are set, except where a refresh token is wanted. No cache keeps
+		// a 400 unasked.
+		unread := (got == malformed || strings.HasPrefix(got.Message, "Unsupported")) && tc.path != "/xrpc/com.atproto.server.refreshSession"
 		private := h.Get("Cache-Control") == "private" && strings.Contains(strings.Join(h.Values("Vary"), ", "), "Authorization")
 		if private == unread {
 			t.Errorf("%s with %.40q: Cache-Control %q, Vary %q", tc.path, tc.header, h.Get("Cache-Control"), h.Values("Vary"))
@@ -275,6 +277,12 @@ func TestOauthResourceErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// what handle_oauth_token.go puts in one
+	signer, err := atcrypto.GenerateP256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked := signJWT(t, signer, "ES256", map[string]any{"sub": account.Did, "client_id": "http://localhost", "cnf": map[string]string{"jkt": "x"}}, nil)
 	for _, tc := range []struct{ name, token, proof, code, message string }{
 		{"no proof", access, "", "invalid_dpop_proof", "DPoP proof required"},
 		{"unknown token", "not.a.token", proof("not.a.token"), "invalid_token", "Invalid token"},
@@ -282,6 +290,7 @@ func TestOauthResourceErrors(t *testing.T) {
 		{"expired", expired, proof(expired), "invalid_token", "Token expired at 2026-01-02T03:04:05.000Z"},
 		{"another key", access, proofBy(other, access), "invalid_token", "Invalid DPoP key binding"},
 		{"a password session's token", session.AccessToken, "", "invalid_token", `missing required "iss" claim`},
+		{"a revoked OAuth token", revoked, "", "invalid_token", "Invalid token"},
 		{"no nonce", access, proofBy(priv, access, noNonce), "use_dpop_nonce", "Authorization server requires nonce in DPoP proof"},
 	} {
 		got, h := askWith(t, s, "GET", getSessionPath, "DPoP "+tc.token, "DPoP", tc.proof)
