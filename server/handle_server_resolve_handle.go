@@ -3,11 +3,11 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/identity"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
@@ -20,27 +20,19 @@ func (s *Server) handleResolveHandle(e echo.Context) error {
 		Did string `json:"did"`
 	}
 
-	handle := e.QueryParam("handle")
-
-	if handle == "" {
-		return helpers.InputError(e, to.StringPtr("Handle must be supplied in request."))
-	}
-
-	parsed, err := atmos.ParseHandle(handle)
+	params, err := xrpc.GetParams(e, "com.atproto.identity.resolveHandle")
 	if err != nil {
-		return helpers.InputError(e, to.StringPtr("Invalid handle."))
+		return xrpc.Write(e, err)
 	}
-	normalized := parsed.Normalize().String()
+	normalized := atmos.Handle(params.String("handle")).Normalize().String()
 
 	if actor, err := s.getAvailableActorByHandle(e.Request().Context(), normalized); err == nil {
 		return e.JSON(200, Resp{Did: actor.Did})
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-		logger.Error("error looking up handle", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("looking up handle: %w", err))
 	}
 	if s.isServiceSubdomain(normalized) || normalized == strings.ToLower(s.config.Hostname) {
-		// The reference's InvalidRequestError('Unable to resolve handle', 'HandleNotFound').
-		return e.JSON(400, map[string]string{"error": "HandleNotFound", "message": "Unable to resolve handle"})
+		return xrpc.Fail(e, 400, "HandleNotFound", "Unable to resolve handle")
 	}
 
 	ctx := context.WithValue(e.Request().Context(), "skip-cache", true)
@@ -48,10 +40,9 @@ func (s *Server) handleResolveHandle(e echo.Context) error {
 	if err != nil {
 		if errors.Is(err, identity.ErrHandleNotFound) {
 			logger.Debug("handle does not resolve", "handle", normalized, "error", err)
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Unable to resolve handle"})
+			return xrpc.InvalidRequest(e, "Unable to resolve handle")
 		}
-		logger.Error("error resolving handle", "handle", normalized, "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("resolving handle %s: %w", normalized, err))
 	}
 
 	return e.JSON(200, Resp{
