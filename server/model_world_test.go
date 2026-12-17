@@ -3,9 +3,11 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +37,7 @@ import (
 
 // world is one server under test together with its model.
 type world struct {
+	log serverLog
 	t   *testing.T
 	mdb *modelDB
 	plc *fakePLC
@@ -86,12 +90,34 @@ func newWorld(t *testing.T, mdb *modelDB, accounts int) *world {
 	return w
 }
 
+// serverLog keeps the newest of what the server logs.
+type serverLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *serverLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, string(p))
+	l.lines = l.lines[max(0, len(l.lines)-200):]
+	return len(p), nil
+}
+
+// errors returns the last n errors logged.
+func (l *serverLog) errors(n int) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	errs := slices.DeleteFunc(slices.Clone(l.lines), func(s string) bool { return !strings.Contains(s, "level=ERROR") })
+	return strings.Join(errs[max(0, len(errs)-n):], "")
+}
+
 // start builds the server as New and Serve do, less the listeners.
 func (w *world) start() {
 	jwk, kid, err := derivePublicJWK(modelServerKey(), "")
 	w.must(err, "derive jwk")
 	s := &Server{
-		db: w.mdb.wrap(), logger: discardLogger(), privateKey: modelServerKey(), publicJwk: jwk, publicKid: kid,
+		db: w.mdb.wrap(), logger: slog.New(slog.NewTextHandler(&w.log, nil)), privateKey: modelServerKey(), publicJwk: jwk, publicKid: kid,
 		config: &config{
 			Version: "test", Did: testDid, Hostname: testHostname, AdminPassword: "admin-test-password",
 			SessionCookieKey: "cocoon-test-session", FallbackProxy: "did:web:appview.test#view",
@@ -544,10 +570,11 @@ func (w *world) checkRepo(a *mAccount) {
 
 	// The records table is the model's map.
 	seen := 0
-	w.rows("SELECT nsid, rkey, cid, value FROM records WHERE did = ?", []any{a.did}, func(scan func(...any) error) error {
+	w.rows("SELECT nsid, rkey, cid, value, backlink FROM records WHERE did = ?", []any{a.did}, func(scan func(...any) error) error {
 		var nsid, rkey, c string
 		var value []byte
-		if err := scan(&nsid, &rkey, &c, &value); err != nil {
+		var backlink sql.NullInt64
+		if err := scan(&nsid, &rkey, &c, &value, &backlink); err != nil {
 			return err
 		}
 		seen++
@@ -557,6 +584,9 @@ func (w *world) checkRepo(a *mAccount) {
 		}
 		if c != want.cid.String() || !bytes.Equal(value, want.cbor) {
 			return fmt.Errorf("records has %s at %s/%s, want %s", c, nsid, rkey, want.cid)
+		}
+		if backlink != want.backlink(a.did) {
+			return fmt.Errorf("%s/%s has backlink %v, want %v", nsid, rkey, backlink, want.backlink(a.did))
 		}
 		return nil
 	})

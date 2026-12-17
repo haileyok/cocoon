@@ -88,6 +88,9 @@ func newTestServer(t *testing.T) *Server {
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	if err := migrateBacklinks(gdb, slog.Default()); err != nil {
+		t.Fatalf("migrate backlinks: %v", err)
+	}
 	if err := migrateSpaceTables(gdb, slog.Default()); err != nil {
 		t.Fatalf("migrate spaces: %v", err)
 	}

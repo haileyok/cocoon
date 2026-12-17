@@ -8,15 +8,9 @@ import (
 )
 
 // A #commit's blocks hold at most 2,000,000 bytes (the lexicon's maxLength),
-// and relays drop one that is larger. The reference sends no block of a
-// deleted record (repo.ts formatCommit, relevantBlocks), so a batch of
-// deletes is always small. Sending them made a batch that deletes three
-// large records an event no relay accepts.
+// and relays drop one that is larger. Deleted records' blocks are extra, so a
+// commit that only fits without them goes out without them.
 func TestDeletingLargeRecordsFitsInAnEvent(t *testing.T) {
-	// The blocks are sent on purpose (repocore.CommitCAR, and
-	// TestApplyWritesFirehoseAfterRemovals asserts it), so stopping is a
-	// decision to make first.
-	t.Skip("known bug: #commit carries deleted records' blocks and can pass 2,000,000 bytes")
 	s := newSubscribeTestServer(t)
 	acct := s.createTestAccount(t, "alice.pds.test")
 	s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
