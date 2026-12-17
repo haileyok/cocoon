@@ -317,7 +317,7 @@ func TestTakendownSessionRouteMatching(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.passport = identity.NewPassport(nil, cache)
-	refused := func(method, target string) bool {
+	answer := func(method, target string) (int, string, string) {
 		r := httptest.NewRequest(method, target, strings.NewReader("{}"))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Bearer "+sess.AccessJwt)
@@ -326,7 +326,11 @@ func TestTakendownSessionRouteMatching(t *testing.T) {
 		s.echo.ServeHTTP(w, r)
 		var out struct{ Error, Message string }
 		_ = json.Unmarshal(w.Body.Bytes(), &out)
-		return w.Code == 400 && out.Error == "InvalidToken" && out.Message == "Bad token scope"
+		return w.Code, out.Error, out.Message
+	}
+	refused := func(method, target string) bool {
+		code, name, message := answer(method, target)
+		return code == 400 && name == "InvalidToken" && message == "Bad token scope"
 	}
 
 	for _, tc := range []struct{ method, path string }{
@@ -342,11 +346,17 @@ func TestTakendownSessionRouteMatching(t *testing.T) {
 			t.Errorf("%s %s: refused, want it open to the restricted session", tc.method, tc.path)
 		}
 	}
+	// Encoded names of open methods name nothing, as in the reference.
 	for _, tc := range []struct{ method, path string }{
-		// Encoded names of open local methods fall to the proxy.
 		{"POST", "/xrpc/com.atproto.identity%2EsignPlcOperation"},
 		{"GET", "/xrpc/com.atproto.server%2EgetServiceAuth?aud=did:web:x.test&lxm=com.atproto.server.createAccount"},
 		{"GET", "/xrpc/tools.ozone.inbox%2ElistThreads"},
+	} {
+		if code, _, message := answer(tc.method, tc.path); code != 400 || message != "invalid xrpc path" {
+			t.Errorf("%s %s: %d %s, want it refused", tc.method, tc.path, code, message)
+		}
+	}
+	for _, tc := range []struct{ method, path string }{
 		// Other proxied methods.
 		{"GET", "/xrpc/app.bsky.feed.getTimeline"},
 		{"POST", "/xrpc/tools.ozone.moderation.emitEvent"},

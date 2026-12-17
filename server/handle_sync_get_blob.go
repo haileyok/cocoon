@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"strconv"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/cidutil"
@@ -108,6 +109,7 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set(echo.HeaderContentDisposition, fmt.Sprintf("attachment; filename=%q", c.String()))
 	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	h.Set(echo.HeaderContentLength, strconv.Itoa(buf.Len())) // HEAD asks for this
 
 	return e.Stream(200, "application/octet-stream", buf)
 }

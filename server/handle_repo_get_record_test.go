@@ -129,16 +129,17 @@ func TestRepoReadsResolveHandles(t *testing.T) {
 			t.Fatalf("getRecord repo=%s: %d %s", repo, w.Code, w.Body.String())
 		}
 	}
-	for _, repo := range []string{"nobody.pds.test", ""} {
+	// An empty repo is a missing one, which the lexicon refuses.
+	for repo, want := range map[string]string{"nobody.pds.test": "RecordNotFound", "": "InvalidRequest"} {
 		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.getRecord?repo="+repo+"&collection="+nsid+"&rkey=one", "", nil)
-		if w.Code != 400 || errorName(w) != "RecordNotFound" {
+		if w.Code != 400 || errorName(w) != want {
 			t.Fatalf("getRecord repo=%q: %d %s", repo, w.Code, w.Body.String())
 		}
 	}
 
-	for _, repo := range []string{"nobody.pds.test", ""} {
+	for repo, want := range map[string]string{"nobody.pds.test": "RepoNotFound", "": "InvalidRequest"} {
 		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.describeRepo?repo="+repo, "", nil)
-		if w.Code != 400 || errorName(w) != "RepoNotFound" {
+		if w.Code != 400 || errorName(w) != want {
 			t.Fatalf("describeRepo repo=%q: %d %s", repo, w.Code, w.Body.String())
 		}
 	}

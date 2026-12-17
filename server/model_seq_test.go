@@ -439,11 +439,11 @@ func (w *world) upload(a *mAccount, op mOp) {
 }
 
 func (w *world) setActive(a *mAccount, active bool) {
-	nsid := "com.atproto.server.deactivateAccount"
+	nsid, body := "com.atproto.server.deactivateAccount", any(map[string]any{})
 	if active {
-		nsid = "com.atproto.server.activateAccount"
+		nsid, body = "com.atproto.server.activateAccount", nil // it takes none
 	}
-	got := w.session(context.Background(), a, request{method: "POST", nsid: nsid, body: map[string]any{}})
+	got := w.session(context.Background(), a, request{method: "POST", nsid: nsid, body: body})
 	if a.takendown {
 		if got.code/100 != 4 {
 			w.failf("%s of a taken-down account with an ended session: %s", nsid, got)

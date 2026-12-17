@@ -811,13 +811,13 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			name:       "transient 429 returns 500 instead of 400",
 			status:     http.StatusTooManyRequests,
 			wantCode:   http.StatusInternalServerError,
-			wantSubstr: "Internal server error",
+			wantSubstr: "InternalServerError",
 		},
 		{
 			name:       "transient 503 returns 500 instead of 400",
 			status:     http.StatusServiceUnavailable,
 			wantCode:   http.StatusInternalServerError,
-			wantSubstr: "Internal server error",
+			wantSubstr: "InternalServerError",
 		},
 	}
 
