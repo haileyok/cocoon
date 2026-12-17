@@ -122,6 +122,8 @@ COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # Optional: fsync on every commit (SQLite synchronous=FULL). The default,
 # NORMAL, is what the reference PDS runs; with it a power loss or OS crash
 # can roll back the last few commits, but never corrupts the database.
+# With FULL the write-ahead log is not checkpointed in the background: now and
+# then a commit does it, and writers wait for that (seconds on a slow disk).
 COCOON_SQLITE_SYNCHRONOUS_FULL=true
 ```
 
