@@ -120,7 +120,7 @@ func (w *world) start() {
 		db: w.mdb.wrap(), logger: slog.New(slog.NewTextHandler(&w.log, nil)), privateKey: modelServerKey(), publicJwk: jwk, publicKid: kid,
 		config: &config{
 			Version: "test", Did: testDid, Hostname: testHostname, AdminPassword: "admin-test-password",
-			SessionCookieKey: "cocoon-test-session", FallbackProxy: "did:web:appview.test#view",
+			SessionCookieKey: "cocoon-test-session", // no FallbackProxy: the model has no AppView
 		},
 	}
 	s.repoman = NewRepoMan(s)
