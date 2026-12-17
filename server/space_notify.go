@@ -44,7 +44,10 @@ const (
 	notifyRetryPollEvery = 10 * time.Second
 	// maxRetriesPerPass bounds the due rows of one kind that a retry pass
 	// takes on.
-	maxRetriesPerPass      = 1000
+	maxRetriesPerPass = 1000
+	// retryConcurrency is how many retries of one kind are sent at once, so
+	// that a few hosts that never answer don't hold up the rest.
+	retryConcurrency       = 20
 	notifyFutureRevAllowed = 5 * time.Minute
 
 	// syncerNotifyConcurrency is how many syncer endpoints a fan-out notifies
@@ -279,7 +282,7 @@ func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update m
 		}
 	}
 	// In parallel, so a slow endpoint doesn't hold up delivery to the others.
-	s.forEachSyncer(active, func(r models.SpaceNotifyRegistration) {
+	forEachLimit(active, syncerNotifyConcurrency, func(r models.SpaceNotifyRegistration) {
 		if err := s.sendSyncerUpdate(ctx, r.Endpoint, uri, r.Token, update); err != nil {
 			s.logger.Warn("notify failed", "space", uri, "endpoint", r.Endpoint, "error", err)
 		}
@@ -300,18 +303,16 @@ func (s *Server) deliverSpaceUpdate(ctx context.Context, ref space.Ref, update m
 	}
 }
 
-// forEachSyncer runs fn for each registration, syncerNotifyConcurrency at a
-// time.
-func (s *Server) forEachSyncer(regs []models.SpaceNotifyRegistration, fn func(models.SpaceNotifyRegistration)) {
-	sem := make(chan struct{}, syncerNotifyConcurrency)
+// forEachLimit runs fn for each item, limit at a time.
+func forEachLimit[T any](items []T, limit int, fn func(T)) {
+	sem := make(chan struct{}, limit)
 	var wg sync.WaitGroup
-	for _, r := range regs {
+	for _, item := range items {
 		sem <- struct{}{}
-		wg.Add(1)
-		go func() {
-			defer func() { <-sem; wg.Done() }()
-			fn(r)
-		}()
+		wg.Go(func() {
+			defer func() { <-sem }()
+			fn(item)
+		})
 	}
 	wg.Wait()
 }
@@ -361,7 +362,7 @@ func parseSyncerNotice(raw string) (syncerNotice, error) {
 // reached within the retry window, its registration is dropped.
 func (s *Server) notifySyncers(ctx context.Context, ref space.Ref, regs []models.SpaceNotifyRegistration, notice syncerNotice) {
 	uri := ref.String()
-	s.forEachSyncer(regs, func(r models.SpaceNotifyRegistration) {
+	forEachLimit(regs, syncerNotifyConcurrency, func(r models.SpaceNotifyRegistration) {
 		err := s.sendSyncerUpdate(ctx, r.Endpoint, uri, r.Token, notice.update())
 		if err == nil {
 			return
@@ -632,23 +633,26 @@ func (s *Server) stopSpaceWorkers() {
 
 // retrySpaceNotifications resends due notifications. A pass tries each at most
 // once, so one whose outcome can't be recorded waits for the next pass.
+// Notices to syncers and notifications to authorities don't wait for each
+// other.
 func (s *Server) retrySpaceNotifications(ctx context.Context) {
 	s.spaceWorker.mu.Lock()
 	defer s.spaceWorker.mu.Unlock()
-	retryDue(ctx, s, s.retrySyncerNotice)
-	retryDue(ctx, s, s.retryNotifyOne)
+	var wg sync.WaitGroup
+	wg.Go(func() { retryDue(ctx, s, s.retrySyncerNotice) })
+	wg.Go(func() { retryDue(ctx, s, s.retryNotifyOne) })
+	wg.Wait()
 }
 
-// retryDue calls retry with each due row of a retry table, longest due first.
+// retryDue calls retry with each due row of a retry table, longest due first,
+// retryConcurrency at a time.
 func retryDue[R models.SpaceNotificationRetry | models.SpaceSyncerNotificationRetry](ctx context.Context, s *Server, retry func(context.Context, R)) {
 	var due []R
 	if err := s.db.Client().WithContext(ctx).Where("retry_at <= ?", time.Now().UnixMilli()).Order("retry_at").Limit(maxRetriesPerPass).Find(&due).Error; err != nil {
 		s.logger.Error("could not read due space notification retries", "error", err)
 		return
 	}
-	for _, r := range due {
-		retry(ctx, r)
-	}
+	forEachLimit(due, retryConcurrency, func(r R) { retry(ctx, r) })
 }
 
 func (s *Server) retryNotifyOne(ctx context.Context, r models.SpaceNotificationRetry) {

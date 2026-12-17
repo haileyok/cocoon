@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -160,5 +161,50 @@ func TestSpaceRetryPassEndsWhenTheDatabaseIsFull(t *testing.T) {
 				t.Errorf("%d and %d retries are left, want 1 and 1", len(a), len(b))
 			}
 		})
+	}
+}
+
+// Hosts that never answer must not hold up the retries to the others, so a
+// pass sends them at the same time.
+func TestSpaceRetriesDontWaitForEachOther(t *testing.T) {
+	n := newNotifNet(t)
+	const each = 8
+	past := time.Now().Add(-time.Minute).UnixMilli()
+	for i := range each {
+		commit := makeNotifCommit()
+		writer := models.SpaceNotificationRetry{
+			Repo: n.writer.did, Space: fmt.Sprintf("%s-%d", n.spaceURI, i), RepoRev: commit.rev, Data: notifDigest(t, commit),
+			Attempts: 1, RetryAt: past, ExpiresAt: time.Now().Add(time.Hour).UnixMilli(),
+		}
+		endpoint := fmt.Sprintf("https://syncer-%d.example", i)
+		notifPutRegistration(t, n.pds1, n.localSpace, endpoint, "token", time.Now().Add(-time.Minute))
+		n.pds1.s.queueSyncerNotice(context.Background(), n.localSpace, endpoint, "token", syncerNotice{expiredAt: nextTID("")})
+		if err := n.pds1.s.db.Client().Create(&writer).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := n.pds1.s.db.Client().Model(&models.SpaceSyncerNotificationRetry{}).Where("1 = 1").Update("retry_at", past).Error; err != nil {
+		t.Fatal(err)
+	}
+	// No host answers until every one of them has been asked.
+	var asked atomic.Int32
+	all := make(chan struct{})
+	n.pds1.s.spaceHTTP = &http.Client{Transport: backupTransport(func(r *http.Request) (*http.Response, error) {
+		if asked.Add(1) == 2*each {
+			close(all)
+		}
+		select {
+		case <-all:
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
+		case <-time.After(3 * time.Second):
+			return nil, errors.New("timed out")
+		}
+	})}
+	n.retryPass(t)
+	if got := asked.Load(); got != 2*each {
+		t.Errorf("%d hosts were asked, want %d", got, 2*each)
+	}
+	if a, b := notifRetryRows(t, n), notifSyncerRetries(t, n.pds1); len(a) != 0 || len(b) != 0 {
+		t.Fatalf("%d notifications and %d notices waited for another host", len(a), len(b))
 	}
 }
