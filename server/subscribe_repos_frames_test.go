@@ -4,10 +4,13 @@ import (
 	"errors"
 	"net/http"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/haileyok/cocoon/internal/firehose"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
 )
 
 // A subscriber has nothing to say, and anyone may subscribe. What one sends is
@@ -97,4 +100,79 @@ func TestSubscribeReposTakesAnyOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = c.Close()
+}
+
+func TestSubscribeReposErrorFrames(t *testing.T) {
+	expectError := func(t *testing.T, c *websocket.Conn, f wsFrame, name, message string) {
+		t.Helper()
+		if f.header.Op != -1 {
+			t.Fatalf("frame {op:%d t:%q}, want an error frame", f.header.Op, f.header.MsgType)
+		}
+		if got := f.decodeError(t); got.Error != name || got.Message != message {
+			t.Errorf("error frame %q %q, want %q %q", got.Error, got.Message, name, message)
+		}
+		if got := nextClose(t, c); got.Code != websocket.ClosePolicyViolation || got.Text != name {
+			t.Errorf("closed with %v, want 1008 %s", got, name)
+		}
+	}
+
+	t.Run("bad cursor", func(t *testing.T) {
+		s := newSubscribeTestServer(t)
+		c, _, err := websocket.DefaultDialer.Dial(startSubscribeReposServer(t, s)+"?cursor=abc", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		expectError(t, c, readWSFrame(t, c), "InvalidRequest",
+			"Invalid com.atproto.sync.subscribeRepos params: Expected integer value type (got \"abc\")")
+	})
+
+	t.Run("slow consumer", func(t *testing.T) {
+		s := newSubscribeTestServer(t)
+		s.evtman = firehose.NewEventManagerSized(s.evtpersister, 8, 8)
+		c := serveSubscribeRepos(t, s)("slow")
+		defer c.Close()
+		awaitFirstEvent(t, s, c)
+		// More than the socket's buffers and the queue hold together.
+		for i := range 256 {
+			s.evtpersister.Broadcast(&firehose.Event{RepoSync: &comatproto.SyncSubscribeRepos_Sync{
+				DID: "did:plc:x", Seq: int64(i), Blocks: make([]byte, 1<<17), Time: "2026-01-01T00:00:00.000Z",
+			}})
+		}
+		for {
+			if f := readWSFrame(t, c); f.header.MsgType != "#sync" && f.header.MsgType != "#account" {
+				expectError(t, c, f, "ConsumerTooSlow", "Stream consumer too slow")
+				return
+			}
+		}
+	})
+}
+
+func TestSubscribeReposNeedsAWebsocket(t *testing.T) {
+	s := newSubscribeTestServer(t)
+	url := "http" + strings.TrimPrefix(startSubscribeReposServer(t, s), "ws")
+	for _, tc := range []struct {
+		header http.Header
+		status int
+	}{
+		{http.Header{}, http.StatusUpgradeRequired},
+		{http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}, "Sec-Websocket-Version": {"13"}}, http.StatusBadRequest}, // no key
+	} {
+		req, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header = tc.header
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.status || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+			t.Errorf("%v: %d %s, want %d and JSON", tc.header, resp.StatusCode, resp.Header.Get("Content-Type"), tc.status)
+		}
+		if tc.status == http.StatusUpgradeRequired && resp.Header.Get("Upgrade") != "websocket" {
+			t.Errorf("a 426 has to name the protocol, got %v", resp.Header)
+		}
+	}
 }

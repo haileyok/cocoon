@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"strconv"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/metrics"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/gt"
@@ -186,9 +186,19 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		ReadBufferSize: 1 << 10, WriteBufferSize: 1 << 10,
 		// The stream is public: a page of any origin may read it.
 		CheckOrigin: func(*http.Request) bool { return true },
+		Error: func(_ http.ResponseWriter, r *http.Request, status int, reason error) {
+			if !websocket.IsWebSocketUpgrade(r) {
+				status = http.StatusUpgradeRequired
+				e.Response().Header().Set("Upgrade", "websocket")
+			}
+			_ = xrpc.Fail(e, status, "InvalidRequest", reason.Error())
+		},
 	}
 	conn, err := upgrader.Upgrade(e.Response().Writer, e.Request(), e.Response().Header())
 	if err != nil {
+		if e.Response().Committed {
+			return nil // a bad handshake, and Error has answered it
+		}
 		logger.Error("unable to establish websocket with relay", "error", err)
 		return err
 	}
@@ -282,22 +292,25 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		return err
 	})
 
-	var since *int64
-	if cursorStr := e.QueryParam("cursor"); cursorStr != "" {
-		cursor, err := strconv.ParseInt(cursorStr, 10, 64)
-		if err != nil {
-			// The lexicon types cursor as an integer. The reference PDS's
-			// xrpc-server validates params after the upgrade and answers a
-			// bad one with an InvalidRequest error frame, then closes;
-			// silently going live instead would hand the consumer a stream
-			// that skips everything between its real position and now.
-			logger.Warn("invalid cursor parameter", "cursor", cursorStr, "error", err)
-			if err := writeErrorFrame(conn, "InvalidRequest", "cursor must be an integer"); err != nil {
-				logger.Error("error writing invalid cursor frame", "error", err)
-			}
-			closeCode, closeReason = websocket.ClosePolicyViolation, "InvalidRequest"
-			return nil
+	// The reference checks the parameters after the upgrade, and answers bad
+	// ones with an error frame. Going live instead would hand the consumer a
+	// stream that skips everything between its real position and now.
+	params, err := xrpc.GetParams(e, "com.atproto.sync.subscribeRepos")
+	if err != nil {
+		name, message := "InvalidRequest", err.Error()
+		if xe := new(xrpc.Error); errors.As(err, &xe) {
+			name, message = xe.Name, xe.Message
 		}
+		logger.Warn("invalid parameters", "query", e.Request().URL.RawQuery, "error", err)
+		if err := writeErrorFrame(conn, name, message); err != nil {
+			logger.Error("error writing invalid parameters frame", "error", err)
+		}
+		closeCode, closeReason = websocket.ClosePolicyViolation, name
+		return nil
+	}
+	var since *int64
+	if n, ok := params.LookupInt("cursor"); ok {
+		cursor := int64(n)
 		since = &cursor
 		logger.Info("subscribing with cursor", "cursor", cursor)
 	}
@@ -427,6 +440,11 @@ forward:
 			}
 
 			metrics.RelaySends.WithLabelValues(msgType).Inc()
+			if evt.Error != nil {
+				// An error frame ends the stream.
+				closeCode, closeReason = websocket.ClosePolicyViolation, evt.Error.Error
+				break forward
+			}
 		}
 	}
 
