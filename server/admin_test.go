@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,19 +21,29 @@ import (
 // It returns the body as JSON, in which times are "T".
 func (w *signupWorld) admin(nsid string, body any) (int, string) {
 	w.t.Helper()
-	r := httptest.NewRequest("GET", "/xrpc/"+nsid, nil)
+	var rec *httptest.ResponseRecorder
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
 			w.t.Fatal(err)
 		}
-		r = httptest.NewRequest("POST", "/xrpc/"+nsid, bytes.NewReader(b))
-		r.Header.Set("Content-Type", "application/json")
+		rec = w.adminPost(nsid, string(b))
+	} else {
+		rec = httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/xrpc/"+nsid, nil)
+		r.SetBasicAuth("admin", w.s.config.AdminPassword)
+		w.s.echo.ServeHTTP(rec, r)
 	}
+	return rec.Code, anyTime.ReplaceAllString(strings.TrimSpace(rec.Body.String()), `"T"`)
+}
+
+func (w *signupWorld) adminPost(nsid, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "/xrpc/"+nsid, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
 	r.SetBasicAuth("admin", w.s.config.AdminPassword)
 	rec := httptest.NewRecorder()
 	w.s.echo.ServeHTTP(rec, r)
-	return rec.Code, anyTime.ReplaceAllString(strings.TrimSpace(rec.Body.String()), `"T"`)
+	return rec
 }
 
 var anyTime = regexp.MustCompile(`"20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"`)

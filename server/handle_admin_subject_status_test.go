@@ -205,19 +205,6 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 		waitAccountEvent(t, evts, acct.Did, true, "")
 	})
 
-	t.Run("record and blob subjects unsupported", func(t *testing.T) {
-		s := newTestServer(t)
-		for _, subject := range []string{
-			`{"$type": "com.atproto.admin.defs#recordRef", "uri": "at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/3jxyzabcdef"}`,
-			`{"$type": "com.atproto.admin.defs#blobRef", "did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "cid": "bafyreicdd"}`,
-		} {
-			code, body := adminCall(t, s, http.MethodPost, "/xrpc/com.atproto.admin.updateSubjectStatus", `{"subject": `+subject+`}`)
-			if code != http.StatusBadRequest && code != http.StatusNotImplemented {
-				t.Fatalf("subject %s: expected 400/501, got %d: %s", subject, code, body)
-			}
-		}
-	})
-
 	t.Run("unauthenticated admin request refused", func(t *testing.T) {
 		s := newTestServer(t)
 		s.createTestAccount(t, "carol.pds.test")
@@ -266,30 +253,30 @@ func waitAccountEvent(t *testing.T, evts <-chan *firehose.Event, did string, act
 	}
 }
 
-// TestAdminUpdateSubjectStatusUnknownDid answers an unknown repo subject with
-// 400 SubjectNotFound, as getSubjectStatus does, rather than a 500 once the
-// update changed no row.
+// TestAdminUpdateSubjectStatusUnknownDid: as in the reference, taking down what
+// isn't here is no error, and deactivating it is. Neither is announced.
 func TestAdminUpdateSubjectStatusUnknownDid(t *testing.T) {
-	const did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
-	for name, status := range map[string]string{
-		"takedown":   `"takedown": {"applied": true, "ref": "spam"}`,
-		"untakedown": `"takedown": {"applied": false}`,
-		"deactivate": `"deactivated": {"applied": true}`,
-		"reactivate": `"deactivated": {"applied": false}`,
-		"no change":  ``,
+	const subject = `"subject":{"$type":"com.atproto.admin.defs#repoRef","did":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}`
+	const notFound = `{"error":"InvalidRequest","message":"Account not found"}`
+	for status, want := range map[string]string{
+		`,"takedown":{"applied":true,"ref":"spam"}`: "",
+		`,"takedown":{"applied":false}`:             "",
+		`,"deactivated":{"applied":true}`:           notFound,
+		`,"deactivated":{"applied":false}`:          notFound,
+		``:                                          "",
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(status, func(t *testing.T) {
 			s := newTestServer(t)
 			s.evtman = s.newTestEvtman(t)
-			body := `{"subject": {"$type": "com.atproto.admin.defs#repoRef", "did": "` + did + `"}`
-			if status != "" {
-				body += `, ` + status
+			wantCode := 400
+			if want == "" {
+				wantCode, want = 200, "{"+subject+status+"}"
 			}
-			code, resp := adminCall(t, s, http.MethodPost, "/xrpc/com.atproto.admin.updateSubjectStatus", body+`}`)
-			if code != http.StatusBadRequest || !strings.Contains(resp, `"SubjectNotFound"`) {
-				t.Fatalf("got %d %s, want 400 SubjectNotFound", code, resp)
+			code, resp := adminCall(t, s, http.MethodPost, "/xrpc/com.atproto.admin.updateSubjectStatus", "{"+subject+status+"}")
+			if code != wantCode || !sameJSON(resp, want) {
+				t.Fatalf("got %d %s, want %d %s", code, resp, wantCode, want)
 			}
-			if types := eventTypesFor(t, s, did); len(types) != 0 {
+			if types := eventTypesFor(t, s, "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"); len(types) != 0 {
 				t.Fatalf("unknown subject emitted events: %v", types)
 			}
 		})

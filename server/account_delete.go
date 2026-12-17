@@ -165,10 +165,17 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 			}
 			keys = append(keys, c)
 		}
+		// Before the rows that name them, so that none is forgotten if this
+		// stops halfway. What S3 refuses is logged.
 		if len(keys) > 0 {
-			// Before the rows that name them, so that none is forgotten if
-			// this stops halfway. What S3 refuses is logged.
 			s.deleteS3Blobs(ctx, did, keys)
+		}
+		var hidden []string
+		if err := conn.Raw("SELECT s3_key FROM takedowns WHERE did = ? AND s3_key <> ''", did).Scan(&hidden).Error; err != nil {
+			return fmt.Errorf("listing the account's taken-down blobs: %w", err)
+		}
+		if len(hidden) > 0 {
+			s.deleteS3Objects(ctx, did, hidden)
 		}
 	}
 
@@ -183,6 +190,7 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 		{sql: "DELETE FROM records WHERE did = @did AND (nsid, rkey) IN (SELECT nsid, rkey FROM records WHERE did = @did LIMIT @n)"},
 		{sql: "DELETE FROM public_blob_refs WHERE did = @did AND (nsid, rkey, blob_cid) IN (SELECT nsid, rkey, blob_cid FROM public_blob_refs WHERE did = @did LIMIT @n)"},
 		{sql: "DELETE FROM public_blob_indices WHERE did IN (SELECT did FROM public_blob_indices WHERE did = @did LIMIT @n)"},
+		{sql: "DELETE FROM takedowns WHERE did = @did AND subject IN (SELECT subject FROM takedowns WHERE did = @did LIMIT @n)"},
 		// Accounts can still have database-backed files after switching to S3.
 		{sql: "DELETE FROM blob_parts WHERE (blob_id, idx) IN (SELECT p.blob_id, p.idx FROM blobs b JOIN blob_parts p ON p.blob_id = b.id WHERE b.did = @did LIMIT @n)", share: 20},
 		{sql: "DELETE FROM blobs WHERE id IN (SELECT id FROM blobs WHERE did = @did LIMIT @n)"},

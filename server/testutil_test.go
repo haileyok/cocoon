@@ -76,6 +76,7 @@ func newTestServer(t *testing.T) *Server {
 		&models.AccountDeletion{},
 		&models.InviteCode{},
 		&models.InviteCodeUse{},
+		&models.Takedown{},
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},

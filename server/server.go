@@ -869,6 +869,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.AccountDeletion{},
 		&models.InviteCode{},
 		&models.InviteCodeUse{},
+		&models.Takedown{},
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},

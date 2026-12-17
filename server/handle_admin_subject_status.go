@@ -4,18 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
-	"github.com/Azure/go-autorest/autorest/to"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
-	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
-	"github.com/jcalabro/atmos"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/gt"
@@ -23,210 +23,182 @@ import (
 	"gorm.io/gorm"
 )
 
-// com.atproto.admin.defs#repoRef and the status fields of
-// com.atproto.admin.updateSubjectStatus / getSubjectStatus. Only repo subjects
-// are supported; record and blob subjects return an error.
-
-type AdminRepoRef struct {
-	Type string `json:"$type" validate:"required,atproto-nsid"`
-	Did  string `json:"did" validate:"required,atproto-did"`
-}
-
-type AdminRecordRef struct {
-	Type string `json:"$type" validate:"required,atproto-nsid"`
-	Uri  string `json:"uri" validate:"required"`
-}
-
-type AdminBlobRef struct {
-	Type string `json:"$type" validate:"required,atproto-nsid"`
-	Did  string `json:"did" validate:"required,atproto-did"`
-	Cid  string `json:"cid" validate:"required"`
-}
-
-type AdminStatusAttr struct {
-	Applied *bool   `json:"applied" validate:"required"`
+// adminStatus is com.atproto.admin.defs#statusAttr.
+type adminStatus struct {
+	Applied bool    `json:"applied"`
 	Ref     *string `json:"ref,omitempty"`
 }
 
-type AdminUpdateSubjectStatusRequest struct {
-	Subject     any              `json:"subject" validate:"required"`
-	Takedown    *AdminStatusAttr `json:"takedown,omitempty"`
-	Deactivated *AdminStatusAttr `json:"deactivated,omitempty"`
-}
+func adminTakedownStatus(ref *string) adminStatus { return adminStatus{Applied: ref != nil, Ref: ref} }
+
+const (
+	adminRepoRef  = "com.atproto.admin.defs#repoRef"
+	adminBlobRef  = "com.atproto.admin.defs#repoBlobRef"
+	repoStrongRef = "com.atproto.repo.strongRef"
+)
 
 func (s *Server) handleAdminUpdateSubjectStatus(e echo.Context) error {
-	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleAdminUpdateSubjectStatus")
-
-	var req AdminUpdateSubjectStatusRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+	var req struct {
+		Subject     map[string]any `json:"subject"`
+		Takedown    *adminStatus   `json:"takedown"`
+		Deactivated *adminStatus   `json:"deactivated"`
 	}
-
-	did, err := adminRepoSubjectDid(req.Subject)
-	if err != nil {
-		if isSpaceRecordSubject(req.Subject) {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Space records cannot be taken down"})
-		}
-		return helpers.InputError(e, to.StringPtr("UnsupportedSubject"))
+	if err := xrpc.Bind(e, "com.atproto.admin.updateSubjectStatus", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
-
-	if (req.Takedown != nil && req.Takedown.Applied == nil) || (req.Deactivated != nil && req.Deactivated.Applied == nil) {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "applied is required"})
+	if req.Takedown != nil && req.Takedown.Applied && req.Deactivated != nil && !req.Deactivated.Applied {
+		return xrpc.InvalidRequest(e, "Cannot activate and takedown an account at the same time")
 	}
-
-	// As in the reference PDS, one request can't both take an account down and
-	// reactivate it.
-	if req.Takedown != nil && *req.Takedown.Applied && req.Deactivated != nil && !*req.Deactivated.Applied {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Cannot activate and takedown an account at the same time"})
+	if err := s.updateSubjectStatus(e.Request().Context(), req.Subject, req.Takedown, req.Deactivated); err != nil {
+		return xrpc.Write(e, err)
 	}
-
-	// An unknown subject is a client error, as in getSubjectStatus; the
-	// status updates below would change no row and then fail to announce it.
-	if _, err := s.getRepoActorByDid(ctx, did); errors.Is(err, gorm.ErrRecordNotFound) {
-		return helpers.InputError(e, to.StringPtr("SubjectNotFound"))
-	} else if err != nil {
-		logger.Error("error loading repo", "did", did, "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
+	res := map[string]any{"subject": req.Subject}
 	if req.Takedown != nil {
-		if err := s.setRepoTakedown(ctx, did, *req.Takedown.Applied, req.Takedown.Ref); err != nil {
-			logger.Error("error applying takedown", "did", did, "error", err)
-			return helpers.ServerError(e, nil)
+		res["takedown"] = req.Takedown
+	}
+	return e.JSON(http.StatusOK, res)
+}
+
+// updateSubjectStatus changes nothing, and reports no error, for an account,
+// record or blob that isn't here, as in the reference.
+func (s *Server) updateSubjectStatus(ctx context.Context, subject map[string]any, takedown, deactivated *adminStatus) error {
+	typ, _ := subject["$type"].(string)
+	did, _ := subject["did"].(string)
+	if typ != adminRepoRef {
+		switch {
+		case takedown == nil:
+			return nil // only an account can be deactivated
+		case typ == repoStrongRef:
+			uri, _ := subject["uri"].(string)
+			if strings.HasPrefix(uri, space.SpaceURIPrefix) {
+				return xrpc.ErrInvalidRequest("Space records cannot be taken down")
+			}
+			did, path, err := parseRecordURI(uri)
+			if err != nil {
+				return err
+			}
+			return s.setRecordTakedown(ctx, did, path, *takedown)
+		case typ == adminBlobRef:
+			cid, _ := subject["cid"].(string)
+			c, err := cidutil.ParseKey(cid)
+			if err != nil {
+				return xrpc.ErrInvalidRequest("Invalid CID")
+			}
+			return s.setBlobTakedown(ctx, did, c, *takedown)
+		}
+		return xrpc.ErrInvalidRequest("Invalid subject (" + typ + ")")
+	}
+
+	if takedown != nil {
+		err := s.setRepoTakedown(ctx, did, takedown.Applied, takedown.Ref)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("changing the takedown of %s: %w", did, err)
 		}
 	}
-
-	if req.Deactivated != nil {
-		if err := s.setRepoDeactivated(ctx, did, *req.Deactivated.Applied); err != nil {
-			logger.Error("error applying deactivation", "did", did, "error", err)
-			return helpers.ServerError(e, nil)
+	if deactivated != nil {
+		err := s.setRepoDeactivated(ctx, did, deactivated.Applied)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return xrpc.ErrInvalidRequest("Account not found")
+		}
+		if err != nil {
+			return fmt.Errorf("changing the deactivation of %s: %w", did, err)
 		}
 	}
-
-	urepo, err := s.getRepoActorByDid(ctx, did)
-	if err != nil {
-		logger.Error("error loading repo", "did", did, "error", err)
-		return helpers.ServerError(e, nil)
+	if takedown == nil && deactivated == nil {
+		unlock := s.lockRepoWrite(did)
+		defer unlock()
+		// As the reference does: the status is announced again.
+		err := s.setAccountStatus(ctx, did, false, func(*db.DB) error { return nil })
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("announcing the status of %s: %w", did, err)
+		}
 	}
-
-	takedown := adminTakedownStatus(urepo.Repo.TakedownRef)
-	return e.JSON(200, map[string]any{
-		"subject":     AdminRepoRef{Type: "com.atproto.admin.defs#repoRef", Did: did},
-		"takedown":    takedown,
-		"deactivated": &AdminStatusAttr{Applied: to.BoolPtr(urepo.Repo.Deactivated)},
-	})
+	return nil
 }
 
 func (s *Server) handleAdminGetSubjectStatus(e echo.Context) error {
-	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleAdminGetSubjectStatus")
-
-	did := e.QueryParam("did")
-	if did == "" {
-		uri := e.QueryParam("uri")
-		if strings.HasPrefix(uri, space.SpaceURIPrefix) {
-			return s.spaceRecordSubjectStatus(e, uri)
-		}
-		if uri != "" {
-			return helpers.InputError(e, to.StringPtr("UnsupportedSubject"))
-		}
-		return helpers.InputError(e, to.StringPtr("InvalidRequest"))
-	}
-	if _, err := atmos.ParseDID(did); err != nil {
-		return helpers.InputError(e, to.StringPtr("InvalidRequest"))
-	}
-
-	urepo, err := s.getRepoActorByDid(ctx, did)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return helpers.InputError(e, to.StringPtr("SubjectNotFound"))
-	}
+	params, err := xrpc.GetParams(e, "com.atproto.admin.getSubjectStatus")
 	if err != nil {
-		logger.Error("error loading repo", "did", did, "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.Write(e, err)
 	}
-
-	return e.JSON(200, map[string]any{
-		"subject":     AdminRepoRef{Type: "com.atproto.admin.defs#repoRef", Did: did},
-		"takedown":    adminTakedownStatus(urepo.Repo.TakedownRef),
-		"deactivated": &AdminStatusAttr{Applied: to.BoolPtr(urepo.Repo.Deactivated)},
-	})
+	status, err := s.subjectStatus(e.Request().Context(), params.String("did"), params.String("uri"), params.String("blob"))
+	if err != nil {
+		return xrpc.Write(e, err)
+	}
+	if status == nil {
+		return xrpc.Fail(e, http.StatusBadRequest, "NotFound", "Subject not found")
+	}
+	return e.JSON(http.StatusOK, status)
 }
 
-// adminRepoSubjectDid returns the DID of a #repoRef subject. Record and blob
-// subjects are not supported and return an error.
-func adminRepoSubjectDid(subject any) (string, error) {
-	switch sv := subject.(type) {
-	case AdminRepoRef:
-		if sv.Type != "" && sv.Type != "com.atproto.admin.defs#repoRef" {
-			return "", fmt.Errorf("unsupported subject type %q", sv.Type)
+// subjectStatus is getSubjectStatus's answer, or nil for a subject that isn't
+// here.
+func (s *Server) subjectStatus(ctx context.Context, did, uri, blob string) (map[string]any, error) {
+	status := func(subject map[string]string, takedown adminStatus) map[string]any {
+		return map[string]any{"subject": subject, "takedown": takedown}
+	}
+	switch {
+	case blob != "":
+		if did == "" {
+			return nil, xrpc.ErrInvalidRequest("Must provide a did to request blob state")
 		}
-		if _, err := atmos.ParseDID(sv.Did); err != nil {
-			return "", err
+		c, err := cidutil.ParseKey(blob)
+		if err != nil {
+			return nil, xrpc.ErrInvalidRequest("Invalid CID")
 		}
-		return sv.Did, nil
-	case map[string]any:
-		// echo binds unknown JSON objects as map[string]any
-		typ, _ := sv["$type"].(string)
-		did, _ := sv["did"].(string)
-		if typ == "com.atproto.admin.defs#repoRef" {
-			if _, err := atmos.ParseDID(did); err != nil {
-				return "", err
-			}
-			return did, nil
+		if here, err := s.hasBlob(ctx, did, c); err != nil || !here {
+			return nil, err
 		}
-		return "", fmt.Errorf("unsupported subject type %q", typ)
-	default:
-		return "", fmt.Errorf("unsupported subject")
-	}
-}
+		takedown, err := s.takedownOf(ctx, did, c.String())
+		if err != nil {
+			return nil, err
+		}
+		return status(map[string]string{"$type": adminBlobRef, "did": did, "cid": blob}, adminTakedownStatus(takedown)), nil
 
-// isSpaceRecordSubject reports whether a subject is a strongRef to a space
-// record. Space records have no takedown of their own: taking down the
-// account covers them.
-func isSpaceRecordSubject(subject any) bool {
-	sv, ok := subject.(map[string]any)
-	if !ok {
-		return false
-	}
-	uri, _ := sv["uri"].(string)
-	return strings.HasPrefix(uri, space.SpaceURIPrefix)
-}
+	case strings.HasPrefix(uri, space.SpaceURIPrefix):
+		// Space records have no takedown of their own: taking down the
+		// account covers them.
+		var rec models.SpaceRecord
+		if err := s.db.Raw(ctx, "SELECT * FROM space_records WHERE uri = ? AND did IN (SELECT did FROM repos) LIMIT 1", nil, uri).Scan(&rec).Error; err != nil || rec.Uri == "" {
+			return nil, err
+		}
+		return status(map[string]string{"$type": repoStrongRef, "uri": rec.Uri, "cid": rec.Cid}, adminStatus{}), nil
 
-// spaceRecordSubjectStatus reports a space record as never taken down.
-func (s *Server) spaceRecordSubjectStatus(e echo.Context, uri string) error {
-	var rec models.SpaceRecord
-	if err := s.db.Raw(e.Request().Context(), "SELECT * FROM space_records WHERE uri = ? AND did IN (SELECT did FROM repos) LIMIT 1", nil, uri).Scan(&rec).Error; err != nil {
-		return helpers.ServerError(e, nil)
-	}
-	if rec.Uri == "" {
-		return helpers.InputError(e, to.StringPtr("SubjectNotFound"))
-	}
-	return e.JSON(200, map[string]any{
-		"subject":  map[string]string{"$type": "com.atproto.repo.strongRef", "uri": rec.Uri, "cid": rec.Cid},
-		"takedown": &AdminStatusAttr{Applied: to.BoolPtr(false)},
-	})
-}
+	case uri != "":
+		did, path, err := parseRecordURI(uri)
+		if err != nil {
+			return nil, err
+		}
+		cid, err := s.recordCid(ctx, did, path)
+		if err != nil || cid == "" {
+			return nil, err
+		}
+		takedown, err := s.takedownOf(ctx, did, path)
+		if err != nil {
+			return nil, err
+		}
+		return status(map[string]string{"$type": repoStrongRef, "uri": uri, "cid": cid}, adminTakedownStatus(takedown)), nil
 
-func adminTakedownStatus(ref *string) *AdminStatusAttr {
-	if ref == nil {
-		return &AdminStatusAttr{Applied: to.BoolPtr(false)}
+	case did != "":
+		var repo models.Repo
+		if err := s.db.Raw(ctx, "SELECT did, takedown_ref, deactivated FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil || repo.Did == "" {
+			return nil, err
+		}
+		res := status(map[string]string{"$type": adminRepoRef, "did": did}, adminTakedownStatus(repo.TakedownRef))
+		res["deactivated"] = adminStatus{Applied: repo.Deactivated}
+		return res, nil
 	}
-	return &AdminStatusAttr{Applied: to.BoolPtr(true), Ref: ref}
+	return nil, xrpc.ErrInvalidRequest("No provided subject")
 }
 
 // setRepoTakedown applies or clears a takedown: applied sets takedown_ref to
-// ref (or a placeholder), clearing sets it to NULL.
+// ref (or the time), clearing sets it to NULL.
 func (s *Server) setRepoTakedown(ctx context.Context, did string, applied bool, ref *string) error {
 	unlock := s.lockRepoWrite(did)
 	defer unlock()
 
 	if applied {
-		r := "admin"
-		if ref != nil && *ref != "" {
-			r = *ref
-		}
+		r := takedownRef(ref)
 		// Like the reference PDS's takedownAccount, a takedown also ends every
 		// session in the same transaction: legacy, OAuth, and pending OAuth
 		// authorizations. Bumping session_version invalidates browser cookies.

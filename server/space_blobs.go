@@ -17,10 +17,11 @@ import (
 // com.atproto.repo.uploadBlob and belongs to a space once a record there
 // references it.
 
-// readBlobBytes reads an account's blob from its storage.
+// readBlobBytes reads an account's blob from its storage. A taken-down one is
+// missing.
 func (s *Server) readBlobBytes(ctx context.Context, did string, c cidutil.Key) ([]byte, bool, error) {
 	var blobs []models.Blob
-	if err := s.db.Raw(ctx, "SELECT * FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&blobs).Error; err != nil {
+	if err := s.db.Raw(ctx, "SELECT * FROM blobs WHERE did = ? AND cid = ? AND "+blobNotTakenDown, nil, did, c.Bytes(), did, c.String()).Scan(&blobs).Error; err != nil {
 		return nil, false, err
 	}
 	if len(blobs) == 0 {
@@ -60,7 +61,7 @@ func (st *spaceStore) assertBlobsUploaded(writes []spaceWrite) error {
 	for _, w := range writes {
 		for _, b := range w.Blobs {
 			var n int64
-			if err := st.db.Model(&models.Blob{}).Where("did = ? AND cid = ?", st.did, b.Bytes()).Count(&n).Error; err != nil {
+			if err := st.db.Model(&models.Blob{}).Where("did = ? AND cid = ? AND "+blobNotTakenDown, st.did, b.Bytes(), st.did, b.String()).Count(&n).Error; err != nil {
 				return err
 			}
 			if n == 0 {

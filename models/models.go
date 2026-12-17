@@ -189,6 +189,19 @@ type AccountDeletion struct {
 	CreatedAt time.Time `gorm:"index"`
 }
 
+// Takedown hides one public record or one blob of an account. It is about the
+// record's path and not a version of it, and it outlives the record: neither
+// writing it again nor importing the repo brings it back, only the operator.
+type Takedown struct {
+	Did string `gorm:"primaryKey"`
+	// Subject is "<collection>/<rkey>", or a blob's CID.
+	Subject   string `gorm:"primaryKey"`
+	Ref       string
+	CreatedAt time.Time
+	// S3Key is where the blob's file is kept if it is on S3.
+	S3Key string
+}
+
 // InviteCode is an invite code. Did is whose it is, or "admin".
 type InviteCode struct {
 	Code              string `gorm:"primaryKey"`
@@ -201,11 +214,12 @@ type InviteCode struct {
 	CreatedAt string `gorm:"not null;default:1970-01-01T00:00:00.000Z"`
 }
 
-// InviteCodeUse is an account created with an invite code.
+// InviteCodeUse is an account created with an invite code. One that was deleted
+// can come back with the same DID and the same code.
 type InviteCodeUse struct {
 	Code   string `gorm:"primaryKey"`
 	UsedBy string `gorm:"primaryKey;index"`
-	UsedAt string `gorm:"not null"`
+	UsedAt string `gorm:"primaryKey"`
 }
 
 type Token struct {
