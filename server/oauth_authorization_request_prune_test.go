@@ -16,6 +16,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	_ "time/tzdata" // The offset tests need zones on any machine.
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/google/uuid"
@@ -169,11 +170,11 @@ func pruneTestRows(now time.Time) []pruneTestRow {
 		// Expired, but within the delay: kept, so they read as expired.
 		{"grace-code-expired", true, now.Add(-time.Second), true},
 		{"grace-par-expired", false, now.Add(-time.Minute), true},
-		{"grace-code-expired-hour", true, now.Add(-time.Hour), true},
 		{"grace-at-cutoff", false, now.Add(-authorizationRequestPruneDelay), true},
 		// Expired longer ago than the delay.
 		{"old-past-cutoff", false, now.Add(-authorizationRequestPruneDelay - time.Millisecond), false},
 		{"old-code-expired", true, now.Add(-authorizationRequestPruneDelay - time.Minute), false},
+		{"old-code-expired-hour", true, now.Add(-time.Hour), false},
 	}
 	for i := range 5 {
 		rows = append(rows, pruneTestRow{fmt.Sprintf("old-abandoned-%d", i), false, now.Add(-time.Duration(i+1) * 24 * time.Hour), false})
@@ -224,32 +225,130 @@ func TestPruneOauthAuthorizationRequests(t *testing.T) {
 	}
 }
 
-// TestPruneKeepsLiveRequestWhenClocksGoBack runs the prune in the hour after
-// a DST change sets local clocks back, on a server in that zone. SQLite
-// compares the stored local times as text, so a request that expires just
-// after the change sorts before a cutoff just before it.
-func TestPruneKeepsLiveRequestWhenClocksGoBack(t *testing.T) {
-	ny, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		t.Skipf("no time zone data: %v", err)
+// offsetChangeCase is a prune run at a different UTC offset than some of
+// the requests it finds were written at.
+type offsetChangeCase struct {
+	name string
+	now  time.Time
+	rows []offsetChangeRow
+}
+
+type offsetChangeRow struct {
+	id string
+	// expiresAt is in the zone the request was written in.
+	expiresAt time.Time
+	keep      bool
+	// delayedOnSQLite marks an expired request written at an offset that
+	// sorts after now's. SQLite deletes it once the text range reaches it,
+	// and Postgres at once.
+	delayedOnSQLite bool
+}
+
+// liveAndExpired is requests that have not expired at now, and requests that
+// expired longer ago than the delay.
+func liveAndExpired(now time.Time) []offsetChangeRow {
+	return []offsetChangeRow{
+		{id: "live-last-moment", expiresAt: now.Add(time.Millisecond), keep: true},
+		{id: "live-code", expiresAt: now.Add(constants.AuthorizationInactivityTimeout - time.Minute), keep: true},
+		{id: "live-par", expiresAt: now.Add(constants.ParExpiresIn), keep: true},
+		{id: "expired-recently", expiresAt: now.Add(-authorizationRequestPruneDelay - time.Minute)},
+		{id: "expired-days-ago", expiresAt: now.Add(-48 * time.Hour)},
 	}
-	// 2026-11-01 06:00Z: 02:00 EDT becomes 01:00 EST.
-	change := time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC)
-	for _, after := range []time.Duration{-2 * time.Minute, time.Minute, 30 * time.Minute, time.Hour - time.Minute} {
-		t.Run(after.String(), func(t *testing.T) {
-			s := newTestServer(t)
-			now := change.Add(after).In(ny)
-			insertPruneTestRequest(t, s, "live", true, now.Add(4*time.Minute))
-			insertPruneTestRequest(t, s, "expired-before-change", false, change.Add(-authorizationRequestPruneDelay-time.Hour).In(ny))
-			n, err := s.pruneOauthAuthorizationRequests(t.Context(), now)
+}
+
+// offsetChangeCases are prunes in the minutes after clocks go back, in a
+// zone that goes back an hour and in one that goes back two, and after a
+// restart in another zone.
+func offsetChangeCases(t *testing.T) []offsetChangeCase {
+	t.Helper()
+	load := func(name string) *time.Location {
+		loc, err := time.LoadLocation(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loc
+	}
+	var cases []offsetChangeCase
+	for _, fallBack := range []struct {
+		zone   string
+		change time.Time
+		back   time.Duration
+	}{
+		// 02:00 EDT becomes 01:00 EST.
+		{"America/New_York", time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC), time.Hour},
+		// 03:00 +02 becomes 01:00 +00.
+		{"Antarctica/Troll", time.Date(2026, 10, 25, 1, 0, 0, 0, time.UTC), 2 * time.Hour},
+	} {
+		loc := load(fallBack.zone)
+		_, before := fallBack.change.Add(-time.Second).In(loc).Zone()
+		_, after := fallBack.change.In(loc).Zone()
+		if got := time.Duration(before-after) * time.Second; got != fallBack.back {
+			t.Fatalf("%s goes back %s at %s, want %s", fallBack.zone, got, fallBack.change, fallBack.back)
+		}
+		// In these the cutoff is before the change and live deadlines are
+		// after it, so the cutoff's text has the earlier offset.
+		for _, d := range []time.Duration{-2 * time.Minute, time.Minute, authorizationRequestPruneDelay - time.Minute} {
+			now := fallBack.change.Add(d).In(loc)
+			cases = append(cases, offsetChangeCase{
+				name: fmt.Sprintf("%s, clocks went back %s, change%+dm", fallBack.zone, fallBack.back, int(d/time.Minute)),
+				now:  now,
+				rows: liveAndExpired(now),
+			})
+		}
+	}
+
+	// A server that restarts in another zone, as when one on Los Angeles
+	// time moves to a UTC container, and back.
+	la := load("America/Los_Angeles")
+	now := time.Date(2026, 12, 17, 20, 0, 0, 0, time.UTC)
+	writtenIn := func(loc *time.Location) []offsetChangeRow {
+		rows := liveAndExpired(now)
+		for i := range rows {
+			rows[i].expiresAt = rows[i].expiresAt.In(loc)
+		}
+		return rows
+	}
+	toUTC := offsetChangeCase{"written in America/Los_Angeles, pruned in UTC", now, writtenIn(la)}
+	toLA := offsetChangeCase{"written in UTC, pruned in America/Los_Angeles", now.In(la), writtenIn(time.UTC)}
+	// Written 8 hours ahead of the cutoff's text, this one is deleted when
+	// the cutoff's text passes it.
+	toLA.rows[slices.IndexFunc(toLA.rows, func(r offsetChangeRow) bool { return r.id == "expired-recently" })].delayedOnSQLite = true
+	return append(cases, toUTC, toLA)
+}
+
+// checkPruneAcrossOffsets runs every offsetChangeCase on s. No request that
+// has not expired may go, whatever offsets it and the prune have.
+func checkPruneAcrossOffsets(t *testing.T, s *Server, sqlite bool) {
+	t.Helper()
+	for _, c := range offsetChangeCases(t) {
+		t.Run(c.name, func(t *testing.T) {
+			if err := s.db.Exec(t.Context(), "DELETE FROM oauth_authorization_requests", nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			var want []string
+			for _, r := range c.rows {
+				insertPruneTestRequest(t, s, r.id, false, r.expiresAt)
+				if r.keep || r.delayedOnSQLite && sqlite {
+					want = append(want, r.id)
+				}
+			}
+			slices.Sort(want)
+			n, err := s.pruneOauthAuthorizationRequests(t.Context(), c.now)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := authorizationRequestIDs(t, s); n != 1 || !slices.Equal(got, []string{"live"}) {
-				t.Fatalf("pruned %d, left %v; want 1 pruned, [live] left", n, got)
+			if got := authorizationRequestIDs(t, s); !slices.Equal(got, want) || n != int64(len(c.rows)-len(want)) {
+				t.Fatalf("prune at %s deleted %d and left %v, want %v left", c.now.Format("2006-01-02 15:04:05-07:00"), n, got, want)
 			}
 		})
 	}
+}
+
+// TestPruneComparesExpiryExactly checks the prune on SQLite, which stores
+// expires_at as text at the offset it was written at, after the offset
+// changes.
+func TestPruneComparesExpiryExactly(t *testing.T) {
+	checkPruneAcrossOffsets(t, newTestServer(t), true)
 }
 
 // TestPruneOauthAuthorizationRequestsStopsOnCancel stops between batches
@@ -431,7 +530,9 @@ func TestAuthorizationRequestLookupsUseIndexes(t *testing.T) {
 	fillAuthorizationRequests(t, s)
 	checkSqliteLookupPlans(t, s)
 
-	plan := sqliteQueryPlan(t, s, pruneAuthorizationRequestsBatchSQL, time.Now(), authorizationRequestPruneBatchSize)
+	query, args := s.pruneAuthorizationRequestsBatch(time.Now(), authorizationRequestPruneBatchSize)
+	plan := sqliteQueryPlan(t, s, query, args...)
+	t.Logf("prune batch plan:\n%s", plan)
 	if !strings.Contains(plan, "SEARCH oauth_authorization_requests USING INTEGER PRIMARY KEY (rowid=?)") ||
 		!searchesIndex(plan, "idx_oauth_authorization_requests_expires_at", "expires_at<?") {
 		t.Errorf("prune batch plan:\n%s", plan)
@@ -607,14 +708,18 @@ func TestAuthorizationRequestIndexesPostgres(t *testing.T) {
 			}
 		}
 	}
+	s := &Server{db: db.NewDB(pg)}
+	query, args := s.pruneAuthorizationRequestsBatch(time.Now(), authorizationRequestPruneBatchSize)
+	if query != pruneAuthorizationRequestsBatchSQL {
+		t.Fatalf("prune batch on Postgres: %s", query)
+	}
 	var prunePlan []string
-	if err := pg.Raw("EXPLAIN "+pruneAuthorizationRequestsBatchSQL, time.Now(), authorizationRequestPruneBatchSize).Scan(&prunePlan).Error; err != nil {
+	if err := pg.Raw("EXPLAIN "+query, args...).Scan(&prunePlan).Error; err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("prune batch plan:\n%s", strings.Join(prunePlan, "\n"))
 
 	// The prune's SQL runs on Postgres and keeps live requests.
-	s := &Server{db: db.NewDB(pg)}
 	if err := pg.Exec("DELETE FROM oauth_authorization_requests").Error; err != nil {
 		t.Fatal(err)
 	}
@@ -625,4 +730,6 @@ func TestAuthorizationRequestIndexesPostgres(t *testing.T) {
 		insertPruneTestRequest(t, s, r.id, r.withCode, r.expiresAt)
 	}
 	checkPrune(t, s, rows, now)
+	// Postgres compares timestamptz values exactly, at any offset.
+	checkPruneAcrossOffsets(t, s, false)
 }

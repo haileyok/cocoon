@@ -33,11 +33,8 @@ const (
 	// authorizationRequestPruneDelay is how long an authorization request is
 	// kept after it expires. The reference PDS keeps one 10 minutes
 	// (removeOldExpiredQB), so someone who comes back to an expired sign-in
-	// is told it expired, rather than that it doesn't exist. Cocoon keeps it
-	// an hour more. SQLite stores expires_at as text in the server's local
-	// zone, and the prune compares it as text, so in the hour after clocks go
-	// back, a request that has not expired can sort before the cutoff.
-	authorizationRequestPruneDelay = 10*time.Minute + time.Hour
+	// is told it expired, rather than that it doesn't exist.
+	authorizationRequestPruneDelay = 10 * time.Minute
 )
 
 // Variables so tests can change them.
@@ -56,9 +53,37 @@ var (
 // requests that expired before the cutoff. The batch is picked in expires_at
 // order, so it is read off the expires_at index and stops at the cutoff, and
 // deleted by id, the primary key on SQLite and the primary key's first
-// column on Postgres.
+// column on Postgres. Postgres stores expires_at as a timestamptz and
+// compares it exactly.
 const pruneAuthorizationRequestsBatchSQL = "DELETE FROM oauth_authorization_requests WHERE id IN (" +
 	"SELECT id FROM oauth_authorization_requests WHERE expires_at < ? ORDER BY expires_at LIMIT ?)"
+
+// pruneAuthorizationRequestsBatchSQLite is the batch for SQLite, which stores
+// expires_at as text: the time in its own zone, the server's local zone for
+// a time from time.Now, with the offset, as in "2026-11-01 01:10:00.5-05:00".
+// A text comparison misorders times written at different offsets. After
+// clocks go back, a request that expires at 01:10 EST sorts before a cutoff
+// of 01:50 EDT, 20 minutes earlier, and a server moved from
+// America/Los_Angeles to UTC sees every request written before the move as
+// hours older than it is. So the batch
+// keeps the text range, which the expires_at index serves, and also
+// compares julianday values, which SQLite computes from the text and its
+// offset, to the millisecond. A request that has not expired fails that
+// test whatever its offset. One that has expired and was written at a
+// later-sorting offset falls outside the text range for up to the
+// difference between the offsets, and is deleted when the range reaches it.
+const pruneAuthorizationRequestsBatchSQLite = "DELETE FROM oauth_authorization_requests WHERE id IN (" +
+	"SELECT id FROM oauth_authorization_requests WHERE expires_at < ? AND julianday(expires_at) < julianday(?) " +
+	"ORDER BY expires_at LIMIT ?)"
+
+// pruneAuthorizationRequestsBatch is the statement that deletes one batch of
+// at most limit requests that expired before cutoff, and its arguments.
+func (s *Server) pruneAuthorizationRequestsBatch(cutoff time.Time, limit int) (string, []any) {
+	if s.db.Client().Dialector.Name() == "sqlite" {
+		return pruneAuthorizationRequestsBatchSQLite, []any{cutoff, cutoff, limit}
+	}
+	return pruneAuthorizationRequestsBatchSQL, []any{cutoff, limit}
+}
 
 // accountSession is one signed-in OAuth session shown on the account page.
 type accountSession struct {
@@ -312,7 +337,8 @@ func (s *Server) pruneOauthAuthorizationRequests(ctx context.Context, now time.T
 	cutoff := now.Add(-authorizationRequestPruneDelay)
 	var n int64
 	for {
-		res := s.db.Exec(ctx, pruneAuthorizationRequestsBatchSQL, nil, cutoff, authorizationRequestPruneBatchSize)
+		query, args := s.pruneAuthorizationRequestsBatch(cutoff, authorizationRequestPruneBatchSize)
+		res := s.db.Exec(ctx, query, nil, args...)
 		if res.Error != nil {
 			return n, res.Error
 		}
