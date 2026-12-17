@@ -55,7 +55,7 @@ func decodeCAR(b []byte, random bool, verifyCommit func(commit map[string]any, u
 	b = b[w+int(hlen):]
 	var blocks []map[string]any
 	seen := map[string]bool{}
-	paths := map[string]string{} // record cid -> the first path that links to it
+	paths := map[string]string{} // record cid -> the lowest path that links to it
 	for len(b) > 0 {
 		blen, w := binary.Uvarint(b)
 		if w <= 0 || uint64(len(b)-w) < blen {
@@ -169,7 +169,7 @@ func expandNode(m map[string]any, paths map[string]string) {
 		prev = prev[:p] + string(suffix)
 		e["k"] = prev
 		if v, ok := e["v"].(map[string]any); ok {
-			if c, ok := v["$link"].(string); ok && paths[c] == "" {
+			if c, ok := v["$link"].(string); ok && (paths[c] == "" || prev < paths[c]) {
 				paths[c] = prev
 			}
 		}

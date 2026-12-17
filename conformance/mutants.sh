@@ -9,7 +9,7 @@
 # that run is done first.
 set -euo pipefail
 cd "$(dirname "$0")"
-export CONF_NAME="${CONF_NAME:-conformance}"
+export CONF_NAME="${CONF_NAME:-$(basename "$(cd .. && pwd)")}"
 home="${CONF_HOME:-$HOME/cocoon-perf/conformance}"
 src="${COCOON_SRC:-$(cd .. && pwd)}"
 CPUS="${CPUS:-0-11,24-35}"
@@ -20,10 +20,14 @@ if [ -z "$base" ]; then
 fi
 
 # file | perl substitution | scenario/step path of a NEW line it must cause | what is wrong
+#
+# Where code has been rewritten, a substitution covers both forms, so that this
+# works on old and new branches. Keep each fault to one endpoint: a wrong content
+# type on every CAR would hide the block that is missing from one of them.
 mutants=$(
 	cat <<'END'
 handle_server_create_session.go | s/(json:"status),omitempty"/$1"/ | createSession.* body\.status$|sessions/.* body\.status$ | an absent field is null
-handle_sync_get_repo.go | s{application/vnd.ipld.car}{application/octet-stream} | headers\.content-type$ | a content type
+handle_sync_get_repo.go | s{"application/vnd.ipld.car"|\bcarType\b}{"application/octet-stream"}g | headers\.content-type$ | a content type
 handle_server_get_service_auth.go | s/exp = now \+ 60 /exp = now + 61 / | body\.token\.\$jwt\.lifetime$ | a token lives a second longer
 handle_sync_get_record.go | s/range blocks \{/range blocks[:len(blocks)-1] {/ | sync.* body\.blocks\. | a block is missing from a proof
 repo.go | s/(\n\s*)(event := &firehose\.Event\{\s*RepoCommit:)/$1prevDataLink = lexLink(newroot)$1$2/ | \.relay$ | prevData is wrong, as a relay sees it
@@ -31,8 +35,11 @@ handle_identity_update_handle.go | s/Handle: gt.Some\(req.Handle\),/Handle: gt.S
 handle_repo_list_records.go | s/records\[len\(records\)-1\]\.Rkey/records[0].Rkey/ | body\.cursor$ | a cursor points at the wrong record
 handle_server_resolve_handle.go | s/"Unable to resolve handle"/"Unable to resolve the handle"/ | resolveHandle.* body\.message$|handles/.* body\.message$ | one word of a message
 handle_sync_list_blobs.go | s/ORDER BY blob_cid LIMIT/ORDER BY blob_cid DESC LIMIT/ | body\.cids\[\d+\]$ | a list is in the wrong order
-handle_repo_describe_repo.go | s/HandleIsCorrect: handleIsCorrect/HandleIsCorrect: true/ | body\.handleIsCorrect$ | a check always says yes
-handle_repo_delete_record.go | s/repo\.Repo\.Did != req\.Repo/false/ | deleteRecord.* status$|another account.* status$ | any account may delete in any other
+handle_repo_describe_repo.go | s/HandleIsCorrect: [^\n]+,/HandleIsCorrect: true,/ | body\.handleIsCorrect$ | a check always says yes
+handle_repo_delete_record.go | s/repo\.Repo\.Did != req\.Repo/false/; s/s\.checkWriteRepo\(ctx, req\.Repo, repo\)/error(nil)/ | deleteRecord.* status$|another account.* status$ | any account may delete in any other
+method_limits.go | s/("com\.atproto\.identity\.updateHandle":\s*\{\{5 \* time\.Minute, )10\}/${1}11}/ | updateHandle.* headers\.ratelimit-limit$ | an accepted limit has another number
+handle_server_describe_server.go | s/PhoneVerificationRequired: false/PhoneVerificationRequired: true/ | body\.phoneVerificationRequired$ | an accepted field has another value
+middleware.go | s/(\n\t\trepo = maybeRepo\n\t\tdid = repo\.Repo\.Did\n\t\}\n)/$1\tif strings.HasSuffix(e.Path(), "checkAccountStatus") && !repo.Repo.Active() {\n\t\treturn helpers.InvalidTokenError(e)\n\t}\n/ | checkAccountStatus/deactivated status$ | a deactivated account is refused as a taken-down one is
 END
 )
 
@@ -49,11 +56,15 @@ done <<<"$mutants"
 (cd "$work" && CGO_ENABLED=1 taskset -c "$CPUS" go build -ldflags "-X main.Version=conformance" -o "$work/mutant" ./cmd/cocoon)
 
 log="$home/state/$CONF_NAME-mutants.log"
-CONF_NAME="$CONF_NAME-mutants" CONF_PORT=$((${CONF_PORT:-27100} + 20)) COCOON_BIN="$work/mutant" ./run.sh -compare "$base" >"$log" 2>&1 || [ $? -eq 1 ] || {
+status=0
+CONF_NAME="$CONF_NAME-mutants" CONF_PORT=$((${CONF_PORT:-27100} + 20)) COCOON_BIN="$work/mutant" ./run.sh -compare "$base" >"$log" 2>&1 || status=$?
+# 2 is also what an unused allow.yaml entry gives, and a fault in what an entry
+# accepts leaves it unused.
+if [ "$status" -gt 2 ] || ! grep -q '^details: ' "$log" || grep -q 'HARNESS ERRORS' "$log"; then
 	tail -30 "$log"
 	echo "mutants.sh: the run itself failed" >&2
 	exit 2
-}
+fi
 CONF_NAME="$CONF_NAME-mutants" ./pair.sh stop >/dev/null
 rm -rf "${work:?}"
 
