@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/smtp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -164,7 +165,7 @@ func TestRequestPasswordResetCannotLockOutVictim(t *testing.T) {
 	}
 
 	// A sustained attacker asks for the victim's address every minute, from
-	// fresh clients, for two hours: past the code's ten-minute TTL and its
+	// fresh clients, for two hours: past the code's fifteen-minute TTL and its
 	// one-hour lifetime. A mail goes out every two minutes, so at every
 	// moment the victim's mailbox holds a code that is still valid.
 	for minute := 1; minute <= 120; minute++ {
@@ -346,9 +347,8 @@ func TestRequestPasswordResetMailIsBounded(t *testing.T) {
 	unlocked = true
 }
 
-// The queue's one sender survives a send that fails or panics, and holds at
-// most one message per mailbox.
-func TestMailQueueSurvivesFailuresAndDropsDuplicates(t *testing.T) {
+// The queue's one sender survives a send that fails or panics.
+func TestMailQueueSurvivesFailures(t *testing.T) {
 	var q mailQueue
 	release := make(chan struct{})
 	started := make(chan struct{})
@@ -356,11 +356,8 @@ func TestMailQueueSurvivesFailuresAndDropsDuplicates(t *testing.T) {
 		t.Fatal("first mail refused")
 	}
 	<-started
-	if !q.enqueue("dup@test.invalid", func() { panic("smtp library bug") }) {
+	if !q.enqueue("panics@test.invalid", func() { panic("smtp library bug") }) {
 		t.Fatal("mail refused")
-	}
-	if q.enqueue("DUP@test.invalid", func() {}) {
-		t.Fatal("a second mail for a mailbox already queued was accepted")
 	}
 	done := make(chan struct{})
 	if !q.enqueue("after@test.invalid", func() { close(done) }) {
@@ -374,7 +371,7 @@ func TestMailQueueSurvivesFailuresAndDropsDuplicates(t *testing.T) {
 	}
 	// Once sent, a mailbox can be queued again.
 	again := make(chan struct{})
-	if !q.enqueue("dup@test.invalid", func() { close(again) }) {
+	if !q.enqueue("panics@test.invalid", func() { close(again) }) {
 		t.Fatal("mailbox still marked queued after its mail was sent")
 	}
 	select {
@@ -736,5 +733,31 @@ func TestCreateAccountKeepsKemReservationOnFailure(t *testing.T) {
 	}
 	if n := countKemReservations(t, s); n != 0 {
 		t.Fatalf("consumed KEM reservation kept: %d rows", n)
+	}
+}
+
+// While one mail waits, another for the same mailbox replaces it. They carry
+// the same code, except that a code an hour old is replaced by the request
+// that finds it: the mail that waited then took the dead code to the mailbox,
+// and the new code was never sent.
+func TestMailQueueSendsTheLatestMail(t *testing.T) {
+	var q mailQueue
+	busy, sent := make(chan struct{}), make(chan string, 10)
+	if !q.enqueue("first@test.invalid", func() { <-busy; sent <- "first" }) {
+		t.Fatal("not queued")
+	}
+	for _, code := range []string{"old", "new"} {
+		if !q.enqueue("victim@test.invalid", func() { sent <- code }) {
+			t.Errorf("the mail with the %s code was not queued", code)
+		}
+	}
+	q.enqueue("last@test.invalid", func() { sent <- "last" })
+	close(busy)
+	var got []string
+	for len(got) == 0 || got[len(got)-1] != "last" {
+		got = append(got, <-sent)
+	}
+	if want := []string{"first", "new", "last"}; !slices.Equal(got, want) {
+		t.Errorf("sent %v, want %v", got, want)
 	}
 }

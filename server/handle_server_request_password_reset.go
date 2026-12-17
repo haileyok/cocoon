@@ -94,7 +94,7 @@ func (s *Server) handleServerRequestPasswordReset(e echo.Context) error {
 				logger.Error("error sending email", "error", err)
 			}
 		}) {
-			logger.Info("password reset mail not queued: the queue is full or already holds mail for this mailbox", "mailbox", mailboxLogID(email))
+			logger.Info("password reset mail not queued: the queue is full", "mailbox", mailboxLogID(email))
 		}
 		return e.NoContent(http.StatusOK)
 	}

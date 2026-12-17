@@ -20,7 +20,7 @@ var passwordResetLimits = []rateLimit{
 // resetMailboxLimits bound the reset mail one mailbox is sent: one every two
 // minutes. A request within the cooldown still succeeds but sends nothing.
 // There is deliberately no hourly or daily window: each mail's code is valid
-// for ten minutes, so while requests keep coming, one is sent every couple of
+// for fifteen minutes, so while requests keep coming, one is sent every couple of
 // minutes and the mailbox always holds a usable code. A longer window would
 // let requests naming someone's address leave them with an expired code and
 // no new mail until it ended.
@@ -106,54 +106,48 @@ func mailboxLogID(email string) string {
 }
 
 // resetMailQueueSize bounds the reset mail waiting to go out. A request that
-// finds the queue full sends nothing; its code stays valid, as does any
-// earlier mail's, since an unexpired code is reused.
+// finds the queue full sends nothing. Its code stays valid, as does any
+// earlier mail's unless it had reached maxResetCodeLifetime.
 const resetMailQueueSize = 64
 
 // mailQueue sends mail from one goroutine, started on first use, holding at
-// most one message per mailbox. The zero value is ready to use.
+// most one message per mailbox: the latest. The zero value is ready to use.
 type mailQueue struct {
-	once    sync.Once
-	jobs    chan mailJob
-	mu      sync.Mutex
-	pending map[string]bool
+	once      sync.Once
+	mailboxes chan string // in the order they first asked
+	mu        sync.Mutex
+	waiting   map[string]func() // by mailbox
 }
 
-type mailJob struct {
-	mailbox string
-	send    func()
-}
-
-// enqueue queues send for mailbox and reports whether it did. It never
-// blocks, and refuses when the queue is full or already holds mail for the
-// mailbox, which would carry the same code.
+// enqueue queues send for mailbox, in place of one that still waits, and
+// reports whether it did. It never blocks, and refuses when the queue is full.
 func (q *mailQueue) enqueue(mailbox string, send func()) bool {
 	q.once.Do(func() {
-		q.jobs = make(chan mailJob, resetMailQueueSize)
-		q.pending = map[string]bool{}
+		q.mailboxes = make(chan string, resetMailQueueSize)
+		q.waiting = map[string]func(){}
 		go q.run()
 	})
 	mailbox = normalizeEmail(mailbox)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.pending[mailbox] {
-		return false
+	if _, ok := q.waiting[mailbox]; !ok {
+		select {
+		case q.mailboxes <- mailbox:
+		default:
+			return false
+		}
 	}
-	select {
-	case q.jobs <- mailJob{mailbox, send}:
-		q.pending[mailbox] = true
-		return true
-	default:
-		return false
-	}
+	q.waiting[mailbox] = send
+	return true
 }
 
 func (q *mailQueue) run() {
-	for job := range q.jobs {
+	for mailbox := range q.mailboxes {
 		q.mu.Lock()
-		delete(q.pending, job.mailbox)
+		send := q.waiting[mailbox]
+		delete(q.waiting, mailbox)
 		q.mu.Unlock()
-		runMailJob(job.send)
+		runMailJob(send)
 	}
 }
 
