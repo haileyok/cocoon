@@ -1,12 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"slices"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
@@ -19,7 +22,7 @@ import (
 // (packages/pds/src/actor-store/space), scoped by the owning account's DID.
 
 type spaceStore struct {
-	db        *gorm.DB
+	db        *gorm.DB // with the context that the queries end with
 	did       string
 	s3Deletes []cidutil.Key
 }
@@ -75,6 +78,17 @@ func (s *Server) spaceTx(ctx context.Context, did string, deactivatedOK bool, fn
 		s.queueS3Deletes(did, st.s3Deletes)
 	}
 	return err
+}
+
+// spaceReads returns the space store for a request that only reads. Its queries
+// end when the client leaves.
+func (s *Server) spaceReads(ctx context.Context, did string) *spaceStore {
+	return s.spaceStore(s.db.Client().WithContext(ctx), did)
+}
+
+// readAll is db.ReadAll, in the store's transaction if it has one.
+func (st *spaceStore) readAll(q *sqliteread.Query, args ...any) (*sqliteread.Rows, error) {
+	return db.NewDB(st.db).ReadAll(st.db.Statement.Context, q, args...)
 }
 
 func notFound(err error) bool { return errors.Is(err, gorm.ErrRecordNotFound) }
@@ -152,12 +166,16 @@ func (st *spaceStore) putSpacePolicy(uri string, policy *spacePolicy) error {
 // Postgres otherwise goes by the locale the database was created with, and
 // en_US sorts punctuation and case differently. Revs and CIDs, of one case and
 // without punctuation, sort the same either way.
-func (st *spaceStore) byBytes(column string) string {
-	if st.db.Dialector.Name() == "postgres" {
+func (st *spaceStore) byBytes(column string) string { return byBytes(column, st.isPostgres()) }
+
+func byBytes(column string, postgres bool) string {
+	if postgres {
 		return column + ` COLLATE "C"`
 	}
 	return column
 }
+
+func (st *spaceStore) isPostgres() bool { return st.db.Dialector.Name() == "postgres" }
 
 // listedSpace is a space the account holds a repo in or governs, with the
 // state of its repo in it. SpaceRev is the latest revision in the space's
@@ -190,22 +208,21 @@ func (st *spaceStore) listSpaces(limit int, cursor, typ, authority string) ([]li
 }
 
 func (st *spaceStore) getRepoState(uri string) (*models.SpaceRepo, error) {
-	var row models.SpaceRepo
-	err := st.db.Where("did = ? AND space = ?", st.did, uri).Take(&row).Error
-	if notFound(err) {
+	rows, err := st.readAll(spaceRepoQuery, st.did, uri)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
 		return nil, nil
 	}
-	return &row, err
+	return &models.SpaceRepo{Did: st.did, Space: uri, SetHash: bytes.Clone(rows.Bytes()), Rev: rows.StringPtr()}, nil
 }
 
-func (st *spaceStore) getRecord(uri string) (*models.SpaceRecord, error) {
-	var row models.SpaceRecord
-	err := st.db.Where("did = ? AND uri = ?", st.did, uri).Take(&row).Error
-	if notFound(err) {
-		return nil, nil
-	}
-	return &row, err
-}
+var spaceRepoQuery = sqliteread.NewQuery("SELECT set_hash, rev FROM space_repos WHERE did = ? AND space = ?")
+
+// spaceRecordQuery has the CID and the value of one record.
+var spaceRecordQuery = sqliteread.NewQuery("SELECT cid, value FROM space_records WHERE did = ? AND uri = ?")
 
 func (st *spaceStore) getRecordCid(uri string) (*cbor.CID, error) {
 	var rec models.SpaceRecord
@@ -223,23 +240,43 @@ func (st *spaceStore) getRecordCid(uri string) (*cbor.CID, error) {
 	return &c, nil
 }
 
-// listRecords pages a repo's records, newest rkey first. With excludeValues
-// their values are not read.
-func (st *spaceStore) listRecords(uri string, limit int, cursor string, collection string, excludeValues bool) ([]models.SpaceRecord, error) {
-	q := st.db.Where("did = ? AND space = ?", st.did, uri).Order(st.byBytes("uri") + " desc").Limit(limit)
-	if excludeValues {
-		q = q.Omit("value")
+// listRecords pages a repo's records, newest rkey first: the uri, collection,
+// rkey, CID and value of each. With excludeValues the values are NULL, and not
+// read.
+func (st *spaceStore) listRecords(uri string, limit int, cursor string, collection string, excludeValues bool) (*sqliteread.Rows, error) {
+	which := spaceRecordsQuery{postgres: st.isPostgres(), noValues: excludeValues, collection: collection != "", after: cursor != ""}
+	args := []any{st.did, uri}
+	if which.collection {
+		args = append(args, collection)
 	}
-	if collection != "" {
-		q = q.Where("collection = ?", collection)
+	if which.after {
+		args = append(args, cursor)
 	}
-	if cursor != "" {
-		q = q.Where(st.byBytes("uri")+" < ?", cursor)
-	}
-	var rows []models.SpaceRecord
-	qerr := q.Find(&rows).Error
-	return rows, qerr
+	return st.readAll(spaceRecordsQueries[which], append(args, limit)...)
 }
+
+// spaceRecordsQuery is which of listRecords' queries it is.
+type spaceRecordsQuery struct{ postgres, noValues, collection, after bool }
+
+var spaceRecordsQueries = func() map[spaceRecordsQuery]*sqliteread.Query {
+	m := map[spaceRecordsQuery]*sqliteread.Query{}
+	for i := range 16 {
+		which := spaceRecordsQuery{i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0}
+		uri, value := byBytes("uri", which.postgres), "value"
+		if which.noValues {
+			value = "NULL"
+		}
+		q := "SELECT uri, collection, rkey, cid, " + value + " FROM space_records WHERE did = ? AND space = ?"
+		if which.collection {
+			q += " AND collection = ?"
+		}
+		if which.after {
+			q += " AND " + uri + " < ?"
+		}
+		m[which] = sqliteread.NewQuery(q + " ORDER BY " + uri + " DESC LIMIT ?")
+	}
+	return m
+}()
 
 // listCollections returns the collections this account has records in, in a
 // space.
@@ -249,31 +286,44 @@ func (st *spaceStore) listCollections(uri string) ([]string, error) {
 	return cols, qerr
 }
 
-type oplogRow struct {
-	models.SpaceRecordOplog
-	Value []byte
+// listRepoOps pages the oplog: the rev, index, collection, rkey, CID, previous
+// CID and value of each op. A delete has no CID, and a create no previous one.
+// Joining on the op's CID as well as its uri leaves out the values of ops a
+// later one superseded. With excludeValues they are all NULL, and not read.
+func (st *spaceStore) listRepoOps(uri string, limit int, since string, cursorRev string, cursorIdx int, hasCursor, excludeValues bool) (*sqliteread.Rows, error) {
+	which := spaceOpsQuery{noValues: excludeValues, since: since != "", after: hasCursor}
+	args := []any{st.did, uri}
+	if which.since {
+		args = append(args, since)
+	}
+	if which.after {
+		args = append(args, cursorRev, cursorRev, cursorIdx)
+	}
+	return st.readAll(spaceOpsQueries[which], append(args, limit)...)
 }
 
-// listRepoOps pages the oplog. Joining on the op's cid as well as its uri
-// leaves out the values of ops a later one superseded.
-func (st *spaceStore) listRepoOps(uri string, limit int, since string, cursorRev string, cursorIdx int, hasCursor, excludeValues bool) ([]oplogRow, error) {
-	q := st.db.Table("space_record_oplogs AS o").Select("o.*").
-		Where("o.did = ? AND o.space = ?", st.did, uri).
-		Order("o.rev asc").Order("o.idx asc").Limit(limit)
-	if !excludeValues {
-		q = q.Select("o.*, r.value AS value").
-			Joins("LEFT JOIN space_records r ON r.uri = o.uri AND r.cid = o.cid AND r.did = o.did")
+// spaceOpsQuery is which of listRepoOps' queries it is.
+type spaceOpsQuery struct{ noValues, since, after bool }
+
+var spaceOpsQueries = func() map[spaceOpsQuery]*sqliteread.Query {
+	m := map[spaceOpsQuery]*sqliteread.Query{}
+	for i := range 8 {
+		which := spaceOpsQuery{i&1 != 0, i&2 != 0, i&4 != 0}
+		value, join := "r.value", " LEFT JOIN space_records r ON r.uri = o.uri AND r.cid = o.cid AND r.did = o.did"
+		if which.noValues {
+			value, join = "NULL", ""
+		}
+		q := "SELECT o.rev, o.idx, o.collection, o.rkey, o.cid, o.prev, " + value + " FROM space_record_oplogs o" + join + " WHERE o.did = ? AND o.space = ?"
+		if which.since {
+			q += " AND o.rev > ?"
+		}
+		if which.after {
+			q += " AND (o.rev > ? OR (o.rev = ? AND o.idx > ?))"
+		}
+		m[which] = sqliteread.NewQuery(q + " ORDER BY o.rev, o.idx LIMIT ?")
 	}
-	if since != "" {
-		q = q.Where("o.rev > ?", since)
-	}
-	if hasCursor {
-		q = q.Where("(o.rev > ? OR (o.rev = ? AND o.idx > ?))", cursorRev, cursorRev, cursorIdx)
-	}
-	var rows []oplogRow
-	qerr := q.Scan(&rows).Error
-	return rows, qerr
-}
+	return m
+}()
 
 func (st *spaceStore) hasRecord(uri string) (bool, error) {
 	var n int64

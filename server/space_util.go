@@ -50,6 +50,20 @@ func writeSpaceResult(e echo.Context, body any, err error) error {
 	return e.JSON(http.StatusOK, body)
 }
 
+// writeSpaceJSON answers with the JSON that build appends to b, or with its
+// error. What build does to the headers before it fails, stays.
+func writeSpaceJSON(e echo.Context, build func(b []byte) ([]byte, error)) error {
+	var failed error
+	err := xrpc.JSONFrom(e, func(b []byte) ([]byte, error) {
+		b, failed = build(b)
+		return b, failed
+	})
+	if failed != nil {
+		return xrpc.Write(e, failed)
+	}
+	return err
+}
+
 // toSpaceRef parses a space-ref that a lexicon has checked. The lexicon lets one
 // carry a fragment, which names no space.
 func toSpaceRef(v string) (space.Ref, error) {

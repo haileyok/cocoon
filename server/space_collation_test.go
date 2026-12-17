@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/haileyok/cocoon/models"
-	"gorm.io/gorm"
 )
 
 // Space lists are in byte order on Postgres whatever locale the database has,
@@ -57,10 +56,11 @@ func TestSpaceListsInByteOrderOnPostgres(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(rows) == 0 {
+			defer rows.Close()
+			if !rows.Next() {
 				return ""
 			}
-			return rows[0].Uri
+			return rows.String()
 		},
 		"spaces": func(cursor string) string {
 			rows, err := st.listSpaces(1, cursor, "", "")
@@ -106,18 +106,9 @@ func TestSpaceListsInByteOrderOnPostgres(t *testing.T) {
 		if err := pg.Exec("ANALYZE space_records").Error; err != nil {
 			t.Fatal(err)
 		}
-		var sqlText string
-		var vars []any
-		if err := watched(pg).Callback().Query().After("gorm:query").Register("test:capture", func(db *gorm.DB) {
-			sqlText, vars = db.Statement.SQL.String(), db.Statement.Vars
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := st.listRecords(space, 50, space+"/x", "", false); err != nil {
-			t.Fatal(err)
-		}
 		var plan []string
-		if err := pg.Raw("EXPLAIN "+sqlText, vars...).Scan(&plan).Error; err != nil {
+		q := spaceRecordsQueries[spaceRecordsQuery{postgres: true, after: true}]
+		if err := pg.Raw("EXPLAIN "+q.SQL(), did, space, space+"/x", 50).Scan(&plan).Error; err != nil {
 			t.Fatal(err)
 		}
 		if p := strings.Join(plan, "\n"); !strings.Contains(p, "idx_space_record_uri_bytes") || strings.Contains(p, "Sort") {

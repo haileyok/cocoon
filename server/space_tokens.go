@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
@@ -241,11 +242,15 @@ func (s *Server) addRevokedSpaceCredentials(ctx context.Context, spaceURI string
 }
 
 func (s *Server) isSpaceCredentialRevoked(ctx context.Context, spaceURI, jti string) (bool, error) {
-	var n int64
-	err := s.db.Client().WithContext(ctx).Model(&models.RevokedSpaceCredential{}).
-		Where("space = ? AND jti = ? AND expires_at > ?", spaceURI, jti, time.Now().UTC().Format(time.RFC3339Nano)).Count(&n).Error
-	return n > 0, err
+	rows, err := s.db.ReadAll(ctx, revokedCredentialQuery, spaceURI, jti, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	return rows.Len() > 0, nil
 }
+
+var revokedCredentialQuery = sqliteread.NewQuery("SELECT 1 FROM revoked_space_credentials WHERE space = ? AND jti = ? AND expires_at > ?")
 
 // mintServiceAuth signs a service auth JWT as iss.
 func mintServiceAuth(key atcrypto.PrivateKey, iss, aud, lxm string, ttl time.Duration) (string, error) {
