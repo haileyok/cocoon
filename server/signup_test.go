@@ -359,12 +359,9 @@ func (w *signupWorld) count(table, where string, args ...any) int {
 func (w *signupWorld) check() (did string) {
 	w.t.Helper()
 	ctx := context.Background()
-	// Events whose COMMIT was in doubt are sent with the next ones.
+	// Events whose COMMIT only looked failed may wait for the next ones.
 	w.s.evtpersister.Lk.Lock()
-	if w.s.evtpersister.inDoubt {
-		w.s.evtpersister.broadcastStored(ctx)
-		w.s.evtpersister.inDoubt = false
-	}
+	w.s.evtpersister.broadcastStored(ctx)
 	w.s.evtpersister.Lk.Unlock()
 
 	// The session is stored, and its tokens were the ones handed out.
