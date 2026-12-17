@@ -274,6 +274,26 @@ func TestImportLooksAtTheAccountAgain(t *testing.T) {
 	}
 }
 
+// An import holds its turn while it waits for the repo's lock. An upload can
+// keep that for as long as S3 takes to answer, and then every other account's
+// imports waited for it, even once the client of this one had left.
+func TestImportGivesUpItsTurnWithItsClient(t *testing.T) {
+	s := newTestServer(t)
+	busy := s.createTestAccount(t, "busy.pds.test")
+	s.seedGenesisRepo(t, busy.Did, busy.SigningKey)
+	other := s.createTestAccount(t, "other.pds.test")
+	s.seedGenesisRepo(t, other.Did, other.SigningKey)
+
+	defer s.lockRepoWrite(busy.Did)()
+	leaves := sendImport(t, s, busy, bytes.NewReader(importBody(t, busy.Did, "left")))
+	leaves.waits(t)
+	waiting := sendImport(t, s, other, bytes.NewReader(importBody(t, other.Did, "waited")))
+	waiting.waits(t)
+	leaves.cancel()
+	leaves.want(t, helpers.StatusClientClosedRequest)
+	waiting.want(t, http.StatusOK)
+}
+
 // All waiting CARs together are limited: they are in files, but those may be
 // on a disk in memory.
 func TestReceivedImportsAreLimited(t *testing.T) {

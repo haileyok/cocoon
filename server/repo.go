@@ -349,10 +349,8 @@ func repoGoneError(e echo.Context) error {
 
 // Serializes repository mutations within this server process.
 func (s *Server) lockRepoWrite(did string) func() {
-	value, _ := s.repoWriteLocks.LoadOrStore(did, &sync.Mutex{})
-	mu := value.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	unlock, _ := s.repoWriteLocks.lock(context.Background(), did)
+	return unlock
 }
 
 // treeGet is indigo's Tree.Get: an empty or over-long key is an error.

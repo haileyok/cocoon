@@ -9,7 +9,6 @@ import (
 	"os"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -59,9 +58,8 @@ func TestSpaceGetRepoIsOneCommit(t *testing.T) {
 				}()
 				// The last try holds the account's lock, so there the write
 				// waits for the export.
-				lock, _ := p.s.repoWriteLocks.Load(alice.did)
-				if mu := lock.(*sync.Mutex); mu.TryLock() {
-					mu.Unlock()
+				if unlock, ok := p.s.repoWriteLocks.tryLock(alice.did); ok {
+					unlock()
 					<-written
 				} else {
 					t.Cleanup(func() { <-written })

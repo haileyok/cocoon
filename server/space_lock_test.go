@@ -180,14 +180,11 @@ func (w *lockWatch) RoundTrip(r *http.Request) (*http.Response, error) {
 func (w *lockWatch) held() string {
 	for _, p := range w.n.pdses {
 		held := ""
-		p.s.repoWriteLocks.Range(func(did, lock any) bool {
-			if mu := lock.(*sync.Mutex); mu.TryLock() {
-				mu.Unlock()
-				return true
-			}
+		p.s.repoWriteLocks.mu.Lock()
+		for did := range p.s.repoWriteLocks.held {
 			held = fmt.Sprint("the write lock of ", did)
-			return false
-		})
+		}
+		p.s.repoWriteLocks.mu.Unlock()
 		if held != "" {
 			return held
 		}

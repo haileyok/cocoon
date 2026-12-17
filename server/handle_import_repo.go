@@ -117,7 +117,12 @@ func (s *Server) importRepo(ctx context.Context, urepo *models.RepoActor, b []by
 		}
 	}
 
-	unlock := s.lockRepoWrite(urepo.Repo.Did)
+	// This holds up all other imports. Another holder may take long, such as an
+	// upload to S3, which has no time limit, so wait no longer than the client.
+	unlock, err := s.repoWriteLocks.lock(ctx, urepo.Repo.Did)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	// Anything may have changed while this waited.
 	if urepo, err = s.importTarget(ctx, urepo); err != nil {
