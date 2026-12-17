@@ -227,6 +227,13 @@ func (s *Server) handleAccountSigninGet(e echo.Context) error {
 
 	queryParams := oauthReturnQuery(e.QueryParams().Encode())
 	appName, appHost, authReq := s.oauthRequestApp(ctx, queryParams)
+	switch {
+	case authReq != nil:
+		accounts = accountsFor(sess, authReq, accounts)
+	case queryParams != "":
+		// What can't be read may ask for a new sign-in.
+		accounts = nil
+	}
 	username := e.QueryParam("login_hint")
 	if username == "" && authReq != nil && authReq.Parameters.LoginHint != nil {
 		username = *authReq.Parameters.LoginHint
@@ -279,6 +286,7 @@ func (s *Server) finishSignin(e echo.Context, sess *sessions.Session, repo *mode
 	s.applyAccountSessionOptions(sess, int(AccountSessionMaxAge.Seconds()))
 	setActiveSessionDid(sess, repo.Repo.Did)
 	sess.Values["version:"+repo.Repo.Did] = repo.SessionVersion
+	recordSigninRequest(sess, repo.Repo.Did, returnQuery)
 	if err := sess.Save(e.Request(), e.Response()); err != nil {
 		return err
 	}
@@ -320,15 +328,21 @@ func (s *Server) handleAccountSigninPost(e echo.Context) error {
 	}
 
 	repo, err := s.lookupSigninRepo(ctx, req.Username)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return back("Handle or password is incorrect.")
-		}
+	unknown := errors.Is(err, gorm.ErrRecordNotFound)
+	if err != nil && !unknown {
 		logger.Error("looking up account for sign in", "error", err)
 		return back("Something went wrong. Please try again.")
 	}
+	// Compare a password for an account that doesn't exist too, so that the
+	// time it takes doesn't tell.
+	if unknown {
+		repo = &models.RepoActor{Repo: models.Repo{Password: unknownAccountHash}}
+	}
 
 	if !password.Matches(repo.Password, req.Password) {
+		return back("Handle or password is incorrect.")
+	}
+	if unknown {
 		return back("Handle or password is incorrect.")
 	}
 
@@ -441,6 +455,7 @@ func (s *Server) handleAccountSigninVerifyGet(e echo.Context) error {
 	return e.Render(200, "signin_verify.html", map[string]any{
 		"flashes":    getFlashesFromSession(e, sess),
 		"Handle":     repo.Handle,
+		"Did":        repo.Repo.Did,
 		"EmailCode":  len(creds) == 0,
 		"HasTOTP":    hasTOTP,
 		"HasYubiKey": hasYubiKey,
@@ -473,6 +488,11 @@ func (s *Server) handleAccountSigninVerifyPost(e echo.Context) error {
 		sess.AddFlash(msg, kind)
 		sess.Save(e.Request(), e.Response())
 		return e.Redirect(303, "/account/signin/verify")
+	}
+	// A browser has one sign-in waiting for a code. Another tab may have begun
+	// one to another account since this page was shown.
+	if !formIsFor(e, repo) {
+		return again("That page was out of date, so nothing was done. You're signing in as "+repo.Handle+" now.", "error")
 	}
 
 	res, err := s.checkSecondFactor(ctx, repo, req.Token)

@@ -262,6 +262,7 @@ func TestProxyBlocksZonedUnspecifiedAddress(t *testing.T) {
 }
 
 func TestProxyDialTimeoutIncludesDNS(t *testing.T) {
+	t.Parallel()
 	// Each UDP answer requests TCP fallback; both answers are delayed. DNS
 	// retries alone take longer than the connection-establishment budget.
 	testCtx := t.Context()
@@ -400,6 +401,7 @@ func TestProxyRedirectGuards(t *testing.T) {
 // request multiplexed onto that connection hangs for that long and then fails at
 // the same instant.
 func TestProxyHTTPClientHasTimeouts(t *testing.T) {
+	t.Parallel()
 	c := newProxyHTTPClient()
 
 	if c.Timeout != 2*time.Minute {
@@ -591,6 +593,7 @@ func (r *blackholeRelay) blackhole() {
 // timeout, for minutes. HTTP/2 PING health checks must notice the dead
 // connection and close it, so that requests move to a new connection.
 func TestProxyDropsDeadHTTP2Connection(t *testing.T) {
+	t.Parallel()
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
 	}))

@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -16,8 +15,10 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/mst"
 	"github.com/labstack/echo/v4"
 )
 
@@ -84,9 +85,21 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 
 	unlock := s.lockRepoWrite(urepo.Repo.Did)
 	defer unlock()
+	// Preserve Cocoon's policy of re-signing with the destination key. The
+	// blocks are stored with the rev of this commit, so sign it first.
+	signed := recording_blockstore.New(mst.NewMemBlockStore())
+	root, rev, err := commitRepo(signed, r, urepo.Repo.SigningKey)
+	if err != nil {
+		logger.Error("could not sign the imported repository", "error", err)
+		return helpers.ServerError(e, nil)
+	}
+	if rev <= floor {
+		logger.Error("import revision cannot advance", "floor", floor)
+		return helpers.ServerError(e, nil)
+	}
 	conflict := errors.New("repository changed during import")
 	err = s.db.Transaction(ctx, func(tx *db.DB) error {
-		bs := sqlite_blockstore.New(ctx, urepo.Repo.Did, tx)
+		bs := sqlite_blockstore.New(ctx, urepo.Repo.Did, tx).AtRev(rev)
 		if err := tx.Exec(ctx, "DELETE FROM records WHERE did = ?", nil, urepo.Repo.Did).Error; err != nil {
 			return err
 		}
@@ -98,13 +111,8 @@ func (s *Server) handleRepoImportRepo(e echo.Context) error {
 		if err := bs.PutMany(importedBlocks); err != nil {
 			return err
 		}
-		// Preserve Cocoon's policy of re-signing with the destination key.
-		root, rev, err := commitRepo(bs, r, urepo.Repo.SigningKey)
-		if err != nil {
+		if err := bs.PutMany(signed.GetWriteLog()); err != nil {
 			return err
-		}
-		if rev <= floor {
-			return fmt.Errorf("import revision cannot advance beyond %s", floor)
 		}
 		if len(records) > 0 {
 			if err := tx.Client().WithContext(ctx).CreateInBatches(&records, 100).Error; err != nil {

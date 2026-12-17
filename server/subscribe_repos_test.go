@@ -519,7 +519,7 @@ func TestSubscribeReposPingsAnIdleStream(t *testing.T) {
 	var pings atomic.Int32
 	c.SetPingHandler(func(string) error {
 		pings.Add(1)
-		return nil
+		return errors.New("seen") // ends the read below
 	})
 
 	// No events are emitted at all: the ping must arrive on its own.

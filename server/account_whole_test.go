@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -300,4 +302,36 @@ func TestSubmitPlcOperationIsAnnounced(t *testing.T) {
 	if code, failure := submit(t.Context()); code != 400 || failure != "InvalidRequest: Operations not correctly ordered" {
 		t.Errorf("the same operation again: %d %s", code, failure)
 	}
+}
+
+// TestGetRepoDuringADeletion: a request for the repo that found the account
+// just before it was deleted can come upon its blocks while they are being
+// removed. It must not send them, or fail, as if they were the repo.
+func TestGetRepoDuringADeletion(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		w, did, _ := signedUp(t, signupDBs(t, backend)())
+		defer w.stopRelay()
+		var car bytes.Buffer
+		if err := w.s.writeRepoCAR(t.Context(), &car, did, ""); err != nil || car.Len() == 0 {
+			t.Fatalf("before: %d bytes, %v", car.Len(), err)
+		}
+		if err := w.s.unlinkAccount(t.Context(), did, &models.Repo{}, nil); err != nil {
+			t.Fatal(err)
+		}
+		check := func(what string) {
+			t.Helper()
+			if countWhere(t, w.s, "blocks", "did = ?", did) == 0 {
+				t.Fatalf("%s: no blocks are left", what)
+			}
+			car.Reset()
+			if err := w.s.writeRepoCAR(t.Context(), &car, did, ""); !errors.Is(err, errNoRepoBlocks) || car.Len() != 0 {
+				t.Errorf("%s: %d bytes, %v", what, car.Len(), err)
+			}
+		}
+		check("with the commit the newest block")
+		if err := w.s.db.Client().Create(&models.Block{Did: did, Cid: []byte("a block"), Rev: "3zzzzzzzzzzzz", Value: []byte("x")}).Error; err != nil {
+			t.Fatal(err)
+		}
+		check("with another block the newest")
+	})
 }

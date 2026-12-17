@@ -28,14 +28,15 @@ had a successful call compared, and lists the routes only one server has.
 
 ```bash
 ./run.sh                                   # before: keep the report
-cp ~/cocoon-perf/conformance/state/conformance/report.json /tmp/before.json
+cp ~/cocoon-perf/conformance/state/<pair>/report.json /tmp/before.json
 ./run.sh -compare /tmp/before.json         # after: prints GONE and NEW
 ./run.sh -run 'server/sessions'            # only some scenarios
 ```
 
-`-run` takes a regular expression; `-list` prints the names. Set `CONF_NAME` and
-`CONF_PORT` to have a pair of your own, and `COCOON_SRC` to test another
-worktree. `pair.sh` starts, stops and inspects a pair; see its header.
+`-run` takes a regular expression; `-list` prints the names. The pair is named
+after the worktree (`CONF_NAME`), and one run uses it at a time. If someone else
+has the ports, set `CONF_PORT` to the first of four free ones. `COCOON_SRC` tests
+another worktree. `pair.sh` starts, stops and inspects a pair; see its header.
 
 ## How it works
 

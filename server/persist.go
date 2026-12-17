@@ -35,7 +35,7 @@ type DbPersister struct {
 }
 
 func NewDbPersister(db *gorm.DB, retention time.Duration) (*DbPersister, error) {
-	if err := db.AutoMigrate(&models.EventRecord{}); err != nil {
+	if err := db.AutoMigrate(&models.EventRecord{}, &models.EventLogStart{}); err != nil {
 		return nil, fmt.Errorf("failed to migrate EventRecord: %w", err)
 	}
 
@@ -58,6 +58,9 @@ func NewDbPersister(db *gorm.DB, retention time.Duration) (*DbPersister, error) 
 			return nil, fmt.Errorf("failed to get last event seq: %w", err)
 		}
 		p.Seq = time.Now().Unix()
+		if err := db.Save(&models.EventLogStart{ID: 1, Seq: p.Seq + 1}).Error; err != nil {
+			return nil, fmt.Errorf("recording the first event seq: %w", err)
+		}
 	} else {
 		p.Seq = lastEvent.Seq
 	}
@@ -223,11 +226,11 @@ func (p *DbPersister) EventSeqRange(ctx context.Context) (oldest, newest int64, 
 		Newest sql.NullInt64
 	}
 
-	// MIN/MAX over an empty table yields NULL, hence the nullable scan.
-	if err := p.Db.WithContext(ctx).
-		Model(&models.EventRecord{}).
-		Select("MIN(seq) AS oldest, MAX(seq) AS newest").
-		Scan(&row).Error; err != nil {
+	// One subquery each: either end of the primary key is a single step, but
+	// SQLite reads the whole table for both in one SELECT. Both are NULL if the
+	// table is empty, hence the nullable scan.
+	if err := p.Db.WithContext(ctx).Raw(`SELECT (SELECT MIN(seq) FROM event_records) AS oldest,
+		(SELECT MAX(seq) FROM event_records) AS newest`).Scan(&row).Error; err != nil {
 		return 0, 0, false, fmt.Errorf("querying retained event seq range: %w", err)
 	}
 
@@ -236,6 +239,14 @@ func (p *DbPersister) EventSeqRange(ctx context.Context) (oldest, newest int64, 
 	}
 
 	return row.Oldest.Int64, row.Newest.Int64, true, nil
+}
+
+// holdsFirstEvent reports whether no event before oldest, the oldest stored one,
+// was ever here.
+func (p *DbPersister) holdsFirstEvent(ctx context.Context, oldest int64) (bool, error) {
+	var first []int64
+	err := p.Db.WithContext(ctx).Raw("SELECT seq FROM event_log_starts").Scan(&first).Error
+	return len(first) > 0 && oldest <= first[0], err
 }
 
 func (p *DbPersister) cleanupRoutine() {

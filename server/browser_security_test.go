@@ -110,7 +110,7 @@ func TestSameOriginBehindTLSProxy(t *testing.T) {
 }
 
 func TestAuthorizeRequiresSameOriginBeforeChangingRequest(t *testing.T) {
-	s, _, cookie := manageServer(t) // Real routes, cookie store and production renderer.
+	s, acct, cookie := manageServer(t) // Real routes, cookie store and production renderer.
 	for _, decision := range []string{"accept", "reject"} {
 		for _, tc := range []struct{ name, origin, referer string }{
 			{"cross site", "https://attacker.test", ""},
@@ -123,7 +123,7 @@ func TestAuthorizeRequiresSameOriginBeforeChangingRequest(t *testing.T) {
 			t.Run(decision+"/"+tc.name, func(t *testing.T) {
 				id := oauth.GenerateRequestId()
 				insertAuthRequest(t, s, id)
-				form := url.Values{"request_uri": {oauth.EncodeRequestUri(id)}, "accept_or_reject": {decision}}
+				form := url.Values{"request_uri": {oauth.EncodeRequestUri(id)}, "did": {acct.Did}, "accept_or_reject": {decision}}
 				r := httptest.NewRequest(http.MethodPost, "https://pds.test/oauth/authorize", strings.NewReader(form.Encode()))
 				r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 				if tc.origin != "" {
@@ -153,7 +153,7 @@ func TestAuthorizeRequiresSameOriginBeforeChangingRequest(t *testing.T) {
 func TestAuthorizeAllowsSameOriginRefererFallback(t *testing.T) {
 	s, acct, cookie := manageServer(t)
 	insertAuthRequest(t, s, "referer-fallback")
-	form := url.Values{"request_uri": {oauth.EncodeRequestUri("referer-fallback")}, "accept_or_reject": {"accept"}}
+	form := url.Values{"request_uri": {oauth.EncodeRequestUri("referer-fallback")}, "did": {acct.Did}, "accept_or_reject": {"accept"}}
 	r := httptest.NewRequest("POST", "https://pds.test/oauth/authorize", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	r.Header.Set("Referer", "https://pds.test/oauth/authorize?client_id=http%3A%2F%2Flocalhost")
@@ -178,7 +178,7 @@ func TestAuthorizeAllowsSameOriginRefererFallback(t *testing.T) {
 func TestAuthorizeAcceptsConfiguredOriginBehindProxy(t *testing.T) {
 	s, acct, cookie := manageServer(t)
 	insertAuthRequest(t, s, "behind-proxy")
-	form := url.Values{"request_uri": {oauth.EncodeRequestUri("behind-proxy")}, "accept_or_reject": {"accept"}}
+	form := url.Values{"request_uri": {oauth.EncodeRequestUri("behind-proxy")}, "did": {acct.Did}, "accept_or_reject": {"accept"}}
 	r := httptest.NewRequest("POST", "http://10.0.0.5:2583/oauth/authorize", strings.NewReader(form.Encode()))
 	r.RemoteAddr = "203.0.113.7:4321"
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -427,7 +427,7 @@ func TestNewKeepsBrowserSessionCookieFlags(t *testing.T) {
 			if body := request("GET", "/account", nil, 200); !strings.Contains(body, acct.Handle) {
 				t.Fatal("account page did not accept the signed-in cookie")
 			}
-			request("POST", "/account/revoke", url.Values{"id": {"999999"}}, 303)
+			request("POST", "/account/revoke", url.Values{"did": {acct.Did}, "id": {"999999"}}, 303)
 			if body := request("GET", "/account", nil, 200); !strings.Contains(body, "That session was already signed out.") {
 				t.Fatal("signed-in flash was not rendered")
 			}

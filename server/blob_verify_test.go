@@ -22,9 +22,9 @@ import (
 	dto "github.com/prometheus/client_model/go"
 )
 
-// pngPayload starts with the PNG signature, so uploadBlob records image/png
+// pngPayload starts as a PNG file does, so uploadBlob records image/png
 // whatever type the client declares.
-const pngPayload = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR blob verify test bytes"
+const pngPayload = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR13 test bytes\x00crc\x00\x00\x00\x00IDAT"
 
 func imageRecord(c cbor.CID, mime string, size int64) MarshalableMap {
 	blob := lexdata.Blob{Ref: lexdata.CIDLink(c), MimeType: mime, Size: size}
@@ -312,7 +312,8 @@ func TestReuploadKeepsFirstMetadata(t *testing.T) {
 		if code, body := writeBlobRecord(t, s, account, "createRecord", "one", imageRecord(c, "text/plain", size)); code != 200 {
 			t.Fatalf("first reference: %d %v", code, body)
 		}
-		if resp := uploadAs(t, s, account, payload, "application/json"); resp.Blob.MimeType != "text/plain" {
+		// Any type will do for a record now, so the answer is the one declared.
+		if resp := uploadAs(t, s, account, payload, "application/json"); resp.Blob.MimeType != "application/json" {
 			t.Fatalf("repeat upload of a permanent blob answered %q", resp.Blob.MimeType)
 		}
 		if blob := storedBlobMeta(t, s, account.Did, c); *blob.MimeType != "text/plain" || *blob.Size != size || blob.Untethered {
@@ -566,7 +567,7 @@ func TestReuploadUpgradesOctetStream(t *testing.T) {
 		if code, body := writeBlobRecord(t, s, account, "createRecord", "one", imageRecord(c, "application/octet-stream", size)); code != 200 {
 			t.Fatalf("first reference: %d %v", code, body)
 		}
-		if resp := uploadAs(t, s, account, payload, "image/heic"); resp.Blob.MimeType != "application/octet-stream" {
+		if resp := uploadAs(t, s, account, payload, "image/heic"); resp.Blob.MimeType != "image/heic" {
 			t.Fatalf("repeat upload of a permanent blob answered %q", resp.Blob.MimeType)
 		}
 		if blob := storedBlobMeta(t, s, account.Did, c); *blob.MimeType != "application/octet-stream" {

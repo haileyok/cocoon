@@ -210,8 +210,11 @@ func TestRunRecommitMigrationVisibility(t *testing.T) {
 						if !isValidRev(after.Rev) || bytes.Equal(before.Root, after.Root) {
 							t.Fatal("invalid revision was not repaired locally")
 						}
+						if after.SinceFloor != after.Rev {
+							t.Fatalf("getRepo takes a since from %q on, want from %q", after.SinceFloor, after.Rev)
+						}
 						// Only the head and revision may change, never the account's visibility.
-						after.Repo.Root, after.Repo.Rev = before.Root, before.Rev
+						after.Repo.Root, after.Repo.Rev, after.Repo.SinceFloor = before.Root, before.Rev, before.SinceFloor
 					} else {
 						var newBlocks []models.Block
 						if err := gdb.Order("cid").Find(&newBlocks).Error; err != nil {

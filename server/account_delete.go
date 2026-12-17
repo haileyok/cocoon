@@ -29,7 +29,8 @@ import (
 //     goes. Everyone else's writes would wait for this in the first step.
 //
 // Once the first is done the account doesn't exist, and nothing reads what is
-// left. If the second is interrupted, accountCleanupRoutine does it again, or
+// left: a request that began before may, so getRepo looks for the account in the
+// statement that reads its blocks. If the second is interrupted, accountCleanupRoutine does it again, or
 // createAccount does if the DID comes back first.
 
 // deleteAccount removes an account. allowed, unless it is nil, is asked about

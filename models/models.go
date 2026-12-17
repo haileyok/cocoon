@@ -39,9 +39,12 @@ type Repo struct {
 	SigningKey                     []byte
 	// KemKey is the account's #atproto_kem P-256 private key, with which it
 	// establishes shared secrets for space repo MACs. Nil until created.
-	KemKey      []byte
-	Rev         string
-	Root        []byte
+	KemKey []byte
+	Rev    string
+	Root   []byte
+	// SinceFloor is the earliest rev that getRepo can tell newer blocks from.
+	// See migrateSinceFloor.
+	SinceFloor  string
 	Preferences []byte
 	Deactivated bool
 	// DeactivatedAt is when that was last set. It says nothing about an
@@ -317,6 +320,14 @@ type ReservedKey struct {
 	Did        *string `gorm:"index"`
 	PrivateKey []byte
 	CreatedAt  time.Time `gorm:"index"`
+}
+
+// EventLogStart is the seq of the first event that this database could hold,
+// in one row. If the oldest event stored has it, none was pruned. A database
+// from before this was recorded has no row.
+type EventLogStart struct {
+	ID  int64 `gorm:"primaryKey;autoIncrement:false"`
+	Seq int64
 }
 
 type EventRecord struct {

@@ -84,38 +84,34 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 		}
 
 		// its repo is hidden from ordinary reads
-		c, rec = newRequestContext(http.MethodGet, "/xrpc/com.atproto.sync.getRepoStatus?did="+url.QueryEscape(acct.Did), "", nil)
-		handler := s.handleRepoReadMiddleware(s.handleSyncGetRepoStatus)
+		c, rec = newRequestContext(http.MethodGet, "/xrpc/com.atproto.sync.listBlobs?did="+url.QueryEscape(acct.Did), "", nil)
+		handler := s.handleRepoReadMiddleware(s.handleSyncListBlobs)
 		if err := handler(c); err != nil {
-			t.Fatalf("getRepoStatus: %v", err)
+			t.Fatalf("listBlobs: %v", err)
 		}
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("taken-down repo read should be refused, got %d: %s", rec.Code, rec.Body.String())
 		}
 
-		// but an admin can still read it, on sync and repo read paths alike
-		for _, target := range []string{
-			"/xrpc/com.atproto.sync.getRepoStatus?did=" + url.QueryEscape(acct.Did),
-			"/xrpc/com.atproto.repo.describeRepo?repo=" + url.QueryEscape(acct.Did),
-		} {
-			c, rec = newRequestContext(http.MethodGet, target, "", nil)
-			c.Request().SetBasicAuth("admin", s.config.AdminPassword)
-			reached := false
-			handler = s.handleRepoReadMiddleware(func(e echo.Context) error { reached = true; return e.NoContent(http.StatusOK) })
+		// but an admin can still read it, on repo read paths too
+		for password, want := range map[string]int{s.config.AdminPassword: http.StatusOK, "wrong": http.StatusBadRequest} {
+			c, rec = newRequestContext(http.MethodGet, "/xrpc/com.atproto.repo.listRecords?collection=app.bsky.feed.post&repo="+url.QueryEscape(acct.Did), "", nil)
+			c.Request().SetBasicAuth("admin", password)
+			if err := s.handleRepoReadMiddleware(s.handleListRecords)(c); err != nil {
+				t.Fatalf("admin read: %v", err)
+			}
+			if rec.Code != want {
+				t.Fatalf("admin listRecords with password %q: %d %s, want %d", password, rec.Code, rec.Body.String(), want)
+			}
+		}
+		for password, want := range map[string]int{s.config.AdminPassword: http.StatusOK, "wrong": http.StatusUnauthorized} {
+			c, rec = newRequestContext(http.MethodGet, "/xrpc/com.atproto.sync.listBlobs?did="+url.QueryEscape(acct.Did), "", nil)
+			c.Request().SetBasicAuth("admin", password)
 			if err := handler(c); err != nil {
-				t.Fatalf("admin read %s: %v", target, err)
+				t.Fatalf("admin read: %v", err)
 			}
-			if !reached || rec.Code != http.StatusOK {
-				t.Fatalf("admin read of %s should be allowed, got %d: %s", target, rec.Code, rec.Body.String())
-			}
-			// a wrong admin password is still refused
-			c, rec = newRequestContext(http.MethodGet, target, "", nil)
-			c.Request().SetBasicAuth("admin", "wrong")
-			if err := s.handleRepoReadMiddleware(func(e echo.Context) error { return e.NoContent(http.StatusOK) })(c); err != nil {
-				t.Fatal(err)
-			}
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("bad admin read of %s should be refused, got %d", target, rec.Code)
+			if rec.Code != want {
+				t.Fatalf("admin read with password %q: %d %s, want %d", password, rec.Code, rec.Body.String(), want)
 			}
 		}
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"errors"
 	"fmt"
@@ -764,6 +765,8 @@ func (s *Server) addRoutes() {
 	method("com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
 	method("com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getHead", s.handleSyncGetHead, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getCheckout", s.handleSyncGetCheckout, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.subscribeRepos", forWebsockets(s.handleSyncSubscribeRepos, proxy))
 	method("com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
 	method("com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
@@ -1072,16 +1075,22 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err != nil {
 		logger.Error("migrations failed", "error", err)
 	}
-	// Preserve unrelated migration handling, but never serve an incomplete
-	// public blob index for an existing account.
-	if err := s.migratePublicBlobIndexes(ctx); err != nil {
+	// Preserve unrelated migration handling, but never serve repos whose blocks
+	// may be left out, or an incomplete public blob index for an existing
+	// account.
+	if err = s.migrateSinceFloor(ctx); err != nil {
+		err = fmt.Errorf("checking the stored blocks' revs failed: %w", err)
+	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
+		err = fmt.Errorf("public blob indexing failed: %w", err)
+	}
+	if err != nil {
 		// Cancellation may roll back a transaction before Commit sees it,
 		// producing ErrTxDone rather than the context error.
 		if ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone)) {
 			logger.Info("startup stopped; public blob indexing will resume on next start")
 			return nil
 		}
-		return fmt.Errorf("public blob indexing failed: %w", err)
+		return err
 	}
 
 	logger.Info("starting cocoon")
@@ -1420,23 +1429,55 @@ func configureSQLitePool(db *sql.DB) {
 // record write by about 40%.
 const sqliteWalAutocheckpoint = 10000
 
-// sqliteDriverName is mattn/go-sqlite3 with cocoon's per-connection setup.
-const sqliteDriverName = "sqlite3_cocoon"
+// SQLiteDriverName is mattn/go-sqlite3 with cocoon's per-connection setup and
+// times in UTC. Everything that opens cocoon's database has to use it.
+const SQLiteDriverName = "sqlite3_cocoon"
 
 func init() {
-	sql.Register(sqliteDriverName, &sqlite3.SQLiteDriver{
+	sql.Register(SQLiteDriverName, &sqliteDriver{SQLiteDriver: sqlite3.SQLiteDriver{
 		// Settings the DSN has no parameter for. The hook runs on every
 		// connection the pool opens.
 		ConnectHook: func(c *sqlite3.SQLiteConn) error {
 			_, err := c.Exec("PRAGMA wal_autocheckpoint="+strconv.Itoa(sqliteWalAutocheckpoint), nil)
 			return err
 		},
-	})
+	}})
 }
 
-// sqliteDialector opens name through sqliteDriverName with sqliteDSN.
+// sqliteDriver opens connections that take times in UTC.
+//
+// SQLite has no type for a time. The driver stores one as text in the zone
+// that the time.Time is in, and SQL compares the text. So a time that was
+// stored in the server's zone (gorm fills in created_at that way) and compared
+// with one in UTC is hours off, unless the server is in UTC. In a zone with
+// summer time, even two local times can compare wrongly. Rows that such a
+// server stored before keep their text.
+type sqliteDriver struct{ sqlite3.SQLiteDriver }
+
+func (d *sqliteDriver) Open(name string) (driver.Conn, error) {
+	c, err := d.SQLiteDriver.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return sqliteConn{c.(*sqlite3.SQLiteConn)}, nil
+}
+
+type sqliteConn struct{ *sqlite3.SQLiteConn }
+
+// CheckNamedValue converts an argument as database/sql does without it, and
+// then a time to UTC. It is asked for the arguments of prepared statements too.
+func (sqliteConn) CheckNamedValue(arg *driver.NamedValue) error {
+	v, err := driver.DefaultParameterConverter.ConvertValue(arg.Value)
+	if t, ok := v.(time.Time); ok {
+		v = t.UTC()
+	}
+	arg.Value = v
+	return err
+}
+
+// sqliteDialector opens name through SQLiteDriverName with sqliteDSN.
 func sqliteDialector(name string, syncFull bool) gorm.Dialector {
-	return sqlite.New(sqlite.Config{DriverName: sqliteDriverName, DSN: sqliteDSN(name, syncFull)})
+	return sqlite.New(sqlite.Config{DriverName: SQLiteDriverName, DSN: sqliteDSN(name, syncFull)})
 }
 
 // sqliteDSN adds cocoon's connection settings to the SQLite database name.

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 
@@ -17,10 +16,6 @@ type faultCase struct {
 	name string
 	prep func(w *world, a *mAccount)
 	op   mOp
-	// gapAfterCommit: a known gap. A failure after the operation's COMMIT
-	// leaves it done but unannounced. Closing it for account deletion means
-	// holding the event sequence lock for as long as the deletion takes.
-	gapAfterCommit bool
 }
 
 func single(action string, key, val int, blobs ...int) []mWrite {
@@ -149,7 +144,6 @@ func (r *seqRunner) faults(t *testing.T, fc faultCase, mode faultMode) (fired in
 	for len(w.accts) == 0 {
 		w.addAccount("")
 	}
-	gaps := 0
 	for at := 0; ; at++ {
 		if at > 500 {
 			t.Fatal("the operation never ends")
@@ -169,23 +163,12 @@ func (r *seqRunner) faults(t *testing.T, fc faultCase, mode faultMode) (fired in
 			continue // sampled: each statement is a round trip
 		}
 		hit, how, msg := w.interrupted(fc.op, at, mode)
-		if msg != "" && fc.gapAfterCommit && (slices.Contains(w.stmts[:at], "COMMIT") || mode == faultLostAck) {
-			gaps++
-			w.stopEvts()
-			done()
-			mdb, done = r.open()
-			w = newWorld(t, mdb, 1)
-			continue
-		}
 		where := fmt.Sprintf("%s at statement %d (%.90s)", mode, at, hit)
 		if msg != "" {
 			t.Errorf("%s: %s", where, msg)
 			return fired
 		}
 		if hit == "" {
-			if fc.gapAfterCommit && mode == faultError && gaps == 0 {
-				t.Error("the known gap is closed: remove gapAfterCommit")
-			}
 			return fired
 		}
 		fired++

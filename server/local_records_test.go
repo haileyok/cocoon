@@ -68,7 +68,7 @@ func TestRecordsSince(t *testing.T) {
 			s := newTestServer(t)
 			if backend == "postgres" {
 				pg := postgresTestDB(t)
-				if err := pg.AutoMigrate(&models.Actor{}, &models.Repo{}, &models.Block{}, &models.Record{}, &models.PublicBlobRef{}, &models.PublicBlobIndex{}, &models.Blob{}, &models.BlobPart{}); err != nil {
+				if err := pg.AutoMigrate(&models.Actor{}, &models.Repo{}, &models.Block{}, &models.Record{}, &models.PublicBlobRef{}, &models.PublicBlobIndex{}, &models.Blob{}, &models.BlobPart{}, &models.Takedown{}); err != nil {
 					t.Fatal(err)
 				}
 				s.db = db.NewDB(pg)

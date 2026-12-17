@@ -272,7 +272,7 @@ func (s *Server) setAccountStatus(ctx context.Context, did string, reactivate bo
 			return nil, err
 		}
 		return append(events, &firehose.Event{
-			RepoSync: &comatproto.SyncSubscribeRepos_Sync{DID: did, Rev: repo.Rev, Blocks: blocks, Time: time.Now().Format(time.RFC3339Nano)},
+			RepoSync: &comatproto.SyncSubscribeRepos_Sync{DID: did, Rev: repo.Rev, Blocks: blocks, Time: now},
 		}), nil
 	})
 }

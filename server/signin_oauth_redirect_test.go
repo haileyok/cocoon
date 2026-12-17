@@ -116,13 +116,13 @@ func TestSigninWithSecondFactorKeepsOAuthRequest(t *testing.T) {
 	}
 
 	// A wrong code stays on the code page and keeps the pending sign-in.
-	w = browserDo(s, cookie, "POST", "/account/signin/verify", url.Values{"token": {"000000"}})
+	w = browserDo(s, cookie, "POST", "/account/signin/verify", url.Values{"did": {acct.Did}, "token": {"000000"}})
 	if w.Code != 303 || w.Header().Get("Location") != "/account/signin/verify" {
 		t.Fatalf("wrong code: %d %q", w.Code, w.Header().Get("Location"))
 	}
 	cookie = sessionCookieFrom(s, w, cookie)
 
-	w = browserDo(s, cookie, "POST", "/account/signin/verify", url.Values{"token": {totp.Code(secret, time.Now())}})
+	w = browserDo(s, cookie, "POST", "/account/signin/verify", url.Values{"did": {acct.Did}, "token": {totp.Code(secret, time.Now())}})
 	if w.Code != 303 {
 		t.Fatalf("code step: %d %s", w.Code, w.Body.String())
 	}
@@ -161,7 +161,7 @@ func TestSigninVerifyCancelledBySessionVersionChange(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	w := browserDo(s, cookie, "POST", "/account/signin/verify", url.Values{"token": {totp.Code(secret, time.Now())}})
+	w := browserDo(s, cookie, "POST", "/account/signin/verify", url.Values{"did": {acct.Did}, "token": {totp.Code(secret, time.Now())}})
 	if want := "/account/signin?" + testOAuthQuery; w.Code != 303 || w.Header().Get("Location") != want {
 		t.Fatalf("got %d %q, want %q", w.Code, w.Header().Get("Location"), want)
 	}
@@ -245,7 +245,7 @@ func TestSignoutKeepsOAuthContinuation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, acct, cookie := manageServer(t)
-			w := sameOriginPost(s, cookie, "/account/signout?"+tc.query, url.Values{})
+			w := sameOriginPost(s, cookie, "/account/signout?"+tc.query, url.Values{"did": {acct.Did}})
 			wantSignin := "/account/signin"
 			if tc.wantQuery != "" {
 				wantSignin += "?" + tc.wantQuery
@@ -379,7 +379,7 @@ func TestAuthorizeAccountActionsKeepOAuthRequest(t *testing.T) {
 	if signout != "/account/signout?"+query {
 		t.Fatalf("signout form lost OAuth query: %s", signout)
 	}
-	w = sameOriginPost(s, cookie, signout, url.Values{})
+	w = sameOriginPost(s, cookie, signout, url.Values{"did": {acct.Did}})
 	assertRedirect(w, signin)
 	body = getPage(w.Header().Get("Location"))
 	if strings.Contains(body, acct.Did) || !strings.Contains(body, other.Did) {
@@ -520,17 +520,17 @@ func TestAccountRevokeOnlyTouchesOwnSessions(t *testing.T) {
 	}
 
 	// Cross-site posts are refused.
-	if w := postFrom(s, cookie, "http://evil.dev", "/account/revoke", url.Values{"id": {itoa(mine.ID)}}); w.Code != 403 || count(mine.ID) != 1 {
+	if w := postFrom(s, cookie, "http://evil.dev", "/account/revoke", url.Values{"did": {acct.Did}, "id": {itoa(mine.ID)}}); w.Code != 403 || count(mine.ID) != 1 {
 		t.Fatalf("cross-site revoke: %d", w.Code)
 	}
 
-	if w := sameOriginPost(s, cookie, "/account/revoke", url.Values{"id": {itoa(theirs.ID)}}); w.Code != 303 || count(theirs.ID) != 1 {
+	if w := sameOriginPost(s, cookie, "/account/revoke", url.Values{"did": {acct.Did}, "id": {itoa(theirs.ID)}}); w.Code != 303 || count(theirs.ID) != 1 {
 		t.Fatal("revoking another account's session must do nothing")
 	}
-	if w := sameOriginPost(s, cookie, "/account/revoke", url.Values{"id": {itoa(mine.ID)}}); w.Code != 303 || count(mine.ID) != 0 || count(mine2.ID) != 1 {
+	if w := sameOriginPost(s, cookie, "/account/revoke", url.Values{"did": {acct.Did}, "id": {itoa(mine.ID)}}); w.Code != 303 || count(mine.ID) != 0 || count(mine2.ID) != 1 {
 		t.Fatal("revoke by id should remove exactly that session")
 	}
-	if w := sameOriginPost(s, cookie, "/account/revoke", url.Values{"client_id": {"https://a.example/c.json"}}); w.Code != 303 || count(mine2.ID) != 0 || count(theirs.ID) != 1 {
+	if w := sameOriginPost(s, cookie, "/account/revoke", url.Values{"did": {acct.Did}, "client_id": {"https://a.example/c.json"}}); w.Code != 303 || count(mine2.ID) != 0 || count(theirs.ID) != 1 {
 		t.Fatal("revoke by app should remove only this account's sessions for it")
 	}
 }
@@ -598,9 +598,9 @@ func TestAuthorizePostWhenSignedOutKeepsRequest(t *testing.T) {
 }
 
 func TestAuthorizeAcceptOnlyOnce(t *testing.T) {
-	s, _, cookie := manageServer(t)
+	s, acct, cookie := manageServer(t)
 	insertAuthRequest(t, s, "req-once")
-	form := url.Values{"request_uri": {oauth.EncodeRequestUri("req-once")}, "accept_or_reject": {"accept"}}
+	form := url.Values{"request_uri": {oauth.EncodeRequestUri("req-once")}, "did": {acct.Did}, "accept_or_reject": {"accept"}}
 
 	w := sameOriginPost(s, cookie, "/oauth/authorize", form)
 	if w.Code != 303 || !strings.HasPrefix(w.Header().Get("Location"), "https://app.example/callback?") {
@@ -622,7 +622,7 @@ func TestAuthorizeAcceptRenewsCodeExpiry(t *testing.T) {
 	}
 	before := time.Now()
 	w := sameOriginPost(s, cookie, "/oauth/authorize", url.Values{
-		"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "accept_or_reject": {"accept"},
+		"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "did": {account.Did}, "accept_or_reject": {"accept"},
 	})
 	after := time.Now()
 	if w.Code != 303 {
@@ -644,7 +644,7 @@ func TestAuthorizeAcceptRenewsCodeExpiry(t *testing.T) {
 	}
 	acceptedExpiry := auth.ExpiresAt
 	w = sameOriginPost(s, cookie, "/oauth/authorize", url.Values{
-		"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "accept_or_reject": {"accept"},
+		"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "did": {account.Did}, "accept_or_reject": {"accept"},
 	})
 	assertDenied(t, w, "This request was already authorized")
 	if err := s.db.First(context.Background(), &auth, "request_id = ?", auth.RequestId).Error; err != nil {
@@ -663,12 +663,12 @@ func TestAuthorizeAcceptRenewsCodeExpiry(t *testing.T) {
 }
 
 func TestAuthorizeAcceptRefusesExpiredRequest(t *testing.T) {
-	s, _, cookie := manageServer(t)
+	s, acct, cookie := manageServer(t)
 	insertAuthRequest(t, s, "expired-request", func(req *provider.OauthAuthorizationRequest) {
 		req.ExpiresAt = time.Now().Add(-time.Second)
 	})
 	w := sameOriginPost(s, cookie, "/oauth/authorize", url.Values{
-		"request_uri": {oauth.EncodeRequestUri("expired-request")}, "accept_or_reject": {"accept"},
+		"request_uri": {oauth.EncodeRequestUri("expired-request")}, "did": {acct.Did}, "accept_or_reject": {"accept"},
 	})
 	assertDenied(t, w, "This request has expired")
 	if n := countAuthRequests(t, s); n != 0 {
