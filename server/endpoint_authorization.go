@@ -63,7 +63,7 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 	case "com.atproto.server.confirmEmail", "com.atproto.server.requestEmailConfirmation":
 		required = "account:email?action=manage"
 	case "com.atproto.repo.uploadBlob":
-		if kind == credentialService {
+		if kind == credentialService || kind == credentialLegacyAccess {
 			return next(e)
 		}
 		contentType := e.Request().Header.Get("Content-Type")
