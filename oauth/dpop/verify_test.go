@@ -1,17 +1,23 @@
 package dpop
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
@@ -115,5 +121,59 @@ func TestVerifyAdvertisedAlgs(t *testing.T) {
 		if _, _, err := verifyProofJWT(proof); err != nil {
 			t.Errorf("%s: %v", alg, err)
 		}
+	}
+}
+
+// The sizes are those the reference accepts, and so are the texts, which were
+// compared with its answers to good proofs by keys of these sizes.
+func TestRSAKeySizeLimits(t *testing.T) {
+	const tooSmall, tooLarge = "Failed to verify DPoP proof", "Failed to verify DPoP proof: signature verification failed"
+	for bits, want := range map[int]string{1024: tooSmall, 2047: tooSmall, 2048: "", 16384: "", 16385: tooLarge} {
+		t.Run(strconv.Itoa(bits), func(t *testing.T) {
+			t.Parallel()
+			primes := 2
+			if bits > 2048 {
+				primes = 32 // not secure, but quick to find
+			}
+			private, err := rsa.GenerateMultiPrimeKey(rand.Reader, primes, bits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := sha256.Sum256([]byte("signed"))
+			signature, err := rsa.SignPKCS1v15(nil, private, crypto.SHA256, digest[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = verifySignature("RS256", rsaJWK(private.N.Bytes()), "signed", base64.RawURLEncoding.EncodeToString(signature))
+			checkDescription(t, err, want)
+		})
+	}
+}
+
+// The key is refused before any arithmetic with it: this one took seconds.
+func TestHugeRSAKeyIsCheap(t *testing.T) {
+	huge := bytes.Repeat([]byte{0xff}, 800_000/8)
+	signature := base64.RawURLEncoding.EncodeToString(append([]byte{0x7f}, huge[1:]...))
+	start := time.Now()
+	_, err := verifySignature("RS256", rsaJWK(huge), "signed", signature)
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("took %v", took)
+	}
+	checkDescription(t, err, "Failed to verify DPoP proof: signature verification failed")
+}
+
+func rsaJWK(n []byte) map[string]any {
+	return map[string]any{"kty": "RSA", "e": "AQAB", "n": base64.RawURLEncoding.EncodeToString(n)}
+}
+
+// checkDescription checks what the client is told about err, "" for no error.
+func checkDescription(t *testing.T, err error, want string) {
+	t.Helper()
+	var oe *oautherr.Error
+	if errors.As(err, &oe); oe == nil {
+		oe = &oautherr.Error{}
+	}
+	if (err == nil) != (want == "") || oe.Description != want {
+		t.Errorf("err = %v, described as %q, want %q", err, oe.Description, want)
 	}
 }

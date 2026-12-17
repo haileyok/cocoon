@@ -2,6 +2,7 @@ package dpop
 
 import (
 	"crypto"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -86,6 +87,11 @@ func decodeJSONPart(part string) (map[string]any, error) {
 // advertised, but the reference accepts it too.
 var acceptedAlgs = append(slices.Clip(SigningAlgs), "EdDSA")
 
+// The sizes of RSA key the reference verifies with: jose sets the lower limit,
+// and OpenSSL the upper one (OPENSSL_RSA_MAX_MODULUS_BITS), beyond which it
+// calls even a good signature bad.
+const minRSABits, maxRSABits = 2048, 16384
+
 // verifySignature checks signature over signed with the key in jwkMap, and
 // returns the key's thumbprint. The signing method refuses a key of another
 // type than alg's.
@@ -113,6 +119,17 @@ func verifySignature(alg string, jwkMap map[string]any, signed, signature string
 	var pub any
 	if err := key.Raw(&pub); err != nil {
 		return "", unverifiable("", err)
+	}
+	// The key comes with the request, and Go verifies with a modulus of any
+	// size, in time that grows faster than its square.
+	if k, ok := pub.(*rsa.PublicKey); ok {
+		bits := k.N.BitLen()
+		if bits < minRSABits {
+			return "", unverifiable("", fmt.Errorf("RSA key of %d bits", bits))
+		}
+		if bits > maxRSABits {
+			return "", unverifiable("signature verification failed", fmt.Errorf("RSA key of %d bits", bits))
+		}
 	}
 	err = jwt.GetSigningMethod(alg).Verify(signed, signature, pub)
 	if errors.Is(err, jwt.ErrInvalidKeyType) {
