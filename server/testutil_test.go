@@ -18,6 +18,7 @@ import (
 	"github.com/go-playground/validator"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
@@ -39,6 +40,8 @@ const (
 // testServerHooks holds, by test name, a function newTestServer runs on the
 // migrated database of each server it builds in that test's subtests.
 var testServerHooks sync.Map
+
+func init() { password.LowerCostInTests() }
 
 // onSubtestServers runs hook on the database of every server newTestServer
 // builds in t's subtests, until t ends.
