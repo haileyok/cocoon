@@ -1,0 +1,47 @@
+package xrpc
+
+import (
+	"github.com/haileyok/cocoon/internal/lexicon"
+	"github.com/labstack/echo/v4"
+)
+
+const paramsKey = "xrpc.params"
+
+// GetParams returns the request's query parameters for the method nsid, after
+// checking them against its lexicon. If they are not what it declares the error
+// is a 400 to pass to Write.
+func GetParams(e echo.Context, nsid string) (*lexicon.Params, error) {
+	if p, ok := e.Get(paramsKey).(*lexicon.Params); ok && p.Method().NSID == nsid {
+		return p, nil
+	}
+	m := lexicon.MethodFor(nsid)
+	if m == nil {
+		panic("xrpc: no lexicon for method " + nsid)
+	}
+	return parseParams(e, m)
+}
+
+func parseParams(e echo.Context, m *lexicon.Method) (*lexicon.Params, error) {
+	p, err := m.ParseParams(e.Request().URL.RawQuery)
+	if err != nil {
+		return nil, ErrInvalidRequest(err.Error())
+	}
+	return p, nil
+}
+
+// CheckParams is a middleware that refuses a request whose parameters are
+// wrong before anything after it runs, authentication included: the reference
+// validates parameters first. GetParams in the handler then returns what was
+// parsed here.
+func CheckParams(m *lexicon.Method) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(e echo.Context) error {
+			p, err := parseParams(e, m)
+			if err != nil {
+				return Write(e, err)
+			}
+			e.Set(paramsKey, p)
+			return next(e)
+		}
+	}
+}
