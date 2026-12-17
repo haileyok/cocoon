@@ -11,8 +11,10 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/space"
@@ -39,28 +41,22 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 		return "", invalid("Client attestation issuer is not a client_id: %s", clientID)
 	}
 
-	raw, err := s.fetchClientDocument(ctx, clientID)
-	var client *attestingClient
-	if err == nil {
-		client, err = parseAttestingClient(raw)
-	}
+	clients := s.attestationClients.init()
+	client, err := cachedClientDocument(ctx, s, clients.metadata, clientID, parseAttestingClient)
 	if err != nil {
 		return "", invalid("Could not resolve client metadata for %q", clientID)
 	}
-	if client.keys == nil {
+	keys := client.keys
+	if keys == nil {
 		if client.jwksURI == "" {
 			return "", invalid("Client %q publishes no keys to verify an attestation against", clientID)
 		}
-		raw, err := s.fetchClientDocument(ctx, client.jwksURI)
-		if err == nil {
-			client.keys, err = parseAttestationKeys(raw)
-		}
-		if err != nil {
+		if keys, err = cachedClientDocument(ctx, s, clients.jwks, client.jwksURI, parseAttestationKeys); err != nil {
 			return "", invalid("Could not resolve client JWKS from %q", client.jwksURI)
 		}
 	}
 
-	if err := verifyAttestationJWT(attestation, client.keys, parsed, expectedAud, time.Now()); err != nil {
+	if err := verifyAttestationJWT(attestation, keys, parsed, expectedAud, time.Now()); err != nil {
 		s.logger.Warn("client attestation refused", "client", clientID, "error", err)
 		return "", invalid("Invalid client attestation for %q", clientID)
 	}
@@ -73,6 +69,50 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 		return "", invalid("Client attestation for %q has already been used", clientID)
 	}
 	return clientID, nil
+}
+
+// attestationClients caches what apps publish about their keys, by the URL of
+// the document, and holds the client that fetches it.
+type attestationClients struct {
+	once     sync.Once
+	http     *http.Client
+	metadata cache.Cache[string, *attestingClient]
+	jwks     cache.Cache[string, []attestationKey]
+}
+
+// The reference's cache sizes and lifetime. An app that changes its keys has to
+// publish the new one this long before it uses it.
+const (
+	attestationCacheSize = 500
+	attestationCacheTTL  = time.Hour
+)
+
+func (c *attestationClients) init() *attestationClients {
+	c.once.Do(func() {
+		c.http = outbound.WrapClient(httpsOnlyClient(helpers.NewSafeFetchClient()), outbound.ServiceSpaceClientMetadata)
+		c.metadata = cache.NewCache[string, *attestingClient]().WithLRU().WithMaxKeys(attestationCacheSize).WithTTL(attestationCacheTTL)
+		c.jwks = cache.NewCache[string, []attestationKey]().WithLRU().WithMaxKeys(attestationCacheSize).WithTTL(attestationCacheTTL)
+	})
+	return c
+}
+
+// cachedClientDocument returns a parsed document an app publishes, fetching it
+// if it isn't cached. Only what could be fetched and read is cached.
+func cachedClientDocument[T any](ctx context.Context, s *Server, c cache.Cache[string, T], u string, parse func([]byte) (T, error)) (T, error) {
+	if doc, ok := c.Get(u); ok {
+		return doc, nil
+	}
+	var none T
+	raw, err := s.fetchClientDocument(ctx, u)
+	if err != nil {
+		return none, err
+	}
+	doc, err := parse(raw)
+	if err != nil {
+		return none, err
+	}
+	c.Set(u, doc, 0)
+	return doc, nil
 }
 
 // attestingClient is what client metadata says about an app's keys: the ones it
@@ -291,7 +331,7 @@ func verifyAttestationJWT(token string, keys []attestationKey, parsed *space.Par
 func (s *Server) fetchClientDocument(ctx context.Context, u string) ([]byte, error) {
 	cli := s.spaceFetchHTTP
 	if cli == nil {
-		cli = outbound.WrapClient(httpsOnlyClient(helpers.NewSafeFetchClient()), outbound.ServiceSpaceClientMetadata)
+		cli = s.attestationClients.init().http
 	}
 	direct := *cli
 	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("unexpected redirect") }

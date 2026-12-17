@@ -132,7 +132,8 @@ type Server struct {
 	spaceWorker spaceWorker
 	// spaceFetchHTTP fetches client metadata and JWKS for client
 	// attestations. Nil uses the SSRF-guarded client.
-	spaceFetchHTTP *http.Client
+	spaceFetchHTTP     *http.Client
+	attestationClients attestationClients
 	// spaceHTTP sends space requests to endpoints DID documents name
 	// (managing apps, notification recipients, space hosts). Nil uses the
 	// SSRF-guarded client.

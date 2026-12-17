@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -190,4 +191,48 @@ func TestSpaceAttestationRefusesRedirects(t *testing.T) {
 			attestRejected(t, res, "Could not resolve client")
 		})
 	}
+}
+
+// An app's documents are fetched once and then kept for a while, so a syncer
+// that renews its credentials doesn't make the space host refetch them each
+// time. A failed fetch is not kept.
+func TestSpaceAttestationCachesClientDocuments(t *testing.T) {
+	a := newAttestNet(t)
+	key, err := a.app.key.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var down atomic.Bool
+	var metadata, jwks atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case down.Load():
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		case r.URL.Path == "/jwks.json":
+			jwks.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{key}})
+		default:
+			metadata.Add(1)
+			_ = json.NewEncoder(w).Encode(attestClientMetadata(srv.URL+"/client-metadata.json", map[string]any{"jwks_uri": srv.URL + "/jwks.json"}))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	clientID := srv.URL + "/client-metadata.json"
+	sp := a.attestSpace(t, clientID)
+	exchange := func() xres {
+		return a.attestExchange(t, sp, a.app.attest(t, a.hostAud(), attestOpts{iss: clientID}))
+	}
+
+	down.Store(true)
+	attestRejected(t, exchange(), "Could not resolve client metadata")
+	down.Store(false)
+	for range 3 {
+		mustOK(t, exchange())
+	}
+	if m, k := metadata.Load(), jwks.Load(); m != 1 || k != 1 {
+		t.Errorf("fetched the metadata %d times and the JWKS %d times, want once each", m, k)
+	}
+	down.Store(true)
+	mustOK(t, exchange())
 }
