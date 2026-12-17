@@ -79,12 +79,6 @@ func (s *Server) normalizeAndValidateHandle(ctx context.Context, handle, did, ke
 	if h != keep && handles.HasSlur(h) {
 		return "", errInvalidHandle("Inappropriate language in handle")
 	}
-	errReserved := xrpc.NewError(http.StatusBadRequest, "HandleNotAvailable", "Reserved handle")
-	if h != keep && h == strings.ToLower(s.config.Hostname) {
-		// The hostname can sit under a handle domain, but it names the PDS.
-		return "", errReserved
-	}
-
 	for _, d := range s.handleDomains() {
 		name, ok := strings.CutSuffix(h, d)
 		if !ok {
@@ -97,8 +91,9 @@ func (s *Server) normalizeAndValidateHandle(ctx context.Context, handle, did, ke
 			return "", errInvalidHandle("Handle too short")
 		case len(name) > 18:
 			return "", errInvalidHandle("Handle too long")
-		case h != keep && handles.Reserved(name):
-			return "", errReserved
+		case h != keep && (handles.Reserved(name) || h == strings.ToLower(s.config.Hostname)):
+			// The hostname can sit under a handle domain, but it names the PDS.
+			return "", xrpc.NewError(http.StatusBadRequest, "HandleNotAvailable", "Reserved handle")
 		}
 		return h, nil
 	}

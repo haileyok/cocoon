@@ -385,6 +385,11 @@ func TestNormalizeAndValidateHandleRefusesTheHostname(t *testing.T) {
 	if got, err := s.normalizeAndValidateHandle(context.Background(), "alice.example.social", "", ""); err != nil || got != "alice.example.social" {
 		t.Fatalf("a handle beside the hostname was refused: %q %v", got, err)
 	}
+	// Outside the handle domains it is like any other name.
+	s.config.Hostname = "pds.elsewhere.social"
+	if _, err := s.normalizeAndValidateHandle(context.Background(), "pds.elsewhere.social", "", ""); err == nil || xrpcErrorName(t, err) != "UnsupportedDomain" {
+		t.Fatalf("the PDS hostname outside the handle domains: %v", err)
+	}
 }
 
 // An account whose handle is one that is no longer given out keeps it: setting
