@@ -1,0 +1,234 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/internal/xrpc"
+	"github.com/haileyok/cocoon/models"
+	"github.com/labstack/echo/v4"
+	"gorm.io/gorm/clause"
+)
+
+// App passwords are the reference PDS's: a password for one app, that its
+// session can be told from the account's own, and that can be taken back
+// without changing that one. What such a session may not do:
+//
+//   - change who holds the account, or delete, move or suspend it, and make
+//     more app passwords (needsAccountPassword);
+//   - read or write direct messages, or create an account elsewhere, unless
+//     the app password is privileged (isPrivilegedMethod), whether through the
+//     proxy or with a service token;
+//   - see the account's personal details among its preferences.
+
+var errAppPasswordRevoked = errors.New("app password has been revoked")
+
+// maxAppPasswordName is more than any client allows and what Postgres can
+// index.
+const maxAppPasswordName = 1024
+
+// needsAccountPassword reports whether a request is for one of the methods that
+// the reference PDS opens only to its full access scope (ACCESS_FULL in
+// auth-scope.ts). It goes by the route echo matched, so that no spelling of a
+// method's name gets around it.
+func needsAccountPassword(e echo.Context) bool {
+	method, ok := strings.CutPrefix(e.Path(), "/xrpc/")
+	if !ok {
+		return false
+	}
+	return accountPasswordMethods[method] ||
+		strings.HasPrefix(method, "com.atproto.space.") || strings.HasPrefix(method, "com.atproto.memberspace.")
+}
+
+var accountPasswordMethods = map[string]bool{
+	"com.atproto.identity.requestPlcOperationSignature": true,
+	"com.atproto.identity.signPlcOperation":             true,
+	"com.atproto.repo.importRepo":                       true,
+	"com.atproto.server.activateAccount":                true,
+	"com.atproto.server.createAppPassword":              true,
+	"com.atproto.server.deactivateAccount":              true,
+	"com.atproto.server.getAccountInviteCodes":          true,
+	"com.atproto.server.requestAccountDelete":           true,
+	"com.atproto.server.requestEmailUpdate":             true,
+	"com.atproto.server.updateEmail":                    true,
+	// Not the reference's. It makes an account that this one controls.
+	createAgentNSID: true,
+}
+
+type AppPasswordResponse struct {
+	Name       string `json:"name"`
+	Password   string `json:"password,omitempty"`
+	CreatedAt  string `json:"createdAt"`
+	Privileged bool   `json:"privileged"`
+}
+
+func (s *Server) handleCreateAppPassword(e echo.Context) error {
+	ctx := e.Request().Context()
+	if e.Get("credentialKind") != credentialLegacyAccess {
+		return oauthNotSupported(e)
+	}
+	var req struct {
+		Name       string `json:"name"`
+		Privileged bool   `json:"privileged"`
+	}
+	if err := xrpc.Bind(e, "com.atproto.server.createAppPassword", &req); err != nil {
+		return xrpc.Write(e, err)
+	}
+	if len(req.Name) > maxAppPasswordName {
+		return xrpc.InvalidRequest(e, "name is too long")
+	}
+
+	secret := strings.ToLower(helpers.RandomVarchar(16))
+	secret = secret[:4] + "-" + secret[4:8] + "-" + secret[8:12] + "-" + secret[12:]
+	hash, err := password.Hash(secret)
+	if err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("hashing app password: %w", err))
+	}
+	row := models.AppPassword{
+		Did:          e.Get("did").(string),
+		Name:         req.Name,
+		PasswordHash: hash,
+		Tag:          appPasswordTag(e.Get("did").(string), secret),
+		Privileged:   req.Privileged,
+		CreatedAt:    time.Now().UTC().Truncate(time.Millisecond),
+	}
+	res := s.db.Create(ctx, &row, []clause.Expression{clause.OnConflict{DoNothing: true}})
+	if res.Error != nil {
+		return xrpc.InternalError(e, fmt.Errorf("storing app password: %w", res.Error))
+	}
+	if res.RowsAffected == 0 {
+		// The reference PDS answers 500 here.
+		return xrpc.InvalidRequest(e, "there is already an app password with this name")
+	}
+	return e.JSON(http.StatusOK, AppPasswordResponse{
+		Name:       row.Name,
+		Password:   secret,
+		CreatedAt:  httpclient.FormatISO8601(row.CreatedAt),
+		Privileged: row.Privileged,
+	})
+}
+
+func (s *Server) handleListAppPasswords(e echo.Context) error {
+	if !isPasswordSession(e) {
+		return oauthNotSupported(e)
+	}
+	var rows []models.AppPassword
+	if err := s.db.Raw(e.Request().Context(), "SELECT name, created_at, privileged FROM app_passwords WHERE did = ? ORDER BY created_at DESC, name",
+		nil, e.Get("did")).Scan(&rows).Error; err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("listing app passwords: %w", err))
+	}
+	passwords := make([]AppPasswordResponse, 0, len(rows))
+	for _, r := range rows {
+		passwords = append(passwords, AppPasswordResponse{Name: r.Name, CreatedAt: httpclient.FormatISO8601(r.CreatedAt), Privileged: r.Privileged})
+	}
+	return e.JSON(http.StatusOK, map[string]any{"passwords": passwords})
+}
+
+// handleRevokeAppPassword deletes an app password and ends the sessions begun
+// with it. As in the reference PDS, an app may revoke any of them, its own
+// too, and revoking one that doesn't exist is no error.
+func (s *Server) handleRevokeAppPassword(e echo.Context) error {
+	if !isPasswordSession(e) {
+		return oauthNotSupported(e)
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := xrpc.Bind(e, "com.atproto.server.revokeAppPassword", &req); err != nil {
+		return xrpc.Write(e, err)
+	}
+	if err := s.revokeAppPassword(e.Request().Context(), e.Get("did").(string), req.Name); err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("revoking app password: %w", err))
+	}
+	return e.NoContent(http.StatusOK)
+}
+
+func (s *Server) revokeAppPassword(ctx context.Context, did, name string) error {
+	return s.db.Transaction(ctx, func(tx *db.DB) error {
+		// In this order nothing slips through on Postgres. Beginning a session
+		// locks its app password's row, and refreshing one the session's, so
+		// each statement waits for those and the next one sees what they did.
+		for _, q := range []struct {
+			query string
+			args  []any
+		}{
+			{"DELETE FROM app_passwords WHERE did = ? AND name = ?", []any{did, name}},
+			{"DELETE FROM sessions WHERE did = ? AND app_password = ?", []any{did, name}},
+			{"DELETE FROM session_refresh_tokens WHERE did = ? AND session_id NOT IN (SELECT id FROM sessions WHERE did = ?)", []any{did, did}},
+		} {
+			if err := tx.Exec(ctx, q.query, nil, q.args...).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// findAppPassword returns the account's app password that secret is, or nil.
+func (s *Server) findAppPassword(ctx context.Context, did, secret string) (*models.AppPassword, error) {
+	if !isAppPasswordShaped(secret) {
+		return nil, nil
+	}
+	var rows []models.AppPassword
+	if err := s.db.Raw(ctx, "SELECT * FROM app_passwords WHERE did = ? AND tag = ?", nil, did, appPasswordTag(did, secret)).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		if password.Matches(rows[i].PasswordHash, secret) {
+			return &rows[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// holdAppPassword makes sure, in the transaction that begins a session, that
+// its app password hasn't been revoked since it was looked up, nor will be
+// before the transaction ends. Revoking it then finds the session.
+func holdAppPassword(ctx context.Context, tx *db.DB, app *models.AppPassword) error {
+	// This changes nothing: it is how to lock a row on both databases.
+	res := tx.Exec(ctx, "UPDATE app_passwords SET name = name WHERE did = ? AND name = ? AND password_hash = ?", nil, app.Did, app.Name, app.PasswordHash)
+	if res.Error == nil && res.RowsAffected == 0 {
+		return errAppPasswordRevoked
+	}
+	return res.Error
+}
+
+// isAppPasswordShaped reports whether secret could be an app password:
+// xxxx-xxxx-xxxx-xxxx in lower-case base32.
+func isAppPasswordShaped(secret string) bool {
+	if len(secret) != 19 {
+		return false
+	}
+	for i := range len(secret) {
+		c := secret[i]
+		if i%5 == 4 {
+			if c != '-' {
+				return false
+			}
+		} else if (c < 'a' || c > 'z') && (c < '2' || c > '7') {
+			return false
+		}
+	}
+	return true
+}
+
+// appPasswordTag is 16 bits of a hash. Knowing it leaves 64 of an app
+// password's 80 random bits to guess, at the slow hash's pace.
+func appPasswordTag(did, secret string) int {
+	sum := sha256.Sum256([]byte("cocoon app password\x00" + did + "\x00" + secret))
+	return int(binary.BigEndian.Uint16(sum[:]))
+}
+
+func oauthNotSupported(e echo.Context) error {
+	return xrpc.Fail(e, http.StatusForbidden, "ForbiddenError", "OAuth credentials are not supported for this endpoint")
+}

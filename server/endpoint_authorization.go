@@ -19,7 +19,18 @@ const (
 	credentialLegacyRefresh
 	credentialOAuth
 	credentialService
+	// credentialAppPassword is an access token from signing in with an app
+	// password. It is not full access, so it has to be let in where it may go.
+	credentialAppPassword
 )
+
+// isPasswordSession reports whether a request's credential is an access token
+// from signing in with a password, the account's or an app's. Those carry no
+// permissions of the kind OAuth tokens do.
+func isPasswordSession(e echo.Context) bool {
+	kind := e.Get("credentialKind")
+	return kind == credentialLegacyAccess || kind == credentialAppPassword
+}
 
 // authorizeEndpoint applies endpoint policy after authentication, before handler execution.
 func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error {
@@ -79,7 +90,7 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 		// Local preferences belong to the configured AppView, not the proxy audience.
 		aud := s.config.FallbackProxy
 		selected := e.Request().Header.Get("atproto-proxy")
-		if (kind != credentialLegacyAccess && kind != credentialOAuth) ||
+		if (!isPasswordSession(e) && kind != credentialOAuth) ||
 			(selected != "" && selected != aud) || !s.hasRPCScope(e, aud, nsid) {
 			return helpers.InsufficientScopeError(e, "rpc:"+nsid+"?aud="+url.QueryEscape(aud))
 		}
@@ -91,7 +102,7 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 }
 
 func (s *Server) hasEndpointScope(e echo.Context, required string) bool {
-	if e.Get("credentialKind") == credentialLegacyAccess {
+	if isPasswordSession(e) {
 		return true
 	}
 	if e.Get("credentialKind") != credentialOAuth {

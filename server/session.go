@@ -35,6 +35,9 @@ const (
 	refreshScope = "com.atproto.refresh"
 	// takendownScope marks a taken-down account's restricted access token.
 	takendownScope = "com.atproto.takendown"
+	// The scopes of a session begun with an app password; see app_password.go.
+	appPassScope           = "com.atproto.appPass"
+	appPassPrivilegedScope = "com.atproto.appPassPrivileged"
 )
 
 // errSessionEnded means a session token is genuine but no longer accepted.
@@ -52,10 +55,12 @@ func (s *Server) createSession(ctx context.Context, repo *models.Repo) (*Session
 
 // createSessionWithDB is createSession in the caller's transaction.
 func (s *Server) createSessionWithDB(ctx context.Context, database *db.DB, repo *models.Repo) (*Session, error) {
-	return s.createSessionWithScope(ctx, database, repo, accessScope)
+	return s.beginSession(ctx, database, repo, accessScope, nil)
 }
 
-func (s *Server) createSessionWithScope(ctx context.Context, database *db.DB, repo *models.Repo, scope string) (*Session, error) {
+// beginSession starts a session and signs its first tokens. If it is with an
+// app password that has just been revoked, it returns errAppPasswordRevoked.
+func (s *Server) beginSession(ctx context.Context, database *db.DB, repo *models.Repo, scope string, app *models.AppPassword) (*Session, error) {
 	now := time.Now().UTC()
 	sess := models.Session{
 		ID:             uuid.NewString(),
@@ -82,6 +87,12 @@ func (s *Server) createSessionWithScope(ctx context.Context, database *db.DB, re
 		return nil, err
 	}
 	err = database.Transaction(ctx, func(tx *db.DB) error {
+		if app != nil {
+			sess.AppPassword = &app.Name
+			if err := holdAppPassword(ctx, tx, app); err != nil {
+				return err
+			}
+		}
 		if err := tx.Create(ctx, &sess, nil).Error; err != nil {
 			return err
 		}

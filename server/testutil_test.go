@@ -73,6 +73,7 @@ func newTestServer(t *testing.T) *Server {
 		&models.InviteCode{},
 		&models.Session{},
 		&models.SessionRefreshToken{},
+		&models.AppPassword{},
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},

@@ -281,6 +281,7 @@ func TestUpgradeRollbackUpgrade(t *testing.T) {
 		mustMigrate(t, s)
 		refreshedNewNext := expectLive(t, s, "refreshed by the new version", refreshedNew)
 		begunNew := mustCreateSession(t, s, acct.Did)
+		addAppPassword(t, s, acct.Did, "app", false)
 		carolsNew := mustCreateSession(t, s, carol.Did)
 		for _, token := range []string{outNew.RefreshToken, outNewByAccess.AccessToken} {
 			if code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", token); code != 200 {
@@ -317,6 +318,10 @@ func TestUpgradeRollbackUpgrade(t *testing.T) {
 		old.signOut(t, outOld)
 		refreshedOldNext := old.refresh(t, acct.Did, refreshedOld)
 		begunOld := signIn()
+		// An account deleted there, without its app passwords.
+		dave := s.createTestAccount(t, "dave.pds.test")
+		addAppPassword(t, s, dave.Did, "app", false)
+		mustExec(t, s, "DELETE FROM repos WHERE did = ?", dave.Did)
 		// A password reset there.
 		mustExec(t, s, "UPDATE repos SET session_version = session_version + 1 WHERE did = ?", carol.Did)
 		mustExec(t, s, "DELETE FROM tokens WHERE did = ?", carol.Did)
@@ -325,6 +330,9 @@ func TestUpgradeRollbackUpgrade(t *testing.T) {
 		// Upgrade again.
 		mustMigrate(t, s)
 		expectEnded(t, s, "ExpiredToken", outNew, outNewByAccess, bobs, outOld, refreshedOld, carols, carolsNew)
+		if n := countRows(t, s, "SELECT COUNT(*) FROM app_passwords"); n != 1 {
+			t.Errorf("%d app passwords, want only that of the account that is left", n)
+		}
 		for what, sess := range map[string]*Session{
 			"idle": idle, "begun by the new version": begunNew, "refreshed by the new version": refreshedNewNext,
 			"begun during the rollback": begunOld, "refreshed during the rollback": refreshedOldNext,

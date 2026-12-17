@@ -40,6 +40,7 @@ func TestDeleteAccountRemovesGrants(t *testing.T) {
 	for _, a := range []*testAccount{gone, kept} {
 		mustCreateSession(t, s, a.Did)
 		legacy{s}.signIn(t, a.Did, accessScope, time.Now())
+		addAppPassword(t, s, a.Did, "app", false)
 		sub := a.Did
 		tok := provider.OauthToken{Sub: a.Did, ClientId: "https://client.example", Token: "at-" + a.Did, RefreshToken: "rt-" + a.Did, ExpiresAt: time.Now().Add(time.Hour)}
 		if err := s.db.Client().Create(&tok).Error; err != nil {
@@ -62,6 +63,7 @@ func TestDeleteAccountRemovesGrants(t *testing.T) {
 		{"session_refresh_tokens", "did = ?"},
 		{"tokens", "did = ?"},
 		{"refresh_tokens", "did = ?"},
+		{"app_passwords", "did = ?"},
 		{"oauth_tokens", "sub = ?"},
 		{"oauth_authorization_requests", "sub = ?"},
 		{"oauth_used_refresh_tokens", "token_hash = 'used-' || ?"},

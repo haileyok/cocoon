@@ -60,12 +60,27 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 		return next(e)
 	}
 
+	kind := credentialLegacyAccess
+	switch claims.Scope {
+	case accessScope, takendownScope:
+	case appPassScope, appPassPrivilegedScope:
+		kind = credentialAppPassword
+		if needsAccountPassword(e) {
+			return xrpc.InvalidToken(e, "Bad token scope")
+		}
+		if method, ok := xrpcMethod(e); ok && isPrivilegedMethod(method) && claims.Scope != appPassPrivilegedScope {
+			return xrpc.InvalidToken(e, "Bad token method")
+		}
+	default:
+		return xrpc.InvalidToken(e, "Bad token scope")
+	}
+
 	// A taken-down account signed in with allowTakendown holds a restricted
 	// session, accepted only on the methods the reference PDS opens to its
 	// com.atproto.takendown scope. Endpoint policy is permissive by default,
 	// so the restriction is enforced here, by path, rather than per route.
 	takendown := claims.Scope == takendownScope
-	if claims.Scope != accessScope && !takendown || takendown && !takendownSessionAllowed(e) {
+	if takendown && !takendownSessionAllowed(e) {
 		return xrpc.InvalidToken(e, "Bad token scope")
 	}
 
@@ -77,7 +92,7 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 	}
 
 	e.Set("repo", repo)
-	e.Set("credentialKind", credentialLegacyAccess)
+	e.Set("credentialKind", kind)
 	// On the methods it may reach, a takendown session acts as an access
 	// session; getServiceAuth narrows what it may mint.
 	e.Set("takendownSession", takendown)

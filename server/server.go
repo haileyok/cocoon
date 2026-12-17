@@ -793,6 +793,9 @@ func (s *Server) addRoutes() {
 	method("com.atproto.server.getSession", s.handleGetSession, session...)
 	method("com.atproto.server.refreshSession", s.handleRefreshSession, session...)
 	method("com.atproto.server.deleteSession", s.handleDeleteSession, session...)
+	method("com.atproto.server.createAppPassword", s.handleCreateAppPassword, session...)
+	method("com.atproto.server.listAppPasswords", s.handleListAppPasswords, session...)
+	method("com.atproto.server.revokeAppPassword", s.handleRevokeAppPassword, session...)
 	method("com.atproto.identity.getRecommendedDidCredentials", s.handleGetRecommendedDidCredentials, session...)
 	method("com.atproto.identity.updateHandle", s.handleIdentityUpdateHandle, session...)
 	method("com.atproto.identity.requestPlcOperationSignature", s.handleIdentityRequestPlcOperationSignature, session...)
@@ -856,6 +859,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.InviteCode{},
 		&models.Session{},
 		&models.SessionRefreshToken{},
+		&models.AppPassword{},
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},

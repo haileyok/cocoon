@@ -89,13 +89,25 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	if repo.Repo.Did == "" {
 		repo.Password = unknownAccountHash
 	}
+	wrong := false
 	if err := bcrypt.CompareHashAndPassword([]byte(repo.Password), []byte(req.Password)); err != nil {
 		if err != bcrypt.ErrMismatchedHashAndPassword {
 			logger.Error("error comparing hash and password", "error", err)
 		}
-		return wrongCredentials(e)
+		wrong = true
 	}
 	if repo.Repo.Did == "" {
+		return wrongCredentials(e)
+	}
+	// As in the reference PDS, an app password doesn't open a taken-down
+	// account, not even for a restricted session.
+	var app *models.AppPassword
+	if wrong && !repo.Repo.TakenDown() {
+		if app, err = s.findAppPassword(ctx, repo.Repo.Did, req.Password); err != nil {
+			return xrpc.InternalError(e, fmt.Errorf("looking up app password: %w", err))
+		}
+	}
+	if wrong && app == nil {
 		return wrongCredentials(e)
 	}
 
@@ -111,10 +123,15 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	if req.AuthFactorToken != nil {
 		token = *req.AuthFactorToken
 	}
-	if !hasSecondFactor && token != "" {
-		return secondFactorXrpcError(e, secondFactorInvalid, "")
+	// An app password needs no code. It is for apps that can't ask for one, and
+	// only a session that has been past this check can make one. As in the
+	// reference PDS, a code that is sent all the same has to be right.
+	res := secondFactorOK
+	if token != "" && !hasSecondFactor {
+		res = secondFactorInvalid
+	} else if token != "" || app == nil {
+		res, err = s.checkSecondFactor(ctx, &repo, token)
 	}
-	res, err := s.checkSecondFactor(ctx, &repo, token)
 	if errors.Is(err, errYubiCloudUnavailable) {
 		return xrpc.Fail(e, http.StatusServiceUnavailable, "YubiKeyCheckUnavailable",
 			"Couldn't check your YubiKey with Yubico right now. Try again shortly, or use another sign-in method.")
@@ -147,7 +164,14 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 		scope = takendownScope
 	}
 
-	sess, err := s.createSessionWithScope(ctx, s.db, &repo.Repo, scope)
+	if app != nil {
+		scope = app.Scope()
+	}
+
+	sess, err := s.beginSession(ctx, s.db, &repo.Repo, scope, app)
+	if errors.Is(err, errAppPasswordRevoked) {
+		return wrongCredentials(e)
+	}
 	if err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("creating session: %w", err))
 	}

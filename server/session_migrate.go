@@ -28,6 +28,10 @@ func migrateSessions(gdb *gorm.DB, now time.Time) error {
 		if err := tx.Exec("DELETE FROM sessions WHERE legacy = ?", true).Error; err != nil {
 			return err
 		}
+		// Nor does it know of app passwords, if it deleted an account.
+		if err := tx.Exec("DELETE FROM app_passwords WHERE NOT EXISTS (SELECT 1 FROM repos r WHERE r.did = app_passwords.did)").Error; err != nil {
+			return err
+		}
 		// Refresh tokens first: a session that has one lasts longer than its
 		// access token.
 		if err := copyLegacyRefreshTokens(tx, now); err != nil {

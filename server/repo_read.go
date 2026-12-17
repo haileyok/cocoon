@@ -93,7 +93,7 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 		// Only verified account sessions grant access to an inactive owner's data.
 		owner := func(e echo.Context) error {
 			kind := e.Get("credentialKind")
-			if e.Get("did") != did || (kind != credentialLegacyAccess && kind != credentialOAuth) {
+			if e.Get("did") != did || (!isPasswordSession(e) && kind != credentialOAuth) {
 				return deny()
 			}
 			return allow(e)

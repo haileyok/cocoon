@@ -63,6 +63,10 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 		return e.JSON(400, map[string]string{"error": "InvalidToken", "message": "Bad token scope"})
 	}
 
+	if e.Get("credentialKind") == credentialAppPassword && isPrivilegedMethod(req.Lxm) && requestSession(e).Scope != appPassPrivilegedScope {
+		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "insufficient access to request a service auth token for the following method: " + req.Lxm})
+	}
+
 	if !s.hasRPCScope(e, req.Aud, req.Lxm) {
 		lxm := req.Lxm
 		if lxm == "" {

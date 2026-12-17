@@ -137,10 +137,8 @@ func TestProtectedMethodsNeedASession(t *testing.T) {
 	// And the proxy forwards none of them. (Without a session the request
 	// is already refused before the proxy, with 401.)
 	for _, target := range []string{
-		"/xrpc/com.atproto.server.createAppPassword",
-		"/xrpc/com.atproto.server.listAppPasswords",
 		"/xrpc/com.atproto.admin.sendEmail",
-		"/xrpc/com.atproto.server.LISTAPPPASSWORDS",
+		"/xrpc/com.atproto.admin.SENDEMAIL",
 	} {
 		h := map[string]string{"atproto-proxy": headers["atproto-proxy"], "Authorization": session["Authorization"]}
 		w := serve(s, http.MethodPost, target, "{}", h)

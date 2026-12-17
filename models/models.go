@@ -175,6 +175,9 @@ type Session struct {
 	SessionVersion int64 `gorm:"not null;default:0"`
 	// Scope is the access tokens' scope.
 	Scope string `gorm:"not null"`
+	// AppPassword is the name of the app password it began with, if it did.
+	// Revoking that ends the session.
+	AppPassword *string
 	// Legacy means the session's tokens are still the pair an earlier version
 	// issued, whose rows are in tokens and refresh_tokens as well. Its first
 	// refresh ends that.
@@ -196,6 +199,27 @@ type SessionRefreshToken struct {
 	NextID    *string
 	CreatedAt time.Time `gorm:"not null"`
 	ExpiresAt time.Time `gorm:"index;not null"`
+}
+
+// AppPassword is a password made for one app, which lets it do less than the
+// account's own. It stays when that one changes.
+type AppPassword struct {
+	Did          string `gorm:"primaryKey"`
+	Name         string `gorm:"primaryKey"`
+	PasswordHash string `gorm:"not null"`
+	// Tag is a few bits of a fast hash of the password, so that signing in
+	// doesn't have to compare the slow hash of every one the account has.
+	Tag        int       `gorm:"not null"`
+	Privileged bool      `gorm:"not null;default:false"`
+	CreatedAt  time.Time `gorm:"not null"`
+}
+
+// Scope is the scope of access tokens from signing in with it.
+func (p *AppPassword) Scope() string {
+	if p.Privileged {
+		return "com.atproto.appPassPrivileged"
+	}
+	return "com.atproto.appPass"
 }
 
 // Token and RefreshToken are where versions before Session kept session tokens.
