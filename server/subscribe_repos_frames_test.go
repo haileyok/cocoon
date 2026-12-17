@@ -207,3 +207,53 @@ func TestEventSeqRangeReadsTheEndsOnly(t *testing.T) {
 		}
 	}
 }
+
+// Cursor 0 asks for every event. It is only outdated once some are gone.
+func TestSubscribeReposFromTheStart(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, _ *testAccount) {
+		if err := s.db.Exec(t.Context(), "DELETE FROM event_records", nil).Error; err != nil {
+			t.Fatal(err)
+		}
+		restart := func() {
+			t.Helper()
+			var err error
+			if s.evtpersister, err = NewDbPersister(s.db.Client(), time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			s.evtman = firehose.NewEventManager(s.evtpersister)
+		}
+		restart()
+		oldest, _ := seedEvents(t, s, 3)
+		url := startSubscribeReposServer(t, s)
+		first := func(cursor int64) string {
+			t.Helper()
+			c := dialSubscribeRepos(t, url, &cursor)
+			defer c.Close()
+			return readWSFrame(t, c).header.MsgType
+		}
+
+		for range 2 {
+			if got := first(0); got != "#account" {
+				t.Errorf("cursor 0 with every event stored got %s first, want the events", got)
+			}
+			// This one was handed out by some other database.
+			if got := first(oldest - 100); got != "#info" {
+				t.Errorf("a cursor from before the first event got %s first, want the notice", got)
+			}
+			restart() // remembers where the events started
+		}
+		if err := s.db.Exec(t.Context(), "DELETE FROM event_records WHERE seq = ?", nil, oldest).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got := first(0); got != "#info" {
+			t.Errorf("cursor 0 with an event pruned got %s first, want the notice", got)
+		}
+		// A database that has events from before the start was recorded.
+		if err := s.db.Exec(t.Context(), "DELETE FROM event_log_starts", nil).Error; err != nil {
+			t.Fatal(err)
+		}
+		if got := first(0); got != "#info" {
+			t.Errorf("cursor 0 with an unknown start got %s first, want the notice", got)
+		}
+	})
+}

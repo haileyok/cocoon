@@ -337,26 +337,34 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 			// Every event from here on is new to this consumer, whatever its
 			// seq: join at the tip (0 when the store is empty).
 			since = &newest
-		} else {
-			switch {
-			case *since+1 < oldest:
-				// The consumer asked for events we have already pruned. The
-				// precise question is whether its *next* event still exists: it
-				// has seen everything up to `since`, so it needs `since+1`
-				// onward, and if `since+1` is below our floor then the events in
-				// [since+1, oldest) are gone. A cursor at exactly oldest-1 is
-				// therefore not behind at all — it needs `oldest`, which we still
-				// hold — and warning there would be a false alarm that grows
-				// likelier as retention trims the bottom of the range.
-				//
-				// (The reference PDS warns when the next needed event is older
-				// than a wall-clock backfill limit, which fires while the event
-				// is still present. Keying off the retained floor instead warns
-				// only once the event is genuinely unservable.)
-				//
-				// Playback will serve from the oldest retained event, silently
-				// skipping the gap; the info frame is how the consumer learns
-				// that happened.
+		} else if *since+1 < oldest {
+			// The consumer asked for events we have already pruned. The
+			// precise question is whether its *next* event still exists: it
+			// has seen everything up to `since`, so it needs `since+1`
+			// onward, and if `since+1` is below our floor then the events in
+			// [since+1, oldest) are gone. A cursor at exactly oldest-1 is
+			// therefore not behind at all — it needs `oldest`, which we still
+			// hold — and warning there would be a false alarm that grows
+			// likelier as retention trims the bottom of the range.
+			//
+			// (The reference PDS warns when the next needed event is older
+			// than a wall-clock backfill limit, which fires while the event
+			// is still present. Keying off the retained floor instead warns
+			// only once the event is genuinely unservable.)
+			//
+			// Cursor 0 asks for everything, and seqs do not start at 1 here, so
+			// it is only behind if something was pruned. Any other cursor below
+			// the floor came from an event that this database doesn't have.
+			all := false
+			if *since <= 0 {
+				if all, err = s.evtpersister.holdsFirstEvent(ctx, oldest); err != nil {
+					logger.Error("unable to read the first event seq", "error", err)
+				}
+			}
+			// Playback will serve from the oldest retained event, silently
+			// skipping the gap; the info frame is how the consumer learns
+			// that happened.
+			if !all {
 				logger.Warn("cursor is older than the oldest retained event",
 					"cursor", *since, "oldest", oldest)
 				if err := writeInfoFrame(conn, "OutdatedCursor",

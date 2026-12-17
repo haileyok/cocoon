@@ -262,6 +262,14 @@ type ReservedKey struct {
 	CreatedAt  time.Time `gorm:"index"`
 }
 
+// EventLogStart is the seq of the first event that this database could hold,
+// in one row. If the oldest event stored has it, none was pruned. A database
+// from before this was recorded has no row.
+type EventLogStart struct {
+	ID  int64 `gorm:"primaryKey;autoIncrement:false"`
+	Seq int64
+}
+
 type EventRecord struct {
 	Seq int64 `gorm:"primaryKey;autoIncrement:false"`
 	// CreatedAt is indexed for the retention sweep, which selects by it.
