@@ -253,7 +253,7 @@ func TestOauthTokenRefreshRotation(t *testing.T) {
 			if successes != 1 || countOauthTokens(t, s) != wantSessions {
 				t.Fatalf("got %d successful responses and %d sessions, want 1 and %d", successes, countOauthTokens(t, s), wantSessions)
 			}
-			wantScope := auth.Parameters.Scope + " repo:com.example.record?action=create"
+			const wantScope = "repo:com.example.record?action=create atproto"
 			if response.TokenType != "DPoP" || response.Sub != account.Did || response.Scope != wantScope || response.RefreshToken == token.RefreshToken {
 				t.Fatalf("incorrect rotated credentials: %+v", response)
 			}

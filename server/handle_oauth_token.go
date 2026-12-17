@@ -554,22 +554,32 @@ func scopeResource(raw string) string {
 	return resource
 }
 
-// expandScopes is issueScope for display, as on the consent screen: a space
-// type whose declaration can't be resolved leaves its grant as it is instead
-// of failing.
+// expandScopes is issueScope for display, as on the consent screen: the
+// include: scopes stay, so the screen can name the sets, and what can't be
+// resolved is left as it is instead of failing.
 func (s *Server) expandScopes(ctx context.Context, rawScope, userDid string) string {
-	out, _ := s.issueScope(ctx, rawScope, userDid)
-	return out
+	issued, _ := s.issueScope(ctx, rawScope, userDid)
+	var out []string
+	for _, raw := range strings.Fields(rawScope) {
+		if scopeResource(raw) == scopes.ResourceInclude {
+			out = append(out, raw)
+		}
+	}
+	for _, raw := range strings.Fields(issued) {
+		if !slices.Contains(out, raw) {
+			out = append(out, raw)
+		}
+	}
+	return strings.Join(out, " ")
 }
 
-// issueScope parses a raw scope string, resolves any include: scopes via
-// the permission-set resolver, and appends the expanded granular scopes
-// alongside the originals. An include: scope only contributes the
-// permissions its set may grant under the set's namespace authority (see
-// scopes.IncludedScopes). With no resolver, include: scopes are left
-// unexpanded; tokens that don't parse pass through as they are. Space
-// grants are then
-// finished for userDid, as the reference does at issuance: bare
+// issueScope turns the scope a client requested into the one a token is
+// issued, as the reference's buildTokenScope does: it replaces each include:
+// scope with the permissions its set may grant under the set's namespace
+// authority (see scopes.IncludedScopes), and puts those first. With no
+// resolver, include: scopes are left unexpanded; scopes that don't parse
+// pass through as they are. Space
+// grants are then finished for userDid: bare
 // space:<type> grants gain the type's declared collections, and a "self"
 // authority resolves to the user.
 //
@@ -582,16 +592,16 @@ func (s *Server) issueScope(ctx context.Context, rawScope, userDid string) (stri
 	if s.scopeResolver == nil {
 		return s.finishSpaceScopes(ctx, strings.Fields(rawScope), userDid)
 	}
-	var out []string
+	var included, out []string
 	var resolveErr error
 	for _, raw := range strings.Fields(rawScope) {
-		out = append(out, raw)
 		// A token that doesn't parse (say, an include: an older parser
 		// accepted) passes through unexpanded, as the reference's
 		// buildTokenScope passes it through, without costing the rest
 		// of the scope its expansion.
 		sc, err := scopes.Parse(raw)
 		if err != nil || sc.Resource != scopes.ResourceInclude {
+			out = append(out, raw)
 			continue
 		}
 		ps, err := s.scopeResolver.ResolvePermissionSet(ctx, sc.Nsid)
@@ -608,7 +618,7 @@ func (s *Server) issueScope(ctx context.Context, rawScope, userDid string) (stri
 		}
 		// Only what the set may grant under its own namespace authority,
 		// as the reference's IncludeScope decides.
-		out = append(out, scopes.IncludedScopes(sc, ps)...)
+		included = append(included, scopes.IncludedScopes(sc, ps)...)
 		// Space permissions, which indigo's permission-set schema doesn't
 		// model, resolve separately.
 		if sr, ok := s.scopeResolver.(scopes.SpacePermissionSetResolver); ok {
@@ -617,11 +627,11 @@ func (s *Server) issueScope(ctx context.Context, rawScope, userDid string) (stri
 				resolveErr = fmt.Errorf("include scope %q space permissions could not be resolved: %w", sc.Raw, err)
 			}
 			for _, p := range perms {
-				out = append(out, p.String())
+				included = append(included, p.String())
 			}
 		}
 	}
-	scope, err := s.finishSpaceScopes(ctx, out, userDid)
+	scope, err := s.finishSpaceScopes(ctx, append(included, out...), userDid)
 	if resolveErr != nil {
 		return scope, resolveErr
 	}

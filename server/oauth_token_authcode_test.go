@@ -287,7 +287,7 @@ func TestOauthCodeExchangeSingleUse(t *testing.T) {
 			auth, form := authorizationCodeFixture(t, s, account)
 			wantJkt := *auth.Parameters.DpopJkt
 			auth.Parameters.Scope = "atproto include:com.example.permissions"
-			wantScope := auth.Parameters.Scope + " repo:com.example.record?action=create"
+			const wantScope = "repo:com.example.record?action=create atproto"
 			s.scopeResolver = codeExchangeResolver(func(context.Context) {})
 			if name == "bound at exchange" {
 				auth.Parameters.DpopJkt = nil
@@ -394,7 +394,7 @@ func TestOauthTokenDatabaseScopes(t *testing.T) {
 	s.seedGenesisRepo(t, account.Did, account.SigningKey)
 	auth, form := authorizationCodeFixture(t, s, account)
 	auth.Parameters.Scope = "atproto include:com.example.permissions"
-	wantScope := auth.Parameters.Scope + " repo:com.example.record?action=create"
+	const wantScope = "repo:com.example.record?action=create atproto"
 	s.scopeResolver = codeExchangeResolver(func(context.Context) {})
 	if err := s.db.Create(t.Context(), &auth, nil).Error; err != nil {
 		t.Fatal(err)
