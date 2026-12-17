@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/provider"
@@ -97,21 +98,32 @@ func authorizationRefusal(req *provider.OauthAuthorizationRequest, clientID *str
 }
 
 // denyAuthorization ends a request by telling the client that access was
-// denied, and why. The reference also deletes a request that was already
-// authorized. Keep that one: its code may be on its way to the client, and the
-// user may only have reloaded the page.
+// denied, and why.
 func (s *Server) denyAuthorization(e echo.Context, logger *slog.Logger, req *provider.OauthAuthorizationRequest, description string) error {
+	return s.endAuthorization(e, logger, req, "access_denied", description)
+}
+
+// endAuthorization deletes a request and tells the client why. The reference
+// also deletes a request that was already authorized. Keep that one: its code
+// may be on its way to the client, and the user may only have reloaded the
+// page.
+func (s *Server) endAuthorization(e echo.Context, logger *slog.Logger, req *provider.OauthAuthorizationRequest, code, description string) error {
 	if description != requestAlreadyAuthorized {
 		if err := s.db.Exec(e.Request().Context(), "DELETE FROM oauth_authorization_requests WHERE request_id = ?", nil, req.RequestId).Error; err != nil {
 			logger.Error("deleting refused authorization request", "error", err)
 		}
 	}
-	return s.sendToClient(e, &req.Parameters, accessDenied(description))
+	return s.sendToClient(e, &req.Parameters, url.Values{"error": {code}, "error_description": {description}})
 }
 
-func accessDenied(description string) url.Values {
-	return url.Values{"error": {"access_denied"}, "error_description": {description}}
-}
+// accountPrompts are the values of prompt with which a client asks that the
+// user sign in or choose an account, even if one is signed in already. Cocoon
+// has no page to create an account, so for "create" the user signs in too.
+var accountPrompts = []string{"login", "select_account", "create"}
+
+// promptedParam is added to the authorize page's address once the user has
+// been asked, which the sign-in pages then send them back to.
+const promptedParam = "prompted"
 
 func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 	ctx := e.Request().Context()
@@ -173,7 +185,7 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 		return s.authorizeFailed(e, logger, "binding authorization request to the browser", res.Error)
 	}
 	if res.RowsAffected == 0 { // another browser came first just now
-		return s.sendToClient(e, &req.Parameters, accessDenied(requestFromAnotherDevice))
+		return s.sendToClient(e, &req.Parameters, url.Values{"error": {"access_denied"}, "error_description": {requestFromAnotherDevice}})
 	}
 
 	client, err := s.oauthProvider.ClientManager.GetClient(ctx, req.ClientId)
@@ -187,31 +199,70 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 		return s.authorizeFailed(e, logger, "reading browser session", err)
 	}
 
-	hasLoginHint := req.Parameters.LoginHint != nil && *req.Parameters.LoginHint != ""
-	if hasLoginHint {
-		did, err := s.resolveLoginHintToDid(ctx, *req.Parameters.LoginHint)
-		if err != nil || !slices.Contains(getSessionDids(sess), did) {
-			return e.Redirect(303, "/account/signin?"+e.QueryParams().Encode())
-		}
-
-		setActiveSessionDid(sess, did)
-		s.applyAccountSessionOptions(sess, int(AccountSessionMaxAge.Seconds()))
-		if err := sess.Save(e.Request(), e.Response()); err != nil {
-			return s.authorizeFailed(e, logger, "saving browser session", err)
-		}
-	}
-
-	repo, _, accounts, err := s.getSessionRepoAndAccountsFromSessionOrErr(e, ctx, sess)
-	if err != nil {
-		if !errors.Is(err, ErrSessionUnauthenticated) {
-			return s.authorizeFailed(e, logger, "reading signed-in accounts", err)
-		}
-		return e.Redirect(303, "/account/signin?"+e.QueryParams().Encode())
-	}
-
 	appName := strings.TrimSpace(client.Metadata.ClientName)
 	if appName == "" {
 		appName = clientHost(client.Metadata.ClientID)
+	}
+
+	repo, _, accounts, err := s.getSessionRepoAndAccountsFromSessionOrErr(e, ctx, sess)
+	if err != nil && !errors.Is(err, ErrSessionUnauthenticated) {
+		return s.authorizeFailed(e, logger, "reading signed-in accounts", err)
+	}
+	prompt := ""
+	if req.Parameters.Prompt != nil {
+		prompt = *req.Parameters.Prompt
+	}
+	// Public clients get the sign-in page instead: on the reference their
+	// select_account counts as "consent".
+	if prompt == "select_account" && len(accounts) == 0 && req.ClientAuth.Method != "none" {
+		return s.endAuthorization(e, logger, req, "account_selection_required", "Account selection required")
+	}
+
+	hasLoginHint := req.Parameters.LoginHint != nil && *req.Parameters.LoginHint != ""
+	if hasLoginHint {
+		// Only the account the client named will do.
+		did, err := s.resolveLoginHintToDid(ctx, *req.Parameters.LoginHint)
+		accounts = slices.DeleteFunc(accounts, func(a models.RepoActor) bool { return err != nil || a.Repo.Did != did })
+		repo = nil
+		if len(accounts) == 1 {
+			repo = &accounts[0]
+			setActiveSessionDid(sess, did)
+			s.applyAccountSessionOptions(sess, int(AccountSessionMaxAge.Seconds()))
+			if err := sess.Save(e.Request(), e.Response()); err != nil {
+				return s.authorizeFailed(e, logger, "saving browser session", err)
+			}
+		}
+	}
+
+	// The client asks for an answer without any page. It never gets a code
+	// this way, because consent isn't remembered.
+	if prompt == "none" {
+		if hasLoginHint && repo != nil && !repo.Repo.Deactivated {
+			return s.endAuthorization(e, logger, req, "consent_required", "User consent required")
+		}
+		return s.endAuthorization(e, logger, req, "login_required", "Login is required")
+	}
+
+	if slices.Contains(accountPrompts, prompt) && !e.QueryParams().Has(promptedParam) {
+		username := ""
+		if hasLoginHint {
+			username = *req.Parameters.LoginHint
+		}
+		if prompt == "login" {
+			accounts = nil // being signed in already isn't enough
+		}
+		q := e.QueryParams()
+		q.Set(promptedParam, "1")
+		return e.Render(200, "signin.html", map[string]any{
+			"QueryParams": q.Encode(),
+			"Accounts":    accounts,
+			"AppName":     appName,
+			"Username":    username,
+			"Hostname":    s.config.Hostname,
+		})
+	}
+	if repo == nil {
+		return e.Redirect(303, "/account/signin?"+queryParams)
 	}
 
 	consentScopes, permissions := s.consentScopes(ctx, req.Parameters.Scope, repo.Repo.Did)
@@ -274,6 +325,9 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 		}
 		// Keep the OAuth request so signing in again returns to it.
 		q := url.Values{"client_id": {authReq.ClientId}, "request_uri": {req.RequestUri}}
+		if authReq.Parameters.Prompt != nil && slices.Contains(accountPrompts, *authReq.Parameters.Prompt) {
+			q.Set(promptedParam, "1")
+		}
 		return e.Redirect(303, "/account/signin?"+q.Encode())
 	}
 

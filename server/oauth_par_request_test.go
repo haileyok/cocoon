@@ -192,16 +192,13 @@ func TestParStoredRequest(t *testing.T) {
 	delete(one, "redirect_uri")
 	one["login_hint"] = "Alice.Example.COM"
 	one["unknown"] = []int{1}
+	one["prompt"] = "select_account"
 	if rec := pushParJSON(t, s, one); rec.Code != 201 {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	got := latestAuthRequest(t, s)
-	if got.State != nil || got.RedirectURI != "http://127.0.0.1/cb" || got.LoginHint == nil || *got.LoginHint != "alice.example.com" {
+	if got.State != nil || got.RedirectURI != "http://127.0.0.1/cb" || got.LoginHint == nil || *got.LoginHint != "alice.example.com" || got.Prompt == nil || *got.Prompt != "select_account" {
 		t.Errorf("stored %+v", got)
-	}
-	// Anyone can be a public client, so the user is always asked.
-	if got.Prompt == nil || *got.Prompt != "consent" {
-		t.Errorf("stored prompt %v, want consent", got.Prompt)
 	}
 	// With nothing to say about state, the redirect back says nothing.
 	redirect := s.authorizeRedirectURL(&got, url.Values{"code": {"c"}})

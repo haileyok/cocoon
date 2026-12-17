@@ -207,15 +207,11 @@ func checkAuthorizationRequest(c *client.Client, confidential bool, p *authoriza
 	}
 
 	// Anyone can claim to be a public client, so one can't sign a user in
-	// without asking them.
-	if !confidential {
-		if req.Prompt != nil && *req.Prompt == "none" {
-			return nil, invalidRequest("Public clients are not allowed to use silent-sign-on")
-		}
-		if req.Prompt == nil || *req.Prompt != "create" {
-			consent := "consent"
-			req.Prompt = &consent
-		}
+	// without asking them. The reference also turns a public client's other
+	// prompts into "consent". There is no need to here: the authorize page
+	// always asks for consent.
+	if !confidential && req.Prompt != nil && *req.Prompt == "none" {
+		return nil, invalidRequest("Public clients are not allowed to use silent-sign-on")
 	}
 
 	if req.LoginHint != nil {

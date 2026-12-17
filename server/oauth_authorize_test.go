@@ -1,6 +1,7 @@
 package server
 
 import (
+	"html"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -129,6 +130,99 @@ func TestAuthorizeBindsRequestToBrowser(t *testing.T) {
 				t.Errorf("%d requests left, want only req-2", n)
 			}
 		})
+	}
+}
+
+// prompt says which page the user sees first, or that they must see none.
+func TestAuthorizePrompt(t *testing.T) {
+	s, acct, cookie := manageServer(t)
+	attachOauthProvider(t, s)
+	other := s.createTestAccount(t, "second.pds.test")
+	const clientID = "http://localhost"
+	for _, tt := range []struct {
+		name, prompt, hint string
+		public, signedOut  bool
+		// page is the title of the page shown, or the error the client gets.
+		page                string
+		offersSignedIn      bool
+		errCode, errMessage string
+	}{
+		{name: "login", prompt: "login", page: "Sign in"},
+		{name: "login with hint", prompt: "login", hint: acct.Handle, page: "Sign in"},
+		{name: "select_account", prompt: "select_account", page: "Sign in", offersSignedIn: true},
+		{name: "select_account, public client", prompt: "select_account", public: true, page: "Sign in", offersSignedIn: true},
+		{name: "select_account with hint", prompt: "select_account", hint: acct.Did, page: "Sign in", offersSignedIn: true},
+		{name: "select_account with another's hint", prompt: "select_account", hint: other.Handle, page: "Sign in"},
+		{name: "select_account, signed out", prompt: "select_account", signedOut: true, errCode: "account_selection_required", errMessage: "Account selection required"},
+		{name: "select_account, public client, signed out", prompt: "select_account", public: true, signedOut: true, page: "Sign in"},
+		{name: "create", prompt: "create", page: "Sign in", offersSignedIn: true},
+		{name: "consent", prompt: "consent", page: "Allow"},
+		{name: "none given", page: "Allow"},
+		{name: "none", prompt: "none", errCode: "login_required", errMessage: "Login is required"},
+		{name: "none with hint", prompt: "none", hint: acct.Handle, errCode: "consent_required", errMessage: "User consent required"},
+		{name: "none with another's hint", prompt: "none", hint: other.Did, errCode: "login_required", errMessage: "Login is required"},
+		{name: "none, signed out", prompt: "none", hint: acct.Handle, signedOut: true, errCode: "login_required", errMessage: "Login is required"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			insertAuthRequest(t, s, tt.name, func(r *provider.OauthAuthorizationRequest) {
+				r.ClientId, r.ClientAuth.Method = clientID, "private_key_jwt"
+				if tt.public {
+					r.ClientAuth.Method = "none"
+				}
+				if tt.prompt != "" {
+					r.Parameters.Prompt = &tt.prompt
+				}
+				if tt.hint != "" {
+					r.Parameters.LoginHint = &tt.hint
+				}
+			})
+			browser := cookie
+			if tt.signedOut {
+				browser = nil
+			}
+			w := browserDo(s, browser, "GET", authorizePath(clientID, tt.name), nil)
+			if tt.errCode != "" {
+				assertAuthorizeError(t, w, tt.errCode, tt.errMessage)
+				return
+			}
+			body := w.Body.String()
+			if w.Code != 200 || !strings.Contains(body, "<title>"+tt.page) {
+				t.Fatalf("%d %s %s", w.Code, w.Header().Get("Location"), body)
+			}
+			if tt.page == "Sign in" && strings.Contains(body, acct.Did) != tt.offersSignedIn {
+				t.Errorf("offers the signed-in account: %t, want %t", !tt.offersSignedIn, tt.offersSignedIn)
+			}
+			if tt.hint != "" && !strings.Contains(body, `value="`+tt.hint+`"`) {
+				t.Errorf("the form isn't filled in with %s", tt.hint)
+			}
+		})
+	}
+}
+
+// After the user has signed in as a prompt asks, they get the consent page.
+func TestAuthorizePromptEndsInConsent(t *testing.T) {
+	s, acct, cookie := manageServer(t)
+	attachOauthProvider(t, s)
+	insertAuthRequest(t, s, "req-1", func(r *provider.OauthAuthorizationRequest) {
+		r.ClientId, r.Parameters.Prompt = "http://localhost", strPtr("login")
+	})
+	w := browserDo(s, cookie, "GET", authorizePath("http://localhost", "req-1"), nil)
+	device := w.Result().Cookies()[0]
+	query := queryParamsField.FindStringSubmatch(w.Body.String())
+	if query == nil {
+		t.Fatalf("no sign-in form: %d %s", w.Code, w.Body.String())
+	}
+	w = sameOriginPost(s, cookie, "/account/signin", url.Values{"username": {acct.Handle}, "password": {acct.Password}, "query_params": {html.UnescapeString(query[1])}})
+	if w.Code != 303 {
+		t.Fatalf("sign-in: %d %s", w.Code, w.Body.String())
+	}
+	r := httptest.NewRequest("GET", w.Header().Get("Location"), nil)
+	r.AddCookie(sessionCookieFrom(s, w, cookie))
+	r.AddCookie(device)
+	w = httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "<title>Allow") {
+		t.Errorf("after signing in: %d %s", w.Code, w.Body.String())
 	}
 }
 
