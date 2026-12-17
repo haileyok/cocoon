@@ -30,7 +30,6 @@ import (
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/urfave/cli/v2"
 	"gorm.io/driver/postgres"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -812,7 +811,8 @@ func newDb(cmd *cli.Context) (*gorm.DB, error) {
 		if dbName == "" {
 			dbName = "cocoon.db"
 		}
-		return gorm.Open(sqlite.New(sqlite.Config{DriverName: server.SQLiteDriverName, DSN: dbName}), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
+		// Commands write a little and then exit, so wait for the disk.
+		return gorm.Open(server.SQLiteDialector(dbName, true), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
 	}
 }
 
