@@ -207,7 +207,7 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 		q := url.Values{}
 		q.Set("error", "access_denied")
 		q.Set("error_description", "The user denied the request")
-		return e.Redirect(303, s.authorizeRedirectURL(&authReq.Parameters, q))
+		return s.sendToClient(e, &authReq.Parameters, q)
 	}
 
 	if time.Now().After(authReq.ExpiresAt) {
@@ -229,5 +229,5 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 
 	q := url.Values{}
 	q.Set("code", code)
-	return e.Redirect(303, s.authorizeRedirectURL(&authReq.Parameters, q))
+	return s.sendToClient(e, &authReq.Parameters, q)
 }

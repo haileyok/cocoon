@@ -519,7 +519,7 @@ func TestAccountRevokeOnlyTouchesOwnSessions(t *testing.T) {
 
 func itoa(n uint) string { return strconv.FormatUint(uint64(n), 10) }
 
-func insertAuthRequest(t *testing.T, s *Server, id string) {
+func insertAuthRequest(t *testing.T, s *Server, id string, edit ...func(*provider.OauthAuthorizationRequest)) {
 	t.Helper()
 	req := provider.OauthAuthorizationRequest{
 		RequestId: id,
@@ -531,6 +531,9 @@ func insertAuthRequest(t *testing.T, s *Server, id string) {
 			Scope:        "atproto",
 		},
 		ExpiresAt: time.Now().Add(time.Minute),
+	}
+	for _, f := range edit {
+		f(&req)
 	}
 	if err := s.db.Create(context.Background(), &req, nil).Error; err != nil {
 		t.Fatal(err)
