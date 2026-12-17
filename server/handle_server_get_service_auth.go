@@ -1,29 +1,22 @@
 package server
 
 import (
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
-	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
 
 // wholeServiceAuthExp drops the fraction from getServiceAuth's exp. The lexicon
-// says it is an integer and the reference refuses a fraction, but cocoon has
-// accepted one since 5f0d713, for clients that send it.
+// says it is an integer and the reference refuses a fraction, but some clients
+// send one, so cocoon has taken it since 5f0d713.
 func wholeServiceAuthExp(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
 		q := e.Request().URL.Query()
@@ -36,13 +29,12 @@ func wholeServiceAuthExp(next echo.HandlerFunc) echo.HandlerFunc {
 }
 
 func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
-	logger := s.logger.With("name", "handleServerGetServiceAuth")
-
 	params, err := xrpc.GetParams(e, "com.atproto.server.getServiceAuth")
 	if err != nil {
 		return err
 	}
-	aud, lxm, exp := params.String("aud"), params.String("lxm"), int64(params.Int("exp"))
+	aud, lxm := params.String("aud"), params.String("lxm")
+	exp, hasExp := params.LookupInt("exp")
 
 	if !s.hasRPCScope(e, aud, lxm) {
 		asked := lxm
@@ -66,13 +58,15 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 		return xrpc.ErrInvalidRequest("insufficient access to request a service auth token for the following method: " + lxm)
 	}
 
-	now := time.Now().Unix()
+	now := int(time.Now().Unix())
 	badExpiration := func(message string) error {
 		return xrpc.NewError(http.StatusBadRequest, "BadExpiration", message)
 	}
 	switch {
-	case exp == 0:
+	case !hasExp:
 		exp = now + 60 // default
+	case exp == 0:
+		// The reference checks no further, and makes a token of no use.
 	case exp < now:
 		return badExpiration("expiration is in past")
 	case exp > now+60*60:
@@ -99,69 +93,11 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 		return xrpc.ErrInvalidRequest("may not generate createAccount tokens for this server")
 	}
 
-	repo := e.Get("repo").(*models.RepoActor)
-
-	header := map[string]string{
-		"alg": "ES256K",
-		"crv": "secp256k1",
-		"typ": "JWT",
-	}
-	hj, err := json.Marshal(header)
+	token, err := signTokenAs(e.Get("repo").(*models.RepoActor), aud, lxm, now, exp)
 	if err != nil {
-		logger.Error("error marshaling header", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	encheader := strings.TrimRight(base64.RawURLEncoding.EncodeToString(hj), "=")
-
-	payload := map[string]any{
-		"iss": repo.Repo.Did,
-		"aud": aud,
-		"jti": uuid.NewString(),
-		"exp": exp,
-		"iat": now,
-	}
-	if lxm != "" {
-		payload["lxm"] = lxm
-	}
-	pj, err := json.Marshal(payload)
-	if err != nil {
-		logger.Error("error marashaling payload", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	encpayload := strings.TrimRight(base64.RawURLEncoding.EncodeToString(pj), "=")
-
-	input := fmt.Sprintf("%s.%s", encheader, encpayload)
-	hash := sha256.Sum256([]byte(input))
-
-	sk, err := secp256k1secec.NewPrivateKey(repo.SigningKey)
-	if err != nil {
-		logger.Error("can't load private key", "error", err)
 		return err
 	}
-
-	R, S, _, err := sk.SignRaw(rand.Reader, hash[:])
-	if err != nil {
-		logger.Error("error signing", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	rBytes := R.Bytes()
-	sBytes := S.Bytes()
-
-	rPadded := make([]byte, 32)
-	sPadded := make([]byte, 32)
-	copy(rPadded[32-len(rBytes):], rBytes)
-	copy(sPadded[32-len(sBytes):], sBytes)
-
-	rawsig := append(rPadded, sPadded...)
-	encsig := strings.TrimRight(base64.RawURLEncoding.EncodeToString(rawsig), "=")
-	token := fmt.Sprintf("%s.%s", input, encsig)
-
-	return e.JSON(200, map[string]string{
-		"token": token,
-	})
+	return e.JSON(200, map[string]string{"token": token})
 }
 
 // validServiceAuthAudience reports whether aud is a DID of a method that

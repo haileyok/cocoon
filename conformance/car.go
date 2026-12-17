@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -112,7 +113,18 @@ func decodeCAR(b []byte, random bool, verifyCommit func(commit map[string]any, u
 	if random {
 		paths = nil // which path names a record depends on the tree too
 	}
-	for _, blk := range blocks {
+	// Blocks of one role are numbered by CID, so that their names don't depend
+	// on their order.
+	names := make([]string, len(blocks))
+	byCID := make([]int, len(blocks))
+	for i := range byCID {
+		byCID[i] = i
+	}
+	slices.SortFunc(byCID, func(a, b int) int {
+		return strings.Compare(blocks[a]["cid"].(string), blocks[b]["cid"].(string))
+	})
+	for _, i := range byCID {
+		blk := blocks[i]
 		if random && blk["kind"] == "mst" {
 			out["tree"] = "(not compared: a key the server chose shapes it)"
 			continue
@@ -121,8 +133,12 @@ func decodeCAR(b []byte, random bool, verifyCommit func(commit map[string]any, u
 		for base, n := role, 2; byRole[role] != nil; n++ {
 			role = fmt.Sprintf("%s #%d", base, n)
 		}
-		byRole[role] = blk
-		order = append(order, role)
+		byRole[role], names[i] = blk, role
+	}
+	for _, name := range names {
+		if name != "" {
+			order = append(order, name)
+		}
 	}
 	out["blocks"], out["order"] = byRole, strings.Join(order, ", ")
 	return out

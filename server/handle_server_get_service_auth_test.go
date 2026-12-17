@@ -245,3 +245,64 @@ func TestServiceAuthRefusals(t *testing.T) {
 		}
 	}
 }
+
+// The tokens this server signs as an account have the header the reference's
+// have, and the claims that were asked for.
+func TestServiceTokenContents(t *testing.T) {
+	s := newRoutedTestServer(t)
+	account := s.createTestAccount(t, "alice.test")
+	repo, err := s.getRepoActorByDid(t.Context(), account.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := s.createSession(t.Context(), &repo.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const aud, lxm = "did:web:other.test", "app.bsky.feed.getTimeline"
+	ask := func(query string) string {
+		r := httptest.NewRequest("GET", "/xrpc/com.atproto.server.getServiceAuth?aud="+aud+query, nil)
+		r.Header.Set("Authorization", "Bearer "+session.AccessToken)
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		var res struct{ Token string }
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.Token == "" {
+			t.Fatalf("%s: %d %s", query, w.Code, w.Body)
+		}
+		return res.Token
+	}
+	proxied, err := mintServiceToken(repo, aud, lxm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	soon := float64(time.Now().Unix() + 30)
+	for _, tc := range []struct {
+		name, token string
+		lxm         any
+		exp         float64 // 0 is a minute after iat, -1 is 0
+	}{
+		{"for the proxy", proxied, lxm, 0},
+		{"asked for", ask("&lxm=" + lxm), lxm, 0},
+		{"for any method", ask(""), nil, 0},
+		{"with an expiry", ask(fmt.Sprintf("&exp=%.0f", soon)), nil, soon},
+		{"with none", ask("&exp=0"), nil, -1},
+	} {
+		header, claims, ok := decodeToken(tc.token)
+		if !ok {
+			t.Fatalf("%s: %s", tc.name, tc.token)
+		}
+		if len(header) != 2 || header["typ"] != "JWT" || header["alg"] != "ES256K" {
+			t.Errorf("%s: header %v", tc.name, header)
+		}
+		exp := tc.exp
+		switch exp {
+		case 0:
+			exp = claims["iat"].(float64) + 60
+		case -1:
+			exp = 0
+		}
+		if claims["iss"] != account.Did || claims["aud"] != aud || claims["lxm"] != tc.lxm || claims["exp"] != exp {
+			t.Errorf("%s: claims %v, want lxm %v and exp %v", tc.name, claims, tc.lxm, exp)
+		}
+	}
+}

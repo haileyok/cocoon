@@ -30,6 +30,7 @@ import (
 //	unix milliseconds, just now   <now epoch-ms>, as in listRepos cursors
 //	a JWT                         {header, claims, lifetime, sig}, each
 //	                              compared; only random claims are hidden
+//	a cursor of time and DID      {time, did}, each compared
 //	a did:key or multikey         <key first:step.path>
 //	opaque random strings         <random>, only under the keys in opaqueKeys
 //	                              and for the patterns in opaquePatterns
@@ -165,6 +166,9 @@ func (n *normalizer) value(where, key string, v any) any {
 		}
 		if reJWT.FindString(v) == v && v != "" {
 			return n.value(where, key, decodeJWT(v, n.keyFor))
+		}
+		if at, did, ok := strings.Cut(v, "::"); ok && key == "cursor" {
+			return map[string]any{"time": n.str(where+".time", key, at), "did": n.str(where+".did", key, did)}
 		}
 		return n.str(where, key, v)
 	case json.Number:

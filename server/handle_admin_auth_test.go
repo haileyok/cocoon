@@ -61,7 +61,7 @@ func TestAdminAuth(t *testing.T) {
 		}
 		want := "AuthenticationRequired"
 		if m.moderator {
-			want = "UntrustedIss"
+			want = "BadJwt"
 		}
 		if code, name := call(m.method, m.nsid, m.body, bearer); code != http.StatusUnauthorized || name != want {
 			t.Fatalf("%s with a bearer token: got %d %s, want 401 %s", m.nsid, code, name, want)

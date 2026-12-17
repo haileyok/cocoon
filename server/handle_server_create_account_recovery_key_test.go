@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 
 	atcrypto "github.com/jcalabro/atmos/crypto"
@@ -122,6 +123,13 @@ func TestCreateAccountRecoveryKey(t *testing.T) {
 			})
 			if code != http.StatusBadRequest {
 				t.Errorf("recoveryKey %q: expected 400, got %d: %s", bad, code, body)
+			}
+			want := `"message":"Unsupported key type ` + bad
+			if !strings.HasPrefix(bad, "did:key:") {
+				want += ": Error: Incorrect prefix for did:key: " + bad + `"`
+			}
+			if !strings.Contains(body, want) {
+				t.Errorf("recoveryKey %q: %s, want %s", bad, body, want)
 			}
 			if len(p.ops) != 0 {
 				t.Fatalf("invalid recoveryKey must not submit a PLC op, got %d", len(p.ops))

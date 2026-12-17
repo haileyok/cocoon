@@ -221,7 +221,11 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 		}
 	} else if in.recoveryKey != "" {
 		if _, err := atcrypto.ParsePublicDIDKey(in.recoveryKey); err != nil {
-			return nil, xrpc.ErrInvalidRequest("Invalid recovery key")
+			message := "Unsupported key type " + in.recoveryKey
+			if !strings.HasPrefix(in.recoveryKey, "did:key:") {
+				message += ": Error: Incorrect prefix for did:key: " + in.recoveryKey
+			}
+			return nil, xrpc.ErrInvalidRequest(message)
 		}
 	}
 	// A code that isn't required is used all the same. The reference finds out

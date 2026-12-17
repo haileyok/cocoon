@@ -66,6 +66,9 @@ and empty stay different.
 
 **What is accepted** is in `allow.yaml`, each with a reason. Only a decision
 belongs there; "harmless" isn't one. An entry that matches nothing is an error.
+Pin down what both sides send, so that an entry hides nothing else, and plant a
+fault beside it in `mutants.sh`. With every difference accepted or gone, a new one
+is a regression.
 
 **What keeps it honest** is `reference-status.txt`: the status the reference
 gives to each hand-written step. Two refusals compare as equal, so without it a
