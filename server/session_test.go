@@ -389,3 +389,68 @@ func TestBoundTokenIsNotASession(t *testing.T) {
 		}
 	}
 }
+
+// Expired sessions and tokens are deleted, however many there are, and nothing
+// that still works is.
+func TestPruneSessions(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		ctx := context.Background()
+		old := legacy{s}
+		now := time.Now().UTC()
+
+		live := mustCreateSession(t, s, acct.Did)
+		_, next, _ := refresh(s, live.RefreshToken)
+		liveOld := old.signIn(t, acct.Did, accessScope, now.Add(-time.Hour))
+		old.signIn(t, acct.Did, accessScope, now.Add(-9*24*time.Hour))
+		// Its access token expired long ago, its refresh token hasn't.
+		oldAccess := old.signIn(t, acct.Did, accessScope, now.Add(-3*24*time.Hour))
+		mustMigrate(t, s)
+
+		const abandoned = 2*sessionPruneBatchSize + 3
+		var sessions []models.Session
+		var tokens []models.SessionRefreshToken
+		for i := range abandoned {
+			id := fmt.Sprintf("abandoned-%d", i)
+			sessions = append(sessions, models.Session{ID: id, Did: acct.Did, Scope: accessScope, CreatedAt: now, ExpiresAt: now.Add(-time.Second)})
+			tokens = append(tokens, models.SessionRefreshToken{ID: id, SessionID: id, Did: acct.Did, CreatedAt: now, ExpiresAt: now.Add(-time.Second)})
+		}
+		if err := s.db.Client().CreateInBatches(sessions, 500).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.Client().CreateInBatches(tokens, 500).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		n, err := s.pruneSessions(ctx, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := int64(2*abandoned + 2 + 1); n != want {
+			t.Errorf("pruned %d rows, want %d", n, want)
+		}
+		for table, want := range map[string]int{"sessions": 3, "session_refresh_tokens": 4, "tokens": 1, "refresh_tokens": 2} {
+			if got := countRows(t, s, "SELECT COUNT(*) FROM "+table); got != want {
+				t.Errorf("%s: %d rows left, want %d", table, got, want)
+			}
+		}
+		expectLive(t, s, "refreshed session, used token", live)
+		expectLive(t, s, "refreshed session, new token", next)
+		expectLive(t, s, "session of an earlier version", liveOld)
+		if code, _, body := refresh(s, oldAccess.RefreshToken); code != 200 {
+			t.Errorf("session whose access token expired: %d %v", code, body)
+		}
+	})
+}
+
+// Clients sign out late, with a token that has expired by then.
+func TestSignOutWithExpiredToken(t *testing.T) {
+	s, _ := setupRefreshTest(t)
+	acct := s.createTestAccount(t, "late.pds.test")
+	sess := legacy{s}.signIn(t, acct.Did, accessScope, time.Now().Add(-8*24*time.Hour))
+	if code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", sess.RefreshToken); code != 200 {
+		t.Fatalf("deleteSession: %d %v", code, body)
+	}
+	if n := countRows(t, s, "SELECT COUNT(*) FROM refresh_tokens WHERE did = ?", acct.Did); n != 0 {
+		t.Fatal("the expired token's row stayed")
+	}
+}

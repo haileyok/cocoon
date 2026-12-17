@@ -1033,6 +1033,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.startSpaceWorkers()
 	go s.spacesMigrationRoutine(ctx)
 	go s.oauthTokenCleanupRoutine(ctx)
+	go s.sessionPruneRoutine(ctx)
 
 	s.notifyRelays(crawlTriggerStartup)
 
