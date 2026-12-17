@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -312,32 +311,61 @@ func TestResetPasswordLimitsAttempts(t *testing.T) {
 	}
 }
 
-// Reset mail for requests without a session waits in a bounded queue: a mail
-// server that stalls holds up one sender, not a goroutine per request.
+// Reset mail for requests without a session waits in a queue. While the mail
+// server stalls there is one connection to it, however many ask, and one mail
+// waiting for each address, so nobody can fill the queue by naming one address
+// again and again.
 func TestRequestPasswordResetMailIsBounded(t *testing.T) {
 	s, _ := recoveryServer(t)
 	s.smtpAddr = "127.0.0.1:1"
-	release := make(chan struct{})
-	defer close(release)
+	dialled, release := make(chan struct{}, 1000), make(chan struct{})
 	s.smtpDial = func(context.Context, string, string) (net.Conn, error) {
+		dialled <- struct{}{}
 		<-release // a mail server that stalls
 		return nil, errors.New("no mail server")
 	}
-
-	const accounts, perAccount = 10, 10
+	now := time.Now()
+	s.limitClock = func() time.Time { return now }
+	const accounts, rounds = 3, resetMailQueueSize + 5
 	var emails []string
 	for i := range accounts {
 		emails = append(emails, s.createTestAccount(t, fmt.Sprintf("mailbound%d.pds.test", i)).Email)
 	}
-	before := runtime.NumGoroutine()
-	for i := range accounts * perAccount {
-		addr := fmt.Sprintf("192.0.2.%d:4000", i)
-		if code := resetRequestFrom(s, addr, emails[i%accounts]); code != 200 {
-			t.Fatalf("request %d: %d, want 200", i+1, code)
+	ask := func(client int, email string) {
+		t.Helper()
+		if code := resetRequestFrom(s, fmt.Sprintf("192.0.%d.%d:4000", client/250, client%250), email); code != 200 {
+			t.Fatalf("a request for %s: %d, want 200", email, code)
 		}
 	}
-	if grown := runtime.NumGoroutine() - before; grown > 5 {
-		t.Fatalf("%d goroutines left waiting to send mail for %d requests", grown, accounts*perAccount)
+	ask(0, emails[0])
+	<-dialled // the sender is busy with the first mail from here on
+
+	// Each round is past the pause that an address has between two mails.
+	for round := 1; round <= rounds; round++ {
+		now = now.Add(resetMailboxLimits[0].window + time.Second)
+		ask(round, emails[0])
+		if n := len(s.resetMail.mailboxes); n != 1 {
+			t.Fatalf("%d requests for one address left %d mails waiting, want 1", round, n)
+		}
+	}
+	for i, email := range emails[1:] {
+		ask(rounds+1+i, email)
+	}
+	if n := len(s.resetMail.mailboxes); n != accounts {
+		t.Errorf("%d mails wait, want one for each of %d addresses", n, accounts)
+	}
+	if n := len(dialled); n != 0 {
+		t.Errorf("%d more connections while the first stalls, want none", n)
+	}
+
+	// Then each address gets its mail.
+	close(release)
+	for i := range accounts {
+		select {
+		case <-dialled:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d mails sent after the first, want %d", i, accounts)
+		}
 	}
 }
 
