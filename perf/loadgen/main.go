@@ -40,6 +40,7 @@ type config struct {
 	warmup      time.Duration
 	rate        float64
 	n           int
+	skew        float64
 	gzip        bool
 	serverPID   int
 	metrics     string
@@ -64,6 +65,7 @@ func main() {
 	flag.BoolVar(&cfg.verify, "verify", false, "firehose: consumers verify commits (signatures via the stub PLC, MST inversion), as a relay would")
 	flag.DurationVar(&cfg.warmup, "warmup", 0, "run the workload this long before measuring")
 	flag.BoolVar(&cfg.gzip, "gzip", false, "ask for compressed answers to the read operations, as browsers and most relays do")
+	flag.Float64Var(&cfg.skew, "skew", 1, "raise the accounts' weights in the seed file to this power (0 = all equally likely)")
 	flag.IntVar(&cfg.n, "n", 0, "cold-creates: only this many accounts (0 = all)")
 	flag.Float64Var(&cfg.rate, "rate", 0, "start this many operations a second at random (Poisson) times, however slow the server is, instead of keeping -concurrency workers busy")
 	flag.IntVar(&cfg.serverPID, "server-pid", 0, "also report what this process used: CPU, disk writes, allocations, GC and peak RSS")
@@ -187,7 +189,7 @@ func (lg *loadgen) setup(ctx context.Context) error {
 	if len(lg.normal) == 0 {
 		return errors.New("seed has no accounts")
 	}
-	lg.any = newPicker(lg.normal)
+	lg.any = newPicker(lg.normal, lg.cfg.skew)
 	w := lg.cfg.workload
 	mix := w == "mixed" || w == "prod" || strings.HasPrefix(w, "op:")
 	needLogin := w != "sync-reads"
