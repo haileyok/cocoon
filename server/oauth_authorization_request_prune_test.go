@@ -311,6 +311,7 @@ func TestPruneOauthAuthorizationRequestsStopsOnCancel(t *testing.T) {
 		insertPruneTestRequest(t, s, fmt.Sprintf("old-%d", i), false, now.Add(-24*time.Hour))
 	}
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	// Cancel once the first batch is gone, while the prune pauses.
 	go func() {
 		defer cancel()
@@ -322,9 +323,24 @@ func TestPruneOauthAuthorizationRequestsStopsOnCancel(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	n, err := s.pruneOauthAuthorizationRequests(ctx, now)
-	if !errors.Is(err, context.Canceled) || n != 2 {
-		t.Fatalf("pruned %d with error %v, want 2 and context.Canceled", n, err)
+	type result struct {
+		n   int64
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := s.pruneOauthAuthorizationRequests(ctx, now)
+		done <- result{n, err}
+	}()
+	// A prune that ignores the cancel waits out its hour's pause: fail
+	// rather than wait for the test binary's timeout.
+	select {
+	case r := <-done:
+		if !errors.Is(r.err, context.Canceled) || r.n != 2 {
+			t.Fatalf("pruned %d with error %v, want 2 and context.Canceled", r.n, r.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("prune still running 10s after it started; it must stop when its context is cancelled")
 	}
 	if got := authorizationRequestIDs(t, s); len(got) != 3 {
 		t.Fatalf("remaining requests = %v, want 3", got)
