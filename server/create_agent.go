@@ -4,20 +4,13 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
-	"github.com/jcalabro/atmos/cbor"
-
-	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/jcalabro/atmos"
-	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	atcrypto "github.com/jcalabro/atmos/crypto"
-	"github.com/jcalabro/gt"
 )
 
 // agentEmailDomain is the placeholder domain for agent account emails. It is
@@ -88,6 +81,12 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 		return nil, err
 	}
 
+	unlock, err := s.signupLocks.lock(ctx, handle)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	// The handle must be free here, like createAccount.
 	if actor, err := s.getActorByHandle(ctx, handle); err == nil && actor.Did != "" {
 		return nil, fmt.Errorf("handle not available: %s", handle)
@@ -104,70 +103,18 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 		return nil, err
 	}
 
-	k, err := atcrypto.GenerateK256()
+	repo, _, err := s.signUp(ctx, &signup{
+		handle:         handle,
+		email:          email,
+		passwordHash:   hashed,
+		recoveryKey:    recovery,
+		alsoKnownAs:    extraAka,
+		agent:          true,
+		agentPrincipal: args.Principal,
+	})
 	if err != nil {
+		logger.Error("error creating agent account", "error", err)
 		return nil, err
 	}
-
-	kemKey, kemDidKey, err := newKemKey()
-	if err != nil {
-		return nil, err
-	}
-
-	did, op, err := s.plcClient.CreateDID(k, kemDidKey, recovery, handle, extraAka...)
-	if err != nil {
-		logger.Error("error creating plc operation", "error", err)
-		return nil, err
-	}
-	if err := s.plcClient.SendOperation(ctx, did, op); err != nil {
-		logger.Error("error sending plc op", "error", err)
-		return nil, err
-	}
-
-	urepo := models.Repo{
-		Did:                   did,
-		CreatedAt:             time.Now(),
-		Email:                 email,
-		EmailVerificationCode: nil, // no email to verify
-		Password:              hashed,
-		SigningKey:            k.Bytes(),
-		KemKey:                kemKey.Bytes(),
-		Agent:                 true,
-		SessionVersion:        initialSessionVersion(),
-	}
-	if args.Principal != "" {
-		urepo.AgentPrincipal = &args.Principal
-	}
-	actor := models.Actor{Did: did, Handle: handle}
-	if err := s.db.Create(ctx, &urepo, nil).Error; err != nil {
-		return nil, err
-	}
-	if err := s.db.Create(ctx, &actor, nil).Error; err != nil {
-		return nil, err
-	}
-
-	// Commit an empty repo head, like createAccount's genesis repo, so the
-	// first record write has a valid root to apply on.
-	if _, _, err := s.initializeGenesisRepo(ctx, did, urepo.SigningKey); err != nil {
-		return nil, fmt.Errorf("initializing genesis repo: %w", err)
-	}
-
-	// Announce the new identity and repo head on the firehose, like
-	// createAccount does for an active account.
-	if s.evtman != nil {
-		s.evtman.AddEvent(ctx, &firehose.Event{
-			RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
-				DID:    did,
-				Handle: gt.Some(handle),
-				Time:   httpclient.FormatISO8601(time.Now()),
-			},
-		})
-		if root, err := cbor.ParseCIDBytes(urepo.Root); err == nil {
-			if err := s.emitRepoSync(ctx, did, urepo.Rev, root); err != nil {
-				logger.Error("error emitting repo sync event", "error", err)
-			}
-		}
-	}
-
-	return &CreateAgentResult{Did: did, Handle: handle, Password: pw}, nil
+	return &CreateAgentResult{Did: repo.Did, Handle: handle, Password: pw}, nil
 }

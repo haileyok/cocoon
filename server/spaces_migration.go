@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
@@ -384,14 +385,14 @@ func (s *Server) publishPlcKemKey(ctx context.Context, did, kemDidKey, signingDi
 // registerSpacesMigration records a new account. One whose genesis operation
 // published its key needs nothing. One that brought its DID is published once
 // activated.
-func (s *Server) registerSpacesMigration(ctx context.Context, did string, deactivated bool) error {
+func registerSpacesMigration(ctx context.Context, tx *db.DB, did string, deactivated bool) error {
 	var next *time.Time
 	if !deactivated {
 		now := time.Now()
 		next = &now
 	}
 	row := models.SpacesMigration{Did: did, NextAttemptAt: next}
-	return s.db.Client().WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error
+	return tx.Create(ctx, &row, []clause.Expression{clause.OnConflict{UpdateAll: true}}).Error
 }
 
 // unparkSpacesMigration makes an activated account's key due.

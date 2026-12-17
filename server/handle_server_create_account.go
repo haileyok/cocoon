@@ -10,18 +10,11 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/identity"
-	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
-	"github.com/jcalabro/atmos"
-	comatproto "github.com/jcalabro/atmos/api/comatproto"
-	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
-	"github.com/jcalabro/atmos/mst"
-	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -147,8 +140,17 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	}
 	request.Handle = handle
 
+	// One signup at a time for a handle, so that one sent again while the
+	// first still runs waits for its outcome, and one sent after it failed
+	// can continue it.
+	unlock, err := s.signupLocks.lock(ctx, request.Handle)
+	if err != nil {
+		return helpers.ServerError(e, nil)
+	}
+	defer unlock()
+
 	// see if the handle is already taken
-	actor, err := s.getActorByHandle(ctx, request.Handle)
+	_, err = s.getActorByHandle(ctx, request.Handle)
 	if err != nil && err != gorm.ErrRecordNotFound {
 		logger.Error("error looking up handle in db", "endpoint", "com.atproto.server.createAccount", "error", err)
 		return helpers.ServerError(e, nil)
@@ -179,8 +181,6 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("EmailNotAvailable"))
 	}
 
-	// Choose the signing key before an invite use is claimed, so a refusal
-	// here doesn't spend one.
 	var k *atcrypto.K256PrivateKey
 	var reservedKey *models.ReservedKey
 
@@ -217,27 +217,18 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		}
 	}
 
-	// Claim one invite use atomically before any account creation so that
-	// concurrent signups cannot exceed a code's remaining uses. Done after the
-	// handle/email availability checks so those failures don't burn a use.
+	// The account uses one up when it is stored; this only spares a signup
+	// that can't succeed from publishing a DID.
+	inviteCode := ""
 	if s.config.RequireInvite {
-		consumed, err := s.consumeInviteCode(ctx, request.InviteCode)
-		if err != nil {
-			logger.Error("error consuming invite code", "error", err)
+		inviteCode = request.InviteCode
+		var usable int64
+		if err := s.db.Client().WithContext(ctx).Model(&models.InviteCode{}).Where("code = ? AND remaining_use_count > 0", inviteCode).Count(&usable).Error; err != nil {
+			logger.Error("error looking up invite code", "error", err)
 			return helpers.ServerError(e, nil)
 		}
-		if !consumed {
+		if usable == 0 {
 			return helpers.InputError(e, to.StringPtr("InvalidInviteCode"))
-		}
-	}
-
-	// TODO: unsupported domains
-
-	if k == nil {
-		k, err = atcrypto.GenerateK256()
-		if err != nil {
-			logger.Error("error creating signing key", "endpoint", "com.atproto.server.createAccount", "error", err)
-			return helpers.ServerError(e, nil)
 		}
 	}
 
@@ -248,9 +239,16 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 	var kemKey *atcrypto.P256PrivateKey
 	var reservedKem *models.ReservedKemKey
 	if signupDid != "" {
+		if k == nil {
+			if k, err = atcrypto.GenerateK256(); err != nil {
+				logger.Error("error creating signing key", "error", err)
+				return helpers.ServerError(e, nil)
+			}
+		}
 		reserved, err := s.getReservedKemKey(ctx, signupDid)
 		if err != nil {
 			logger.Error("error looking up reserved kem key", "error", err)
+			return helpers.ServerError(e, nil)
 		}
 		if reserved != nil {
 			if kemKey, err = atcrypto.ParsePrivateP256(reserved.PrivateKey); err != nil {
@@ -260,140 +258,61 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 				reservedKem = reserved
 			}
 		}
-	}
-	kemDidKey := ""
-	if kemKey == nil {
-		if kemKey, kemDidKey, err = newKemKey(); err != nil {
-			logger.Error("error creating kem key", "endpoint", "com.atproto.server.createAccount", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-	}
-
-	if signupDid == "" {
-		if request.RecoveryKey != "" {
-			if _, err := atcrypto.ParsePublicDIDKey(request.RecoveryKey); err != nil {
-				return helpers.InputError(e, to.StringPtr("InvalidRequest"))
+		if kemKey == nil {
+			if kemKey, _, err = newKemKey(); err != nil {
+				logger.Error("error creating kem key", "error", err)
+				return helpers.ServerError(e, nil)
 			}
 		}
-
-		did, op, err := s.plcClient.CreateDID(k, kemDidKey, request.RecoveryKey, request.Handle, extraAka...)
-		if err != nil {
-			logger.Error("error creating operation", "endpoint", "com.atproto.server.createAccount", "error", err)
-			return helpers.ServerError(e, nil)
+	} else if request.RecoveryKey != "" {
+		if _, err := atcrypto.ParsePublicDIDKey(request.RecoveryKey); err != nil {
+			return helpers.InputError(e, to.StringPtr("InvalidRequest"))
 		}
-
-		if err := s.plcClient.SendOperation(e.Request().Context(), did, op); err != nil {
-			logger.Error("error sending plc op", "endpoint", "com.atproto.server.createAccount", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-		signupDid = did
 	}
 
 	hashed, err := password.Hash(request.Password)
+	if errors.Is(err, password.ErrTooLong) {
+		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": fmt.Sprintf("Password too long. Maximum length is %d characters.", password.MaxNewLength)})
+	}
 	if err != nil {
 		logger.Error("error hashing password", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 
-	verificationExpiry := time.Now().Add(emailVerificationCodeLifetime).UTC()
-	urepo := models.Repo{
-		Did:                   signupDid,
-		CreatedAt:             time.Now(),
-		Email:                 request.Email,
-		EmailVerificationCode: to.StringPtr(fmt.Sprintf("%s-%s", helpers.RandomVarchar(6), helpers.RandomVarchar(6))),
-		// confirmEmail treats a code without an expiry as expired, so the
-		// code mailed at signup needs one to be usable at all.
-		EmailVerificationCodeExpiresAt: &verificationExpiry,
-		Password:                       hashed,
-		SigningKey:                     k.Bytes(),
-		KemKey:                         kemKey.Bytes(),
-		Deactivated:                    request.Did != nil,
-		SessionVersion:                 initialSessionVersion(),
-	}
-
-	actor = &models.Actor{
-		Did:    signupDid,
-		Handle: request.Handle,
-	}
-
-	// The primary keys on repos and actors refuse a concurrent signup for
-	// the same DID that slipped past the existence check above.
-	if err := s.db.Create(ctx, &urepo, nil).Error; err != nil {
-		logger.Error("error inserting new repo", "error", err)
+	verificationCode := fmt.Sprintf("%s-%s", helpers.RandomVarchar(6), helpers.RandomVarchar(6))
+	urepo, sess, err := s.signUp(ctx, &signup{
+		handle:           request.Handle,
+		email:            request.Email,
+		passwordHash:     hashed,
+		inviteCode:       inviteCode,
+		verificationCode: verificationCode,
+		recoveryKey:      request.RecoveryKey,
+		alsoKnownAs:      extraAka,
+		did:              signupDid,
+		signingKey:       k,
+		kemKey:           kemKey,
+		reservedKey:      reservedKey,
+		reservedKem:      reservedKem,
+	})
+	switch {
+	case errors.Is(err, errSignupHandleTaken):
+		return helpers.InputError(e, to.StringPtr("HandleNotAvailable"))
+	case errors.Is(err, errSignupEmailTaken):
+		return helpers.InputError(e, to.StringPtr("EmailNotAvailable"))
+	case errors.Is(err, errSignupDidTaken):
+		return e.JSON(400, map[string]string{"error": "AlreadyExists", "message": "an account with this did already exists on this server"})
+	case errors.Is(err, errSignupInviteSpent):
+		return helpers.InputError(e, to.StringPtr("InvalidInviteCode"))
+	case err != nil:
+		logger.Error("error creating account", "error", err)
 		return helpers.ServerError(e, nil)
-	}
-
-	if err := s.db.Create(ctx, &actor, nil).Error; err != nil {
-		logger.Error("error inserting new actor", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	root, rev, err := s.initializeGenesisRepo(context.TODO(), urepo.Did, urepo.SigningKey)
-	if err != nil {
-		logger.Error("error initializing genesis repo", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	// A brought DID's document doesn't name the KEM key yet.
-	if request.Did != nil {
-		if err := s.registerSpacesMigration(ctx, urepo.Did, urepo.Deactivated); err != nil {
-			logger.Error("error registering spaces migration", "error", err)
-			return helpers.ServerError(e, nil)
-		}
-	}
-
-	if urepo.Active() {
-		s.evtman.AddEvent(context.TODO(), &firehose.Event{
-			RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
-				DID:    urepo.Did,
-				Handle: gt.Some(request.Handle),
-				Seq:    time.Now().UnixMicro(), // TODO: no
-				Time:   httpclient.FormatISO8601(time.Now()),
-			},
-		})
-
-		// The reference's sequenceAccountCreation announces the new account
-		// as active between its #identity and #sync, so relays learn its
-		// hosting status without waiting for a later status change.
-		s.evtman.AddEvent(context.TODO(), &firehose.Event{
-			RepoAccount: &comatproto.SyncSubscribeRepos_Account{
-				Active: true,
-				DID:    urepo.Did,
-				Time:   httpclient.FormatISO8601(time.Now()),
-			},
-		})
-
-		if err := s.emitRepoSync(context.TODO(), urepo.Did, rev, root); err != nil {
-			logger.Error("error emitting repo sync event", "error", err)
-		}
-	}
-
-	sess, err := s.createSession(ctx, &urepo)
-	if err != nil {
-		logger.Error("error creating new session", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	// A reservation may already be the DID's published key. Remove only the
-	// consumed key, and only after an identical durable account copy exists.
-	if reservedKey != nil {
-		if err := s.db.Exec(ctx, "DELETE FROM reserved_keys WHERE key_did = ? AND EXISTS (SELECT 1 FROM repos WHERE did = ? AND signing_key = ?)", nil, reservedKey.KeyDid, signupDid, reservedKey.PrivateKey).Error; err != nil {
-			logger.Error("error deleting consumed reserved key", "error", err)
-		}
-	}
-	// Likewise the KEM reservation, only once the account holds its key, so
-	// a failed attempt leaves it for the next.
-	if reservedKem != nil {
-		if err := s.deleteReservedKemKey(ctx, reservedKem); err != nil {
-			logger.Error("error deleting reserved kem key", "error", err)
-		}
 	}
 
 	go func() {
-		if err := s.sendEmailVerification(urepo.Email, actor.Handle, *urepo.EmailVerificationCode); err != nil {
+		if err := s.sendEmailVerification(urepo.Email, request.Handle, verificationCode); err != nil {
 			logger.Error("error sending email verification email", "error", err)
 		}
-		if err := s.sendWelcomeMail(urepo.Email, actor.Handle); err != nil {
+		if err := s.sendWelcomeMail(urepo.Email, request.Handle); err != nil {
 			logger.Error("error sending welcome email", "error", err)
 		}
 	}()
@@ -402,7 +321,7 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 		AccessJwt:  sess.AccessToken,
 		RefreshJwt: sess.RefreshToken,
 		Handle:     request.Handle,
-		Did:        signupDid,
+		Did:        urepo.Did,
 	})
 }
 
@@ -415,29 +334,6 @@ func (s *Server) handleCreateAccount(e echo.Context) error {
 // It fits in the int64 column (BIGINT on Postgres, INTEGER on SQLite) until
 // 2262.
 func initialSessionVersion() int64 { return time.Now().UnixNano() }
-
-// initializeGenesisRepo commits an empty MST for did and records it as the
-// repo's current head.
-func (s *Server) initializeGenesisRepo(ctx context.Context, did string, signingKey []byte) (cbor.CID, string, error) {
-	bs := s.getBlockstore(ctx, did)
-
-	r := &openedRepo{
-		did:   did,
-		tree:  mst.NewTree(bs),
-		clock: atmos.NewTIDClock(0),
-	}
-
-	root, rev, err := commitRepo(bs, r, signingKey)
-	if err != nil {
-		return cbor.CID{}, "", fmt.Errorf("commit genesis repo: %w", err)
-	}
-
-	if err := s.UpdateRepo(ctx, did, root, rev); err != nil {
-		return cbor.CID{}, "", fmt.Errorf("update repo after genesis commit: %w", err)
-	}
-
-	return root, rev, nil
-}
 
 // didDocForThisPDS reports whether did's document names this server as its
 // #atproto_pds and, if so, the did:key of its #atproto signing key ("" if it
