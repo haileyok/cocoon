@@ -566,20 +566,11 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 					ValidationStatus: rec.status,
 				})
 			case OpTypeDelete:
-				// try to find the old record in the database
-				var old models.Record
-				if err := rm.db.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, urepo.Did, op.Collection, op.Rkey).Scan(&old).Error; err != nil {
-					return cbor.CID{}, err
-				}
-
-				// TODO: this is really confusing, and looking at it i have no idea why i did this. below when we are doing deletes, we
-				// check if `cid` here is nil to indicate if we should delete. that really doesn't make much sense and its super illogical
-				// when reading this code. i dont feel like fixing right now though so
+				// No Cid: indexRecords deletes the record.
 				entries = append(entries, models.Record{
-					Did:   urepo.Did,
-					Nsid:  op.Collection,
-					Rkey:  *op.Rkey,
-					Value: old.Value,
+					Did:  urepo.Did,
+					Nsid: op.Collection,
+					Rkey: *op.Rkey,
 				})
 
 				atpOp, err := repocore.ApplyOp(r.tree, path, nil)
@@ -734,9 +725,6 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		if err := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, newroot.Bytes(), rev, urepo.Did).Error; err != nil {
 			return err
 		}
-		if err := syncPublicBlobIndexRev(ctx, tx, urepo.Did); err != nil {
-			return err
-		}
 		return persisted.DeleteMany(ctx, removedCids)
 	}
 	switch {
@@ -869,7 +857,8 @@ func headCommitRev(ctx context.Context, tx *db.DB, did string) (string, error) {
 
 // advancePublicBlobIndex indexes the next batch of did's records. When they
 // were written is not known, so their references get rev, which must be no
-// earlier: a client that has the blobs up to a later rev has theirs.
+// earlier: a client that has the blobs up to a later rev has theirs. The index
+// gets it too.
 //
 // Caller holds the repository write lock and supplies a write transaction.
 func advancePublicBlobIndex(ctx context.Context, tx *db.DB, did, rev string) (bool, error) {
@@ -898,11 +887,15 @@ func advancePublicBlobIndex(ctx context.Context, tx *db.DB, did, rev string) (bo
 		records = records[:publicBlobBackfillBatch]
 	}
 	for _, record := range records {
-		if _, err := replacePublicBlobRefs(ctx, tx, record, rev); err != nil {
+		if _, err := deletePublicBlobRefs(ctx, tx, did, record.Nsid, record.Rkey); err != nil {
+			return false, err
+		}
+		if _, err := addPublicBlobRefs(ctx, tx, record, rev); err != nil {
 			return false, err
 		}
 		state.Nsid, state.Rkey = record.Nsid, record.Rkey
 	}
+	state.Rev = rev
 	if err := tx.Save(ctx, &state, nil).Error; err != nil {
 		return false, err
 	}
@@ -922,11 +915,6 @@ func (s *Server) preparePublicBlobIndex(ctx context.Context, did string) error {
 	for {
 		var complete bool
 		err := s.db.Transaction(ctx, func(tx *db.DB) error {
-			if tx.Client().Dialector.Name() == "sqlite" {
-				if err := tx.Exec(ctx, "UPDATE records SET rkey = rkey WHERE 1 = 0", nil).Error; err != nil {
-					return err
-				}
-			}
 			rev, err := headCommitRev(ctx, tx, did)
 			if err != nil {
 				return err
@@ -1032,16 +1020,29 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 	}
 }
 
-func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record, rev string) ([]cidutil.Key, error) {
-	var cids []cidutil.Key
-	if record.Cid != "" {
-		var err error
-		cids, err = storedBlobCids(record)
-		if err != nil {
-			return nil, err
-		}
+// deletePublicBlobRefs takes a record out of the index and returns the blobs
+// the index had for it. In a complete index they are those in its value.
+func deletePublicBlobRefs(ctx context.Context, tx *db.DB, did, nsid, rkey string) ([]cidutil.Key, error) {
+	var texts []string
+	if err := tx.Raw(ctx, "DELETE FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ? RETURNING blob_cid", nil, did, nsid, rkey).Scan(&texts).Error; err != nil {
+		return nil, err
 	}
-	if err := tx.Exec(ctx, "DELETE FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ?", nil, record.Did, record.Nsid, record.Rkey).Error; err != nil {
+	var cids []cidutil.Key
+	for _, text := range texts {
+		c, err := cidutil.DecodeKey(text)
+		if err != nil {
+			return nil, fmt.Errorf("indexed blob %q: %w", text, err)
+		}
+		cids = append(cids, c)
+	}
+	return cids, nil
+}
+
+// addPublicBlobRefs indexes a record that is not in the index, and returns the
+// blobs it names.
+func addPublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record, rev string) ([]cidutil.Key, error) {
+	cids, err := storedBlobCids(record)
+	if err != nil {
 		return nil, err
 	}
 	refs := make([]models.PublicBlobRef, 0, len(cids))
@@ -1057,135 +1058,139 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record,
 }
 
 // indexRecords applies a commit's record changes to the records table, the
-// public blob index and blob reference counts, in one transaction, and frees
-// blobs left unreferenced. entries are the writes, in batch order (a Cid of
-// "" deletes the record). drops are records a repair removes from the tree
-// (deleted like entries, at keys no write can name). Writes and drops are
-// counted together, so a blob a write reuses keeps its reference when a drop
-// releases it. It returns the blobs whose S3 objects to delete once the
-// transaction commits, and the writes' carried-over references to blobs the
-// account does not store.
-func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries, drops []models.Record) ([]cidutil.Key, []carriedOverMissing, error) {
+// public blob index and blob reference counts, and frees blobs left
+// unreferenced. entries are the writes, in batch order (a Cid of "" deletes the
+// record). drops are records a repair removes from the tree (deleted like
+// entries, at keys no write can name). Writes and drops are counted together,
+// so a blob a write reuses keeps its reference when a drop releases it. It
+// returns the blobs whose S3 objects to delete once the transaction commits,
+// and the writes' carried-over references to blobs the account does not store.
+// rev is the commit's: the index is marked as up to date with it.
+//
+// Call it in the transaction that stores the commit, and fail that transaction
+// if it fails: it may have done half of its work. On SQLite the transaction has
+// to hold the write lock already, as one begun with sqliteDSN's settings does.
+// indexRecords reads before it writes, and SQLite fails the first write of a
+// transaction if another connection has committed since it began to read.
+func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drops []models.Record) ([]cidutil.Key, []carriedOverMissing, error) {
 	var s3Deletes []cidutil.Key
 	var missing []carriedOverMissing
-	err := database.Transaction(ctx, func(tx *db.DB) error {
-		if tx.Client().Dialector.Name() == "sqlite" {
-			// Reserve write intent before reading a WAL snapshot; no rows change.
-			if err := tx.Exec(ctx, "UPDATE records SET rkey = rkey WHERE 1 = 0", nil).Error; err != nil {
-				return err
-			}
+	// The index gets the commit's rev. This finds out on the way whether it is
+	// complete, as it is unless an older version left the account without one.
+	marked := tx.Exec(ctx, "UPDATE public_blob_indices SET rev = ? WHERE did = ? AND complete", nil, rev, did)
+	if marked.Error != nil {
+		return nil, nil, marked.Error
+	}
+	complete := marked.RowsAffected == 1
+	if !complete {
+		var err error
+		if complete, err = advancePublicBlobIndex(ctx, tx, did, rev); err != nil {
+			return nil, nil, err
 		}
-		complete, err := advancePublicBlobIndex(ctx, tx, did, rev)
+	}
+	deltas := make(map[cidutil.Key]int)
+	keep := make(map[cidutil.Key]bool)
+	// The committed version's refs, from a path's first write in the
+	// batch: a later write's previous version may be one this batch wrote.
+	committed := make(map[string][]cidutil.Key)
+	// A path written more than once commits one record: keep the
+	// carried-over missing refs of its last write only, and none for a
+	// path the batch ends by deleting.
+	var paths []string
+	pathMissing := make(map[string][]carriedOverMissing)
+	for _, entry := range slices.Concat(entries, drops) {
+		if entry.Did != did {
+			return nil, nil, fmt.Errorf("record DID does not match repository")
+		}
+		previous, err := deletePublicBlobRefs(ctx, tx, did, entry.Nsid, entry.Rkey)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		deltas := make(map[cidutil.Key]int)
-		keep := make(map[cidutil.Key]bool)
-		// The committed version's refs, from a path's first write in the
-		// batch: a later write's previous version may be one this batch wrote.
-		committed := make(map[string][]cidutil.Key)
-		// A path written more than once commits one record: keep the
-		// carried-over missing refs of its last write only, and none for a
-		// path the batch ends by deleting.
-		var paths []string
-		pathMissing := make(map[string][]carriedOverMissing)
-		for _, entry := range slices.Concat(entries, drops) {
-			if entry.Did != did {
-				return fmt.Errorf("record DID does not match repository")
-			}
+		if !complete {
+			// The index may not have come to this record yet.
 			var old models.Record
 			if err := tx.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, entry.Nsid, entry.Rkey).Scan(&old).Error; err != nil {
-				return err
+				return nil, nil, err
 			}
 			old.Did, old.Nsid, old.Rkey = did, entry.Nsid, entry.Rkey
-			previous, err := storedBlobCids(old)
-			if err != nil {
-				return err
-			}
-			for _, c := range previous {
-				deltas[c]--
-			}
-			path := entry.Nsid + "/" + entry.Rkey
-			if _, seen := committed[path]; !seen {
-				committed[path] = previous
-				paths = append(paths, path)
-			}
-			pathMissing[path] = nil
-			if entry.Cid != "" {
-				m, err := verifyRecordBlobs(ctx, tx, entry, committed[path])
-				if err != nil {
-					return err
-				}
-				pathMissing[path] = m
-			}
-			current, err := replacePublicBlobRefs(ctx, tx, entry, rev)
-			if err != nil {
-				return err
-			}
-			if entry.Cid == "" {
-				if err := tx.Delete(ctx, &entry, nil).Error; err != nil {
-					return err
-				}
-				continue
-			}
-			if err := tx.Create(ctx, &entry, []clause.Expression{clause.OnConflict{
-				Columns: []clause.Column{{Name: "did"}, {Name: "nsid"}, {Name: "rkey"}}, UpdateAll: true,
-			}}).Error; err != nil {
-				return err
-			}
-			for _, c := range current {
-				deltas[c]++
-				keep[c] = true
+			if previous, err = storedBlobCids(old); err != nil {
+				return nil, nil, err
 			}
 		}
-		missing = nil
-		for _, path := range paths {
-			missing = append(missing, pathMissing[path]...)
+		for _, c := range previous {
+			deltas[c]--
 		}
-		if err := tetherBlobs(ctx, tx, did, keep); err != nil {
-			return err
+		path := entry.Nsid + "/" + entry.Rkey
+		if _, seen := committed[path]; !seen {
+			committed[path] = previous
+			paths = append(paths, path)
 		}
-		// Apply the batch's net change before removing any unused payloads.
-		for c, delta := range deltas {
-			if !complete {
-				// Legacy counts can be wrong. Never GC from a partial index.
-				if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ref_count + ? WHERE did = ? AND cid = ?", nil, delta, did, c.Bytes()).Error; err != nil {
-					return err
-				}
-				continue
+		pathMissing[path] = nil
+		if entry.Cid == "" {
+			if err := tx.Delete(ctx, &entry, nil).Error; err != nil {
+				return nil, nil, err
 			}
-			var count int64
-			if err := tx.Raw(ctx, "SELECT COUNT(*) FROM public_blob_refs WHERE did = ? AND blob_cid = ?", nil, did, c.String()).Scan(&count).Error; err != nil {
-				return err
-			}
-			if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ? WHERE did = ? AND cid = ?", nil, count, did, c.Bytes()).Error; err != nil {
-				return err
-			}
-			// As in the reference PDS, keep uploads named by any create or
-			// update even if a later write in this batch removes the link.
-			if count > 0 || keep[c] {
-				continue
-			}
-			// A blob a space record still names keeps its bytes.
-			var inSpaces int64
-			if err := tx.Raw(ctx, "SELECT COUNT(*) FROM space_record_blobs WHERE did = ? AND blob_cid = ?", nil, did, c.String()).Scan(&inSpaces).Error; err != nil {
-				return err
-			}
-			if inSpaces > 0 {
-				continue
-			}
-			inS3, err := deleteUnreferencedBlob(tx.Client(), did, c)
-			if err != nil {
-				return err
-			}
-			if inS3 {
-				s3Deletes = append(s3Deletes, c)
-			}
+			continue
 		}
-		return nil
-	})
-	if err != nil {
+		if pathMissing[path], err = verifyRecordBlobs(ctx, tx, entry, committed[path]); err != nil {
+			return nil, nil, err
+		}
+		current, err := addPublicBlobRefs(ctx, tx, entry, rev)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := tx.Create(ctx, &entry, []clause.Expression{clause.OnConflict{
+			Columns: []clause.Column{{Name: "did"}, {Name: "nsid"}, {Name: "rkey"}}, UpdateAll: true,
+		}}).Error; err != nil {
+			return nil, nil, err
+		}
+		for _, c := range current {
+			deltas[c]++
+			keep[c] = true
+		}
+	}
+	for _, path := range paths {
+		missing = append(missing, pathMissing[path]...)
+	}
+	if err := tetherBlobs(ctx, tx, did, keep); err != nil {
 		return nil, nil, err
+	}
+	// Apply the batch's net change before removing any unused payloads.
+	for c, delta := range deltas {
+		if !complete {
+			// Legacy counts can be wrong. Never GC from a partial index.
+			if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ref_count + ? WHERE did = ? AND cid = ?", nil, delta, did, c.Bytes()).Error; err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		var count int64
+		if err := tx.Raw(ctx, "SELECT COUNT(*) FROM public_blob_refs WHERE did = ? AND blob_cid = ?", nil, did, c.String()).Scan(&count).Error; err != nil {
+			return nil, nil, err
+		}
+		if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ? WHERE did = ? AND cid = ?", nil, count, did, c.Bytes()).Error; err != nil {
+			return nil, nil, err
+		}
+		// As in the reference PDS, keep uploads named by any create or
+		// update even if a later write in this batch removes the link.
+		if count > 0 || keep[c] {
+			continue
+		}
+		// A blob a space record still names keeps its bytes.
+		var inSpaces int64
+		if err := tx.Raw(ctx, "SELECT COUNT(*) FROM space_record_blobs WHERE did = ? AND blob_cid = ?", nil, did, c.String()).Scan(&inSpaces).Error; err != nil {
+			return nil, nil, err
+		}
+		if inSpaces > 0 {
+			continue
+		}
+		inS3, err := deleteUnreferencedBlob(tx.Client(), did, c)
+		if err != nil {
+			return nil, nil, err
+		}
+		if inS3 {
+			s3Deletes = append(s3Deletes, c)
+		}
 	}
 	return s3Deletes, missing, nil
 }

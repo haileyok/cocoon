@@ -554,7 +554,7 @@ func New(args *Args) (*Server, error) {
 		}
 		logger.Info("connected to PostgreSQL database")
 	default:
-		gdb, err = gorm.Open(sqliteDialector(args.DbName, args.SqliteSyncFull), &gorm.Config{Logger: NewGormLogger(args.Logger)})
+		gdb, err = gorm.Open(SQLiteDialector(args.DbName, args.SqliteSyncFull), &gorm.Config{Logger: NewGormLogger(args.Logger)})
 		if err != nil {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
@@ -1499,8 +1499,9 @@ func (sqliteConn) CheckNamedValue(arg *driver.NamedValue) error {
 	return err
 }
 
-// sqliteDialector opens name through SQLiteDriverName with sqliteDSN.
-func sqliteDialector(name string, syncFull bool) gorm.Dialector {
+// SQLiteDialector opens the database name with the settings cocoon relies on;
+// see sqliteDSN. Anything that writes to cocoon's database has to use it.
+func SQLiteDialector(name string, syncFull bool) gorm.Dialector {
 	return sqlite.New(sqlite.Config{DriverName: SQLiteDriverName, DSN: sqliteDSN(name, syncFull)})
 }
 

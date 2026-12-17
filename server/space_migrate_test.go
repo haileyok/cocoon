@@ -104,7 +104,7 @@ func (legacySimplespaceMember) TableName() string { return "simplespace_members"
 
 func openSpaceMigrateDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	gdb, err := gorm.Open(sqliteDialector(filepath.Join(t.TempDir(), "legacy.db"), false), &gorm.Config{
+	gdb, err := gorm.Open(SQLiteDialector(filepath.Join(t.TempDir(), "legacy.db"), false), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
 	})
 	if err != nil {

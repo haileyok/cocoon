@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+
 	"github.com/haileyok/cocoon/internal/carutil"
 
 	"github.com/haileyok/cocoon/internal/db"
@@ -137,7 +139,8 @@ func (bs *SqliteBlockstore) PutMany(blocks []carutil.Block) error {
 	return nil
 }
 
-// DeleteMany removes blocks from the database in one transaction.
+// DeleteMany removes blocks from the database. Call it in a transaction: if it
+// fails, some of them may be gone.
 func (bs *SqliteBlockstore) DeleteMany(ctx context.Context, cids []cbor.CID) error {
 	if len(cids) == 0 {
 		return nil
@@ -146,7 +149,7 @@ func (bs *SqliteBlockstore) DeleteMany(ctx context.Context, cids []cbor.CID) err
 	for i, c := range cids {
 		raw[i] = c.Bytes()
 	}
-	if err := bs.DeleteRaw(ctx, raw); err != nil {
+	if err := bs.deleteRaw(ctx, bs.db, raw); err != nil {
 		return err
 	}
 	for _, c := range cids {
@@ -161,16 +164,37 @@ func (bs *SqliteBlockstore) DeleteRaw(ctx context.Context, raw [][]byte) error {
 	if len(raw) == 0 {
 		return nil
 	}
+	return bs.db.Transaction(ctx, func(tx *db.DB) error { return bs.deleteRaw(ctx, tx, raw) })
+}
+
+// maxDeletes is how many blocks one statement deletes. A power of two.
+const maxDeletes = 256
+
+func (bs *SqliteBlockstore) deleteRaw(ctx context.Context, tx *db.DB, raw [][]byte) error {
 	if bs.readonly {
 		return fmt.Errorf("cannot delete from readonly blockstore")
 	}
-	did := bs.did
-	return bs.db.Transaction(ctx, func(tx *db.DB) error {
+	if tx.Client().Dialector.Name() != "sqlite" {
+		// Postgres may look up a list of CIDs by did alone, in the index on
+		// (did, rev), and go through all blocks of the account. It did so for
+		// four CIDs of an account that had grown since the last ANALYZE.
 		for _, c := range raw {
-			if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid = ?", nil, did, c).Error; err != nil {
+			if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid = ?", nil, bs.did, c).Error; err != nil {
 				return err
 			}
 		}
 		return nil
-	})
+	}
+	for chunk := range slices.Chunk(raw, maxDeletes) {
+		// Repeat the last CID up to a power of two. Each length is a statement
+		// of its own, and a connection keeps only so many prepared.
+		list := slices.Clone(chunk)
+		for len(list)&(len(list)-1) != 0 {
+			list = append(list, chunk[len(chunk)-1])
+		}
+		if err := tx.Exec(ctx, "DELETE FROM blocks WHERE did = ? AND cid IN ?", nil, bs.did, list).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
