@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math/big"
 )
 
@@ -21,6 +22,26 @@ func NewKey() *Key {
 		panic(err) // crypto/rand does not fail
 	}
 	return &Key{k}
+}
+
+// ParseJWK reads a private P-256 JWK.
+func ParseJWK(b []byte) (*Key, error) {
+	var j struct{ X, Y, D string }
+	if err := json.Unmarshal(b, &j); err != nil {
+		return nil, err
+	}
+	k := &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256()}}
+	for _, f := range []struct {
+		s  string
+		to **big.Int
+	}{{j.X, &k.X}, {j.Y, &k.Y}, {j.D, &k.D}} {
+		raw, err := base64.RawURLEncoding.DecodeString(f.s)
+		if err != nil || len(raw) == 0 {
+			return nil, errors.New("not a private P-256 JWK")
+		}
+		*f.to = new(big.Int).SetBytes(raw)
+	}
+	return &Key{k}, nil
 }
 
 // Multikey is the public key as DID documents write it.
@@ -49,7 +70,12 @@ func (k *Key) SignJWT(header, claims map[string]any) string {
 		return base64.RawURLEncoding.EncodeToString(b)
 	}
 	input := enc(h) + "." + enc(claims)
-	sum := sha256.Sum256([]byte(input))
+	return input + "." + base64.RawURLEncoding.EncodeToString(k.Sign([]byte(input)))
+}
+
+// Sign returns a compact, low-S signature over sha256(msg).
+func (k *Key) Sign(msg []byte) []byte {
+	sum := sha256.Sum256(msg)
 	r, s, err := ecdsa.Sign(rand.Reader, k.priv, sum[:])
 	if err != nil {
 		panic(err)
@@ -58,8 +84,7 @@ func (k *Key) SignJWT(header, claims map[string]any) string {
 	if s.Cmp(new(big.Int).Rsh(n, 1)) > 0 {
 		s.Sub(n, s)
 	}
-	sig := append(r.FillBytes(make([]byte, 32)), s.FillBytes(make([]byte, 32))...)
-	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+	return append(r.FillBytes(make([]byte, 32)), s.FillBytes(make([]byte, 32))...)
 }
 
 const b58alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
