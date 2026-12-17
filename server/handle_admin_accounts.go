@@ -238,23 +238,12 @@ func (s *Server) handleAdminSendEmail(e echo.Context) error {
 		return xrpc.InternalError(e, fmt.Errorf("mailing the message: %w", err))
 	}
 	// The reference says true even if it has no mail server.
-	return e.JSON(http.StatusOK, map[string]bool{"sent": s.mail != nil})
+	return e.JSON(http.StatusOK, map[string]bool{"sent": s.sendsMail()})
 }
 
 // sendOperatorMail mails an operator's HTML message, with its text.
 func (s *Server) sendOperatorMail(email, subject, content string) error {
-	if s.mail == nil {
-		return nil
-	}
-	s.mailLk.Lock()
-	defer s.mailLk.Unlock()
-
-	s.mail.To(email)
-	s.mail.Subject(subject)
-	s.mail.Plain().Set(htmlText(content))
-	s.mail.HTML().Set(content)
-	defer s.mail.HTML().Set("") // every other mail is plain
-	return s.sendMail(email)
+	return s.sendMail(message{to: email, subject: subject, text: htmlText(content), html: content})
 }
 
 // htmlText is what an HTML message says, for a mail client that shows none.

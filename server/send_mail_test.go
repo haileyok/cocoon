@@ -4,14 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"errors"
 	"net"
 	"net/smtp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/domodwyer/mailyak/v3"
 )
 
 // fakeSMTP is a plain-text SMTP server that records one session. With
@@ -97,9 +97,6 @@ func smtpTestServer(t *testing.T, addr string) *Server {
 	s := newTestServer(t)
 	s.config.SmtpEmail = "pds@test.invalid"
 	auth := smtp.PlainAuth("", "user", "secret", "127.0.0.1")
-	s.mail = mailyak.New(addr, auth)
-	s.mail.From(s.config.SmtpEmail)
-	s.mailLk = &sync.Mutex{}
 	s.smtpAddr = addr
 	s.smtpAuth = auth
 	s.smtpTimeout = 5 * time.Second
@@ -173,5 +170,48 @@ func TestSendMailDeadlineCoversDial(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > timeout+150*time.Millisecond {
 		t.Fatalf("send took %v with a %v timeout", elapsed, timeout)
+	}
+}
+
+// A mail that the server is slow to take delays no other. They shared one
+// message object, and so waited for each other.
+func TestSlowMailDelaysNoOther(t *testing.T) {
+	f := startFakeSMTP(t, false)
+	s := smtpTestServer(t, f.addr)
+	stalled, release, slow := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	var dials atomic.Int32
+	s.smtpDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			close(stalled)
+			<-release
+			return nil, errors.New("gave up")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	go func() { slow <- s.sendOperatorMail("slow@test.invalid", "For slow", "<p>only for slow</p>") }()
+	<-stalled
+
+	sent := make(chan error, 1)
+	go func() { sent <- s.sendEmailUpdate("quick@test.invalid", "quick.test", "AAAAA-BBBBB") }()
+	select {
+	case err := <-sent:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the second mail waits for the first")
+	}
+	close(release)
+	if err := <-slow; err == nil {
+		t.Error("the first mail was sent without a connection")
+	}
+	if t.Failed() {
+		return
+	}
+	<-f.done
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !strings.Contains(f.data, "To: quick@test.invalid") || !strings.Contains(f.data, "AAAAA-BBBBB") || strings.Contains(f.data, "slow") || strings.Contains(f.data, "text/html") {
+		t.Errorf("the second mail:\n%s", f.data)
 	}
 }

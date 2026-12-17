@@ -24,7 +24,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/domodwyer/mailyak/v3"
 	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/go-playground/validator"
 	"github.com/gorilla/sessions"
@@ -98,8 +97,6 @@ type Server struct {
 	http          *http.Client
 	httpd         *http.Server
 	listen        func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
-	mail          *mailyak.MailYak
-	mailLk        *sync.Mutex
 	echo          *echo.Echo
 	db            *db.DB
 	plcClient     *plc.Client
@@ -181,8 +178,9 @@ type Server struct {
 	// sendPasswordReset. Tests replace it to see what is sent.
 	sendResetMail func(email, handle, code string) error
 
-	// smtpAddr, smtpAuth and smtpTimeout are what sendMail needs to deliver
-	// s.mail; a zero smtpTimeout means defaultSMTPTimeout.
+	// smtpAddr, smtpAuth and smtpTimeout are what sendMail needs. smtpAddr is
+	// empty if there is no mail server; a zero smtpTimeout means
+	// defaultSMTPTimeout.
 	smtpAddr    string
 	smtpAuth    smtp.Auth
 	smtpTimeout time.Duration
@@ -684,12 +682,6 @@ func New(args *Args) (*Server, error) {
 	} else {
 		s.smtpAddr = args.SmtpHost + ":" + args.SmtpPort
 		s.smtpAuth = smtp.PlainAuth("", args.SmtpUser, args.SmtpPass, args.SmtpHost)
-		mail := mailyak.New(s.smtpAddr, s.smtpAuth)
-		mail.From(s.config.SmtpEmail)
-		mail.FromName(s.config.SmtpName)
-
-		s.mail = mail
-		s.mailLk = &sync.Mutex{}
 	}
 
 	yc, err := newYubiCloudFromConfig(args.YubicoClientID, args.YubicoAPIKey)

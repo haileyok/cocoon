@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/smtp"
 	"runtime"
 	"slices"
 	"strings"
@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/domodwyer/mailyak/v3"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
 	atcrypto "github.com/jcalabro/atmos/crypto"
@@ -317,16 +316,13 @@ func TestResetPasswordLimitsAttempts(t *testing.T) {
 // server that stalls holds up one sender, not a goroutine per request.
 func TestRequestPasswordResetMailIsBounded(t *testing.T) {
 	s, _ := recoveryServer(t)
-	s.mail = mailyak.New("127.0.0.1:1", smtp.PlainAuth("", "u", "p", "127.0.0.1"))
-	s.mailLk = &sync.Mutex{}
-	// Hold the mail lock, as a slow SMTP send would.
-	s.mailLk.Lock()
-	unlocked := false
-	defer func() {
-		if !unlocked {
-			s.mailLk.Unlock()
-		}
-	}()
+	s.smtpAddr = "127.0.0.1:1"
+	release := make(chan struct{})
+	defer close(release)
+	s.smtpDial = func(context.Context, string, string) (net.Conn, error) {
+		<-release // a mail server that stalls
+		return nil, errors.New("no mail server")
+	}
 
 	const accounts, perAccount = 10, 10
 	var emails []string
@@ -343,8 +339,6 @@ func TestRequestPasswordResetMailIsBounded(t *testing.T) {
 	if grown := runtime.NumGoroutine() - before; grown > 5 {
 		t.Fatalf("%d goroutines left waiting to send mail for %d requests", grown, accounts*perAccount)
 	}
-	s.mailLk.Unlock()
-	unlocked = true
 }
 
 // The queue's one sender survives a send that fails or panics.
@@ -381,8 +375,8 @@ func TestMailQueueSurvivesFailures(t *testing.T) {
 	}
 }
 
-// An SMTP server that accepts and then says nothing can't hold the sender,
-// and mailLk with it, for good.
+// An SMTP server that accepts and then says nothing can't hold the sender for
+// good.
 func TestSendMailTimesOut(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -411,8 +405,6 @@ func TestSendMailTimesOut(t *testing.T) {
 	})
 
 	s := newTestServer(t)
-	s.mail = mailyak.New(ln.Addr().String(), nil)
-	s.mailLk = &sync.Mutex{}
 	s.smtpAddr = ln.Addr().String()
 	s.smtpTimeout = 200 * time.Millisecond
 	result := make(chan error, 1)

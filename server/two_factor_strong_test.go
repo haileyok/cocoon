@@ -77,7 +77,7 @@ func errorName(rec *httptest.ResponseRecorder) string {
 func ptr(s string) *string { return &s }
 
 func TestCreateSessionTOTPRequiredWithoutEmail(t *testing.T) {
-	s := newTestServer(t) // s.mail is nil: any attempt to email a code fails the request
+	s := newTestServer(t) // there is no mail server: any attempt to email a code fails the request
 	acct := s.createTestAccount(t, "totp.pds.test")
 	s.addTOTP(t, acct.Did)
 	// Even with email 2FA also switched on, no email code is sent.
