@@ -35,9 +35,10 @@ type OauthTokenRequest struct {
 }
 
 type OauthTokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	TokenType    string `json:"token_type"`
-	RefreshToken string `json:"refresh_token"`
+	AccessToken string `json:"access_token"`
+	TokenType   string `json:"token_type"`
+	// RefreshToken is absent for a client that may not refresh.
+	RefreshToken string `json:"refresh_token,omitempty"`
 	Scope        string `json:"scope"`
 	ExpiresIn    int64  `json:"expires_in"`
 	Sub          string `json:"sub"`
@@ -286,7 +287,12 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			}
 		}
 
-		e.Response().Header().Set("content-type", "application/json")
+		// The session always has a refresh token, as the column is unique
+		// and not null, but a client without the grant isn't told: it would
+		// be refused when used.
+		if !slices.Contains(client.Metadata.GrantTypes, "refresh_token") {
+			refreshToken = ""
+		}
 
 		return e.JSON(200, OauthTokenResponse{
 			AccessToken:  accessString,
