@@ -27,7 +27,6 @@ import (
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/crypto/bcrypt"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
@@ -65,16 +64,13 @@ func newTestServer(t *testing.T) *Server {
 	t.Helper()
 
 	dbPath := filepath.Join(t.TempDir(), "cocoon-test.db")
-	// Match production: every pooled connection waits for writers, and
-	// transactions reserve the write lock before reading a snapshot.
-	gdb, err := gorm.Open(sqlite.New(sqlite.Config{DriverName: SQLiteDriverName, DSN: dbPath + "?_busy_timeout=10000&_txlock=immediate"}), &gorm.Config{
+	gdb, err := gorm.Open(SQLiteDialector(dbPath, false), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
 	})
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	gdb.Exec("PRAGMA journal_mode=WAL")
-	gdb.Exec("PRAGMA synchronous=NORMAL")
 
 	dbw := db.NewDB(gdb)
 	if err := dbw.AutoMigrate(

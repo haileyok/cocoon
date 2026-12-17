@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
-	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
@@ -24,44 +24,62 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 		return xrpc.Write(e, err)
 	}
 
-	query, args := "SELECT * FROM records WHERE did = ? AND nsid = ? AND rkey = ?", []any{repo.Did, collection, rkey}
-	if cid != "" {
-		query, args = query+" AND cid = ?", append(args, cid)
-	}
 	operator, err := s.readerIsOperator(e)
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
+	var which recordQuery
+	args := []any{repo.Did, collection, rkey}
+	if cid != "" {
+		which.withCid, args = true, append(args, cid)
+	}
 	if !operator {
-		query, args = query+" AND "+notTakenDown, append(args, repo.Did, collection+"/"+rkey)
+		which.notTakenDown, args = true, append(args, repo.Did, collection+"/"+rkey)
 	}
 	ctx := e.Request().Context()
-	record, err := readRepo(ctx, s, repo.Did, func() (record models.Record, err error) {
-		err = s.db.Raw(ctx, query, nil, args...).Scan(&record).Error
-		return record, err
+	rows, err := readRepo(ctx, s, repo.Did, func() (*sqliteread.Rows, error) {
+		return s.db.ReadAll(ctx, recordQueries[which], args...)
 	})
 	if err != nil {
 		return xrpc.Write(e, fmt.Errorf("reading record: %w", err))
 	}
-
-	// A zero-row Scan leaves record zero-valued without an error, so an empty
-	// Did means the record is not stored on this PDS.
-	if record.Did == "" {
+	defer rows.Close()
+	if !rows.Next() {
 		return xrpc.Fail(e, http.StatusBadRequest, "RecordNotFound",
 			"Could not locate record: at://"+repo.Did+"/"+collection+"/"+rkey)
 	}
+	storedCid, value := rows.Bytes(), rows.Bytes()
 
 	var unreadable error
 	err = xrpc.JSONFrom(e, func(b []byte) ([]byte, error) {
-		b, unreadable = appendRecord(b, record.Did, record.Nsid, record.Rkey, record.Cid, record.Value)
+		b, unreadable = appendRecord(b, []byte("at://"+repo.Did+"/"+collection+"/"+rkey), storedCid, value)
 		return b, unreadable
 	})
 	if unreadable != nil {
-		s.logger.Warn("stored record is unreadable", "did", record.Did, "collection", record.Nsid, "rkey", record.Rkey, "error", unreadable)
+		s.logger.Warn("stored record is unreadable", "did", repo.Did, "collection", collection, "rkey", rkey, "error", unreadable)
 		return xrpc.InternalError(e, nil)
 	}
 	return err
 }
+
+// recordQuery is which conditions getRecord's query has, in the order of their
+// arguments, which come after the record's DID, collection and rkey.
+type recordQuery struct{ withCid, notTakenDown bool }
+
+var recordQueries = func() map[recordQuery]*sqliteread.Query {
+	m := map[recordQuery]*sqliteread.Query{}
+	for _, which := range []recordQuery{{false, false}, {false, true}, {true, false}, {true, true}} {
+		q := "SELECT cid, value FROM records WHERE did = ? AND nsid = ? AND rkey = ?"
+		if which.withCid {
+			q += " AND cid = ?"
+		}
+		if which.notTakenDown {
+			q += " AND " + notTakenDown
+		}
+		m[which] = sqliteread.NewQuery(q)
+	}
+	return m
+}()
 
 // getRecordElsewhere asks an AppView for a record of a repo that isn't served
 // here: our own, or the one the client names. It goes without a service token,

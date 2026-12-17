@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jcalabro/atmos"
@@ -64,17 +65,24 @@ func (s *Server) resolveRepoIdent(ctx context.Context, ident string) (string, er
 	if strings.HasPrefix(ident, "did:") {
 		return ident, nil
 	}
-	if ident != "" {
-		if _, err := atmos.ParseHandle(ident); err != nil {
-			return "", errInvalidRepoIdent
-		}
+	if ident == "" {
+		return "", gorm.ErrRecordNotFound
 	}
-	actor, err := s.getActorByHandle(ctx, strings.ToLower(ident))
+	if _, err := atmos.ParseHandle(ident); err != nil {
+		return "", errInvalidRepoIdent
+	}
+	rows, err := s.db.ReadAll(ctx, didByHandleQuery, strings.ToLower(ident))
 	if err != nil {
 		return "", err
 	}
-	return actor.Did, nil
+	defer rows.Close()
+	if !rows.Next() {
+		return "", gorm.ErrRecordNotFound
+	}
+	return rows.String(), nil
 }
+
+var didByHandleQuery = sqliteread.NewQuery("SELECT did FROM actors WHERE handle = ? ORDER BY did LIMIT 1")
 
 // accountExists reports whether the DID has a repo or an actor row here.
 func (s *Server) accountExists(ctx context.Context, did string) (bool, error) {

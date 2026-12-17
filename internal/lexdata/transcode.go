@@ -49,11 +49,11 @@ func appendJSON(dst []byte, v any) ([]byte, error) {
 }
 
 // AppendJSONString appends s as encoding/json writes it without HTML escaping.
-func AppendJSONString(dst []byte, s string) []byte {
+func AppendJSONString[T []byte | string](dst []byte, s T) []byte {
 	if out, ok := appendString(dst, s); ok {
 		return out
 	}
-	out, _ := appendJSON(dst, s) // a string has no error
+	out, _ := appendJSON(dst, string(s)) // a string has no error
 	return out
 }
 

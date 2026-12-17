@@ -99,6 +99,13 @@ func (p *SQLitePool) reader(ctx context.Context) *sqliteread.Pool {
 	return p.readers
 }
 
+// HasReader tells whether ReadAll has used connections of its own.
+func (p *SQLitePool) HasReader() bool {
+	p.readerMu.RLock()
+	defer p.readerMu.RUnlock()
+	return p.readers != nil
+}
+
 // closeReaders is for when the pool is closed.
 func (p *SQLitePool) closeReaders() {
 	p.readerMu.Lock()
