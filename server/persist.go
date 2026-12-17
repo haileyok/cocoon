@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -19,6 +20,10 @@ type DbPersister struct {
 
 	Lk  sync.Mutex
 	Seq int64
+	// inDoubt is set once a COMMIT fails: its events may be stored all the
+	// same. Events after sentSeq are then broadcast from the store.
+	inDoubt bool
+	sentSeq int64
 
 	Broadcast func(*firehose.Event)
 	// AfterPersist, when set, runs once after each stored batch of events
@@ -71,14 +76,24 @@ func (p *DbPersister) Persist(ctx context.Context, e *firehose.Event) error {
 }
 
 // persistWith runs write and stores events, in order, in one transaction.
-// Take the sequence lock before database write locks, and retain it through
-// commit and broadcast so other event writers cannot publish out of order.
 func (p *DbPersister) persistWith(ctx context.Context, write func(*db.DB) error, events ...*firehose.Event) error {
+	return p.persistEvents(ctx, func(tx *db.DB) ([]*firehose.Event, error) { return events, write(tx) })
+}
+
+// persistEvents runs write and stores the events it returns, in order, in one
+// transaction. Take the sequence lock before database write locks, and retain
+// it through commit and broadcast so other event writers cannot publish out
+// of order.
+func (p *DbPersister) persistEvents(ctx context.Context, write func(*db.DB) ([]*firehose.Event, error)) error {
 	p.Lk.Lock()
 	defer p.Lk.Unlock()
 
+	before := p.Seq
+	var events []*firehose.Event
+	committing := false
 	if err := db.NewDB(p.Db).Transaction(ctx, func(tx *db.DB) error {
-		if err := write(tx); err != nil {
+		var err error
+		if events, err = write(tx); err != nil {
 			return err
 		}
 		for _, e := range events {
@@ -86,11 +101,20 @@ func (p *DbPersister) persistWith(ctx context.Context, write func(*db.DB) error,
 				return err
 			}
 		}
+		committing = true
 		return nil
 	}); err != nil {
+		if committing && len(events) > 0 {
+			if !p.inDoubt {
+				p.inDoubt, p.sentSeq = true, before
+			}
+			p.broadcastStored(ctx)
+		}
 		return err
 	}
-	if p.Broadcast != nil {
+	if p.inDoubt {
+		p.broadcastStored(ctx)
+	} else if p.Broadcast != nil {
 		for _, e := range events {
 			p.Broadcast(e)
 		}
@@ -99,6 +123,27 @@ func (p *DbPersister) persistWith(ctx context.Context, write func(*db.DB) error,
 		p.AfterPersist()
 	}
 	return nil
+}
+
+// broadcastStored broadcasts the stored events after sentSeq. A failure leaves
+// them to the next call. After a failed COMMIT it stays in doubt until a later
+// transaction has committed, since the database may still be applying it. The
+// caller holds the sequence lock.
+func (p *DbPersister) broadcastStored(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := p.Playback(ctx, p.sentSeq, func(e *firehose.Event) error {
+		if p.Broadcast != nil {
+			p.Broadcast(e)
+		}
+		p.sentSeq = e.Sequence()
+		return nil
+	}); err != nil {
+		slog.Default().Error("reading events back after a failed COMMIT", "err", err)
+		return
+	}
+	// The newest event assigned was seen: nothing is outstanding.
+	p.inDoubt = p.sentSeq < p.Seq
 }
 
 func (p *DbPersister) insertEvent(ctx context.Context, tx *db.DB, e *firehose.Event) error {

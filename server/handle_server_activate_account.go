@@ -2,18 +2,11 @@ package server
 
 import (
 	"bytes"
-	"context"
 	"time"
 
-	"github.com/jcalabro/atmos/cbor"
-
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
-	comatproto "github.com/jcalabro/atmos/api/comatproto"
-	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 )
 
@@ -66,48 +59,13 @@ func (s *Server) handleServerActivateAccount(e echo.Context) error {
 		return helpers.InputError(e, to.StringPtr("DID configuration could not be verified for this server"))
 	}
 
-	if err := s.db.Exec(ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, false, urepo.Repo.Did).Error; err != nil {
-		logger.Error("error updating account status to deactivated", "error", err)
+	if err := s.storeDeactivated(ctx, did, false); err != nil {
+		logger.Error("error activating account", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 
-	if err := s.unparkSpacesMigration(ctx, urepo.Repo.Did); err != nil {
+	if err := s.unparkSpacesMigration(ctx, did); err != nil {
 		logger.Error("error unparking spaces migration", "error", err)
-	}
-
-	// Announce the stored status rather than assuming active. Should reading
-	// it back fail, announce active anyway: under the lock the account was
-	// not taken down and is no longer deactivated, and relays must not get
-	// the #identity and #sync below without an #account event.
-	if err := s.emitAccountStatus(ctx, urepo.Repo.Did); err != nil {
-		logger.Error("error announcing account status, announcing active", "error", err)
-		s.evtman.AddEvent(context.TODO(), &firehose.Event{
-			RepoAccount: &comatproto.SyncSubscribeRepos_Account{
-				Active: true,
-				DID:    urepo.Repo.Did,
-				Seq:    time.Now().UnixMicro(),
-				Time:   httpclient.FormatISO8601(time.Now()),
-			},
-		})
-	}
-
-	s.evtman.AddEvent(ctx, &firehose.Event{
-		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
-			DID:    urepo.Repo.Did,
-			Handle: gt.Some(urepo.Handle),
-			Time:   httpclient.FormatISO8601(time.Now()),
-		},
-	})
-
-	// Announce the repo's current head so relays learn the active account's
-	// authoritative state (Sync v1.1 #sync event).
-	if len(urepo.Repo.Root) > 0 {
-		root, err := cbor.ParseCIDBytes(urepo.Repo.Root)
-		if err != nil {
-			logger.Error("error casting repo root for sync event", "error", err)
-		} else if err := s.emitRepoSync(context.TODO(), urepo.Repo.Did, urepo.Repo.Rev, root); err != nil {
-			logger.Error("error emitting repo sync event", "error", err)
-		}
 	}
 
 	return e.NoContent(200)

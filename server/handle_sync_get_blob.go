@@ -60,16 +60,17 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	buf := new(bytes.Buffer)
 
 	if blob.Storage == "sqlite" {
-		var parts []models.BlobPart
-		if err := s.db.Raw(ctx, "SELECT * FROM blob_parts WHERE blob_id = ? ORDER BY idx", nil, blob.ID).Scan(&parts).Error; err != nil {
+		data, found, err := s.storedBlobBytes(ctx, blob.ID)
+		if err != nil {
 			logger.Error("error getting blob parts", "error", err)
 			return helpers.ServerError(e, nil)
 		}
+		if !found {
+			return e.JSON(400, map[string]string{"error": "BlobNotFound", "message": "Blob not found"})
+		}
 
 		// TODO: we can just stream this, don't need to make a buffer
-		for _, p := range parts {
-			buf.Write(p.Data)
-		}
+		buf.Write(data)
 	} else if blob.Storage == "s3" {
 		if !(s.s3Config != nil && s.s3Config.BlobstoreEnabled) {
 			logger.Error("s3 storage disabled")
