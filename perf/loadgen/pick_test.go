@@ -1,0 +1,41 @@
+package main
+
+import (
+	"math"
+	"math/rand/v2"
+	"testing"
+
+	"github.com/haileyok/cocoon/perf/internal/pclient"
+)
+
+func TestPickerFollowsWeights(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		weights []float64
+		want    []float64 // share of the picks
+	}{
+		{"none", []float64{0, 0, 0, 0}, []float64{.25, .25, .25, .25}},
+		{"skewed", []float64{6, 0, 3, 1}, []float64{.6, 0, .3, .1}},
+		{"last without weight", []float64{1, 1, 0}, []float64{.5, .5, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var accounts []*pclient.Account
+			index := map[*pclient.Account]int{}
+			for i, w := range tc.weights {
+				a := &pclient.Account{Weight: w}
+				accounts, index[a] = append(accounts, a), i
+			}
+			p, r, n := newPicker(accounts), rand.New(rand.NewPCG(1, 2)), 100_000
+			got := make([]float64, len(accounts))
+			for range n {
+				got[index[p.pick(r)]] += 1 / float64(n)
+			}
+			for i := range got {
+				if math.Abs(got[i]-tc.want[i]) > 0.01 || (tc.want[i] == 0) != (got[i] == 0) {
+					t.Errorf("shares %.3f, want %.3f", got, tc.want)
+					break
+				}
+			}
+		})
+	}
+}

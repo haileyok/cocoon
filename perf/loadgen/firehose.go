@@ -78,7 +78,7 @@ func (lg *loadgen) runFirehose(ctx context.Context) {
 					case <-tick:
 					}
 				}
-				lg.createRecord(ctx, r, lg.normal[r.IntN(len(lg.normal))])
+				lg.createRecord(ctx, r, lg.any.pick(r))
 			}
 		})
 	}

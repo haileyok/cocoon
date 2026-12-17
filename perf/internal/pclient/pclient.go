@@ -162,7 +162,16 @@ type Account struct {
 	// Kind is "normal", or "big" for the very large repos.
 	Kind    string `json:"kind"`
 	Records int    `json:"records"`
-	// Token is filled in by Login; not saved.
+	// Weight is how often the load generator chooses the account, compared
+	// with the others. If no account has one, all are equally likely.
+	Weight float64 `json:"weight,omitempty"`
+	// AccessJwt is a token made in advance. The load generator doesn't sign in
+	// accounts that have one.
+	AccessJwt string `json:"accessJwt,omitempty"`
+	// Sample is a few of its records, each as collection, rkey and CID. Those
+	// are read back if given, else what listRecords answers.
+	Sample [][3]string `json:"sample,omitempty"`
+	// Token is AccessJwt or what Login got; not saved.
 	Token string `json:"-"`
 }
 

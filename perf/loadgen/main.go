@@ -39,6 +39,7 @@ type config struct {
 	verify      bool
 	warmup      time.Duration
 	rate        float64
+	n           int
 	gzip        bool
 	serverPID   int
 	metrics     string
@@ -63,6 +64,7 @@ func main() {
 	flag.BoolVar(&cfg.verify, "verify", false, "firehose: consumers verify commits (signatures via the stub PLC, MST inversion), as a relay would")
 	flag.DurationVar(&cfg.warmup, "warmup", 0, "run the workload this long before measuring")
 	flag.BoolVar(&cfg.gzip, "gzip", false, "ask for compressed answers to the read operations, as browsers and most relays do")
+	flag.IntVar(&cfg.n, "n", 0, "cold-creates: only this many accounts (0 = all)")
 	flag.Float64Var(&cfg.rate, "rate", 0, "start this many operations a second at random (Poisson) times, however slow the server is, instead of keeping -concurrency workers busy")
 	flag.IntVar(&cfg.serverPID, "server-pid", 0, "also report what this process used: CPU, disk writes, allocations, GC and peak RSS")
 	flag.StringVar(&cfg.metrics, "metrics", "http://127.0.0.1:2584", "server metrics listener, for -server-pid")
@@ -82,7 +84,7 @@ func main() {
 	defer stop()
 
 	conns := cfg.concurrency + cfg.writers + 8
-	lg := &loadgen{cfg: cfg, seed: seed, c: pclient.New(cfg.pds, conns), stats: newStats()}
+	lg := &loadgen{cfg: cfg, seed: seed, c: pclient.New(cfg.pds, conns), stats: newStats(), measuring: make(chan struct{})}
 	if err := lg.setup(ctx); err != nil {
 		log.Fatalf("setup: %v", err)
 	}
@@ -97,6 +99,7 @@ func main() {
 	done := make(chan struct{})
 	go func() {
 		run(runCtx)
+		cancel() // a run that ends by itself
 		close(done)
 	}()
 	// The measured window starts after the warmup, on the same workers and
@@ -111,6 +114,7 @@ func main() {
 	}
 	start := time.Now()
 	watch := startServerWatch(cfg.serverPID, cfg.metrics, cfg.wal)
+	close(lg.measuring)
 	go lg.progress(runCtx, start)
 	<-runCtx.Done()
 	elapsed := time.Since(start)
@@ -137,8 +141,11 @@ type loadgen struct {
 	seed  *pclient.Seed
 	c     *pclient.Client
 	stats *stats
+	// measuring is closed when the warmup is over.
+	measuring chan struct{}
 
 	normal, big []*pclient.Account
+	any         *picker // of normal
 	byDID       map[string]*pclient.Account
 
 	// writes: records this run created, per account, for updates/deletes.
@@ -147,7 +154,8 @@ type loadgen struct {
 	tids      pclient.TIDs
 
 	// sync-reads: known records.
-	known []knownRecord
+	known   []knownRecord
+	sampled bool // choose from the accounts' Sample instead
 
 	// spaces
 	spaceState *spaceState
@@ -174,12 +182,19 @@ func (lg *loadgen) setup(ctx context.Context) error {
 	if len(lg.normal) == 0 {
 		return errors.New("seed has no accounts")
 	}
+	lg.any = newPicker(lg.normal)
 	w := lg.cfg.workload
 	mix := w == "mixed" || w == "prod" || strings.HasPrefix(w, "op:")
 	needLogin := w != "sync-reads"
 	if needLogin {
 		t := time.Now()
-		if err := forEach(ctx, lg.seed.Accounts, 16, func(a *pclient.Account) error { return lg.c.Login(ctx, a) }); err != nil {
+		if err := forEach(ctx, lg.seed.Accounts, 16, func(a *pclient.Account) error {
+			if a.AccessJwt != "" {
+				a.Token = a.AccessJwt
+				return nil
+			}
+			return lg.c.Login(ctx, a)
+		}); err != nil {
 			return err
 		}
 		log.Printf("logged in %d accounts in %s", len(lg.seed.Accounts), time.Since(t).Round(time.Millisecond))
