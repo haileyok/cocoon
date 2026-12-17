@@ -307,7 +307,8 @@ func TestRevokeAppPasswordBeatsConcurrentSignIn(t *testing.T) {
 
 // What each method takes, from the reference PDS's auth options
 // (packages/pds/src/api). full: only the account's own password. standard: an
-// app password too. none: it isn't for access tokens.
+// app password too. none: it isn't for access tokens. Some are methods that
+// cocoon proxies, or doesn't have yet.
 var appPasswordAccess = map[string]string{
 	"com.atproto.identity.requestPlcOperationSignature": "full",
 	"com.atproto.identity.signPlcOperation":             "full",
@@ -315,6 +316,7 @@ var appPasswordAccess = map[string]string{
 	"com.atproto.server.activateAccount":                "full",
 	"com.atproto.server.createAppPassword":              "full",
 	"com.atproto.server.deactivateAccount":              "full",
+	"com.atproto.server.getAccountInviteCodes":          "full",
 	"com.atproto.server.requestAccountDelete":           "full",
 	"com.atproto.server.requestEmailUpdate":             "full",
 	"com.atproto.server.updateEmail":                    "full",
@@ -346,9 +348,17 @@ var appPasswordAccess = map[string]string{
 	createAgentNSID:                                     "full", // Cocoon's own
 
 	"app.bsky.actor.getPreferences":                     "standard",
+	"app.bsky.actor.getProfile":                         "standard",
+	"app.bsky.actor.getProfiles":                        "standard",
 	"app.bsky.actor.putPreferences":                     "standard",
 	"app.bsky.ageassurance.getState":                    "standard",
+	"app.bsky.feed.getActorLikes":                       "standard",
+	"app.bsky.feed.getAuthorFeed":                       "standard",
 	"app.bsky.feed.getFeed":                             "standard",
+	"app.bsky.feed.getPostThread":                       "standard",
+	"app.bsky.feed.getTimeline":                         "standard",
+	"app.bsky.notification.registerPush":                "standard",
+	"app.bsky.notification.unregisterPush":              "standard",
 	"com.atproto.identity.getRecommendedDidCredentials": "standard",
 	"com.atproto.identity.submitPlcOperation":           "standard",
 	"com.atproto.identity.updateHandle":                 "standard",
@@ -463,11 +473,6 @@ func TestAppPasswordAccess(t *testing.T) {
 		case "none":
 		default:
 			t.Errorf("%s is not in the table of what app passwords may do", method)
-		}
-	}
-	for method := range appPasswordAccess {
-		if !seen[method] {
-			t.Errorf("%s is in the table but not served", method)
 		}
 	}
 

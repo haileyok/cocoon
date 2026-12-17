@@ -260,7 +260,8 @@ func (s *Server) signSessionToken(claims jwt.MapClaims) (string, error) {
 
 // parseSessionToken checks that this server signed a session token, and reads
 // it. Whether it has expired, and whether its session still exists, is for the
-// caller to ask.
+// caller to ask. When it says it was issued doesn't matter: the clock may have
+// been set back since.
 func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 	parser := jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}, SkipClaimsValidation: true}
 	token, err := parser.Parse(tokenstr, func(*jwt.Token) (any, error) { return s.privateKey.Public(), nil })

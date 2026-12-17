@@ -325,6 +325,24 @@ func TestSessionTokenErrors(t *testing.T) {
 	})
 }
 
+// The server's clock may be set back after a token was issued. That is no
+// reason to sign anyone out, and the reference PDS doesn't.
+func TestSessionTokenIssuedInTheFuture(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		sess := mustCreateSession(t, s, acct.Did)
+		for _, token := range []*string{&sess.AccessToken, &sess.RefreshToken} {
+			claims := jwt.MapClaims(tokenClaims(t, *token))
+			claims["iat"] = time.Now().Add(time.Hour).Unix()
+			signed, err := s.signSessionToken(claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			*token = signed
+		}
+		expectLive(t, s, "session begun in the future", sess)
+	})
+}
+
 // The official client calls getSession after a refresh that doesn't say these.
 func TestRefreshSessionReturnsEmail(t *testing.T) {
 	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
