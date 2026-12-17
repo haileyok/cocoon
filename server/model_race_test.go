@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/repomodel"
 	"github.com/haileyok/cocoon/models"
 	"gitlab.com/yawning/secp256k1-voi/secec"
@@ -399,6 +400,15 @@ func race(t *testing.T, mdb *modelDB, seed uint64) (failure string) {
 	}
 	for i, a := range w.accts {
 		r.accts = append(r.accts, &raceAccount{mAccount: a, token: a.token, steady: i < 2})
+	}
+	// Hold some broadcasts back, so that a commit that does not wait its turn
+	// overtakes them. Without this the window is too short to be hit.
+	send := w.s.evtpersister.Broadcast
+	w.s.evtpersister.Broadcast = func(e *firehose.Event) {
+		if mrand.IntN(8) == 0 {
+			time.Sleep(3 * time.Millisecond)
+		}
+		send(e)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
