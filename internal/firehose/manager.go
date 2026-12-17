@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"sync"
 	"time"
 
@@ -62,11 +63,19 @@ var slowConsumerErrorTimeout = 5 * time.Second
 //   - each subscriber has a bufferSize live queue; a subscriber whose queue is
 //     full is sent a ConsumerTooSlow error frame (best effort, 5s) and removed;
 //   - a subscription with a cursor replays from the store, then joins the live
-//     stream, then replays again up to the first live event so nothing between
-//     the two is lost, and live events already replayed are not sent twice.
+//     stream, then replays again so nothing between the two is lost, and live
+//     events already replayed are not sent twice.
+//
+// The second replay differs from indigo's. That one starts with the first live
+// event, and so what it has to send waits for one. This one starts at once, as
+// in the reference PDS, and ends with the last event broadcast before the
+// subscription joined.
 type EventManager struct {
-	subs   []*Subscriber
-	subsLk sync.Mutex
+	// subsLk guards subs and lastSeq, the newest event that was broadcast to
+	// them.
+	subsLk  sync.Mutex
+	subs    []*Subscriber
+	lastSeq int64
 
 	bufferSize          int
 	crossoverBufferSize int
@@ -128,6 +137,9 @@ func (em *EventManager) broadcastEvent(evt *Event) {
 	em.subsLk.Lock()
 	defer em.subsLk.Unlock()
 
+	if seq := evt.Sequence(); seq > 0 {
+		em.lastSeq = seq
+	}
 	for _, s := range em.subs {
 		if s.filter(evt) {
 			s.enqueuedCounter.Inc()
@@ -209,26 +221,35 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 
 	go func() {
 		lastSeq := *since
-		// run playback to get through *most* of the events, getting our
-		// current cursor close to realtime
-		if err := em.persister.Playback(ctx, *since, func(e *Event) error {
-			select {
-			case <-done:
-				return ErrPlaybackShutdown
-			case out <- e:
-				seq := e.Sequence()
-				if seq > 0 {
-					lastSeq = seq
+		// replay sends the stored events after lastSeq up to the one with the
+		// number last. It reports whether it could.
+		replay := func(last int64) bool {
+			err := em.persister.Playback(ctx, lastSeq, func(e *Event) error {
+				if e.Sequence() > last {
+					return ErrCaughtUp
 				}
-				return nil
-			}
-		}); err != nil {
-			if errors.Is(err, ErrPlaybackShutdown) {
+				select {
+				case <-done:
+					return ErrPlaybackShutdown
+				case out <- e:
+					lastSeq = e.Sequence()
+					return nil
+				}
+			})
+			switch {
+			case err == nil, errors.Is(err, ErrCaughtUp):
+				return true
+			case errors.Is(err, ErrPlaybackShutdown):
 				em.log.Warn("events playback", "err", err)
-			} else {
+			default:
 				em.log.Error("events playback", "err", err)
 			}
+			return false
+		}
 
+		// run playback to get through *most* of the events, getting our
+		// current cursor close to realtime
+		if !replay(math.MaxInt64) {
 			// NOTE: not doing em.rmSubscriber(sub) here because it hasn't
 			// been added yet
 			close(out)
@@ -240,8 +261,9 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 		// panic and cut the broadcast short for the subscribers after it
 		sub.lk.Lock()
 		gone := sub.cleanedUp
+		var missed int64
 		if !gone {
-			em.addSubscriber(sub)
+			missed = em.addSubscriber(sub)
 		}
 		sub.lk.Unlock()
 		if gone {
@@ -257,27 +279,11 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 			em.rmSubscriber(sub)
 		}()
 
-		first := <-sub.outgoing
-
-		// run playback again to get us to the events that have started
-		// buffering
-		if err := em.persister.Playback(ctx, lastSeq, func(e *Event) error {
-			if e.Sequence() > first.Sequence() {
-				return ErrCaughtUp
-			}
-
-			select {
-			case <-done:
-				return ErrPlaybackShutdown
-			case out <- e:
-				lastSeq = e.Sequence()
-				return nil
-			}
-		}); err != nil {
-			if !errors.Is(err, ErrCaughtUp) {
-				em.log.Error("events playback", "err", err)
-				return
-			}
+		// What was broadcast between the replay and joining is only in the
+		// store. All later events come live, so don't follow the store any
+		// further: they fill the queue, which nobody reads meanwhile.
+		if missed > lastSeq && !replay(missed) {
+			return
 		}
 
 		// now that we are caught up, just copy events from the channel over,
@@ -314,9 +320,12 @@ func (em *EventManager) rmSubscriber(sub *Subscriber) {
 	}
 }
 
-func (em *EventManager) addSubscriber(sub *Subscriber) {
+// addSubscriber puts sub on the live stream. It returns the number of the
+// newest event broadcast before: sub gets all after it.
+func (em *EventManager) addSubscriber(sub *Subscriber) int64 {
 	em.subsLk.Lock()
 	defer em.subsLk.Unlock()
 
 	em.subs = append(em.subs, sub)
+	return em.lastSeq
 }
