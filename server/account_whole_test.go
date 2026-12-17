@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // signedUp returns a world with one account in it, and its access token.
@@ -155,6 +157,61 @@ func TestDeleteAccountIsWhole(t *testing.T) {
 		}
 		if cancelled := mode == faultCancel || mode == faultCancelAfter; cancelled && countWhere(t, w.s, "account_deletions", "did = ?", did) != 0 {
 			t.Error("a client that left stopped the clean-up")
+		}
+		return hit
+	})
+}
+
+// movedIn is what PLC says of a DID once it names this server.
+func (w *signupWorld) movedIn(did string) identity.DidData {
+	w.t.Helper()
+	acct := mustRepoActor(w.t, w.s, did)
+	key, err := atcrypto.ParsePrivateK256(acct.SigningKey)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	creds, err := w.s.plcClient.CreateDidCredentials(key, "", "", acct.Handle)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return identity.DidData{Did: did, VerificationMethods: creds.VerificationMethods, RotationKeys: creds.RotationKeys, AlsoKnownAs: creds.AlsoKnownAs, Services: creds.Services}
+}
+
+// TestActivateAccountIsWhole: an account brought here goes active only together
+// with its events and with its KEM key becoming due for publication. The key
+// was made due afterwards, so a failure there left it unpublished for good.
+func TestActivateAccountIsWhole(t *testing.T) {
+	eachFault(t, func(t *testing.T, mdb *modelDB, at int, mode faultMode) string {
+		w := newSignupWorld(t, mdb, "brought")
+		defer w.stopRelay()
+		did, failure := w.signUp(t.Context(), nil)
+		if failure != "" {
+			t.Fatal(failure)
+		}
+		waiting := func() bool {
+			return countWhere(t, w.s, "spaces_migrations", "did = ? AND next_attempt_at IS NULL", did) == 1
+		}
+		if mustRepoActor(t, w.s, did).Active() || !waiting() {
+			t.Fatal("setup: the account is active already")
+		}
+		before := len(eventTypesFor(t, w.s, did))
+		w.plc.data = map[string]identity.DidData{did: w.movedIn(did)}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w.mdb.faults.arm(at, mode, cancel)
+		failed := w.s.activateAccount(ctx, did)
+		_, hit := w.mdb.faults.disarm()
+
+		active := mustRepoActor(t, w.s, did).Active()
+		if failed == nil && !active {
+			t.Error("reported success without activating")
+		}
+		if events := eventTypesFor(t, w.s, did)[before:]; len(events) != map[bool]int{false: 0, true: 3}[active] {
+			t.Errorf("active: %v, with the events %v", active, events)
+		}
+		if waiting() == active {
+			t.Errorf("active: %v, and its KEM key waits for activation: %v", active, waiting())
 		}
 		return hit
 	})

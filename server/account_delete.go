@@ -298,7 +298,11 @@ func (s *Server) deleteAccountSpaces(tx *gorm.DB, did string) error {
 		// SQLite.
 		{&models.SpaceSyncerNotificationRetry{}, "substr(space, 1, length(?)) = ?", []any{prefix, prefix}},
 	} {
-		if !tx.Migrator().HasTable(d.model) {
+		exists, err := db.NewDB(tx).HasTable(tx.Statement.Context, d.model)
+		if err != nil {
+			return fmt.Errorf("looking for the table of %T: %w", d.model, err)
+		}
+		if !exists {
 			s.logger.Warn("space table missing; not deleting the account's rows from it", "model", fmt.Sprintf("%T", d.model), "did", did)
 			continue
 		}

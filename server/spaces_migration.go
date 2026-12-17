@@ -395,13 +395,17 @@ func registerSpacesMigration(ctx context.Context, tx *db.DB, did string, deactiv
 	return tx.Create(ctx, &row, []clause.Expression{clause.OnConflict{UpdateAll: true}}).Error
 }
 
-// unparkSpacesMigration makes an activated account's key due.
-func (s *Server) unparkSpacesMigration(ctx context.Context, did string) error {
-	err := s.db.Client().WithContext(ctx).Model(&models.SpacesMigration{}).
+// unparkSpacesMigration makes an activated account's key due. The caller wakes
+// the publisher once tx has committed.
+func unparkSpacesMigration(ctx context.Context, tx *db.DB, did string) error {
+	// As in deleteAccountSpaces: the server runs without the space tables if
+	// it couldn't make them.
+	if exists, err := tx.HasTable(ctx, &models.SpacesMigration{}); err != nil || !exists {
+		return err
+	}
+	return tx.Client().WithContext(ctx).Model(&models.SpacesMigration{}).
 		Where("did = ? AND next_attempt_at IS NULL", did).
 		Update("next_attempt_at", time.Now()).Error
-	s.wakeSpacesMigration()
-	return err
 }
 
 // bumpSpacesMigration publishes an account's key ahead of others and before

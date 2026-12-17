@@ -198,7 +198,8 @@ func TestCheckAccountStatusValidDID(t *testing.T) {
 				if err := json.Unmarshal(w.Body.Bytes(), &status); err != nil {
 					t.Fatal(err)
 				}
-				want := scenario == "valid" || scenario == "full-ids" || (method == "web" && scenario == "rotation")
+				// The reference doesn't look at the type of a did:plc's service.
+				want := scenario == "valid" || scenario == "full-ids" || (method == "web" && scenario == "rotation") || (method == "plc" && scenario == "type")
 				if status.ValidDid != want {
 					t.Fatalf("validDid = %t, want %t", status.ValidDid, want)
 				}

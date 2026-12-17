@@ -1,8 +1,10 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -20,6 +22,15 @@ import (
 )
 
 func TestActivateAccountValidatesDID(t *testing.T) {
+	refusals := map[string]string{
+		"endpoint":        `400 {"error":"InvalidRequest","message":"DID document atproto_pds service endpoint does not match PDS public url"}`,
+		"signing":         `400 {"error":"InvalidRequest","message":"DID document verification method does not match expected signing key"}`,
+		"rotation":        `400 {"error":"InvalidRequest","message":"Server rotation key not included in PLC DID data"}`,
+		"plc/unavailable": `502 {"error":"UpstreamFailure","message":"Unable to perform PLC operation"}`,
+		"plc/malformed":   `500 {"error":"InternalServerError","message":"Internal Server Error"}`,
+		"web/unavailable": `400 {"error":"InvalidRequest","message":"Could not resolve DID"}`,
+		"web/malformed":   `400 {"error":"InvalidRequest","message":"Could not resolve DID"}`,
+	}
 	for _, method := range []string{"plc", "web"} {
 		for _, scenario := range []string{"valid", "endpoint", "signing", "rotation", "unavailable", "malformed"} {
 			t.Run(method+"/"+scenario, func(t *testing.T) {
@@ -64,8 +75,9 @@ func TestActivateAccountValidatesDID(t *testing.T) {
 						t.Fatalf("activation events: %v", types)
 					}
 				} else {
-					if w.Code != 400 {
-						t.Errorf("rejection: %d %s", w.Code, w.Body.String())
+					want := cmp.Or(refusals[scenario], refusals[method+"/"+scenario])
+					if got := fmt.Sprintf("%d %s", w.Code, w.Body.String()); got != want {
+						t.Errorf("rejection: %s, want %s", got, want)
 					}
 					if !reflect.DeepEqual(before, after) {
 						t.Error("rejected activation changed account state")
@@ -182,7 +194,7 @@ func takeDown(t *testing.T, s *Server, did string) {
 
 func assertRefusedTakendownActivation(t *testing.T, s *Server, did string, w *httptest.ResponseRecorder) {
 	t.Helper()
-	if w.Code != 400 || !strings.Contains(w.Body.String(), `"AccountTakedown"`) {
+	if want := `{"error":"AccountNotFound","message":"user not found"}`; w.Code != 400 || w.Body.String() != want {
 		t.Errorf("activation of a taken-down account: %d %s", w.Code, w.Body.String())
 	}
 	if after := mustRepoActor(t, s, did); !after.Repo.Deactivated {

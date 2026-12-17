@@ -317,9 +317,19 @@ func (s *Server) setRepoDeactivated(ctx context.Context, did string, applied boo
 // storeDeactivated is setRepoDeactivated for a caller that holds the repo
 // write lock.
 func (s *Server) storeDeactivated(ctx context.Context, did string, applied bool) error {
-	return s.setAccountStatus(ctx, did, !applied, func(tx *db.DB) error {
-		return tx.Exec(ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, applied, did).Error
+	if applied {
+		return s.setAccountStatus(ctx, did, false, func(tx *db.DB) error {
+			return tx.Exec(ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, true, did).Error
+		})
+	}
+	err := s.setAccountStatus(ctx, did, true, func(tx *db.DB) error {
+		if err := tx.Exec(ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, false, did).Error; err != nil {
+			return err
+		}
+		return unparkSpacesMigration(ctx, tx, did)
 	})
+	s.wakeSpacesMigration()
+	return err
 }
 
 // optString converts a nullable string to an atmos option.
