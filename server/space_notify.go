@@ -445,10 +445,7 @@ func nextSyncerRetryAt(attempts int) time.Time {
 
 func (s *Server) handleSpaceNotifyRepoUpdate(e echo.Context) error {
 	body, err := func() (any, error) {
-		claims, err := s.verifyServiceAuth(e, lxmNotifyRepoUpdate)
-		if err != nil {
-			return nil, err
-		}
+		claims := serviceAuthOf(e)
 		var in notifyRepoUpdateBody
 		if err := xrpc.Bind(e, lxmNotifyRepoUpdate, &in); err != nil {
 			return nil, err

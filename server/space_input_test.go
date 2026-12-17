@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+	"time"
 )
 
 // The reference checks a space method's input against its lexicon and answers
@@ -95,8 +96,17 @@ func TestSpaceBodyFollowsLexicon(t *testing.T) {
 	})
 	t.Run("body limits", func(t *testing.T) {
 		pad := func(n int) []byte { return append([]byte(`{"pad":"`), append(make([]byte, n, n+2), `"}`...)...) }
-		expectErr(t, alice.post(newSpaceNSID, pad(150<<10)), 413, "")
-		expectErr(t, alice.post(create, pad(1_000_000)), 413, "")
+		expectErr(t, alice.post(newSpaceNSID, pad(150<<10)), 413, "PayloadTooLargeError")
+		expectErr(t, alice.post(create, pad(1_000_000)), 413, "PayloadTooLargeError")
+		// Who is asking comes first.
+		for nsid, name := range map[string]string{newSpaceNSID: "", create: "", lxmNotifyRepoUpdate: "MissingJwt", "com.atproto.space.notifyCredentialsRevoked": "MissingJwt"} {
+			expectErr(t, alice.pds.post(nsid, pad(2_000_000), nil), 401, name)
+		}
+		token, err := mintServiceAuth(alice.key, alice.did, alice.did, lxmNotifyRepoUpdate, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectErr(t, alice.pds.post(lxmNotifyRepoUpdate, pad(150<<10), map[string]string{"Authorization": "Bearer " + token}), 413, "PayloadTooLargeError")
 	})
 }
 

@@ -10,7 +10,7 @@ func (s *Server) addSpaceRoutes() {
 	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
 
 	handle := func(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
-		xrpc.Handle(s.echo, nsid, h, auth...)
+		xrpc.Handle(s.echo, nsid, limitBody(h), auth...)
 	}
 
 	// record writes: the caller's own repo
@@ -47,11 +47,11 @@ func (s *Server) addSpaceRoutes() {
 	// unauthenticated: a delegation token and client attestation, when the
 	// space requires them, arrive in the request body
 	handle("com.atproto.space.authorizeSpaceSync", s.handleSpaceAuthorizeSpaceSync)
-	// service auth from the space authority, verified in the handler
-	handle("com.atproto.space.notifyCredentialsRevoked", s.handleSpaceNotifyCredentialsRevoked)
+	// service auth from the space authority
+	handle("com.atproto.space.notifyCredentialsRevoked", s.handleSpaceNotifyCredentialsRevoked, s.spaceServiceAuth("com.atproto.space.notifyCredentialsRevoked"))
 
 	// sync: repo update notifications, the writer set and full-state recovery
-	handle("com.atproto.space.notifyRepoUpdate", s.handleSpaceNotifyRepoUpdate)
+	handle(lxmNotifyRepoUpdate, s.handleSpaceNotifyRepoUpdate, s.spaceServiceAuth(lxmNotifyRepoUpdate))
 	handle("com.atproto.space.listWriters", s.handleSpaceListWriters)
 	handle("com.atproto.space.getRepo", s.handleSpaceGetRepo, s.spaceReadMiddleware)
 

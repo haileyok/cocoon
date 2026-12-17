@@ -283,6 +283,25 @@ type serviceAuthClaims struct {
 	Lxm string `json:"lxm"`
 }
 
+// spaceServiceAuth is the auth middleware of a method that takes service auth.
+// Its handler gets the claims from serviceAuthOf, and has to check the audience.
+func (s *Server) spaceServiceAuth(lxm string) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(e echo.Context) error {
+			claims, err := s.verifyServiceAuth(e, lxm)
+			if err != nil {
+				return xrpc.Write(e, err)
+			}
+			e.Set("serviceAuth", claims)
+			return next(e)
+		}
+	}
+}
+
+func serviceAuthOf(e echo.Context) *serviceAuthClaims {
+	return e.Get("serviceAuth").(*serviceAuthClaims)
+}
+
 // verifyServiceAuth verifies a service auth JWT for a method, leaving the
 // audience to the caller. The issuer may carry a service fragment.
 func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClaims, error) {

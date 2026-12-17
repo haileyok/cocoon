@@ -255,10 +255,7 @@ func (s *Server) confirmRegistration(ctx context.Context, spaceURI string, notif
 
 func (s *Server) handleSpaceNotifyCredentialsRevoked(e echo.Context) error {
 	body, err := func() (any, error) {
-		claims, err := s.verifyServiceAuth(e, "com.atproto.space.notifyCredentialsRevoked")
-		if err != nil {
-			return nil, err
-		}
+		claims := serviceAuthOf(e)
 		var in struct {
 			Space       string   `json:"space"`
 			Credentials []string `json:"credentials"`

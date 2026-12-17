@@ -42,15 +42,13 @@ func payloadTooLarge(e echo.Context) error {
 	return xrpc.Fail(e, http.StatusRequestEntityTooLarge, "PayloadTooLargeError", "request entity too large")
 }
 
-// requestBodyLimit applies limitBody to the routes that don't go through
-// addRoutes' method, which applies it after authentication. It runs after
+// requestBodyLimit applies limitBody to the routes that aren't XRPC methods.
+// Those apply it after authentication, where they are registered. It runs after
 // routing, so e.Path() is the matched route pattern.
 func requestBodyLimit(next echo.HandlerFunc) echo.HandlerFunc {
 	limited := limitBody(next)
 	return func(e echo.Context) error {
-		nsid, isMethod := strings.CutPrefix(e.Path(), "/xrpc/")
-		// The Spaces methods have their own registration (space_routes.go).
-		if isMethod && !strings.HasPrefix(nsid, "com.atproto.space.") && !strings.HasPrefix(nsid, "com.atproto.memberspace.") {
+		if strings.HasPrefix(e.Path(), "/xrpc/") {
 			return next(e)
 		}
 		return limited(e)
