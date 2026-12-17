@@ -101,3 +101,44 @@ func TestLongRedirectURIsAreCheap(t *testing.T) {
 		t.Errorf("%s refused on another port", last)
 	}
 }
+
+func TestLongInternationalHostsAreCheap(t *testing.T) {
+	han := make([]rune, hostileSize/3)
+	for i := range han {
+		han[i] = rune(0x4e00 + i%20000)
+	}
+	// As one name, and as many: each of these is shorter than Node's limit.
+	one := "https://" + string(han) + ".dev/cb"
+	var many []string
+	for part := range slices.Chunk(han, 5000) {
+		many = append(many, "https://"+string(part)+".dev/cb")
+	}
+	wantCheap(t, func() {
+		for _, uri := range append(many, one) {
+			if len(checkRedirectURI(uri)) == 0 {
+				t.Errorf("%.40s accepted", uri)
+			}
+		}
+	})
+}
+
+// The longest name DNS allows has 253 characters in its ASCII form.
+func TestLongHosts(t *testing.T) {
+	label := strings.Repeat("a", 61) + "."
+	for name, tt := range map[string]struct {
+		host string
+		want bool
+	}{
+		"longest name in DNS, converted":   {"xn--bcher-kva." + strings.Repeat(label, 3) + strings.Repeat("b", 49) + ".dev", true},
+		"one too long":                     {"xn--bcher-kva." + strings.Repeat(label, 3) + strings.Repeat("b", 50) + ".dev", false},
+		"one too long, but plain":          {strings.Repeat(label, 4) + "bb.dev", true},
+		"253 characters, more when ASCII":  {strings.Repeat("\u00fc", 249) + ".dev", true},
+		"254 characters, more when ASCII":  {strings.Repeat("\u00fc", 250) + ".dev", false},
+		"escaped":                          {strings.Repeat("%C3%BC", 250) + ".dev", false},
+		"characters that take three bytes": {strings.Repeat("\u4e00", 249) + ".dev", true},
+	} {
+		if _, err := parseWebURL("https://" + tt.host + "/"); (err == nil) != tt.want {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

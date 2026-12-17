@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/idna"
 )
@@ -46,7 +47,8 @@ var errInvalidURL = errors.New("invalid URL")
 
 // parseWebURL parses a URL that starts with "http://" or "https://". It refuses
 // two things WHATWG repairs: an IPv4 address in any but the usual form, such as
-// 2130706433 for 127.0.0.1, and extra slashes before the host.
+// 2130706433 for 127.0.0.1, and extra slashes before the host. It also refuses
+// an internationalised host of more than maxConvertedHost characters.
 func parseWebURL(raw string) (*webURL, error) {
 	raw = strings.TrimFunc(raw, func(r rune) bool { return r <= ' ' })
 	raw = strings.NewReplacer("\t", "", "\n", "", "\r", "").Replace(raw)
@@ -101,6 +103,12 @@ func parseWebURL(raw string) (*webURL, error) {
 	return u, err
 }
 
+// maxConvertedHost is how many characters a host may have if its ASCII form has to
+// be worked out, which takes time that grows with the square of its length. DNS
+// allows 253 in the ASCII form, and that is the longer one, unless the name is
+// written with characters that the conversion merges or drops. Node takes 16 KiB.
+const maxConvertedHost = 253
+
 func parseHost(host string) (string, error) {
 	if strings.HasPrefix(host, "[") {
 		addr, err := netip.ParseAddr(strings.TrimSuffix(host[1:], "]"))
@@ -120,6 +128,9 @@ func parseHost(host string) (string, error) {
 	}
 	host = strings.ToLower(host)
 	if strings.Contains(host, "xn--") || strings.IndexFunc(host, func(r rune) bool { return r > '~' }) >= 0 {
+		if utf8.RuneCountInString(host) > maxConvertedHost {
+			return "", errInvalidURL
+		}
 		profile := idna.New(idna.MapForLookup(), idna.Transitional(false), idna.StrictDomainName(false), idna.CheckHyphens(false), idna.VerifyDNSLength(false))
 		if host, err = profile.ToASCII(host); err != nil {
 			return "", errInvalidURL
