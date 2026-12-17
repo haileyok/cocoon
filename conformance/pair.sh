@@ -49,6 +49,9 @@ die() { echo "pair.sh: $*" >&2; exit 1; }
 # The zone of the pair that is running, whatever the environment says now. Pairs
 # started before zones existed are on .test.
 running_zone() { cat "$STATE/zone" 2>/dev/null || echo test; }
+# Likewise what runs in slot a or b. Pairs started before this was recorded
+# are whatever the environment says.
+running_kind() { cat "$STATE/kind-$1" 2>/dev/null || echo "$2"; }
 running() { [[ $(docker inspect -f '{{.State.Running}}' "$C" 2>/dev/null) == true ]]; }
 
 build_ref() { [[ -f $CONF_HOME/ref.built ]] || "$here/pair/build-ref.sh"; cp "$here/pair/plc.mjs" "$REF/packages/dev-env/conformance-plc.mjs"; }
@@ -152,6 +155,8 @@ start() {
 	wait_for "http://127.0.0.1:$PCTL/health"
 	spawn plc /ref/packages/dev-env env -i PATH="$NODE_DIR" NODE_ENV=production PLC_PORT=2582 node conformance-plc.mjs
 	wait_for "http://127.0.0.1:$PPLC/_health"
+	echo "$A" >"$STATE/kind-a"
+	echo "$B" >"$STATE/kind-b"
 	start_slot a "$A"
 	start_slot b "$B"
 	wait_for "http://127.0.0.1:$PA/xrpc/_health"
@@ -164,6 +169,7 @@ stop() { docker rm -f "$C" >/dev/null 2>&1 || true; }
 restart_b() {
 	running || die "$C is not running"
 	CONF_ZONE=$(running_zone)
+	B=$(running_kind b "$B")
 	[[ $B == cocoon ]] && build_cocoon
 	docker exec "$C" sh -c 'p=$(cat /state/run/b.pid); kill $p; while kill -0 $p 2>/dev/null; do sleep 0.1; done'
 	start_slot b "$B"
@@ -181,8 +187,8 @@ print_env() {
 	cat <<-END
 		CONF_A=http://127.0.0.1:$PA
 		CONF_B=http://127.0.0.1:$PB
-		CONF_A_KIND=$A
-		CONF_B_KIND=$B
+		CONF_A_KIND=$(running_kind a "$A")
+		CONF_B_KIND=$(running_kind b "$B")
 		CONF_ZONE=$(running_zone)
 		CONF_PLC=http://127.0.0.1:$PPLC
 		CONF_CONTROL=http://127.0.0.1:$PCTL
@@ -194,8 +200,8 @@ print_env() {
 status() {
 	running || { echo "$C: stopped"; return 1; }
 	print_env
-	echo "A ($A, a.$(running_zone)): $(curl -s "http://127.0.0.1:$PA/xrpc/_health")"
-	echo "B ($B, b.$(running_zone)): $(curl -s "http://127.0.0.1:$PB/xrpc/_health")"
+	echo "A ($(running_kind a "$A"), a.$(running_zone)): $(curl -s "http://127.0.0.1:$PA/xrpc/_health")"
+	echo "B ($(running_kind b "$B"), b.$(running_zone)): $(curl -s "http://127.0.0.1:$PB/xrpc/_health")"
 }
 
 NODE_DIR=$(dirname "$(readlink -f "$(command -v node)")")
