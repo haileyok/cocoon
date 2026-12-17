@@ -22,6 +22,8 @@
 #   COCOON_ENV extra environment for cocoon, e.g. "GOGC=200 GODEBUG=gctrace=1"
 #   GOMAXPROCS passed through to cocoon if set
 #   LOG_LEVEL  cocoon log level (default info, as in production)
+#   MEM_LIMIT  most memory for the server, with its page cache, e.g. 12G (only
+#              under perf/net.sh)
 set -euo pipefail
 
 . "$(dirname "$0")/lib.sh"
@@ -38,6 +40,7 @@ build() {
 	go build -o "$BIN/seed" ./perf/seed
 	go build -o "$BIN/loadgen" ./perf/loadgen
 	go build -o "$BIN/abstat" ./perf/abstat
+	go build -o "$BIN/snapsync" ./perf/snapsync
 	echo "built into $BIN"
 }
 
@@ -63,6 +66,7 @@ start() {
 	ln -sfn "$REPO/server/templates" "$STATE/server/templates"
 	(
 		cd "$STATE"
+		limit_memory
 		env -i PATH="$PATH" HOME="$HOME" ${GOMAXPROCS:+GOMAXPROCS=$GOMAXPROCS} \
 			COCOON_ADDR="127.0.0.1:$PORT" \
 			COCOON_DB_TYPE=sqlite \
@@ -96,7 +100,7 @@ save) save "${2:-}" ;;
 restore) restore "${2:-}" ;;
 reset) reset ;;
 *)
-	sed -n '2,27p' "$0"
+	sed -n '2,29p' "$0"
 	exit 2
 	;;
 esac

@@ -40,7 +40,7 @@ const (
 func main() {
 	log.SetFlags(log.Ltime)
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: scalegen make|plan|check|replay ...")
+		fmt.Fprintln(os.Stderr, "usage: scalegen make|plan|check|spaces|retime|replay ...")
 		os.Exit(2)
 	}
 	var err error
@@ -51,6 +51,10 @@ func main() {
 		err = runMake(os.Args[2:], false)
 	case "check":
 		err = runCheck(os.Args[2:])
+	case "spaces":
+		err = runSpaces(os.Args[2:])
+	case "retime":
+		err = runRetime(os.Args[2:])
 	case "replay":
 		err = runReplay(os.Args[2:])
 	default:
@@ -69,6 +73,7 @@ func runMake(args []string, write bool) error {
 	name := fs.String("name", "", "cocoon-NAME and ref-NAME are written")
 	workers := fs.Int("workers", runtime.GOMAXPROCS(0), "accounts written at the same time")
 	cache := fs.Int("cache-mb", 16384, "SQLite's page cache for cocoon's database")
+	limit := fs.Float64("write-mb", 0, "most MB to write to disk a second (0: no limit)")
 	fs.IntVar(&p.Accounts, "accounts", 2000, "")
 	fs.Uint64Var(&p.Seed, "seed", 1, "")
 	fs.Float64Var(&p.MedianRecords, "median", 10, "records that half of the accounts stay below")
@@ -76,7 +81,7 @@ func runMake(args []string, write bool) error {
 	fs.IntVar(&p.MaxRecords, "max-records", 200_000, "")
 	fs.IntVar(&p.BigFrom, "big-from", 50_000, "records from which an account is of kind big")
 	fs.IntVar(&p.HistoryDays, "history-days", 900, "age of the oldest account")
-	fs.IntVar(&p.EventHours, "event-hours", 72, "how far back the event logs go")
+	fs.IntVar(&p.EventHours, "event-hours", 48, "how far back the event logs go; both servers keep 72, so a set can wait for a day")
 	fs.Float64Var(&p.ImportShare, "import-share", 0.1, "accounts of 5 records and more that were moved here with their records")
 	fs.IntVar(&p.DeletePercent, "delete-percent", 4, "likes, follows, reposts and blocks that are undone; half as many posts")
 	fs.Float64Var(&p.AvatarShare, "avatar-share", 0.4, "")
@@ -91,6 +96,9 @@ func runMake(args []string, write bool) error {
 	}
 	if *base == "" || *out == "" || *name == "" {
 		return fmt.Errorf("-base, -out and -name are required")
+	}
+	if err := throttleWrites(*limit); err != nil {
+		return err
 	}
 	return m.make(*base, filepath.Join(*out, "cocoon-"+*name), filepath.Join(*out, "ref-"+*name), *workers, *cache)
 }

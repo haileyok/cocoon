@@ -60,19 +60,42 @@ save() {
 	[[ -n ${1:-} ]] || { echo "usage: $0 save NAME" >&2; exit 2; }
 	stop
 	rm -rf "${SNAPS:?}/$1"
-	cp -a "$STATE" "$SNAPS/$1"
+	cp -a "$STATE/." "$SNAPS/$1"
 	du -sh "$SNAPS/$1"
 }
 
+# A snapshot with an index (snapsync index SNAPSHOT) is large. It has a state
+# directory of its own in $PERF_DIR/live, which is put right after each run
+# instead of copied, and $STATE is a link to that.
 restore() {
 	[[ -n ${1:-} && -d $SNAPS/$1 ]] || { echo "no snapshot ${1:-} in $SNAPS" >&2; exit 2; }
 	stop
 	rm -rf "$STATE"
-	# "/.": a snapshot that is a link has to be copied, not linked and changed.
-	cp -a "$SNAPS/$1/." "$STATE"
-	# Write the copy out now, not during the run that is about to be measured.
-	sync -f "$STATE"
+	if [[ -f $SNAPS/$1/.snapsync ]]; then
+		mkdir -p "$PERF_DIR/live"
+		"$BIN/snapsync" restore "$SNAPS/$1" "$PERF_DIR/live/$1"
+		ln -s "live/$1" "$STATE"
+	else
+		# "/.": a snapshot that is a link has to be copied, not linked and changed.
+		cp -a "$SNAPS/$1/." "$STATE"
+		chmod -R u+w "$STATE" # a snapshot may be read-only
+		# Write the copy out now, not during the run that is about to be measured.
+		sync -f "$STATE"
+	fi
 	echo "restored $1"
+}
+
+# Put this shell, and so the server that it becomes, under a limit of $MEM_LIMIT,
+# with the pages of files that it reads. Nothing else runs there.
+limit_memory() {
+	[[ -n ${MEM_LIMIT:-} ]] || return 0
+	local cg=/cgroup/perf-$(hostname)
+	[[ -d /cgroup ]] || { echo "MEM_LIMIT works only under perf/net.sh; stop an old container first" >&2; exit 1; }
+	rmdir "$cg" 2>/dev/null || true # its counters start from zero
+	mkdir -p "$cg"
+	echo "$MEM_LIMIT" >"$cg/memory.max"
+	echo 0 >"$cg/memory.swap.max"
+	echo "$BASHPID" >"$cg/cgroup.procs"
 }
 
 reset() {

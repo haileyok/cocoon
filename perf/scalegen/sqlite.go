@@ -53,6 +53,32 @@ func (d *database) exec(query string, args ...driver.Value) error {
 	return nil
 }
 
+// strings returns the first column of a query's rows.
+func (d *database) strings(query string) ([]string, error) {
+	rows, err := d.conn.Query(query, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	row := make([]driver.Value, len(rows.Columns()))
+	for {
+		if err := rows.Next(row); err == io.EOF {
+			return out, nil
+		} else if err != nil {
+			return nil, err
+		}
+		switch v := row[0].(type) {
+		case string:
+			out = append(out, v)
+		case time.Time: // the column is declared as one
+			out = append(out, v.UTC().Format("2006-01-02 15:04:05.999999999-07:00"))
+		default:
+			out = append(out, fmt.Sprint(v))
+		}
+	}
+}
+
 func (d *database) close() error {
 	for _, st := range d.stmts {
 		_ = st.Close()

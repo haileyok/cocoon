@@ -116,6 +116,7 @@ func (s *refStore) commit(a *account, c *commit) error {
 		if err := os.WriteFile(filepath.Join(dir, b.cid.String()), s.m.blobData(a, b.n), 0o644); err != nil {
 			return err
 		}
+		paid(nil, b.size)
 	}
 	if err := s.blocks(c); err != nil {
 		return err

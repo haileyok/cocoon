@@ -41,6 +41,9 @@ start() {
 	for m in ${NET_MOUNTS:-}; do opts+=(-v "$m"); done
 	# Files it writes should be ours. Under rootless docker its root is us.
 	[[ $(docker info -f '{{.SecurityOptions}}') == *rootless* ]] || opts+=(--user "$(id -u):$(id -g)")
+	# For MEM_LIMIT: where this user may make control groups.
+	local cg=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service
+	[[ -w $cg ]] && opts+=(--cgroupns host -v "$cg:/cgroup")
 	mkdir -p "$HOME/cocoon-perf/net-tmp"
 	docker run -d --init --name "$C" --network none --pid host --security-opt seccomp=unconfined \
 		--ulimit nofile=200000:200000 --pids-limit -1 \
@@ -57,7 +60,7 @@ start() {
 env=()
 while read -r v; do
 	case $v in
-	PERF_DIR | RUN_DIR | PORT | STUB_PORT | S3 | S3_DELAY | PLC_PORT | METRICS_PORT | CPUS | LOAD_CPUS | COCOON_* | REF_* | ENV_* | LOADGEN_FLAGS | DUR | WARMUP | GOMAXPROCS | GOGC | LOG_LEVEL | NODE_DIR)
+	PERF_DIR | RUN_DIR | PORT | STUB_PORT | S3 | S3_DELAY | PLC_PORT | METRICS_PORT | CPUS | LOAD_CPUS | COCOON_* | REF_* | ENV_* | LOADGEN_FLAGS | DUR | WARMUP | GOMAXPROCS | GOGC | LOG_LEVEL | NODE_DIR | MEM_LIMIT)
 		env+=(-e "$v") ;;
 	esac
 done < <(compgen -e)

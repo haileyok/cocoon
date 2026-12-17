@@ -96,6 +96,8 @@ func (m *model) byAge() []*account {
 	return out
 }
 
+var rawURL = base64.RawURLEncoding
+
 // tokens are one session of an account.
 type tokens struct{ access, refresh, session, jti string }
 
@@ -123,7 +125,10 @@ func newCocoonSigner(state, did string) (*cocoonSigner, error) {
 }
 
 func (s *cocoonSigner) session(a *account, now time.Time) (tokens, error) {
-	t := tokens{session: uuid.NewString(), jti: uuid.NewString()}
+	return s.sessionWith(tokens{session: uuid.NewString(), jti: uuid.NewString()}, a, now)
+}
+
+func (s *cocoonSigner) sessionWith(t tokens, a *account, now time.Time) (tokens, error) {
 	claims := jwt.MapClaims{"scope": "com.atproto.access", "aud": s.did, "sub": a.did, "iat": now.Unix(), "exp": now.Add(tokenLifetime).Unix(), "sid": t.session}
 	tok := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
 	tok.Header["kid"] = s.kid
@@ -142,7 +147,11 @@ func refSession(secret []byte, aud string, a *account, now time.Time) (tokens, e
 	if _, err := rand.Read(raw); err != nil {
 		return tokens{}, err
 	}
-	t := tokens{jti: base64.RawStdEncoding.EncodeToString(raw)}
+	return refSessionWith(base64.RawStdEncoding.EncodeToString(raw), secret, aud, a, now)
+}
+
+func refSessionWith(jti string, secret []byte, aud string, a *account, now time.Time) (tokens, error) {
+	t := tokens{jti: jti}
 	claims := jwt.MapClaims{"scope": "com.atproto.access", "aud": aud, "sub": a.did, "iat": now.Unix(), "exp": now.Add(tokenLifetime).Unix()}
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	tok.Header["typ"] = "at+jwt"

@@ -29,6 +29,7 @@ type spill struct {
 
 type part struct {
 	mu  sync.Mutex
+	n   int // bytes since the last flush
 	f   *os.File
 	w   *bufio.Writer
 	err error
@@ -58,6 +59,10 @@ func (s *spill) add(t int64, b []byte) error {
 	}
 	if p.err == nil {
 		_, p.err = p.w.Write(b)
+	}
+	if p.n += len(b); p.n > 1<<20 {
+		paid(p.f, p.n)
+		p.n = 0
 	}
 	return p.err
 }
