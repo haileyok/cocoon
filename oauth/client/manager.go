@@ -108,30 +108,44 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 		return buildLocalhostVirtualMetadata(clientId)
 	}
 
-	cached, ok := cm.metadataCache.Get(clientId)
-	if !ok {
-		b, err := cm.fetchDocument(ctx, clientId, true)
-		if err != nil {
-			return nil, err
-		}
-
-		validated, err := validateAndParseMetadata(clientId, b)
-		if err != nil {
-			return nil, err
-		}
-
-		cm.metadataCache.Set(clientId, validated, 10*time.Minute)
-
-		return validated, nil
-	} else {
-		return cached, nil
+	u, err := parseClientID(clientId)
+	if err != nil {
+		return nil, err
 	}
+
+	// The document is looked up, cached and checked under the URL's normal form,
+	// as in the reference. The client is still known by the id it sent.
+	metadata, ok := cm.metadataCache.Get(u.href())
+	if !ok {
+		b, err := cm.fetchDocument(ctx, u, true)
+		if err != nil {
+			return nil, err
+		}
+
+		metadata, err = validateAndParseMetadata(u.href(), b)
+		if err != nil {
+			return nil, err
+		}
+
+		cm.metadataCache.Set(u.href(), metadata, 10*time.Minute)
+	}
+
+	if metadata.ClientID != clientId {
+		named := *metadata
+		named.ClientID = clientId
+		metadata = &named
+	}
+	return metadata, nil
 }
 
 func (cm *Manager) getClientJwks(ctx context.Context, clientId, jwksUri string) (jwk.Set, error) {
 	jwks, ok := cm.jwksCache.Get(clientId)
 	if !ok {
-		b, err := cm.fetchDocument(ctx, jwksUri, false)
+		u, err := parseWebURL(jwksUri)
+		if err != nil {
+			return nil, &documentError{reason: "Invalid URL"}
+		}
+		b, err := cm.fetchDocument(ctx, u, false)
 		if err != nil {
 			return nil, err
 		}

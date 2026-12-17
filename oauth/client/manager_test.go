@@ -1,4 +1,4 @@
-package client_test
+package client
 
 import (
 	"context"
@@ -8,10 +8,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 
-	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 )
 
@@ -33,7 +31,7 @@ func TestGetClientIdentifiesCocoon(t *testing.T) {
 	// missing User-Agent on the later JWKS request.
 	for _, gatedPath := range []string{"/metadata.json", "/jwks.json"} {
 		t.Run(gatedPath, func(t *testing.T) {
-			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == gatedPath && r.UserAgent() != "Cocoon (+https://github.com/haileyok/cocoon)" {
 					http.Error(w, "Cocoon identification required", http.StatusForbidden)
 					return
@@ -43,7 +41,7 @@ func TestGetClientIdentifiesCocoon(t *testing.T) {
 				case "/metadata.json":
 					fmt.Fprintf(w, `{
 						"client_id": "https://%s/metadata.json",
-						"client_uri": "https://example.com",
+						"client_uri": "https://app.oauth-client.dev",
 						"redirect_uris": ["https://example.com/callback"],
 						"scope": "atproto",
 						"grant_types": ["authorization_code"],
@@ -61,13 +59,10 @@ func TestGetClientIdentifiesCocoon(t *testing.T) {
 				default:
 					http.NotFound(w, r)
 				}
-			}))
-			defer srv.Close()
+			})
 
-			// Use the test server's client to permit loopback and trust its TLS
-			// certificate; production SSRF restrictions are tested separately.
-			manager := client.NewManager(client.ManagerArgs{Cli: srv.Client()})
-			clientID := srv.URL + "/metadata.json"
+			manager := NewManager(ManagerArgs{Cli: &http.Client{Transport: handlerTransport{srv}}})
+			clientID := "https://app.oauth-client.dev/metadata.json"
 			got, err := manager.GetClient(context.Background(), clientID)
 			if err != nil {
 				t.Fatalf("GetClient: %v", err)

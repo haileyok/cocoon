@@ -19,6 +19,28 @@ func withoutRedirects(cli *http.Client) *http.Client {
 	return &c
 }
 
+// checkFetchable refuses URLs that can't be a client's site, with the reference's
+// reasons (fetch-request.ts). It is not the SSRF guard: that is in the HTTP
+// client, and looks at the address a name resolves to.
+func checkFetchable(u *webURL) error {
+	switch {
+	case u.scheme != "https":
+		return &documentError{reason: `Forbidden protocol "` + u.scheme + `:"`}
+	case u.port != "":
+		return &documentError{reason: "Custom https: ports not allowed"}
+	case u.isIP():
+		return &documentError{reason: "Invalid hostname"}
+	case u.credentials:
+		return &documentError{reason: "Invalid URL"}
+	}
+	for _, name := range []string{"example.com", "example.org", "example.net", "googleusercontent.com"} {
+		if u.host == name || strings.HasSuffix(u.host, "."+name) {
+			return &documentError{reason: "Forbidden hostname"}
+		}
+	}
+	return nil
+}
+
 // fetchDocument GETs a client's metadata or JWKS.
 //
 // A client is the URL its metadata is served from, so a redirect is an error, as
@@ -28,8 +50,11 @@ func withoutRedirects(cli *http.Client) *http.Client {
 // For the same reason the response has to be application/json: a site that lets
 // its users upload files or post pages must not be made a client by one of them.
 // requireType refuses a response that does not give a type at all.
-func (cm *Manager) fetchDocument(ctx context.Context, url string, requireType bool) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func (cm *Manager) fetchDocument(ctx context.Context, u *webURL, requireType bool) ([]byte, error) {
+	if err := checkFetchable(u); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.href(), nil)
 	if err != nil {
 		return nil, err
 	}
