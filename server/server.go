@@ -699,6 +699,7 @@ func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
 	// with addRoutes get the same limits and errors as production.
 	s.echo.HTTPErrorHandler = xrpc.ErrorHandler
+	s.echo.JSONSerializer = xrpc.JSONSerializer{}
 	s.echo.Use(requestBodyLimit)
 
 	// static

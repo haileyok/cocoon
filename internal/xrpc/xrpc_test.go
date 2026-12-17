@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -288,6 +289,68 @@ func TestPaths(t *testing.T) {
 		e.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
 		if rec.Code != tc.status || rec.Body.String() != tc.want {
 			t.Errorf("%s %s: got %d %s, want %d %s", tc.method, tc.path, rec.Code, rec.Body, tc.status, tc.want)
+		}
+	}
+}
+
+// TestJSONSerializer checks JSON responses against what express sends for the
+// same bodies: the ETag is the one the npm package gives.
+func TestJSONSerializer(t *testing.T) {
+	const charset = "application/json; charset=utf-8"
+	e := echo.New()
+	e.JSONSerializer = JSONSerializer{}
+	e.HTTPErrorHandler = ErrorHandler
+	status := 200
+	h := func(c echo.Context) error { return c.JSON(status, map[string]string{"a": "<b>&"}) }
+	e.GET("/xrpc/a.b", h)
+	e.POST("/xrpc/a.b", h)
+	e.GET("/oauth/x", h)
+	e.GET("/ld", func(c echo.Context) error {
+		c.Response().Header().Set("Content-Type", "application/ld+json")
+		return h(c)
+	})
+	e.GET("/bad", func(c echo.Context) error { return c.JSON(200, func() {}) })
+	const body, tag = `{"a":"<b>&"}`, `W/"c-aJzq1XpKfJyKMkpzCARYytK8xCg"`
+	type headers map[string]string
+	for _, tc := range []struct {
+		name, method, path string
+		header             headers
+		status, wantStatus int
+		contentType, etag  string
+	}{
+		{"plain", "GET", "/xrpc/a.b", nil, 200, 200, charset, tag},
+		{"post", "POST", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 200, charset, ""},
+		{"error", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 400, 400, charset, ""},
+		{"oauth", "GET", "/oauth/x", nil, 200, 200, "application/json", tag},
+		{"own type", "GET", "/ld", nil, 200, 200, "application/ld+json", tag},
+		{"same tag", "GET", "/xrpc/a.b", headers{"If-None-Match": tag}, 200, 304, "", tag},
+		{"one of several, strong", "GET", "/xrpc/a.b", headers{"If-None-Match": `"x", ` + tag[2:]}, 200, 304, "", tag},
+		{"any", "GET", "/xrpc/a.b", headers{"If-None-Match": "*"}, 200, 304, "", tag},
+		{"another tag", "GET", "/xrpc/a.b", headers{"If-None-Match": `W/"c-x"`}, 200, 200, charset, tag},
+		{"reload", "GET", "/xrpc/a.b", headers{"If-None-Match": tag, "Cache-Control": "max-age=0, No-Cache"}, 200, 200, charset, tag},
+		{"unencodable", "GET", "/bad", nil, 200, 500, charset, ""},
+	} {
+		status = tc.status
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		for k, v := range tc.header {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		want := body
+		switch tc.wantStatus {
+		case 304:
+			want = ""
+		case 500:
+			want = `{"error":"InternalServerError","message":"Internal Server Error"}`
+		}
+		length := strconv.Itoa(len(want))
+		if want == "" {
+			length = ""
+		}
+		if h := rec.Header(); rec.Code != tc.wantStatus || rec.Body.String() != want || h.Get("Content-Type") != tc.contentType ||
+			h.Get("ETag") != tc.etag || h.Get("Content-Length") != length {
+			t.Errorf("%s: %d %q %v", tc.name, rec.Code, rec.Body, h)
 		}
 	}
 }
