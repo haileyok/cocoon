@@ -167,6 +167,7 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 		if err != nil {
 			t.Fatalf("new persister: %v", err)
 		}
+		s.evtpersister = persister
 		s.evtman = firehose.NewEventManager(persister)
 		acct := s.createTestAccount(t, "bob.pds.test")
 

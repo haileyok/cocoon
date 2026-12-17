@@ -121,6 +121,7 @@ func (s *Server) attachPlcClient(t *testing.T, p *plcTestServer) *plc.Client {
 	if err != nil {
 		t.Fatalf("new persister: %v", err)
 	}
+	s.evtpersister = persister
 	s.evtman = firehose.NewEventManager(persister)
 	s.passport = identity.NewPassport(nil, identity.NewMemCache(10))
 	return c

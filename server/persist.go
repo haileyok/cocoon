@@ -71,14 +71,22 @@ func (p *DbPersister) Persist(ctx context.Context, e *firehose.Event) error {
 }
 
 // persistWith runs write and stores events, in order, in one transaction.
-// Take the sequence lock before database write locks, and retain it through
-// commit and broadcast so other event writers cannot publish out of order.
 func (p *DbPersister) persistWith(ctx context.Context, write func(*db.DB) error, events ...*firehose.Event) error {
+	return p.persistEvents(ctx, func(tx *db.DB) ([]*firehose.Event, error) { return events, write(tx) })
+}
+
+// persistEvents runs write and stores the events it returns, in order, in one
+// transaction. Take the sequence lock before database write locks, and retain
+// it through commit and broadcast so other event writers cannot publish out
+// of order.
+func (p *DbPersister) persistEvents(ctx context.Context, write func(*db.DB) ([]*firehose.Event, error)) error {
 	p.Lk.Lock()
 	defer p.Lk.Unlock()
 
+	var events []*firehose.Event
 	if err := db.NewDB(p.Db).Transaction(ctx, func(tx *db.DB) error {
-		if err := write(tx); err != nil {
+		var err error
+		if events, err = write(tx); err != nil {
 			return err
 		}
 		for _, e := range events {

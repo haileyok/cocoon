@@ -74,12 +74,9 @@ func writeRecord(t *testing.T, s *Server, did, rkey, text string) {
 func TestAdminReactivationAnnouncesHead(t *testing.T) {
 	s := newSubscribeTestServer(t)
 	acct := s.createTestAccount(t, "alice.pds.test")
-	root, rev := s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+	s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
 	relay := newRelayView(t, s, acct)
-	if err := s.emitAccountStatus(context.Background(), acct.Did); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.emitRepoSync(context.Background(), acct.Did, rev, root); err != nil {
+	if err := s.setRepoDeactivated(context.Background(), acct.Did, false); err != nil {
 		t.Fatal(err)
 	}
 	writeRecord(t, s, acct.Did, "a", "active")

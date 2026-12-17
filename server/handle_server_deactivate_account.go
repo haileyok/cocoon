@@ -27,15 +27,11 @@ func (s *Server) handleServerDeactivateAccount(e echo.Context) error {
 	unlock := s.lockRepoWrite(urepo.Repo.Did)
 	defer unlock()
 
-	if err := s.db.Exec(ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, true, urepo.Repo.Did).Error; err != nil {
-		logger.Error("error updating account status to deactivated", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
 	// A taken-down account may deactivate too; the event reports the stored
 	// status, which keeps the takedown.
-	if err := s.emitAccountStatus(ctx, urepo.Repo.Did); err != nil {
-		logger.Error("error announcing account status", "error", err)
+	if err := s.storeDeactivated(ctx, urepo.Repo.Did, true); err != nil {
+		logger.Error("error deactivating account", "error", err)
+		return helpers.ServerError(e, nil)
 	}
 
 	return e.NoContent(200)

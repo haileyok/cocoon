@@ -24,6 +24,7 @@ func takedownTestServer(t *testing.T) (*Server, *testAccount, <-chan *firehose.E
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.evtpersister = persister
 	s.evtman = firehose.NewEventManager(persister)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
