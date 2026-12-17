@@ -354,6 +354,11 @@ func TestAdminGuessLimitOnEveryRoute(t *testing.T) {
 			}
 			takes[r.nsid] = true
 			w.wantBlocked(r.nsid+" over the limit", res)
+			// What the password opens must not reach anyone through a cache.
+			res = w.send(r.method, r.target, r.body, w.freshHost(), "admin", testAdminPassword)
+			if c := res.Header().Get("Cache-Control"); c != "private" && c != "no-store" {
+				t.Errorf("%s as admin: %d with Cache-Control %q", r.nsid, res.Code, c)
+			}
 
 			// A wrong password here counts for all of them.
 			ip := w.freshHost()
