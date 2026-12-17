@@ -29,7 +29,7 @@ func repoSwapRequest(t *testing.T, did, token, endpoint string, body map[string]
 func TestRepoSwapPreconditions(t *testing.T) {
 	for _, endpoint := range []string{"createRecord", "putRecord", "deleteRecord", "applyWrites"} {
 		for _, field := range []string{"swapCommit", "swapRecord"} {
-			if field == "swapRecord" && endpoint == "applyWrites" {
+			if field == "swapRecord" && (endpoint == "applyWrites" || endpoint == "createRecord") {
 				continue
 			}
 			for _, mode := range []string{"omitted", "matching", "other-encoding", "stale", "null", "empty", "malformed", "wrong-type", "cidv0", "other-codec", "missing-matching", "missing-null", "unchanged-stale"} {
@@ -71,7 +71,10 @@ func TestRepoSwapPreconditions(t *testing.T) {
 							map[string]any{"$type": OpTypeDelete, "collection": "app.bsky.feed.post", "rkey": "existing"},
 						}}
 					}
-					if endpoint != "applyWrites" {
+					if endpoint == "createRecord" {
+						body["rkey"] = "new"
+						key = "new"
+					} else if endpoint != "applyWrites" {
 						if field == "swapRecord" {
 							body["swapCommit"] = head.String()
 						} else {
@@ -102,11 +105,6 @@ func TestRepoSwapPreconditions(t *testing.T) {
 							}
 						}
 					case "omitted":
-						// createRecord without a swapRecord is a create, and
-						// the key holds a record.
-						if endpoint == "createRecord" && field == "swapRecord" {
-							wantError = "InvalidRequest"
-						}
 					case "empty":
 						body[field], wantError = "", "InvalidRequest"
 					case "malformed":

@@ -15,7 +15,6 @@ type ComAtprotoRepoCreateRecordInput struct {
 	Rkey       *string         `json:"rkey,omitempty"`
 	Validate   *bool           `json:"validate,omitempty"`
 	Record     json.RawMessage `json:"record" validate:"required"`
-	SwapRecord json.RawMessage `json:"swapRecord,omitempty"`
 	SwapCommit json.RawMessage `json:"swapCommit,omitempty"`
 }
 
@@ -49,19 +48,9 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 	if err != nil {
 		return helpers.InputError(e, nil)
 	}
-	swapRecord, err := parseRepoSwap(req.SwapRecord, false)
-	if err != nil {
-		return helpers.InputError(e, nil)
-	}
 
-	optype := OpTypeCreate
-	if swapRecord != nil {
-		optype = OpTypeUpdate
-	}
-
-	action := actionForOpType(optype)
-	if !s.hasRepoScope(e, req.Collection, "create") && !s.hasRepoScope(e, req.Collection, "update") {
-		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", req.Collection, action))
+	if !s.hasRepoScope(e, req.Collection, "create") {
+		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=create", req.Collection))
 	}
 
 	prepared, err := prepareRecord(req.Collection, req.Rkey, record)
@@ -71,12 +60,11 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 
 	results, err := s.repoman.applyWrites(ctx, repo.Repo, []Op{
 		{
-			Type:       optype,
+			Type:       OpTypeCreate,
 			Collection: req.Collection,
 			Rkey:       req.Rkey,
 			Validate:   req.Validate,
 			prepared:   prepared,
-			SwapRecord: swapRecord,
 		},
 	}, swapCommit, s.repoWriteAuthorization(e))
 	if err != nil {

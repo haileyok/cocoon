@@ -285,3 +285,23 @@ func TestWritesToAnotherRepo(t *testing.T) {
 		}
 	}
 }
+
+// swapRecord is no parameter of createRecord. It must not turn the create
+// into an overwrite.
+func TestCreateRecordIgnoresSwapRecord(t *testing.T) {
+	s := newRecordWriteServer(t)
+	body := `{"repo":"$DID","collection":"com.example.foo","rkey":"x","record":{"n":1}}`
+	code, first := s.post(t, "createRecord", body)
+	if code != 200 {
+		t.Fatalf("create: %d %v", code, first)
+	}
+	cid := first["cid"].(string)
+	code, out := s.post(t, "createRecord", `{"repo":"$DID","collection":"com.example.foo","rkey":"x","record":{"n":2},"swapRecord":"`+cid+`"}`)
+	if code != 400 || out["error"] != "InvalidRequest" {
+		t.Errorf("create over a record: %d %v, want 400 InvalidRequest", code, out)
+	}
+	code, out = s.post(t, "createRecord", `{"repo":"$DID","collection":"com.example.foo","rkey":"y","record":{"n":2},"swapRecord":"`+cid+`"}`)
+	if code != 200 {
+		t.Errorf("create with a swapRecord: %d %v, want 200", code, out)
+	}
+}

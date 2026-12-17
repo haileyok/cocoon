@@ -223,7 +223,9 @@ func TestRepoWriteActualAction(t *testing.T) {
 				// authorize the op as sent; a create of an existing key, or
 				// an update of a missing one, is refused as invalid.
 				refusal := ""
-				if endpoint != "putRecord" {
+				if endpoint == "createRecord" && tc.action == "update" {
+					tc.allowed = false // it only creates, whatever swapRecord says
+				} else if endpoint != "putRecord" {
 					switch tc.name {
 					case "create cannot replace":
 						refusal = "InvalidRequest"
@@ -231,9 +233,6 @@ func TestRepoWriteActualAction(t *testing.T) {
 						tc.allowed = false
 					case "update hint cannot create":
 						refusal = "InvalidRequest"
-						if endpoint == "createRecord" {
-							refusal = "InvalidSwap"
-						}
 					}
 				}
 				if refusal != "" {
