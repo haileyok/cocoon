@@ -54,7 +54,7 @@ func init() {
 	flag.IntVar(&pt.idleConns, "idle-conns", 0, "pt: client connections that stay open beside the load, each after one request")
 	flag.DurationVar(&pt.within, "within", time.Minute, "pt:comeback: the time in which all clients come back")
 	flag.IntVar(&pt.appPws, "app-passwords", 3, "pt:login.app: how many app passwords each account has")
-	flag.IntVar(&pt.stalled, "stalled", 0, "pt:fanout: more consumers, that never read")
+	flag.IntVar(&pt.stalled, "stalled", 0, "pt:fanout, pt:replay: more consumers, that never read")
 }
 
 // passthroughWorkload returns a pt: workload, or nil.
@@ -96,7 +96,9 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 	case "pt:getblob":
 		return workers(lg.getBlobOp)
 	case "pt:fanout":
-		return lg.runFanout
+		return func(ctx context.Context) { lg.runFanout(ctx, false) }
+	case "pt:replay":
+		return func(ctx context.Context) { lg.runFanout(ctx, true) }
 	}
 	return nil
 }
