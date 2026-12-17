@@ -4,15 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -46,12 +41,10 @@ type authorizationRequestLookup struct {
 }
 
 // authorizationRequestLookups is every lookup of an authorization request by
-// code or request_id. TestAuthorizationRequestLookupsListed keeps it in step
-// with the server's queries.
+// code or request_id. TestAuthorizationRequestStatementsChecked keeps it in
+// step with the statements the server runs.
 var authorizationRequestLookups = []authorizationRequestLookup{
-	// The token endpoint's consuming DELETE, and the SELECT and plain DELETE
-	// a find before consume uses.
-	{"DELETE FROM oauth_authorization_requests WHERE code = ? RETURNING *", authorizationCodeIndex, "code"},
+	// The token endpoint finds a code, then consumes it.
 	{"SELECT * FROM oauth_authorization_requests WHERE code = ?", authorizationCodeIndex, "code"},
 	{"DELETE FROM oauth_authorization_requests WHERE code = ?", authorizationCodeIndex, "code"},
 	// Authorize GET, consent POST and the sign-in page read the request.
@@ -66,50 +59,6 @@ var authorizationRequestLookups = []authorizationRequestLookup{
 // lookupParam is the position of l's looked-up value among its ? params.
 func (l authorizationRequestLookup) lookupParam() int {
 	return strings.Count(l.query[:strings.Index(l.query, " WHERE ")], "?")
-}
-
-// TestAuthorizationRequestLookupsListed fails when a query in this package
-// finds authorization requests by code or request_id but is missing from
-// authorizationRequestLookups, so the plan tests cover every lookup.
-func TestAuthorizationRequestLookupsListed(t *testing.T) {
-	listed := map[string]bool{}
-	for _, l := range authorizationRequestLookups {
-		listed[l.query] = true
-	}
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	fset := token.NewFileSet()
-	var found int
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			lit, ok := n.(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				return true
-			}
-			q, err := strconv.Unquote(lit.Value)
-			if err != nil || !strings.Contains(q, "oauth_authorization_requests") ||
-				!(strings.Contains(q, "code = ?") || strings.Contains(q, "request_id = ?")) {
-				return true
-			}
-			found++
-			if !listed[q] {
-				t.Errorf("%s: %q is not in authorizationRequestLookups", fset.Position(lit.Pos()), q)
-			}
-			return true
-		})
-	}
-	if found == 0 {
-		t.Fatal("found no lookups; is the scan reading the server package?")
-	}
 }
 
 // setAuthorizationRequestPruneBatch makes prune batches small and back to
