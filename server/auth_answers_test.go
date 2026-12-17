@@ -87,6 +87,8 @@ func TestAuthorizationHeader(t *testing.T) {
 		{"GET", getSessionPath, "Atproto-Space-Credential abc", unexpected},
 		{"GET", getSessionPath, "Bearer abc", authAnswer{400, "InvalidToken", "Token could not be verified"}},
 		{"POST", "/xrpc/com.atproto.server.refreshSession", "", missing},
+		{"POST", "/xrpc/com.atproto.server.refreshSession", "Basic YWRtaW46Y29ycmVjdA==", missing},
+		{"POST", "/xrpc/com.atproto.server.deleteSession", "Basic YWRtaW46Y29ycmVjdA==", missing},
 
 		// Whatever is wrong with an admin's credentials, the answer is one.
 		{"POST", adminPath, "", notAdmin},
@@ -103,8 +105,12 @@ func TestAuthorizationHeader(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s with %.40q:\n got %v\nwant %v", tc.path, tc.header, got, tc.want)
 		}
-		if h.Get("Cache-Control") != "private" || !strings.Contains(strings.Join(h.Values("Vary"), ", "), "Authorization") {
-			t.Errorf("%s with %.40q: Cache-Control %q and Vary %q let a shared cache keep the answer", tc.path, tc.header, h.Get("Cache-Control"), h.Values("Vary"))
+		// As in the reference, a header that can't be read is refused before
+		// these are set. No cache keeps a 400 unasked.
+		unread := got == malformed || strings.HasPrefix(got.Message, "Unsupported")
+		private := h.Get("Cache-Control") == "private" && strings.Contains(strings.Join(h.Values("Vary"), ", "), "Authorization")
+		if private == unread {
+			t.Errorf("%s with %.40q: Cache-Control %q, Vary %q", tc.path, tc.header, h.Get("Cache-Control"), h.Values("Vary"))
 		}
 	}
 
@@ -257,6 +263,14 @@ func TestOauthResourceErrors(t *testing.T) {
 	}
 	proof := func(token string) string { return proofBy(priv, token) }
 	noNonce := func(claims jwt.MapClaims) { delete(claims, "nonce") }
+	repo, err := s.getRepoActorByDid(t.Context(), account.Did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := s.createSession(t.Context(), &repo.Repo)
+	if err != nil {
+		t.Fatal(err)
+	}
 	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -267,13 +281,17 @@ func TestOauthResourceErrors(t *testing.T) {
 		{"not even a JWT", "abc", proof("abc"), "invalid_token", "Malformed token"},
 		{"expired", expired, proof(expired), "invalid_token", "Token expired at 2026-01-02T03:04:05.000Z"},
 		{"another key", access, proofBy(other, access), "invalid_token", "Invalid DPoP key binding"},
+		{"a password session's token", session.AccessToken, "", "invalid_token", `missing required "iss" claim`},
 		{"no nonce", access, proofBy(priv, access, noNonce), "use_dpop_nonce", "Authorization server requires nonce in DPoP proof"},
 	} {
 		got, h := askWith(t, s, "GET", getSessionPath, "DPoP "+tc.token, "DPoP", tc.proof)
 		if want := (authAnswer{401, tc.code, tc.message}); got != want {
 			t.Errorf("%s:\n got %v\nwant %v", tc.name, got, want)
 		}
-		challenge := `DPoP algs="RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES256K ES384 ES512", error="` + tc.code + `", error_description="` + tc.message + `"`
+		challenge := `DPoP algs="RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES256K ES384 ES512", error="` + tc.code + `"`
+		if !strings.Contains(tc.message, `"`) {
+			challenge += `, error_description="` + tc.message + `"`
+		}
 		if h.Get("WWW-Authenticate") != challenge {
 			t.Errorf("%s:\n got WWW-Authenticate %s\nwant %s", tc.name, h.Get("WWW-Authenticate"), challenge)
 		}

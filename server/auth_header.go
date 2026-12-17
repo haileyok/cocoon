@@ -56,8 +56,8 @@ func decodeToken(token string) (header, claims map[string]any, ok bool) {
 }
 
 // setAuthHeaders keeps shared caches from storing an answer that depends on who
-// asked. Every path that looks at a request's credentials calls it, before it
-// decides anything.
+// asked. Every path that looks at a request's credentials calls it once it has
+// parsed the header, before it decides anything.
 func setAuthHeaders(e echo.Context) {
 	h := e.Response().Header()
 	h.Set("Cache-Control", "private")

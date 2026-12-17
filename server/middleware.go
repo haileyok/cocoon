@@ -43,7 +43,6 @@ func (s *Server) handleModeratorMiddleware(next echo.HandlerFunc) echo.HandlerFu
 	return func(e echo.Context) error {
 		scheme, _, err := parseAuthorization(e.Request())
 		if err != nil {
-			setAuthHeaders(e)
 			return xrpc.Write(e, err)
 		}
 		if scheme == schemeBearer {
@@ -60,17 +59,20 @@ func (s *Server) handleModeratorMiddleware(next echo.HandlerFunc) echo.HandlerFu
 // passed on for handleOauthSessionMiddleware, which follows it on every route.
 func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
-		setAuthHeaders(e)
 		scheme, token, err := parseAuthorization(e.Request())
 		if err != nil {
 			return xrpc.Write(e, err)
 		}
+		setAuthHeaders(e)
 		isRefresh := e.Path() == "/xrpc/com.atproto.server.refreshSession"
+		isDelete := e.Path() == "/xrpc/com.atproto.server.deleteSession"
 		switch {
 		case scheme == "", isRefresh && scheme != schemeBearer:
 			return xrpc.AuthMissing(e)
-		case scheme == schemeDPoP:
+		case scheme == schemeDPoP: // deleteSession ends an OAuth session too
 			return next(e)
+		case isDelete && scheme != schemeBearer:
+			return xrpc.AuthMissing(e)
 		case scheme != schemeBearer:
 			// Among them a space credential, which is not an account session.
 			return xrpc.InvalidToken(e, "Unexpected authorization type")
@@ -260,11 +262,11 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
 		ctx := e.Request().Context()
-		setAuthHeaders(e)
 		scheme, accessToken, err := parseAuthorization(e.Request())
 		if err != nil {
 			return xrpc.Write(e, err)
 		}
+		setAuthHeaders(e)
 		if scheme == "" {
 			return xrpc.AuthMissing(e)
 		}
@@ -290,10 +292,13 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			return xrpc.InternalError(e, fmt.Errorf("looking up an access token: %w", err))
 		}
 		if oauthToken.Token == "" {
-			// Not one of ours, or no longer. A password session's token sent
-			// with this scheme ends up here too.
+			// Not one of ours, or no longer.
 			if strings.Count(accessToken, ".") != 2 {
 				return refuseOauthRequest(e, "invalid_token", "Malformed token")
+			}
+			if _, claims, ok := decodeToken(accessToken); ok && claims["iss"] == nil {
+				// a password session's token, sent with the wrong scheme
+				return refuseOauthRequest(e, "invalid_token", `missing required "iss" claim`)
 			}
 			return refuseOauthRequest(e, "invalid_token", "Invalid token")
 		}
