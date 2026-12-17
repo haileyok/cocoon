@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/oauth/constants"
+	"github.com/haileyok/cocoon/oauth/jws"
 	"github.com/haileyok/cocoon/oauth/oautherr"
 )
 
@@ -46,10 +47,6 @@ type ManagerArgs struct {
 	Logger              *slog.Logger
 	Hostname            string
 }
-
-// SigningAlgs are the proof signature algorithms to advertise, the reference's
-// VERIFY_ALGOS.
-var SigningAlgs = []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES256K", "ES384", "ES512"}
 
 // ErrUseDpopNonce is wrapped by the error CheckProof returns for a proof
 // without a nonce, or with one that is no longer accepted.
@@ -86,7 +83,7 @@ func unverifiable(detail string, cause error) error {
 // WWWAuthenticate is the DPoP challenge of a 401. Like the reference's, it
 // leaves out a description holding a double quote rather than escape it.
 func WWWAuthenticate(code, description string) string {
-	h := fmt.Sprintf(`DPoP algs="%s", error="%s"`, strings.Join(SigningAlgs, " "), code)
+	h := fmt.Sprintf(`DPoP algs="%s", error="%s"`, strings.Join(jws.Algs, " "), code)
 	if description != "" && !strings.Contains(description, `"`) {
 		h += fmt.Sprintf(`, error_description="%s"`, description)
 	}

@@ -18,7 +18,7 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/oauth/constants"
-	"github.com/haileyok/cocoon/oauth/provider"
+	"github.com/haileyok/cocoon/oauth/jws"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"gitlab.com/yawning/secp256k1-voi/secec"
 )
@@ -52,7 +52,7 @@ func TestClientAssertionAlgorithms(t *testing.T) {
 		"ES256": ec(elliptic.P256()), "ES384": ec(elliptic.P384()), "ES512": ec(elliptic.P521()), "EdDSA": edKey,
 	}
 
-	for _, alg := range append([]string{"EdDSA"}, provider.ClientAssertionAlgs...) {
+	for _, alg := range append([]string{"EdDSA"}, jws.Algs...) {
 		t.Run(alg, func(t *testing.T) {
 			var published map[string]any
 			if alg == "ES256K" {

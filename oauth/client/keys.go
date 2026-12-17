@@ -1,40 +1,23 @@
 package client
 
 import (
-	"crypto"
-	"crypto/ecdsa"
-	"crypto/rsa"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
 	"slices"
 
-	"github.com/golang-jwt/jwt/v4"
-	"github.com/lestrrat-go/jwx/v2/jwk"
-	"gitlab.com/yawning/secp256k1-voi/secec"
+	"github.com/haileyok/cocoon/oauth/jws"
 )
 
 // Key is a public key in a client's JWKS, as the JWK the client published.
 type Key map[string]any
 
-// What can go wrong with a signature, as jose words it.
+// Why no key of a client's fits a signature, as jose words it.
 var (
-	ErrKeySetAlg    = errors.New(`Unsupported "alg" value for a JSON Web Key Set`)
-	ErrNoKey        = errors.New("no applicable key found in the JSON Web Key Set")
-	ErrManyKeys     = errors.New("multiple matching keys found in the JSON Web Key Set")
-	ErrBadSignature = errors.New("signature verification failed")
-	// ErrUnusableKey wraps everything that is wrong with the key itself.
-	ErrUnusableKey = errors.New("unusable key")
+	ErrKeySetAlg = errors.New(`Unsupported "alg" value for a JSON Web Key Set`)
+	ErrNoKey     = errors.New("no applicable key found in the JSON Web Key Set")
+	ErrManyKeys  = errors.New("multiple matching keys found in the JSON Web Key Set")
 )
-
-// The sizes of RSA key the reference verifies with: jose sets the lower limit, and
-// OpenSSL the upper one (OPENSSL_RSA_MAX_MODULUS_BITS).
-const minRSABits, maxRSABits = 2048, 16384
-
-var ecCurves = map[string]string{"ES256": "P-256", "ES256K": "secp256k1", "ES384": "P-384", "ES512": "P-521"}
 
 // SelectKey finds the key a JWT with this header was signed with, by jose's rules.
 // kid is nil if the header has none.
@@ -48,7 +31,7 @@ func SelectKey(keys []Key, alg string, kid *string) (Key, error) {
 		ops, hasOps := k["key_ops"].([]any)
 		keyAlg, hasAlg := k["alg"].(string)
 		use, hasUse := k["use"].(string)
-		curve, isEC := ecCurves[alg]
+		curve, isEC := jws.Curves[alg]
 		if k["kty"] == kty && (kid == nil || k["kid"] == *kid) && (!hasAlg || keyAlg == alg) && (!hasUse || use == "sig") &&
 			(!hasOps || slices.Contains(ops, any("verify"))) && (!isEC || k["crv"] == curve) {
 			found = append(found, k)
@@ -61,92 +44,6 @@ func SelectKey(keys []Key, alg string, kid *string) (Key, error) {
 		return found[0], nil
 	}
 	return nil, ErrManyKeys
-}
-
-// Verify checks a JWS signature over signed, and returns the key's SHA-256
-// thumbprint (RFC 7638), which is how sessions remember the key.
-func (k Key) Verify(alg, signed, signature string) (thumbprint string, err error) {
-	if alg == "ES256K" {
-		return k.verifyES256K(signed, signature)
-	}
-	// Only what identifies the key: the rest was for SelectKey.
-	params := map[string]any{}
-	for _, name := range []string{"kty", "crv", "x", "y", "n", "e"} {
-		if v, ok := k[name]; ok {
-			params[name] = v
-		}
-	}
-	b, err := json.Marshal(params)
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrUnusableKey, err)
-	}
-	key, err := jwk.ParseKey(b)
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrUnusableKey, err)
-	}
-	var public any
-	if err := key.Raw(&public); err != nil {
-		return "", fmt.Errorf("%w: %w", ErrUnusableKey, err)
-	}
-	switch p := public.(type) {
-	case *rsa.PublicKey:
-		// Go verifies with a modulus of any size, in time that grows with more than
-		// its square. OpenSSL, and so the reference, calls the signature bad.
-		if bits := p.N.BitLen(); bits < minRSABits {
-			return "", fmt.Errorf("%w: RSA key of %d bits", ErrUnusableKey, bits)
-		} else if bits > maxRSABits {
-			return "", fmt.Errorf("%w: RSA key of %d bits", ErrBadSignature, bits)
-		}
-	case *ecdsa.PublicKey:
-		if _, err := p.ECDH(); err != nil { // is it on the curve?
-			return "", fmt.Errorf("%w: %w", ErrUnusableKey, err)
-		}
-	}
-	method := jwt.GetSigningMethod(alg)
-	if method == nil {
-		return "", fmt.Errorf("%w: no signing method %q", ErrUnusableKey, alg)
-	}
-	switch err := method.Verify(signed, signature, public); {
-	case errors.Is(err, jwt.ErrInvalidKey), errors.Is(err, jwt.ErrInvalidKeyType):
-		return "", fmt.Errorf("%w: %w", ErrUnusableKey, err)
-	case err != nil:
-		return "", fmt.Errorf("%w: %w", ErrBadSignature, err)
-	}
-	thumb, err := key.Thumbprint(crypto.SHA256)
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrUnusableKey, err)
-	}
-	return base64.RawURLEncoding.EncodeToString(thumb), nil
-}
-
-// verifyES256K is Verify for secp256k1, which neither the JWT nor the JWK library
-// supports.
-func (k Key) verifyES256K(signed, signature string) (string, error) {
-	point := []byte{4} // SEC 1 uncompressed
-	for _, name := range []string{"x", "y"} {
-		v, _ := k[name].(string)
-		b, err := base64.RawURLEncoding.DecodeString(v)
-		if err != nil || len(b) != 32 {
-			return "", fmt.Errorf("%w: bad secp256k1 coordinate %s", ErrUnusableKey, name)
-		}
-		point = append(point, b...)
-	}
-	key, err := secec.NewPublicKey(point)
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrUnusableKey, err)
-	}
-	sig, err := base64.RawURLEncoding.DecodeString(signature)
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrBadSignature, err)
-	}
-	digest := sha256.Sum256([]byte(signed))
-	// A high S is valid in a JWT.
-	if !key.Verify(digest[:], sig, &secec.ECDSAOptions{Hash: crypto.SHA256, Encoding: secec.EncodingCompact}) {
-		return "", ErrBadSignature
-	}
-	thumb := sha256.Sum256(fmt.Appendf(nil, `{"crv":"secp256k1","kty":"EC","x":"%s","y":"%s"}`,
-		base64.RawURLEncoding.EncodeToString(point[1:33]), base64.RawURLEncoding.EncodeToString(point[33:])))
-	return base64.RawURLEncoding.EncodeToString(thumb[:]), nil
 }
 
 var jwksFields = []field{{name: "keys", rule: arrayOf(func(string, any) []issue { return nil }, 0), required: true}}

@@ -14,12 +14,9 @@ import (
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
+	"github.com/haileyok/cocoon/oauth/jws"
 	"github.com/haileyok/cocoon/oauth/oautherr"
 )
-
-// ClientAssertionAlgs are the algorithms the reference advertises for client
-// assertions and DPoP proofs, in its order (crypto.ts VERIFY_ALGOS).
-var ClientAssertionAlgs = []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES256K", "ES384", "ES512"}
 
 type AuthenticateClientOptions struct {
 	AllowMissingDpopProof bool
@@ -94,7 +91,7 @@ func invalidDpopProof(description string) error {
 	return &oautherr.Error{
 		Code: oautherr.InvalidDpopProof, Description: description, Status: http.StatusUnauthorized,
 		WWWAuthenticate: fmt.Sprintf(`DPoP algs="%s", error="%s", error_description="%s"`,
-			strings.Join(ClientAssertionAlgs, " "), oautherr.InvalidDpopProof, description),
+			strings.Join(jws.Algs, " "), oautherr.InvalidDpopProof, description),
 	}
 }
 
@@ -246,9 +243,9 @@ func verifyAssertion(keys []client.Key, assertion string) (header, claims map[st
 	if err != nil {
 		return nil, nil, "", assertionFailed(err.Error(), nil)
 	}
-	thumbprint, err = key.Verify(alg, parts[0]+"."+parts[1], parts[2])
-	if errors.Is(err, client.ErrBadSignature) {
-		return nil, nil, "", assertionFailed(client.ErrBadSignature.Error(), err)
+	thumbprint, err = jws.Verify(key, alg, parts[0]+"."+parts[1], parts[2])
+	if errors.Is(err, jws.ErrBadSignature) {
+		return nil, nil, "", assertionFailed(jws.ErrBadSignature.Error(), err)
 	} else if err != nil {
 		return nil, nil, "", oautherr.New(oautherr.InvalidClient, `Unable to verify "client_assertion" JWT`, err)
 	}

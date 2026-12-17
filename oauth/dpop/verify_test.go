@@ -1,23 +1,21 @@
 package dpop
 
 import (
-	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/oauth/jws"
 	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 )
@@ -78,12 +76,11 @@ func TestVerifyES256K(t *testing.T) {
 				signature = tt.signature
 			}
 			_, err := verifySignature("ES256K", key, parts[0]+"."+payload, signature)
-			if err == nil {
-				t.Fatal("accepted")
+			want := "Failed to verify DPoP proof"
+			if tt.want != "" {
+				want += ": " + tt.want
 			}
-			if !strings.Contains(err.Error(), tt.want) {
-				t.Errorf("err = %v, want %q", err, tt.want)
-			}
+			checkDescription(t, err, want)
 		})
 	}
 }
@@ -105,7 +102,7 @@ func TestVerifyAdvertisedAlgs(t *testing.T) {
 		"RS256": rsaKey, "RS384": rsaKey, "RS512": rsaKey, "PS256": rsaKey, "PS384": rsaKey, "PS512": rsaKey,
 		"ES256": ec(elliptic.P256()), "ES384": ec(elliptic.P384()), "ES512": ec(elliptic.P521()),
 	}
-	for _, alg := range SigningAlgs {
+	for _, alg := range jws.Algs {
 		proof := es256kProof
 		if alg != "ES256K" { // covered by the vector: the JWT library can't sign it
 			pub, err := jwk.FromRaw(keys[alg].Public())
@@ -131,48 +128,6 @@ func TestVerifyAdvertisedAlgs(t *testing.T) {
 			t.Errorf("%s: %v", alg, err)
 		}
 	}
-}
-
-// The sizes are those the reference accepts, and so are the texts, which were
-// compared with its answers to good proofs by keys of these sizes.
-func TestRSAKeySizeLimits(t *testing.T) {
-	const tooSmall, tooLarge = "Failed to verify DPoP proof", "Failed to verify DPoP proof: signature verification failed"
-	for bits, want := range map[int]string{1024: tooSmall, 2047: tooSmall, 2048: "", 16384: "", 16385: tooLarge} {
-		t.Run(strconv.Itoa(bits), func(t *testing.T) {
-			t.Parallel()
-			primes := 2
-			if bits > 2048 {
-				primes = 32 // not secure, but quick to find
-			}
-			private, err := rsa.GenerateMultiPrimeKey(rand.Reader, primes, bits)
-			if err != nil {
-				t.Fatal(err)
-			}
-			digest := sha256.Sum256([]byte("signed"))
-			signature, err := rsa.SignPKCS1v15(nil, private, crypto.SHA256, digest[:])
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = verifySignature("RS256", rsaJWK(private.N.Bytes()), "signed", base64.RawURLEncoding.EncodeToString(signature))
-			checkDescription(t, err, want)
-		})
-	}
-}
-
-// The key is refused before any arithmetic with it: this one took seconds.
-func TestHugeRSAKeyIsCheap(t *testing.T) {
-	huge := bytes.Repeat([]byte{0xff}, 800_000/8)
-	signature := base64.RawURLEncoding.EncodeToString(append([]byte{0x7f}, huge[1:]...))
-	start := time.Now()
-	_, err := verifySignature("RS256", rsaJWK(huge), "signed", signature)
-	if took := time.Since(start); took > time.Second {
-		t.Errorf("took %v", took)
-	}
-	checkDescription(t, err, "Failed to verify DPoP proof: signature verification failed")
-}
-
-func rsaJWK(n []byte) map[string]any {
-	return map[string]any{"kty": "RSA", "e": "AQAB", "n": base64.RawURLEncoding.EncodeToString(n)}
 }
 
 // checkDescription checks what the client is told about err, "" for no error.

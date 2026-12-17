@@ -6,8 +6,7 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/oauth/dpop"
-	"github.com/haileyok/cocoon/oauth/provider"
+	"github.com/haileyok/cocoon/oauth/jws"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -142,11 +141,11 @@ func (s *Server) handleOauthAuthorizationServer(e echo.Context) error {
 		AuthorizationEndpoint:             fmt.Sprintf("https://%s/oauth/authorize", s.config.Hostname),
 		TokenEndpoint:                     fmt.Sprintf("https://%s/oauth/token", s.config.Hostname),
 		TokenEndpointAuthMethodsSupported: []string{"none", "private_key_jwt"},
-		TokenEndpointAuthSigningAlgValuesSupported: provider.ClientAssertionAlgs,
+		TokenEndpointAuthSigningAlgValuesSupported: jws.Algs,
 		RevocationEndpoint:                         fmt.Sprintf("https://%s/oauth/revoke", s.config.Hostname),
 		PushedAuthorizationRequestEndpoint:         fmt.Sprintf("https://%s/oauth/par", s.config.Hostname),
 		RequirePushedAuthorizationRequests:         true,
-		DpopSigningAlgValuesSupported:              dpop.SigningAlgs,
+		DpopSigningAlgValuesSupported:              jws.Algs,
 		ProtectedResources:                         []string{"https://" + s.config.Hostname},
 		ClientIDMetadataDocumentSupported:          true,
 	})
