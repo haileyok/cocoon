@@ -39,13 +39,24 @@ const maxLoginIdentifierBytes = 2048
 // so a key costs the same however long the identifier.
 const loginKeyBytes = 16
 
+// loginDayHotAt is how many attempts in its day window make a per-identifier
+// key hot: the five-minute limit. The day pool evicts hot keys only when no
+// cold key is left. Under plain LRU, hosts working together could push a
+// guesser's key out with fresh identifiers, one attempt each, and get the
+// day's 300 guesses again each time (ten hosts got 900 a day each). Now that
+// takes filling the pool with hot keys, 30 attempts each, or guessing fewer
+// than 30 times per key. A lower bar makes flushing cheap again: at two, ten
+// hosts sending two attempts per fresh identifier got 600 a day each.
+var loginDayHotAt = loginLimits[0].limit
+
 // loginLimiter applies loginClientLimits per client, then loginLimits per
 // identifier and client, one pool per window, so an attempt is counted in
 // every window with room even once another refuses it. An attempt the client
 // limit refuses is not counted per identifier. Every pool has the default key
 // cap, so the limiter tracks at most 4 × defaultPoolKeys keys (clients' hosts
 // and /48s, and the two per-identifier windows): about 100 MB. Evicting a key
-// only resets that key's count.
+// only resets that key's count; the day pool evicts hot keys last (see
+// loginDayHotAt).
 type loginLimiter struct {
 	clients limitPool
 	windows [2]limitPool
@@ -59,14 +70,10 @@ func (l *loginLimiter) allow(e echo.Context, identifier string, now time.Time) b
 		return false
 	}
 	key := loginKey(identifier, ip)
-	ok := true
-	for i := range loginLimits {
-		// Count the attempt in every window, even once one refuses it.
-		if !l.windows[i].allow(limitRule{limits: loginLimits[i : i+1]}, key, now) {
-			ok = false
-		}
-	}
-	return ok
+	// Count the attempt in both windows, even if one refuses it.
+	five := l.windows[0].allow(limitRule{limits: loginLimits[:1]}, key, now)
+	day := l.windows[1].allow(limitRule{limits: loginLimits[1:], hotAt: loginDayHotAt}, key, now)
+	return five && day
 }
 
 // loginKey is the per-identifier key for identifier, trimmed and lowercased,

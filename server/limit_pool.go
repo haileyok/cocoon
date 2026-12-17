@@ -18,6 +18,11 @@ type rateLimit struct {
 type limitRule struct {
 	limits  []rateLimit // one or two (maxLimitWindows)
 	maxKeys int         // 0 means defaultPoolKeys; noKeyCap means no cap
+	// hotAt, if positive, makes a key hot once one of its live windows has
+	// counted hotAt events. Eviction takes hot keys only when no other key
+	// is left, so pushing a hot key out takes filling the tier with hot
+	// keys, hotAt events each, rather than one event per key.
+	hotAt int
 }
 
 const (
@@ -57,7 +62,8 @@ const (
 // the back, so resetting a client's count takes more keys sent from after it
 // than the cap. allowClient's /48 tier is what keeps an IPv6 client, with
 // 65,536 /64s to a /48, from doing that: the /48 tier has a cap of its own,
-// which /64s can't use up.
+// which /64s can't use up. With a rule's hotAt, keys that have reached it
+// are evicted only once no other key is left (see limitRule).
 //
 // Every call is O(1) amortized: a key goes onto a window's live list once
 // each time that window starts and comes off it at most once, eviction takes
@@ -72,9 +78,10 @@ type limitPool struct {
 
 type limitTier struct {
 	entries map[string]*limitEntry
-	// lru holds every entry, least recently charged or refused first
-	// (links[0]).
-	lru entryList
+	// cold and hot between them hold every entry, each least recently
+	// charged or refused first (links[0]); hot holds the entries that have
+	// reached their rule's hotAt.
+	cold, hot entryList
 	// live[i] holds the entries whose window i is live, the soonest to
 	// finish first (links[1+i]).
 	live [maxLimitWindows]entryList
@@ -85,6 +92,7 @@ type limitEntry struct {
 	starts [maxLimitWindows]time.Time
 	counts [maxLimitWindows]int
 	links  [1 + maxLimitWindows]entryLink
+	hot    bool // in limitTier.hot rather than cold
 }
 
 // entryLink is an entry's place in one entryList.
@@ -197,6 +205,7 @@ func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite 
 			c.e = c.tier.admit(c.key, maxKeys)
 		}
 		c.tier.charge(c.e, r.limits, c.windows, now)
+		c.tier.heat(c.e, r.hotAt, now, r.limits)
 		c.tier.touch(c.e)
 	}
 	return true
@@ -235,7 +244,7 @@ func (t *limitTier) dropFinished(windows []time.Duration, now time.Time) {
 		for e := l.head; e != nil && now.Sub(e.starts[i]) >= w; e = l.head {
 			l.remove(e, 1+i)
 			if !e.isLive(len(windows)) {
-				t.lru.remove(e, 0)
+				t.order(e).remove(e, 0)
 				delete(t.entries, e.key)
 			}
 		}
@@ -292,20 +301,50 @@ func (t *limitTier) charge(e *limitEntry, limits []rateLimit, windows uint8, now
 	}
 }
 
-// touch moves e to the back of the eviction order.
-func (t *limitTier) touch(e *limitEntry) {
-	t.lru.remove(e, 0)
-	t.lru.pushBack(e, 0)
+// heat moves e between the cold and hot lists if it has reached hotAt in a
+// live window, or no longer has. Without a hotAt every entry stays cold.
+func (t *limitTier) heat(e *limitEntry, hotAt int, now time.Time, limits []rateLimit) {
+	hot := false
+	for i, lim := range limits {
+		if hotAt > 0 && e.counts[i] >= hotAt && now.Sub(e.starts[i]) < lim.window {
+			hot = true
+		}
+	}
+	if hot != e.hot {
+		t.order(e).remove(e, 0)
+		e.hot = hot
+		t.order(e).pushBack(e, 0)
+	}
 }
 
-// admit adds an entry for key, first evicting the least recently charged or
-// refused entry if the tier holds maxKeys (a negative maxKeys is no cap).
+// order is the eviction list e is in.
+func (t *limitTier) order(e *limitEntry) *entryList {
+	if e.hot {
+		return &t.hot
+	}
+	return &t.cold
+}
+
+// touch moves e to the back of its eviction list.
+func (t *limitTier) touch(e *limitEntry) {
+	l := t.order(e)
+	l.remove(e, 0)
+	l.pushBack(e, 0)
+}
+
+// admit adds an entry for key. If the tier holds maxKeys (a negative maxKeys
+// is no cap), it first evicts the least recently charged or refused cold
+// entry, or hot entry if none is cold.
 func (t *limitTier) admit(key string, maxKeys int) *limitEntry {
 	if t.entries == nil {
 		t.entries = map[string]*limitEntry{}
 	}
 	if maxKeys > 0 && len(t.entries) >= maxKeys {
-		t.evict(t.lru.head)
+		victim := t.cold.head
+		if victim == nil {
+			victim = t.hot.head
+		}
+		t.evict(victim)
 	}
 	e := &limitEntry{key: key}
 	t.entries[key] = e
@@ -313,7 +352,7 @@ func (t *limitTier) admit(key string, maxKeys int) *limitEntry {
 }
 
 func (t *limitTier) evict(e *limitEntry) {
-	t.lru.remove(e, 0)
+	t.order(e).remove(e, 0)
 	for i := range t.live {
 		t.live[i].remove(e, 1+i)
 	}

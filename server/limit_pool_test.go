@@ -166,6 +166,59 @@ func TestLimitPoolRefusedKeyIsNotEvictedFirst(t *testing.T) {
 	}
 }
 
+// With a hotAt, eviction takes the least recently used cold key, and a hot
+// key only once no cold key is left. A key one short of hotAt is cold, and a
+// hot key that keeps sending, even refused, is the last hot key to go.
+func TestLimitPoolEvictsColdKeysFirst(t *testing.T) {
+	var p limitPool
+	rule := limitRule{limits: []rateLimit{{time.Hour, 4}}, maxKeys: 3, hotAt: 3}
+	now := time.Unix(1_700_000_000, 0)
+	charge := func(key string, n int) {
+		t.Helper()
+		for i := range n {
+			if !p.allow(rule, key, now) {
+				t.Fatalf("%s: event %d refused", key, i+1)
+			}
+		}
+	}
+	tracked := func(keys ...string) {
+		t.Helper()
+		for _, k := range keys {
+			if _, ok := p.keys.entries[k]; !ok {
+				t.Fatalf("%s was evicted; tracked: %d keys", k, len(p.keys.entries))
+			}
+		}
+	}
+	gone := func(k, why string) {
+		t.Helper()
+		if _, ok := p.keys.entries[k]; ok {
+			t.Fatalf("%s is still tracked: %s", k, why)
+		}
+	}
+
+	charge("hot", 3)  // the oldest key, and hot
+	charge("warm", 2) // one short of hotAt: cold
+	charge("cold", 1)
+	charge("a", 1)
+	gone("warm", "the least recently used cold key should go, not the older hot one")
+	tracked("hot", "cold", "a")
+	charge("b", 1)
+	gone("cold", "the least recently used cold key should go")
+	tracked("hot", "a", "b")
+
+	// Make every key hot; the next new key then evicts a hot one, the least
+	// recently used. "hot" keeps sending, refused at its limit, so it goes last.
+	charge("a", 2)
+	charge("b", 2)
+	charge("hot", 1)
+	if p.allow(rule, "hot", now) {
+		t.Fatal("hot allowed over its limit")
+	}
+	charge("c", 1)
+	gone("a", "with no cold key left, the least recently used hot key should go")
+	tracked("hot", "b", "c")
+}
+
 // A client address is counted by its host and, for IPv6, by its /48, which
 // gets siteLimitFactor times each limit.
 func TestLimitPoolSiteTier(t *testing.T) {
