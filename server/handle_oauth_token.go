@@ -175,6 +175,10 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		if !consumed {
 			return oauthError(e, logger, "authorization code used twice", invalidGrant("Invalid code"))
 		}
+		// Not before the code is consumed: until then the client may retry.
+		if c := authReq.Parameters.CodeChallenge; c != nil && !s.oauthProvider.UseCodeChallenge(*c) {
+			return oauthError(e, logger, "code challenge used twice", invalidGrant("Code challenge already used"))
+		}
 
 		now := time.Now()
 		eat := now.Add(constants.TokenMaxAge)

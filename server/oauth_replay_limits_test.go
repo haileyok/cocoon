@@ -590,6 +590,9 @@ func TestTokenProofQuotaPerAccount(t *testing.T) {
 		auth.RequestId = fmt.Sprintf("quota-request-%d", n)
 		auth.Code = to.StringPtr(fmt.Sprintf("quota-code-%d", n))
 		form.Set("code", *auth.Code)
+		verifier, challenge := testPKCE(*auth.Code)
+		auth.Parameters.CodeChallenge = challenge
+		form.Set("code_verifier", verifier)
 		if err := s.db.Create(t.Context(), &auth, nil).Error; err != nil {
 			t.Fatal(err)
 		}

@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -137,6 +138,14 @@ func authorizationCodeRequest(t *testing.T, s *Server, form url.Values) *http.Re
 	return r
 }
 
+// testPKCE returns a verifier of its own for each seed, and its S256 challenge.
+func testPKCE(seed string) (verifier string, challenge *string) {
+	sum := sha256.Sum256([]byte(seed))
+	verifier = base64.RawURLEncoding.EncodeToString(sum[:])
+	sum = sha256.Sum256([]byte(verifier))
+	return verifier, to.StringPtr(base64.RawURLEncoding.EncodeToString(sum[:]))
+}
+
 // seedExchangeCodes stores an authorization code for account under each of
 // codes, issued to the loopback client or, if cc is set, to that
 // confidential client. It returns a valid exchange form for a code; for a
@@ -155,6 +164,7 @@ func seedExchangeCodes(t *testing.T, s *Server, account *testAccount, cc *confid
 	for _, code := range codes {
 		seeded := auth
 		seeded.RequestId, seeded.Code = "request-"+code, to.StringPtr(code)
+		_, seeded.Parameters.CodeChallenge = testPKCE(code)
 		if err := s.db.Create(t.Context(), &seeded, nil).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -162,6 +172,8 @@ func seedExchangeCodes(t *testing.T, s *Server, account *testAccount, cc *confid
 	return func(code, assertion string) url.Values {
 		f, _ := url.ParseQuery(form.Encode())
 		f.Set("code", code)
+		verifier, _ := testPKCE(code)
+		f.Set("code_verifier", verifier)
 		if cc != nil {
 			f.Set("client_assertion", assertion)
 		}

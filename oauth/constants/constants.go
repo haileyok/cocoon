@@ -51,6 +51,11 @@ const (
 	ClientAssertionMaxAge    = 1 * time.Minute
 	ClientAssertionClockSkew = 30 * time.Second
 
+	// How long a PKCE code challenge can't be used again, as in the
+	// reference, and how many of them are remembered.
+	CodeChallengeReplayTTL = 24 * time.Hour
+	CodeChallengeReplayMax = 50_000
+
 	DeviceIdPrefix      = "dev-"
 	DeviceIdBytesLength = 16
 

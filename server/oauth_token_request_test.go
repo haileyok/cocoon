@@ -8,6 +8,7 @@ import (
 
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
+	"github.com/haileyok/cocoon/oauth/provider"
 )
 
 // A client that didn't register the refresh_token grant gets no refresh token,
@@ -18,6 +19,9 @@ func TestTokenWithoutRefreshGrant(t *testing.T) {
 		auth, form := authorizationCodeFixture(t, s, account)
 		auth.RequestId, auth.Code = code, &code
 		form.Set("code", code)
+		verifier, challenge := testPKCE(code)
+		auth.Parameters.CodeChallenge = challenge
+		form.Set("code_verifier", verifier)
 		auth.ClientAuth = confidentialClientFixture(t, s, form, []string{"authorization_code"})
 		auth.ClientId = form.Get("client_id")
 		if err := s.db.Create(t.Context(), &auth, nil).Error; err != nil {
@@ -95,5 +99,38 @@ func TestTokenUnresolvableScope(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertOauthError(t, tokenRequest(t, s, form, ""), 400, "invalid_request", "Unable to resolve Lexicon schema com.example.gone")
+	}
+}
+
+// A PKCE challenge works for one code only, as on the reference. A request
+// that leaves the code for a retry doesn't use the challenge up either.
+func TestTokenCodeChallengeReuse(t *testing.T) {
+	s, account := endpointTestServer(t)
+	exchange := seedExchangeCodes(t, s, account, nil, "code-1", "code-2")
+	verifier, challenge := testPKCE("code-1")
+	var second provider.OauthAuthorizationRequest
+	if err := s.db.First(t.Context(), &second, "code = ?", "code-2").Error; err != nil {
+		t.Fatal(err)
+	}
+	second.Parameters.CodeChallenge = challenge
+	if err := s.db.Exec(t.Context(), "UPDATE oauth_authorization_requests SET parameters = ? WHERE code = ?", nil, second.Parameters, "code-2").Error; err != nil {
+		t.Fatal(err)
+	}
+	form := exchange("code-2", "")
+	form.Set("code_verifier", verifier)
+	proof := newTestDpopProofWithKey(t, s, "POST", "https://"+testHostname+"/oauth/token", nil, s.privateKey)
+	if w := tokenRequest(t, s, exchange("code-1", ""), proof); w.Code != 200 {
+		t.Fatalf("first exchange: %d %s", w.Code, w.Body.String())
+	}
+	assertOauthError(t, tokenRequest(t, s, form, proof), 401, "invalid_dpop_proof", "DPoP proof replayed")
+	if n := countAuthRequests(t, s); n != 1 {
+		t.Fatalf("a replayed proof left %d codes, want 1", n)
+	}
+	assertOauthError(t, tokenRequest(t, s, form, ""), 400, "invalid_grant", "Code challenge already used")
+	if n := countAuthRequests(t, s); n != 0 {
+		t.Errorf("%d codes left", n)
+	}
+	if n := countOauthTokens(t, s); n != 1 {
+		t.Errorf("%d sessions, want only the first", n)
 	}
 }
