@@ -158,6 +158,16 @@ func deletedAccountError(e echo.Context, method, did string) error {
 		}
 		return xrpc.NewError(http.StatusBadRequest, "RepoNotFound", "Could not find repo for DID: "+params.String("repo"))
 	}
+	// These are open to anyone, so only the account's own repo is gone.
+	if strings.HasPrefix(method, "com.atproto.sync.") {
+		params, err := xrpc.GetParams(e, method)
+		if err != nil {
+			return err
+		}
+		if params.String("did") == did {
+			return xrpc.NewError(http.StatusBadRequest, "RepoNotFound", "Could not find repo for DID: "+did)
+		}
+	}
 	return xrpc.NewError(http.StatusForbidden, "AccountNotFound", "Account not found")
 }
 
