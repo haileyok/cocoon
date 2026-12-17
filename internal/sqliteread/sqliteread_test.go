@@ -102,6 +102,40 @@ func TestValues(t *testing.T) {
 	}
 }
 
+// TestTimes compares with what the driver makes of a column declared as a time.
+func TestTimes(t *testing.T) {
+	_, w, p := newDB(t)
+	mustExec(t, w, "CREATE TABLE times (k INTEGER PRIMARY KEY, v DATETIME)")
+	q := NewQuery("SELECT v, v, k FROM times WHERE k = ?")
+	for i, v := range []any{
+		nil, time.Date(2026, 12, 17, 1, 2, 3, 456789000, time.UTC), time.Date(2026, 12, 17, 1, 2, 3, 0, time.FixedZone("", 3600)), time.Time{},
+		"2026-12-17 01:02:03", "2026-12-17T01:02:03.5Z", "2026-12-17T01:02", "2026-12-17", "no time", "", int64(0), int64(1797500000), int64(1797500000123), int64(-5),
+	} {
+		mustExec(t, w, "INSERT INTO times VALUES (?, ?)", i, v)
+		var want sql.NullTime
+		if err := w.QueryRow("SELECT v FROM times WHERE k = ?", i).Scan(&want); err != nil {
+			t.Fatal(err)
+		}
+		r := mustQuery(t, p, q, i)
+		r.Next()
+		got, ptr, k := r.Time(), r.TimePtr(), r.Int()
+		if got.Format(time.RFC3339Nano) != want.Time.Format(time.RFC3339Nano) || (ptr != nil) != want.Valid || ptr != nil && !ptr.Equal(got) || k != int64(i) {
+			t.Errorf("%v: got %v and %v, want %v", v, got, ptr, want)
+		}
+		r.Close()
+	}
+	b := NewBuilder()
+	now := time.Now()
+	if err := b.Add([]any{now, now.UTC(), nil}); err != nil {
+		t.Fatal(err)
+	}
+	r := b.Rows()
+	r.Next()
+	if x, y, z := r.Time(), r.Time(), r.TimePtr(); !x.Equal(now) || !y.Equal(now) || y.Location() != time.UTC || z != nil {
+		t.Errorf("by way of a Builder: %v %v %v, want %v", x, y, z, now)
+	}
+}
+
 func TestNumbers(t *testing.T) {
 	_, _, p := newDB(t)
 	r := mustQuery(t, p, NewQuery("SELECT NULL, 0, 7, 2.0, '12', 'x', NULL, 'p'"))

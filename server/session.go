@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
+	"gorm.io/gorm"
 )
 
 // Password sessions follow the reference PDS's (account-manager/helpers/auth.ts
@@ -211,17 +212,11 @@ func deleteLegacyTokens(ctx context.Context, tx *db.DB, did, sessionID string) e
 // sessionAccount returns the account an access token acts for, or
 // errSessionEnded. It is the one query every request with a session pays for.
 func (s *Server) sessionAccount(ctx context.Context, claims *sessionClaims) (*models.RepoActor, error) {
-	var repo models.RepoActor
-	if err := s.db.Raw(ctx, `SELECT r.*, a.* FROM sessions s
-		JOIN repos r ON r.did = s.did AND r.session_version = s.session_version
-		LEFT JOIN actors a ON a.did = r.did
-		WHERE s.id = ? AND s.did = ?`, nil, claims.SessionID, claims.Did).Scan(&repo).Error; err != nil {
-		return nil, err
-	}
-	if repo.Repo.Did == "" {
+	repo, err := s.readAccount(ctx, accountBySessionQuery, claims.SessionID, claims.Did)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, errSessionEnded
 	}
-	return &repo, nil
+	return repo, err
 }
 
 // sessionClaims is what a verified session token says.
