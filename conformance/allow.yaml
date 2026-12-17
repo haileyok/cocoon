@@ -113,15 +113,6 @@
   a: 400 .*account does not have an email address.*
   b: 200 ""
 
-- id: invite-counts
-  reason: Cocoon bounds the numbers of invite codes and uses, because an unbounded one can exhaust its memory.
-  endpoint: com\.atproto\.server\.createInviteCodes?
-  scenario: params/.*
-  step: 'body: ((useCount|codeCount) (zero|negative)|forAccounts empty)'
-  path: status
-  a: 200 .*
-  b: 400 .*"InvalidRequest","message":"((useCount|codeCount) must be|forAccounts must hold) .*
-
 - id: malformed-proxy-header
   reason: An atproto-proxy header that names no DID is the client's mistake, so 400 and not 500.
   endpoint: chat\.bsky\.convo\.listConvos
