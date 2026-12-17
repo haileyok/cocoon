@@ -164,6 +164,9 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	})
 }
 
+// unknownAccountHash is the hash of a random password nobody has kept.
+const unknownAccountHash = "$2a$10$pv9sg7aftxy1xG60abwUSOKQEfYivz1q3vQTKfxUybF9oBZXtjqoK"
+
 // accountTakedownError is the reference PDS's AuthRequiredError for a
 // taken-down account.
 func accountTakedownError(e echo.Context) error {

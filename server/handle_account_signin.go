@@ -328,12 +328,15 @@ func (s *Server) handleAccountSigninPost(e echo.Context) error {
 	}
 
 	repo, err := s.lookupSigninRepo(ctx, req.Username)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return back("Handle or password is incorrect.")
-		}
+	unknown := errors.Is(err, gorm.ErrRecordNotFound)
+	if err != nil && !unknown {
 		logger.Error("looking up account for sign in", "error", err)
 		return back("Something went wrong. Please try again.")
+	}
+	// Compare a password for an account that doesn't exist too, so that the
+	// time it takes doesn't tell.
+	if unknown {
+		repo = &models.RepoActor{Repo: models.Repo{Password: unknownAccountHash}}
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(repo.Password), []byte(req.Password)); err != nil {
@@ -341,6 +344,9 @@ func (s *Server) handleAccountSigninPost(e echo.Context) error {
 			return back("Handle or password is incorrect.")
 		}
 		return back("Something went wrong. Please try again.")
+	}
+	if unknown {
+		return back("Handle or password is incorrect.")
 	}
 
 	res, err := s.checkSecondFactor(ctx, repo, req.AuthFactorToken)
