@@ -29,21 +29,24 @@ var errRepairNeedsServer = errors.New("repair drops records with invalid keys; i
 
 // repairOpts says how a repair is run.
 type repairOpts struct {
-	// announce emits #sync for the new head, in the same transaction as the
-	// head move when the server has an event persister.
-	announce bool
 	// offline is the recommit migration: no S3 delete queue, so a repair
 	// that would drop records is refused (errRepairNeedsServer).
 	offline bool
 }
 
+// repoRepair is a repair prepared in memory; nothing is stored until store.
 type repoRepair struct {
-	repo     *openedRepo
-	oldHead  cbor.CID
-	head     cbor.CID
-	rev      string
+	// repo is the repaired tree, opened at the repair's commit.
+	repo *openedRepo
+	// dbs reads the repo's stored blocks and holds the repair's blocks in
+	// memory. A write that follows the repair reads through it.
+	dbs     *sqlite_blockstore.SqliteBlockstore
+	oldHead cbor.CID
+	head    cbor.CID
+	rev     string
+	// blocks are the repair's new blocks; commit is the signed commit's.
 	blocks   []recording_blockstore.Block
-	sync     *firehose.Event
+	commit   []byte
 	drop     []repocore.Leaf
 	problems string
 }
@@ -64,14 +67,20 @@ type repoRepair struct {
 // be freed here. The caller holds the repo write lock, or runs with the PDS
 // stopped (the recommit migration).
 //
-// The write can read the repair's blocks from dbs, but has its own write
-// log so its diff and #commit CAR start at the repaired tree.
-func (s *Server) prepareRepoRepair(dbs *sqlite_blockstore.SqliteBlockstore, repo models.Repo, opts repairOpts) (*repoRepair, error) {
-	logger := s.logger.With("name", "repairRepoHead", "did", repo.Did)
+// Nothing is stored here. The repair's blocks stay in memory, in a read-only
+// store of its own (repair.dbs), until store saves them in the caller's
+// transaction. A write that follows reads the repaired tree through
+// repair.dbs but records its own blocks, so its diff and #commit CAR start
+// at the repaired tree.
+func (s *Server) prepareRepoRepair(ctx context.Context, repo models.Repo, opts repairOpts) (*repoRepair, error) {
+	logger := s.logger.With("name", "prepareRepoRepair", "did", repo.Did)
 	head, err := cbor.ParseCIDBytes(repo.Root)
 	if err != nil {
 		return nil, err
 	}
+	// Read-only: puts stay in memory, so nothing reaches the database before
+	// store runs in the caller's transaction.
+	dbs := sqlite_blockstore.NewReadOnly(ctx, repo.Did, s.db)
 	commit, err := readRepoCommit(dbs, head)
 	if err != nil {
 		return nil, err
@@ -116,24 +125,27 @@ func (s *Server) prepareRepoRepair(dbs *sqlite_blockstore.SqliteBlockstore, repo
 		return nil, err
 	}
 
-	repair := &repoRepair{
-		repo: r, oldHead: head, head: newHead, rev: rev,
-		blocks: bs.GetWriteLog(), drop: drop, problems: strings.Join(check.Problems(), ", "),
+	commitBlock, err := bs.GetBlock(newHead)
+	if err != nil {
+		return nil, err
 	}
-	if opts.announce {
-		block, err := bs.GetBlock(newHead)
-		if err != nil {
-			return nil, err
-		}
-		car, err := syncCar(newHead, block)
-		if err != nil {
-			return nil, err
-		}
-		repair.sync = &firehose.Event{RepoSync: &comatproto.SyncSubscribeRepos_Sync{
-			DID: repo.Did, Rev: rev, Blocks: car, Time: time.Now().Format(time.RFC3339Nano),
-		}}
+	return &repoRepair{
+		repo: r, dbs: dbs, oldHead: head, head: newHead, rev: rev,
+		blocks: bs.GetWriteLog(), commit: commitBlock, drop: drop, problems: strings.Join(check.Problems(), ", "),
+	}, nil
+}
+
+// syncEvent is the #sync announcing the repaired head, for a visible
+// account: relays take the new tree from it rather than inverting a #commit
+// against the old one. Store it in the transaction that stores the repair.
+func (r *repoRepair) syncEvent() (*firehose.Event, error) {
+	car, err := syncCar(r.head, r.commit)
+	if err != nil {
+		return nil, err
 	}
-	return repair, nil
+	return &firehose.Event{RepoSync: &comatproto.SyncSubscribeRepos_Sync{
+		DID: r.repo.did, Rev: r.rev, Blocks: car, Time: time.Now().Format(time.RFC3339Nano),
+	}}, nil
 }
 
 func (r *repoRepair) deletes() []models.Record {
@@ -150,8 +162,10 @@ func (r *repoRepair) deletes() []models.Record {
 	return entries
 }
 
-// store saves the repair only if the head we inspected is still current. A write
-// following the repair advances it again within this same transaction.
+// store saves the repair's blocks and moves the head to its commit, in tx,
+// if the head is still the one the repair was prepared from; otherwise it
+// returns errRepairConflict. A write committed in the same transaction then
+// moves the head on to its own commit.
 func (r *repoRepair) store(ctx context.Context, tx *db.DB) error {
 	res := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ? AND root = ?", nil, r.head.Bytes(), r.rev, r.repo.did, r.oldHead.Bytes())
 	if res.Error != nil {
@@ -163,8 +177,9 @@ func (r *repoRepair) store(ctx context.Context, tx *db.DB) error {
 	return sqlite_blockstore.New(ctx, r.repo.did, tx).PutMany(r.blocks)
 }
 
+// logRepair logs a repair once it is committed.
 func (s *Server) logRepair(r *repoRepair) {
-	logger := s.logger.With("name", "repairRepoHead", "did", r.repo.did)
+	logger := s.logger.With("name", "logRepair", "did", r.repo.did)
 	for _, l := range r.drop {
 		logger.Warn("dropping record with an invalid MST key from repository", "key", l.Key, "cid", l.Value.String())
 	}
@@ -173,10 +188,11 @@ func (s *Server) logRepair(r *repoRepair) {
 		"old_head", r.oldHead.String(), "new_head", r.head.String(), "rev", r.rev)
 }
 
-// repairRepoHead commits a standalone repair for the recommit migration.
+// repairRepoHead commits a repair on its own, for the recommit migration.
+// It stores no event: the migration announces the new head itself. A write
+// repairs through applyWrites instead, which commits the repair with it.
 func (s *Server) repairRepoHead(ctx context.Context, repo models.Repo, opts repairOpts) (cbor.CID, string, error) {
-	dbs := sqlite_blockstore.NewReadOnly(ctx, repo.Did, s.db)
-	repair, err := s.prepareRepoRepair(dbs, repo, opts)
+	repair, err := s.prepareRepoRepair(ctx, repo, opts)
 	if err != nil {
 		return cbor.CID{}, "", err
 	}
@@ -187,22 +203,14 @@ func (s *Server) repairRepoHead(ctx context.Context, repo models.Repo, opts repa
 		}
 		if len(repair.drop) > 0 {
 			var err error
-			if _, s3Deletes, _, err = indexRecords(ctx, tx, repo.Did, repair.rev, repair.deletes()); err != nil {
+			if _, s3Deletes, _, err = indexRecords(ctx, tx, repo.Did, repair.rev, nil, repair.deletes()); err != nil {
 				return err
 			}
 		}
 		return syncPublicBlobIndexRev(ctx, tx, repo.Did)
 	}
-	if opts.announce && s.evtpersister != nil {
-		err = s.evtpersister.persistWith(ctx, write, repair.sync)
-	} else {
-		err = s.db.Transaction(ctx, write)
-	}
-	if err != nil {
+	if err := s.db.Transaction(ctx, write); err != nil {
 		return cbor.CID{}, "", err
-	}
-	if opts.announce && s.evtpersister == nil && s.evtman != nil {
-		s.evtman.AddEvent(ctx, repair.sync)
 	}
 	s.queueS3Deletes(repo.Did, s3Deletes)
 	s.logRepair(repair)

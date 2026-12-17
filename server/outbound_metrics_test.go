@@ -16,6 +16,7 @@ import (
 
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
@@ -175,6 +176,38 @@ func TestPersistRunsAfterPersist(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("AfterPersist ran %d times, want 2", calls.Load())
+	}
+}
+
+// Events stored together are one update: AfterPersist runs once per batch,
+// after every event in it has been broadcast.
+func TestPersistRunsAfterPersistOncePerBatch(t *testing.T) {
+	s := newTestServer(t)
+	p, err := NewDbPersister(s.db.Client(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var broadcast []string
+	p.Broadcast = func(e *firehose.Event) { broadcast = append(broadcast, e.RepoAccount.DID) }
+	var calls atomic.Int32
+	p.AfterPersist = func() {
+		calls.Add(1)
+		if len(broadcast) != 2 {
+			t.Errorf("AfterPersist ran after %d of 2 broadcasts", len(broadcast))
+		}
+	}
+	events := []*firehose.Event{
+		{RepoAccount: &acomatproto.SyncSubscribeRepos_Account{DID: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", Active: true}},
+		{RepoAccount: &acomatproto.SyncSubscribeRepos_Account{DID: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", Active: true}},
+	}
+	if err := p.persistWith(t.Context(), func(*db.DB) error { return nil }, events...); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("AfterPersist ran %d times for one batch, want 1", calls.Load())
+	}
+	if fmt.Sprint(broadcast) != "[did:plc:aaaaaaaaaaaaaaaaaaaaaaaa did:plc:bbbbbbbbbbbbbbbbbbbbbbbb]" {
+		t.Fatalf("broadcast %v, want both events in order", broadcast)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,7 +147,7 @@ func (l *legacyCocoon) apply(writes ...legacyWrite) {
 	if err := lrepoPersist(ctx, l.db, res); err != nil {
 		l.t.Fatal(err)
 	}
-	if _, _, _, err := indexRecords(ctx, l.s.db, l.did, res.Signed.Rev, entries); err != nil {
+	if _, _, _, err := indexRecords(ctx, l.s.db, l.did, res.Signed.Rev, entries, nil); err != nil {
 		l.t.Fatal(err)
 	}
 	l.setHead(res.Commit, res.Signed.Rev)
@@ -581,37 +582,85 @@ func TestRepairDropsInvalidKeys(t *testing.T) {
 	}
 }
 
-// A rejected edit must not commit a repair, even if it fails after #sync
-// has been inserted. Check the payload and its references as well as the head.
+// legacyDropFixture is a legacy head that the next write must repair by
+// dropping "bad coll/x", the only record naming blob (rec is its value).
+// app.bsky.feed.post/k1 holds post("old"); stale is the CID of the version
+// it held before, post("older").
+func legacyDropFixture(t *testing.T) (s *Server, acct *testAccount, blob cbor.CID, rec MarshalableMap, stale cbor.CID) {
+	t.Helper()
+	s, acct = newRepairServer(t)
+	blob, rec = blobRecord(t, "legacy media")
+	uploadTestBlob(t, s, acct, "legacy media")
+	l := newLegacyCocoon(t, s, acct)
+	l.apply(legacyWrite{path: "bad coll/x", record: rec}, legacyWrite{path: "app.bsky.feed.post/k1", record: post("older")})
+	l.apply(legacyWrite{path: "app.bsky.feed.post/k1"})
+	l.apply(legacyWrite{path: "app.bsky.feed.post/k1", record: post("old")})
+	assertBlobRefs(t, s, acct.Did, blob, 1)
+	if check, _ := headCheck(t, s, acct.Did); fmt.Sprint(check.InvalidKeys) != "[bad coll/x]" {
+		t.Fatalf("fixture: invalid keys %v", check.InvalidKeys)
+	}
+	older, err := lexdata.EncodeCBOR(map[string]any(post("older")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, acct, blob, rec, cbor.ComputeCID(cbor.CodecDagCBOR, older)
+}
+
+// recordPaths lists did's records index rows as collection/rkey.
+func recordPaths(t *testing.T, s *Server, did string) []string {
+	t.Helper()
+	var rows []models.Record
+	if err := s.db.Client().Where("did = ?", did).Order("nsid, rkey").Find(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, r := range rows {
+		out = append(out, r.Nsid+"/"+r.Rkey)
+	}
+	return out
+}
+
+// A refused or empty write must not commit the repair it needs, even if it
+// fails after #sync has been stored in its transaction. Check the records
+// and blobs as well as the head.
 func TestRepairRequiresCommittedWrite(t *testing.T) {
+	_, unuploaded := blobRecord(t, "never uploaded")
 	for _, tc := range []struct {
 		name string
 		code int
 		want string
+		// record is the value put at k1; nil puts post("new").
+		record MarshalableMap
+		// staleSwap sends k1's previous version as swapRecord.
+		staleSwap bool
+		// scopes, if set, makes the caller an OAuth client holding them.
+		scopes []string
+		// failCommit makes storing the #commit event fail.
+		failCommit bool
 	}{
-		{"stale record", 400, "InvalidSwap"},
-		{"create permission only", 403, "insufficient_scope"},
-		{"no change", 200, ""},
-		{"commit event fails", 500, ""},
+		{name: "stale record", code: 400, want: "InvalidSwap", staleSwap: true},
+		{name: "create permission only", code: 403, want: "insufficient_scope", scopes: []string{"repo:app.bsky.feed.post?action=create"}},
+		{name: "no change", code: 200, record: post("old")},
+		{name: "commit event fails", code: 500, failCommit: true},
+		// Refused by blob verification in indexRecords, inside the write's
+		// transaction, after the repair has been stored in it.
+		{name: "blob not uploaded", code: 400, want: "BlobNotFound", record: unuploaded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, acct := newRepairServer(t)
-			blob, rec := blobRecord(t, "legacy media")
-			uploadTestBlob(t, s, acct, "legacy media")
-			l := newLegacyCocoon(t, s, acct)
-			l.apply(legacyWrite{path: "bad coll/x", record: rec}, legacyWrite{path: "app.bsky.feed.post/k1", record: post("old")})
-			assertBlobRefs(t, s, acct.Did, blob, 1)
+			s, acct, _, _, stale := legacyDropFixture(t)
 			before := importState(t, s, acct.Did)
 			broadcasts := 0
 			s.evtpersister.SetEventBroadcaster(func(*firehose.Event) { broadcasts++ })
 
-			req := map[string]any{"repo": acct.Did, "collection": "app.bsky.feed.post", "rkey": "k1", "record": post("new")}
-			switch tc.name {
-			case "stale record":
-				req["swapRecord"] = l.head.String()
-			case "no change":
-				req["record"] = post("old")
-			case "commit event fails":
+			record := tc.record
+			if record == nil {
+				record = post("new")
+			}
+			req := map[string]any{"repo": acct.Did, "collection": "app.bsky.feed.post", "rkey": "k1", "record": record}
+			if tc.staleSwap {
+				req["swapRecord"] = stale.String()
+			}
+			if tc.failCommit {
 				if err := s.db.Client().Exec(`CREATE TRIGGER fail_commit BEFORE INSERT ON event_records
 					WHEN NEW.type = 'commit' BEGIN SELECT RAISE(ABORT, 'commit failed'); END`).Error; err != nil {
 					t.Fatal(err)
@@ -624,9 +673,9 @@ func TestRepairRequiresCommittedWrite(t *testing.T) {
 			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.putRecord", string(body), nil)
 			c.Set("repo", mustRepoActor(t, s, acct.Did))
 			c.Set("credentialKind", credentialLegacyAccess)
-			if tc.name == "create permission only" {
+			if tc.scopes != nil {
 				c.Set("credentialKind", credentialOAuth)
-				c.Set("scopes", []string{"repo:app.bsky.feed.post?action=create"})
+				c.Set("scopes", tc.scopes)
 			}
 			callHandler(t, s.handlePutRecord, c)
 			if w.Code != tc.code || !strings.Contains(w.Body.String(), tc.want) {
@@ -642,7 +691,119 @@ func TestRepairRequiresCommittedWrite(t *testing.T) {
 	}
 }
 
-// The first write can use a file whose only previous reference the repair drops.
+// A deactivated account's writes store no event (rm.db.Transaction, not
+// persistWith), but a refused write must still leave the repair uncommitted,
+// and an accepted one commits it with the write.
+func TestRepairDeactivatedAccount(t *testing.T) {
+	s, acct, blob, rec, _ := legacyDropFixture(t)
+	if err := s.db.Client().Exec("UPDATE repos SET deactivated = ? WHERE did = ?", true, acct.Did).Error; err != nil {
+		t.Fatal(err)
+	}
+	apply := func(op Op) error {
+		urepo, err := s.getRepoActorByDid(context.Background(), acct.Did)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.repoman.applyWrites(context.Background(), urepo.Repo, []Op{op}, nil, nil)
+		return err
+	}
+	before := importState(t, s, acct.Did)
+	// A create of a key that holds a record is refused.
+	if err := apply(Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("k1"), Record: rmPostRecord("dup")}); !errors.Is(err, errInvalidWrite) {
+		t.Fatalf("create over k1: %v, want errInvalidWrite", err)
+	}
+	if !reflect.DeepEqual(before, importState(t, s, acct.Did)) {
+		t.Fatal("refused write changed the repository or its blobs")
+	}
+	// This one reuses the blob only the dropped record named.
+	if err := apply(Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("k2"), Record: &rec}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if events := eventTypesFor(t, s, acct.Did); len(events) != 0 {
+		t.Errorf("deactivated account stored events %v", events)
+	}
+	if _, err := s.openTestRepo(t, acct.Did, currentRoot(t, s, acct.Did)); err != nil {
+		t.Fatalf("head does not open after the write: %v", err)
+	}
+	if got := fmt.Sprint(recordPaths(t, s, acct.Did)); got != "[app.bsky.feed.post/k1 app.bsky.feed.post/k2]" {
+		t.Fatalf("records %s", got)
+	}
+	assertBlobRefs(t, s, acct.Did, blob, 1)
+}
+
+// Writers racing on a head that needs repair: the repo write lock lets the
+// first repair it, so the stream is one #sync, then one #commit per write,
+// each since the one before. The first #commit inverts to the #sync's tree.
+func TestRepairConcurrentWrites(t *testing.T) {
+	s, acct, _, _, _ := legacyDropFixture(t)
+	var mu sync.Mutex
+	var sent []*firehose.Event
+	s.evtpersister.SetEventBroadcaster(func(e *firehose.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		sent = append(sent, e)
+	})
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := range n {
+		wg.Go(func() {
+			urepo, err := s.getRepoActorByDid(context.Background(), acct.Did)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			_, errs[i] = s.repoman.applyWrites(context.Background(), urepo.Repo, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr(fmt.Sprintf("c%d", i)), Record: rmPostRecord("x")}}, nil, nil)
+		})
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("writer %d: %v", i, err)
+		}
+	}
+	if types := eventTypesFor(t, s, acct.Did); fmt.Sprint(types) != "[sync"+strings.Repeat(" commit", n)+"]" {
+		t.Fatalf("stored %v, want one #sync then %d #commits", types, n)
+	}
+	if len(sent) != n+1 || sent[0].RepoSync == nil {
+		t.Fatalf("broadcast %d events, want #sync first", len(sent))
+	}
+	// The repaired commit, from the #sync's CAR.
+	cr, err := car.NewCarReader(bytes.NewReader(sent[0].RepoSync.Blocks))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := amst.NewMemBlockStore()
+	for {
+		blk, err := cr.Next()
+		if err != nil {
+			break
+		}
+		if err := store.PutBlock(toAtmos(t, blk.Cid()), blk.RawData()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repaired, err := readRepoCommit(store, toAtmos(t, cr.Header.Roots[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first := sent[1].RepoCommit; first == nil || first.PrevData.Val().Link != repaired.Data.String() {
+		t.Fatalf("first #commit does not start from the #sync's tree %s", repaired.Data)
+	}
+	prev := sent[0].RepoSync.Rev
+	for i, e := range sent[1:] {
+		if e.RepoCommit == nil || e.RepoCommit.Since.Val() != prev || e.RepoCommit.Rev <= prev {
+			t.Fatalf("event %d breaks the chain after rev %s", i+1, prev)
+		}
+		verifyCommitEvent(t, acct, e.RepoCommit)
+		prev = e.RepoCommit.Rev
+	}
+	if got := recordPaths(t, s, acct.Did); len(got) != n+1 {
+		t.Fatalf("records %v, want k1 and %d writes", got, n)
+	}
+}
+
+// The first write can use a blob whose only previous reference the repair drops.
 func TestRepairKeepsBlobUsedByWrite(t *testing.T) {
 	s, acct := newRepairServer(t)
 	blob, rec := blobRecord(t, "legacy media")
@@ -901,20 +1062,35 @@ func TestRepairSyncIsAtomic(t *testing.T) {
 		t.Fatalf("stored events %v, want sync, commit, commit", types)
 	}
 
-	// A repair that loses the head race stores no #sync either.
+	// A write whose repair loses the head race stores neither the repair nor
+	// its #sync. authorize runs after the repair is prepared and before the
+	// write's transaction: another repair moves the head there.
 	s2, acct2 := newRepairServer(t)
 	untrimmedFixture(t, s2, acct2, 1, 1)
 	_, stale := headCheck(t, s2, acct2.Did)
-	if _, _, err := s2.repairRepoHead(ctx, *stale, repairOpts{announce: true}); err != nil {
+	evts2, cancel2, err := s2.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	before = repairState(t, s2, acct2.Did)
-	if _, _, err := s2.repairRepoHead(ctx, *stale, repairOpts{announce: true}); !errors.Is(err, errRepairConflict) {
-		t.Fatalf("stale repair: %v", err)
+	defer cancel2()
+	var winner string
+	authorize := func(string, string) error {
+		if winner == "" {
+			if _, _, err := s2.repairRepoHead(ctx, *stale, repairOpts{}); err != nil {
+				return err
+			}
+			winner = repairState(t, s2, acct2.Did)
+		}
+		return nil
 	}
-	if after := repairState(t, s2, acct2.Did); after != before {
-		t.Fatalf("a conflicting repair changed the repo:\nbefore %s\nafter  %s", before, after)
+	_, err = s2.repoman.applyWrites(ctx, *stale, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("zafter"), Record: rmPostRecord("x")}}, nil, authorize)
+	if !errors.Is(err, errRepairConflict) {
+		t.Fatalf("write whose repair lost the race: %v, want errRepairConflict", err)
 	}
+	if after := repairState(t, s2, acct2.Did); after != winner {
+		t.Fatalf("a write whose repair lost the race changed the repo:\nwinner %s\nafter  %s", winner, after)
+	}
+	noEvent(t, evts2)
 }
 
 // headCheckAt runs the lenient check on the tree of the commit head.
