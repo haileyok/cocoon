@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -156,6 +157,14 @@ func readRepoImport(ctx context.Context, body []byte, did string) (*openedRepo, 
 			Cid: rec.CID.String(), Value: rec.Data,
 		})
 	}
+	// Keep the tree and its records only: a new commit replaces the CAR's,
+	// and no later write would ever remove a block the tree does not reach.
+	live, err := repocore.Reachable(im.Store, im.Root)
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	delete(live, im.Root)
+	blocks := slices.DeleteFunc(im.Blocks, func(b carutil.Block) bool { return !live[b.CID] })
 	r := &openedRepo{did: did, tree: im.Tree, data: im.Commit.Data, clock: repocore.ClockFor(im.Commit.Rev)}
-	return r, im.Blocks, records, im.Commit.Rev, nil
+	return r, blocks, records, im.Commit.Rev, nil
 }

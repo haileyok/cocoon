@@ -120,6 +120,10 @@ func TestInactiveRepoReads(t *testing.T) {
 	if code, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
 		t.Fatalf("import: %d %s", code, msg)
 	}
+	head, err := cid.Cast(mustRepoActor(t, s, account.Did).Root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	uploadTestBlob(t, s, account, "staged media")
 	cache := identity.NewMemCache(10)
 	if err := cache.PutDoc(account.Did, &identity.DidDoc{Id: account.Did}); err != nil {
@@ -143,7 +147,7 @@ func TestInactiveRepoReads(t *testing.T) {
 		for _, endpoint := range []string{
 			"sync.getRepo?did=" + account.Did,
 			"sync.getRecord?did=" + account.Did + "&collection=app.bsky.feed.post&rkey=one",
-			"sync.getBlocks?did=" + account.Did + "&cids=" + root.String(),
+			"sync.getBlocks?did=" + account.Did + "&cids=" + head.String(),
 			"sync.getLatestCommit?did=" + account.Did,
 			"sync.listBlobs?did=" + account.Did,
 			"sync.getBlob?did=" + account.Did + "&cid=" + blob.String(),
