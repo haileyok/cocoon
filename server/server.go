@@ -582,14 +582,6 @@ func New(args *Args) (*Server, error) {
 	// OAuth client IDs are URLs chosen by the client, so no host is trusted.
 	oauthCli := outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceOAuthClientMetadata)
 
-	var nonceSecret []byte
-	maybeSecret, err := os.ReadFile("nonce.secret")
-	if err != nil && !os.IsNotExist(err) {
-		logger.Error("error attempting to read nonce secret", "error", err)
-	} else {
-		nonceSecret = maybeSecret
-	}
-
 	evtPersister, err := NewDbPersister(gdb, 72*time.Hour)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create event persister: %w", err)
@@ -643,14 +635,9 @@ func New(args *Args) (*Server, error) {
 				Logger: args.Logger.With("component", "oauth-client-manager"),
 			},
 			DpopManagerArgs: dpop.ManagerArgs{
-				NonceSecret: nonceSecret,
-				OnNonceSecretCreated: func(newNonce []byte) {
-					if err := os.WriteFile("nonce.secret", newNonce, 0644); err != nil {
-						logger.Error("error writing new nonce secret", "error", err)
-					}
-				},
-				Logger:   args.Logger.With("component", "dpop-manager"),
-				Hostname: args.Hostname,
+				NonceSecret: loadNonceSecret(nonceSecretPath, logger),
+				Logger:      args.Logger.With("component", "dpop-manager"),
+				Hostname:    args.Hostname,
 			},
 		}),
 		spacesMigration: newSpacesMigrationPublisher(args.SpacesMigration),

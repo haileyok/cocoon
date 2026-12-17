@@ -27,7 +27,6 @@ type Nonce struct {
 type NonceArgs struct {
 	RotationInterval time.Duration
 	Secret           []byte
-	OnSecretCreated  func([]byte)
 }
 
 func NewNonce(args NonceArgs) *Nonce {
@@ -37,7 +36,6 @@ func NewNonce(args NonceArgs) *Nonce {
 
 	if args.Secret == nil {
 		args.Secret = helpers.RandomBytes(constants.NonceSecretByteLength)
-		args.OnSecretCreated(args.Secret)
 	}
 
 	n := &Nonce{

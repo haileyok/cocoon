@@ -39,7 +39,6 @@ const (
 type ManagerArgs struct {
 	NonceSecret           []byte
 	NonceRotationInterval time.Duration
-	OnNonceSecretCreated  func([]byte)
 	// Replay cache limits; a zero value means the default from constants.
 	ParProofLimits      ReplayLimits
 	TokenProofLimits    ReplayLimits
@@ -125,7 +124,6 @@ func NewManager(args ManagerArgs) *Manager {
 		nonce: NewNonce(NonceArgs{
 			RotationInterval: args.NonceRotationInterval,
 			Secret:           args.NonceSecret,
-			OnSecretCreated:  args.OnNonceSecretCreated,
 		}),
 		oauthJTIs: NewReplayCache(
 			orReplayLimits(args.ParProofLimits, constants.ParProofReplayMax, constants.ParProofReplayPerClient),
