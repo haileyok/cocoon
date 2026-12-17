@@ -32,8 +32,9 @@ func TestModelCrash(t *testing.T) {
 		if backend == "postgres" {
 			n = 1
 		}
+		runner := newSeqRunner(t, backend)
 		for _, seed := range modelSeeds(t, n) {
-			if msg := crash(t, newSeqRunner(t, backend), seed); msg != "" {
+			if msg := crash(t, runner, seed); msg != "" {
 				t.Fatalf("%s\nrerun, though the timing varies: COCOON_MODEL_SEED=%d go test ./server -run 'TestModelCrash/%s' -count=20", msg, seed, backend)
 			}
 		}

@@ -378,8 +378,9 @@ func TestModelRaces(t *testing.T) {
 		if backend == "postgres" {
 			n = 1
 		}
+		runner := newSeqRunner(t, backend)
 		for _, seed := range modelSeeds(t, n) {
-			mdb, done := newSeqRunner(t, backend).open()
+			mdb, done := runner.open()
 			if msg := race(t, mdb, seed); msg != "" {
 				t.Errorf("%s\nrerun, though the interleaving varies: COCOON_MODEL_SEED=%d go test ./server -run 'TestModelRaces/%s' -count=20", msg, seed, backend)
 			}
