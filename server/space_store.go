@@ -35,14 +35,38 @@ func (s *Server) spaceStore(tx *gorm.DB, did string) *spaceStore {
 // the account does, an admin takedown included, and on SQLite the transaction
 // holds up every other account's writes. Send what fn commits afterwards.
 //
+// It refuses an account that was taken down, deactivated or deleted since the
+// request was authenticated: those changes take the same lock.
+//
 // S3 deletes are queued under the lock too, so a new upload of the same blob
 // sees them, and only for a transaction that committed.
 func (s *Server) spaceWriteTx(ctx context.Context, did string, fn func(*spaceStore) error) error {
+	return s.spaceTx(ctx, did, false, fn)
+}
+
+// spaceImportTx is spaceWriteTx for the import methods, which an account uses
+// while it is deactivated, before its migration here is complete.
+func (s *Server) spaceImportTx(ctx context.Context, did string, fn func(*spaceStore) error) error {
+	return s.spaceTx(ctx, did, true, fn)
+}
+
+func (s *Server) spaceTx(ctx context.Context, did string, deactivatedOK bool, fn func(*spaceStore) error) error {
 	unlock := s.lockRepoWrite(did)
 	defer unlock()
 	var st *spaceStore
 	err := s.db.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		st = s.spaceStore(tx, did)
+		var account models.Repo
+		err := tx.Select("deactivated", "takedown_ref").Where("did = ?", did).Take(&account).Error
+		switch {
+		case notFound(err):
+			return &xrpcError{Status: 403, Name: "AccountNotFound", Message: "Account not found"}
+		case err != nil:
+			return err
+		}
+		if err := assertAccountWrites(&account, deactivatedOK); err != nil {
+			return err
+		}
 		return fn(st)
 	})
 	if err == nil {

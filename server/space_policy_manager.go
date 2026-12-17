@@ -465,7 +465,7 @@ func (s *Server) importSpaceMeta(ctx context.Context, ref space.Ref, archive *sp
 	if err != nil {
 		return err
 	}
-	return s.spaceWriteTx(ctx, ref.Authority, func(st *spaceStore) error {
+	return s.spaceImportTx(ctx, ref.Authority, func(st *spaceStore) error {
 		uri := ref.String()
 		if err := st.createSpace(ref, policy); err != nil {
 			return err

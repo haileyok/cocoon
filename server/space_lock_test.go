@@ -445,3 +445,64 @@ func TestDeliveredNotificationKeepsANewerRetry(t *testing.T) {
 		t.Fatalf("queued retries %v, want one at %s", rows, newest)
 	}
 }
+
+// A write waits for its account's lock. If the account is taken down,
+// deactivated or deleted meanwhile, the write is refused when its turn comes.
+func TestSpaceWriteRechecksTheAccountUnderTheLock(t *testing.T) {
+	for _, tc := range []struct {
+		name, change     string
+		status           int
+		err              string
+		refusesImportToo bool
+	}{
+		{"taken down", "UPDATE repos SET takedown_ref = 'x' WHERE did = ?", 401, "AccountTakedown", true},
+		{"deactivated", "UPDATE repos SET deactivated = true WHERE did = ?", 401, "AccountDeactivated", false},
+		{"deleted", "DELETE FROM repos WHERE did = ?", 403, "AccountNotFound", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newSpaceNet(t)
+			pds := n.newPDS()
+			alice := pds.createActor("alice")
+			sp := createSpace(t, alice, spaceOpts{})
+			mustOK(t, doWrite(alice, sp, writeOpts{rkey: "before"}))
+			archive := migrationGetRepo(t, alice, sp)
+
+			// behind runs call while the account's lock is taken, changes the
+			// account, and lets call continue.
+			behind := func(call func() xres) xres {
+				t.Helper()
+				unlock := pds.s.lockRepoWrite(alice.did)
+				done := make(chan xres, 1)
+				go func() { done <- call() }()
+				select {
+				case r := <-done:
+					unlock()
+					t.Fatalf("did not wait for the lock: %d %s", r.status, r.raw)
+				case <-time.After(200 * time.Millisecond):
+				}
+				if err := pds.s.db.Client().Exec(tc.change, alice.did).Error; err != nil {
+					t.Fatal(err)
+				}
+				unlock()
+				return <-done
+			}
+			before := *repoState(t, alice, sp).Rev
+			expectErr(t, behind(func() xres { return doWrite(alice, sp, writeOpts{rkey: "after"}) }), tc.status, tc.err)
+			if after := *repoState(t, alice, sp).Rev; after != before {
+				t.Fatalf("the refused write moved the repo from %s to %s", before, after)
+			}
+			if tc.name == "deleted" {
+				return // no session is left to import with
+			}
+			if err := pds.s.db.Client().Exec("UPDATE repos SET takedown_ref = NULL, deactivated = false WHERE did = ?", alice.did).Error; err != nil {
+				t.Fatal(err)
+			}
+			r := behind(func() xres { return migrationImportRepo(t, alice, archive) })
+			if !tc.refusesImportToo {
+				mustOK(t, r)
+				return
+			}
+			expectErr(t, r, tc.status, tc.err)
+		})
+	}
+}

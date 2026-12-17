@@ -30,7 +30,7 @@ func (s *Server) handleSpaceCreateSpace(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		var in struct {
@@ -75,7 +75,7 @@ func (s *Server) handleSpaceUpdateSpace(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		var in struct {
@@ -135,7 +135,7 @@ func (s *Server) handleSpaceDeleteSpace(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		var in struct {
@@ -179,7 +179,7 @@ func (s *Server) handleSpaceRemoveWriter(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		var in struct {
@@ -217,7 +217,7 @@ func (s *Server) handleSpaceClearRecords(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		var in struct {
@@ -307,7 +307,7 @@ func (s *Server) handleSpaceImportRepo(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertNotTakenDown(a.did); err != nil {
+		if err := assertSpaceImporter(a); err != nil {
 			return nil, err
 		}
 		if err := checkImportContentType(e); err != nil {
@@ -361,7 +361,7 @@ func (s *Server) handleSpaceImportRepo(e echo.Context) error {
 				imported = append(imported, rec)
 			}
 		}
-		return nil, s.spaceWriteTx(e.Request().Context(), a.did, func(st *spaceStore) error {
+		return nil, s.spaceImportTx(e.Request().Context(), a.did, func(st *spaceStore) error {
 			if err := st.importRepo(ref, imported); err != nil {
 				return err
 			}
@@ -422,7 +422,7 @@ func (s *Server) handleSpaceImportSpaceMeta(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertNotTakenDown(a.did); err != nil {
+		if err := assertSpaceImporter(a); err != nil {
 			return nil, err
 		}
 		if err := checkImportContentType(e); err != nil {
@@ -477,7 +477,7 @@ func (s *Server) handleMemberspacePutMembers(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		var in struct {
@@ -528,7 +528,7 @@ func (s *Server) handleMemberspaceRemoveMembers(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		var in struct {

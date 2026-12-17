@@ -160,7 +160,7 @@ func (s *Server) handleSpaceCreateRecord(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
@@ -198,7 +198,7 @@ func (s *Server) handleSpacePutRecord(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
@@ -250,7 +250,7 @@ func (s *Server) handleSpaceDeleteRecord(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
@@ -327,7 +327,7 @@ func (s *Server) handleSpaceApplyWrites(e echo.Context) error {
 			}
 			parsed[i] = w
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
@@ -376,12 +376,23 @@ func (s *Server) handleSpaceApplyWrites(e echo.Context) error {
 	return writeSpaceResult(e, body, err)
 }
 
-// assertSpaceWriter refuses writes from an account that may not write now.
-func (s *Server) assertSpaceWriter(a *spaceAuth) error {
-	if a.repo != nil && a.repo.Repo.Deactivated {
+// assertSpaceWriter refuses writes from an account that may not write now. It
+// goes by the account as it was authenticated; spaceWriteTx checks again when
+// the write has its turn.
+func assertSpaceWriter(a *spaceAuth) error { return assertAccountWrites(&a.repo.Repo, false) }
+
+// assertSpaceImporter is assertSpaceWriter for the import methods, which a
+// deactivated account may use.
+func assertSpaceImporter(a *spaceAuth) error { return assertAccountWrites(&a.repo.Repo, true) }
+
+func assertAccountWrites(account *models.Repo, deactivatedOK bool) error {
+	if account.Deactivated && !deactivatedOK {
 		return errAuthRequired("AccountDeactivated", "Account is deactivated")
 	}
-	return s.assertNotTakenDown(a.did)
+	if account.TakenDown() {
+		return errAuthRequired("AccountTakedown", "Account has been taken down")
+	}
+	return nil
 }
 
 // assertRepoAvailability checks the repo being read exists and is available.

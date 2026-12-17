@@ -37,7 +37,7 @@ func (s *Server) handleSpaceGetDelegationToken(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
 		if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Action: "read"}); err != nil {
