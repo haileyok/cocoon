@@ -11,7 +11,8 @@ import (
 
 // ParseJSON parses a record from client JSON for a new write: non-integral
 // numbers are rejected and a legacy blob becomes a Blob with size -1. It is
-// indigo atdata.UnmarshalJSON.
+// indigo atdata.UnmarshalJSON, except that it refuses integers above 2^53-1
+// instead of storing the nearest float64.
 func ParseJSON(b []byte) (map[string]any, error) {
 	if len(b) > MaxJSONRecordSize {
 		return nil, fmt.Errorf("exceeded max JSON record size: %d", len(b))
@@ -20,7 +21,7 @@ func ParseJSON(b []byte) (map[string]any, error) {
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return nil, err
 	}
-	return strictFloats.topLevel(raw)
+	return jsonFloats.topLevel(raw)
 }
 
 // DecodeCBOR decodes strict DAG-CBOR holding an atproto data-model object,

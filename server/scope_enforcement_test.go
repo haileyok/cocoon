@@ -203,7 +203,7 @@ func TestRepoWriteActualAction(t *testing.T) {
 				uploadTestBlob(t, s, account, "original media")
 				s.evtman = s.newTestEvtman(t)
 				before := importState(t, s, account.Did)
-				body := map[string]any{"repo": account.Did, "collection": "app.bsky.feed.post", "rkey": tc.key, "record": postRecord("replacement")}
+				body := map[string]any{"repo": account.Did, "collection": "app.bsky.feed.post", "rkey": tc.key, "record": postRecord("replacement"), "validate": false}
 				if tc.swap {
 					body["swapRecord"] = walkMstLeaves(t, s, account.Did)["app.bsky.feed.post/existing"].String()
 				}
@@ -212,7 +212,7 @@ func TestRepoWriteActualAction(t *testing.T) {
 					if tc.swap {
 						op = OpTypeUpdate
 					}
-					body = map[string]any{"repo": account.Did, "writes": []any{map[string]any{
+					body = map[string]any{"repo": account.Did, "validate": false, "writes": []any{map[string]any{
 						"$type": op, "collection": "app.bsky.feed.post", "rkey": tc.key, "value": postRecord("replacement"),
 					}}}
 				}
@@ -229,7 +229,9 @@ func TestRepoWriteActualAction(t *testing.T) {
 				// authorize the op as sent; a create of an existing key, or
 				// an update of a missing one, is refused as invalid.
 				refusal := ""
-				if endpoint != "putRecord" {
+				if endpoint == "createRecord" && tc.action == "update" {
+					tc.allowed = false // it only creates, whatever swapRecord says
+				} else if endpoint != "putRecord" {
 					switch tc.name {
 					case "create cannot replace", "both update existing":
 						refusal = "InvalidRequest"
@@ -237,9 +239,6 @@ func TestRepoWriteActualAction(t *testing.T) {
 						tc.allowed = false
 					case "update hint cannot create":
 						refusal = "InvalidRequest"
-						if endpoint == "createRecord" {
-							refusal = "InvalidSwap"
-						}
 					}
 				}
 				if refusal != "" {
@@ -308,9 +307,9 @@ func TestRepoWriteBatchAuthorization(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := importState(t, s, account.Did)
-			body := ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
-				{Type: tc.first.String(), Collection: "app.bsky.feed.post", Rkey: strPtr(tc.firstKey), Value: rmPostRecord("first")},
-				{Type: tc.second.String(), Collection: "app.bsky.feed.post", Rkey: strPtr(tc.secondKey), Value: rmPostRecord("second")},
+			body := ComAtprotoRepoApplyWritesInput{Repo: account.Did, Validate: new(bool), Writes: []ComAtprotoRepoApplyWritesItem{
+				{Type: tc.first.String(), Collection: "app.bsky.feed.post", Rkey: strPtr(tc.firstKey), Value: recordJSON(t, *rmPostRecord("first"))},
+				{Type: tc.second.String(), Collection: "app.bsky.feed.post", Rkey: strPtr(tc.secondKey), Value: recordJSON(t, *rmPostRecord("second"))},
 			}}
 			payload, err := json.Marshal(body)
 			if err != nil {
