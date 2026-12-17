@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
+	"gorm.io/gorm"
 )
 
 // recordsSinceSlowly reads every record of the repo to find what recordsSince
@@ -177,5 +179,40 @@ func TestLocalRecordsLag(t *testing.T) {
 	l.posts = nil
 	if got := l.lag(now); got != 400*time.Millisecond {
 		t.Errorf("lag of the profile %v", got)
+	}
+}
+
+// A like next to a post must not make SQLite read all of the account's records
+// to find the two.
+func TestRecordsSincePlan(t *testing.T) {
+	f := newMergeFixture(t, createPost("new", ""), Op{Type: OpTypeCreate, Collection: "app.bsky.feed.like", Rkey: strPtr("a"), Record: &MarshalableMap{"$type": "app.bsky.feed.like"}})
+	type statement struct {
+		query string
+		args  []any
+	}
+	var ran []statement
+	if err := f.s.db.Client().Callback().Row().After("gorm:row").Register("test:capture", func(tx *gorm.DB) {
+		ran = append(ran, statement{tx.Statement.SQL.String(), tx.Statement.Vars})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	local, err := f.s.recordsSince(t.Context(), f.account.Did, f.rev)
+	if err != nil || len(local.posts) != 1 {
+		t.Fatalf("%+v, %v", local, err)
+	}
+	if len(ran) != 3 {
+		t.Errorf("ran %d queries, want 3", len(ran))
+	}
+	for _, q := range slices.Clone(ran) {
+		want := "(did=? AND nsid=? AND rkey=?)"
+		switch {
+		case strings.Contains(q.query, "FROM blocks"):
+			want = "idx_blocks_by_rev (did=? AND rev>?)"
+		case strings.Contains(q.query, "SELECT 1 "):
+			want = "(did=?)" // stops at the first
+		}
+		if plan := sqliteQueryPlan(t, f.s, q.query, q.args...); !strings.Contains(plan, want) {
+			t.Errorf("%s\n%s\nwant a search by %s", q.query, plan, want)
+		}
 	}
 }
