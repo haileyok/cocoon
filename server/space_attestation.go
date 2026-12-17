@@ -254,8 +254,10 @@ var attestationAlgs = map[string]struct{ kty, crv string }{
 	"EdDSA": {"OKP", "Ed25519"},
 }
 
-// minAttestationRSABits is the shortest RSA key the JWA specification allows.
-const minAttestationRSABits = 2048
+// The sizes of RSA key an attestation may use. The JWA specification sets the
+// lower limit. The upper one is OpenSSL's, and so the reference's: Go has none,
+// and took 10 seconds to verify with the largest key that fits in a request.
+const minAttestationRSABits, maxAttestationRSABits = 2048, 16384
 
 // selectAttestationKey returns the one key an attestation can have been signed
 // with. If its header fits none of the client's keys, or leaves open which, the
@@ -298,8 +300,8 @@ func verifyAttestationJWT(token string, keys []attestationKey, parsed *space.Par
 		if err := k.key.Raw(&pub); err != nil {
 			return err
 		}
-		if pub.N.BitLen() < minAttestationRSABits {
-			return errors.New("RSA key is too short")
+		if bits := pub.N.BitLen(); bits < minAttestationRSABits || bits > maxAttestationRSABits {
+			return fmt.Errorf("RSA key of %d bits", bits)
 		}
 	}
 	payload, err := jws.Verify([]byte(token), jws.WithKey(jwa.SignatureAlgorithm(parsed.Header.Alg), k.key))

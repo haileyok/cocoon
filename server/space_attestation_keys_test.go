@@ -5,14 +5,18 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/haileyok/cocoon/space"
 	"github.com/lestrrat-go/jwx/v2/jwa"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/lestrrat-go/jwx/v2/jws"
@@ -161,6 +165,37 @@ func TestSpaceAttestationKeySelection(t *testing.T) {
 			}
 			attestRejected(t, res, "")
 		})
+	}
+}
+
+// An app chooses its key, and the time to verify with an RSA key grows with more
+// than the square of its size. OpenSSL, and so the reference, refuses more than
+// 16384 bits.
+func TestSpaceAttestationRSAKeySizeLimit(t *testing.T) {
+	now := time.Now()
+	const aud = "did:web:host.example#atproto_pds"
+	// The last is as large as fits in a request with its signature.
+	for bits, refused := range map[int]bool{2047: true, 2048: false, 16384: false, 16385: true, 800_000: true} {
+		e := base64.RawURLEncoding.EncodeToString
+		n := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), uint(bits)), big.NewInt(1))
+		keys, err := parseAttestationKeys([]byte(`{"keys":[{"kty":"RSA","kid":"k1","e":"AQAB","n":"` + e(n.Bytes()) + `"}]}`))
+		if err != nil || len(keys) != 1 {
+			t.Fatalf("%d keys, %v", len(keys), err)
+		}
+		parsed := &space.ParsedToken{Audience: []string{aud}}
+		parsed.Header.Alg, parsed.Header.Kid, parsed.Payload.Exp = "RS256", "k1", now.Unix()+60
+		sig := new(big.Int).Rsh(n, 1).FillBytes(make([]byte, (bits+7)/8))
+		token := e([]byte(`{"alg":"RS256","kid":"k1"}`)) + "." + e([]byte(`{}`)) + "." + e(sig)
+		start := time.Now()
+		err = verifyAttestationJWT(token, keys, parsed, aud, now)
+		if took := time.Since(start); took > time.Second {
+			t.Errorf("%d bits took %v", bits, took)
+		}
+		if err == nil {
+			t.Errorf("%d bits: a signature of nothing was accepted", bits)
+		} else if got := strings.HasPrefix(err.Error(), "RSA key of"); got != refused {
+			t.Errorf("%d bits: refused for its size %v, want %v (%v)", bits, got, refused, err)
+		}
 	}
 }
 
