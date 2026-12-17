@@ -282,26 +282,29 @@ func TestOverlongLoginIdentifierSkipsLimiter(t *testing.T) {
 
 // One client gets loginClientLimits' attempts across all identifiers; an
 // attempt over them isn't counted per identifier, and other clients are
-// unaffected. A /48 gets siteLimitFactor times the five-minute limit.
+// unaffected. A /48 gets siteLimitFactor times the five-minute limit, in
+// that window only.
 func TestLoginLimiterClientCeiling(t *testing.T) {
 	if len(loginClientLimits.limits) != 2 {
-		t.Fatalf("loginClientLimits has %d limits, want a five-minute and a daily one", len(loginClientLimits.limits))
+		t.Fatalf("loginClientLimits has %d limits, want a five-minute one and a longer one", len(loginClientLimits.limits))
 	}
-	five, day := loginClientLimits.limits[0], loginClientLimits.limits[1]
+	five, long := loginClientLimits.limits[0], loginClientLimits.limits[1]
+	// The most one host gets in a single five-minute window.
+	perWindow := min(five.limit, long.limit)
 	now := time.Unix(1_000_000, 0)
 
 	t.Run("host", func(t *testing.T) {
 		var l loginLimiter
 		attempt := loginFrom(&l)
 		n := 0
-		for ; n < five.limit; n++ {
+		for ; n < perWindow; n++ {
 			if !attempt("192.0.2.1", fmt.Sprintf("user%d.test", n), now) {
 				t.Fatalf("attempt %d refused early", n+1)
 			}
 		}
 		keys := [2]int{l.windows[0].len(), l.windows[1].len()}
 		if attempt("192.0.2.1", "another.test", now) {
-			t.Fatal("an attempt over the client's five-minute limit was allowed")
+			t.Fatal("an attempt over the client's limits was allowed")
 		}
 		if got := [2]int{l.windows[0].len(), l.windows[1].len()}; got != keys {
 			t.Fatalf("a refused attempt was counted per identifier: %v keys, want %v", got, keys)
@@ -309,43 +312,52 @@ func TestLoginLimiterClientCeiling(t *testing.T) {
 		if !attempt("192.0.2.2", "another.test", now) {
 			t.Fatal("another client was limited")
 		}
-		// Fill the day five minutes at a time.
-		for w := 1; n < day.limit; w++ {
+		// Fill the longer window five minutes at a time.
+		w := 1
+		for ; n < long.limit; w++ {
 			at := now.Add(time.Duration(w) * five.window)
-			for i := 0; i < five.limit && n < day.limit; i++ {
+			for i := 0; i < five.limit && n < long.limit; i++ {
 				if !attempt("192.0.2.1", fmt.Sprintf("user%d.test", n), at) {
-					t.Fatalf("attempt %d refused before the daily limit", n+1)
+					t.Fatalf("attempt %d refused before the %v limit", n+1, long.window)
 				}
 				n++
 			}
 		}
-		at := now.Add(time.Duration(day.limit/five.limit) * five.window)
-		if attempt("192.0.2.1", "late.test", at) {
-			t.Fatal("an attempt over the client's daily limit was allowed")
+		if at := now.Add(time.Duration(w) * five.window); at.Before(now.Add(long.window)) && attempt("192.0.2.1", "late.test", at) {
+			t.Fatalf("an attempt over the client's %v limit was allowed", long.window)
 		}
-		if !attempt("192.0.2.1", "late.test", now.Add(day.window)) {
-			t.Fatal("the next day's attempt was refused")
+		if !attempt("192.0.2.1", "late.test", now.Add(long.window)) {
+			t.Fatalf("an attempt in the next %v window was refused", long.window)
 		}
 	})
 
 	t.Run("/48", func(t *testing.T) {
 		var l loginLimiter
 		attempt := loginFrom(&l)
-		for h := range siteLimitFactor {
-			for i := range five.limit {
-				if !attempt(fmt.Sprintf("2001:db8:1:%x::1", h), fmt.Sprintf("user%d.test", i), now) {
-					t.Fatalf("/64 %d attempt %d refused before the /48 was full", h, i+1)
+		siteBudget := siteLimitFactor * five.limit
+		hosts := (siteBudget + perWindow - 1) / perWindow
+		// Fill the /48's five-minute budget from as many /64s as it takes, then
+		// do it again in the next window from new /64s: over the longer
+		// window the /48 gets more than siteLimitFactor hosts' worth, as only
+		// the five-minute window applies to it.
+		for window := range 2 {
+			at := now.Add(time.Duration(window) * five.window)
+			sent := 0
+			for h := range hosts {
+				for i := 0; i < perWindow && sent < siteBudget; i++ {
+					if !attempt(fmt.Sprintf("2001:db8:1:%x::1", window*hosts+h), fmt.Sprintf("user%d.test", sent), at) {
+						t.Fatalf("five-minute window %d, /64 %d, attempt %d refused before the /48's %d: the /48 is limited past its five-minute window",
+							window+1, h, i+1, siteBudget)
+					}
+					sent++
 				}
 			}
-		}
-		if attempt("2001:db8:1:ff::1", "another.test", now) {
-			t.Fatal("the /48 got more than siteLimitFactor /64s' worth")
+			if attempt("2001:db8:1:ffff::1", "another.test", at) {
+				t.Fatalf("five-minute window %d: the /48 got more than siteLimitFactor times the five-minute limit", window+1)
+			}
 		}
 		if !attempt("2001:db8:2::1", "another.test", now) {
 			t.Fatal("another /48 was limited")
-		}
-		if !attempt("2001:db8:1:ff::1", "another.test", now.Add(five.window)) {
-			t.Fatal("the /48 was limited past its five-minute window")
 		}
 	})
 }
