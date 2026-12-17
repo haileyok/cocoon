@@ -596,20 +596,22 @@ func (w *world) badImport(a *mAccount, op mOp) {
 	w.expectEvents(nil)
 }
 
-// plant replaces a's stored commit, as an older server would have left it.
+// plant replaces a's stored commit, as an older server would have left it: its
+// blocks have the time they were written, here by a clock that is behind.
 func (w *world) plant(a *mAccount, rev string, data repomodel.CID, nodes repomodel.Blocks) {
 	head, commit, err := repomodel.SignCommit(a.did, rev, data, a.priv)
 	w.must(err, "sign")
 	ctx := context.Background()
 	exec := func(query string, args ...any) { w.must(w.mdb.wrap().Exec(ctx, query, nil, args...).Error, query) }
 	for c, data := range nodes {
-		exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", a.did, []byte(c), rev, data)
+		exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", a.did, []byte(c), "3222222222222", data)
 	}
-	exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?)", a.did, []byte(head), rev, commit)
+	exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?)", a.did, []byte(head), "3222222222222", commit)
 	exec("DELETE FROM blocks WHERE did = ? AND cid = ?", a.did, []byte(a.root))
 	exec("UPDATE repos SET root = ?, rev = ? WHERE did = ?", []byte(head), rev, a.did)
 	exec("UPDATE public_blob_indices SET rev = ? WHERE did = ?", rev, a.did)
 	a.root, a.rev, a.silent = head, rev, true
+	w.restart()
 }
 
 // breakTree leaves the tree as cocoon's old MST code did after deleting the

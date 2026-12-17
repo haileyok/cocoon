@@ -327,15 +327,53 @@ func TestGetRepoSince(t *testing.T) {
 		if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did+"&since=yesterday", "", nil); w.Code != http.StatusBadRequest {
 			t.Errorf("since=yesterday: %d %.200s", w.Code, w.Body.String())
 		}
+	})
+}
 
-		// Cocoon used to store blocks with the time instead of their commit's
-		// rev. A repo whose revs were ahead of the clock then has new blocks
-		// that look old. They must not be left out.
-		if err := s.db.Exec(t.Context(), "UPDATE blocks SET rev = '3222222222222' WHERE did = ? AND rev > ?", nil, acct.Did, since).Error; err != nil {
+// Cocoon used to store blocks with the time they were written instead of their
+// commit's rev. In a repo whose revs ran ahead of the clock, as they can after
+// an import, the newer blocks then look older than a rev that lacks them. They
+// must not be left out, also once this version has added a commit of its own.
+func TestGetRepoSinceCoversBlocksOfOlderVersions(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		create := func(rkey string) string {
+			t.Helper()
+			mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: &rkey, Record: rmPostRecord(rkey)})
+			return repoRev(t, s, acct.Did)
+		}
+		get := func(since string) []string {
+			t.Helper()
+			w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did+"&since="+since, "", nil)
+			if w.Code != http.StatusOK {
+				t.Fatalf("since=%s: %d %s", since, w.Code, w.Body.String())
+			}
+			_, cids := carBlocks(t, w.Body.Bytes())
+			return cids
+		}
+		for i := range 60 {
+			create(fmt.Sprintf("r%03d", i))
+		}
+		first := create("first")
+		second := create("second") // by an older version
+		if err := s.db.Exec(t.Context(), "UPDATE blocks SET rev = '3222222222222' WHERE did = ? AND rev > ?", nil, acct.Did, first).Error; err != nil {
 			t.Fatal(err)
 		}
-		if _, cids := get(since); len(cids) != len(all) {
-			t.Errorf("%d blocks from a repo whose blocks have the wrong revs, want all %d", len(cids), len(all))
+		if err := s.migrateSinceFloor(t.Context()); err != nil { // this version starts
+			t.Fatal(err)
+		}
+		third := create("third")
+		if err := s.migrateSinceFloor(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		create("fourth")
+		all := get("")
+		if got := get(first); len(got) != len(all) {
+			t.Errorf("since a rev of an older version: %d blocks, want all %d", len(got), len(all))
+		}
+		for _, since := range []string{second, third} {
+			if got := get(since); len(got) < 2 || len(got) > 20 {
+				t.Errorf("since=%s: %d blocks of %d, want only the new ones", since, len(got), len(all))
+			}
 		}
 	})
 }

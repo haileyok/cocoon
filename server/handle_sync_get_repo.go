@@ -47,18 +47,8 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 		}
 		return e.Blob(http.StatusOK, carType, header)
 	}
-	if since != "" {
-		// Blocks used to be stored with the time they were written instead of
-		// their commit's rev. If revs run ahead of the clock, as after an
-		// import, such a block looks older than a rev that lacks it. So send
-		// everything until the repo has a commit stored with its own rev.
-		var stored string
-		if err := s.db.Raw(ctx, "SELECT rev FROM blocks WHERE did = ? AND cid = ?", nil, repo.Did, repo.Root).Scan(&stored).Error; err != nil {
-			return xrpc.InternalError(e, fmt.Errorf("reading the head's rev: %w", err))
-		}
-		if stored != repo.Rev {
-			since = ""
-		}
+	if since < repo.SinceFloor {
+		since = "" // what is newer than that isn't known: send it all
 	}
 
 	car := newSpool(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, repo.Did, since) })

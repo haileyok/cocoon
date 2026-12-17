@@ -86,6 +86,13 @@ func RunRecommitMigration(ctx context.Context, gdb *gorm.DB, opts RecommitOption
 		config: &config{BlockstoreVariant: bsv},
 	}
 	s.repoman = NewRepoMan(s)
+	if !opts.DryRun {
+		// The new head hides who stored the old one from migrateSinceFloor, so
+		// recommitOne sets this column itself. It may run before any server.
+		if err := gdb.WithContext(ctx).AutoMigrate(&models.Repo{}); err != nil {
+			return nil, fmt.Errorf("migrating repos: %w", err)
+		}
+	}
 
 	results := make([]RecommitResult, 0, len(opts.Dids))
 	for _, did := range opts.Dids {
@@ -126,6 +133,10 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 		newHead, newRev, err := s.recommitRepo(ctx, urepo.Repo, head)
 		if err != nil {
 			res.Err = err
+			return res
+		}
+		if err := s.db.Exec(ctx, "UPDATE repos SET since_floor = rev WHERE did = ?", nil, did).Error; err != nil {
+			res.Err = fmt.Errorf("setting the repo's since_floor: %w", err)
 			return res
 		}
 		head = newHead

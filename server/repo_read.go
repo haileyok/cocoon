@@ -92,6 +92,7 @@ type servedRepo struct {
 	Handle      string
 	Rev         string
 	Root        []byte // empty for an account without a commit
+	SinceFloor  string
 	Deactivated bool
 	TakedownRef *string
 }
@@ -120,7 +121,7 @@ func (r *servedRepo) head() (cbor.CID, error) {
 // returns gorm.ErrRecordNotFound.
 func (s *Server) getServedRepo(ctx context.Context, did string) (*servedRepo, error) {
 	var r servedRepo
-	if err := s.db.Raw(ctx, `SELECT r.did, a.handle, r.rev, r.root, r.deactivated, r.takedown_ref
+	if err := s.db.Raw(ctx, `SELECT r.did, a.handle, r.rev, r.root, r.since_floor, r.deactivated, r.takedown_ref
 		FROM repos r LEFT JOIN actors a ON a.did = r.did WHERE r.did = ?`, nil, did).Scan(&r).Error; err != nil {
 		return nil, err
 	}

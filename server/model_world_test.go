@@ -136,6 +136,7 @@ func (w *world) start() {
 	s.echo = echo.New()
 	s.echo.Validator = newTestValidator()
 	s.addRoutes()
+	w.must(s.migrateSinceFloor(context.Background()), "migrate since_floor")
 	w.must(s.migratePublicBlobIndexes(context.Background()), "migrate public blob indexes")
 	w.s = s
 	w.evts, w.stopEvts, err = s.evtman.Subscribe(context.Background(), "model", nil, nil)
@@ -627,6 +628,39 @@ func (w *world) checkRepo(a *mAccount) {
 	}
 	if commit.DID != a.did || commit.Rev != a.rev {
 		w.failf("%s: the commit is for %s at %s, want rev %s", a.did, commit.DID, commit.Rev, a.rev)
+	}
+	w.checkSince(a)
+}
+
+// checkSince keeps a copy of the repo as a client would, with getRepo's since,
+// and checks that the copy is whole.
+func (w *world) checkSince(a *mAccount) {
+	if a.copied.checkedAt == a.rev {
+		return
+	}
+	a.copied.checkedAt = a.rev
+	query := url.Values{"did": {a.did}}
+	if a.copied.blocks != nil {
+		query.Set("since", a.copied.rev)
+	}
+	got := w.send(context.Background(), request{method: "GET", nsid: "com.atproto.sync.getRepo", query: query, auth: adminAuth})
+	if got.code != 200 {
+		w.failf("%s: getRepo %s: %s", a.did, query, got)
+	}
+	car, err := repomodel.ParseCAR(got.body)
+	w.must(err, "getRepo")
+	blocks := car.Map()
+	for c, data := range a.copied.blocks {
+		blocks[c] = data
+	}
+	_, records, _, err := repomodel.LoadRepo(blocks, a.root, a.key)
+	w.must(err, a.did+": a client's copy from "+a.copied.rev)
+	if !maps.Equal(records, a.cids()) {
+		w.failf("%s: a client's copy from %s has other records: %v", a.did, a.copied.rev, netOps(a.cids(), records))
+	}
+	// Some copies are kept for a few commits.
+	if a.copied.blocks == nil || car.Blocks[0].Data[len(car.Blocks[0].Data)-1]%4 == 0 {
+		a.copied.rev, a.copied.blocks = a.rev, blocks
 	}
 }
 

@@ -1015,16 +1015,22 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err != nil {
 		logger.Error("migrations failed", "error", err)
 	}
-	// Preserve unrelated migration handling, but never serve an incomplete
-	// public blob index for an existing account.
-	if err := s.migratePublicBlobIndexes(ctx); err != nil {
+	// Preserve unrelated migration handling, but never serve repos whose blocks
+	// may be left out, or an incomplete public blob index for an existing
+	// account.
+	if err = s.migrateSinceFloor(ctx); err != nil {
+		err = fmt.Errorf("checking the stored blocks' revs failed: %w", err)
+	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
+		err = fmt.Errorf("public blob indexing failed: %w", err)
+	}
+	if err != nil {
 		// Cancellation may roll back a transaction before Commit sees it,
 		// producing ErrTxDone rather than the context error.
 		if ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone)) {
 			logger.Info("startup stopped; public blob indexing will resume on next start")
 			return nil
 		}
-		return fmt.Errorf("public blob indexing failed: %w", err)
+		return err
 	}
 
 	logger.Info("starting cocoon")

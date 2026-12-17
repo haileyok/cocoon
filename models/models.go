@@ -39,9 +39,12 @@ type Repo struct {
 	SigningKey                     []byte
 	// KemKey is the account's #atproto_kem P-256 private key, with which it
 	// establishes shared secrets for space repo MACs. Nil until created.
-	KemKey      []byte
-	Rev         string
-	Root        []byte
+	KemKey []byte
+	Rev    string
+	Root   []byte
+	// SinceFloor is the earliest rev that getRepo can tell newer blocks from.
+	// See migrateSinceFloor.
+	SinceFloor  string
 	Preferences []byte
 	Deactivated bool
 	// TakedownRef marks an account taken down. Space data of a taken-down
