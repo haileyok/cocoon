@@ -101,7 +101,7 @@ func TestAuthorizationHeader(t *testing.T) {
 		{"POST", adminPath, "Bearer " + session.AccessToken, notAdmin},
 		{"GET", moderatorPath, "", notAdmin},
 		{"GET", moderatorPath, "Basic YWRtaW46d3Jvbmc=", notAdmin},
-		{"GET", moderatorPath, "bearer " + session.AccessToken, authAnswer{401, "UntrustedIss", "Untrusted issuer"}},
+		{"GET", moderatorPath, "bearer " + session.AccessToken, authAnswer{401, "BadJwtType", `Invalid jwt type "at+jwt"`}},
 		{"GET", moderatorPath, "Bearer", malformed},
 	} {
 		got, h := askWith(t, s, tc.method, tc.path, tc.header)

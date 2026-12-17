@@ -67,7 +67,7 @@ func TestServiceAuthRejectsZeroExp(t *testing.T) {
 		if _, err := s.validateServiceAuth(t.Context(), tok, hardeningLxm); err == nil {
 			t.Errorf("exp %s accepted", name)
 		}
-		if err := validateServiceAuthClaims(jwt.MapClaims{"iss": did, "aud": testDid, "lxm": hardeningLxm, "exp": exp}, testDid, hardeningLxm); err == nil {
+		if err := validateServiceAuthClaims(jwt.MapClaims{"iss": did, "aud": testDid, "lxm": hardeningLxm, "exp": exp}, hardeningLxm); err == nil {
 			t.Errorf("validateServiceAuthClaims: exp %s accepted", name)
 		}
 	}

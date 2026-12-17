@@ -84,7 +84,7 @@ func optionalServiceToken(e echo.Context) (string, error) {
 // that passes them but carries a bad signature is still resolved, as in the
 // reference: only the signature can tell.
 func (s *Server) validateServiceAuth(ctx context.Context, rawToken string, nsid string) (string, error) {
-	t, err := parseServiceToken(strings.TrimSpace(rawToken), s.config.Did, nsid)
+	t, err := s.parseAccountServiceToken(strings.TrimSpace(rawToken), nsid)
 	if err != nil {
 		return "", err
 	}
@@ -105,7 +105,7 @@ func (s *Server) authenticateService(e echo.Context, next echo.HandlerFunc, toke
 		// The reference takes it for a session token of its own there.
 		return xrpc.InvalidToken(e, "Token could not be verified")
 	}
-	t, err := parseServiceToken(token, s.config.Did, method)
+	t, err := s.parseAccountServiceToken(token, method)
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
@@ -147,14 +147,16 @@ func errServiceAuth(name, message string) error {
 // serviceToken is a service-auth JWT whose claims are in order and whose
 // signature is yet to be checked.
 type serviceToken struct {
-	iss, alg   string
+	iss, aud   string // iss may name a service of the DID, as in did:web:x#y
+	alg        string
 	input, sig []byte
 }
 
-// parseServiceToken checks what can be checked of a service token on its own,
-// in the order of the reference's verifyJwt (xrpc-server/src/auth.ts), except
-// for aud, which that checks last.
-func parseServiceToken(raw, aud, lxm string) (*serviceToken, error) {
+// parseServiceToken checks what can be checked of a service token for the
+// method lxm on its own, in the order of the reference's verifyJwt
+// (xrpc-server/src/auth.ts). The audience is left to the caller. So is whether
+// to trust the issuer, which comes before checkSignatureForm.
+func parseServiceToken(raw, lxm string) (*serviceToken, error) {
 	malformed := errServiceAuth("BadJwt", "poorly formatted jwt")
 	header, claims, ok := decodeToken(raw)
 	if !ok {
@@ -164,32 +166,74 @@ func parseServiceToken(raw, aud, lxm string) (*serviceToken, error) {
 	if !ok {
 		return nil, malformed
 	}
-	if err := validateServiceAuthTyp(header); err != nil {
+	if err := validateServiceAuthTyp(header, claims); err != nil {
 		return nil, err
 	}
-	if err := validateServiceAuthClaims(claims, aud, lxm); err != nil {
+	if err := validateServiceAuthClaims(claims, lxm); err != nil {
 		return nil, err
 	}
 	i := strings.LastIndexByte(raw, '.')
 	sig, err := jwt.DecodeSegment(raw[i+1:])
-	// The signature check pins alg to the issuer key's curve; refusing every
-	// other alg here keeps "none", HS256 and the like from causing a fetch.
-	if err != nil || alg != "ES256" && alg != "ES256K" {
-		return nil, errServiceAuth("BadJwtSignature", "could not verify jwt signature")
+	if err != nil {
+		sig = nil // for checkSignatureForm
 	}
-	return &serviceToken{iss: claims["iss"].(string), alg: alg, input: []byte(raw[:i]), sig: sig}, nil
+	return &serviceToken{iss: claims["iss"].(string), aud: claims["aud"].(string), alg: alg, input: []byte(raw[:i]), sig: sig}, nil
+}
+
+// parseAccountServiceToken is parseServiceToken for a token that an account
+// made for this PDS. Without the aud check, a token a user minted for another
+// service could be replayed here.
+func (s *Server) parseAccountServiceToken(raw, lxm string) (*serviceToken, error) {
+	t, err := parseServiceToken(raw, lxm)
+	if err != nil {
+		return nil, err
+	}
+	if strings.Contains(t.iss, "#") {
+		return nil, errBadIssuer
+	}
+	if t.aud != s.config.Did {
+		return nil, errServiceAuth("BadJwtAudience", "jwt audience does not match service did")
+	}
+	return t, t.checkSignatureForm()
+}
+
+// checkSignatureForm refuses a signature that no issuer's key can have made. The
+// signature check pins alg to the curve of the issuer's key; this keeps "none",
+// HS256 and the like from causing a fetch.
+func (t *serviceToken) checkSignatureForm() error {
+	if t.sig == nil || t.alg != "ES256" && t.alg != "ES256K" {
+		return errServiceAuth("BadJwtSignature", "could not verify jwt signature")
+	}
+	return nil
 }
 
 // validateServiceAuthTyp refuses the JWT types the reference PDS refuses for
 // service auth: OAuth access tokens, its refresh tokens and DPoP proofs. Space
 // tokens are refused too, as the session middleware refuses them.
-func validateServiceAuthTyp(header map[string]any) error {
+func validateServiceAuthTyp(header, claims map[string]any) error {
 	typ, _ := header["typ"].(string)
+	if typ == "" || typ == "JWT" {
+		typ = sessionTokenType(claims)
+	}
 	switch {
 	case typ == "at+jwt", typ == "refresh+jwt", typ == "dpop+jwt", space.IsTokenTyp(typ):
 		return errServiceAuth("BadJwtType", fmt.Sprintf(`Invalid jwt type "%s"`, typ))
 	}
 	return nil
+}
+
+// sessionTokenType is the type the reference gives session tokens, for a token
+// with the claims of one, and "" for any other. Cocoon's own don't have a type
+// in the header.
+func sessionTokenType(claims map[string]any) string {
+	scope, _ := claims["scope"].(string)
+	switch {
+	case scope == refreshScope:
+		return "refresh+jwt"
+	case strings.HasPrefix(scope, "com.atproto."), claims["cnf"] != nil: // cnf: an OAuth token, bound to a key
+		return "at+jwt"
+	}
+	return ""
 }
 
 // verifyServiceAuthSignature resolves the issuer and verifies the token's
@@ -202,21 +246,18 @@ func (s *Server) verifyServiceAuthSignature(ctx context.Context, t *serviceToken
 	if err != nil {
 		return err
 	}
-	if verifyServiceAuthWithKey(pub, t.alg, t.input, t.sig) == nil {
-		return nil
-	}
-	mismatch := errServiceAuth("BadJwtSignature", "jwt signature does not match jwt issuer")
-	if !s.serviceAuthRefresh.take(t.iss, time.Now()) {
+	mismatch := verifyServiceAuthWithKey(pub, t.alg, t.input, t.sig)
+	if mismatch == nil || !s.serviceAuthRefresh.take(t.iss, time.Now()) {
 		return mismatch
 	}
 	fresh, err := s.serviceAuthKey(ctx, t.iss, true)
 	if err != nil {
 		return err
 	}
-	if fresh.Equal(pub) || verifyServiceAuthWithKey(fresh, t.alg, t.input, t.sig) != nil {
+	if fresh.Equal(pub) {
 		return mismatch
 	}
-	return nil
+	return verifyServiceAuthWithKey(fresh, t.alg, t.input, t.sig)
 }
 
 // serviceAuthKey resolves did's #atproto key, bypassing the identity cache
@@ -253,16 +294,16 @@ func noDidDoc(did string, err error) bool {
 }
 
 // verifyServiceAuthWithKey requires alg to be the one for pub's curve, then
-// verifies sig. Lenient: service-auth JWTs may carry high-S signatures.
+// verifies sig. Lenient: service-auth JWTs may carry high-S signatures. Its
+// errors are the reference's.
 func verifyServiceAuthWithKey(pub atcrypto.PublicKey, alg string, input, sig []byte) error {
-	keyAlg, err := space.JWTAlg(pub)
-	if err != nil {
-		return err
+	if keyAlg, err := space.JWTAlg(pub); err != nil || alg != keyAlg {
+		return errServiceAuth("BadJwtSignature", "could not verify jwt signature")
 	}
-	if alg != keyAlg {
-		return fmt.Errorf("jwt alg %q does not match the issuer's %s key", alg, keyAlg)
+	if pub.HashAndVerifyLenient(input, sig) != nil {
+		return errServiceAuth("BadJwtSignature", "jwt signature does not match jwt issuer")
 	}
-	return pub.HashAndVerifyLenient(input, sig)
+	return nil
 }
 
 const (
@@ -335,15 +376,13 @@ func (l *refreshLimiter) take(did string, now time.Time) bool {
 }
 
 // validateServiceAuthClaims enforces that a service-auth JWT has a DID issuer,
-// has not expired, is addressed to this PDS (aud) and is scoped to the
-// expected lexicon method (lxm). Without the aud check a token a user minted
-// for another service could be replayed here.
+// has not expired and is scoped to the expected lexicon method (lxm).
 //
 // Like the reference, it doesn't look at iat and nbf: with no leeway they would
 // refuse tokens from an issuer whose clock runs slightly ahead.
-func validateServiceAuthClaims(claims map[string]any, expectedAud, expectedLxm string) error {
+func validateServiceAuthClaims(claims map[string]any, expectedLxm string) error {
 	iss, issOK := claims["iss"].(string)
-	aud, audOK := claims["aud"].(string)
+	_, audOK := claims["aud"].(string)
 	exp, expOK := claims["exp"].(float64)
 	lxm, lxmOK := claims["lxm"].(string)
 	_, nonceOK := claims["nonce"].(string)
@@ -360,14 +399,14 @@ func validateServiceAuthClaims(claims map[string]any, expectedAud, expectedLxm s
 		}
 		return errServiceAuth("BadJwtLexiconMethod", problem+` jwt lexicon method ("lxm"). must match: `+expectedLxm)
 	}
-	if err := validServiceAuthIssuer(iss); err != nil {
-		return err
+	did, service, named := strings.Cut(iss, "#")
+	if named && (service == "" || strings.Contains(service, "#")) {
+		return errBadIssuer
 	}
-	if aud != expectedAud {
-		return errServiceAuth("BadJwtAudience", "jwt audience does not match service did")
-	}
-	return nil
+	return validServiceAuthIssuer(did)
 }
+
+var errBadIssuer = errServiceAuth("BadJwtIss", "jwt iss is not a valid did")
 
 // validServiceAuthIssuer checks that did is a DID and, for did:plc and
 // did:web, that it is lowercase. The atproto DID spec says DIDs are
@@ -378,7 +417,7 @@ func validateServiceAuthClaims(claims map[string]any, expectedAud, expectedLxm s
 // own refetch allowance in serviceAuthRefresh.
 func validServiceAuthIssuer(did string) error {
 	if _, err := atmos.ParseDID(did); err != nil {
-		return errServiceAuth("BadJwtIss", "jwt iss is not a valid did")
+		return errBadIssuer
 	}
 	id, ok := strings.CutPrefix(did, "did:web:")
 	if !ok {

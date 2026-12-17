@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -73,8 +74,11 @@ func (s *Server) legacyValidateServiceAuth(ctx context.Context, rawToken string,
 		return "", fmt.Errorf("invalid token: %s", err)
 	}
 	claims := parsedToken.Claims.(jwt.MapClaims)
-	if err := validateServiceAuthClaims(claims, s.config.Did, nsid); err != nil {
+	if err := validateServiceAuthClaims(claims, nsid); err != nil {
 		return "", err
+	}
+	if claims["aud"] != s.config.Did {
+		return "", errors.New("for another service")
 	}
 	return claims["iss"].(string), nil
 }
