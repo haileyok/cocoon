@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 	"github.com/lestrrat-go/jwx/v2/jwa"
@@ -572,8 +573,8 @@ func TestSpacePolicyMembers(t *testing.T) {
 	// Batch and cursor limits are endpoints of the same memberspace surface.
 	t.Run("limits member batches to one hundred", func(t *testing.T) {
 		sp := createSpace(t, r.alice, spaceOpts{})
-		put := make([]map[string]any, maxMemberBatch+1)
-		dids := make([]string, maxMemberBatch+1)
+		put := make([]map[string]any, 100+1)
+		dids := make([]string, 100+1)
 		for i := range put {
 			put[i] = map[string]any{"did": r.bob.did, "read": true, "write": true}
 			dids[i] = r.bob.did
@@ -1255,7 +1256,7 @@ func TestSpacePolicyDeletion(t *testing.T) {
 
 		// The store-level guard behind the reference's deletion-race case:
 		// removed state cannot be resurrected by a late registration.
-		var xe *xrpcError
+		var xe *xrpc.Error
 		err := r.pds1.s.spaceStore(nil, r.alice.did).putNotifyRegistration(sp, "https://syncer.example.com", "late", isoTime(time.Now().Add(time.Hour)))
 		if !errors.As(err, &xe) || xe.Name != "SpaceDeleted" {
 			t.Fatalf("late registration error: %v", err)

@@ -159,11 +159,8 @@ func TestRequestBodyLimit(t *testing.T) {
 			t.Fatalf("%s: 2 MiB body refused by the global limit", path)
 		}
 	}
-	if w, _ := post("/xrpc/com.atproto.space.createRecord", 500<<10, false); w.Code == http.StatusRequestEntityTooLarge {
-		t.Fatal("space.createRecord: 500 KiB body refused under its 1 MB limit")
-	}
-	if w, _ := post("/xrpc/com.atproto.space.createRecord", 2<<20, false); w.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("space.createRecord: 2 MiB body got %d, want 413", w.Code)
+	if w, body := post("/xrpc/com.atproto.space.createRecord", 2<<20, false); w.Code != http.StatusUnauthorized || body.read != 0 {
+		t.Fatalf("space.createRecord: 2 MiB body without a session: %d, read %d bytes", w.Code, body.read)
 	}
 }
 

@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
@@ -33,11 +33,15 @@ func (s *Server) handleSpaceGetDelegationToken(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", e.QueryParam("space"))
+		if err := assertSpaceWriter(a); err != nil {
+			return nil, err
+		}
+		q, err := xrpc.GetParams(e, "com.atproto.space.getDelegationToken")
 		if err != nil {
 			return nil, err
 		}
-		if err := s.assertSpaceWriter(a); err != nil {
+		ref, err := toSpaceRef(q.String("space"))
+		if err != nil {
 			return nil, err
 		}
 		if err := a.assertSpaceRef(ref, scopes.SpaceMatch{Action: "read"}); err != nil {
@@ -103,25 +107,14 @@ func (s *Server) handleSpaceAuthorizeSpaceSync(e echo.Context) error {
 			ClientAttestation string       `json:"clientAttestation"`
 			Notify            *notifyInput `json:"notify"`
 		}
-		if err := bindSpaceJSON(e, &in); err != nil {
+		if err := xrpc.Bind(e, "com.atproto.space.authorizeSpaceSync", &in); err != nil {
 			return nil, err
 		}
-		ref, err := parseSpaceParam("space", in.Space)
+		ref, err := toSpaceRef(in.Space)
 		if err != nil {
 			return nil, err
 		}
-		if in.CredentialKey == "" {
-			return nil, errInvalid("", "Input must have the property \"credentialKey\"")
-		}
 		notify := in.Notify
-		if notify != nil {
-			if u, err := url.Parse(notify.Endpoint); err != nil || notify.Endpoint == "" || u.Scheme == "" || u.Host == "" {
-				return nil, errInvalid("", "Input/notify/endpoint must be a valid URI")
-			}
-			if notify.Token == "" || len(notify.Token) > 512 {
-				return nil, errInvalid("", "Input/notify/token must be 1 to 512 characters")
-			}
-		}
 		if !space.IsP256DIDKey(in.CredentialKey) {
 			return nil, errInvalid("", "credentialKey must be a P-256 did:key")
 		}
@@ -171,7 +164,7 @@ func (s *Server) handleSpaceAuthorizeSpaceSync(e echo.Context) error {
 			// syncer that has lost access to the space stops being notified.
 			// A failure to decide, such as an unreachable managing app, is not
 			// a refusal, so it leaves the registration in place.
-			if xe, ok := err.(*xrpcError); ok && notify != nil && xe.Status == http.StatusBadRequest {
+			if xe, ok := err.(*xrpc.Error); ok && notify != nil && xe.Status == http.StatusBadRequest {
 				if rerr := st.removeNotifyRegistration(uri, notify.Endpoint, notify.Token); rerr != nil {
 					return nil, rerr
 				}
@@ -245,7 +238,7 @@ func (s *Server) confirmRegistration(ctx context.Context, spaceURI string, notif
 	}
 	challenge := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw))
 	// The endpoint is chosen by the requester, so it is fetched as untrusted.
-	out, err := s.postXRPCJSON(ctx, strings.TrimRight(notify.Endpoint, "/"), lxmConfirmRegistration,
+	out, err := s.postXRPCJSON(ctx, notify.Endpoint, lxmConfirmRegistration,
 		map[string]any{"space": spaceURI, "token": notify.Token, "challenge": challenge})
 	if err == nil {
 		var res struct {
@@ -262,31 +255,20 @@ func (s *Server) confirmRegistration(ctx context.Context, spaceURI string, notif
 
 func (s *Server) handleSpaceNotifyCredentialsRevoked(e echo.Context) error {
 	body, err := func() (any, error) {
-		claims, err := s.verifyServiceAuth(e, "com.atproto.space.notifyCredentialsRevoked")
-		if err != nil {
+		claims := serviceAuthOf(e)
+		var in struct {
+			Space       string   `json:"space"`
+			Credentials []string `json:"credentials"`
+		}
+		if err := xrpc.Bind(e, "com.atproto.space.notifyCredentialsRevoked", &in); err != nil {
 			return nil, err
 		}
 		if !s.notifyRevokedLimits.allow(claims.Iss, time.Now()) {
 			return nil, errRateLimited()
 		}
-		var in struct {
-			Space       string   `json:"space"`
-			Credentials []string `json:"credentials"`
-		}
-		if err := bindSpaceJSON(e, &in); err != nil {
-			return nil, err
-		}
-		ref, err := parseSpaceParam("space", in.Space)
+		ref, err := toSpaceRef(in.Space)
 		if err != nil {
 			return nil, err
-		}
-		if len(in.Credentials) < 1 || len(in.Credentials) > 100 {
-			return nil, errInvalid("", "credentials must hold 1 to 100 items")
-		}
-		for _, c := range in.Credentials {
-			if c == "" {
-				return nil, errInvalid("", "credentials must not be empty")
-			}
 		}
 		if claims.Iss != ref.Authority {
 			return nil, errForbidden("Revocation issuer is not the space authority")
@@ -324,8 +306,8 @@ type spaceJob struct {
 }
 
 // errShuttingDown refuses work whose notices could no longer be sent.
-func errShuttingDown() *xrpcError {
-	return &xrpcError{Status: http.StatusServiceUnavailable, Name: "ServiceUnavailable", Message: "Server is shutting down; try again shortly"}
+func errShuttingDown() *xrpc.Error {
+	return xrpc.NewError(http.StatusServiceUnavailable, "ServiceUnavailable", "Server is shutting down; try again shortly")
 }
 
 // reserveSpaceJob reserves a slot for background work, or returns nil
@@ -344,13 +326,13 @@ func (s *Server) reserveSpaceJob() *spaceJob {
 	return &spaceJob{jobs: j}
 }
 
-// run starts the reserved work in the background.
+// run starts the reserved work in the background. Its context has no deadline:
+// each request the work makes has its own, and how many it makes depends on how
+// many syncers a space has. Shutdown cancels it.
 func (r *spaceJob) run(fn func(ctx context.Context)) {
 	go func() {
 		defer r.release()
-		ctx, cancel := context.WithTimeout(r.jobs.parent, 30*time.Second)
-		defer cancel()
-		fn(ctx)
+		fn(r.jobs.parent)
 	}()
 }
 
@@ -367,10 +349,11 @@ func (s *Server) goSpace(fn func(ctx context.Context)) {
 	}
 }
 
-// drainSpaceJobs stops accepting jobs and waits for the reserved ones.
-// After spaceJobsGrace their context is cancelled, so pending deliveries fail
-// as retryable and are queued rather than lost.
+// drainSpaceJobs stops the retry worker, stops accepting jobs and waits for the
+// reserved ones. After spaceJobsGrace their context is cancelled, so pending
+// deliveries fail as retryable and are queued rather than lost.
 func (s *Server) drainSpaceJobs() {
+	s.stopRetries()
 	j := &s.spaceJobs
 	j.mu.Lock()
 	j.closed = true
@@ -416,7 +399,11 @@ func (s *Server) postXRPCBody(ctx context.Context, target *notifyTarget, lxm str
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.endpoint+"/xrpc/"+lxm, bytesReader(b))
+	u, err := xrpcURL(target.endpoint, lxm)
+	if err != nil {
+		return 0, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytesReader(b))
 	if err != nil {
 		return 0, nil, err
 	}

@@ -284,7 +284,24 @@ func (n *spaceNet) do(method, base, nsid string, params url.Values, body any, he
 	raw, _ := io.ReadAll(resp.Body)
 	out := xres{status: resp.StatusCode, raw: raw, header: resp.Header}
 	_ = json.Unmarshal(raw, &out.body)
+	if out.status == http.StatusOK && spaceMethodsWithoutOutput[nsid] && (len(raw) > 0 || resp.Header.Get("Content-Type") != "") {
+		n.t.Errorf("%s answered %q as %q, but its lexicon has no output", nsid, raw, resp.Header.Get("Content-Type"))
+	}
 	return out
+}
+
+// spaceMethodsWithoutOutput answer an empty 200. deleteRecord and clearRecords
+// aren't among them: their lexicons have an output, an empty object.
+var spaceMethodsWithoutOutput = map[string]bool{
+	"com.atproto.memberspace.putMembers":         true,
+	"com.atproto.memberspace.removeMembers":      true,
+	"com.atproto.space.deleteSpace":              true,
+	"com.atproto.space.importRepo":               true,
+	"com.atproto.space.importSpaceMeta":          true,
+	"com.atproto.space.notifyCredentialsRevoked": true,
+	"com.atproto.space.notifyRepoUpdate":         true,
+	"com.atproto.space.removeWriter":             true,
+	"com.atproto.space.updateSpace":              true,
 }
 
 func (a *actor) get(nsid string, params map[string]string) xres {

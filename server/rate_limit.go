@@ -165,8 +165,8 @@ func spaceNotifyKey(iss string) string {
 	return strings.ToLower(did)
 }
 
-func errRateLimited() *xrpcError {
-	return &xrpcError{Status: http.StatusTooManyRequests, Name: "RateLimitExceeded", Message: "Rate Limit Exceeded"}
+func errRateLimited() *xrpc.Error {
+	return xrpc.NewError(http.StatusTooManyRequests, "RateLimitExceeded", "Rate Limit Exceeded")
 }
 
 func rateLimitExceeded(e echo.Context) error {
