@@ -110,7 +110,7 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 
 	cached, ok := cm.metadataCache.Get(clientId)
 	if !ok {
-		b, err := cm.fetchDocument(ctx, clientId)
+		b, err := cm.fetchDocument(ctx, clientId, true)
 		if err != nil {
 			return nil, err
 		}
@@ -131,7 +131,7 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 func (cm *Manager) getClientJwks(ctx context.Context, clientId, jwksUri string) (jwk.Set, error) {
 	jwks, ok := cm.jwksCache.Get(clientId)
 	if !ok {
-		b, err := cm.fetchDocument(ctx, jwksUri)
+		b, err := cm.fetchDocument(ctx, jwksUri, false)
 		if err != nil {
 			return nil, err
 		}

@@ -137,3 +137,76 @@ func TestNewManagerLeavesSharedClientAlone(t *testing.T) {
 		t.Errorf("shared client stopped at %s with %d, want it to follow the redirect", resp.Request.URL, resp.StatusCode)
 	}
 }
+
+func TestClientDocumentContentType(t *testing.T) {
+	for _, tt := range []struct {
+		contentType string
+		metadata    string // the refusal, or empty if accepted
+		jwks        string
+	}{
+		{"application/json", "", ""},
+		{"application/json; charset=utf-8", "", ""},
+		{"Application/JSON ;charset=utf-8", "", ""},
+		{"text/html", "Unexpected response Content-Type (text/html)", "Unexpected response Content-Type (text/html)"},
+		{"text/plain; charset=utf-8", "Unexpected response Content-Type (text/plain)", "Unexpected response Content-Type (text/plain)"},
+		{"application/ld+json", "Unexpected response Content-Type (application/ld+json)", "Unexpected response Content-Type (application/ld+json)"},
+		// The reference requires the header on metadata only.
+		{"", "Missing response Content-Type header", ""},
+	} {
+		t.Run(tt.contentType, func(t *testing.T) {
+			m, _ := testManager(map[string]document{"/client-metadata.json": {contentType: tt.contentType, body: publicClient}})
+			_, err := m.GetClient(t.Context(), testClientID)
+			if tt.metadata != "" {
+				wantOAuthError(t, err, "invalid_client_metadata", noMetadata+tt.metadata)
+			} else if err != nil {
+				t.Errorf("metadata refused: %v", err)
+			}
+
+			m, _ = testManager(map[string]document{
+				"/client-metadata.json": {contentType: "application/json", body: confidentialClient},
+				"/jwks.json":            {contentType: tt.contentType, body: oneKey},
+			})
+			_, err = m.GetClient(t.Context(), testClientID)
+			if tt.jwks != "" {
+				wantOAuthError(t, err, "invalid_client_metadata", noJwks+tt.jwks)
+			} else if err != nil {
+				t.Errorf("jwks refused: %v", err)
+			}
+		})
+	}
+}
+
+func TestClientDocumentSizeLimit(t *testing.T) {
+	pad := func(body string, size int) string { return body + strings.Repeat(" ", size-len(body)) }
+	for _, tt := range []struct {
+		name    string
+		size    int
+		header  http.Header
+		refused bool
+	}{
+		{"at the limit", 512 * 1024, nil, false},
+		{"over the limit", 512*1024 + 1, nil, true},
+		{"declared over the limit", 1024, http.Header{"Content-Length": {"524289"}}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m, _ := testManager(map[string]document{"/client-metadata.json": {contentType: "application/json", body: pad(publicClient, tt.size), header: tt.header}})
+			_, err := m.GetClient(t.Context(), testClientID)
+			if tt.refused {
+				wantOAuthError(t, err, "invalid_client_metadata", noMetadata+"Response too large")
+			} else if err != nil {
+				t.Errorf("metadata refused: %v", err)
+			}
+
+			m, _ = testManager(map[string]document{
+				"/client-metadata.json": {contentType: "application/json", body: confidentialClient},
+				"/jwks.json":            {contentType: "application/json", body: pad(oneKey, tt.size), header: tt.header},
+			})
+			_, err = m.GetClient(t.Context(), testClientID)
+			if tt.refused {
+				wantOAuthError(t, err, "invalid_client_metadata", noJwks+"Response too large")
+			} else if err != nil {
+				t.Errorf("jwks refused: %v", err)
+			}
+		})
+	}
+}
