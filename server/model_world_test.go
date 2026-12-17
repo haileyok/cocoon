@@ -72,6 +72,7 @@ func (w *world) must(err error, what string) {
 
 // newWorld starts a server on mdb, which must be migrated and empty.
 func newWorld(t *testing.T, mdb *modelDB, accounts int) *world {
+	defer fatalFailure(t)
 	w := &world{
 		t: t, mdb: mdb, plc: &fakePLC{ops: map[string]map[string]any{}}, deleted: map[string]bool{},
 		keys: map[string]*secec.PublicKey{}, frames: map[int64][]byte{}, resyncs: true,
@@ -332,6 +333,19 @@ func (w *world) restore(st modelState) {
 	w.accts, w.deleted, w.live, w.frames, w.lastSeq, w.pending = st.accts, st.deleted, st.live, st.frames, st.lastSeq, st.pending
 	c := w.save()
 	w.accts, w.deleted, w.live, w.frames, w.pending = c.accts, c.deleted, c.live, c.frames, c.pending
+}
+
+// Defer fatalFailure around checks made outside try: one that fails then fails
+// its test, and does not stop the process and the tests still to run.
+func fatalFailure(t *testing.T) {
+	if p := recover(); p != nil {
+		f, ok := p.(modelFailure)
+		if !ok {
+			panic(p)
+		}
+		t.Helper()
+		t.Fatal(string(f))
+	}
 }
 
 // try runs fn and returns the violation it finds, or "".

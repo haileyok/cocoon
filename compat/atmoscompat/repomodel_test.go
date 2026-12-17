@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +42,12 @@ func TestRepoModelAgreesWithIndigo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := rand.New(rand.NewPCG(5, 6))
+	seed := uint64(5)
+	if v, err := strconv.ParseUint(os.Getenv("COCOON_MODEL_SEED"), 10, 64); err == nil {
+		seed = v
+	}
+	t.Logf("COCOON_MODEL_SEED=%d", seed)
+	r := rand.New(rand.NewPCG(seed, 6))
 	value := func() repomodel.CID { return repomodel.SumCID(fmt.Append(nil, r.IntN(40))) }
 	path := func() string { return fmt.Sprintf("com.example.coll%d/%x", r.IntN(3), r.IntN(300)) }
 	accepted, refused, stricter := 0, 0, 0
@@ -89,7 +96,8 @@ func TestRepoModelAgreesWithIndigo(t *testing.T) {
 		blocks := []repomodel.Block{{CID: head, Data: commit}}
 		given := repomodel.Blocks{}
 		drop := r.IntN(4) // one time in four, every node is there
-		for c, data := range nodes {
+		for _, c := range slices.Sorted(maps.Keys(nodes)) {
+			data := nodes[c]
 			if drop > 0 && c != root && r.IntN(3) == 0 {
 				continue
 			}
@@ -118,7 +126,8 @@ func TestRepoModelAgreesWithIndigo(t *testing.T) {
 			}
 			msg.Ops = append(msg.Ops, op)
 		}
-		for k, c := range after {
+		for _, k := range slices.Sorted(maps.Keys(after)) {
+			c := after[k]
 			switch prev := before[k]; prev {
 			case c:
 			case "":
@@ -127,9 +136,9 @@ func TestRepoModelAgreesWithIndigo(t *testing.T) {
 				add("update", k, c, prev)
 			}
 		}
-		for k, c := range before {
+		for _, k := range slices.Sorted(maps.Keys(before)) {
 			if after[k] == "" {
-				add("delete", k, "", c)
+				add("delete", k, "", before[k])
 			}
 		}
 		msg.Blocks = repomodel.WriteCAR([]repomodel.CID{head}, blocks)

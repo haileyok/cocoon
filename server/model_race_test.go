@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/repomodel"
 	"github.com/haileyok/cocoon/models"
 	"gitlab.com/yawning/secp256k1-voi/secec"
@@ -340,7 +341,7 @@ func (r *racer) follow(rnd *mrand.Rand, url string, last *atomic.Int64) *repomod
 	for {
 		conn, _, err := websocket.DefaultDialer.Dial(fmt.Sprintf("%s?cursor=%d", url, c.Cursor), nil)
 		r.must(err, "dial")
-		frames := rnd.IntN(60)
+		frames := rnd.IntN(12)
 		for i := 0; ; i++ {
 			if end := last.Load(); end != 0 && c.Cursor >= end {
 				_ = conn.Close()
@@ -377,8 +378,9 @@ func TestModelRaces(t *testing.T) {
 		if backend == "postgres" {
 			n = 1
 		}
+		runner := newSeqRunner(t, backend)
 		for _, seed := range modelSeeds(t, n) {
-			mdb, done := newSeqRunner(t, backend).open()
+			mdb, done := runner.open()
 			if msg := race(t, mdb, seed); msg != "" {
 				t.Errorf("%s\nrerun, though the interleaving varies: COCOON_MODEL_SEED=%d go test ./server -run 'TestModelRaces/%s' -count=20", msg, seed, backend)
 			}
@@ -391,6 +393,7 @@ func TestModelRaces(t *testing.T) {
 }
 
 func race(t *testing.T, mdb *modelDB, seed uint64) (failure string) {
+	defer fatalFailure(t)
 	w := newWorld(t, mdb, 4)
 	defer func() { w.stopEvts() }()
 	r := &racer{world: w, stop: make(chan struct{}), seed: seed, n: 60}
@@ -399,6 +402,17 @@ func race(t *testing.T, mdb *modelDB, seed uint64) (failure string) {
 	}
 	for i, a := range w.accts {
 		r.accts = append(r.accts, &raceAccount{mAccount: a, token: a.token, steady: i < 2})
+	}
+	// Hold some broadcasts back, so that a commit that does not wait its turn
+	// overtakes them, and relays connect while events are stored but not yet
+	// sent. Without this the windows are too short to be hit. Status changes
+	// store several events at once, so they always wait.
+	send := w.s.evtpersister.Broadcast
+	w.s.evtpersister.Broadcast = func(e *firehose.Event) {
+		if e.RepoAccount != nil || mrand.IntN(8) == 0 {
+			time.Sleep(3 * time.Millisecond)
+		}
+		send(e)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

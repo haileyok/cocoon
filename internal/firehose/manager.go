@@ -280,8 +280,11 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 		}
 
 		// now that we are caught up, just copy events from the channel over,
-		// except those replayed already: events stored in one transaction are
-		// all in the store before the first of them is broadcast
+		// except those at or below its cursor or replayed already: events
+		// stored in one transaction are all in the store, and can be replayed,
+		// before the first of them is broadcast. So a cursor above every event
+		// there is gets nothing until the stream passes it; subscribeRepos
+		// moves such a cursor to the newest event first.
 		for evt := range sub.outgoing {
 			if seq := evt.Sequence(); seq > 0 && seq <= lastSeq {
 				continue

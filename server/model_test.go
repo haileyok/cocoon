@@ -39,8 +39,8 @@ import (
 //	model_db_test.go       databases with fault injection
 //	model_seq_test.go      random sequences, with shrinking
 //	model_fault_test.go    a failure at every statement, and at COMMIT
-//	model_race_test.go     concurrent writers and readers, linearizability
-//	model_stream_test.go   reconnecting subscribeRepos consumers
+//	model_race_test.go     concurrent writers, readers and reconnecting
+//	                       subscribeRepos consumers, linearizability
 //	model_crash_test.go    SIGKILL and restart
 //
 // Every failure prints a seed. COCOON_MODEL_SEED=<n> runs that seed alone.
