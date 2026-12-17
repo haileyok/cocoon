@@ -32,8 +32,8 @@ func accountKemKey(repo models.Repo) (*atcrypto.P256PrivateKey, error) {
 
 // spaceMacRequest reads the MAC a syncer requested with Accept-Signature, and
 // derives the shared secret to answer it with. A request presenting a space
-// credential must ask for a MAC; an account reading its own data gets one only
-// if it asks, and nil otherwise.
+// credential must ask for a MAC; an account reading its own data and the admin
+// get one only if they ask, and nil otherwise.
 func (s *Server) spaceMacRequest(e echo.Context, p *spaceReadParams, profile string) (*space.CreateMacParams, error) {
 	h := e.Response().Header()
 	h.Add("Vary", space.HeaderAcceptSignature)

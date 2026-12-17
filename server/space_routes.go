@@ -15,7 +15,8 @@ func (s *Server) addSpaceRoutes() {
 	s.handleMethod("com.atproto.space.applyWrites", s.handleSpaceApplyWrites, session...)
 	s.handleMethod("com.atproto.space.listSpaces", s.handleSpaceListSpaces, session...)
 
-	// reads: an account's own repo, or any repo with a space credential
+	// reads: an account's own repo, or any repo with a space credential or the
+	// admin password
 	s.handleMethod("com.atproto.space.getRecord", s.handleSpaceGetRecord, s.spaceReadMiddleware)
 	s.handleMethod("com.atproto.space.listRecords", s.handleSpaceListRecords, s.spaceReadMiddleware)
 	s.handleMethod("com.atproto.space.listRepoOps", s.handleSpaceListRepoOps, s.spaceReadMiddleware)

@@ -100,6 +100,9 @@ type spaceAuth struct {
 	scopes []string
 	// credential is set for a space credential (no account).
 	credential *spaceCredentialAuth
+	// admin is set for the admin password (no account), which only the space
+	// reads take.
+	admin bool
 }
 
 // spaceCredentialAuth is a verified space credential presented with a request
@@ -166,8 +169,12 @@ func (a *spaceAuth) assertSpaceRef(ref space.Ref, m scopes.SpaceMatch) error {
 
 // assertSpaceRead lets an account read only its own repo in a space; reaching
 // another member's repo takes a space credential. A missing repo and a repo
-// the caller may not read get the same error.
+// the caller may not read get the same error. The admin reads any repo, as it
+// does with the sync methods.
 func assertSpaceRead(a *spaceAuth, ref space.Ref, repo string) error {
+	if a.admin {
+		return nil
+	}
 	if a.credential != nil {
 		return assertCredentialSpace(a.credential, ref, repo)
 	}
@@ -191,7 +198,7 @@ func assertCredentialSpace(c *spaceCredentialAuth, ref space.Ref, audience strin
 }
 
 func isSpaceSelfRead(a *spaceAuth, repo string) bool {
-	return a.credential == nil && a.did == repo
+	return a.credential == nil && !a.admin && a.did == repo
 }
 
 // assertSpaceAuthority checks the caller governs the space (a space created on
