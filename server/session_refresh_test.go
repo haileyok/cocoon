@@ -348,7 +348,7 @@ func TestSessionOfAccountInSpecialState(t *testing.T) {
 		"POST com.atproto.space.createRecord":        {},
 		"GET com.atproto.sync.getRepo":               {deleted: answer{400, "RepoNotFound", "Could not find repo for DID: %s"}},
 		"GET com.atproto.sync.getLatestCommit":       {},
-		"GET com.atproto.memberspace.listMembers":    {deleted: answer{400, "NotFound", "Repo not found"}},
+		"GET com.atproto.memberspace.listMembers":    {deleted: answer{400, "NotAuthorized", "Not the space authority"}},
 		"POST com.atproto.server.deactivateAccount":  {deleted: answer{400, "InvalidRequest", "Account not found"}},
 		"POST com.atproto.server.refreshSession":     {deleted: answer{400, "InvalidRequest", "Could not find user info for account: %s"}},
 		"POST com.atproto.identity.signPlcOperation": {},
@@ -375,6 +375,8 @@ func TestSessionOfAccountInSpecialState(t *testing.T) {
 					target += "?did=" + acct.Did
 				case nsid == "com.atproto.sync.getLatestCommit":
 					target += "?did=did:plc:other"
+				case nsid == "com.atproto.memberspace.listMembers":
+					target += "?space=at:space/did:plc:other/com.example.s/self"
 				case verb == http.MethodGet && strings.Contains(nsid, "space.") && nsid != "com.atproto.space.listSpaces":
 					target += "?space=at:space/" + acct.Did + "/com.example.s/self"
 				}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/xrpc"
+	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -137,12 +138,24 @@ func deletedAccountError(e echo.Context, method, did string) error {
 		return xrpc.ErrInvalidRequest("account not found")
 	case "com.atproto.server.deactivateAccount":
 		return xrpc.ErrInvalidRequest("Account not found")
+	case "com.atproto.memberspace.listMembers",
+		"com.atproto.space.exportSpaceMeta",
+		"com.atproto.space.getSpace":
+		params, err := xrpc.GetParams(e, method)
+		if err != nil {
+			return err
+		}
+		ref, err := toSpaceRef(params.String("space"))
+		if err != nil {
+			return err
+		}
+		if err := assertSpaceAuthority(&spaceAuth{did: did}, ref, scopes.SpaceMatch{}); err != nil {
+			return err
+		}
+		return xrpc.NewError(http.StatusBadRequest, "NotFound", "Repo not found")
 	case "app.bsky.actor.getPreferences",
-		"com.atproto.memberspace.listMembers",
 		"com.atproto.repo.listMissingBlobs",
 		"com.atproto.server.checkAccountStatus",
-		"com.atproto.space.exportSpaceMeta",
-		"com.atproto.space.getSpace",
 		"com.atproto.space.listSpaces":
 		return xrpc.NewError(http.StatusBadRequest, "NotFound", "Repo not found")
 	case "com.atproto.space.getBlob",
