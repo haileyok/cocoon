@@ -735,18 +735,27 @@ func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []
 	return results, nil
 }
 
-func (rm *RepoMan) getRecordProof(ctx context.Context, urepo models.Repo, collection, rkey string) (cid.Cid, []blocks.Block, error) {
+func (rm *RepoMan) getRecordProof(ctx context.Context, did, collection, rkey string) (cid.Cid, []blocks.Block, error) {
+	// A write prunes the previous head and its superseded tree blocks. Keep
+	// them together from the head lookup until all proof blocks are in memory.
+	unlock := rm.s.lockRepoWrite(did)
+	defer unlock()
+
+	var urepo models.Repo
+	if err := rm.db.Client().WithContext(ctx).Select("root").Take(&urepo, "did = ?", did).Error; err != nil {
+		return cid.Undef, nil, err
+	}
 	commitCid, err := cid.Cast(urepo.Root)
 	if err != nil {
 		return cid.Undef, nil, err
 	}
 
-	dbs := rm.s.getBlockstore(urepo.Did)
+	dbs := rm.s.getBlockstore(did)
 
 	var proofBlocks []blocks.Block
 	var recordCid *cid.Cid
 
-	if err := rm.withRepo(ctx, urepo.Did, commitCid, func(r *atp.Repo) (cid.Cid, error) {
+	if err := rm.withRepo(ctx, did, commitCid, func(r *atp.Repo) (cid.Cid, error) {
 		path := collection + "/" + rkey
 
 		// walk the cached in-memory tree to find the record and collect MST node CIDs on the path
