@@ -248,14 +248,14 @@ var uriPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:(?://)?[^\s\v\p{Z}
 func isURI(s string) bool { return uriPattern.MatchString(s) }
 
 // xrpcURL is where a service serves a method. As for the reference, that is at
-// the root of the endpoint's origin: a path, query or fragment in the endpoint
-// is ignored, so that both agree on where a syncer is.
+// the root of the endpoint's origin: a path, query, fragment or password in
+// the endpoint is ignored, so that both agree on where a syncer is.
 func xrpcURL(endpoint, nsid string) (string, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil {
 		return "", err
 	}
-	if u.Scheme == "" || u.Host == "" || u.User != nil {
+	if u.Scheme == "" || u.Host == "" {
 		return "", fmt.Errorf("not a service endpoint: %q", endpoint)
 	}
 	return u.Scheme + "://" + u.Host + "/xrpc/" + nsid, nil

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"mime"
 	"net/http"
 
 	"github.com/haileyok/cocoon/internal/xrpc"
@@ -299,7 +298,7 @@ func (s *Server) handleSpaceImportRepo(e echo.Context) error {
 		if err := assertSpaceImporter(a); err != nil {
 			return nil, err
 		}
-		if err := checkImportContentType(e); err != nil {
+		if _, err := xrpc.CheckEncoding(e.Request(), starContentType); err != nil {
 			return nil, err
 		}
 		in, err := s.readImportBody(e)
@@ -418,7 +417,7 @@ func (s *Server) handleSpaceImportSpaceMeta(e echo.Context) error {
 		if err := assertSpaceImporter(a); err != nil {
 			return nil, err
 		}
-		if err := checkImportContentType(e); err != nil {
+		if _, err := xrpc.CheckEncoding(e.Request(), starContentType); err != nil {
 			return nil, err
 		}
 		in, err := s.readImportBody(e)
@@ -444,16 +443,6 @@ func (s *Server) handleSpaceImportSpaceMeta(e echo.Context) error {
 		return nil, s.importSpaceMeta(e.Request().Context(), ref, archive)
 	}()
 	return writeSpaceResult(e, body, err)
-}
-
-// checkImportContentType requires the STAR content type an archive is sent
-// with.
-func checkImportContentType(e echo.Context) error {
-	ct := e.Request().Header.Get("Content-Type")
-	if mt, _, _ := mime.ParseMediaType(ct); mt != starContentType {
-		return errInvalid("", "Content-Type must be %s", starContentType)
-	}
-	return nil
 }
 
 // com.atproto.memberspace.*

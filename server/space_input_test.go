@@ -185,3 +185,19 @@ func TestSpaceRegistrationInput(t *testing.T) {
 	}
 	expectMessage(t, register(&notifyReg{"nope", "t"}), 400, "InvalidRequest", `Invalid uri (got "nope") at $.notify.endpoint`)
 }
+
+func TestSpaceImportContentType(t *testing.T) {
+	alice := newSpaceNet(t).newPDS().createActor("alice")
+	q := "?" + url.Values{"space": {"at:space/" + alice.did + "/com.example.group/a"}}.Encode()
+	for _, nsid := range []string{"com.atproto.space.importRepo", "com.atproto.space.importSpaceMeta"} {
+		for ct, want := range map[string]string{
+			"application/json":         "Wrong request encoding (Content-Type): application/json",
+			"application/vnd.ipld.car": "Wrong request encoding (Content-Type): application/vnd.ipld.car",
+			"":                         "Request encoding (Content-Type) required but not provided",
+		} {
+			h := alice.auth()
+			h["Content-Type"] = ct
+			expectMessage(t, alice.pds.post(nsid+q, []byte("x"), h), 400, "InvalidRequest", want)
+		}
+	}
+}

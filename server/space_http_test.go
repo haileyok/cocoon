@@ -133,9 +133,13 @@ func TestSpaceEndpointIsItsOrigin(t *testing.T) {
 			}
 		})
 	}
-	for _, bad := range []string{"", "urn:x:y", "https://user:pass@syncer.example", "//syncer.example"} {
+	for _, bad := range []string{"", "urn:x:y", "//syncer.example"} {
 		if u, err := xrpcURL(bad, "a.b.c"); err == nil {
 			t.Errorf("xrpcURL(%q) = %q, want an error", bad, u)
 		}
+	}
+	// An origin has no user name or password.
+	if u, err := xrpcURL("https://user:pass@syncer.example/base", "a.b.c"); err != nil || u != "https://syncer.example/xrpc/a.b.c" {
+		t.Errorf("xrpcURL with a password = %q, %v", u, err)
 	}
 }
