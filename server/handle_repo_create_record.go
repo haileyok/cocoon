@@ -65,13 +65,17 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 			Rkey:       req.Rkey,
 			Validate:   req.Validate,
 			prepared:   prepared,
+			// As in the reference, the only place where duplicates go.
+			onePerSubject: req.Validate == nil || *req.Validate,
 		},
 	}, swapCommit, s.repoWriteAuthorization(e))
 	if err != nil {
 		return recordWriteError(e, logger, err)
 	}
 
-	results[0].Type = nil
+	// The deletes of duplicates come first.
+	created := results[len(results)-1]
+	created.Type = nil
 
-	return e.JSON(200, results[0])
+	return e.JSON(200, created)
 }

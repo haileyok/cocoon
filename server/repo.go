@@ -142,6 +142,12 @@ type Op struct {
 	// prepared is a client's record, already checked and encoded. Writes
 	// made inside the server leave it nil and set Record.
 	prepared *preparedRecord
+	// onePerSubject makes a create, alone in its batch, also delete the
+	// account's other records in the collection with the same subject.
+	onePerSubject bool
+	// implied marks a delete added for onePerSubject. It needs no permission
+	// of its own, as on the reference PDS: the new record replaces it.
+	implied bool
 }
 
 // changesNothing reports whether the op leaves a record, nil if there is
@@ -402,6 +408,13 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	if err := checkWriteKeys(writes); err != nil {
 		return nil, nil, err
 	}
+	if len(writes) == 1 && writes[0].onePerSubject {
+		dups, err := sameSubject(ctx, rm.db, urepo.Did, writes[0])
+		if err != nil {
+			return nil, nil, err
+		}
+		writes = append(dups, writes...)
+	}
 
 	// The swap above is against the stored head. Stage any repair in memory:
 	// a rejected write or a no-op must not change that head.
@@ -475,7 +488,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 				}
 			}
 			action := actionForOpType(op.Type)
-			if authorize != nil {
+			if authorize != nil && !op.implied {
 				if err := authorize(op.Collection, action); err != nil {
 					return cbor.CID{}, err
 				}
