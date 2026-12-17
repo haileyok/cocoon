@@ -9,12 +9,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo/v4"
 	"github.com/lestrrat-go/jwx/v2/jwk"
@@ -244,4 +247,140 @@ func TestOauthSessionMiddlewareUnknownTokenReturns401(t *testing.T) {
 	if body["error"] != "invalid_token" {
 		t.Fatalf("expected error invalid_token, got %q", body["error"])
 	}
+}
+
+// postRevoke sends a revocation request through the router.
+func postRevoke(t *testing.T, s *Server, form url.Values, proof string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/oauth/revoke", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if proof != "" {
+		r.Header.Set("DPoP", proof)
+	}
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	return w
+}
+
+// The answer to a client's last refresh can be lost, so what it holds at
+// sign-out is a refresh token that was rotated, or it has only the code.
+func TestRevokeByRotatedTokenAndCode(t *testing.T) {
+	for _, which := range []string{"rotated refresh token", "code"} {
+		t.Run(which, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			exchange := seedExchangeCodes(t, s, account, nil, "code-1")
+			exchanged := tokenRequest(t, s, exchange("code-1", ""), "")
+			var first OauthTokenResponse
+			if err := json.Unmarshal(exchanged.Body.Bytes(), &first); err != nil || exchanged.Code != 200 {
+				t.Fatalf("exchange: %d %s", exchanged.Code, exchanged.Body.String())
+			}
+			refresh := url.Values{"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {first.RefreshToken}}
+			if w := tokenRequest(t, s, refresh, ""); w.Code != 200 {
+				t.Fatalf("refresh: %d %s", w.Code, w.Body.String())
+			}
+			token := first.RefreshToken
+			if which == "code" {
+				token = "code-1"
+			}
+			w := postRevoke(t, s, url.Values{"client_id": {"http://localhost"}, "token": {token}}, "")
+			if w.Code != 200 || strings.TrimSpace(w.Body.String()) != "{}" {
+				t.Errorf("revoke: %d %q, want 200 {}", w.Code, w.Body.String())
+			}
+			if n := countOauthTokens(t, s); n != 0 {
+				t.Errorf("%d sessions left", n)
+			}
+		})
+	}
+}
+
+// Only the client a session belongs to can end it. A confidential client has
+// to authenticate, with the key the session is bound to.
+func TestRevokeChecksSessionOwner(t *testing.T) {
+	s, _ := endpointTestServer(t)
+	cc := newConfidentialClient(t)
+	dpopKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofBy := func(key *ecdsa.PrivateKey) string {
+		return newTestDpopProofWithKey(t, s, http.MethodPost, "https://"+testHostname+"/oauth/revoke", nil, key)
+	}
+	proof, err := s.oauthProvider.DpopManager.CheckProof(http.MethodPost, "https://"+testHostname+"/oauth/revoke", http.Header{"Dpop": {proofBy(dpopKey)}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := func(clientID string, auth provider.ClientAuth) {
+		t.Helper()
+		if err := s.db.Exec(t.Context(), "DELETE FROM oauth_tokens", nil).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.Create(t.Context(), &provider.OauthToken{
+			ClientId: clientID, ClientAuth: auth, Sub: "did:plc:revoketestsubjectxxxxxxx",
+			Parameters: provider.ParRequest{Scope: "atproto", DpopJkt: &proof.JKT},
+			ExpiresAt:  time.Now().Add(time.Hour), Token: "access", RefreshToken: "refresh",
+		}, nil).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, bound, err := s.oauthProvider.AuthenticateClient(t.Context(), cc.credentials(cc.assertion(t, nil)), proof, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherKey := *bound
+	otherKey.Jkt = "another-key"
+	public := provider.ClientAuth{Method: "none"}
+	plain := func(id string) url.Values { return url.Values{"client_id": {id}, "token": {"refresh"}} }
+	authenticated := func() url.Values {
+		f := plain(cc.id)
+		f.Set("client_assertion_type", constants.ClientAssertionTypeJwtBearer)
+		f.Set("client_assertion", cc.assertion(t, nil))
+		return f
+	}
+
+	for _, tt := range []struct {
+		name     string
+		clientID string
+		auth     provider.ClientAuth
+		form     url.Values
+		proof    string
+		revoked  bool
+	}{
+		{"confidential, authenticated", cc.id, *bound, authenticated(), proofBy(dpopKey), true},
+		{"confidential, no proof", cc.id, *bound, authenticated(), "", true},
+		{"confidential, not authenticated", cc.id, *bound, plain(cc.id), proofBy(dpopKey), false},
+		{"confidential, session of another key", cc.id, otherKey, authenticated(), proofBy(dpopKey), false},
+		{"confidential, named by another client", cc.id, *bound, plain("http://localhost"), "", false},
+		{"public, named by a client that can't be fetched", "http://localhost", public, plain("https://gone.invalid/client.json"), "", false},
+		{"public", "http://localhost", public, plain("http://localhost"), proofBy(dpopKey), true},
+		{"public, no proof", "http://localhost", public, plain("http://localhost"), "", true},
+		{"public, unreadable proof", "http://localhost", public, plain("http://localhost"), "junk", true},
+		{"public, proof by another key", "http://localhost", public, plain("http://localhost"), newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/revoke", nil), false},
+		{"public, metadata gone", "https://gone.invalid/client.json", public, plain("https://gone.invalid/client.json"), "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			session(tt.clientID, tt.auth)
+			w := postRevoke(t, s, tt.form, tt.proof)
+			if w.Code != 200 || strings.TrimSpace(w.Body.String()) != "{}" {
+				t.Errorf("%d %q, want 200 {}", w.Code, w.Body.String())
+			}
+			if revoked := countOauthTokens(t, s) == 0; revoked != tt.revoked {
+				t.Errorf("revoked = %v, want %v", revoked, tt.revoked)
+			}
+		})
+	}
+}
+
+// A revocation request that can't be read is an error, as on the reference.
+func TestRevokeRequestErrors(t *testing.T) {
+	s, _ := endpointTestServer(t)
+	assertOauthError(t, postRevoke(t, s, url.Values{"client_id": {"http://localhost"}}, ""), 400, "invalid_request",
+		"Invalid request payload: Required at body.token, or Required at body.token")
+	w := postRevoke(t, s, url.Values{"token": {"x"}}, "")
+	assertOauthError(t, w, 400, "invalid_request", "Client credentials missing: Required at body.client_id; Invalid literal value, expected \""+constants.ClientAssertionTypeJwtBearer+"\" at body.client_assertion_type; Required at body.client_assertion, or Required at body.client_id; Required at body.client_secret, or Required at body.client_id")
+
+	r := httptest.NewRequest(http.MethodPost, "/oauth/revoke", strings.NewReader("token=x"))
+	r.Header.Set("Content-Type", "text/plain")
+	w = httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	assertOauthError(t, w, 415, "invalid_request", "Unsupported content-type: text/plain")
 }
