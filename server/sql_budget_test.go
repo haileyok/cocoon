@@ -69,6 +69,11 @@ func measureSQL(stmts []recordedStmt) sqlBudget {
 
 func checkSQLBudget(t *testing.T, name string, stmts []recordedStmt) {
 	t.Helper()
+	for _, s := range stmts {
+		if s.Tx == 0 && s.isWrite() && strings.Contains(strings.ToUpper(s.Norm), "RETURNING") {
+			t.Errorf("%s writes and returns rows outside a transaction, where db.SQLitePool gives it no turn: %s", name, s.Norm)
+		}
+	}
 	want, ok := sqlBudgets[name]
 	got := measureSQL(stmts)
 	if !ok {

@@ -1507,7 +1507,11 @@ func (sqliteConn) CheckNamedValue(arg *driver.NamedValue) error {
 // SQLiteDialector opens the database name with the settings cocoon relies on;
 // see sqliteDSN. Anything that writes to cocoon's database has to use it.
 func SQLiteDialector(name string, syncFull bool) gorm.Dialector {
-	return sqlite.New(sqlite.Config{DriverName: SQLiteDriverName, DSN: sqliteDSN(name, syncFull)})
+	pool, err := sql.Open(SQLiteDriverName, sqliteDSN(name, syncFull))
+	if err != nil {
+		panic(err) // only for a driver that isn't registered
+	}
+	return sqlite.New(sqlite.Config{Conn: db.NewSQLitePool(pool)})
 }
 
 // sqliteDSN adds cocoon's connection settings to the SQLite database name.
