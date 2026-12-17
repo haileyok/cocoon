@@ -854,8 +854,27 @@ func countBlobRefs(records []models.Record) (map[cidutil.Key]int, error) {
 // loaded in memory, and legacy records can vary substantially in size.
 const publicBlobBackfillBatch = 2048
 
+// headCommitRev is the rev in the signed commit at did's head, or "" if that
+// can't be read. repos.rev should be the same, but applyWrites doesn't trust it
+// either.
+func headCommitRev(ctx context.Context, tx *db.DB, did string) (string, error) {
+	var block models.Block
+	if err := tx.Raw(ctx, "SELECT value FROM blocks WHERE did = ? AND cid = (SELECT root FROM repos WHERE did = ?)", nil, did, did).Scan(&block).Error; err != nil {
+		return "", err
+	}
+	commit, err := repocore.DecodeCommit(block.Value)
+	if err != nil {
+		return "", nil
+	}
+	return commit.Rev, nil
+}
+
+// advancePublicBlobIndex indexes the next batch of did's records. When they
+// were written is not known, so their references get rev, which must be no
+// earlier: a client that has the blobs up to a later rev has theirs.
+//
 // Caller holds the repository write lock and supplies a write transaction.
-func advancePublicBlobIndex(ctx context.Context, tx *db.DB, did string) (bool, error) {
+func advancePublicBlobIndex(ctx context.Context, tx *db.DB, did, rev string) (bool, error) {
 	var state models.PublicBlobIndex
 	result := tx.Client().WithContext(ctx).Where("did = ?", did).Find(&state)
 	if result.Error != nil {
@@ -879,12 +898,6 @@ func advancePublicBlobIndex(ctx context.Context, tx *db.DB, did string) (bool, e
 	state.Complete = len(records) <= publicBlobBackfillBatch
 	if !state.Complete {
 		records = records[:publicBlobBackfillBatch]
-	}
-	// When these records were written is not known, but it was by now. A
-	// client that has the blobs up to a later rev has theirs.
-	var rev string
-	if err := tx.Raw(ctx, "SELECT COALESCE(rev, '') FROM repos WHERE did = ?", nil, did).Scan(&rev).Error; err != nil {
-		return false, err
 	}
 	for _, record := range records {
 		if _, err := replacePublicBlobRefs(ctx, tx, record, rev); err != nil {
@@ -916,8 +929,11 @@ func (s *Server) preparePublicBlobIndex(ctx context.Context, did string) error {
 					return err
 				}
 			}
-			var err error
-			complete, err = advancePublicBlobIndex(ctx, tx, did)
+			rev, err := headCommitRev(ctx, tx, did)
+			if err != nil {
+				return err
+			}
+			complete, err = advancePublicBlobIndex(ctx, tx, did, rev)
 			if err != nil {
 				return err
 			}
@@ -936,6 +952,35 @@ func syncPublicBlobIndexRev(ctx context.Context, tx *db.DB, did string) error {
 		Update("rev", gorm.Expr("(SELECT rev FROM repos WHERE repos.did = ?)", did)).Error
 }
 
+// dateBlobRefs gives a rev to the references that an older version indexed
+// without one; see advancePublicBlobIndex. They are in a partial index of
+// their own, so once none is left a start costs one lookup.
+func (s *Server) dateBlobRefs(ctx context.Context) error {
+	if err := s.db.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_public_blob_refs_undated ON public_blob_refs (did) WHERE rev = ''", nil).Error; err != nil {
+		return err
+	}
+	last := ""
+	for {
+		var dids []string
+		if err := s.db.Raw(ctx, undatedBlobRefsQuery, nil, last).Scan(&dids).Error; err != nil {
+			return err
+		}
+		if len(dids) == 0 {
+			return nil
+		}
+		last = dids[0]
+		rev, err := headCommitRev(ctx, s.db, last)
+		if err != nil {
+			return err
+		}
+		if err := s.db.Exec(ctx, "UPDATE public_blob_refs SET rev = ? WHERE did = ? AND rev = ''", nil, rev, last).Error; err != nil {
+			return err
+		}
+	}
+}
+
+const undatedBlobRefsQuery = "SELECT did FROM public_blob_refs WHERE rev = '' AND did > ? ORDER BY did LIMIT 1"
+
 // Migrations run with no other process writing the database.
 func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 	// The covering index also serves unfiltered listings. Retire its redundant
@@ -946,11 +991,8 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 			return err
 		}
 	}
-	// References indexed by older versions may have no rev: see
-	// advancePublicBlobIndex.
 	if migrator.HasColumn(&models.PublicBlobRef{}, "rev") {
-		if err := s.db.Exec(ctx, `UPDATE public_blob_refs SET rev = (SELECT COALESCE(rev, '') FROM repos WHERE repos.did = public_blob_refs.did)
-			WHERE rev = '' AND EXISTS (SELECT 1 FROM repos WHERE repos.did = public_blob_refs.did)`, nil).Error; err != nil {
+		if err := s.dateBlobRefs(ctx); err != nil {
 			return fmt.Errorf("dating blob references: %w", err)
 		}
 	}
@@ -1035,7 +1077,7 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 				return err
 			}
 		}
-		complete, err := advancePublicBlobIndex(ctx, tx, did)
+		complete, err := advancePublicBlobIndex(ctx, tx, did, rev)
 		if err != nil {
 			return err
 		}
