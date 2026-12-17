@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/db"
 	"gorm.io/gorm"
 )
 
@@ -19,7 +22,7 @@ func TestSqliteDSNSetsEveryConnection(t *testing.T) {
 		full bool
 		want int // PRAGMA synchronous: 1 NORMAL, 2 FULL
 	}{{false, 1}, {true, 2}} {
-		gdb, err := gorm.Open(sqliteDialector(filepath.Join(t.TempDir(), "c.db"), tc.full), &gorm.Config{})
+		gdb, err := gorm.Open(SQLiteDialector(filepath.Join(t.TempDir(), "c.db"), tc.full), &gorm.Config{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -55,9 +58,42 @@ func TestSqliteDSNSetsEveryConnection(t *testing.T) {
 	}
 }
 
+// The server's transactions read before they write, and rely on BEGIN having
+// taken the write lock: see indexRecords.
+func TestServerTransactionsHoldTheWriteLock(t *testing.T) {
+	s := newServerFromArgs(t, "test-release")
+	var path string
+	if err := s.db.Raw(t.Context(), "SELECT file FROM pragma_database_list WHERE name = 'main'", nil).Scan(&path).Error; err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open(SQLiteDriverName, path+"?_busy_timeout=0&_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if err := s.db.Transaction(t.Context(), func(*db.DB) error {
+		second, err := other.Begin()
+		if err == nil {
+			_ = second.Rollback()
+			return errors.New("another writer started during the transaction")
+		}
+		if !strings.Contains(err.Error(), "database is locked") {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := other.Begin()
+	if err != nil {
+		t.Fatalf("after the transaction: %v", err)
+	}
+	_ = second.Rollback()
+}
+
 // A time compares as the moment it is, whatever zone it was given in.
 func TestSQLiteTimesCompareAcrossZones(t *testing.T) {
-	gdb, err := gorm.Open(sqliteDialector(filepath.Join(t.TempDir(), "times.db"), false), &gorm.Config{})
+	gdb, err := gorm.Open(SQLiteDialector(filepath.Join(t.TempDir(), "times.db"), false), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
