@@ -2,9 +2,7 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"github.com/Azure/go-autorest/autorest/to"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
@@ -71,7 +69,7 @@ type ComAtprotoRepoApplyWritesItem struct {
 	// valid MST key for deletes (older cocoon stored other collections).
 	Collection string          `json:"collection" validate:"required"`
 	Rkey       *string         `json:"rkey,omitempty"`
-	Value      *MarshalableMap `json:"value,omitempty"`
+	Value      json.RawMessage `json:"value,omitempty"`
 }
 
 type ComAtprotoRepoApplyWritesOutput struct {
@@ -106,21 +104,29 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
+	if len(req.Writes) > maxWrites {
+		return recordWriteError(e, logger, errTooManyWrites)
+	}
 	ops := make([]Op, 0, len(req.Writes))
-	for _, item := range req.Writes {
-		ops = append(ops, Op{
-			Type:       OpType(item.Type),
-			Collection: item.Collection,
-			Rkey:       item.Rkey,
-			Record:     item.Value,
-		})
+	for i, item := range req.Writes {
+		op := Op{Type: OpType(item.Type), Collection: item.Collection, Rkey: item.Rkey}
+		if op.Type != OpTypeDelete && len(item.Value) > 0 {
+			record, err := parseRecordInput(item.Value, fmt.Sprintf("writes[%d].value", i))
+			if err != nil {
+				return recordWriteError(e, logger, err)
+			}
+			if op.prepared, err = prepareRecord(op.Collection, record); err != nil {
+				return recordWriteError(e, logger, err)
+			}
+		}
+		ops = append(ops, op)
 	}
 
 	// Refuse a malformed batch (empty, too large, unknown action, bad
 	// $type) before the scope check, so even a client with no repo scope
 	// gets a 400 and never a commit.
 	if err := checkWriteKeys(ops); err != nil {
-		return writeInputError(e, err)
+		return recordWriteError(e, logger, err)
 	}
 
 	for _, op := range ops {
@@ -136,29 +142,7 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 
 	results, err := s.repoman.applyWrites(ctx, repo.Repo, ops, swapCommit, s.repoWriteAuthorization(e))
 	if err != nil {
-		var blobErr blobRefError
-		if errors.As(err, &blobErr) {
-			return e.JSON(400, map[string]string{"error": blobErr.name, "message": blobErr.msg})
-		}
-		var scopeErr repoScopeError
-		if errors.As(err, &scopeErr) {
-			return helpers.InsufficientScopeError(e, scopeErr.Error())
-		}
-		var downErr errAccountTakenDown
-		if errors.As(err, &downErr) {
-			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
-		}
-		if errors.Is(err, errInvalidCollection) {
-			return writeInputError(e, err)
-		}
-		if errors.Is(err, errInvalidWrite) {
-			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": err.Error()})
-		}
-		if errors.Is(err, errInvalidSwap) {
-			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
-		}
-		logger.Error("error applying writes", "error", err)
-		return helpers.ServerError(e, nil)
+		return recordWriteError(e, logger, err)
 	}
 
 	commit := *results[0].Commit
@@ -171,13 +155,4 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		Commit:  commit,
 		Results: results,
 	})
-}
-
-// writeInputError answers a refused write with 400 InvalidRequest and the
-// error's client message, if it has one.
-func writeInputError(e echo.Context, err error) error {
-	if msg := writeErrorMessage(err); msg != nil {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": *msg})
-	}
-	return helpers.InputError(e, nil)
 }

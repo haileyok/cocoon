@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -140,6 +139,9 @@ type Op struct {
 	// a record, or an update of one that holds none, is refused.
 	Upsert bool            `json:"-"`
 	Record *MarshalableMap `json:"record,omitempty"`
+	// prepared is a client's record, already checked and encoded. Writes
+	// made inside the server leave it nil and set Record.
+	prepared *preparedRecord
 }
 
 var errInvalidSwap = errors.New("InvalidSwap")
@@ -217,18 +219,6 @@ func commitRepo(bs mst.BlockStore, r *openedRepo, signingKey []byte) (cbor.CID, 
 	return commitCid, rev, nil
 }
 
-func putRecordBlock(bs mst.BlockStore, rec *MarshalableMap) (cbor.CID, error) {
-	b, err := lexdata.EncodeCBOR(*rec)
-	if err != nil {
-		return cbor.CID{}, err
-	}
-	c := cbor.ComputeCID(cbor.CodecDagCBOR, b)
-	if err := bs.PutBlock(c, b); err != nil {
-		return cbor.CID{}, err
-	}
-	return c, nil
-}
-
 // errInvalidCollection marks a write whose collection, key or value is refused.
 var errInvalidCollection = errors.New("invalid collection")
 
@@ -242,6 +232,8 @@ type invalidWriteError string
 
 func (e invalidWriteError) Error() string { return string(e) }
 func (e invalidWriteError) Unwrap() error { return errInvalidCollection }
+
+var errTooManyWrites = invalidWriteError(fmt.Sprintf("Too many writes. Max: %d", maxWrites))
 
 // writeErrorMessage is the client message for a refused write, if any.
 func writeErrorMessage(err error) *string {
@@ -258,13 +250,13 @@ func writeErrorMessage(err error) *string {
 // like "foo" or "a_b", and their records must stay deletable.
 //
 // It also sets a missing record $type to the collection and refuses one
-// naming another collection, as the reference's prepareWrite does.
+// naming another collection, as prepareRecord does for a client's record.
 func checkWriteKeys(writes []Op) error {
 	if len(writes) == 0 {
 		return invalidWriteError("No writes")
 	}
 	if len(writes) > maxWrites {
-		return invalidWriteError(fmt.Sprintf("Too many writes. Max: %d", maxWrites))
+		return errTooManyWrites
 	}
 	for _, op := range writes {
 		switch op.Type {
@@ -284,14 +276,16 @@ func checkWriteKeys(writes []Op) error {
 		if op.Rkey == nil && op.Type != OpTypeCreate {
 			return fmt.Errorf("%w: %s requires a record key", errInvalidCollection, op.Type)
 		}
-		if op.Record == nil {
-			return fmt.Errorf("%w: %q has no record value", errInvalidCollection, op.Collection)
-		}
-		switch t, ok := (*op.Record)["$type"]; {
-		case !ok:
-			(*op.Record)["$type"] = op.Collection
-		case t != op.Collection:
-			return invalidWriteError(fmt.Sprintf("Invalid $type: expected %s, got %v", op.Collection, t))
+		if op.prepared == nil {
+			if op.Record == nil {
+				return fmt.Errorf("%w: %q has no record value", errInvalidCollection, op.Collection)
+			}
+			switch t, ok := (*op.Record)["$type"]; {
+			case !ok:
+				(*op.Record)["$type"] = op.Collection
+			case t != op.Collection:
+				return invalidWriteError(fmt.Sprintf("Invalid $type: expected %s, got %v", op.Collection, t))
+			}
 		}
 		if op.Rkey != nil && !mst.IsValidMstKey(op.Collection+"/"+*op.Rkey) {
 			return fmt.Errorf("%w: %q is not a valid record key", errInvalidCollection, op.Collection+"/"+*op.Rkey)
@@ -492,47 +486,36 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			}
 
 			switch op.Type {
-			case OpTypeCreate:
-				// HACK: this fixes some type conversions, mainly around integers
-				b, err := json.Marshal(*op.Record)
-				if err != nil {
-					return cbor.CID{}, err
+			case OpTypeCreate, OpTypeUpdate:
+				rec := op.prepared
+				if rec == nil {
+					if rec, err = prepareRecordMap(*op.Record); err != nil {
+						return cbor.CID{}, err
+					}
 				}
-				out, err := lexdata.ParseJSON(b)
-				if err != nil {
-					return cbor.CID{}, invalidWriteError(err.Error())
-				}
-				mm := MarshalableMap(out)
-
-				nc, err := putRecordBlock(bs, &mm)
-				if err != nil {
+				if err := bs.PutBlock(rec.cid, rec.cbor); err != nil {
 					return cbor.CID{}, err
 				}
 
-				atpOp, err := repocore.ApplyOp(r.tree, path, &nc)
+				atpOp, err := repocore.ApplyOp(r.tree, path, &rec.cid)
 				if err != nil {
 					return cbor.CID{}, err
 				}
 				ops = append(ops, atpOp)
-
-				d, err := lexdata.EncodeCBOR(mm)
-				if err != nil {
-					return cbor.CID{}, err
-				}
 
 				entries = append(entries, models.Record{
 					Did:       urepo.Did,
 					CreatedAt: rm.clock.Next().String(),
 					Nsid:      op.Collection,
 					Rkey:      *op.Rkey,
-					Cid:       nc.String(),
-					Value:     d,
+					Cid:       rec.cid.String(),
+					Value:     rec.cbor,
 				})
 
 				results = append(results, ApplyWriteResult{
-					Type:             to.StringPtr(OpTypeCreate.String()),
+					Type:             to.StringPtr(op.Type.String()),
 					Uri:              to.StringPtr("at://" + urepo.Did + "/" + op.Collection + "/" + *op.Rkey),
-					Cid:              to.StringPtr(nc.String()),
+					Cid:              to.StringPtr(rec.cid.String()),
 					ValidationStatus: to.StringPtr("valid"), // TODO: obviously this might not be true atm lol
 				})
 			case OpTypeDelete:
@@ -560,49 +543,6 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 
 				results = append(results, ApplyWriteResult{
 					Type: to.StringPtr(OpTypeDelete.String()),
-				})
-			case OpTypeUpdate:
-				// HACK: same hack as above for type fixes
-				b, err := json.Marshal(*op.Record)
-				if err != nil {
-					return cbor.CID{}, err
-				}
-				out, err := lexdata.ParseJSON(b)
-				if err != nil {
-					return cbor.CID{}, invalidWriteError(err.Error())
-				}
-				mm := MarshalableMap(out)
-
-				nc, err := putRecordBlock(bs, &mm)
-				if err != nil {
-					return cbor.CID{}, err
-				}
-
-				atpOp, err := repocore.ApplyOp(r.tree, path, &nc)
-				if err != nil {
-					return cbor.CID{}, err
-				}
-				ops = append(ops, atpOp)
-
-				d, err := lexdata.EncodeCBOR(mm)
-				if err != nil {
-					return cbor.CID{}, err
-				}
-
-				entries = append(entries, models.Record{
-					Did:       urepo.Did,
-					CreatedAt: rm.clock.Next().String(),
-					Nsid:      op.Collection,
-					Rkey:      *op.Rkey,
-					Cid:       nc.String(),
-					Value:     d,
-				})
-
-				results = append(results, ApplyWriteResult{
-					Type:             to.StringPtr(OpTypeUpdate.String()),
-					Uri:              to.StringPtr("at://" + urepo.Did + "/" + op.Collection + "/" + *op.Rkey),
-					Cid:              to.StringPtr(nc.String()),
-					ValidationStatus: to.StringPtr("valid"), // TODO: obviously this might not be true atm lol
 				})
 			default:
 				// checkWriteKeys refuses these; never skip an op silently.

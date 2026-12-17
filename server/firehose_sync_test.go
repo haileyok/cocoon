@@ -322,16 +322,16 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 		}
 		return got
 	}
-	write := ComAtprotoRepoPutRecordInput{Repo: account.Did, Collection: "app.bsky.feed.post", Rkey: "kept", Record: postRecord("draft")}
+	write := ComAtprotoRepoPutRecordInput{Repo: account.Did, Collection: "app.bsky.feed.post", Rkey: "kept", Record: recordJSON(t, postRecord("draft"))}
 	request("repo.createRecord", write)
-	write.Record = postRecord("staged")
+	write.Record = recordJSON(t, postRecord("staged"))
 	w := request("repo.putRecord", write)
 	var saved ApplyWriteResult
 	if err := json.Unmarshal(w.Body.Bytes(), &saved); err != nil {
 		t.Fatal(err)
 	}
 	request("repo.applyWrites", ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
-		{Type: OpTypeCreate.String(), Collection: write.Collection, Rkey: strPtr("removed"), Value: rmPostRecord("temporary")},
+		{Type: OpTypeCreate.String(), Collection: write.Collection, Rkey: strPtr("removed"), Value: recordJSON(t, *rmPostRecord("temporary"))},
 	}})
 	request("repo.deleteRecord", ComAtprotoRepoDeleteRecordInput{Repo: account.Did, Collection: write.Collection, Rkey: "removed"})
 	staged := mustRepoActor(t, s, account.Did)
@@ -358,14 +358,14 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 	if len(cr.Header.Roots) != 1 || !bytes.Equal(cr.Header.Roots[0].Bytes(), staged.Root) {
 		t.Fatal("activation announced the wrong head")
 	}
-	write.Record = postRecord("public")
+	write.Record = recordJSON(t, postRecord("public"))
 	request("repo.putRecord", write)
 	got = readEvents()
 	if len(got) != 4 || got[3].RepoCommit == nil || got[3].RepoCommit.Rev != currentRev(t, s, account.Did) {
 		t.Fatal("active write did not publish its commit")
 	}
 	request("server.deactivateAccount", map[string]any{})
-	write.Record = postRecord("private again")
+	write.Record = recordJSON(t, postRecord("private again"))
 	request("repo.putRecord", write)
 	got = readEvents()
 	if len(got) != 5 || got[4].RepoAccount == nil || got[4].RepoAccount.Active {

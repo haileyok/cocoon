@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -542,7 +543,7 @@ func TestLexdataMutatedCBOR(t *testing.T) {
 		seeds = append(seeds, f.raw)
 	}
 
-	var both, lexOnlyReject, mutated, scanBlobs int
+	var both, lexOnlyReject, mutated, scanBlobs, plainPairs int
 	for i := range trials(60000, testing.Short()) {
 		in := bytes.Clone(seeds[i%len(seeds)])
 		if i >= len(seeds) {
@@ -613,6 +614,8 @@ func TestLexdataMutatedCBOR(t *testing.T) {
 			if err1 != nil || err2 != nil || !bytes.Equal(cj, sj) {
 				t.Fatalf("stored JSON differs for %x\n old=%s (%v)\n new=%s (%v)", in, cj, err1, sj, err2)
 			}
+		case serr == nil && hasPlainCidPair(sm):
+			plainPairs++
 		case serr == nil:
 			t.Fatalf("DecodeStoredRecord accepts what the old reader refuses: %x (%v)", in, cerr)
 		case cerr == nil:
@@ -622,10 +625,33 @@ func TestLexdataMutatedCBOR(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("%d inputs (%d mutated): both accept %d, lexdata-only refusal %d, scans with blobs %d", trials(60000, testing.Short()), mutated, both, lexOnlyReject, scanBlobs)
+	t.Logf("%d inputs (%d mutated): both accept %d, lexdata-only refusal %d, scans with blobs %d, {cid, mimeType} objects read only now %d", trials(60000, testing.Short()), mutated, both, lexOnlyReject, scanBlobs, plainPairs)
 	if both < 300 || lexOnlyReject == 0 || scanBlobs < 100 {
 		t.Fatalf("corpus too thin: both=%d lexOnlyReject=%d", both, lexOnlyReject)
 	}
+}
+
+// hasPlainCidPair finds an object {"cid", "mimeType"} that is not a legacy
+// blob (the cid is no CID, or the mimeType no string). The old reader refused
+// the whole record; the reference stores it as an ordinary object, and so
+// does cocoon now.
+func hasPlainCidPair(v any) bool {
+	switch x := v.(type) {
+	case []any:
+		return slices.ContainsFunc(x, hasPlainCidPair)
+	case map[string]any:
+		_, cid := x["cid"]
+		_, mime := x["mimeType"]
+		if len(x) == 2 && cid && mime {
+			return true
+		}
+		for _, e := range x {
+			if hasPlainCidPair(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // storedRefusalAllowed: cocoon's old reader kept floats, so its output may
@@ -788,8 +814,8 @@ func oldEncodings(t *testing.T) []oldEncoding {
 		return b
 	}
 	rawBytes := fmt.Sprintf("58%02x", len(img.Bytes())) + hex.EncodeToString(img.Bytes())
-	// 200 nested maps (deeper than atmos allows) with a blob at the bottom.
-	deep := strings.Repeat("a1"+text("d"), 200) + "a4" + text("ref") + link + text("size") + "01" + text("$type") + text("blob") + text("mimeType") + text("a")
+	// 400 nested maps (deeper than lexdata lets atmos read) with a blob at the bottom.
+	deep := strings.Repeat("a1"+text("d"), 400) + "a4" + text("ref") + link + text("size") + "01" + text("$type") + text("blob") + text("mimeType") + text("a")
 	deepRaw, err := hex.DecodeString(deep)
 	if err != nil {
 		t.Fatal(err)
@@ -797,7 +823,7 @@ func oldEncodings(t *testing.T) []oldEncoding {
 	return []oldEncoding{
 		{"legacy-blob-link-cid", legacyWith(link), []cid.Cid{img}},
 		{"legacy-blob-bytes-cid", legacyWith(rawBytes), []cid.Cid{img}},
-		{"depth-200", deepRaw, []cid.Cid{img}},
+		{"depth-400", deepRaw, []cid.Cid{img}},
 		{"cidv0-link-and-ref", dump(map[string]any{"$type": "x.y.z", "l": v0, "b": map[string]any{"$type": "blob", "ref": v0, "mimeType": "a", "size": 1}}), []cid.Cid{v0}},
 		{"legacy-blobs", dump(map[string]any{"$type": "x.y.z", "old": map[string]any{"cid": img.String(), "mimeType": "image/png"}, "n": []any{map[string]any{"cid": v0.String(), "mimeType": "b"}}}), []cid.Cid{img, v0}},
 		{"float32-beside-blob", f32, []cid.Cid{img}},

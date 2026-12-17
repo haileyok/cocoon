@@ -2,8 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -85,5 +87,87 @@ func TestWritesRefuseUnsafeIntegers(t *testing.T) {
 	v, err := lexdata.DecodeStoredRecord(s.records(t)[0].Value)
 	if err != nil || v["a"] != int64(9007199254740991) || v["b"] != int64(-9007199254740991) {
 		t.Fatalf("stored %v, %v", v, err)
+	}
+}
+
+func recordJSON(t *testing.T, m MarshalableMap) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// Data that breaks the atproto data model is the client's mistake. It used to
+// answer 500, which clients retry.
+func TestWritesRefuseInvalidRecordData(t *testing.T) {
+	s := newRecordWriteServer(t)
+	for value, want := range map[string]string{
+		`1.5`:                       "Invalid number (got 1.5)",
+		`9007199254740993`:          "Invalid number (got 9007199254740992)",
+		`{"$link":"nope"}`:          "Invalid $link object",
+		`{"$bytes":"!"}`:            "Invalid $bytes object",
+		`{"$type":""}`:              "Empty $type property",
+		`{"$type":7}`:               "Invalid $type property (number)",
+		`{"$type":"blob","size":1}`: "Invalid blob object",
+		`{"__proto__":1}`:           `Forbidden "__proto__" key`,
+		strings.Repeat("[", 257) + strings.Repeat("]", 257):                                            "Input is too deeply nested",
+		`{"cid":"bafkreib62fj4jugyx3jvpbv4sxllo5y2lviq66gffmkuqs3bhakpexrlam","mimeType":"image/png"}`: "Legacy blobs are not allowed (bafkreib62fj4jugyx3jvpbv4sxllo5y2lviq66gffmkuqs3bhakpexrlam)",
+	} {
+		record := `{"a":` + value + `}`
+		for method, body := range map[string]string{
+			"createRecord": `{"repo":"$DID","collection":"com.example.foo","record":` + record + `}`,
+			"putRecord":    `{"repo":"$DID","collection":"com.example.foo","rkey":"x","record":` + record + `}`,
+			"applyWrites":  `{"repo":"$DID","writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"com.example.foo","value":` + record + `}]}`,
+		} {
+			code, out := s.post(t, method, body)
+			if code != 400 || out["error"] != "InvalidRequest" || out["message"] != want {
+				t.Errorf("%s with %.60s: %d %v, want 400 %q", method, value, code, out, want)
+			}
+		}
+	}
+	if n := len(s.records(t)); n != 0 {
+		t.Fatalf("%d records were stored", n)
+	}
+}
+
+// Values the reference accepts must be stored, and be readable in every way:
+// by getRecord, in a getRepo export, and by the next write.
+func TestWritesAcceptUnusualRecordData(t *testing.T) {
+	s := newRecordWriteServer(t)
+	nested := strings.Repeat("[", 256) + strings.Repeat("]", 256)
+	for i, tc := range []struct{ in, want string }{
+		{`{"$bytes":"aGk="}`, `{"$bytes":"aGk"}`},
+		{`{"$bytes":"aGk"}`, `{"$bytes":"aGk"}`},
+		{nested, nested},
+		{`{"cid":"nope","mimeType":"image/png"}`, `{"cid":"nope","mimeType":"image/png"}`},
+		{`"\ud800"`, `"\ufffd"`},
+		{`1e3`, `1000`},
+	} {
+		rkey := fmt.Sprintf("r%d", i)
+		code, out := s.post(t, "createRecord", `{"repo":"$DID","collection":"com.example.foo","rkey":"`+rkey+`","record":{"a":`+tc.in+`}}`)
+		if code != 200 {
+			t.Errorf("%.60s: %d %v", tc.in, code, out)
+			continue
+		}
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, httptest.NewRequest("GET", "/xrpc/com.atproto.repo.getRecord?repo="+s.acct.Did+"&collection=com.example.foo&rkey="+rkey, nil))
+		var got struct {
+			Cid   string
+			Value struct{ A any }
+		}
+		var want any
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || json.Unmarshal([]byte(tc.want), &want) != nil {
+			t.Fatalf("getRecord: %d %s", w.Code, w.Body)
+		}
+		if w.Code != 200 || got.Cid != out["cid"] || !reflect.DeepEqual(got.Value.A, want) {
+			t.Errorf("%.60s: read back as %d %.300s", tc.in, w.Code, w.Body)
+		}
+	}
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, httptest.NewRequest("GET", "/xrpc/com.atproto.sync.getRepo?did="+s.acct.Did, nil))
+	if w.Code != 200 {
+		t.Fatalf("getRepo: %d", w.Code)
 	}
 }

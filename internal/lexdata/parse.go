@@ -149,7 +149,12 @@ func (p floatPolicy) object(obj map[string]any) (any, error) {
 	if len(obj) == 2 {
 		if _, ok := obj["mimeType"]; ok {
 			if _, ok := obj["cid"]; ok {
-				return parseLegacyBlob(obj)
+				b, err := parseLegacyBlob(obj)
+				if err == nil || p != storedFloats || cidutil.IsUnsupported(err) {
+					return b, err
+				}
+				// Not a CID, or not a media type: an ordinary object that
+				// happens to have these two keys.
 			}
 		}
 	}
@@ -269,12 +274,20 @@ func parseLegacyBlob(obj map[string]any) (Blob, error) {
 // atdata accepted them and wrote them into records.
 // The message names the CID in go-cid's canonical text, as before.
 func unsupportedCID(err error) error {
-	var u *cidutil.UnsupportedError
-	if errors.As(err, &u) {
-		return fmt.Errorf("unsupported CID in record: %s", u.String())
-	}
-	return fmt.Errorf("unsupported CID in record: %w", err)
+	return &unsupportedCIDError{err}
 }
+
+type unsupportedCIDError struct{ err error }
+
+func (e *unsupportedCIDError) Error() string {
+	var u *cidutil.UnsupportedError
+	if errors.As(e.err, &u) {
+		return "unsupported CID in record: " + u.String()
+	}
+	return "unsupported CID in record: " + e.err.Error()
+}
+
+func (e *unsupportedCIDError) Unwrap() error { return e.err }
 
 // parseAnyCID takes what go-cid's cid.Parse took: a string, raw CID bytes or
 // an already-decoded link.
