@@ -175,9 +175,15 @@ func checkClientRedirectURI(metadata *Metadata, uri string) error {
 	return nil
 }
 
+// firstDuplicate is the first value that comes again later, or empty. A stranger
+// chooses how many values there are, so it must not compare each with the rest.
 func firstDuplicate(values []string) string {
-	for i, v := range values {
-		if slices.Contains(values[i+1:], v) {
+	count := make(map[string]int, len(values))
+	for _, v := range values {
+		count[v]++
+	}
+	for _, v := range values {
+		if count[v] > 1 {
 			return v
 		}
 	}

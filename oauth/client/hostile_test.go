@@ -1,0 +1,86 @@
+package client
+
+import (
+	"math/rand/v2"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// hostileSize is the most that can arrive at once: a fetched document.
+const hostileSize = maxDocumentBytes
+
+// wantCheap fails if f needs more time than its input justifies. These take
+// milliseconds; when they were quadratic they took 8 to 33 seconds.
+func wantCheap(t *testing.T, f func()) {
+	t.Helper()
+	start := time.Now()
+	f()
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("took %s", took.Round(time.Millisecond))
+	}
+}
+
+// distinctWords is about size bytes of words that are all different.
+func distinctWords(size int, separator string) string {
+	var b strings.Builder
+	for i := uint32(0); b.Len() < size; i++ {
+		b.WriteString(separator)
+		for v := i; ; v /= 26 {
+			b.WriteByte(byte('a' + v%26))
+			if v < 26 {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
+// Anyone can send a client_id, with no sign-in, to pages that look it up.
+func TestLongScopesAreCheap(t *testing.T) {
+	m, _ := testManager(map[string]document{"/client-metadata.json": {contentType: "application/json",
+		body: strings.Replace(publicClient, `"scope":"atproto`, `"scope":"atproto`+distinctWords(hostileSize-1024, " "), 1)}})
+	for name, id := range map[string]string{
+		"loopback client_id": "http://localhost?scope=atproto" + distinctWords(hostileSize, "+"),
+		"metadata":           testClientID,
+	} {
+		t.Run(name, func(t *testing.T) {
+			wantCheap(t, func() {
+				if _, err := m.GetClient(t.Context(), id); err != nil {
+					t.Errorf("%.200s", err)
+				}
+			})
+		})
+	}
+}
+
+// The value reported has to be the reference's: the first one that comes again
+// later, not the first repetition.
+func TestFirstDuplicate(t *testing.T) {
+	for values, want := range map[string]string{
+		"": "", "a": "", "a b c": "", "a a": "a", "a b b a": "a", "b a a b": "b", "c a b b a": "a", "a b c c": "c",
+	} {
+		if got := firstDuplicate(strings.Fields(values)); got != want {
+			t.Errorf("%q: %q, want %q", values, got, want)
+		}
+	}
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 2000 {
+		values := make([]string, r.IntN(8))
+		for i := range values {
+			values[i] = string(rune('a' + r.IntN(6)))
+		}
+		// What the reference does: values.find((v, i, a) => a.includes(v, i + 1)).
+		want := ""
+		for i, v := range values {
+			if slices.Contains(values[i+1:], v) {
+				want = v
+				break
+			}
+		}
+		if got := firstDuplicate(values); got != want {
+			t.Errorf("%q: %q, want %q", values, got, want)
+		}
+	}
+}
