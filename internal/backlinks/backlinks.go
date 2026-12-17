@@ -39,18 +39,34 @@ func Subject(collection string, record []byte) string {
 }
 
 // Key is the value of records.backlink for a record: nil outside Collections,
-// 0 if the record has no subject, and otherwise a hash of the account, the
-// collection and the subject. An index on it finds an account's records of a
-// subject. It costs 8 bytes a record, where the subject itself can be too long
-// for a PostgreSQL index.
+// 0 if the record has no subject, and otherwise a hash of the account in the
+// high half and one of the account, collection and subject in the low half. An
+// index on it finds an account's records of a subject. It costs 8 bytes a
+// record, where the subject itself can be too long for a PostgreSQL index.
+//
+// The high half keeps an account's keys together. With a hash of everything in
+// all 64 bits, each like went to a page of its own in the index, which had to
+// be read from disk first and written back later.
+//
+// 32 bits are few enough to collide, by chance or because someone looked for a
+// DID that does. So a key says which records to look at, not that they match.
 func Key(did, collection string, record []byte) *int64 {
 	if !slices.Contains(Collections, collection) {
 		return nil
 	}
 	var key int64
 	if subject := Subject(collection, record); subject != "" {
-		sum := sha256.Sum256([]byte(did + "\x00" + collection + "\x00" + subject))
-		key = int64(binary.BigEndian.Uint64(sum[:]))
+		account := sha256.Sum256([]byte(did))
+		link := sha256.Sum256([]byte(did + "\x00" + collection + "\x00" + subject))
+		key = join(binary.BigEndian.Uint32(account[:]), binary.BigEndian.Uint32(link[:]))
 	}
 	return &key
+}
+
+// join makes a key of its two halves. It is never 0.
+func join(account, link uint32) int64 {
+	if account|link == 0 {
+		return 1
+	}
+	return int64(uint64(account)<<32 | uint64(link))
 }
