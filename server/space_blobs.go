@@ -40,16 +40,19 @@ func (s *Server) readBlobBytes(ctx context.Context, did string, c cidutil.Key) (
 		b, err := io.ReadAll(body)
 		return b, err == nil, err
 	default:
-		var parts []models.BlobPart
-		if err := s.db.Raw(ctx, "SELECT * FROM blob_parts WHERE blob_id = ? ORDER BY idx", nil, blob.ID).Scan(&parts).Error; err != nil {
-			return nil, false, err
-		}
-		var buf bytes.Buffer
-		for _, p := range parts {
-			buf.Write(p.Data)
-		}
-		return buf.Bytes(), true, nil
+		return s.storedBlobBytes(ctx, blob.ID)
 	}
+}
+
+// storedBlobBytes reads a database-backed blob. It is false if the blob was
+// freed since its row was read: no parts alone would look like an empty blob.
+func (s *Server) storedBlobBytes(ctx context.Context, id uint) ([]byte, bool, error) {
+	var parts [][]byte
+	if err := s.db.Raw(ctx, `SELECT p.data FROM blobs b LEFT JOIN blob_parts p ON p.blob_id = b.id
+		WHERE b.id = ? ORDER BY p.idx`, nil, id).Scan(&parts).Error; err != nil {
+		return nil, false, err
+	}
+	return bytes.Join(parts, nil), len(parts) > 0, nil
 }
 
 // assertBlobsUploaded checks every blob a write references was uploaded.

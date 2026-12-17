@@ -28,6 +28,7 @@ import (
 	"github.com/jcalabro/atmos/mst"
 	arepo "github.com/jcalabro/atmos/repo"
 	"github.com/jcalabro/gt"
+	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -289,6 +290,11 @@ func checkWriteKeys(writes []Op) error {
 		default:
 			return invalidWriteError("Action not supported: " + string(op.Type))
 		}
+		if op.Rkey != nil {
+			if _, err := atmos.ParseRecordKey(*op.Rkey); err != nil {
+				return fmt.Errorf("%w: %q is not a valid record key", errInvalidCollection, op.Collection+"/"+*op.Rkey)
+			}
+		}
 		if op.Type == OpTypeDelete {
 			if op.Rkey == nil || !mst.IsValidMstKey(op.Collection+"/"+*op.Rkey) {
 				return fmt.Errorf("%w: %q is not a valid record key", errInvalidCollection, op.Collection+"/"+derefString(op.Rkey))
@@ -330,6 +336,15 @@ func derefString(p *string) string {
 type errAccountTakenDown struct{}
 
 func (errAccountTakenDown) Error() string { return "account taken down" }
+
+// errRepoGone marks a write refused because the account was deleted after
+// the request was authenticated. The name and message are the reference's
+// (actor-store.ts openDb).
+var errRepoGone = errors.New("Repo not found")
+
+func repoGoneError(e echo.Context) error {
+	return e.JSON(400, map[string]string{"error": "NotFound", "message": errRepoGone.Error()})
+}
 
 // Serializes repository mutations within this server process.
 func (s *Server) lockRepoWrite(did string) func() {
@@ -386,6 +401,9 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	// A taken-down account cannot write, and writes within this process are
 	// serialized by the write lock.
 	current, err := rm.s.getRepoActorByDid(ctx, urepo.Did)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil, errRepoGone
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -526,12 +544,6 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		entries = make([]models.Record, 0, len(writes))
 		for _, op := range writes {
 			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
-
-			// validate the record key is actually valid
-			_, err := atmos.ParseRecordKey(*op.Rkey)
-			if err != nil {
-				return cbor.CID{}, err
-			}
 
 			switch op.Type {
 			case OpTypeCreate, OpTypeUpdate:

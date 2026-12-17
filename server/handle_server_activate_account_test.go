@@ -28,6 +28,7 @@ func TestActivateAccountValidatesDID(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				s.evtpersister = persister
 				s.evtman = firehose.NewEventManager(persister)
 				account := s.createTestAccount(t, "activation.pds.test")
 				if method == "web" {
@@ -302,13 +303,19 @@ func TestActivateAccountFetchesDIDOnce(t *testing.T) {
 	}
 }
 
-// TestActivateAccountAnnouncesActiveWhenStatusReadFails makes the status read
-// behind the #account event fail: activation still sends #account (active)
-// before #identity and #sync.
-func TestActivateAccountAnnouncesActiveWhenStatusReadFails(t *testing.T) {
+// TestActivateAccountFailsWholeWhenStatusReadFails makes the status read
+// behind the #account event fail: the activation is undone and sends nothing,
+// rather than leaving an active account relays were not told of.
+func TestActivateAccountFailsWholeWhenStatusReadFails(t *testing.T) {
 	s, account, persister, c, w := activationTestServer(t)
-	if err := s.db.Client().Callback().Query().Before("gorm:query").Register("fail-status-read", func(tx *gorm.DB) {
-		if tx.Statement.Table == "repos" {
+	updated := false
+	if err := s.db.Client().Callback().Raw().After("gorm:raw").Register("saw-update", func(tx *gorm.DB) {
+		updated = updated || strings.HasPrefix(tx.Statement.SQL.String(), "UPDATE repos SET deactivated")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("fail-status-read", func(tx *gorm.DB) {
+		if updated {
 			_ = tx.AddError(errors.New("injected status read failure"))
 		}
 	}); err != nil {
@@ -317,8 +324,14 @@ func TestActivateAccountAnnouncesActiveWhenStatusReadFails(t *testing.T) {
 	if err := s.handleServerActivateAccount(c); err != nil {
 		t.Fatal(err)
 	}
-	if w.Code != 200 {
-		t.Fatalf("activation: %d %s", w.Code, w.Body.String())
+	if !updated || w.Code != 500 {
+		t.Fatalf("activation: %d %s (status written: %t)", w.Code, w.Body.String(), updated)
+	}
+	if err := s.db.Client().Callback().Row().Remove("fail-status-read"); err != nil {
+		t.Fatal(err)
+	}
+	if !mustRepoActor(t, s, account.Did).Repo.Deactivated {
+		t.Fatal("the account was activated without being announced")
 	}
 	var got []*firehose.Event
 	if err := persister.Playback(context.Background(), 0, func(evt *firehose.Event) error {
@@ -327,8 +340,8 @@ func TestActivateAccountAnnouncesActiveWhenStatusReadFails(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 3 || got[0].RepoAccount == nil || !got[0].RepoAccount.Active || got[0].RepoAccount.DID != account.Did || got[1].RepoIdentity == nil || got[2].RepoSync == nil {
-		t.Fatalf("want #account (active), #identity, #sync; got %+v", got)
+	if len(got) != 0 {
+		t.Fatalf("want no events; got %+v", got)
 	}
 }
 
