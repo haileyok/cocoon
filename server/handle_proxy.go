@@ -233,11 +233,13 @@ func passThrough(e echo.Context, resp *http.Response) error {
 	header := e.Response().Header()
 	copyProxyHeaders(header, resp.Header, false)
 	contentType := header.Get("Content-Type")
-	if e.Path() != proxyRoute && contentType != "" {
-		contentType = withCharset(contentType) // the reference's handlers answer through Express
-		header.Set("Content-Type", contentType)
+	if contentType == "" {
+		header["Content-Type"] = nil // or net/http makes one up
+	} else if e.Path() != proxyRoute {
+		header.Set("Content-Type", withCharset(contentType)) // the reference's handlers answer through Express
 	}
-	err := e.Stream(resp.StatusCode, contentType, resp.Body)
+	e.Response().WriteHeader(resp.StatusCode)
+	_, err := io.Copy(e.Response(), resp.Body)
 	if err != nil {
 		// Part of the body may be out already. Make the connection fail, as a
 		// cleanly ended response would pass for a complete one. (A panic with
