@@ -164,7 +164,7 @@ func (rep *Report) details(w io.Writer) {
 	for _, ep := range sortedKeys(c) {
 		e := c[ep]
 		note := ""
-		if e.ok == 0 {
+		if e.ok == 0 && rep.Routes.has(ep) {
 			note = "   NO SUCCESSFUL CALL COMPARED"
 		}
 		fmt.Fprintf(w, "%-58s 2xx %3d  4xx %3d  other %2d  differ %3d%s\n", ep, e.ok, e.client, e.other, e.differ, note)
@@ -176,11 +176,25 @@ func (rep *Report) details(w io.Writer) {
 }
 
 func (rep *Report) summary(w io.Writer) {
-	differ := 0
-	for _, s := range rep.Steps {
-		if s.Differs {
-			differ++
+	// The worst difference of each step: a status outranks a body, and a body
+	// outranks headers.
+	worst := map[string]int{}
+	for _, f := range rep.Findings {
+		if f.Allowed == "" {
+			k := f.Scenario + "\x00" + f.Step
+			switch {
+			case f.Path == "status" || f.Path == "transportError":
+				worst[k] = max(worst[k], 3)
+			case strings.HasPrefix(f.Path, "headers."):
+				worst[k] = max(worst[k], 1)
+			default:
+				worst[k] = max(worst[k], 2)
+			}
 		}
+	}
+	var kinds [4]int
+	for _, k := range worst {
+		kinds[k]++
 	}
 	distinct := 0
 	for _, g := range rep.groups() {
@@ -189,7 +203,8 @@ func (rep *Report) summary(w io.Writer) {
 		}
 	}
 	fmt.Fprintf(w, "%s vs %s: %d of %d scenarios, %d steps compared in %.0fs\n", rep.A, rep.B, rep.Scenarios, rep.AllScenarios, len(rep.Steps), rep.Seconds)
-	fmt.Fprintf(w, "  %d steps differ; %d distinct unaccepted differences (%d in all); %d accepted\n", differ, distinct, rep.unaccepted(), len(rep.Findings)-rep.unaccepted())
+	fmt.Fprintf(w, "  %d steps differ: %d in status, %d in body, %d in headers only\n", len(worst), kinds[3], kinds[2], kinds[1])
+	fmt.Fprintf(w, "  %d distinct differences (%d in all); %d more accepted by allow.yaml\n", distinct, rep.unaccepted(), len(rep.Findings)-rep.unaccepted())
 	printList := func(title string, l []string) {
 		if len(l) == 0 {
 			return

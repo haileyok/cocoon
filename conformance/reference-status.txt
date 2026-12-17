@@ -161,11 +161,15 @@
 431 http/routes / very long query
 200 http/routes / well-known for a handle 
 200 http/routes / well-known for a handle alice
+400 identity/handles / a host on a private address
+400 identity/handles / a host that refuses connections
+400 identity/handles / a host whose DNS fails
+400 identity/handles / a host with a bad certificate
 400 identity/handles / a slur
 200 identity/handles / external handle
 200 identity/handles / identity after the change
 200 identity/handles / session shows it
-200 identity/handles / someone else's external handle
+400 identity/handles / someone else's external handle
 200 identity/handles / the new handle
 400 identity/handles / the old handle
 400 identity/handles / the server's own name
@@ -180,7 +184,7 @@
 400 identity/handles / too long
 400 identity/handles / too short
 400 identity/handles / two labels under the host
-200 identity/handles / unknown external handle
+400 identity/handles / unknown external handle
 400 identity/handles / unknown local handle
 200 identity/handles / upper case
 404 identity/handles / well-known on a handle's host
@@ -306,7 +310,6 @@
 403 oauth / atproto scope only: com.atproto.server.activateAccount
 200 oauth / atproto scope only: com.atproto.server.checkAccountStatus
 403 oauth / atproto scope only: com.atproto.server.confirmEmail
-401 oauth / atproto scope only: com.atproto.server.deleteSession
 403 oauth / atproto scope only: com.atproto.server.getServiceAuth
 403 oauth / atproto scope only: com.atproto.server.getServiceAuth#2
 403 oauth / atproto scope only: com.atproto.server.getServiceAuth#3
@@ -317,6 +320,7 @@
 403 oauth / atproto scope only: com.atproto.server.requestEmailUpdate
 403 oauth / atproto scope only: com.atproto.server.updateEmail
 403 oauth / atproto scope only: com.atproto.space.listSpaces
+401 oauth / deleteSession with an OAuth token
 200 oauth / full access: app.bsky.actor.getPreferences
 200 oauth / full access: app.bsky.actor.putPreferences
 200 oauth / full access: app.bsky.feed.getLikes
@@ -340,7 +344,6 @@
 403 oauth / full access: com.atproto.server.activateAccount
 200 oauth / full access: com.atproto.server.checkAccountStatus
 403 oauth / full access: com.atproto.server.confirmEmail
-401 oauth / full access: com.atproto.server.deleteSession
 200 oauth / full access: com.atproto.server.getServiceAuth
 200 oauth / full access: com.atproto.server.getServiceAuth#2
 200 oauth / full access: com.atproto.server.getServiceAuth#3
@@ -378,7 +381,6 @@
 403 oauth / granular scopes: com.atproto.server.activateAccount
 200 oauth / granular scopes: com.atproto.server.checkAccountStatus
 403 oauth / granular scopes: com.atproto.server.confirmEmail
-401 oauth / granular scopes: com.atproto.server.deleteSession
 200 oauth / granular scopes: com.atproto.server.getServiceAuth
 403 oauth / granular scopes: com.atproto.server.getServiceAuth#2
 403 oauth / granular scopes: com.atproto.server.getServiceAuth#3
@@ -389,6 +391,10 @@
 403 oauth / granular scopes: com.atproto.server.requestEmailUpdate
 403 oauth / granular scopes: com.atproto.server.updateEmail
 403 oauth / granular scopes: com.atproto.space.listSpaces
+201 oauth / login to end: PAR
+302 oauth / login to end: authorize
+201 oauth / login to end: first nonce
+200 oauth / login to end: token
 201 oauth / login: PAR
 302 oauth / login: authorize
 201 oauth / login: first nonce
@@ -405,6 +411,7 @@
 201 oauth / second login: first nonce
 200 oauth / second login: token
 200 oauth / session
+200 oauth / session after deleteSession
 401 oauth / session after reuse
 401 oauth / session after revoking
 200 oauth / session with the new token
@@ -873,7 +880,7 @@
 400 server/signup / empty email
 401 server/signup / existing did without auth
 400 server/signup / handle: another domain
-200 server/signup / handle: digits
+200 server/signup / handle: digits only
 400 server/signup / handle: disallowed tld
 200 server/signup / handle: double hyphen
 400 server/signup / handle: leading hyphen

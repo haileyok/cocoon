@@ -12,7 +12,7 @@ import (
 //	GET    /health
 //	POST   /txt        {"name": "_atproto.x.test", "values": ["did=..."]}; null removes
 //	POST   /respond    a Response
-//	DELETE /respond    ?host= forgets every response programmed for a host
+//	DELETE /respond    ?host= forgets the responses programmed for a host, not the built-in ones
 //	GET    /captures   ?drain=1 empties the list after reading it
 //	GET    /mail       ?to= filters by recipient; ?drain=1 as above
 func (w *world) serveControl(addr string) error {
@@ -49,7 +49,7 @@ func (w *world) serveControl(addr string) error {
 	mux.HandleFunc("DELETE /respond", func(rw http.ResponseWriter, r *http.Request) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		w.responses = slices.DeleteFunc(w.responses, func(x Response) bool { return x.Host == r.URL.Query().Get("host") })
+		w.responses = slices.DeleteFunc(w.responses, func(x Response) bool { return !x.builtin && x.Host == r.URL.Query().Get("host") })
 	})
 	mux.HandleFunc("GET /captures", func(rw http.ResponseWriter, r *http.Request) {
 		w.mu.Lock()

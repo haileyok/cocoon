@@ -553,8 +553,8 @@ func signup(r *Run) {
 	for _, h := range [][2]string{
 		{"upper case", "Upper${alice.handle}"}, {"too short", "ab.${host}"}, {"too long", "abcdefghijklmnopqrst.${host}"},
 		{"reserved", "admin.${host}"}, {"two labels", "a.b.${host}"}, {"underscore", "a_bcd.${host}"}, {"leading hyphen", "-abcd.${host}"},
-		{"trailing hyphen", "abcd-.${host}"}, {"double hyphen", "ab--cd.${host}"}, {"the bare host", "${host}"}, {"another domain", "someone.nx.zz"},
-		{"disallowed tld", "someone.local"}, {"slur", "nazi-party.${host}"}, {"digits", "1234.${host}"}, {"trailing dot", "abcd.${host}."},
+		{"trailing hyphen", "abcd-.${host}"}, {"double hyphen", "ab--${tag}.${host}"}, {"the bare host", "${host}"}, {"another domain", "someone.nx.zz"},
+		{"disallowed tld", "someone.local"}, {"slur", "nazi-${tag}.${host}"}, {"digits only", "${number}.${host}"}, {"trailing dot", "abcd.${host}."},
 	} {
 		up("handle: "+h[0], "handle", h[1])
 	}
@@ -707,6 +707,7 @@ func lifecycle(r *Run) {
 	admin("take down again", takedown("${alice.did}", true))
 	admin("restore", takedown("${alice.did}", false))
 	look("restored")
+	r.signIn("alice") // a takedown may have ended the old session
 	r.Do("request deletion", Req{NSID: nsServer + "requestAccountDelete", Method: "POST", Auth: "alice", Want: -1})
 	r.MailToken("deletion mail", "alice", "t")
 	del := func(step, did, pw, tok string) {
@@ -721,6 +722,13 @@ func lifecycle(r *Run) {
 	del("delete again", "${alice.did}", "${alice.password}", "${t}")
 	look("deleted")
 	r.Do("sign up with the freed handle", Req{NSID: nsServer + "createAccount", Want: -1, JSON: jsonBody("handle", "${alice.handle}", "email", "${alice.email}", "password", "hunter22222")})
+}
+
+// signIn gives an account a new session, outside the comparison.
+func (r *Run) signIn(name string) {
+	resp := r.quiet("sign in", Req{NSID: nsServer + "createSession", JSON: jsonBody("identifier", "${"+name+".handle}", "password", "${"+name+".password}")})
+	r.save(resp, name+".access", "body.accessJwt")
+	r.save(resp, name+".refresh", "body.refreshJwt")
 }
 
 func handles(r *Run) {
@@ -747,7 +755,7 @@ func handles(r *Run) {
 	up("too short", "ab.${host}")
 	up("too long", "abcdefghijklmnopqrst.${host}")
 	up("two labels under the host", "a.b.${host}")
-	up("a slur", "nazi-party.${host}")
+	up("a slur", "nazi-${tag}.${host}")
 	up("to an external handle nobody has set up", "someone.nx.${zone}")
 	r.txtFor("ext", "${alice.did}")
 	up("to an external handle set up in DNS", "${ext}")
@@ -757,6 +765,10 @@ func handles(r *Run) {
 	up("to an external handle of someone else", "${wrong}")
 	resolve("someone else's external handle", "${wrong}")
 	resolve("unknown external handle", "someone.nx.${zone}")
+	resolve("a host that refuses connections", "x.refused.${zone}")
+	resolve("a host with a bad certificate", "x.badtls.${zone}")
+	resolve("a host whose DNS fails", "x.servfail.${zone}")
+	resolve("a host on a private address", "x.private.${zone}")
 	resolve("unknown local handle", "nobody.${host}")
 	resolve("the server's own name", "${host}")
 	resolve("upper case", "${bob.Handle}")

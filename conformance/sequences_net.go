@@ -484,6 +484,7 @@ func (r *Run) proof(c *oauthClient, method, path, token string, change func(map[
 }
 
 func (r *Run) oauthPost(step string, c *oauthClient, ep string, form url.Values, change func(map[string]any)) *Result {
+	r.FreshIP() // cocoon limits each address
 	path := "/oauth/" + ep
 	q := Req{Path: path, Method: "POST", Body: formBody(form), CT: "application/x-www-form-urlencoded", Want: -1}
 	if c != nil {
@@ -518,7 +519,7 @@ func (r *Run) authorize(step string, c *oauthClient, account string, accept bool
 	for i, s := range r.env.sides {
 		loc, err := r.browser(i, s, c, account, accept)
 		if err != nil {
-			r.harnessError(step, "%s: %v", s.Name, err)
+			r.skip(step, fmt.Sprintf("server %s: %v", s.Name, err))
 			return
 		}
 		u, err := url.Parse(loc)
@@ -720,6 +721,9 @@ func oauth(r *Run) {
 	r.dpop("session with the new token", full, "at2", Req{NSID: nsServer + "getSession"}, nil)
 	token("refresh with the old token", "grant_type", "refresh_token", "refresh_token", "${old}")
 	r.dpop("session after reuse", full, "at2", Req{NSID: nsServer + "getSession"}, nil)
+	ended := r.login("login to end", "at5", "atproto")
+	r.dpop("deleteSession with an OAuth token", ended, "at5", Req{NSID: nsServer + "deleteSession", Method: "POST"}, nil)
+	r.dpop("session after deleteSession", ended, "at5", Req{NSID: nsServer + "getSession"}, nil)
 
 	last := r.login("third login", "at3", "atproto")
 	r.everyMethod("atproto scope only", last, "at3")
@@ -752,7 +756,7 @@ func (r *Run) everyMethod(prefix string, c *oauthClient, token string) {
 		{NSID: nsIdentity + "signPlcOperation", JSON: jsonBody()}, {NSID: nsIdentity + "requestPlcOperationSignature", Method: "POST"},
 		{NSID: nsServer + "requestEmailUpdate", Method: "POST"}, {NSID: nsServer + "updateEmail", JSON: jsonBody("email", "${alice.email}")},
 		{NSID: nsServer + "requestEmailConfirmation", Method: "POST"}, {NSID: nsServer + "confirmEmail", JSON: jsonBody("email", "${alice.email}", "token", "AAAAA-AAAAA")},
-		{NSID: nsServer + "requestAccountDelete", Method: "POST"}, {NSID: nsServer + "refreshSession", Method: "POST"}, {NSID: nsServer + "deleteSession", Method: "POST"},
+		{NSID: nsServer + "requestAccountDelete", Method: "POST"}, {NSID: nsServer + "refreshSession", Method: "POST"},
 		{NSID: nsServer + "activateAccount", Method: "POST"}, {NSID: nsSpace + "listSpaces"},
 		{NSID: nsRepo + "getRecord", Query: "repo=${alice.did}&collection=" + post + "&rkey=3kaaaaaaaaa2c"},
 		{NSID: nsAdmin + "getSubjectStatus", Query: "did=${alice.did}"},

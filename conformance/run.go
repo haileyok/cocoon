@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Finding is a difference in one step's response.
@@ -40,6 +41,7 @@ type stepStat struct {
 type Runner struct {
 	env     *env
 	lex     *lexicons
+	started time.Time
 	nextIP  atomic.Int64
 	tag     string       // makes this run's account names new to both servers
 	made    atomic.Int64 // accounts made so far

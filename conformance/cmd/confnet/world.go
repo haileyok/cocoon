@@ -40,6 +40,8 @@ type Response struct {
 	Body    []byte      `json:"body,omitempty"`
 	Hangup  bool        `json:"hangup,omitempty"` // close the connection without answering
 	DelayMs int         `json:"delayMs,omitempty"`
+
+	builtin bool // survives DELETE /respond
 }
 
 type Mail struct {
@@ -109,9 +111,16 @@ func newWorld(ip, zone string, backends map[string]string) *world {
 		})
 		w.responses = append(w.responses, Response{
 			Host: svc.host, Path: "/.well-known/did.json", Status: 200,
-			Headers: http.Header{"Content-Type": {"application/json"}}, Body: doc,
+			Headers: http.Header{"Content-Type": {"application/json"}}, Body: doc, builtin: true,
 		})
 	}
+	// The reference asks the AppView about handles it can't resolve. The echo
+	// would count as a success.
+	w.responses = append(w.responses, Response{
+		Host: "appview." + zone, Path: "/xrpc/com.atproto.identity.resolveHandle", Status: 400, builtin: true,
+		Headers: http.Header{"Content-Type": {"application/json; charset=utf-8"}},
+		Body:    []byte(`{"error":"InvalidRequest","message":"Unable to resolve handle"}`),
+	})
 	return w
 }
 

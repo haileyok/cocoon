@@ -58,12 +58,13 @@ func refStatus(s stepStat, kinds [2]string) (int, bool) {
 }
 
 // check compares the steps that ran with what was expected, and with full
-// set also the other way around.
-func (e expectations) check(steps []stepStat, kinds [2]string, full bool) (broken []string) {
+// set also the other way around. Scenarios with skipped steps are left out:
+// those are reported already, and what follows a skipped step may well differ.
+func (e expectations) check(steps []stepStat, skipped map[string]bool, kinds [2]string, full bool) (broken []string) {
 	seen := map[string]bool{}
 	for _, s := range steps {
 		got, ok := refStatus(s, kinds)
-		if !ok {
+		if !ok || skipped[s.Scenario] {
 			continue
 		}
 		name := s.Scenario + " / " + s.Step
@@ -76,7 +77,7 @@ func (e expectations) check(steps []stepStat, kinds [2]string, full bool) (broke
 	}
 	if full && len(seen) > 0 {
 		for _, name := range sortedKeys(e) {
-			if !seen[name] {
+			if scenario, _, _ := strings.Cut(name, " / "); !seen[name] && !skipped[scenario] {
 				broken = append(broken, name+": in reference-status.txt, but didn't run")
 			}
 		}

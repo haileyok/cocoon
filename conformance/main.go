@@ -95,10 +95,12 @@ func main() {
 		Started: start.UTC().Format(time.RFC3339), Seconds: time.Since(start).Seconds(),
 		A: r.env.sides[0].Kind, B: r.env.sides[1].Kind, AllScenarios: len(scenarios), Filter: *only,
 	}
+	skipped := map[string]bool{}
 	for _, run := range runs {
 		if run == nil {
 			continue
 		}
+		skipped[run.name] = len(run.skipped) > 0
 		rep.Scenarios++
 		rep.Findings = append(rep.Findings, run.findings...)
 		rep.Steps = append(rep.Steps, run.steps...)
@@ -117,7 +119,7 @@ func main() {
 	} else if exp, err := loadExpectations(*expectPath); err != nil {
 		fatal(err)
 	} else {
-		rep.Broken = append(rep.Broken, exp.check(rep.Steps, kinds, *only == "")...)
+		rep.Broken = append(rep.Broken, exp.check(rep.Steps, skipped, kinds, *only == "")...)
 	}
 	if *only == "" {
 		for _, a := range allowed {
@@ -164,7 +166,7 @@ func connect() (*Runner, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &Runner{env: e, lex: lex}
+	r := &Runner{env: e, lex: lex, started: time.Now()}
 	r.tag = "q" + strconv.FormatInt(time.Now().Unix()%(36*36*36*36), 36)
 	for i, s := range e.sides {
 		if err := s.openHose(context.Background()); err != nil {
@@ -190,7 +192,9 @@ func (r *Runner) scenario(num int, s scenario) (run *Run) {
 	for i, side := range r.env.sides {
 		run.norm[i] = newNormalizer(side.Host, run.shared, r.env.keyFor)
 		run.vars[i]["host"] = side.Host
-		run.vars[i]["zone"] = r.env.zone
+		run.vars[i]["zone"], run.vars[i]["tag"] = r.env.zone, r.tag
+		run.vars[i]["number"] = strconv.FormatInt(r.started.Unix(), 10)
+		run.norm[i].tag, run.norm[i].number = r.tag, run.vars[i]["number"]
 		run.vars[i]["credentialKey"] = "did:key:" + wire.NewKey().Multikey()
 	}
 	for i, side := range r.env.sides {

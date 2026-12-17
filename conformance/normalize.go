@@ -98,11 +98,12 @@ var (
 // normalizer rewrites what one server returned. One exists per server and
 // scenario, so labels are stable across a scenario's steps.
 type normalizer struct {
-	hostRE   *regexp.Regexp
-	accounts map[string]string // unique account name -> plain name
-	labels   map[string]string // raw value -> placeholder
-	shared   map[string]bool   // CIDs both servers have returned; one map for both
-	keyFor   func(did, use string) (string, bool)
+	hostRE      *regexp.Regexp
+	accounts    map[string]string // unique account name -> plain name
+	tag, number string            // what else makes handles unique to this run; the same on both servers
+	labels      map[string]string // raw value -> placeholder
+	shared      map[string]bool   // CIDs both servers have returned; one map for both
+	keyFor      func(did, use string) (string, bool)
 }
 
 func newNormalizer(host string, shared map[string]bool, keyFor func(did, use string) (string, bool)) *normalizer {
@@ -178,6 +179,9 @@ func (n *normalizer) str(where, key, s string) string {
 	s = n.hostRE.ReplaceAllString(s, "${1}<HOST>")
 	for unique, plain := range n.accounts {
 		s = strings.ReplaceAll(s, unique, plain)
+	}
+	if n.tag != "" {
+		s = strings.ReplaceAll(strings.ReplaceAll(s, n.tag, "<run>"), n.number+".<HOST>", "<digits>.<HOST>")
 	}
 	for _, p := range opaquePatterns {
 		s = p.re.ReplaceAllString(s, p.with)

@@ -96,6 +96,18 @@ func compareRoutes() *routes {
 	return out
 }
 
+// has reports whether both servers serve what a step names as its endpoint.
+func (rt *routes) has(endpoint string) bool {
+	if rt == nil {
+		return true
+	}
+	_, path, ok := strings.Cut(endpoint, " ")
+	if !ok {
+		path = "/xrpc/" + endpoint
+	}
+	return slices.Contains(rt.Both, path)
+}
+
 func (rt *routes) print(w io.Writer, covered map[string]*coverage) {
 	fmt.Fprintf(w, "\n== Routes both servers have: %d\n", len(rt.Both))
 	for _, k := range rt.Both {
