@@ -297,12 +297,17 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 	}
 	request := func(nsid string, body any) *httptest.ResponseRecorder {
 		t.Helper()
-		data, err := json.Marshal(body)
-		if err != nil {
-			t.Fatal(err)
+		var r *http.Request
+		if body == nil {
+			r = httptest.NewRequest("POST", "/xrpc/com.atproto."+nsid, nil)
+		} else {
+			data, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r = httptest.NewRequest("POST", "/xrpc/com.atproto."+nsid, bytes.NewReader(data))
+			r.Header.Set("Content-Type", "application/json")
 		}
-		r := httptest.NewRequest("POST", "/xrpc/com.atproto."+nsid, bytes.NewReader(data))
-		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Bearer "+session.AccessToken)
 		w := httptest.NewRecorder()
 		s.echo.ServeHTTP(w, r)
@@ -342,7 +347,7 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 	if got := readEvents(); len(got) != 0 {
 		t.Fatalf("inactive writes published %d events", len(got))
 	}
-	request("server.activateAccount", map[string]any{})
+	request("server.activateAccount", nil)
 	got := readEvents()
 	if len(got) != 3 || got[0].RepoAccount == nil || !got[0].RepoAccount.Active || got[1].RepoIdentity == nil || got[2].RepoSync == nil {
 		t.Fatalf("expected account, identity, sync after activation: %+v", got)
