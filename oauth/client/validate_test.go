@@ -85,3 +85,30 @@ func TestMissingClientNameStaysEmpty(t *testing.T) {
 		t.Errorf("client_uri = %q (%v), want none", c.Metadata.ClientURI, err)
 	}
 }
+
+// Any app on a device can claim a private-use scheme, so a client may only use
+// the one that its client_id's host gives it.
+func TestPrivateUseSchemeBelongsToClientID(t *testing.T) {
+	const id = "https://app.example.dev/oauth/client.json"
+	const notOwn = "Private-Use URI Scheme redirect URI, for discoverable client metadata, must be the fully qualified domain name (FQDN) of the client_id, in reverse order (dev.example.app:)"
+	for uri, want := range map[string]string{
+		"dev.example.app:/callback":   "",
+		"dev.example.app:/":           "",
+		"Dev.Example.App:/callback":   "",
+		"com.bank.app:/callback":      notOwn,
+		"dev.example:/callback":       notOwn,
+		"dev.example.app.x:/callback": notOwn,
+		"app.example.dev:/callback":   notOwn,
+		"dev.example.app2:/callback":  notOwn,
+		"dev.example.other:/callback": notOwn,
+	} {
+		t.Run(uri, func(t *testing.T) {
+			_, err := lookUp(t, id, map[string]any{"application_type": "native", "redirect_uris": []string{"https://app.example.dev/cb", uri}})
+			if want != "" {
+				wantOAuthError(t, err, "invalid_redirect_uri", want)
+			} else if err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}

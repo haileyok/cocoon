@@ -48,6 +48,16 @@ func validateForClientID(id *webURL, metadata *Metadata) error {
 			return invalidMetadata("client_uri must be a parent URL of the client_id")
 		}
 	}
+
+	// Nothing stops two apps on a device from claiming the same private-use
+	// scheme. Tying it to the client_id keeps one app from registering another's
+	// and being sent its codes.
+	scheme := reverseDomain(id.host)
+	for _, raw := range metadata.RedirectURIs {
+		if u, err := url.Parse(raw); err != nil || (strings.Contains(u.Scheme, ".") && u.Scheme != scheme) {
+			return invalidRedirectURI("Private-Use URI Scheme redirect URI, for discoverable client metadata, must be the fully qualified domain name (FQDN) of the client_id, in reverse order (%s:)", scheme)
+		}
+	}
 	return nil
 }
 
