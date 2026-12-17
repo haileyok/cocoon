@@ -2,10 +2,12 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"gorm.io/driver/sqlite"
@@ -100,5 +102,46 @@ func TestNewGormLoggerIgnoresRecordNotFound(t *testing.T) {
 	}
 	if buf.Len() != 0 {
 		t.Errorf("record not found was logged: %s", buf.String())
+	}
+}
+
+// Scan logs through a recorder of gorm's own, which has its own setting for
+// bound values. Session lookups use it, so it logged whole access tokens
+// whenever a client hung up during one.
+func TestNewGormLoggerOmitsValuesBoundByScan(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+	gdb, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "log.db")), &gorm.Config{Logger: NewGormLogger(logger)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gdb.Exec("CREATE TABLE tokens (token TEXT)").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, query := range map[string]func() error{
+		"cancelled": func() error {
+			var found bool
+			return gdb.WithContext(gone).Raw("SELECT EXISTS(SELECT 1 FROM tokens WHERE token = ?)", "secret-token").Scan(&found).Error
+		},
+		"failed": func() error {
+			var found bool
+			return gdb.Raw("SELECT 1 FROM no_such_table WHERE token = ?", "secret-token").Scan(&found).Error
+		},
+	} {
+		buf.Reset()
+		if err := query(); err == nil {
+			t.Fatalf("%s: the query succeeded, so nothing was logged", name)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "token = ?") {
+			t.Errorf("%s: want the statement logged with its placeholder, got %s", name, out)
+		}
+		if strings.Contains(out, "secret-token") {
+			t.Errorf("%s: a bound value was logged: %s", name, out)
+		}
 	}
 }

@@ -137,9 +137,9 @@ func TestRepoReadsResolveHandles(t *testing.T) {
 		}
 	}
 
-	for _, repo := range []string{"nobody.pds.test", ""} {
+	for repo, want := range map[string]string{"nobody.pds.test": "RepoNotFound", "": "InvalidRequest"} {
 		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.describeRepo?repo="+repo, "", nil)
-		if w.Code != 400 || errorName(w) != "RepoNotFound" {
+		if w.Code != 400 || errorName(w) != want {
 			t.Fatalf("describeRepo repo=%q: %d %s", repo, w.Code, w.Body.String())
 		}
 	}

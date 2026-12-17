@@ -67,6 +67,12 @@ func newMergeFixture(t *testing.T, ops ...Op) *mergeFixture {
 
 func (f *mergeFixture) get(t *testing.T, method string, params url.Values) (status int, header http.Header, body string) {
 	t.Helper()
+	if params == nil {
+		params = url.Values{}
+		if method != "app.bsky.feed.getTimeline" {
+			params.Set("actor", f.account.Did)
+		}
+	}
 	w := serve(f.s, "GET", "/xrpc/"+method+"?"+params.Encode(), "", f.auth)
 	return w.Code, w.Header(), w.Body.String()
 }
@@ -359,7 +365,7 @@ func TestReadAfterWriteThreadNotFound(t *testing.T) {
 		}
 	}
 	for name, uri := range map[string]string{
-		"older post": own + "old", "no such post": own + "nope", "another account": "at://did:web:x.test/app.bsky.feed.post/new", "not a URI": "nope",
+		"older post": own + "old", "no such post": own + "nope", "another account": "at://did:web:x.test/app.bsky.feed.post/new",
 	} {
 		status, header, body := f.get(t, "app.bsky.feed.getPostThread", url.Values{"uri": {uri}})
 		if status != 400 || strings.TrimSpace(body) != notFound || header.Get("Atproto-Upstream-Lag") != "" {

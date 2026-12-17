@@ -301,7 +301,7 @@ func TestProxyTransport(t *testing.T) {
 			if method == http.MethodPost {
 				body = io.NopCloser(strings.NewReader(payload))
 			}
-			req, err := http.NewRequest(method, frontend.URL+"/xrpc/app.bsky.feed.getTimeline", body)
+			req, err := http.NewRequest(method, frontend.URL+"/xrpc/app.bsky.example.method", body)
 			if err != nil {
 				t.Fatal(err)
 			}
