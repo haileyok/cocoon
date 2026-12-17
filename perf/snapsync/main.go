@@ -5,6 +5,8 @@
 //	snapsync index SNAPSHOT     once, when a snapshot is finished
 //	snapsync restore SNAPSHOT DIR
 //
+// WRITE_MB in the environment limits how many MB it writes a second.
+//
 // A file whose size and modification time are those of the snapshot's has not
 // changed. Of a changed file, only blocks with another checksum are copied if it
 // is large, which needs the index. Nothing of DIR is left in the page cache: each
@@ -22,6 +24,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -132,6 +135,26 @@ func parallel(n int, do func() error) error {
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// pace holds writers back to WRITE_MB.
+var pace = func() func(n int) {
+	limit, _ := strconv.ParseFloat(os.Getenv("WRITE_MB"), 64)
+	began := time.Now()
+	var written atomic.Int64
+	return func(n int) {
+		if total := written.Add(int64(n)); limit > 0 {
+			time.Sleep(time.Duration(float64(total)/limit*1e3) - time.Since(began))
+		}
+	}
+}()
+
+type pacedReader struct{ io.Reader }
+
+func (r pacedReader) Read(b []byte) (int, error) {
+	n, err := r.Reader.Read(b)
+	pace(n)
+	return n, err
 }
 
 type entry struct {
@@ -287,6 +310,7 @@ func restoreFile(from, to string, want fs.FileInfo, sums []uint64) (int64, error
 					return err
 				}
 				n.Add(int64(k))
+				pace(k)
 			}
 		}); err != nil {
 			return 0, err
@@ -296,7 +320,7 @@ func restoreFile(from, to string, want fs.FileInfo, sums []uint64) (int64, error
 		if err := out.Truncate(0); err != nil {
 			return 0, err
 		}
-		if written, err = io.Copy(out, in); err != nil {
+		if written, err = io.CopyBuffer(struct{ io.Writer }{out}, pacedReader{in}, make([]byte, 1<<20)); err != nil {
 			return 0, err
 		}
 	}

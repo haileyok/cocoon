@@ -130,7 +130,7 @@ events of the last 72 hours. A set has 48 hours of them when it is made.
 
 `restore` of a set with an index writes only the pages that the last run changed, in
 a directory of its own under `$PERF_DIR/live`, and leaves nothing in the page cache:
-every run starts cold. `MEM_LIMIT=12G` limits the server together with its page
+every run starts cold. Those who take turns can share a `LIVE_DIR`. `MEM_LIMIT=12G` limits the server together with its page
 cache. Use it with large sets, or everything is in memory.
 
 ## Settings that matter
