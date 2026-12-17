@@ -73,9 +73,9 @@ func TestPutPreferencesRefusesBadInput(t *testing.T) {
 		`{"preferences":[{"a":1}]}`:       `{"error":"InvalidRequest","message":"Expected an object which includes the \"$type\" property value type (got {\"a\": ...}) at $.preferences[0]"}`,
 		`{"preferences":[{"$type":"a"}]}`: `{"error":"InvalidRequest","message":"Some preferences are not in the app.bsky namespace"}`,
 		`{"preferences":[{"$type":"app.bsky.actor.defs#adultContentPref","enabled":"yes"}]}`: `{"error":"InvalidRequest","message":"Expected boolean value type (got \"yes\") at $.preferences[0].enabled"}`,
-		`{"preferences":`:      `{"error":"SyntaxError","message":"The request body is not valid JSON"}`,
-		`null`:                 `{"error":"SyntaxError","message":"The request body is not valid JSON"}`,
-		`{"preferences":[]} x`: `{"error":"SyntaxError","message":"The request body is not valid JSON"}`,
+		`{"preferences":`:      `{"error":"SyntaxError","message":"Unexpected end of JSON input"}`,
+		`null`:                 `{"error":"SyntaxError","message":"Unexpected token 'n', \"null\" is not valid JSON"}`,
+		`{"preferences":[]} x`: `{"error":"SyntaxError","message":"Unexpected non-whitespace character after JSON at position 19 (line 1 column 20)"}`,
 	} {
 		w := serve(s, "POST", "/xrpc/app.bsky.actor.putPreferences", body, auth)
 		if w.Code != 400 || !sameJSON(t, w.Body.String(), want) {

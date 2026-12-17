@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/haileyok/cocoon/internal/rawjson"
+	"github.com/haileyok/cocoon/internal/jsonscan"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
@@ -28,7 +28,7 @@ type readAfterWrite struct {
 	// profile and posts say which records the answer can show.
 	profile, posts bool
 	// merge returns body, the AppView's answer, with the local records in it,
-	// or nil if it stays as it is. It must not change body.
+	// or nil if it stays as it is. body is valid JSON, and must not be changed.
 	merge func(v *localViewer, body []byte, local *localRecords) ([]byte, error)
 	// missing, if set, makes an answer from local records when the AppView's is
 	// that it doesn't have what was asked for, or returns nil if they don't
@@ -149,10 +149,10 @@ func readUpstreamBody(resp *http.Response) ([]byte, error) {
 		return nil, errors.New("response too large")
 	}
 	body, known := decodeUpstreamBody(raw, resp.Header.Get("Content-Encoding"), maxUpstreamResponseBytes)
-	if !known || len(body) == 0 {
+	if !known {
 		return nil, errors.New("response can't be decoded")
 	}
-	return body, nil
+	return jsonscan.Parse(body)
 }
 
 type failingReader struct{ err error }
@@ -209,7 +209,7 @@ func mergeProfile(v *localViewer, body []byte, local *localRecords) ([]byte, err
 // updateOwn updates a view of an account, if it is the requester, from their
 // new profile. It returns nil if not.
 func (v *localViewer) updateOwn(view json.RawMessage, local *localRecords, fields ...string) (json.RawMessage, error) {
-	obj, err := rawjson.ParseObject(view)
+	obj, err := openObject(view)
 	if err != nil {
 		return nil, err
 	}
@@ -241,20 +241,20 @@ func mergeTimeline(v *localViewer, body []byte, local *localRecords) ([]byte, er
 }
 
 func (v *localViewer) insertIntoFeed(raw json.RawMessage, local *localRecords) (json.RawMessage, error) {
-	feed, err := rawjson.ParseArray(raw)
+	feed, err := openArray(raw)
 	if err != nil {
 		return nil, err
 	}
 	if feed, err = v.insertPosts(feed, local.posts); err != nil {
 		return nil, err
 	}
-	return rawjson.EncodeArray(feed), nil
+	return encodeJSONArray(feed), nil
 }
 
 // mergeAuthorFeed changes the feed only if it is the requester's own.
 func mergeAuthorFeed(v *localViewer, body []byte, local *localRecords) ([]byte, error) {
 	return editMember(body, func(raw json.RawMessage) (json.RawMessage, error) {
-		feed, err := rawjson.ParseArray(raw)
+		feed, err := openArray(raw)
 		if err != nil || len(feed) == 0 {
 			return nil, err
 		}

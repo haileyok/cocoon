@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
@@ -13,23 +14,23 @@ import (
 func (s *Server) handleActorPutPreferences(e echo.Context) error {
 	repo := e.Get("repo").(*models.RepoActor)
 
-	body, err := readCheckedJSON(e.Request(), putPreferencesInput)
+	body, err := xrpc.ReadBody(e, "app.bsky.actor.putPreferences", xrpc.Limit(300<<10))
 	if err != nil {
-		return writeBodyError(e, err)
+		return xrpc.Write(e, err)
 	}
-	prefs := parsePreferences(body)
+	prefs := parsePreferences(body.JSON())
 	fullAccess := hasFullAccess(e)
 	var denied []string
 	for _, p := range prefs {
 		if !p.inNamespace() {
-			return writeInvalidRequest(e, "Some preferences are not in the "+preferencesNamespace+" namespace")
+			return xrpc.InvalidRequest(e, "Some preferences are not in the "+preferencesNamespace+" namespace")
 		}
 		if !p.allowed(fullAccess) {
 			denied = append(denied, p.typ)
 		}
 	}
 	if len(denied) > 0 {
-		return writeInvalidRequest(e, "Do not have authorization to set preferences: "+strings.Join(denied, ", "))
+		return xrpc.InvalidRequest(e, "Do not have authorization to set preferences: "+strings.Join(denied, ", "))
 	}
 
 	if err := s.replacePreferences(e.Request().Context(), repo.Repo.Did, prefs, fullAccess); err != nil {

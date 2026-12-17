@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/jsonscan"
 	"github.com/haileyok/cocoon/internal/lexdata"
-	"github.com/haileyok/cocoon/internal/rawjson"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/mst"
@@ -179,8 +179,5 @@ func storedRecordJSON(stored []byte) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !rawjson.Valid(b) {
-		return nil, fmt.Errorf("record has no JSON form")
-	}
-	return b, nil
+	return jsonscan.Parse(b)
 }

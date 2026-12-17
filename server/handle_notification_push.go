@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,21 +10,9 @@ import (
 
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/lexcheck"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
-)
-
-// The inputs of registerPush and unregisterPush.
-var (
-	unregisterPushInput = lexcheck.Object(pushFields...)
-	registerPushInput   = lexcheck.Object(append(pushFields, lexcheck.Optional("ageRestricted", lexcheck.Boolean))...)
-	pushFields          = []lexcheck.Field{
-		lexcheck.Required("appId", lexcheck.String),
-		lexcheck.Required("token", lexcheck.String),
-		lexcheck.Required("platform", lexcheck.String),
-		lexcheck.Required("serviceDid", lexcheck.DID),
-	}
 )
 
 // handlePushRegistration answers app.bsky.notification.registerPush and
@@ -37,21 +24,17 @@ func (s *Server) handlePushRegistration(e echo.Context) error {
 	}
 	method, ok := xrpcMethod(e)
 	if !ok {
-		return writeInvalidRequest(e, "invalid xrpc method")
+		return xrpc.InvalidRequest(e, "invalid xrpc method")
 	}
-	schema := registerPushInput
-	if strings.HasSuffix(method, ".unregisterPush") {
-		schema = unregisterPushInput
-	}
-	body, err := readCheckedJSON(e.Request(), schema)
+	body, err := xrpc.ReadBody(e, method)
 	if err != nil {
-		return writeBodyError(e, err)
+		return xrpc.Write(e, err)
 	}
 	var input struct {
 		ServiceDID string `json:"serviceDid"`
 	}
-	if err := json.Unmarshal(body, &input); err != nil {
-		return writeInvalidRequest(e, "invalid serviceDid")
+	if err := body.Decode(&input); err != nil {
+		return xrpc.Write(e, err)
 	}
 	aud := input.ServiceDID + "#bsky_notif"
 	if !s.hasRPCScope(e, aud, method) {
@@ -63,7 +46,7 @@ func (s *Server) handlePushRegistration(e echo.Context) error {
 	}
 
 	ctx := s.proxyMetricsContext(e.Request().Context(), target.audience(), target.endpoint)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(target.endpoint, "/")+"/xrpc/"+method, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(target.endpoint, "/")+"/xrpc/"+method, bytes.NewReader(body.JSON()))
 	if err != nil {
 		return s.writeProxyError(e, unreachable(err))
 	}

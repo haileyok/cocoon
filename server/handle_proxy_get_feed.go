@@ -10,7 +10,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/feedgen"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/rawjson"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
@@ -25,13 +25,13 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 		return s.handleProxy(e) // there is no AppView to ask for the generator
 	}
 
-	feed := e.QueryParam("feed")
-	if feed == "" {
-		return writeInvalidRequest(e, "Invalid "+method+` params: Missing required key "feed"`)
-	}
-	feedURI, err := atmos.ParseATURI(feed)
+	params, err := xrpc.GetParams(e, method)
 	if err != nil {
-		return writeInvalidRequest(e, "Invalid "+method+" params: Invalid at-uri (got "+string(rawjson.Quote(feed))+")")
+		return xrpc.Write(e, err)
+	}
+	feedURI, err := atmos.ParseATURI(params.String("feed"))
+	if err != nil {
+		return xrpc.InvalidRequest(e, "invalid feed: "+err.Error())
 	}
 
 	target, err := s.proxyTargetFor(e.Request(), method)

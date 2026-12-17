@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
@@ -30,7 +31,7 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 
 	if cidstr != "" {
 		if err := lexsyntax.ValidCID(cidstr); err != nil {
-			return writeInvalidRequest(e, fmt.Sprintf("Invalid com.atproto.repo.getRecord params: Invalid CID string (got %q)", cidstr))
+			return xrpc.InvalidRequest(e, fmt.Sprintf("Invalid com.atproto.repo.getRecord params: Invalid CID string (got %q)", cidstr))
 		}
 	}
 
@@ -62,7 +63,7 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	// A zero-row Scan leaves record zero-valued without an error, so an empty
 	// Did means the record is not stored on this PDS.
 	if record.Did == "" {
-		return writeXRPCError(e, http.StatusBadRequest, "RecordNotFound",
+		return xrpc.Fail(e, http.StatusBadRequest, "RecordNotFound",
 			"Could not locate record: at://"+did+"/"+collection+"/"+rkey)
 	}
 
@@ -85,7 +86,7 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 func (s *Server) getRecordElsewhere(e echo.Context) error {
 	const method = "com.atproto.repo.getRecord"
 	if s.config.FallbackProxy == "" {
-		return writeInvalidRequest(e, "Could not locate record")
+		return xrpc.InvalidRequest(e, "Could not locate record")
 	}
 	target, err := s.proxyTargetFor(e.Request(), method)
 	if err != nil {

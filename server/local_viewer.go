@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/haileyok/cocoon/internal/rawjson"
+	"github.com/haileyok/cocoon/internal/jsonscan"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
@@ -42,12 +42,12 @@ func (s *Server) newLocalViewer(e echo.Context, repo *models.RepoActor, local *l
 }
 
 func (v *localViewer) profileViewBasic(local *localRecords) (json.RawMessage, error) {
-	view := rawjson.Object{
-		{Name: "did", Value: rawjson.Quote(v.repo.Repo.Did)},
-		{Name: "handle", Value: rawjson.Quote(v.repo.Handle)},
+	view := jsonObject{
+		{Name: "did", Value: quoteJSON(v.repo.Repo.Did)},
+		{Name: "handle", Value: quoteJSON(v.repo.Handle)},
 	}
 	if v.repo.Handle == "" {
-		view.Set("handle", rawjson.Quote("handle.invalid"))
+		view.Set("handle", quoteJSON("handle.invalid"))
 	}
 	profile := json.RawMessage(nil)
 	if local.profile != nil {
@@ -74,8 +74,8 @@ func (v *localViewer) profileViewBasic(local *localRecords) (json.RawMessage, er
 
 // updateProfile gives view the named fields of a profile record, and removes
 // those that the record doesn't have.
-func (v *localViewer) updateProfile(view *rawjson.Object, profile json.RawMessage, fields ...string) error {
-	record, err := rawjson.ParseObject(profile)
+func (v *localViewer) updateProfile(view *jsonObject, profile json.RawMessage, fields ...string) error {
+	record, err := openObject(profile)
 	if err != nil {
 		return err
 	}
@@ -123,9 +123,9 @@ func (v *localViewer) imageURL(pattern string, blob json.RawMessage) (json.RawMe
 		for _, part := range []string{pattern, did, c} {
 			cdn = strings.Replace(cdn, "%s", part, 1)
 		}
-		return rawjson.Quote(cdn), nil
+		return quoteJSON(cdn), nil
 	}
-	return rawjson.Quote("https://" + v.s.config.Hostname + "/xrpc/com.atproto.sync.getBlob?did=" + did + "&cid=" + c), nil
+	return quoteJSON("https://" + v.s.config.Hostname + "/xrpc/com.atproto.sync.getBlob?did=" + did + "&cid=" + c), nil
 }
 
 // postViews makes a postView of each post.
@@ -149,14 +149,14 @@ func (v *localViewer) postViews(posts []localRecord) ([]json.RawMessage, error) 
 }
 
 func (v *localViewer) postView(post localRecord, author json.RawMessage) (json.RawMessage, error) {
-	record, err := rawjson.ParseObject(post.value)
+	record, err := openObject(post.value)
 	if err != nil {
 		return nil, err
 	}
 	zero := json.RawMessage("0") // nobody can have seen the post yet
-	view := rawjson.Object{
-		{Name: "uri", Value: rawjson.Quote(post.uri)},
-		{Name: "cid", Value: rawjson.Quote(post.cid)},
+	view := jsonObject{
+		{Name: "uri", Value: quoteJSON(post.uri)},
+		{Name: "cid", Value: quoteJSON(post.cid)},
 		{Name: "likeCount", Value: zero},
 		{Name: "replyCount", Value: zero},
 		{Name: "repostCount", Value: zero},
@@ -173,14 +173,14 @@ func (v *localViewer) postView(post localRecord, author json.RawMessage) (json.R
 			view.Set("embed", view0)
 		}
 	}
-	view.Set("indexedAt", rawjson.Quote(post.indexedAt))
+	view.Set("indexedAt", quoteJSON(post.indexedAt))
 	return view.Encode(), nil
 }
 
 // embedView is the view of a post's embed, or nil if it is of a kind that has
 // to wait for the AppView, such as video.
 func (v *localViewer) embedView(raw json.RawMessage) (json.RawMessage, error) {
-	embed, err := rawjson.ParseObject(raw)
+	embed, err := openObject(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +192,7 @@ func (v *localViewer) embedView(raw json.RawMessage) (json.RawMessage, error) {
 	case "app.bsky.embed.record":
 		return v.recordView(embed)
 	case "app.bsky.embed.recordWithMedia":
-		media, err := rawjson.ParseObject(embed.Get("media"))
+		media, err := openObject(embed.Get("media"))
 		if err != nil {
 			return nil, err
 		}
@@ -208,7 +208,7 @@ func (v *localViewer) embedView(raw json.RawMessage) (json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
-		record, err := rawjson.ParseObject(embed.Get("record"))
+		record, err := openObject(embed.Get("record"))
 		if err != nil {
 			return nil, err
 		}
@@ -216,8 +216,8 @@ func (v *localViewer) embedView(raw json.RawMessage) (json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
-		return rawjson.Object{
-			{Name: "$type", Value: rawjson.Quote("app.bsky.embed.recordWithMedia#view")},
+		return jsonObject{
+			{Name: "$type", Value: quoteJSON("app.bsky.embed.recordWithMedia#view")},
 			{Name: "record", Value: recordView},
 			{Name: "media", Value: mediaView},
 		}.Encode(), nil
@@ -225,17 +225,17 @@ func (v *localViewer) embedView(raw json.RawMessage) (json.RawMessage, error) {
 	return nil, nil
 }
 
-func (v *localViewer) imagesView(embed rawjson.Object) (json.RawMessage, error) {
-	images, err := rawjson.ParseArray(embed.Get("images"))
+func (v *localViewer) imagesView(embed jsonObject) (json.RawMessage, error) {
+	images, err := openArray(embed.Get("images"))
 	if err != nil {
 		return nil, err
 	}
 	for i := range images {
-		image, err := rawjson.ParseObject(images[i])
+		image, err := openObject(images[i])
 		if err != nil {
 			return nil, err
 		}
-		view := rawjson.Object{}
+		view := jsonObject{}
 		for _, size := range []struct{ name, pattern string }{{"thumb", "feed_thumbnail"}, {"fullsize", "feed_fullsize"}} {
 			url, err := v.imageURL(size.pattern, image.Get("image"))
 			if err != nil {
@@ -250,18 +250,18 @@ func (v *localViewer) imagesView(embed rawjson.Object) (json.RawMessage, error) 
 		}
 		images[i] = view.Encode()
 	}
-	return rawjson.Object{
-		{Name: "$type", Value: rawjson.Quote("app.bsky.embed.images#view")},
-		{Name: "images", Value: rawjson.EncodeArray(images)},
+	return jsonObject{
+		{Name: "$type", Value: quoteJSON("app.bsky.embed.images#view")},
+		{Name: "images", Value: encodeJSONArray(images)},
 	}.Encode(), nil
 }
 
-func (v *localViewer) externalView(embed rawjson.Object) (json.RawMessage, error) {
-	external, err := rawjson.ParseObject(embed.Get("external"))
+func (v *localViewer) externalView(embed jsonObject) (json.RawMessage, error) {
+	external, err := openObject(embed.Get("external"))
 	if err != nil {
 		return nil, err
 	}
-	view := rawjson.Object{}
+	view := jsonObject{}
 	for _, name := range []string{"uri", "title", "description", "thumb"} {
 		value := external.Get(name)
 		if value != nil && name == "thumb" {
@@ -273,15 +273,15 @@ func (v *localViewer) externalView(embed rawjson.Object) (json.RawMessage, error
 			view.Set(name, value)
 		}
 	}
-	return rawjson.Object{
-		{Name: "$type", Value: rawjson.Quote("app.bsky.embed.external#view")},
+	return jsonObject{
+		{Name: "$type", Value: quoteJSON("app.bsky.embed.external#view")},
 		{Name: "external", Value: view.Encode()},
 	}.Encode(), nil
 }
 
 // recordView is the view of a quoted record, which the AppView has.
-func (v *localViewer) recordView(embed rawjson.Object) (json.RawMessage, error) {
-	ref, err := rawjson.ParseObject(embed.Get("record"))
+func (v *localViewer) recordView(embed jsonObject) (json.RawMessage, error) {
+	ref, err := openObject(embed.Get("record"))
 	if err != nil {
 		return nil, err
 	}
@@ -294,19 +294,19 @@ func (v *localViewer) recordView(embed rawjson.Object) (json.RawMessage, error) 
 		return nil, err
 	}
 	if record == nil {
-		record = rawjson.Object{
-			{Name: "$type", Value: rawjson.Quote("app.bsky.embed.record#viewNotFound")},
-			{Name: "uri", Value: rawjson.Quote(uri)},
+		record = jsonObject{
+			{Name: "$type", Value: quoteJSON("app.bsky.embed.record#viewNotFound")},
+			{Name: "uri", Value: quoteJSON(uri)},
 			{Name: "notFound", Value: json.RawMessage("true")},
 		}
 	}
-	return rawjson.Object{
-		{Name: "$type", Value: rawjson.Quote("app.bsky.embed.record#view")},
+	return jsonObject{
+		{Name: "$type", Value: quoteJSON("app.bsky.embed.record#view")},
 		{Name: "record", Value: record.Encode()},
 	}.Encode(), nil
 }
 
-func (v *localViewer) quotedRecord(uri string) (rawjson.Object, error) {
+func (v *localViewer) quotedRecord(uri string) (jsonObject, error) {
 	parsed, err := atmos.ParseATURI(uri)
 	if err != nil {
 		return nil, err
@@ -317,15 +317,15 @@ func (v *localViewer) quotedRecord(uri string) (rawjson.Object, error) {
 		if err != nil {
 			return nil, err
 		}
-		posts, err := rawjson.ParseArray(body.Get("posts"))
+		posts, err := openArray(body.Get("posts"))
 		if err != nil || len(posts) == 0 {
 			return nil, err
 		}
-		post, err := rawjson.ParseObject(posts[0])
+		post, err := openObject(posts[0])
 		if err != nil {
 			return nil, err
 		}
-		view := rawjson.Object{{Name: "$type", Value: rawjson.Quote("app.bsky.embed.record#viewRecord")}}
+		view := jsonObject{{Name: "$type", Value: quoteJSON("app.bsky.embed.record#viewRecord")}}
 		for _, field := range []struct{ from, to string }{
 			{"uri", "uri"}, {"cid", "cid"}, {"author", "author"}, {"record", "value"}, {"labels", "labels"}, {"embed", "embeds"}, {"indexedAt", "indexedAt"},
 		} {
@@ -334,7 +334,7 @@ func (v *localViewer) quotedRecord(uri string) (rawjson.Object, error) {
 				continue
 			}
 			if field.to == "embeds" {
-				value = rawjson.EncodeArray([]json.RawMessage{value})
+				value = encodeJSONArray([]json.RawMessage{value})
 			}
 			view.Set(field.to, value)
 		}
@@ -348,21 +348,21 @@ func (v *localViewer) quotedRecord(uri string) (rawjson.Object, error) {
 }
 
 // quotedView asks for a view that can be embedded as it is.
-func (v *localViewer) quotedView(method, param, uri, field, typ string) (rawjson.Object, error) {
+func (v *localViewer) quotedView(method, param, uri, field, typ string) (jsonObject, error) {
 	body, err := v.query(method, url.Values{param: {uri}})
 	if err != nil {
 		return nil, err
 	}
-	view, err := rawjson.ParseObject(body.Get(field))
+	view, err := openObject(body.Get(field))
 	if err != nil {
 		return nil, err
 	}
-	view.Set("$type", rawjson.Quote(typ))
+	view.Set("$type", quoteJSON(typ))
 	return view, nil
 }
 
 // query asks the configured AppView something as the requester.
-func (v *localViewer) query(method string, params url.Values) (rawjson.Object, error) {
+func (v *localViewer) query(method string, params url.Values) (jsonObject, error) {
 	aud, _, _ := strings.Cut(v.s.config.FallbackProxy, "#")
 	token, err := mintServiceToken(v.repo, aud, method)
 	if err != nil {
@@ -372,7 +372,10 @@ func (v *localViewer) query(method string, params url.Values) (rawjson.Object, e
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", method, err)
 	}
-	return rawjson.ParseObject(body)
+	if body, err = jsonscan.Parse(body); err != nil {
+		return nil, fmt.Errorf("%s: %w", method, err)
+	}
+	return openObject(body)
 }
 
 // insertPosts puts posts into a feed, which is sorted from new to old. One that
@@ -383,11 +386,11 @@ func (v *localViewer) insertPosts(feed []json.RawMessage, posts []localRecord) (
 		if times[i] != "" {
 			return times[i], nil
 		}
-		item, err := rawjson.ParseObject(feed[i])
+		item, err := openObject(feed[i])
 		if err != nil {
 			return "", err
 		}
-		post, err := rawjson.ParseObject(item.Get("post"))
+		post, err := openObject(item.Get("post"))
 		if err != nil {
 			return "", err
 		}
@@ -424,7 +427,7 @@ func (v *localViewer) insertPosts(feed []json.RawMessage, posts []localRecord) (
 				break
 			}
 		}
-		feed = slices.Insert(feed, at, rawjson.Object{{Name: "post", Value: views[n]}}.Encode())
+		feed = slices.Insert(feed, at, jsonObject{{Name: "post", Value: views[n]}}.Encode())
 		times = slices.Insert(times, at, post.indexedAt)
 	}
 	return feed, nil
@@ -436,7 +439,7 @@ func editMember(raw json.RawMessage, edit func(json.RawMessage) (json.RawMessage
 	if len(path) == 0 {
 		return edit(raw)
 	}
-	obj, err := rawjson.ParseObject(raw)
+	obj, err := openObject(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -455,7 +458,7 @@ func editMember(raw json.RawMessage, edit func(json.RawMessage) (json.RawMessage
 // editItems replaces the elements of an array by what edit makes of them. With
 // a nil result an element stays as it is.
 func editItems(raw json.RawMessage, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
-	items, err := rawjson.ParseArray(raw)
+	items, err := openArray(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -471,5 +474,5 @@ func editItems(raw json.RawMessage, edit func(json.RawMessage) (json.RawMessage,
 			items[i] = edited
 		}
 	}
-	return rawjson.EncodeArray(items), nil
+	return encodeJSONArray(items), nil
 }

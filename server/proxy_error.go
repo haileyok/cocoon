@@ -14,7 +14,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
 
@@ -26,7 +26,7 @@ const maxUpstreamErrorBytes = 64 << 10
 // answered it with, in the form the client gets.
 type proxyError struct {
 	status        int
-	name, message string // left out of the body when empty
+	name, message string // if empty, the client gets the status's own
 	cause         error  // for the log only
 	// header is the service's response header, if it answered.
 	header http.Header
@@ -52,23 +52,6 @@ func (e *proxyError) because(cause error) *proxyError {
 // unreachable is a service that did not answer.
 func unreachable(cause error) *proxyError {
 	return &proxyError{status: http.StatusBadGateway, name: "UpstreamFailure", message: "Upstream service unreachable", cause: cause}
-}
-
-// upstreamErrorNames are the reference's names for statuses without a usable
-// XRPC error body, by the status the client gets.
-var upstreamErrorNames = map[int][2]string{
-	http.StatusBadRequest:            {"InvalidRequest", "Invalid Request"},
-	http.StatusUnauthorized:          {"AuthenticationRequired", "Authentication Required"},
-	http.StatusForbidden:             {"Forbidden", "Forbidden"},
-	http.StatusNotFound:              {"XRPCNotSupported", "XRPC Not Supported"},
-	http.StatusNotAcceptable:         {"NotAcceptable", "Not Acceptable"},
-	http.StatusRequestEntityTooLarge: {"PayloadTooLarge", "Payload Too Large"},
-	http.StatusUnsupportedMediaType:  {"UnsupportedMediaType", "Unsupported Media Type"},
-	http.StatusTooManyRequests:       {"RateLimitExceeded", "Rate Limit Exceeded"},
-	http.StatusNotImplemented:        {"MethodNotImplemented", "Method Not Implemented"},
-	http.StatusBadGateway:            {"UpstreamFailure", "Upstream Failure"},
-	http.StatusServiceUnavailable:    {"NotEnoughResources", "Not Enough Resources"},
-	http.StatusGatewayTimeout:        {"UpstreamTimeout", "Upstream Timeout"},
 }
 
 var jsonContentType = regexp.MustCompile(`(?i)application/(?:\w+\+)?json`)
@@ -99,13 +82,6 @@ func readUpstreamError(resp *http.Response) *proxyError {
 		}
 	} else if resp.ContentLength >= 0 && resp.ContentLength <= maxUpstreamErrorBytes {
 		_, _ = io.Copy(io.Discard, limited) // so that the connection can be used again
-	}
-	defaults := upstreamErrorNames[e.status]
-	if e.name == "" {
-		e.name = defaults[0]
-	}
-	if e.message == "" {
-		e.message = defaults[1]
 	}
 	return e
 }
@@ -141,7 +117,7 @@ func decodeUpstreamBody(body []byte, encoding string, limit int64) (decoded []by
 // can't reach or resolve is ours to look into.
 func (s *Server) writeProxyError(e echo.Context, err error) error {
 	if errors.Is(e.Request().Context().Err(), context.Canceled) {
-		return helpers.ServerError(e, nil) // which answers 499: the client went away
+		return xrpc.InternalError(e, nil) // which answers 499: the client went away
 	}
 	var failed *proxyError
 	answered := errors.As(err, &failed)
@@ -152,11 +128,11 @@ func (s *Server) writeProxyError(e echo.Context, err error) error {
 	s.logger.Log(e.Request().Context(), level, message, "name", "proxy",
 		"path", e.Request().URL.Path, "atproto_proxy", e.Request().Header.Get("atproto-proxy"), "error", err)
 	if !answered {
-		return writeXRPCError(e, http.StatusInternalServerError, "InternalServerError", "Internal Server Error")
+		return xrpc.InternalError(e, nil)
 	}
 	if failed.raw != nil {
 		e.Response().Header().Set("Content-Encoding", failed.header.Get("Content-Encoding"))
-		return e.Blob(failed.status, echo.MIMEApplicationJSON, failed.raw)
+		return e.Blob(failed.status, "application/json; charset=utf-8", failed.raw)
 	}
-	return writeXRPCError(e, failed.status, failed.name, failed.message)
+	return xrpc.Fail(e, failed.status, failed.name, failed.message)
 }

@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/haileyok/cocoon/internal/rawjson"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
@@ -35,7 +34,7 @@ func visiblePreferences(stored []preference, fullAccess bool, now time.Time) []p
 			continue
 		}
 		if p.typ == personalDetailsPref && birthDate == "" {
-			obj, _ := rawjson.ParseObject(p.value)
+			obj, _ := openObject(p.value)
 			birthDate, _ = obj.String("birthDate")
 		}
 		if p.allowed(fullAccess) {

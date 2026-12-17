@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/haileyok/cocoon/internal/rawjson"
 	"github.com/jcalabro/atmos"
 )
 
@@ -84,13 +83,13 @@ func renderReplies(replies []threadReply, parent string) []json.RawMessage {
 	return views
 }
 
-func renderThreadPost(view json.RawMessage, replies []json.RawMessage) rawjson.Object {
-	post := rawjson.Object{
-		{Name: "$type", Value: rawjson.Quote(threadViewPost)},
+func renderThreadPost(view json.RawMessage, replies []json.RawMessage) jsonObject {
+	post := jsonObject{
+		{Name: "$type", Value: quoteJSON(threadViewPost)},
 		{Name: "post", Value: view},
 	}
 	if len(replies) > 0 {
-		post.Set("replies", rawjson.EncodeArray(replies))
+		post.Set("replies", encodeJSONArray(replies))
 	}
 	return post
 }
@@ -115,7 +114,7 @@ func mergeThread(v *localViewer, body []byte, local *localRecords) ([]byte, erro
 	if scan.root == nil || len(scan.found) == 0 {
 		return nil, nil
 	}
-	root, err := rawjson.ParseObject(scan.root)
+	root, err := openObject(scan.root)
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +143,7 @@ func mergeThread(v *localViewer, body []byte, local *localRecords) ([]byte, erro
 		delete(scan.parents, place.uri) // a post is in a thread only once
 		merged = append(merged, body[done:place.at]...)
 		done = place.at
-		list := rawjson.EncodeArray(views)
+		list := encodeJSONArray(views)
 		switch place.replies {
 		case noReplies:
 			merged = append(append(merged, `,"replies":`...), list...)
@@ -264,7 +263,7 @@ func (t *threadScan) view(root bool) error {
 	if err != nil {
 		return err
 	}
-	if typ, _ := rawjson.String(typ); typ != threadViewPost {
+	if typ, _ := jsonString(typ); typ != threadViewPost {
 		t.found = t.found[:before]
 		return nil
 	}
@@ -274,7 +273,7 @@ func (t *threadScan) view(root bool) error {
 	if root {
 		t.root = post
 	}
-	view, err := rawjson.ParseObject(post)
+	view, err := openObject(post)
 	if err != nil {
 		return err
 	}
@@ -358,5 +357,5 @@ func missingThread(v *localViewer, local *localRecords) ([]byte, error) {
 			thread.Set("parent", parent)
 		}
 	}
-	return rawjson.Object{{Name: "thread", Value: thread.Encode()}}.Encode(), nil
+	return jsonObject{{Name: "thread", Value: thread.Encode()}}.Encode(), nil
 }

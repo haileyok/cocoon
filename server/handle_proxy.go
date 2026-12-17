@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
@@ -159,11 +160,11 @@ func (s *Server) handleProxy(e echo.Context) error {
 func (s *Server) authorizeProxy(e echo.Context) (method string, target proxyTarget, ok bool, err error) {
 	method, ok = xrpcMethod(e)
 	if !ok {
-		return "", proxyTarget{}, false, writeInvalidRequest(e, "invalid xrpc method")
+		return "", proxyTarget{}, false, xrpc.InvalidRequest(e, "invalid xrpc method")
 	}
 	// Account management is never proxied, whoever is asking.
 	if isProtectedMethod(method) {
-		return "", proxyTarget{}, false, writeXRPCError(e, http.StatusBadRequest, "InvalidToken", "Bad token method")
+		return "", proxyTarget{}, false, xrpc.Fail(e, http.StatusBadRequest, "InvalidToken", "Bad token method")
 	}
 	target, err = s.proxyTargetFor(e.Request(), method)
 	if err != nil {

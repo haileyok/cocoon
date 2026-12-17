@@ -49,7 +49,7 @@ func TestProxyRebuildsUpstreamErrors(t *testing.T) {
 		{"502 page", 502, "text/html", "", `<html>`, 502, `{"error":"UpstreamFailure","message":"Upstream Failure"}`, ""},
 		{"503", 503, "text/plain", "", ``, 503, `{"error":"NotEnoughResources","message":"Not Enough Resources"}`, ""},
 		{"504", 504, "", "", ``, 504, `{"error":"UpstreamTimeout","message":"Upstream Timeout"}`, ""},
-		{"unknown status", 520, "text/html", "", `<html>`, 520, `{}`, ""},
+		{"unknown status", 520, "text/html", "", `<html>`, 520, `{"error":"InternalServerError","message":"Internal Server Error"}`, ""},
 		{"gzip", 400, jsonType, "gzip", gzipped(`{"error":"Foo","message":"bar"}`), 400, `{"error":"Foo","message":"bar"}`, ""},
 		{"broken gzip", 400, jsonType, "gzip", `nope`, 400, `{"error":"InvalidRequest","message":"Invalid Request"}`, ""},
 		{"only the client can decode it", 400, jsonType, "br", `brotli`, 400, `brotli`, "br"},
@@ -73,7 +73,7 @@ func TestProxyRebuildsUpstreamErrors(t *testing.T) {
 			})
 			for _, method := range []string{"GET", "POST"} {
 				w := serve(s, method, "/xrpc/app.bsky.example.method", "", auth)
-				if w.Code != tc.wantStatus || strings.TrimSpace(w.Body.String()) != tc.want || w.Header().Get("Content-Type") != jsonType {
+				if w.Code != tc.wantStatus || strings.TrimSpace(w.Body.String()) != tc.want || w.Header().Get("Content-Type") != "application/json; charset=utf-8" {
 					t.Errorf("%s: got %d %.200s %v\nwant %d %s", method, w.Code, w.Body, w.Header(), tc.wantStatus, tc.want)
 				}
 				if got := w.Header().Get("Content-Encoding"); got != tc.wantEncoding {
