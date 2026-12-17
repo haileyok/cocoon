@@ -379,7 +379,7 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 	t.Cleanup(func() { accountDeletionBatch = batch })
 	ctx := context.Background()
 	left := []string{
-		"blocks", "records", "public_blob_refs", "public_blob_indices", "blobs", "account_deletions",
+		"blocks", "records", "public_blob_refs", "public_blob_indices", "blobs", "takedowns", "account_deletions",
 		"space_records", "space_record_blobs", "space_record_oplogs", "memberspace_members", "space_writers",
 	}
 	eachBackend(t, func(t *testing.T, backend string) {
@@ -403,6 +403,7 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 							&models.Record{Did: owner, Nsid: "a.b.c", Rkey: key},
 							&models.PublicBlobRef{Did: owner, Nsid: "a.b.c", Rkey: key, BlobCid: key},
 							&blob,
+							&models.Takedown{Did: owner, Subject: key},
 							&models.SpaceRecord{Uri: owner + key, Did: owner, Space: "s", Collection: "a.b.c", Rkey: key, Value: []byte("x")},
 							&models.SpaceRecordBlob{Did: owner, BlobCid: "same", RecordUri: owner + key},
 							&models.SpaceRecordOplog{Did: owner, Space: "s", Rev: "1", Idx: i, Uri: owner + key},
