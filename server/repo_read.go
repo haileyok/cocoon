@@ -17,9 +17,11 @@ import (
 // carType is the media type of a CAR.
 const carType = "application/vnd.ipld.car"
 
-// repoReaderKey is the echo context key of the DID of the account that a sync
-// read is signed in as, if it is.
+// repoReaderKey is the echo context key of the request's repoReader.
 const repoReaderKey = "repoReader"
+
+// repoReader is the account that a sync read is signed in as.
+type repoReader struct{ did string }
 
 // isSyncRead tells the reads of com.atproto.sync from those of com.atproto.repo.
 func isSyncRead(e echo.Context) bool {
@@ -36,7 +38,8 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 	session := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(func(e echo.Context) error {
 		// Only an account's own session, not a token it signed for a service.
 		if kind := e.Get("credentialKind"); kind == credentialLegacyAccess || kind == credentialOAuth {
-			e.Set(repoReaderKey, e.Get("did"))
+			did, _ := e.Get("did").(string)
+			e.Set(repoReaderKey, repoReader{did: did})
 		}
 		return next(e)
 	}))
@@ -139,7 +142,7 @@ func (s *Server) repoForRead(e echo.Context, ident string) (*servedRepo, error) 
 		return nil, err
 	}
 	takenDown := repo.TakedownRef != nil
-	if !takenDown && !repo.Deactivated || e.Get(repoReaderKey) == repo.Did {
+	if !takenDown && !repo.Deactivated || e.Get(repoReaderKey) == (repoReader{did: repo.Did}) {
 		return repo, nil
 	}
 	if takenDown || isSyncRead(e) {
