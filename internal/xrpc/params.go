@@ -33,6 +33,12 @@ func parseParams(e echo.Context, m *lexicon.Method) (*lexicon.Params, error) {
 // wrong before anything after it runs, authentication included: the reference
 // validates parameters first. GetParams in the handler then returns what was
 // parsed here.
+//
+// It also rewrites a query that others would read differently (see
+// lexicon.PlainQuery), so that e.QueryParam names the same value as GetParams to
+// whatever comes after. A check that uses one and a handler that uses the other
+// would otherwise let "did=&did=X" through, as none to the first and X to the
+// second.
 func CheckParams(m *lexicon.Method) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(e echo.Context) error {
@@ -41,6 +47,15 @@ func CheckParams(m *lexicon.Method) echo.MiddlewareFunc {
 				return Write(e, err)
 			}
 			e.Set(paramsKey, p)
+			r := e.Request()
+			if q := lexicon.PlainQuery(r.URL.RawQuery); q != r.URL.RawQuery {
+				if e.Get(originalURIKey) == nil {
+					e.Set(originalURIKey, r.URL.String())
+				}
+				u := *r.URL
+				u.RawQuery = q
+				r.URL = &u
+			}
 			return next(e)
 		}
 	}
