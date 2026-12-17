@@ -328,7 +328,7 @@ func TestBlobTakedown(t *testing.T) {
 				if shown && (rec.Code != 200 || rec.Body.String() != "a picture") {
 					t.Errorf("%s, getBlob by %s: %d %s", what, who, rec.Code, rec.Body)
 				} else if !shown {
-					w.expect(what+", getBlob by "+who, did, rec.Code, rec.Body.String(), 400, `{"error":"BlobNotFound","message":"Blob not found"}`)
+					w.expect(what+", getBlob by "+who, did, rec.Code, rec.Body.String(), 400, `{"error":"InvalidRequest","message":"Blob not found"}`)
 				}
 			}
 		}

@@ -107,7 +107,7 @@ func TestGetBlobLarge(t *testing.T) {
 func TestGetBlobFreedBeforeItIsRead(t *testing.T) {
 	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
 		c := publishBlob(t, s, acct, "gone soon", "text/plain")
-		blob, err := s.getPublicBlob(t.Context(), acct.Did, cidutil.KeyOf(c), false)
+		blob, err := s.getPublicBlob(t.Context(), acct.Did, cidutil.KeyOf(c))
 		if err != nil {
 			t.Fatal(err)
 		}

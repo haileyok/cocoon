@@ -36,13 +36,17 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
-	operator, err := s.readerIsOperator(e)
+	blob, err := s.getPublicBlob(ctx, repo.Did, c)
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
-	blob, err := s.getPublicBlob(ctx, repo.Did, c, operator)
-	if err != nil {
-		return xrpc.Write(e, err)
+	if blob.TakenDown {
+		if operator, err := s.readerIsOperator(e); err != nil {
+			return xrpc.Write(e, err)
+		} else if !operator {
+			// The reference doesn't name this error BlobNotFound.
+			return xrpc.InvalidRequest(e, "Blob not found")
+		}
 	}
 
 	h := e.Response().Header()
@@ -114,7 +118,8 @@ type publicBlob struct {
 	Storage  string
 	MimeType *string // nil if it was uploaded before types were kept
 	Size     *int64  // nil if it isn't known without reading it
-	// HiddenKey is where S3 has the file of a blob that is taken down.
+	// TakenDown blobs are for the operator only. HiddenKey is where S3 has one.
+	TakenDown bool
 	HiddenKey string
 }
 
@@ -139,16 +144,16 @@ func (b *publicBlob) contentType() string {
 
 // getPublicBlob returns the account's blob, or errBlobNotFound if there is none
 // that anyone may read. It goes by the same references as listBlobs: an upload
-// alone isn't public. One that is taken down is only found for the operator.
-func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key, operator bool) (*publicBlob, error) {
+// alone isn't public. The caller has to look at TakenDown.
+func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key) (*publicBlob, error) {
 	var blob publicBlob
 	if err := s.db.Raw(ctx, `SELECT id, storage, mime_type,
 			COALESCE(size, (SELECT SUM(LENGTH(data)) FROM blob_parts WHERE blob_id = blobs.id)) AS size,
-			COALESCE(t.s3_key, '') AS hidden_key
+			t.did IS NOT NULL AS taken_down, COALESCE(t.s3_key, '') AS hidden_key
 		FROM blobs LEFT JOIN takedowns t ON t.did = blobs.did AND t.subject = ?
-		WHERE blobs.did = ? AND cid = ? AND (t.did IS NULL OR ?) AND EXISTS (
+		WHERE blobs.did = ? AND cid = ? AND EXISTS (
 			SELECT 1 FROM public_blob_refs WHERE did = blobs.did AND blob_cid = ?
-		) ORDER BY id LIMIT 1`, nil, c.String(), did, c.Bytes(), operator, c.String()).Scan(&blob).Error; err != nil {
+		) ORDER BY id LIMIT 1`, nil, c.String(), did, c.Bytes(), c.String()).Scan(&blob).Error; err != nil {
 		return nil, fmt.Errorf("looking up blob: %w", err)
 	}
 	if blob.ID == 0 {
