@@ -225,6 +225,14 @@ type sessionClaims struct {
 
 func (c *sessionClaims) isRefresh() bool { return c.Scope == refreshScope }
 
+func (c *sessionClaims) isAccess() bool {
+	switch c.Scope {
+	case accessScope, takendownScope, appPassScope, appPassPrivilegedScope:
+		return true
+	}
+	return false
+}
+
 func (s *Server) signSessionTokens(sess *models.Session, refreshID string, now time.Time) (*Session, error) {
 	access, err := s.signSessionToken(jwt.MapClaims{
 		"scope": sess.Scope,
@@ -254,7 +262,9 @@ func (s *Server) signSessionTokens(sess *models.Session, refreshID string, now t
 
 func (s *Server) signSessionToken(claims jwt.MapClaims) (string, error) {
 	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
-	token.Header["kid"] = s.publicKid
+	if claims["scope"] != refreshScope {
+		token.Header["kid"] = s.publicKid
+	}
 	return token.SignedString(s.privateKey)
 }
 
@@ -272,6 +282,9 @@ func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 	if !ok {
 		return nil, errNotSessionToken
 	}
+	if claims["aud"] != s.config.Did {
+		return nil, errors.New("a session token for another server")
+	}
 	c, err := sessionClaimsFrom(claims)
 	if err != nil {
 		return nil, err
@@ -280,6 +293,7 @@ func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 	return c, nil
 }
 
+// errNotSessionToken is for tokens this server signed for something else.
 var errNotSessionToken = errors.New("not a session token")
 
 // sessionClaimsFrom reads a session token's claims. Tokens issued before

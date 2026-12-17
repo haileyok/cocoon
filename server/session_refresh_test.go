@@ -301,6 +301,15 @@ func TestSessionTokenErrors(t *testing.T) {
 		forged := func(token string) string {
 			return token[:strings.LastIndexByte(token, '.')+1] + strings.Repeat("A", 86)
 		}
+		altered := func(token, claim string, value any) string {
+			claims := jwt.MapClaims(tokenClaims(t, token))
+			claims[claim] = value
+			signed, err := s.signSessionToken(claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return signed
+		}
 		for _, tc := range []struct {
 			what, verb, method, token string
 			code                      int
@@ -310,6 +319,12 @@ func TestSessionTokenErrors(t *testing.T) {
 			{"access with a refresh token", "GET", "getSession", sess.RefreshToken, 400, "InvalidToken", "Token could not be verified"},
 			{"forged access token", "GET", "getSession", forged(sess.AccessToken), 400, "InvalidToken", "Token could not be verified"},
 			{"forged refresh token", "POST", "refreshSession", forged(sess.RefreshToken), 400, "InvalidToken", "Token could not be verified"},
+			{"another server's access token", "GET", "getSession", altered(sess.AccessToken, "aud", "did:web:other.test"), 400, "InvalidToken", "Token could not be verified"},
+			{"another server's refresh token", "POST", "refreshSession", altered(sess.RefreshToken, "aud", "did:web:other.test"), 400, "InvalidToken", "Token could not be verified"},
+			{"sign-out from another server", "POST", "deleteSession", altered(sess.RefreshToken, "aud", "did:web:other.test"), 400, "InvalidToken", "Token could not be verified"},
+			{"access with another scope", "GET", "getSession", altered(sess.AccessToken, "scope", "x"), 400, "InvalidToken", "Bad token scope"},
+			{"sign-out with another scope", "POST", "deleteSession", altered(sess.AccessToken, "scope", "x"), 400, "InvalidToken", "Token could not be verified"},
+			{"a token bound to a key", "GET", "getSession", altered(sess.AccessToken, "cnf", map[string]any{"jkt": "x"}), 400, "InvalidToken", "Malformed token"},
 			{"not a token", "GET", "getSession", "x", 400, "InvalidToken", "Token could not be verified"},
 			{"refresh with no token", "POST", "refreshSession", "x", 400, "InvalidToken", "Token could not be verified"},
 			{"sign-out with a forged token", "POST", "deleteSession", forged(sess.RefreshToken), 400, "InvalidToken", "Token could not be verified"},

@@ -22,7 +22,9 @@ const (
 func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, token string) error {
 	ctx := e.Request().Context()
 	claims, err := s.parseSessionToken(token)
-	if err != nil {
+	if errors.Is(err, errNotSessionToken) {
+		return xrpc.InvalidToken(e, "Malformed token")
+	} else if err != nil {
 		return errUnverifiedToken(e)
 	}
 	e.Set("token", token)
@@ -33,6 +35,9 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 	// refresh token, and may well do it late, so as in the reference neither
 	// an expired token nor a session that is already over is an error.
 	if e.Path() == deleteSessionRoute {
+		if !claims.isRefresh() && !claims.isAccess() {
+			return errUnverifiedToken(e)
+		}
 		e.Set("credentialKind", credentialLegacyAccess)
 		if claims.isRefresh() {
 			e.Set("credentialKind", credentialLegacyRefresh)
