@@ -1,17 +1,22 @@
 package server
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
+	"io"
 	"net/http"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/firehose"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/atmos/cbor"
 	"gorm.io/gorm"
 )
 
@@ -254,6 +259,77 @@ func TestSubscribeReposFromTheStart(t *testing.T) {
 		}
 		if got := first(0); got != "#info" {
 			t.Errorf("cursor 0 with an unknown start got %s first, want the notice", got)
+		}
+	})
+}
+
+// The fields of #commit and #sync that cocoon used to write differently from
+// the reference, as they arrive at a consumer.
+func TestSubscribeReposCommitFrames(t *testing.T) {
+	zone := time.Local
+	time.Local = time.FixedZone("elsewhere", 3*60*60)
+	t.Cleanup(func() { time.Local = zone })
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		c := dialSubscribeRepos(t, startSubscribeReposServer(t, s), new(int64))
+		defer c.Close()
+		_, record := blobRecord(t, "attached")
+		uploadTestBlob(t, s, acct, "attached")
+		mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("k"), Record: &record})
+		mustApply(t, s, acct.Did, Op{Type: OpTypeDelete, Collection: "app.bsky.feed.post", Rkey: strPtr("k")})
+		repo := mustRepoActor(t, s, acct.Did)
+		head, err := cbor.ParseCIDBytes(repo.Root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.emitRepoSync(t.Context(), acct.Did, repo.Rev, head); err != nil {
+			t.Fatal(err)
+		}
+
+		times := regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$`)
+		var ops []string
+		for {
+			f := readWSFrame(t, c)
+			body, err := cbor.Unmarshal(f.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := body.(map[string]any)
+			if at, _ := m["time"].(string); !times.MatchString(at) {
+				t.Errorf("%s has time %q", f.header.MsgType, at)
+			} else if sent, err := time.Parse(time.RFC3339, at); err != nil || time.Since(sent).Abs() > time.Minute {
+				t.Errorf("%s has time %s, which is not now", f.header.MsgType, at)
+			}
+			if f.header.MsgType == "#sync" && len(ops) == 2 {
+				return
+			}
+			if f.header.MsgType != "#commit" {
+				continue
+			}
+			if blobs, ok := m["blobs"].([]any); !ok || len(blobs) != 0 {
+				t.Errorf("#commit has blobs %v, want []", m["blobs"])
+			}
+			op := m["ops"].([]any)[0].(map[string]any)
+			ops = append(ops, op["action"].(string))
+			if op["action"] != "delete" {
+				continue
+			}
+			prev := op["prev"].(cbor.CID)
+			r, err := carutil.NewReader(bytes.NewReader(m["blocks"].([]byte)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for {
+				b, err := r.Next()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if b.CID == prev {
+					t.Error("the #commit of a delete holds the deleted record")
+				}
+			}
 		}
 	})
 }

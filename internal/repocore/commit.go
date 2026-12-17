@@ -168,15 +168,15 @@ func (refs LeafRefs) Apply(ops []*Op) {
 }
 
 // CommitCAR is the firehose #commit's blocks: the new commit, the record
-// each create or update wrote and each delete removed, every block the
+// each create or update wrote, every block the
 // commit wrote that it did not also supersede (removed, from
 // RemovedBlocks: eg a record version a later op in the batch replaced),
 // and every node on the path to each key an op wrote in the new tree, as
 // the reference PDS sends a covering proof for every write. Those nodes are
 // what a consumer needs to invert the commit, and every commit carries
 // the tree's root, even one that changed no node or has no ops; indigo wrote them because it marked
-// them dirty, atmos writes only nodes whose content changed. bs must still
-// hold the records deletes removed.
+// them dirty, atmos writes only nodes whose content changed. Like the
+// reference PDS, it leaves out the records that deletes removed.
 func CommitCAR(bs *recording_blockstore.RecordingBlockstore, newCommit, newData cbor.CID, ops []*Op, removed []cbor.CID) ([]byte, error) {
 	hb, err := carutil.Header(newCommit)
 	if err != nil {
@@ -200,13 +200,8 @@ func CommitCAR(bs *recording_blockstore.RecordingBlockstore, newCommit, newData 
 		return write(c, data)
 	}
 	for _, op := range ops {
-		switch {
-		case op.IsCreate() || op.IsUpdate():
+		if op.IsCreate() || op.IsUpdate() {
 			if err := put(*op.Value); err != nil {
-				return nil, err
-			}
-		case op.IsDelete():
-			if err := put(*op.Prev); err != nil {
 				return nil, err
 			}
 		}

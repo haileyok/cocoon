@@ -14,6 +14,7 @@ import (
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/metrics"
@@ -364,18 +365,6 @@ func treeGet(t *mst.Tree, path string) (*cbor.CID, error) {
 
 func lexLink(c cbor.CID) lextypes.LexCIDLink { return lextypes.LexCIDLink{Link: c.String()} }
 
-// blobLink is the #commit blobs entry for a blob-accounting key. A key atmos
-// cannot represent (a CIDv0 ref in a record an older cocoon stored) has no
-// atmos link and is left out of the deprecated blobs list rather than failing
-// the write.
-func blobLink(k cidutil.Key) (lextypes.LexCIDLink, bool) {
-	c, ok := k.CID()
-	if !ok {
-		return lextypes.LexCIDLink{}, false
-	}
-	return lexLink(c), true
-}
-
 func (rm *RepoMan) applyWrites(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error) ([]ApplyWriteResult, error) {
 	results, _, err := rm.applyWritesMode(ctx, urepo, writes, swapCommit, authorize, false)
 	return results, err
@@ -671,19 +660,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	// create a buffer for dumping our new cbor into
 	buf, err := repocore.CommitCAR(bs, newroot, newData, ops, removedCids)
 	if err == nil && len(buf) > maxCommitBytes {
-		// The records deletes removed are extra, and the reference never
-		// sends them: without them it may fit. An op without a Prev is
-		// still given its proof.
-		lean := slices.Clone(ops)
-		for i, op := range lean {
-			if op.IsDelete() {
-				lean[i] = &repocore.Op{Path: op.Path}
-			}
-		}
-		buf, err = repocore.CommitCAR(bs, newroot, newData, lean, removedCids)
-		if err == nil && len(buf) > maxCommitBytes {
-			err = errCommitTooBig
-		}
+		err = errCommitTooBig
 	}
 	if err != nil {
 		return nil, nil, err
@@ -731,9 +708,10 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			Since:    since,
 			Commit:   lexLink(newroot),
 			PrevData: gt.Some(prevDataLink),
-			Time:     time.Now().Format(time.RFC3339Nano),
+			Time:     httpclient.FormatISO8601(time.Now()),
 			Ops:      repoOps,
 			TooBig:   false,
+			Blobs:    nil, // deprecated, and always empty in the reference too
 		},
 	}
 	var s3Deletes []cidutil.Key
@@ -751,7 +729,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			return err
 		}
 		var err error
-		event.RepoCommit.Blobs, s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, rev, entries, drops)
+		s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, rev, entries, drops)
 		if err != nil {
 			return err
 		}
@@ -1044,12 +1022,10 @@ func replacePublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record,
 // "" deletes the record). drops are records a repair removes from the tree
 // (deleted like entries, at keys no write can name). Writes and drops are
 // counted together, so a blob a write reuses keeps its reference when a drop
-// releases it. It returns the writes' blobs for #commit's blobs list (drops
-// are not ops), the blobs whose S3 objects to delete once the transaction
-// commits, and the writes' carried-over references to blobs the account does
-// not store.
-func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries, drops []models.Record) ([]lextypes.LexCIDLink, []cidutil.Key, []carriedOverMissing, error) {
-	var blobs []lextypes.LexCIDLink
+// releases it. It returns the blobs whose S3 objects to delete once the
+// transaction commits, and the writes' carried-over references to blobs the
+// account does not store.
+func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries, drops []models.Record) ([]cidutil.Key, []carriedOverMissing, error) {
 	var s3Deletes []cidutil.Key
 	var missing []carriedOverMissing
 	err := database.Transaction(ctx, func(tx *db.DB) error {
@@ -1073,7 +1049,7 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 		// path the batch ends by deleting.
 		var paths []string
 		pathMissing := make(map[string][]carriedOverMissing)
-		for i, entry := range slices.Concat(entries, drops) {
+		for _, entry := range slices.Concat(entries, drops) {
 			if entry.Did != did {
 				return fmt.Errorf("record DID does not match repository")
 			}
@@ -1110,14 +1086,6 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 				if err := tx.Delete(ctx, &entry, nil).Error; err != nil {
 					return err
 				}
-				if i >= len(entries) {
-					continue // a repair drop: no #commit op
-				}
-				for _, c := range previous {
-					if l, ok := blobLink(c); ok {
-						blobs = append(blobs, l)
-					}
-				}
 				continue
 			}
 			if err := tx.Create(ctx, &entry, []clause.Expression{clause.OnConflict{
@@ -1128,9 +1096,6 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 			for _, c := range current {
 				deltas[c]++
 				keep[c] = true
-				if l, ok := blobLink(c); ok {
-					blobs = append(blobs, l)
-				}
 			}
 		}
 		missing = nil
@@ -1180,9 +1145,9 @@ func indexRecords(ctx context.Context, database *db.DB, did, rev string, entries
 		return nil
 	})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	return blobs, s3Deletes, missing, nil
+	return s3Deletes, missing, nil
 }
 
 // swapKey is the key of a CID read from the repo, for comparing with a swap.

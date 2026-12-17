@@ -10,6 +10,7 @@ import (
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/recording_blockstore"
@@ -144,7 +145,7 @@ func (r *repoRepair) syncEvent() (*firehose.Event, error) {
 		return nil, err
 	}
 	return &firehose.Event{RepoSync: &comatproto.SyncSubscribeRepos_Sync{
-		DID: r.repo.did, Rev: r.rev, Blocks: car, Time: time.Now().Format(time.RFC3339Nano),
+		DID: r.repo.did, Rev: r.rev, Blocks: car, Time: httpclient.FormatISO8601(time.Now()),
 	}}, nil
 }
 
@@ -203,7 +204,7 @@ func (s *Server) repairRepoHead(ctx context.Context, repo models.Repo, opts repa
 		}
 		if len(repair.drop) > 0 {
 			var err error
-			if _, s3Deletes, _, err = indexRecords(ctx, tx, repo.Did, repair.rev, nil, repair.deletes()); err != nil {
+			if s3Deletes, _, err = indexRecords(ctx, tx, repo.Did, repair.rev, nil, repair.deletes()); err != nil {
 				return err
 			}
 		}
