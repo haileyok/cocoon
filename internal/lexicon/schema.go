@@ -31,12 +31,12 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/clipperhouse/uax29/v2/graphemes"
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/jsonscan"
 	"github.com/haileyok/cocoon/lexicons"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
-	"github.com/rivo/uniseg"
 )
 
 type schemaType uint8
@@ -415,17 +415,27 @@ var formats = map[string]struct {
 	check func(string) bool
 }{
 	"at-identifier": {"AT identifier", valid(atmos.ParseATIdentifier)},
-	"at-uri":        {"at-uri", valid(atmos.ParseATURI)},
+	"at-uri":        {"at-uri", isATURI},
 	"cid":           {"CID string", isCanonicalCID},
 	"datetime":      {"datetime", isDatetime},
 	"did":           {"DID", valid(atmos.ParseDID)},
 	"handle":        {"handle", valid(atmos.ParseHandle)},
-	"language":      {"language", valid(atmos.ParseLanguage)},
+	"language":      {"language", isLanguage},
 	"nsid":          {"NSID", valid(atmos.ParseNSID)},
 	"record-key":    {"record key", valid(atmos.ParseRecordKey)},
-	"space-ref":     {"space-ref", valid(atmos.ParseSpaceRef)},
+	"space-ref":     {"space-ref", isSpaceRef},
 	"tid":           {"TID string", valid(atmos.ParseTID)},
 	"uri":           {"uri", isURI},
+}
+
+// countGraphemes counts grapheme clusters by the rules of Unicode 17, as the
+// reference's Intl.Segmenter does.
+func countGraphemes(s string) int {
+	n := 0
+	for g := graphemes.FromString(s); g.Next(); {
+		n++
+	}
+	return n
 }
 
 // checkString checks a decoded string.
@@ -446,7 +456,7 @@ func (s *schema) checkString(v string) *issue {
 		// The reference reports the UTF-16 length when that alone settles it.
 		n := jsonscan.UTF16Len([]byte(v))
 		if n >= s.minGraphemes {
-			n = uniseg.GraphemeClusterCount(v)
+			n = countGraphemes(v)
 		}
 		if n < s.minGraphemes {
 			return issueTooSmall("grapheme", strconv.Itoa(s.minGraphemes), strconv.Itoa(n))
@@ -454,7 +464,7 @@ func (s *schema) checkString(v string) *issue {
 	}
 	// A string has at most as many graphemes as bytes.
 	if s.maxGraphemes >= 0 && len(v) > s.maxGraphemes {
-		if n := uniseg.GraphemeClusterCount(v); n > s.maxGraphemes {
+		if n := countGraphemes(v); n > s.maxGraphemes {
 			return issueTooBig("grapheme", strconv.Itoa(s.maxGraphemes), strconv.Itoa(n))
 		}
 	}
