@@ -72,6 +72,10 @@ func (lg *loadgen) singleOp(name string) opFunc {
 		return spaceAt(88)
 	case "createRecord":
 		return func(ctx context.Context, r *rand.Rand) { lg.createRecord(ctx, r, acct(r)) }
+	case "createRecord.one": // every client writes to the same account
+		return func(ctx context.Context, r *rand.Rand) { lg.createRecord(ctx, r, lg.normal[0]) }
+	case "createRecord.big": // likewise, and it is the largest
+		return func(ctx context.Context, r *rand.Rand) { lg.createRecord(ctx, r, lg.big[len(lg.big)-1]) }
 	case "getLatestCommit":
 		return func(ctx context.Context, r *rand.Rand) {
 			lg.get(ctx, "sync.getLatestCommit", "com.atproto.sync.getLatestCommit", url.Values{"did": {acct(r).DID}})
