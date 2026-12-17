@@ -186,18 +186,24 @@ func newSignupWorld(t *testing.T, mdb *modelDB, kind string) *signupWorld {
 		t.Fatal(err)
 	}
 	if kind == "brought" {
-		did := broughtDid
-		kem := testBroughtKem()
-		for _, row := range []any{
-			&models.ReservedKey{KeyDid: w.broughtKey.PublicKey().DIDKey(), Did: &did, PrivateKey: w.broughtKey.Bytes(), CreatedAt: time.Now()},
-			&models.ReservedKemKey{KeyDid: kem.PublicKey().DIDKey(), Did: &did, PrivateKey: kem.Bytes(), CreatedAt: time.Now()},
-		} {
-			if err := w.s.db.Create(ctx, row, nil).Error; err != nil {
-				t.Fatal(err)
-			}
-		}
+		w.reserveBroughtKeys()
 	}
 	return w
+}
+
+// reserveBroughtKeys stores the keys that the brought DID's document names.
+func (w *signupWorld) reserveBroughtKeys() {
+	w.t.Helper()
+	did := broughtDid
+	kem := testBroughtKem()
+	for _, row := range []any{
+		&models.ReservedKey{KeyDid: w.broughtKey.PublicKey().DIDKey(), Did: &did, PrivateKey: w.broughtKey.Bytes(), CreatedAt: time.Now()},
+		&models.ReservedKemKey{KeyDid: kem.PublicKey().DIDKey(), Did: &did, PrivateKey: kem.Bytes(), CreatedAt: time.Now()},
+	} {
+		if err := w.s.db.Create(context.Background(), row, nil).Error; err != nil {
+			w.t.Fatal(err)
+		}
+	}
 }
 
 var testBroughtKey = sync.OnceValue(func() *atcrypto.K256PrivateKey {

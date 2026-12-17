@@ -440,7 +440,7 @@ func (w *world) checkAll() {
 	for _, a := range w.accts {
 		known[a.did] = true
 	}
-	for _, table := range []string{"repos", "actors", "blocks", "records", "blobs", "public_blob_refs", "public_blob_indices", "tokens", "refresh_tokens"} {
+	for _, table := range []string{"repos", "actors", "blocks", "records", "blobs", "public_blob_refs", "public_blob_indices", "tokens", "refresh_tokens", "account_deletions"} {
 		w.rows("SELECT DISTINCT did FROM "+table, nil, func(scan func(...any) error) error {
 			var did string
 			if err := scan(&did); err != nil {

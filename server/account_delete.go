@@ -2,74 +2,236 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 
+	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
-
+	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/gt"
 	"gorm.io/gorm"
 )
 
-// deleteAccountState removes, inside the deleteAccount transaction, the
-// account's rows that the handler's own statements do not cover.
-func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
-	if err := deleteAccountGrants(tx, did); err != nil {
-		return err
-	}
-	if err := s.deleteAccountSpaces(tx, did); err != nil {
-		return err
-	}
-	if s.evtpersister != nil {
-		if err := deleteAccountEvents(tx, did); err != nil {
+// An account is deleted in two steps, in the reference's order: unlink it,
+// tell relays, then clean up what it leaves.
+//
+//  1. One transaction removes the account, its sessions, grants, spaces and
+//     past events, stores the #account event that announces this, and records
+//     an AccountDeletion.
+//  2. Its repo and blobs are removed in batches, and then the AccountDeletion.
+//     They can be many, and everyone else's writes would wait for them in the
+//     first step.
+//
+// Once the first is done the account doesn't exist, and nothing reads what is
+// left. If the second is interrupted, accountCleanupRoutine does it again, or
+// createAccount does if the DID comes back first.
+
+// deleteAccount removes an account. allowed, unless it is nil, is asked about
+// the account as it is when it is removed, and says why it can't be. Without
+// it an account that isn't here is announced as deleted all the same, as in
+// the reference.
+func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*models.Repo) error) error {
+	// From here on the client going away changes nothing.
+	ctx = context.WithoutCancel(ctx)
+
+	// Deletion must serialize with lazy index backfill and blob publication,
+	// not just ordinary repository writes, and with the DID's return.
+	unlock := s.lockRepoWrite(did)
+	defer unlock()
+
+	var repo models.Repo
+	if allowed != nil {
+		err := s.db.First(ctx, &repo, models.Repo{Did: did}).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errNoSuchAccount
+		}
+		if err != nil {
+			return fmt.Errorf("looking up the account: %w", err)
+		}
+		if err := allowed(&repo); err != nil {
 			return err
 		}
+	}
+
+	if err := s.unlinkAccount(ctx, did, &repo, allowed); err != nil {
+		var refused *xrpc.Error
+		if errors.As(err, &refused) {
+			return err
+		}
+		// A COMMIT can take effect and still report an error.
+		var done int64
+		if lookupErr := s.db.Client().WithContext(ctx).Model(&models.AccountDeletion{}).Where("did = ?", did).Count(&done).Error; lookupErr != nil || done == 0 {
+			return fmt.Errorf("deleting the account: %w", errors.Join(err, lookupErr))
+		}
+		s.logger.Warn("an account was deleted although its transaction reported an error", "did", did, "error", err)
+	}
+
+	if err := s.finishAccountDeletion(ctx, did); err != nil {
+		s.logger.Error("removing a deleted account's repo and blobs; will try again", "did", did, "error", err)
 	}
 	return nil
 }
 
-// deleteAccountEvents removes the account's sequenced events, so a consumer
-// replaying from an older cursor no longer receives its commits (record
-// bytes included) for the rest of the retention window. The reference
-// deletes every repo_seq row for the DID except the deletion event
-// (sequencer.sequenceAccountDeletion). Here the deletion event is sequenced
-// after this transaction commits, under the repo write lock, so it is not
-// yet among the rows deleted.
-//
-// The newest row in the table always survives, even if it is this
-// account's: the persister resumes from MAX(seq) on startup (or from the
-// clock if the table is empty), so if the process died, or persisting
-// failed, before the deletion event was written, removing it would reuse
-// seqs relays have already seen. sequenceAccountDeletion removes it once
-// the deletion event is stored.
-func deleteAccountEvents(tx *gorm.DB, did string) error {
-	return execAll(tx, did, "DELETE FROM event_records WHERE did = ? AND seq < (SELECT MAX(seq) FROM event_records)")
+// unlinkAccount is the first step of a deletion. repo is the account as
+// allowed has seen it.
+func (s *Server) unlinkAccount(ctx context.Context, did string, repo *models.Repo, allowed func(*models.Repo) error) error {
+	return s.evtpersister.persistEvents(ctx, func(dtx *db.DB) ([]*firehose.Event, error) {
+		tx := dtx.Client().WithContext(ctx)
+		if err := s.deleteAccountState(tx, did); err != nil {
+			return nil, err
+		}
+		if err := execAll(tx, did,
+			"DELETE FROM reserved_keys WHERE did = ?",
+			"DELETE FROM invite_codes WHERE did = ?",
+			"DELETE FROM two_factor_credentials WHERE did = ?",
+			"DELETE FROM two_factor_backup_codes WHERE did = ?",
+			// A consumer replaying from an older cursor no longer gets the
+			// account's commits, record bytes included. The event stored
+			// with this has a higher seq than any of them, so seqs never go
+			// back (see NewDbPersister).
+			"DELETE FROM event_records WHERE did = ?",
+			"DELETE FROM actors WHERE did = ?",
+		); err != nil {
+			return nil, err
+		}
+
+		// Takedowns take the repository lock, so allowed still holds for
+		// them; the condition here is defence in depth. Password resets and
+		// new deletion codes do not take the lock, so the DELETE also matches
+		// only the password hash and code that allowed saw.
+		del := tx.Where("did = ?", did)
+		if allowed != nil {
+			del = del.Where("takedown_ref IS NULL AND password = ? AND account_delete_code = ?", repo.Password, repo.AccountDeleteCode)
+		}
+		res := del.Delete(&models.Repo{})
+		if res.Error != nil {
+			return nil, fmt.Errorf("deleting the repo row: %w", res.Error)
+		}
+		if res.RowsAffected != 1 && allowed != nil {
+			var now models.Repo
+			if err := tx.Raw("SELECT * FROM repos WHERE did = ?", did).Scan(&now).Error; err != nil {
+				return nil, err
+			}
+			if now.Did == "" {
+				return nil, errNoSuchAccount
+			}
+			if err := allowed(&now); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("the account changed during its deletion")
+		}
+		if err := tx.Exec("INSERT INTO account_deletions (did, created_at) VALUES (?, ?) ON CONFLICT DO NOTHING", did, time.Now()).Error; err != nil {
+			return nil, fmt.Errorf("recording the deletion: %w", err)
+		}
+		return []*firehose.Event{{RepoAccount: &comatproto.SyncSubscribeRepos_Account{
+			DID: did, Active: false, Status: gt.Some("deleted"), Time: httpclient.FormatISO8601(time.Now()),
+		}}}, nil
+	})
 }
 
-// sequenceAccountDeletion emits evt, the #account deleted event, then
-// removes the account's remaining older events, as the reference's
-// sequencer.sequenceAccountDeletion does. Call it after the deletion
-// transaction commits, with the repo write lock still held.
-//
-// deleteAccountEvents had to leave the table's newest row, which may be this
-// account's latest commit (on a quiet PDS, a user who posts and then deletes
-// their account), so this second pass removes it once the deletion event is
-// the newest row. It runs only if that event was persisted: on failure its
-// seq is not a stored row's.
-func (s *Server) sequenceAccountDeletion(ctx context.Context, did string, evt *firehose.Event) {
-	if s.evtpersister == nil {
-		// Not the running PDS: nothing stored to prune.
-		s.evtman.AddEvent(ctx, evt)
-		return
+// accountDeletionBatch is how many rows of a deleted account one statement
+// removes. A variable so tests can make it small.
+var accountDeletionBatch = 2000
+
+// finishAccountDeletion removes what a deleted account left behind, if
+// anything. The caller holds the account's write lock.
+func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
+	conn := s.db.Client().WithContext(ctx)
+	var pending int64
+	if err := conn.Model(&models.AccountDeletion{}).Where("did = ?", did).Count(&pending).Error; err != nil || pending == 0 {
+		return err
 	}
-	// Persist broadcasts as AddEvent does, and reports failure.
-	if err := s.evtpersister.Persist(ctx, evt); err != nil {
-		s.logger.Error("error persisting account deletion event", "did", did, "error", err)
-		return
+	// The account and its deletion are never both stored. Should they be,
+	// going on would destroy a live repo.
+	if exists, err := s.accountExists(ctx, did); err != nil {
+		return err
+	} else if exists {
+		return errors.New("the account exists")
 	}
-	if err := s.db.Client().WithContext(ctx).Exec("DELETE FROM event_records WHERE did = ? AND seq < ?", did, evt.RepoAccount.Seq).Error; err != nil {
-		s.logger.Error("error pruning deleted account's events", "did", did, "error", err)
+
+	if s.s3Config != nil && s.s3Config.BlobstoreEnabled {
+		var stored [][]byte
+		if err := conn.Raw("SELECT DISTINCT cid FROM blobs WHERE did = ? AND storage = 's3'", did).Scan(&stored).Error; err != nil {
+			return fmt.Errorf("listing the account's blobs: %w", err)
+		}
+		var keys []cidutil.Key
+		for _, raw := range stored {
+			c, err := cidutil.CastKey(raw)
+			if err != nil {
+				s.logger.Warn("skipping invalid S3 blob CID", "did", did, "error", err)
+				continue
+			}
+			keys = append(keys, c)
+		}
+		if len(keys) > 0 {
+			// Before the rows that name them, so that none is forgotten if
+			// this stops halfway. What S3 refuses is logged.
+			s.deleteS3Blobs(ctx, did, keys)
+		}
 	}
+
+	for _, stmt := range []struct {
+		sql string
+		// large rows are removed fewer at a time
+		share int
+	}{
+		{"DELETE FROM blocks WHERE did = @did AND cid IN (SELECT cid FROM blocks WHERE did = @did LIMIT @n)", 1},
+		{"DELETE FROM records WHERE did = @did AND (nsid, rkey) IN (SELECT nsid, rkey FROM records WHERE did = @did LIMIT @n)", 1},
+		{"DELETE FROM public_blob_refs WHERE did = @did AND (nsid, rkey, blob_cid) IN (SELECT nsid, rkey, blob_cid FROM public_blob_refs WHERE did = @did LIMIT @n)", 1},
+		{"DELETE FROM public_blob_indices WHERE did IN (SELECT did FROM public_blob_indices WHERE did = @did LIMIT @n)", 1},
+		// Accounts can still have database-backed files after switching to S3.
+		{"DELETE FROM blob_parts WHERE (blob_id, idx) IN (SELECT p.blob_id, p.idx FROM blobs b JOIN blob_parts p ON p.blob_id = b.id WHERE b.did = @did LIMIT @n)", 20},
+		{"DELETE FROM blobs WHERE id IN (SELECT id FROM blobs WHERE did = @did LIMIT @n)", 1},
+	} {
+		n := max(accountDeletionBatch/stmt.share, 1)
+		for {
+			res := conn.Exec(stmt.sql, map[string]any{"did": did, "n": n})
+			if res.Error != nil {
+				return fmt.Errorf("%s: %w", stmt.sql, res.Error)
+			}
+			if res.RowsAffected < int64(n) {
+				break
+			}
+		}
+	}
+	return conn.Exec("DELETE FROM account_deletions WHERE did = ?", did).Error
+}
+
+// finishAccountDeletions finishes the deletions that were interrupted.
+func (s *Server) finishAccountDeletions(ctx context.Context) error {
+	var dids []string
+	if err := s.db.Client().WithContext(ctx).Model(&models.AccountDeletion{}).Order("created_at, did").Pluck("did", &dids).Error; err != nil {
+		return err
+	}
+	var errs []error
+	for _, did := range dids {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		unlock := s.lockRepoWrite(did)
+		if err := s.finishAccountDeletion(ctx, did); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", did, err))
+		}
+		unlock()
+	}
+	return errors.Join(errs...)
+}
+
+// deleteAccountState removes the account's sessions, grants and space data.
+func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
+	if err := execAll(tx, did, "DELETE FROM tokens WHERE did = ?", "DELETE FROM refresh_tokens WHERE did = ?"); err != nil {
+		return err
+	}
+	if err := deleteAccountGrants(tx, did); err != nil {
+		return err
+	}
+	return s.deleteAccountSpaces(tx, did)
 }
 
 // deleteAccountGrants removes the account's OAuth state. Grants are checked

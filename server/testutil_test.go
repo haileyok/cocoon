@@ -73,6 +73,7 @@ func newTestServer(t *testing.T) *Server {
 		&models.Actor{},
 		&models.Repo{},
 		&models.PendingSignup{},
+		&models.AccountDeletion{},
 		&models.InviteCode{},
 		&models.Token{},
 		&models.RefreshToken{},

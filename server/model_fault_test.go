@@ -94,7 +94,7 @@ func faultCases() []faultCase {
 			for len(w.accts) < 2 {
 				w.addAccount("")
 			}
-		}, op: mOp{Kind: "delete-account"}, gapAfterCommit: true},
+		}, op: mOp{Kind: "delete-account"}},
 	}
 }
 
@@ -226,6 +226,9 @@ func (w *world) interrupted(op mOp, at int, mode faultMode) (hit, how, violation
 	}()
 	w.collect()
 	before := w.save()
+	// A deletion may have left rows that nothing reads, for
+	// accountCleanupRoutine to remove.
+	w.must(w.s.finishAccountDeletions(context.Background()), "finish deletions")
 
 	nothing := w.try(func() { w.expectEvents(nil); w.checkAll() })
 	if nothing == "" && got.code != 200 {

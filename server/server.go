@@ -857,6 +857,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.Actor{},
 		&models.Repo{},
 		&models.PendingSignup{},
+		&models.AccountDeletion{},
 		&models.InviteCode{},
 		&models.Token{},
 		&models.RefreshToken{},
@@ -1058,7 +1059,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	s.startSpaceWorkers()
 	go s.spacesMigrationRoutine(ctx)
 	go s.oauthTokenCleanupRoutine(ctx)
-	go s.pendingSignupRoutine(ctx)
+	go s.accountCleanupRoutine(ctx)
 
 	s.notifyRelays(crawlTriggerStartup)
 

@@ -52,7 +52,7 @@ import (
 // continues from there with the same DID and keys. That is safe whoever asks:
 // the DID was never given to anyone, and says nothing but what the new request
 // would have it say (see resumeSignup). After pendingSignupTTL without one,
-// pendingSignupRoutine retires the DID in PLC, and only then drops its keys.
+// accountCleanupRoutine retires the DID in PLC, and only then drops its keys.
 
 const (
 	// signupTimeout bounds steps 1 to 3, with plcSendTimeout for the second.
@@ -64,8 +64,8 @@ const (
 	// pendingSignupTTL is how long a signup that stopped halfway can be
 	// continued. It is far longer than signupTimeout, so nothing is retired
 	// while its operation is still on its way.
-	pendingSignupTTL           = time.Hour
-	pendingSignupSweepInterval = 10 * time.Minute
+	pendingSignupTTL       = time.Hour
+	accountCleanupInterval = 10 * time.Minute
 )
 
 // The reasons storing an account is refused, once its DID may exist.
@@ -466,11 +466,15 @@ func newAccountEvents(repo *models.Repo, handle string, genesis *genesisRepo) ([
 	}, nil
 }
 
-// pendingSignupRoutine retires the DIDs of signups that nobody continued.
-func (s *Server) pendingSignupRoutine(ctx context.Context) {
-	ticker := time.NewTicker(pendingSignupSweepInterval)
+// accountCleanupRoutine ends what stopped halfway: it retires the DIDs of
+// signups that nobody continued, and removes what deleted accounts left.
+func (s *Server) accountCleanupRoutine(ctx context.Context) {
+	ticker := time.NewTicker(accountCleanupInterval)
 	defer ticker.Stop()
 	for {
+		if err := s.finishAccountDeletions(ctx); err != nil && ctx.Err() == nil {
+			s.logger.Error("finishing interrupted account deletions", "error", err)
+		}
 		if err := s.retirePendingSignups(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			s.logger.Error("retiring the DIDs of unfinished signups", "error", err)
 		}

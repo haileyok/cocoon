@@ -128,3 +128,34 @@ func TestUpdateHandleWaitsForASignup(t *testing.T) {
 		t.Errorf("the other account has %d PLC operations, want only its first", n)
 	}
 }
+
+// TestDeleteAccountIsWhole: an account goes only together with the #account
+// event that says so. The event was stored afterwards, so a failure between
+// them left relays and AppViews with an account that no longer existed.
+func TestDeleteAccountIsWhole(t *testing.T) {
+	eachFault(t, func(t *testing.T, mdb *modelDB, at int, mode faultMode) string {
+		w, did, _ := signedUp(t, mdb)
+		defer w.stopRelay()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w.mdb.faults.arm(at, mode, cancel)
+		failure := w.s.deleteAccount(ctx, did, nil)
+		_, hit := w.mdb.faults.disarm()
+
+		exists, err := w.s.accountExists(context.Background(), did)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if exists != (failure != nil) {
+			t.Errorf("answered %v, and the account exists: %v", failure, exists)
+		}
+		types := eventTypesFor(t, w.s, did)
+		if announced := len(types) == 1 && types[0] == firehose.TypeAccount; announced == exists {
+			t.Errorf("the account exists: %v, and its events are %v", exists, types)
+		}
+		if cancelled := mode == faultCancel || mode == faultCancelAfter; cancelled && countWhere(t, w.s, "account_deletions", "did = ?", did) != 0 {
+			t.Error("a client that left stopped the clean-up")
+		}
+		return hit
+	})
+}
