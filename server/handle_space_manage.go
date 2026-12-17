@@ -196,6 +196,9 @@ func (s *Server) handleSpaceRemoveWriter(e echo.Context) error {
 		if _, err := parseDIDParam("repo", in.Repo); err != nil {
 			return nil, err
 		}
+		if err := s.spendSpaceWritePoints(e, a.did, 1); err != nil {
+			return nil, err
+		}
 		if err := assertSpaceAuthority(a, ref, scopes.SpaceMatch{Manage: "update"}); err != nil {
 			return nil, err
 		}
@@ -232,6 +235,9 @@ func (s *Server) handleSpaceClearRecords(e echo.Context) error {
 			return nil, err
 		}
 		if _, err := parseDIDParam("repo", in.Repo); err != nil {
+			return nil, err
+		}
+		if err := s.spendSpaceWritePoints(e, a.did, 1); err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
@@ -507,6 +513,9 @@ func (s *Server) handleMemberspacePutMembers(e echo.Context) error {
 			}
 			members[i] = memberEntry{Did: m.Did, Read: *m.Read, Write: *m.Write}
 		}
+		if err := s.spendSpaceWritePoints(e, a.did, 2*len(members)); err != nil {
+			return nil, err
+		}
 		if err := assertSpaceAuthority(a, ref, scopes.SpaceMatch{Manage: "update"}); err != nil {
 			return nil, err
 		}
@@ -552,6 +561,9 @@ func (s *Server) handleMemberspaceRemoveMembers(e echo.Context) error {
 			if _, err := parseDIDParam("dids/"+strconv.Itoa(i), d); err != nil {
 				return nil, err
 			}
+		}
+		if err := s.spendSpaceWritePoints(e, a.did, len(in.Dids)); err != nil {
+			return nil, err
 		}
 		if err := assertSpaceAuthority(a, ref, scopes.SpaceMatch{Manage: "update"}); err != nil {
 			return nil, err

@@ -161,6 +161,9 @@ func (s *Server) handleSpaceCreateRecord(e echo.Context) error {
 		if err := assertSpaceWriter(a); err != nil {
 			return nil, err
 		}
+		if err := s.spendSpaceWritePoints(e, a.did, 3); err != nil {
+			return nil, err
+		}
 		if in.Repo != a.did {
 			return nil, errForbidden("repo must match authenticated user")
 		}
@@ -197,6 +200,9 @@ func (s *Server) handleSpacePutRecord(e echo.Context) error {
 			return nil, err
 		}
 		if err := assertSpaceWriter(a); err != nil {
+			return nil, err
+		}
+		if err := s.spendSpaceWritePoints(e, a.did, 2); err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
@@ -249,6 +255,9 @@ func (s *Server) handleSpaceDeleteRecord(e echo.Context) error {
 			return nil, err
 		}
 		if err := assertSpaceWriter(a); err != nil {
+			return nil, err
+		}
+		if err := s.spendSpaceWritePoints(e, a.did, 1); err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {
@@ -309,13 +318,19 @@ func (s *Server) handleSpaceApplyWrites(e echo.Context) error {
 			Value      json.RawMessage `json:"value"`
 		}
 		parsed := make([]rawWrite, len(in.Writes))
+		points := 0
 		for i, raw := range in.Writes {
 			var w rawWrite
 			if err := json.Unmarshal(raw, &w); err != nil {
 				return nil, errInvalid("", "Input/writes/%d must be an object", i)
 			}
 			switch w.Type {
-			case "com.atproto.space.applyWrites#create", "com.atproto.space.applyWrites#update", "com.atproto.space.applyWrites#delete":
+			case "com.atproto.space.applyWrites#create":
+				points += 3
+			case "com.atproto.space.applyWrites#update":
+				points += 2
+			case "com.atproto.space.applyWrites#delete":
+				points++
 			default:
 				return nil, errInvalid("", "Input/writes/%d must be an object which includes the \"$type\" property. Expected one of com.atproto.space.applyWrites#create, com.atproto.space.applyWrites#update, com.atproto.space.applyWrites#delete at $.writes[%d]", i, i)
 			}
@@ -329,6 +344,9 @@ func (s *Server) handleSpaceApplyWrites(e echo.Context) error {
 			parsed[i] = w
 		}
 		if err := assertSpaceWriter(a); err != nil {
+			return nil, err
+		}
+		if err := s.spendSpaceWritePoints(e, a.did, points); err != nil {
 			return nil, err
 		}
 		if in.Repo != a.did {

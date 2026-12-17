@@ -140,6 +140,11 @@ func main() {
 				EnvVars: []string{"COCOON_SPACES_MIGRATION_JITTER_WINDOW"},
 				Value:   24 * time.Hour,
 			},
+			&cli.BoolFlag{
+				Name:    "space-write-limits",
+				Usage:   "limit each account's space writes to 5,000 points an hour and 35,000 a day (a create costs 3, a put 2, a delete 1)",
+				EnvVars: []string{"COCOON_SPACE_WRITE_LIMITS"},
+			},
 			&cli.StringFlag{
 				Name:    "smtp-user",
 				EnvVars: []string{"COCOON_SMTP_USER"},
@@ -314,6 +319,7 @@ var runServe = &cli.Command{
 			PlcURL:            cmd.String("plc-url"),
 			YubicoClientID:    cmd.String("yubico-client-id"),
 			YubicoAPIKey:      cmd.String("yubico-api-key"),
+			SpaceWriteLimits:  cmd.Bool("space-write-limits"),
 			SpacesMigration: server.SpacesMigrationConfig{
 				State:           cmd.String("spaces-migration"),
 				PublishInterval: cmd.Duration("spaces-migration-publish-interval"),

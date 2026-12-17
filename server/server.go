@@ -91,6 +91,8 @@ type Server struct {
 	// space notifications per service-auth issuer.
 	notifyRepoUpdateLimits spaceNotifyLimiter
 	notifyRevokedLimits    spaceNotifyLimiter
+	// spaceWriteLimiter counts each account's space writes, if it is enabled.
+	spaceWriteLimiter spaceWriteLimiter
 	// oauthLimits counts requests to the OAuth endpoints per endpoint and IP.
 	oauthLimits limitPool
 
@@ -245,6 +247,9 @@ type Args struct {
 	// SpacesMigration paces publishing the #atproto_kem keys of accounts
 	// created before they existed.
 	SpacesMigration SpacesMigrationConfig
+
+	// SpaceWriteLimits limits each account's space writes by the hour and day.
+	SpaceWriteLimits bool
 }
 
 type config struct {
@@ -656,7 +661,8 @@ func New(args *Args) (*Server, error) {
 				Hostname: args.Hostname,
 			},
 		}),
-		spacesMigration: newSpacesMigrationPublisher(args.SpacesMigration),
+		spacesMigration:   newSpacesMigrationPublisher(args.SpacesMigration),
+		spaceWriteLimiter: spaceWriteLimiter{enabled: args.SpaceWriteLimits},
 	}
 
 	// Like the reference PDS, which notifies its crawlers whenever it

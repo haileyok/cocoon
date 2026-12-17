@@ -114,6 +114,7 @@ Settings:
 | `COCOON_SPACES_MIGRATION` | `enabled` | `enabled`, `disabled`, or `complete` once every key is published. When complete, `submitPlcOperation` refuses every operation without the key (`IncorrectKemKey`), and activation requires the document to name it. Before that, it refuses one only when the current document lists the key. |
 | `COCOON_SPACES_MIGRATION_PUBLISH_INTERVAL` | `4.5s` | Pause between two accounts. |
 | `COCOON_SPACES_MIGRATION_JITTER_WINDOW` | `24h` | Window the first publish starts within. |
+| `COCOON_SPACE_WRITE_LIMITS` | `false` | Limit each account's space writes, as the reference does with `PDS_RATE_LIMITS_ENABLED`: 5,000 points an hour and 35,000 a day. Creating a record costs 3, putting one or a member 2, and anything else 1. |
 
 ## OAuth
 
@@ -149,8 +150,11 @@ the reference.
   leases spaces migration rows to several publishers. Cocoon runs each once in
   process. The worker also resends syncer notices (deletion and registration
   expiry).
-- **No rate limits.** The reference limits space writes per account and
-  notifications per sender. Cocoon has no rate limiter, for repo writes either.
+- **Rate limits.** `notifyRepoUpdate` and `notifyCredentialsRevoked` are
+  always limited per sender, with the reference's numbers. Space writes are
+  limited only if `COCOON_SPACE_WRITE_LIMITS` is set. In the reference one
+  setting, off by default, turns on every limit. Its limit on public repo
+  writes isn't here.
 - **No import settings.** The reference's `acceptingImports` and
   `maxImportSize` settings aren't here. Space imports take the same size
   limit as `com.atproto.repo.importRepo`.
