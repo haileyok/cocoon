@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	neturl "net/url"
 	"os"
 	"path/filepath"
@@ -413,23 +414,32 @@ func TestPostgres(t *testing.T) {
 		t.Fatalf("blocks after inspection: %d (%v), want 1", n, err)
 	}
 
-	// A table the role cannot read must fail the run, not look absent.
+	// A table the role cannot read must fail the run, not look absent. Roles
+	// belong to the server, not the database, so a fixed name would collide with
+	// a run against another database.
+	role := fmt.Sprintf("cocoon_inspect_limited_%d", time.Now().UnixNano())
 	for _, q := range []string{
-		"DROP ROLE IF EXISTS cocoon_inspect_limited",
-		"CREATE ROLE cocoon_inspect_limited LOGIN PASSWORD 'limited'",
-		"GRANT USAGE ON SCHEMA public TO cocoon_inspect_limited",
-		"GRANT SELECT ON ALL TABLES IN SCHEMA public TO cocoon_inspect_limited",
-		"REVOKE SELECT ON event_records FROM cocoon_inspect_limited",
+		"CREATE ROLE " + role + " LOGIN PASSWORD 'limited'",
+		"GRANT USAGE ON SCHEMA public TO " + role,
+		"GRANT SELECT ON ALL TABLES IN SCHEMA public TO " + role,
+		"REVOKE SELECT ON event_records FROM " + role,
 	} {
 		if err := gdb.Exec(q).Error; err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
+	t.Cleanup(func() {
+		for _, q := range []string{"DROP OWNED BY " + role, "DROP ROLE " + role} {
+			if err := gdb.Exec(q).Error; err != nil {
+				t.Errorf("%s: %v", q, err)
+			}
+		}
+	})
 	u, err := neturl.Parse(url)
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.User = neturl.UserPassword("cocoon_inspect_limited", "limited")
+	u.User = neturl.UserPassword(role, "limited")
 	limited, err := Open(Postgres, u.String())
 	if err != nil {
 		t.Fatal(err)

@@ -359,11 +359,23 @@ func (t *TemplateRenderer) Render(w io.Writer, name string, data any, c echo.Con
 	return t.templates.ExecuteTemplate(w, name, data)
 }
 
+// gorm's Scan takes the statement to log from a package-level recorder, whose
+// filter keeps bound values unless it is replaced. It is set once, here, because
+// it is shared by every gorm connection in the process.
+func init() {
+	gormlogger.RecorderParamsFilter = func(_ context.Context, sql string, _ ...any) (string, []any) {
+		return sql, nil
+	}
+}
+
 // NewGormLogger returns a gorm logger that emits through the given slog logger,
 // so database logs are structured like the rest of the server's output. It
 // logs failed queries and queries slower than 200ms. Record not found is
 // left to callers, which treat it as an ordinary result. SQL is logged with
 // placeholders, never bound values: those can be DIDs, emails, tokens or codes.
+//
+// Scan logs through a recorder of gorm's own, which ignores the logger's
+// ParameterizedQueries. See init.
 func NewGormLogger(logger *slog.Logger) gormlogger.Interface {
 	return gormlogger.NewSlogLogger(logger.With("component", "gorm"), gormlogger.Config{
 		SlowThreshold:             200 * time.Millisecond,
