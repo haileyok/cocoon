@@ -87,9 +87,8 @@ func (cm *Manager) GetClient(ctx context.Context, clientId string) (*Client, err
 	}
 
 	return &Client{
-		Metadata:          metadata,
-		JWKS:              jwks,
-		IsLocalhostClient: isLocalhostClientID(clientId),
+		Metadata: metadata,
+		JWKS:     jwks,
 	}, nil
 }
 
@@ -309,7 +308,7 @@ func validateAndParseMetadata(clientId string, b []byte) (*Metadata, error) {
 		switch true {
 		case u.Hostname() == "localhost":
 			return nil, invalidRedirectURI("Loopback redirect URI %s is not allowed (use explicit IPs instead)", ruri)
-		case u.Hostname() == "127.0.0.1", u.Hostname() == "[::1]":
+		case u.Hostname() == "127.0.0.1", u.Hostname() == "::1":
 			if metadata.ApplicationType != "native" {
 				return nil, invalidRedirectURI("Loopback redirect URIs are only allowed for native apps")
 			}
@@ -370,11 +369,8 @@ func buildLocalhostVirtualMetadata(clientId string) (*Metadata, error) {
 	}
 
 	for _, ruri := range redirectURIs {
-		ru, err := url.Parse(ruri)
-		if err != nil {
-			return nil, invalidMetadata(`Invalid client ID "%s"`, clientId)
-		}
-		if ru.Scheme != "http" || !isLoopbackHost(ru.Hostname()) {
+		ru, err := parseWebURL(ruri)
+		if err != nil || ru.scheme != "http" || !isLoopbackHost(ru.host) {
 			return nil, invalidMetadata(`Invalid client ID "%s"`, clientId)
 		}
 	}
@@ -400,8 +396,9 @@ func buildLocalhostVirtualMetadata(clientId string) (*Metadata, error) {
 	}, nil
 }
 
-func isLoopbackHost(hostname string) bool {
-	return hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1"
+// isLoopbackHost takes a host as webURL has it, with brackets for IPv6.
+func isLoopbackHost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "[::1]"
 }
 
 func isLocalHostname(hostname string) bool {

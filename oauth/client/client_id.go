@@ -24,7 +24,7 @@ func parseClientID(clientID string) (*webURL, error) {
 	if err != nil {
 		return nil, &documentError{reason: "Invalid URL"}
 	}
-	if u.scheme != "https" || u.credentials || u.fragment ||
+	if u.scheme != "https" || u.credentials != "" || u.fragment != "" ||
 		strings.HasSuffix(u.path, "/") || u.rawPath != u.path ||
 		u.isIP() || !strings.Contains(u.host, ".") || strings.HasSuffix(u.host, ".local") {
 		return nil, invalidMetadata(`Invalid client ID "%s"`, clientID)

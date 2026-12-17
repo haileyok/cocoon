@@ -30,7 +30,7 @@ func checkFetchable(u *webURL) error {
 		return &documentError{reason: "Custom https: ports not allowed"}
 	case u.isIP():
 		return &documentError{reason: "Invalid hostname"}
-	case u.credentials:
+	case u.credentials != "":
 		return &documentError{reason: "Invalid URL"}
 	}
 	for _, name := range []string{"example.com", "example.org", "example.net", "googleusercontent.com"} {

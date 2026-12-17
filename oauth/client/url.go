@@ -16,13 +16,13 @@ import (
 // reads as different can be the same one.
 type webURL struct {
 	scheme      string // "http" or "https"
-	credentials bool
+	credentials string // as written
 	host        string // lowercase ASCII; an IPv6 address has its brackets
 	port        string // empty for the scheme's default
 	path        string // normalised
 	rawPath     string // as written
 	query       string // with its "?", or empty
-	fragment    bool   // there is a fragment, and it isn't empty
+	fragment    string // as written, without its "#"
 }
 
 func (u *webURL) origin() string {
@@ -56,8 +56,7 @@ func parseWebURL(raw string) (*webURL, error) {
 	}
 	u.scheme = scheme
 
-	rest, fragment, _ := strings.Cut(rest, "#")
-	u.fragment = fragment != ""
+	rest, u.fragment, _ = strings.Cut(rest, "#")
 	rest, query, _ := strings.Cut(rest, "?")
 	if query != "" {
 		u.query = "?" + percentEncode(query, "\"#<>'")
@@ -74,7 +73,9 @@ func parseWebURL(raw string) (*webURL, error) {
 	u.path = normalisePath(u.path)
 
 	if i := strings.LastIndexByte(authority, '@'); i >= 0 {
-		u.credentials = authority[:i] != "" && authority[:i] != ":"
+		if authority[:i] != ":" {
+			u.credentials = authority[:i]
+		}
 		authority = authority[i+1:]
 	}
 
