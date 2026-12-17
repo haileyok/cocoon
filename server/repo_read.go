@@ -37,17 +37,17 @@ const repoReaderKey = "repoReader"
 
 // repoReader is who a read is for, if it says.
 type repoReader struct {
-	admin bool
-	did   string // the account signed in, if any
+	admin     bool
+	moderator bool   // the admin, where only taken-down accounts are open to them
+	did       string // the account signed in, if any
 }
 
 // handleRepoReadMiddleware is the optional authentication of the reads that
 // anyone may make. It only finds out who asks; repoForRead decides what they
 // may read. As in the reference (authorizationOrAdminTokenOptional), it is for
 // the sync methods, and credentials that are sent have to be good even where
-// none are needed. The repo methods ignore any there. Here they take the
-// admin's, who has no other way to look at single records of an account that is
-// taken down.
+// none are needed. The repo methods ignore any there. Here the admin's open an
+// account that is taken down, so that its records can be reviewed.
 func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 	session := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(func(e echo.Context) error {
 		// Only an account's own session, not a token it signed for a service.
@@ -61,7 +61,7 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 		if !strings.HasPrefix(e.Request().URL.Path, "/xrpc/com.atproto.sync.") {
 			if s.isAdminBasicAuth(e) {
 				setAuthHeaders(e)
-				e.Set(repoReaderKey, repoReader{admin: true})
+				e.Set(repoReaderKey, repoReader{moderator: true})
 			}
 			return next(e)
 		}
@@ -150,15 +150,17 @@ func (s *Server) hostedRepo(ctx context.Context, ident string) (*servedRepo, err
 
 // repoForRead is hostedRepo for a request that reads the account's data. It is
 // the one place that decides whether it may: an inactive account is hidden from
-// everyone but itself, so that its owner can still export it to move
-// elsewhere, and the admin (the reference's assertRepoAvailability).
+// everyone but the admin and, on sync reads, itself, so that its owner can
+// still export it to move elsewhere (the reference's assertRepoAvailability).
 func (s *Server) repoForRead(e echo.Context, ident string) (*servedRepo, error) {
 	repo, err := s.hostedRepo(e.Request().Context(), ident)
 	if err != nil {
 		return nil, err
 	}
-	if reader, ok := e.Get(repoReaderKey).(repoReader); ok && (reader.admin || reader.did == repo.Did) {
-		return repo, nil
+	if reader, ok := e.Get(repoReaderKey).(repoReader); ok {
+		if reader.admin || reader.did == repo.Did || (reader.moderator && repo.TakedownRef != nil) {
+			return repo, nil
+		}
 	}
 	switch {
 	case repo.TakedownRef != nil:

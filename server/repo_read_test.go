@@ -183,7 +183,7 @@ func TestInactiveRepoReads(t *testing.T) {
 					w := httptest.NewRecorder()
 					s.echo.ServeHTTP(w, r)
 					sync := strings.HasPrefix(endpoint, "sync.")
-					allowed := !inactive || auth == "admin" || (sync && auth == "owner")
+					allowed := !inactive || (sync && (auth == "owner" || auth == "admin"))
 					if sync && (auth == "refresh" || auth == "invalid") {
 						allowed = false // credentials have to be good even where none are needed
 					}
