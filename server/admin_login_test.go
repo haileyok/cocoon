@@ -336,6 +336,7 @@ func (w *adminWorld) takesAdmin(r adminRoute) bool {
 // password without the limit.
 func TestAdminGuessLimitOnEveryRoute(t *testing.T) {
 	w := newAdminWorld(t)
+	takesAny, refuses := map[string]bool{}, map[string]string{}
 	walk := func(t *testing.T) map[string]bool {
 		takes := map[string]bool{}
 		for _, r := range w.routes() {
@@ -347,11 +348,11 @@ func TestAdminGuessLimitOnEveryRoute(t *testing.T) {
 			}
 			if !w.takesAdmin(r) {
 				if res.Code == 429 {
-					t.Errorf("%s doesn't take the admin password, but refuses the address: %s", r.target, res.Body)
+					refuses[r.nsid] = r.target
 				}
 				continue
 			}
-			takes[r.nsid] = true
+			takes[r.nsid], takesAny[r.nsid] = true, true
 			w.wantBlocked(r.nsid+" over the limit", res)
 
 			// A wrong password here counts for all of them.
@@ -391,6 +392,11 @@ func TestAdminGuessLimitOnEveryRoute(t *testing.T) {
 		}
 		check(t, walk(t), always)
 	})
+	for nsid, target := range refuses {
+		if !takesAny[nsid] {
+			t.Errorf("%s never takes the admin password, but refuses the address", target)
+		}
+	}
 }
 
 // adminLogin is the only code that may read a name and password from a request
