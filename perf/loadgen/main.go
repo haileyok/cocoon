@@ -198,7 +198,7 @@ func (lg *loadgen) setup(ctx context.Context) error {
 		signIn := lg.seed.Accounts
 		if strings.HasPrefix(w, "pt:") {
 			lg.normal = someAccounts(lg.normal)
-			lg.any = newPicker(lg.normal)
+			lg.any = newPicker(lg.normal, lg.cfg.skew)
 			signIn = lg.normal
 		}
 		if err := forEach(ctx, signIn, 16, func(a *pclient.Account) error {
