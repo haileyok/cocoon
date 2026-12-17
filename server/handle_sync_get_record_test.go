@@ -176,7 +176,7 @@ func TestSyncGetRecordUnknownRepo(t *testing.T) {
 	if w.Code != http.StatusBadRequest || errorName(w) != "RepoNotFound" {
 		t.Fatalf("unknown repo: %d %s", w.Code, w.Body.String())
 	}
-	if s.repoWriteLocks.held[did] != nil {
+	if _, ok := s.repoWriteLocks.Load(did); ok {
 		t.Fatal("retained a lock for an unknown repo")
 	}
 }

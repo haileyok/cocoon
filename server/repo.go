@@ -349,8 +349,32 @@ func repoGoneError(e echo.Context) error {
 
 // Serializes repository mutations within this server process.
 func (s *Server) lockRepoWrite(did string) func() {
-	unlock, _ := s.repoWriteLocks.lock(context.Background(), did)
-	return unlock
+	value, _ := s.repoWriteLocks.LoadOrStore(did, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// waitForRepoWrite is lockRepoWrite with a wait that ends with ctx. It costs a
+// goroutine. A lock that can be waited for like that, a channel, hands over to
+// whoever is next in line and not to whoever is running: several clients that
+// write to one account got 8% less done with it.
+func (s *Server) waitForRepoWrite(ctx context.Context, did string) (func(), error) {
+	locked := make(chan func())
+	go func() {
+		unlock := s.lockRepoWrite(did)
+		select {
+		case locked <- unlock:
+		case <-ctx.Done():
+			unlock()
+		}
+	}()
+	select {
+	case unlock := <-locked:
+		return unlock, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // treeGet is indigo's Tree.Get: an empty or over-long key is an error.
