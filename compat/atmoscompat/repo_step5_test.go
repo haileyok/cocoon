@@ -115,6 +115,7 @@ type newResult struct {
 	writeLog     []carutil.Block
 	pathNodes    map[acbor.CID]bool // nodes the CAR carries only as op path nodes
 	changedPath  map[acbor.CID]bool // the path nodes of ops that changed a key
+	sideNodes    map[acbor.CID]bool // the path nodes of the keys next to the ops'
 	written      map[acbor.CID]bool
 	legacyCAR    []byte // the legacy firehose CAR for the same commit
 }
@@ -152,11 +153,26 @@ func (r *newRepo) apply(writes []legacyrepo.Write, rev string, signer acrypto.Pr
 		return nil, err
 	}
 	res := &newResult{commit: commit, data: data, ops: ops, removed: removed, car: car,
-		writeLog: rbs.GetWriteLog(), pathNodes: map[acbor.CID]bool{}, changedPath: map[acbor.CID]bool{}, written: map[acbor.CID]bool{}}
+		writeLog: rbs.GetWriteLog(), pathNodes: map[acbor.CID]bool{}, changedPath: map[acbor.CID]bool{}, sideNodes: map[acbor.CID]bool{}, written: map[acbor.CID]bool{}}
 	for _, b := range res.writeLog {
 		res.written[b.CID] = true
 	}
+	var keys []string
+	if err := repocore.WalkNodes(rbs, data, nil, func(key string, _ acbor.CID) { keys = append(keys, key) }); err != nil {
+		return nil, err
+	}
+	slices.Sort(keys)
 	for _, op := range ops {
+		at, _ := slices.BinarySearch(keys, op.Path)
+		for _, key := range keys[max(at-1, 0):min(at+2, len(keys))] {
+			path, _, err := repocore.PathNodes(rbs, data, key)
+			if err != nil {
+				return nil, err
+			}
+			for _, c := range path {
+				res.sideNodes[c] = true
+			}
+		}
 		path, _, err := repocore.PathNodes(rbs, data, op.Path)
 		if err != nil {
 			return nil, err
@@ -280,7 +296,7 @@ func (p *step5Pair) batch(t *testing.T, writes []legacyrepo.Write) (*newResult, 
 	// create and update and the prev of every delete, the new CAR those of
 	// the creates and updates among the net ops) and blocks the commit
 	// superseded (legacy carried every block it wrote). The new one may add
-	// path nodes.
+	// path nodes, and those of the keys on either side.
 	car := carBlocks(t, nres.car)
 	opRecords := func(ops []*repocore.Op, deleted bool) map[acbor.CID]bool {
 		recs := map[acbor.CID]bool{}
@@ -321,8 +337,8 @@ func (p *step5Pair) batch(t *testing.T, writes []legacyrepo.Write) (*newResult, 
 		if nd, err := amst.DecodeNodeData(car[c]); err == nil && c == nres.data && len(nd.Entries) == 0 && !nd.Left.HasVal() {
 			continue
 		}
-		if _, ok := lres.CARBlocks[toI(c)]; !ok && !nres.pathNodes[c] && !newRecs[c] {
-			t.Fatalf("new firehose CAR adds %s, which is not an op path node", c)
+		if _, ok := lres.CARBlocks[toI(c)]; !ok && !nres.pathNodes[c] && !nres.sideNodes[c] && !newRecs[c] {
+			t.Fatalf("new firehose CAR adds %s, which is not in an op's covering proof", c)
 		}
 	}
 
@@ -702,7 +718,7 @@ func dropBlocks(t *testing.T, car []byte, root acbor.CID, drop func(acbor.CID) b
 //
 //   - every batch: both refuse it or neither; same MST root, unsigned
 //     commit bytes, commit CID, ops and removedCids; the new firehose CAR
-//     has every block the legacy one had, plus only op path nodes; and both
+//     has every block the legacy one had, plus only the ops' covering proofs; and both
 //     block stores hold the same blocks afterwards;
 //   - when legacy writes an untrimmed root (the one pinned difference), the
 //     new side opens that head, repairs it and both keep writing from the
