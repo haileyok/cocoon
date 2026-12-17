@@ -34,6 +34,15 @@
   step: several writes to one record|delete then create
   path: '#commit \d+(\.relay|\.body\.(ops|blocks|commit|rev|since|prevData)\b.*)?'
 
+- id: oauth-sign-out
+  reason: deleteSession also ends an OAuth session (#278). Before that cocoon answered 200 and the token stayed valid.
+  endpoint: com\.atproto\.server\.(deleteSession|getSession)
+  scenario: oauth
+  step: (deleteSession with an OAuth token|session after deleteSession)
+  path: status
+  a: (401 .*AuthMissing|200 ).*
+  b: (200|401 .*invalid_token).*
+
 - id: own-banner
   reason: The text of cocoon's front page and robots.txt is its own.
   endpoint: GET /(robots\.txt)?
