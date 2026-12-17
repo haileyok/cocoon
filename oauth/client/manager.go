@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
-	"net/url"
-	"slices"
-	"strings"
 	"time"
 
 	cache "github.com/go-pkgz/expirable-cache/v3"
@@ -102,8 +99,8 @@ func (cm *Manager) GetMetadata(ctx context.Context, clientId string) (*Metadata,
 }
 
 func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Metadata, error) {
-	if isLocalhostClientID(clientId) {
-		return buildLocalhostVirtualMetadata(clientId)
+	if params, ok := parseLoopbackClientID(clientId); ok {
+		return loopbackMetadata(clientId, params)
 	}
 
 	u, err := parseClientID(clientId)
@@ -165,56 +162,4 @@ func (cm *Manager) getClientJwks(ctx context.Context, clientId, jwksUri string) 
 	}
 
 	return jwks, nil
-}
-
-func isLocalhostClientID(clientId string) bool {
-	u, err := url.Parse(clientId)
-	if err != nil {
-		return false
-	}
-	return u.Scheme == "http" &&
-		u.Hostname() == "localhost" &&
-		u.Port() == "" &&
-		(u.Path == "" || u.Path == "/")
-}
-
-func buildLocalhostVirtualMetadata(clientId string) (*Metadata, error) {
-	u, err := url.Parse(clientId)
-	if err != nil {
-		return nil, invalidMetadata(`Invalid client ID "%s"`, clientId)
-	}
-
-	q := u.Query()
-
-	redirectURIs := q["redirect_uri"]
-	if len(redirectURIs) == 0 {
-		redirectURIs = []string{"http://127.0.0.1/", "http://[::1]/"}
-	}
-
-	for _, ruri := range redirectURIs {
-		ru, err := parseWebURL(ruri)
-		if err != nil || ru.scheme != "http" || !isLoopbackHost(ru.host) {
-			return nil, invalidMetadata(`Invalid client ID "%s"`, clientId)
-		}
-	}
-
-	scope := q.Get("scope")
-	if scope == "" {
-		scope = "atproto"
-	} else if !slices.Contains(strings.Split(scope, " "), "atproto") {
-		scope = "atproto " + scope
-	}
-
-	return &Metadata{
-		ClientID:                clientId,
-		ClientName:              "Development client",
-		ClientURI:               "http://localhost",
-		RedirectURIs:            redirectURIs,
-		GrantTypes:              []string{"authorization_code", "refresh_token"},
-		ResponseTypes:           []string{"code"},
-		ApplicationType:         "native",
-		DpopBoundAccessTokens:   true,
-		Scope:                   scope,
-		TokenEndpointAuthMethod: "none",
-	}, nil
 }
