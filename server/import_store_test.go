@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/repomodel"
 	"github.com/haileyok/cocoon/models"
 )
@@ -289,6 +290,41 @@ func TestImportAnswersWhatHappened(t *testing.T) {
 	if failed == 0 || succeeded < 2 {
 		t.Errorf("%d imports failed, %d succeeded", failed, succeeded)
 	}
+}
+
+// Reading all records in pages must not read all of them for each page, also when
+// the database knows nothing about the table yet.
+func TestRecordPagesFollowTheIndex(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		mdb := signupDBs(t, backend)()
+		if err := mdb.gdb.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+			INSERT INTO records (did, created_at, nsid, rkey, cid, value) SELECT 'did:plc:x', '', 'a.b.c', 'key' || i, 'cid', ? FROM n`, []byte("x")).Error; err != nil {
+			t.Fatal(err)
+		}
+		r := &repoRows{s: &Server{db: db.NewDB(mdb.gdb)}, ctx: t.Context(), did: "did:plc:x"}
+		explain := map[string]string{"sqlite": "EXPLAIN QUERY PLAN ", "postgres": "EXPLAIN "}[backend]
+		var plan []string
+		if err := r.inKeyOrder(func(d *db.DB) error {
+			var steps []struct {
+				SQLite   string `gorm:"column:detail"`
+				Postgres string `gorm:"column:QUERY PLAN"`
+			}
+			err := d.Raw(t.Context(), explain+recordsAfterSQL, nil, r.did, "a.b.c", "key2", 500).Scan(&steps).Error
+			for _, step := range steps {
+				plan = append(plan, step.SQLite+step.Postgres)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got := strings.Join(plan, "\n")
+		if want := map[string]string{"sqlite": "SEARCH records USING INDEX", "postgres": "Index Scan using records_pkey"}[backend]; !strings.Contains(got, want) {
+			t.Errorf("plan:\n%s", got)
+		}
+		if strings.Contains(got, "Sort") || strings.Contains(got, "TEMP B-TREE") {
+			t.Errorf("each page sorts all records:\n%s", got)
+		}
+	})
 }
 
 // TestImportThatCannotBeUndone: an import fails over a repo that had lost a

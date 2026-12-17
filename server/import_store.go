@@ -585,23 +585,42 @@ func (r *repoRows) eachRecord(fn func(models.Record) error) error {
 	}
 }
 
-func (r *repoRows) recordsAfter(nsid, rkey string) ([]models.Record, error) {
-	rows, err := r.s.db.Raw(r.ctx, "SELECT nsid, rkey, cid, value FROM records WHERE did = ? AND (nsid, rkey) > (?, ?) ORDER BY nsid, rkey LIMIT ?", nil,
-		r.did, nsid, rkey, importPageRows).Rows()
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var page []models.Record
-	for size := 0; size < importBatchBytes && rows.Next(); {
-		rec := models.Record{Did: r.did}
-		if err := rows.Scan(&rec.Nsid, &rec.Rkey, &rec.Cid, &rec.Value); err != nil {
-			return nil, err
+const recordsAfterSQL = "SELECT nsid, rkey, cid, value FROM records WHERE did = ? AND (nsid, rkey) > (?, ?) ORDER BY nsid, rkey LIMIT ?"
+
+func (r *repoRows) recordsAfter(nsid, rkey string) (page []models.Record, err error) {
+	err = r.inKeyOrder(func(d *db.DB) error {
+		rows, err := d.Raw(r.ctx, recordsAfterSQL, nil, r.did, nsid, rkey, importPageRows).Rows()
+		if err != nil {
+			return err
 		}
-		size += len(rec.Value) + len(rec.Nsid) + len(rec.Rkey)
-		page = append(page, rec)
+		defer rows.Close()
+		for size := 0; size < importBatchBytes && rows.Next(); {
+			rec := models.Record{Did: r.did}
+			if err := rows.Scan(&rec.Nsid, &rec.Rkey, &rec.Cid, &rec.Value); err != nil {
+				return err
+			}
+			size += len(rec.Value) + len(rec.Nsid) + len(rec.Rkey)
+			page = append(page, rec)
+		}
+		return rows.Err()
+	})
+	return page, err
+}
+
+// inKeyOrder calls read with a database that takes the rows for recordsAfterSQL
+// from the index, in order, and stops at the limit. Postgres does that only if it
+// expects many. Before it has analyzed the table it expects few, and would read
+// and sort all of the account's records again for each page.
+func (r *repoRows) inKeyOrder(read func(d *db.DB) error) error {
+	if r.s.db.Client().Name() != "postgres" {
+		return read(r.s.db)
 	}
-	return page, rows.Err()
+	return r.s.db.Transaction(r.ctx, func(tx *db.DB) error {
+		if err := tx.Exec(r.ctx, "SET LOCAL enable_sort = off", nil).Error; err != nil {
+			return err
+		}
+		return read(tx)
+	})
 }
 
 // writeBlobRefs replaces all references to blobs by those of the stored records.
