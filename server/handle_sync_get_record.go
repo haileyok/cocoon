@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"errors"
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/bluesky-social/indigo/carstore"
@@ -10,6 +11,7 @@ import (
 	cbor "github.com/ipfs/go-ipld-cbor"
 	"github.com/ipld/go-car"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 func (s *Server) handleSyncGetRecord(e echo.Context) error {
@@ -31,6 +33,10 @@ func (s *Server) handleSyncGetRecord(e echo.Context) error {
 	}
 
 	root, blocks, err := s.repoman.getRecordProof(ctx, did, collection, rkey)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		// The account was deleted after the check above.
+		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
+	}
 	if err != nil {
 		return err
 	}

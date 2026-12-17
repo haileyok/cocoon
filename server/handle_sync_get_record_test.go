@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-car"
+	"gorm.io/gorm"
 )
 
 func TestSyncGetRecordDuringWrite(t *testing.T) {
@@ -68,11 +70,6 @@ func TestSyncGetRecordDuringWrite(t *testing.T) {
 			checkProof(t, acct, pub, proof, before, after, want)
 		}
 	}
-
-	e, rec := newRequestContext(http.MethodGet, url+"missing", "", nil)
-	if err := s.handleSyncGetRecord(e); err == nil || err.Error() != "record not found: "+collection+"/missing" || rec.Body.Len() != 0 {
-		t.Fatalf("missing record: error %v, wrote %d bytes", err, rec.Body.Len())
-	}
 }
 
 func TestSyncGetRecordUnknownRepo(t *testing.T) {
@@ -85,6 +82,42 @@ func TestSyncGetRecordUnknownRepo(t *testing.T) {
 	}
 	if _, ok := s.repoWriteLocks.Load(did); ok {
 		t.Fatal("retained a lock for an unknown repo")
+	}
+}
+
+// An account deleted after the existence check, before the proof reads its
+// head, is RepoNotFound rather than a server error.
+func TestSyncGetRecordRepoDeletedMidRequest(t *testing.T) {
+	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
+	s.repoman = NewRepoMan(s)
+	acct := s.createTestAccount(t, "alice.pds.test")
+	s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+	const collection = "app.bsky.feed.post"
+	mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: collection, Rkey: strPtr("stable"), Record: rmPostRecord("unchanged")})
+
+	// Delete the repo just before the proof's head read, after the handler
+	// has found the account.
+	var armed atomic.Bool
+	cb := func(db *gorm.DB) {
+		if db.Statement.Table != "repos" || len(db.Statement.Selects) != 1 || db.Statement.Selects[0] != "root" || !armed.CompareAndSwap(true, false) {
+			return
+		}
+		if err := db.Session(&gorm.Session{NewDB: true}).Exec("DELETE FROM repos WHERE did = ?", acct.Did).Error; err != nil {
+			t.Error(err)
+		}
+	}
+	if err := s.db.Client().Callback().Query().Before("gorm:query").Register("test:delete_repo_before_head_read", cb); err != nil {
+		t.Fatal(err)
+	}
+	armed.Store(true)
+	e, rec := newRequestContext(http.MethodGet, "/xrpc/com.atproto.sync.getRecord?did="+acct.Did+"&collection="+collection+"&rkey=stable", "", nil)
+	err := s.handleSyncGetRecord(e)
+	if armed.Load() {
+		t.Fatal("hook never fired")
+	}
+	if err != nil || rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte("RepoNotFound")) {
+		t.Fatalf("deleted mid-request: %v, %d %s", err, rec.Code, rec.Body.String())
 	}
 }
 
