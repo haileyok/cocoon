@@ -588,9 +588,7 @@ func TestAuthorizeAcceptOnlyOnce(t *testing.T) {
 	if w.Code != 303 || !strings.HasPrefix(w.Header().Get("Location"), "https://app.example/callback?") {
 		t.Fatalf("accept: %d %q", w.Code, w.Header().Get("Location"))
 	}
-	if w := sameOriginPost(s, cookie, "/oauth/authorize", form); w.Code != 400 {
-		t.Fatalf("second accept should fail, got %d %q", w.Code, w.Header().Get("Location"))
-	}
+	assertDenied(t, sameOriginPost(s, cookie, "/oauth/authorize", form), "This request was already authorized")
 }
 
 func TestAuthorizeAcceptRenewsCodeExpiry(t *testing.T) {
@@ -630,9 +628,7 @@ func TestAuthorizeAcceptRenewsCodeExpiry(t *testing.T) {
 	w = sameOriginPost(s, cookie, "/oauth/authorize", url.Values{
 		"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "accept_or_reject": {"accept"},
 	})
-	if w.Code != 400 {
-		t.Fatalf("second acceptance: %d %s", w.Code, w.Body.String())
-	}
+	assertDenied(t, w, "This request was already authorized")
 	if err := s.db.First(context.Background(), &auth, "request_id = ?", auth.RequestId).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -648,25 +644,17 @@ func TestAuthorizeAcceptRenewsCodeExpiry(t *testing.T) {
 	}
 }
 
-func TestAuthorizeAcceptDoesNotRenewExpiredRequest(t *testing.T) {
+func TestAuthorizeAcceptRefusesExpiredRequest(t *testing.T) {
 	s, _, cookie := manageServer(t)
-	insertAuthRequest(t, s, "expired-request")
-	expiry := time.Now().Add(-time.Second)
-	if err := s.db.Exec(t.Context(), "UPDATE oauth_authorization_requests SET expires_at = ? WHERE request_id = ?", nil, expiry, "expired-request").Error; err != nil {
-		t.Fatal(err)
-	}
+	insertAuthRequest(t, s, "expired-request", func(req *provider.OauthAuthorizationRequest) {
+		req.ExpiresAt = time.Now().Add(-time.Second)
+	})
 	w := sameOriginPost(s, cookie, "/oauth/authorize", url.Values{
 		"request_uri": {oauth.EncodeRequestUri("expired-request")}, "accept_or_reject": {"accept"},
 	})
-	if w.Code != 400 {
-		t.Fatalf("expired request acceptance: %d %s", w.Code, w.Body.String())
-	}
-	var auth provider.OauthAuthorizationRequest
-	if err := s.db.First(t.Context(), &auth, "request_id = ?", "expired-request").Error; err != nil {
-		t.Fatal(err)
-	}
-	if auth.Code != nil || auth.Sub != nil || !auth.ExpiresAt.Equal(expiry) {
-		t.Fatal("expired request was renewed or authorized")
+	assertDenied(t, w, "This request has expired")
+	if n := countAuthRequests(t, s); n != 0 {
+		t.Fatal("the expired request was kept")
 	}
 }
 
