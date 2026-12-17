@@ -28,7 +28,7 @@ had a successful call compared, and lists the routes only one server has.
 
 ```bash
 ./run.sh                                   # before: keep the report
-cp ~/cocoon-perf/conformance/state/conformance/report.json /tmp/before.json
+cp ~/cocoon-perf/conformance/state/<pair>/report.json /tmp/before.json
 ./run.sh -compare /tmp/before.json         # after: prints GONE and NEW
 ./run.sh -run 'server/sessions'            # only some scenarios
 ```
