@@ -127,6 +127,7 @@ func (s *Server) signUp(ctx context.Context, in *signup) (*models.Repo, *Session
 	}
 	if in.did != "" {
 		repo.Deactivated = true
+		repo.DeactivatedAt = &repo.CreatedAt
 		repo.SigningKey, repo.KemKey = in.signingKey.Bytes(), in.kemKey.Bytes()
 	} else {
 		pending, err := s.publishNewDid(ctx, in)
@@ -325,7 +326,7 @@ func (s *Server) storeNewAccount(ctx context.Context, in *signup, repo *models.R
 			return nil, fmt.Errorf("inserting actor: %w", err)
 		}
 		if in.inviteCode != "" {
-			used, err := consumeInviteCode(ctx, tx, in.inviteCode)
+			used, err := consumeInviteCode(ctx, tx, in.inviteCode, repo.Did)
 			if err != nil {
 				return nil, fmt.Errorf("using the invite code: %w", err)
 			}

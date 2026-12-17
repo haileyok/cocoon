@@ -18,8 +18,10 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/logging"
 	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/server"
 	"github.com/jcalabro/atmos"
@@ -426,7 +428,7 @@ var runCreateInviteCode = &cli.Command{
 			return err
 		}
 
-		forDid := "did:plc:123"
+		forDid := "admin"
 		if cmd.String("for") != "" {
 			did, err := atmos.ParseDID(cmd.String("for"))
 			if err != nil {
@@ -440,7 +442,11 @@ var runCreateInviteCode = &cli.Command{
 
 		code := fmt.Sprintf("%s-%s", helpers.RandomVarchar(8), helpers.RandomVarchar(8))
 
-		if err := db.Exec("INSERT INTO invite_codes (did, code, remaining_use_count) VALUES (?, ?, ?)", forDid, code, uses).Error; err != nil {
+		// The server may not have run since this version was installed.
+		if err := db.AutoMigrate(&models.InviteCode{}); err != nil {
+			return err
+		}
+		if err := db.Create(&models.InviteCode{Code: code, Did: forDid, RemainingUseCount: uses, CreatedAt: httpclient.FormatISO8601(time.Now())}).Error; err != nil {
 			return err
 		}
 

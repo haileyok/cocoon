@@ -88,6 +88,7 @@ func (s *Server) unlinkAccount(ctx context.Context, did string, repo *models.Rep
 		}
 		if err := execAll(tx, did,
 			"DELETE FROM reserved_keys WHERE did = ?",
+			"DELETE FROM invite_code_uses WHERE code IN (SELECT code FROM invite_codes WHERE did = ?)",
 			"DELETE FROM invite_codes WHERE did = ?",
 			"DELETE FROM two_factor_credentials WHERE did = ?",
 			"DELETE FROM two_factor_backup_codes WHERE did = ?",

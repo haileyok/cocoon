@@ -75,6 +75,7 @@ func newTestServer(t *testing.T) *Server {
 		&models.PendingSignup{},
 		&models.AccountDeletion{},
 		&models.InviteCode{},
+		&models.InviteCodeUse{},
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
@@ -293,5 +294,5 @@ func (s *Server) registerSpacesMigration(ctx context.Context, did string, deacti
 }
 
 func (s *Server) consumeInviteCode(ctx context.Context, code string) (bool, error) {
-	return consumeInviteCode(ctx, s.db, code)
+	return consumeInviteCode(ctx, s.db, code, "did:plc:"+code)
 }

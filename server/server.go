@@ -813,6 +813,8 @@ func (s *Server) addRoutes() {
 	method("com.atproto.server.deactivateAccount", s.handleServerDeactivateAccount, session...)
 	method("com.atproto.server.activateAccount", s.handleServerActivateAccount, session...)
 	method("com.atproto.server.requestAccountDelete", s.handleServerRequestAccountDelete, session...)
+	method("com.atproto.temp.checkSignupQueue", s.handleTempCheckSignupQueue, session...)
+	method("com.atproto.server.getAccountInviteCodes", s.handleServerGetAccountInviteCodes, session...)
 	method("com.atproto.server.deleteAccount", s.handleServerDeleteAccount)
 
 	// repo
@@ -834,6 +836,17 @@ func (s *Server) addRoutes() {
 	// admin routes
 	method("com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)
 	method("com.atproto.server.createInviteCodes", s.handleCreateInviteCodes, s.handleAdminMiddleware)
+	method("com.atproto.admin.getAccountInfo", s.handleAdminGetAccountInfo, s.handleModeratorMiddleware)
+	method("com.atproto.admin.getAccountInfos", s.handleAdminGetAccountInfos, s.handleModeratorMiddleware)
+	method("com.atproto.admin.deleteAccount", s.handleAdminDeleteAccount, s.handleAdminMiddleware)
+	method("com.atproto.admin.updateAccountEmail", s.handleAdminUpdateAccountEmail, s.handleAdminMiddleware)
+	method("com.atproto.admin.updateAccountHandle", s.handleAdminUpdateAccountHandle, s.handleAdminMiddleware)
+	method("com.atproto.admin.updateAccountPassword", s.handleAdminUpdateAccountPassword, s.handleAdminMiddleware)
+	method("com.atproto.admin.sendEmail", s.handleAdminSendEmail, s.handleModeratorMiddleware)
+	method("com.atproto.admin.getInviteCodes", s.handleAdminGetInviteCodes, s.handleModeratorMiddleware)
+	method("com.atproto.admin.disableInviteCodes", s.handleAdminDisableInviteCodes, s.handleModeratorMiddleware)
+	method("com.atproto.admin.disableAccountInvites", s.handleAdminDisableAccountInvites, s.handleModeratorMiddleware)
+	method("com.atproto.admin.enableAccountInvites", s.handleAdminEnableAccountInvites, s.handleModeratorMiddleware)
 	method("com.atproto.admin.getSubjectStatus", s.handleAdminGetSubjectStatus, s.handleModeratorMiddleware)
 	method("com.atproto.admin.updateSubjectStatus", s.handleAdminUpdateSubjectStatus, s.handleModeratorMiddleware)
 
@@ -859,6 +872,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.PendingSignup{},
 		&models.AccountDeletion{},
 		&models.InviteCode{},
+		&models.InviteCodeUse{},
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
@@ -886,6 +900,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	}
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
+	}
+	if err := gdb.Exec("UPDATE repos SET deactivated_at = ? WHERE deactivated AND deactivated_at IS NULL", time.Now().UTC()).Error; err != nil {
+		errs = append(errs, fmt.Errorf("dating deactivations from before this was recorded: %w", err))
 	}
 	if err := markAgentRepos(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("marking agent accounts failed: %w", err))

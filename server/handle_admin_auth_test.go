@@ -39,6 +39,16 @@ func TestAdminAuth(t *testing.T) {
 	}{
 		{http.MethodPost, "com.atproto.server.createInviteCode", `{"useCount":1}`, false},
 		{http.MethodPost, "com.atproto.server.createInviteCodes", `{"codeCount":1,"useCount":1}`, false},
+		{http.MethodGet, "com.atproto.admin.getAccountInfo?did=" + account.Did, "", true},
+		{http.MethodGet, "com.atproto.admin.getAccountInfos?dids=" + account.Did, "", true},
+		{http.MethodGet, "com.atproto.admin.getInviteCodes", "", true},
+		{http.MethodPost, "com.atproto.admin.disableInviteCodes", `{}`, true},
+		{http.MethodPost, "com.atproto.admin.disableAccountInvites", `{"account":"` + account.Did + `"}`, true},
+		{http.MethodPost, "com.atproto.admin.enableAccountInvites", `{"account":"` + account.Did + `"}`, true},
+		{http.MethodPost, "com.atproto.admin.sendEmail", `{"recipientDid":"` + account.Did + `","senderDid":"` + account.Did + `","content":"x"}`, true},
+		{http.MethodPost, "com.atproto.admin.updateAccountEmail", `{"account":"` + account.Did + `","email":"new@example.com"}`, false},
+		{http.MethodPost, "com.atproto.admin.updateAccountPassword", `{"did":"` + account.Did + `","password":"new"}`, false},
+		{http.MethodPost, "com.atproto.admin.deleteAccount", `{"did":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}`, false},
 		{http.MethodGet, "com.atproto.admin.getSubjectStatus?did=" + account.Did, "", true},
 		{http.MethodPost, "com.atproto.admin.updateSubjectStatus", `{"subject":{"$type":"com.atproto.admin.defs#repoRef","did":"` + account.Did + `"},"takedown":{"applied":false}}`, true},
 	}

@@ -2,11 +2,9 @@ package server
 
 import (
 	"fmt"
+	"net/http"
 
-	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/xrpc"
-	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
@@ -16,7 +14,9 @@ type ComAtprotoServerCreateInviteCodesRequest struct {
 	ForAccounts *[]string `json:"forAccounts,omitempty"`
 }
 
-type ComAtprotoServerCreateInviteCodesResponse []ComAtprotoServerCreateInviteCodesItem
+type ComAtprotoServerCreateInviteCodesResponse struct {
+	Codes []ComAtprotoServerCreateInviteCodesItem `json:"codes"`
+}
 
 type ComAtprotoServerCreateInviteCodesItem struct {
 	Account string   `json:"account"`
@@ -47,44 +47,21 @@ func validateInviteCodesRequest(codeCount, useCount, accounts int) string {
 }
 
 func (s *Server) handleCreateInviteCodes(e echo.Context) error {
-	ctx := e.Request().Context()
-
 	var req ComAtprotoServerCreateInviteCodesRequest
 	if err := xrpc.Bind(e, "com.atproto.server.createInviteCodes", &req); err != nil {
 		return xrpc.Write(e, err)
 	}
 
-	if req.ForAccounts == nil {
-		req.ForAccounts = to.StringSlicePtr([]string{"admin"})
+	accounts := []string{adminInviteOwner}
+	if req.ForAccounts != nil {
+		accounts = *req.ForAccounts
 	}
-
-	if msg := validateInviteCodesRequest(req.CodeCount, req.UseCount, len(*req.ForAccounts)); msg != "" {
+	if msg := validateInviteCodesRequest(req.CodeCount, req.UseCount, len(accounts)); msg != "" {
 		return xrpc.InvalidRequest(e, msg)
 	}
-
-	codes := make([]ComAtprotoServerCreateInviteCodesItem, 0, len(*req.ForAccounts))
-
-	for _, did := range *req.ForAccounts {
-		ics := make([]string, 0, req.CodeCount)
-
-		for range req.CodeCount {
-			ic := uuid.NewString()
-			ics = append(ics, ic)
-
-			if err := s.db.Create(ctx, &models.InviteCode{
-				Code:              ic,
-				Did:               did,
-				RemainingUseCount: req.UseCount,
-			}, nil).Error; err != nil {
-				return xrpc.InternalError(e, fmt.Errorf("creating invite code: %w", err))
-			}
-		}
-
-		codes = append(codes, ComAtprotoServerCreateInviteCodesItem{
-			Account: did,
-			Codes:   ics,
-		})
+	codes, err := s.storeInviteCodes(e.Request().Context(), accounts, req.CodeCount, req.UseCount)
+	if err != nil {
+		return xrpc.InternalError(e, err)
 	}
-
-	return e.JSON(200, codes)
+	return e.JSON(http.StatusOK, ComAtprotoServerCreateInviteCodesResponse{Codes: codes})
 }

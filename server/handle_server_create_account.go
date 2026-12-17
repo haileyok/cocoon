@@ -146,7 +146,7 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 	// used all the same.
 	if request.InviteCode != "" {
 		var usable int64
-		if err := s.db.Client().WithContext(ctx).Model(&models.InviteCode{}).Where("code = ? AND remaining_use_count > 0", request.InviteCode).Count(&usable).Error; err != nil {
+		if err := s.db.Client().WithContext(ctx).Model(&models.InviteCode{}).Where(usableInvite, request.InviteCode).Count(&usable).Error; err != nil {
 			return nil, fmt.Errorf("looking up the invite code: %w", err)
 		}
 		if usable == 0 {

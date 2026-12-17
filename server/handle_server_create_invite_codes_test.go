@@ -77,7 +77,7 @@ func TestCreateInviteCodesBounds(t *testing.T) {
 			t.Fatalf("want 200, got %d: %s", code, raw)
 		}
 		var out ComAtprotoServerCreateInviteCodesResponse
-		if err := json.Unmarshal([]byte(raw), &out); err != nil || len(out) != 500 || len(out[0].Codes) != 2 {
+		if err := json.Unmarshal([]byte(raw), &out); err != nil || len(out.Codes) != 500 || len(out.Codes[0].Codes) != 2 {
 			t.Fatalf("unexpected response (%v): %.200s", err, raw)
 		}
 	})

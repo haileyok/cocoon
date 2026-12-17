@@ -1,11 +1,9 @@
 package server
 
 import (
-	"fmt"
+	"net/http"
 
-	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/xrpc"
-	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
@@ -19,35 +17,20 @@ type ComAtprotoServerCreateInviteCodeResponse struct {
 }
 
 func (s *Server) handleCreateInviteCode(e echo.Context) error {
-	ctx := e.Request().Context()
-
 	var req ComAtprotoServerCreateInviteCodeRequest
 	if err := xrpc.Bind(e, "com.atproto.server.createInviteCode", &req); err != nil {
 		return xrpc.Write(e, err)
 	}
-
 	if req.UseCount < 1 {
 		return xrpc.InvalidRequest(e, "useCount must be at least 1")
 	}
-
-	ic := uuid.NewString()
-
-	var acc string
-	if req.ForAccount == nil {
-		acc = "admin"
-	} else {
-		acc = *req.ForAccount
+	account := adminInviteOwner
+	if req.ForAccount != nil {
+		account = *req.ForAccount
 	}
-
-	if err := s.db.Create(ctx, &models.InviteCode{
-		Code:              ic,
-		Did:               acc,
-		RemainingUseCount: req.UseCount,
-	}, nil).Error; err != nil {
-		return xrpc.InternalError(e, fmt.Errorf("creating invite code: %w", err))
+	made, err := s.storeInviteCodes(e.Request().Context(), []string{account}, 1, req.UseCount)
+	if err != nil {
+		return xrpc.InternalError(e, err)
 	}
-
-	return e.JSON(200, ComAtprotoServerCreateInviteCodeResponse{
-		Code: ic,
-	})
+	return e.JSON(http.StatusOK, ComAtprotoServerCreateInviteCodeResponse{Code: made[0].Codes[0]})
 }

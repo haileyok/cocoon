@@ -187,7 +187,7 @@ func (s *Server) handleIdentityUpdateHandle(e echo.Context) error {
 	if err := xrpc.Bind(e, updateHandleNSID, &req); err != nil {
 		return xrpc.Write(e, err)
 	}
-	if err := s.updateHandle(e.Request().Context(), e.Get("repo").(*models.RepoActor), req.Handle); err != nil {
+	if err := s.updateHandle(e.Request().Context(), e.Get("repo").(*models.RepoActor), req.Handle, false); err != nil {
 		return xrpc.Write(e, plcError(err))
 	}
 	return e.NoContent(http.StatusOK)
@@ -205,12 +205,17 @@ func errHandleNotAvailable(handle string) error {
 }
 
 // updateHandle gives acct, as it was when the request was authenticated,
-// another handle: in its DID document, here, and on the firehose.
-func (s *Server) updateHandle(ctx context.Context, acct *models.RepoActor, handle string) error {
+// another handle: in its DID document, here, and on the firehose. An operator
+// can give it a name that people can't take, and needs no session of its own.
+func (s *Server) updateHandle(ctx context.Context, acct *models.RepoActor, handle string, byOperator bool) error {
 	did := acct.Repo.Did
 	ctx = context.WithValue(ctx, "skip-cache", true)
 
-	handle, err := s.normalizeAndValidateHandle(ctx, handle, did, acct.Handle)
+	keep := acct.Handle
+	if byOperator {
+		keep = strings.ToLower(handle)
+	}
+	handle, err := s.normalizeAndValidateHandle(ctx, handle, did, keep)
 	if err != nil {
 		return err
 	}
@@ -232,7 +237,7 @@ func (s *Server) updateHandle(ctx context.Context, acct *models.RepoActor, handl
 	if current.Repo.TakenDown() {
 		return errTakenDownAccount
 	}
-	if current.SessionVersion != acct.SessionVersion {
+	if !byOperator && current.SessionVersion != acct.SessionVersion {
 		return xrpc.ErrInvalidToken("Token is invalid")
 	}
 

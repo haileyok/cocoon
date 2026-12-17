@@ -42,6 +42,12 @@ type Repo struct {
 	Root        []byte
 	Preferences []byte
 	Deactivated bool
+	// DeactivatedAt is when that was last set. It says nothing about an
+	// account that isn't deactivated.
+	DeactivatedAt *time.Time
+	// InvitesDisabled is an operator's decision that the account should have
+	// no invite codes of its own making.
+	InvitesDisabled bool `gorm:"not null;default:false"`
 	// TakedownRef marks an account taken down. Space data of a taken-down
 	// account is neither served nor written.
 	TakedownRef            *string
@@ -178,10 +184,23 @@ type AccountDeletion struct {
 	CreatedAt time.Time `gorm:"index"`
 }
 
+// InviteCode is an invite code. Did is whose it is, or "admin".
 type InviteCode struct {
 	Code              string `gorm:"primaryKey"`
 	Did               string `gorm:"index"`
 	RemainingUseCount int
+	Disabled          bool   `gorm:"not null;default:false"`
+	CreatedBy         string `gorm:"not null;default:admin"`
+	// CreatedAt is a datetime with milliseconds, so it sorts as text. The
+	// default is for codes from before it was recorded.
+	CreatedAt string `gorm:"not null;default:1970-01-01T00:00:00.000Z"`
+}
+
+// InviteCodeUse is an account created with an invite code.
+type InviteCodeUse struct {
+	Code   string `gorm:"primaryKey"`
+	UsedBy string `gorm:"primaryKey;index"`
+	UsedAt string `gorm:"not null"`
 }
 
 type Token struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -104,14 +105,9 @@ func (s *Server) updateEmail(ctx context.Context, acct *models.RepoActor, req *C
 		// delivered to the old mailbox in the same write. Authenticator
 		// credentials, backup codes and shared lockout state are untouched.
 		checkToken = req.Token != ""
-		updates["email"] = email
-		updates["email_confirmed_at"] = nil
+		maps.Copy(updates, newEmailUpdates(email))
 		if emailFactor {
 			updates["two_factor_type"] = models.TwoFactorTypeNone
-		}
-		for _, kind := range []string{"email_update", "email_verification", "password_reset", "plc_operation", "account_delete", "two_factor"} {
-			updates[kind+"_code"] = nil
-			updates[kind+"_code_expires_at"] = nil
 		}
 	}
 
@@ -156,4 +152,16 @@ func (s *Server) updateEmail(ctx context.Context, acct *models.RepoActor, req *C
 		return stale
 	}
 	return nil
+}
+
+// newEmailUpdates is what a new address changes in the account's row, besides
+// turning off the codes mailed at sign-in: it is unconfirmed, and no code
+// mailed to the old one works any more.
+func newEmailUpdates(email string) map[string]any {
+	updates := map[string]any{"email": email, "email_confirmed_at": nil}
+	for _, kind := range []string{"email_update", "email_verification", "password_reset", "plc_operation", "account_delete", "two_factor"} {
+		updates[kind+"_code"] = nil
+		updates[kind+"_code_expires_at"] = nil
+	}
+	return updates
 }

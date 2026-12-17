@@ -319,11 +319,11 @@ func (s *Server) setRepoDeactivated(ctx context.Context, did string, applied boo
 func (s *Server) storeDeactivated(ctx context.Context, did string, applied bool) error {
 	if applied {
 		return s.setAccountStatus(ctx, did, false, func(tx *db.DB) error {
-			return tx.Exec(ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, true, did).Error
+			return tx.Exec(ctx, "UPDATE repos SET deactivated = ?, deactivated_at = ? WHERE did = ?", nil, true, time.Now().UTC(), did).Error
 		})
 	}
 	err := s.setAccountStatus(ctx, did, true, func(tx *db.DB) error {
-		if err := tx.Exec(ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, false, did).Error; err != nil {
+		if err := tx.Exec(ctx, "UPDATE repos SET deactivated = ?, deactivated_at = NULL WHERE did = ?", nil, false, did).Error; err != nil {
 			return err
 		}
 		return unparkSpacesMigration(ctx, tx, did)
