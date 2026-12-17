@@ -147,7 +147,10 @@ func (s *Server) handleReadAfterWrite(e echo.Context) error {
 			if merged == nil {
 				merged = body
 			}
-			return writeMerged(e, merged, resp.Header.Get("Content-Encoding"), local)
+			if resp.Header.Get("Content-Encoding") == "" {
+				encoding = "identity" // the AppView found it too small to compress
+			}
+			return writeMerged(e, merged, encoding, local)
 		}
 	}
 	s.logMergeFailure(e, err)
@@ -211,11 +214,10 @@ func setUpstreamLag(e echo.Context, local *localRecords) {
 	e.Response().Header().Set("Atproto-Upstream-Lag", strconv.FormatInt(local.lag(time.Now()).Milliseconds(), 10))
 }
 
-// writeMerged answers with a body made here, in the encoding the AppView used,
-// which the client accepts.
+// writeMerged answers with a body made here, in an encoding the client accepts.
 func writeMerged(e echo.Context, body []byte, encoding string, local *localRecords) error {
 	setUpstreamLag(e, local)
-	if strings.EqualFold(encoding, "gzip") {
+	if encoding == "gzip" {
 		var compressed bytes.Buffer
 		z, _ := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
 		_, _ = z.Write(body) // neither fails on a bytes.Buffer

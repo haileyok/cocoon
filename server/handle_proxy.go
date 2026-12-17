@@ -192,10 +192,32 @@ func (s *Server) forward(e echo.Context, target proxyTarget, aud, lxm string) er
 	return passThrough(e, resp)
 }
 
-// passThrough streams an upstream response to the client without looking at it.
+// proxyRoute is the route of all methods that have no handler here.
+const proxyRoute = "/xrpc/*"
+
+// withCharset adds what Express adds to a Content-Type that has no charset.
+func withCharset(contentType string) string {
+	lower := strings.ToLower(contentType)
+	media, _, _ := strings.Cut(lower, ";")
+	switch media = strings.TrimSpace(media); {
+	case strings.Contains(lower, "charset"):
+	case strings.HasPrefix(media, "text/"), media == "application/json", media == "application/javascript":
+		return contentType + "; charset=utf-8"
+	}
+	return contentType
+}
+
+// passThrough streams an upstream response to the client without looking at its
+// body.
 func passThrough(e echo.Context, resp *http.Response) error {
-	copyProxyHeaders(e.Response().Header(), resp.Header, false)
-	err := e.Stream(resp.StatusCode, e.Response().Header().Get("Content-Type"), resp.Body)
+	header := e.Response().Header()
+	copyProxyHeaders(header, resp.Header, false)
+	contentType := header.Get("Content-Type")
+	if e.Path() != proxyRoute && contentType != "" {
+		contentType = withCharset(contentType) // the reference's handlers answer through Express
+		header.Set("Content-Type", contentType)
+	}
+	err := e.Stream(resp.StatusCode, contentType, resp.Body)
 	if err != nil {
 		// Part of the body may be out already. Make the connection fail, as a
 		// cleanly ended response would pass for a complete one. (A panic with

@@ -860,8 +860,8 @@ func (s *Server) addRoutes() {
 	s.addSpaceRoutes()
 
 	// are there any routes that we should be allowing without auth? i dont think so but idk
-	s.echo.GET("/xrpc/*", s.handleProxy, session...)
-	s.echo.POST("/xrpc/*", s.handleProxy, session...)
+	s.echo.GET(proxyRoute, s.handleProxy, session...)
+	s.echo.POST(proxyRoute, s.handleProxy, session...)
 
 	xrpc.CompleteRoutes(s.echo)
 }

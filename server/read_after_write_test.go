@@ -422,8 +422,12 @@ func TestReadAfterWritePassesThrough(t *testing.T) {
 				t.Errorf("%d %v %.200q, want %.200q", status, header, body, tc.body)
 			}
 			for name := range f.header {
-				if header.Get(name) != f.header.Get(name) {
-					t.Errorf("%s: %q, want %q", name, header.Get(name), f.header.Get(name))
+				want := f.header.Get(name)
+				if name == "Content-Type" {
+					want += "; charset=utf-8"
+				}
+				if header.Get(name) != want {
+					t.Errorf("%s: %q, want %q", name, header.Get(name), want)
 				}
 			}
 		})
@@ -452,10 +456,11 @@ func TestReadAfterWriteGzip(t *testing.T) {
 		if got := f.up.take()[0].header.Get("Accept-Encoding"); got != want {
 			t.Errorf("accepting %q, asked for %q, want %q", accept, got, want)
 		}
-		if header.Get("Content-Encoding") != "gzip" {
-			t.Errorf("content encoding %q", header.Get("Content-Encoding"))
+		// This AppView compresses its answer whether it was asked to or not.
+		if got := header.Get("Content-Encoding"); got != strings.TrimPrefix(want, "identity") {
+			t.Errorf("accepting %q, got encoding %q", accept, got)
 		}
-		plain, known := decodeUpstreamBody([]byte(body), "gzip", 1<<20)
+		plain, known := decodeUpstreamBody([]byte(body), header.Get("Content-Encoding"), 1<<20)
 		if !known || !strings.Contains(string(plain), `"text":"new"`) {
 			t.Errorf("got %q", plain)
 		}

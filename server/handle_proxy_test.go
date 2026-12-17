@@ -184,7 +184,7 @@ func TestProxyRPCPermissions(t *testing.T) {
 			if tc.method == "POST" && got.headers.Get("Content-Length") != fmt.Sprint(len(body)) {
 				t.Error("did not preserve POST content length")
 			}
-			if w.Header().Get("Content-Type") != "application/json" || w.Header().Get("Atproto-Repo-Rev") != "test-rev" || w.Header().Get("Retry-After") != "30" ||
+			if !strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") || w.Header().Get("Atproto-Repo-Rev") != "test-rev" || w.Header().Get("Retry-After") != "30" ||
 				!reflect.DeepEqual(w.Header().Values("Atproto-Content-Labelers"), []string{"did:web:labeler-one.test", "did:web:labeler-two.test"}) {
 				t.Error("changed allowed response headers or combined repeated values")
 			}
@@ -454,5 +454,33 @@ func TestProxyDefaultServices(t *testing.T) {
 				t.Fatalf("%d %s, upstream saw %+v, want aud %s", w.Code, w.Body, calls, tc.aud)
 			}
 		})
+	}
+}
+
+// Express adds a charset on the methods that the reference has a handler for,
+// but not on the rest, which it proxies by itself.
+func TestProxyContentType(t *testing.T) {
+	var contentType string
+	s, _, auth, _ := newUpstreamServer(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		io.WriteString(w, "{}")
+	})
+	for _, tc := range []struct{ sent, handled string }{
+		{"application/json", "application/json; charset=utf-8"},
+		{"Text/HTML; a=b", "Text/HTML; a=b; charset=utf-8"},
+		{"text/plain;Charset=latin1", "text/plain;Charset=latin1"},
+		{"application/problem+json", "application/problem+json"},
+		{"application/octet-stream", "application/octet-stream"},
+	} {
+		contentType = tc.sent
+		for path, want := range map[string]string{
+			"app.bsky.example.method":   tc.sent,
+			"app.bsky.feed.getTimeline": tc.handled,
+			"com.atproto.repo.getRecord?repo=did:web:x.test&collection=a.b.c&rkey=d": tc.handled,
+		} {
+			if got := serve(s, "GET", "/xrpc/"+path, "", auth).Header().Get("Content-Type"); got != want {
+				t.Errorf("%s: %s became %s, want %s", path, tc.sent, got, want)
+			}
+		}
 	}
 }
