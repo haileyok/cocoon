@@ -42,6 +42,9 @@ type signupPLC struct {
 	// onPost decides the fate of an operation. store, called at most once,
 	// has it accepted. What onPost returns is the answer; nil is success.
 	onPost func(store func()) *plcAnswer
+	// onGet, if set, runs once, between the next question's answer and the
+	// server hearing it.
+	onGet func()
 }
 
 // plcAnswer is a status, or no answer at all.
@@ -85,6 +88,20 @@ func (p *signupPLC) live() []string {
 }
 
 func (p *signupPLC) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := p.answer(r)
+	if r.Method == http.MethodGet {
+		p.mu.Lock()
+		hook := p.onGet
+		p.onGet = nil
+		p.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+	}
+	return resp, err
+}
+
+func (p *signupPLC) answer(r *http.Request) (*http.Response, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := r.Context().Err(); err != nil {
@@ -926,6 +943,57 @@ func TestRetirePendingSignups(t *testing.T) {
 	if live := w.plc.live(); len(live) != 1 || live[0] != did {
 		t.Fatal("an account's DID was retired")
 	}
+}
+
+// TestRetirePendingSignupFromAnotherProcess: `cocoon create-agent` doesn't
+// share the server's handle locks. A signup that it continues while the server
+// retires old ones gets an account whose DID is live.
+func TestRetirePendingSignupFromAnotherProcess(t *testing.T) {
+	ctx := context.Background()
+	eachBackend(t, func(t *testing.T, backend string) {
+		next := signupDBs(t, backend)
+		for _, continuedFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("continued first %t", continuedFirst), func(t *testing.T) {
+				w := newSignupWorld(t, next(), "agent")
+				defer w.stopRelay()
+				w.plc.onPost = func(store func()) *plcAnswer { store(); w.plc.down = true; return &plcAnswer{lost: true} }
+				if _, failure := w.signUp(ctx, nil); failure == "" {
+					t.Fatal("the first attempt succeeded")
+				}
+				w.plc.onPost, w.plc.down = nil, false
+				if err := w.s.db.Exec(ctx, "UPDATE pending_signups SET created_at = ?", nil, time.Now().Add(-2*pendingSignupTTL)).Error; err != nil {
+					t.Fatal(err)
+				}
+
+				// Each goes on once PLC says the DID is as it was made. The
+				// other one runs then, without the lock the first holds.
+				var did, failure string
+				signUp := func() { did, failure = w.signUp(ctx, nil) }
+				retire := func() {
+					if err := w.s.retirePendingSignups(ctx, time.Now()); err != nil {
+						t.Error(err)
+					}
+				}
+				first, second := retire, signUp
+				if continuedFirst {
+					first, second = signUp, retire
+				}
+				w.plc.onGet = func() {
+					locks := w.s.handleLocks.held
+					w.s.handleLocks.held = nil
+					second()
+					w.s.handleLocks.held = locks
+				}
+				first()
+				if failure != "" {
+					t.Fatal(failure)
+				}
+				if live := w.plc.live(); len(live) != 1 || live[0] != did || w.count("pending_signups", "true") != 0 {
+					t.Errorf("live DIDs %v, want only %s", live, did)
+				}
+			})
+		}
+	})
 }
 
 // TestSignupConcurrent: signups that race for a handle, or for an invite's

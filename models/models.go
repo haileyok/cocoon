@@ -177,6 +177,9 @@ type PendingSignup struct {
 	KemKey     []byte
 	// Operation is the signed genesis operation, as JSON.
 	Operation []byte
+	// Retiring is set before the DID's tombstone is sent. Nothing continues
+	// the signup after that.
+	Retiring bool `gorm:"not null;default:false"`
 }
 
 // AccountDeletion is a deleted account that may still have rows in the tables

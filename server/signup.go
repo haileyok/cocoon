@@ -53,6 +53,8 @@ import (
 // the DID was never given to anyone, and says nothing but what the new request
 // would have it say (see resumeSignup). After pendingSignupTTL without one,
 // accountCleanupRoutine retires the DID in PLC, and only then drops its keys.
+// Which of the two happens is decided in the row, since `cocoon create-agent`
+// continues signups from another process than the server's.
 
 const (
 	// signupTimeout bounds steps 1 to 3, with plcSendTimeout for the second.
@@ -212,7 +214,7 @@ func (s *Server) newPendingSignup(in *signup) (*models.PendingSignup, error) {
 // and nobody has changed the DID since. It returns nil if there is none.
 func (s *Server) resumeSignup(ctx context.Context, in *signup) (*models.PendingSignup, genesisState, error) {
 	var rows []models.PendingSignup
-	if err := s.db.Client().WithContext(ctx).Where("handle = ?", in.handle).Order("created_at, did").Find(&rows).Error; err != nil {
+	if err := s.db.Client().WithContext(ctx).Where("handle = ? AND NOT retiring", in.handle).Order("created_at, did").Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	for i := range rows {
@@ -221,6 +223,15 @@ func (s *Server) resumeSignup(ctx context.Context, in *signup) (*models.PendingS
 			return nil, 0, fmt.Errorf("reading the pending signup of %s: %w", rows[i].Did, err)
 		}
 		if !same {
+			continue
+		}
+		// From here on it is as good as new, unless it is already being
+		// retired.
+		renewed := s.db.Exec(ctx, "UPDATE pending_signups SET created_at = ? WHERE did = ? AND NOT retiring", nil, time.Now(), rows[i].Did)
+		if renewed.Error != nil {
+			return nil, 0, fmt.Errorf("continuing the pending signup of %s: %w", rows[i].Did, renewed.Error)
+		}
+		if renewed.RowsAffected == 0 {
 			continue
 		}
 		state, err := s.genesisState(ctx, &rows[i])
@@ -491,8 +502,9 @@ func (s *Server) accountCleanupRoutine(ctx context.Context) {
 // pendingSignupTTL. It leaves one it can't retire, usually because the PLC
 // directory is away, to the next run.
 func (s *Server) retirePendingSignups(ctx context.Context, now time.Time) error {
+	cutoff := now.Add(-pendingSignupTTL)
 	var rows []models.PendingSignup
-	if err := s.db.Client().WithContext(ctx).Where("created_at < ?", now.Add(-pendingSignupTTL)).Order("created_at, did").Find(&rows).Error; err != nil {
+	if err := s.db.Client().WithContext(ctx).Where("created_at < ?", cutoff).Order("created_at, did").Find(&rows).Error; err != nil {
 		return err
 	}
 	var errs []error
@@ -504,7 +516,7 @@ func (s *Server) retirePendingSignups(ctx context.Context, now time.Time) error 
 		if !ok {
 			continue // a signup may be continuing it
 		}
-		if err := s.retirePendingSignup(ctx, &rows[i]); err != nil {
+		if err := s.retirePendingSignup(ctx, &rows[i], cutoff); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", rows[i].Did, err))
 		}
 		unlock()
@@ -512,11 +524,12 @@ func (s *Server) retirePendingSignups(ctx context.Context, now time.Time) error 
 	return errors.Join(errs...)
 }
 
-func (s *Server) retirePendingSignup(ctx context.Context, row *models.PendingSignup) error {
-	// It may have been continued since it was listed.
-	var n int64
-	if err := s.db.Client().WithContext(ctx).Model(&models.PendingSignup{}).Where("did = ?", row.Did).Count(&n).Error; err != nil || n == 0 {
-		return err
+func (s *Server) retirePendingSignup(ctx context.Context, row *models.PendingSignup, cutoff time.Time) error {
+	// It may have been continued since it was listed. One that was claimed and
+	// not finished stays claimed: its tombstone may still be on its way.
+	claimed := s.db.Exec(ctx, "UPDATE pending_signups SET retiring = ? WHERE did = ? AND created_at < ?", nil, true, row.Did, cutoff)
+	if claimed.Error != nil || claimed.RowsAffected == 0 {
+		return claimed.Error
 	}
 	// An account and its pending signup are never both stored. Should they
 	// be, retiring the DID would destroy the account.
