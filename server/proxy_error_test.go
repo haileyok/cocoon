@@ -185,6 +185,32 @@ func TestProxyTargetErrors(t *testing.T) {
 	}
 }
 
+// The client can't help it when the AppView from the settings has no usable DID
+// document. Being told of a bad request, it would not try again.
+func TestProxyConfiguredServiceUnresolvable(t *testing.T) {
+	s, _, auth, _ := newUpstreamServer(t, nil, answerJSON(`{}`))
+	s.passport = identity.NewPassport(&http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 503, Body: http.NoBody, Request: r}, nil
+	})}, identity.NewMemCache(10))
+	const want = `{"error":"UpstreamFailure","message":"Upstream service unreachable"}`
+	for _, header := range []string{"", testAppView} {
+		auth["atproto-proxy"] = header
+		for _, path := range []string{
+			"/xrpc/app.bsky.example.method",
+			getFeedPath(testFeed),
+			"/xrpc/com.atproto.repo.getRecord?repo=did:web:elsewhere.test&collection=app.bsky.feed.post&rkey=a",
+		} {
+			if w := serve(s, "GET", path, "", auth); w.Code != 502 || strings.TrimSpace(w.Body.String()) != want {
+				t.Errorf("header %q, %s: %d %s", header, path, w.Code, w.Body)
+			}
+		}
+	}
+	auth["atproto-proxy"] = "did:web:other.test#bsky_appview"
+	if w := serve(s, "GET", "/xrpc/app.bsky.example.method", "", auth); w.Code != 400 {
+		t.Errorf("a service the client chose: %d %s", w.Code, w.Body)
+	}
+}
+
 // A service's id in its DID document may have the DID in front.
 func TestProxyTargetFullServiceID(t *testing.T) {
 	s, _, auth, up := newUpstreamServer(t, map[string]map[string]string{

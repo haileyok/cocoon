@@ -90,7 +90,7 @@ func (s *Server) feedGeneratorDID(e echo.Context, feed atmos.ATURI) (string, err
 // *proxyError unless the AppView could not be resolved.
 func (s *Server) queryAppView(e echo.Context, method string, params url.Values, token string) (json.RawMessage, error) {
 	ctx := e.Request().Context()
-	target, err := s.resolveProxyTarget(ctx, s.config.FallbackProxy)
+	target, err := s.resolveConfigured(ctx, s.config.FallbackProxy)
 	if err != nil {
 		return nil, err
 	}

@@ -87,7 +87,7 @@ func (s *Server) handlePushRegistration(e echo.Context) error {
 func (s *Server) notificationTarget(e echo.Context, did string) (proxyTarget, error) {
 	ctx := e.Request().Context()
 	if appView, _, _ := strings.Cut(s.config.FallbackProxy, "#"); did == appView {
-		return s.resolveProxyTarget(ctx, s.config.FallbackProxy)
+		return s.resolveConfigured(ctx, s.config.FallbackProxy)
 	}
 	doc, err := s.passport.FetchDoc(ctx, did)
 	var mismatch *identity.DidDocIdMismatchError

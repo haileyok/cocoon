@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -64,13 +65,25 @@ func badProxyTarget(message string) *proxyError {
 // atproto-proxy header names, or else the default.
 func (s *Server) proxyTargetFor(r *http.Request, method string) (proxyTarget, error) {
 	header := r.Header.Get("atproto-proxy")
-	if header == "" {
-		header = s.defaultService(method)
+	if header != "" && header != s.config.FallbackProxy {
+		return s.resolveProxyTarget(r.Context(), header)
 	}
-	if header == "" {
+	service := cmp.Or(header, s.defaultService(method))
+	if service == "" {
 		return proxyTarget{}, badProxyTarget("No service configured for " + method)
 	}
-	return s.resolveProxyTarget(r.Context(), header)
+	return s.resolveConfigured(r.Context(), service)
+}
+
+// resolveConfigured is resolveProxyTarget for a service from the settings. The
+// client didn't choose it, so if it can't be resolved, that is not a mistake
+// in the request.
+func (s *Server) resolveConfigured(ctx context.Context, service string) (proxyTarget, error) {
+	target, err := s.resolveProxyTarget(ctx, service)
+	if err != nil {
+		return proxyTarget{}, unreachable(err)
+	}
+	return target, nil
 }
 
 // ozoneMethods are the methods that belong to a moderation service, as in the
