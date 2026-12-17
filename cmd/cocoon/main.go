@@ -801,7 +801,7 @@ func newDb(cmd *cli.Context) (*gorm.DB, error) {
 		if dbName == "" {
 			dbName = "cocoon.db"
 		}
-		return gorm.Open(sqlite.Open(dbName), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
+		return gorm.Open(sqlite.New(sqlite.Config{DriverName: server.SQLiteDriverName, DSN: dbName}), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/atmos/cbor"
 )
@@ -53,7 +54,7 @@ func (s *Server) emitRepoSync(ctx context.Context, did, rev string, root cbor.CI
 			DID:    did,
 			Rev:    rev,
 			Blocks: blocks,
-			Time:   time.Now().Format(time.RFC3339Nano),
+			Time:   httpclient.FormatISO8601(time.Now()),
 		},
 	})
 

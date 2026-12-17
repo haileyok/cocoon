@@ -73,6 +73,8 @@ func (s *Server) checkAdminLogin(e echo.Context) adminLogin {
 	defer s.adminGuesses.mu.Unlock()
 	if st := s.adminGuesses.pool.peekClient(rule, "", e.RealIP(), now); !st.ok {
 		withinLimit(e, st, now)
+		// Some of the methods have cache headers of their own.
+		e.Response().Header().Set("Cache-Control", "no-store")
 		return adminBlocked
 	}
 	if subtle.ConstantTimeCompare(got[:], want[:]) == 1 && name == "admin" {

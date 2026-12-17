@@ -4,20 +4,25 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"strings"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/filetype"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos/cbor"
+	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/compress/zlib"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 const (
@@ -46,62 +51,42 @@ type ComAtprotoRepoUploadBlobResponse struct {
 
 func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleRepoUploadBlob")
 
 	urepo := e.Get("repo").(*models.RepoActor)
 	if urepo.Repo.TakenDown() {
-		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
+		return uploadTakenDown(e)
+	}
+	declared, err := xrpc.CheckEncoding(e.Request(), "*/*")
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
 
-	mime := declaredBlobMime(e.Request().Header.Get("content-type"))
-
-	limit := s.blobUploadLimit()
-	if e.Request().ContentLength > limit {
-		if e.Request().ProtoMajor == 1 {
-			e.Response().Header().Set("Connection", "close")
-		}
-		return helpers.InputError(e, to.StringPtr("BlobTooLarge"))
-	}
 	// Spool and hash with bounded memory before creating any persistent rows.
 	// The same seekable file supports S3 signing/retries without a RAM copy.
 	file, err := os.CreateTemp("", "cocoon-upload-*")
 	if err != nil {
-		logger.Error("error creating upload file", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, err)
 	}
 	defer os.Remove(file.Name())
 	defer file.Close()
 	hash := sha256.New()
-	// net/http closes the request body. Closing it here can block draining an
-	// unfinished upload before our temporary file is removed.
-	body := http.MaxBytesReader(e.Response(), e.Request().Body, limit)
-	read, err := io.Copy(io.MultiWriter(file, hash), body)
+	read, err := copyUpload(io.MultiWriter(file, hash), e, s.blobUploadLimit())
 	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			// Wrapped response writers hide net/http's requestTooLarge hook.
-			// Avoid draining unread HTTP/1 bytes before sending the rejection.
-			if e.Request().ProtoMajor == 1 {
-				e.Response().Header().Set("Connection", "close")
-			}
-			return helpers.InputError(e, to.StringPtr("BlobTooLarge"))
-		}
-		logger.Error("error reading blob", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.Write(e, err)
 	}
-	mime, err = sniffBlobMime(file, mime)
+	mime, err := filetype.Detect(file)
 	if err != nil {
-		logger.Error("error sniffing blob type", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("detecting the type of an upload: %w", err))
+	}
+	if mime == "" {
+		mime = declared
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		logger.Error("error rewinding upload", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("rewinding an upload: %w", err))
 	}
 	c, err := cidutil.FromSHA256(cbor.CodecRaw, hash.Sum(nil))
 	if err != nil {
-		logger.Error("error encoding blob digest", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("encoding a blob's digest: %w", err))
 	}
 
 	unlock := s.lockRepoWrite(urepo.Repo.Did)
@@ -109,25 +94,24 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 	// Deletion may have committed while authentication/spooling ran. Never
 	// recreate payload or index rows for an account that no longer exists.
 	urepo, err = s.getRepoActorByDid(ctx, urepo.Repo.Did)
-	if err != nil {
-		return helpers.InputError(e, nil)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return xrpc.InvalidRequest(e, "Account not found")
+	} else if err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("reading an uploader's account: %w", err))
 	}
 	if urepo.Repo.TakenDown() {
-		return helpers.InputError(e, to.StringPtr("AccountTakedown"))
+		return uploadTakenDown(e)
 	}
 	if err := s.preparePublicBlobIndex(ctx, urepo.Repo.Did); err != nil {
-		logger.Error("error preparing blob references", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("preparing blob references: %w", err))
 	}
 	var refs int64
 	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM public_blob_refs WHERE did = ? AND blob_cid = ?", nil, urepo.Repo.Did, c.String()).Scan(&refs).Error; err != nil {
-		logger.Error("error reading blob references", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("reading blob references: %w", err))
 	}
 	var spaceRefs int64
 	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM space_record_blobs WHERE did = ? AND blob_cid = ?", nil, urepo.Repo.Did, c.String()).Scan(&spaceRefs).Error; err != nil {
-		logger.Error("error reading space blob references", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("reading space blob references: %w", err))
 	}
 	// As in the reference PDS, an upload whose records are already indexed
 	// (after an import) is permanent at once; any other waits for the first
@@ -135,8 +119,7 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 	untethered := refs == 0 && spaceRefs == 0
 	stored, storedMime, err := s.reuseStoredBlob(ctx, urepo.Repo.Did, c, mime, read, untethered)
 	if err != nil {
-		logger.Error("error reading stored blob", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("reading a stored blob: %w", err))
 	}
 	if stored {
 		return e.JSON(200, uploadBlobResponse(c, storedMime, read))
@@ -147,19 +130,18 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		blob.Storage = "s3"
 		svc, err := s.s3Client(ctx)
 		if err != nil {
-			return helpers.ServerError(e, nil)
+			return xrpc.InternalError(e, err)
 		}
 		// A queued delete of this key would remove the new upload.
 		if s.s3Pending.has(blob.Did, cidutil.KeyOf(c)) {
 			e.Response().Header().Set("Retry-After", "1")
-			return e.JSON(http.StatusServiceUnavailable, map[string]string{"error": "BlobPendingDeletion", "message": "This file is being removed from storage. Try again shortly."})
+			return xrpc.Fail(e, http.StatusServiceUnavailable, "BlobPendingDeletion", "This file is being removed from storage. Try again shortly.")
 		}
 		key := s3BlobKey(blob.Did, cidutil.KeyOf(c))
 		// Do not delete on failure: a lost PUT/COMMIT acknowledgment or a
 		// concurrent publisher may leave a successful upload using this key.
 		if _, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key), Body: file}, s3PutObjectOptions); err != nil {
-			logger.Error("error uploading blob to s3", "error", err)
-			return helpers.ServerError(e, nil)
+			return xrpc.InternalError(e, fmt.Errorf("uploading a blob to S3: %w", err))
 		}
 	}
 	if err := s.db.Transaction(ctx, func(tx *db.DB) error {
@@ -185,8 +167,7 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 			}
 		}
 	}); err != nil {
-		logger.Error("error persisting blob", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("storing a blob: %w", err))
 	}
 
 	return e.JSON(200, uploadBlobResponse(c, mime, read))
@@ -201,45 +182,80 @@ func uploadBlobResponse(c cbor.CID, mime string, size int64) ComAtprotoRepoUploa
 	return resp
 }
 
+func uploadTakenDown(e echo.Context) error {
+	return xrpc.Fail(e, http.StatusUnauthorized, "AccountTakedown", "Account has been taken down")
+}
+
+// copyUpload copies the request's body to w, decoded, and returns its size. The
+// error is the one to answer with. More than limit bytes are refused, before
+// decoding or after.
+func copyUpload(w io.Writer, e echo.Context, limit int64) (int64, error) {
+	r := e.Request()
+	tooLarge := func() error {
+		// Wrapped response writers hide net/http's requestTooLarge hook.
+		// Avoid draining unread HTTP/1 bytes before sending the rejection.
+		if r.ProtoMajor == 1 {
+			e.Response().Header().Set("Connection", "close")
+		}
+		return xrpc.NewError(http.StatusRequestEntityTooLarge, "PayloadTooLarge", "request entity too large")
+	}
+	if r.ContentLength > limit {
+		return 0, tooLarge()
+	}
+	// net/http closes the request body. Closing it here can block draining an
+	// unfinished upload before our temporary file is removed.
+	raw := http.MaxBytesReader(e.Response(), r.Body, limit)
+	var n int64
+	body, err := decodeUpload(raw, r.Header.Values("Content-Encoding"))
+	if err == nil {
+		n, err = io.Copy(w, io.LimitReader(body, limit+1))
+	}
+	var known *xrpc.Error
+	var tooLong *http.MaxBytesError
+	var disk *fs.PathError
+	switch {
+	case errors.As(err, &tooLong), n > limit:
+		return 0, tooLarge()
+	case errors.As(err, &known), err == nil:
+		return n, err
+	case errors.As(err, &disk):
+		return 0, xrpc.ErrInternal(fmt.Errorf("storing an upload: %w", err))
+	}
+	// The client sent less than it announced, or not what it announced.
+	return 0, xrpc.ErrInvalidRequest("could not read the request body").Wrap(err)
+}
+
+// decodeUpload undoes a Content-Encoding, so that a blob's CID is that of the
+// file. The reference knows Brotli too, and several encodings on top of each
+// other; those get its answer to an encoding it doesn't know.
+func decodeUpload(body io.Reader, encodings []string) (io.Reader, error) {
+	switch strings.ToLower(strings.TrimSpace(strings.Join(encodings, ","))) {
+	case "", "identity":
+		return body, nil
+	case "gzip", "x-gzip":
+		return gzip.NewReader(body)
+	case "deflate":
+		return zlib.NewReader(body)
+	}
+	return nil, xrpc.NewError(http.StatusUnsupportedMediaType, "UnsupportedMediaType", "unsupported content-encoding")
+}
+
 // genericBlobMime is the type of bytes nothing more is known about.
 const genericBlobMime = "application/octet-stream"
-
-// declaredBlobMime is the type a client's Content-Type declares, without
-// parameters, as the reference's xrpc-server reads it (normalizeMime). Case
-// is kept, as there. A missing or empty type is the generic type.
-func declaredBlobMime(contentType string) string {
-	base, _, _ := strings.Cut(contentType, ";")
-	if base = strings.TrimSpace(base); base != "" {
-		return base
-	}
-	return genericBlobMime
-}
-
-// sniffBlobMime returns the type the content's signature names, else the
-// type the client declared, as the reference PDS does with file-type.
-// net/http's text and unknown verdicts are guesses, not signatures, so they
-// defer to the client.
-func sniffBlobMime(file io.ReaderAt, declared string) (string, error) {
-	head := make([]byte, 512)
-	n, err := file.ReadAt(head, 0)
-	if err != nil && err != io.EOF {
-		return "", err
-	}
-	sniffed, _, _ := strings.Cut(http.DetectContentType(head[:n]), ";")
-	if sniffed == "application/octet-stream" || strings.HasPrefix(sniffed, "text/") {
-		return declared, nil
-	}
-	return sniffed, nil
-}
 
 // reuseStoredBlob reports whether the account already stores these bytes,
 // so a repeated upload adds no copy, and the type to answer with. The
 // caller holds the repository write lock, which garbage collection also
-// takes. As in the reference PDS, the first recorded type stands: the
-// response repeats it, so the client declares what will be checked. Two
+// takes.
+//
+// As in the reference PDS, the first recorded type stands, with two
 // exceptions: a row from before metadata was kept takes this upload's, and
 // an untethered row recorded only as application/octet-stream takes a more
 // specific type, so a first upload without one does not fix it for good.
+// The answer is this upload's type, as there, once a record names the blob.
+// Until then it is the recorded type: the first record has to declare that
+// one, and the reference refuses a record with the type that it answered.
+//
 // An upload whose records are already indexed makes the row permanent.
 func (s *Server) reuseStoredBlob(ctx context.Context, did string, c cbor.CID, mime string, size int64, untethered bool) (bool, string, error) {
 	var n int64
@@ -264,14 +280,12 @@ func (s *Server) reuseStoredBlob(ctx context.Context, did string, c cbor.CID, mi
 			return false, "", err
 		}
 	}
-	var rows []struct{ MimeType *string }
-	if err := s.db.Raw(ctx, "SELECT mime_type FROM blobs WHERE did = ? AND cid = ? ORDER BY id", nil, did, c.Bytes()).Scan(&rows).Error; err != nil {
+	var recorded []string
+	if err := s.db.Raw(ctx, "SELECT mime_type FROM blobs WHERE did = ? AND cid = ? AND untethered AND mime_type IS NOT NULL ORDER BY id", nil, did, c.Bytes()).Scan(&recorded).Error; err != nil {
 		return false, "", err
 	}
-	for _, row := range rows {
-		if row.MimeType != nil {
-			return true, *row.MimeType, nil
-		}
+	if len(recorded) > 0 {
+		return true, recorded[0], nil
 	}
 	return true, mime, nil
 }

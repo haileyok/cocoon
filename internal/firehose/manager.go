@@ -147,7 +147,8 @@ func (em *EventManager) broadcastEvent(evt *Event) {
 						select {
 						case torem.outgoing <- &Event{
 							Error: &ErrorFrame{
-								Error: ErrConsumerTooSlow,
+								Error:   ErrConsumerTooSlow,
+								Message: "Stream consumer too slow",
 							},
 						}:
 						case <-time.After(slowConsumerErrorTimeout):

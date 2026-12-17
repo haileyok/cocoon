@@ -1,16 +1,13 @@
 package server
 
 import (
-	"errors"
+	"fmt"
 	"net/http"
 
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
-	"gorm.io/gorm"
-
-	"github.com/haileyok/cocoon/internal/lexdata"
 )
 
 type ComAtprotoRepoGetRecordResponse struct {
@@ -20,53 +17,43 @@ type ComAtprotoRepoGetRecordResponse struct {
 }
 
 func (s *Server) handleRepoGetRecord(e echo.Context) error {
-	ctx := e.Request().Context()
-
-	query, err := xrpc.GetParams(e, "com.atproto.repo.getRecord")
+	params, err := xrpc.GetParams(e, "com.atproto.repo.getRecord")
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
-	repo, collection, rkey, cidstr := query.String("repo"), query.String("collection"), query.String("rkey"), query.String("cid")
+	collection, rkey, cid := params.String("collection"), params.String("rkey"), params.String("cid")
 
-	// repo may be a handle.
-	did, err := s.repoParamDid(e, repo)
-	if errors.Is(err, errInvalidRepoIdent) {
-		return helpers.InputError(e, nil)
-	}
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return helpers.ServerError(e, nil)
-	}
-	if err != nil || e.Get(repoNotServedKey) != nil {
+	repo, err := s.repoForRead(e, params.String("repo"))
+	if isRepoUnavailable(err) {
 		return s.getRecordElsewhere(e)
 	}
-
-	params := []any{did, collection, rkey}
-	cidquery := ""
-
-	if cidstr != "" {
-		params = append(params, cidstr)
-		cidquery = " AND cid = ?"
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
 
+	query, args := "SELECT * FROM records WHERE did = ? AND nsid = ? AND rkey = ?", []any{repo.Did, collection, rkey}
+	if cid != "" {
+		query, args = query+" AND cid = ?", append(args, cid)
+	}
 	var record models.Record
-	if err := s.db.Raw(ctx, "SELECT * FROM records WHERE did = ? AND nsid = ? AND rkey = ?"+cidquery, nil, params...).Scan(&record).Error; err != nil {
-		return helpers.ServerError(e, nil)
+	if err := s.db.Raw(e.Request().Context(), query, nil, args...).Scan(&record).Error; err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("reading record: %w", err))
 	}
 
 	// A zero-row Scan leaves record zero-valued without an error, so an empty
 	// Did means the record is not stored on this PDS.
 	if record.Did == "" {
 		return xrpc.Fail(e, http.StatusBadRequest, "RecordNotFound",
-			"Could not locate record: at://"+did+"/"+collection+"/"+rkey)
+			"Could not locate record: at://"+repo.Did+"/"+collection+"/"+rkey)
 	}
 
 	val, err := lexdata.DecodeStoredRecord(record.Value)
 	if err != nil {
 		s.logger.Warn("stored record is unreadable", "did", record.Did, "collection", record.Nsid, "rkey", record.Rkey, "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, nil)
 	}
 
-	return e.JSON(200, ComAtprotoRepoGetRecordResponse{
+	return e.JSON(http.StatusOK, ComAtprotoRepoGetRecordResponse{
 		Uri:   "at://" + record.Did + "/" + record.Nsid + "/" + record.Rkey,
 		Cid:   record.Cid,
 		Value: val,

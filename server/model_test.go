@@ -129,6 +129,11 @@ type mAccount struct {
 	// indexBehind: an offline tool changed the head without the blob index.
 	// The next start rebuilds the index.
 	indexBehind bool
+	// copied is what a client got from getRepo at an earlier rev.
+	copied struct {
+		rev, checkedAt string
+		blocks         repomodel.Blocks
+	}
 }
 
 func (a *mAccount) active() bool { return !a.deactivated && !a.takendown }

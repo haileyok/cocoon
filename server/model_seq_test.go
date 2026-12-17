@@ -440,7 +440,12 @@ func (w *world) upload(a *mAccount, op mOp) {
 			b.untethered = false
 		}
 	}
-	want := map[string]any{"$type": "blob", "ref": map[string]any{"$link": c.String()}, "mimeType": b.mime, "size": json.Number(fmt.Sprint(len(data)))}
+	// Until a record names the blob, the answer is the type that the first one
+	// has to declare. After that it is this upload's, as in the reference.
+	if b.untethered {
+		mime = b.mime
+	}
+	want := map[string]any{"$type": "blob", "ref": map[string]any{"$link": c.String()}, "mimeType": mime, "size": json.Number(fmt.Sprint(len(data)))}
 	if !reflect.DeepEqual(got.json["blob"], want) {
 		w.failf("upload answered %v, want %v", got.json["blob"], want)
 	}
@@ -591,20 +596,22 @@ func (w *world) badImport(a *mAccount, op mOp) {
 	w.expectEvents(nil)
 }
 
-// plant replaces a's stored commit, as an older server would have left it.
+// plant replaces a's stored commit, as an older server would have left it: its
+// blocks have the time they were written, here by a clock that is behind.
 func (w *world) plant(a *mAccount, rev string, data repomodel.CID, nodes repomodel.Blocks) {
 	head, commit, err := repomodel.SignCommit(a.did, rev, data, a.priv)
 	w.must(err, "sign")
 	ctx := context.Background()
 	exec := func(query string, args ...any) { w.must(w.mdb.wrap().Exec(ctx, query, nil, args...).Error, query) }
 	for c, data := range nodes {
-		exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", a.did, []byte(c), rev, data)
+		exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", a.did, []byte(c), "3222222222222", data)
 	}
-	exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?)", a.did, []byte(head), rev, commit)
+	exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?)", a.did, []byte(head), "3222222222222", commit)
 	exec("DELETE FROM blocks WHERE did = ? AND cid = ?", a.did, []byte(a.root))
 	exec("UPDATE repos SET root = ?, rev = ? WHERE did = ?", []byte(head), rev, a.did)
 	exec("UPDATE public_blob_indices SET rev = ? WHERE did = ?", rev, a.did)
 	a.root, a.rev, a.silent = head, rev, true
+	w.restart()
 }
 
 // breakTree leaves the tree as cocoon's old MST code did after deleting the
@@ -763,6 +770,14 @@ func (w *world) read(a *mAccount, op mOp) {
 		got = w.do(context.Background(), request{method: "GET", nsid: "com.atproto.sync.getBlocks", query: q})
 	case 8:
 		w.accountStatus(a)
+		return
+	}
+	if kind <= 1 && !a.active() {
+		// As in the reference, the repo methods don't tell an inactive
+		// account from an unknown one.
+		if got.code != 400 || got.error() != "InvalidRequest" {
+			w.failf("read %d of an inactive account: %s, want InvalidRequest", kind, got)
+		}
 		return
 	}
 	if !a.active() {

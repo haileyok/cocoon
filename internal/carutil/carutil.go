@@ -12,8 +12,12 @@ import (
 )
 
 // Header returns a framed CAR v1 header, varint(len) || DAG-CBOR
-// {roots, version: 1}, encoded by atmos.
+// {roots, version: 1}, encoded by atmos, which refuses to write one without
+// roots.
 func Header(roots ...cbor.CID) ([]byte, error) {
+	if len(roots) == 0 {
+		return []byte("\x11\xa2eroots\x80gversion\x01"), nil
+	}
 	for _, r := range roots {
 		if !r.Defined() {
 			return nil, errors.New("car root is undefined")

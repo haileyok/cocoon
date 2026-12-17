@@ -19,6 +19,7 @@
         {{ template "flashes" .flashes }}
 
         <form action="/account/signin/verify" method="post">
+          <input type="hidden" name="did" value="{{ .Did }}" />
           <div class="field">
             <label for="token">
               {{ if .EmailCode }}Code from your email{{ else if and .HasTOTP .HasYubiKey }}Authenticator code or YubiKey{{ else if .HasYubiKey }}YubiKey{{ else }}Authenticator code{{ end }}
@@ -51,6 +52,7 @@
 
         {{ if .EmailCode }}
         <form action="/account/signin/verify" method="post" style="text-align:center;margin-top:0.9rem">
+          <input type="hidden" name="did" value="{{ .Did }}" />
           <button class="link-button" type="submit">Email me a new code</button>
         </form>
         {{ end }}

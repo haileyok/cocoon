@@ -42,7 +42,7 @@ func TestAuthorizeRedirectURL(t *testing.T) {
 // response_mode=form_post posts the answer to the client from a page that
 // submits itself, as the metadata advertises.
 func TestAuthorizeFormPost(t *testing.T) {
-	s, _, cookie := manageServer(t)
+	s, acct, cookie := manageServer(t)
 	const state = `"><script>alert(1)</script>`
 	for _, tt := range []struct{ redirectURI, answer, want string }{
 		{"https://app.example/callback?x=1&y=2", "accept", "code"},
@@ -55,7 +55,7 @@ func TestAuthorizeFormPost(t *testing.T) {
 			req.Parameters.ResponseMode = strPtr("form_post")
 			req.Parameters.State = strPtr(state)
 		})
-		w := sameOriginPost(s, cookie, "/oauth/authorize", url.Values{"request_uri": {oauth.EncodeRequestUri(id)}, "accept_or_reject": {tt.answer}})
+		w := sameOriginPost(s, cookie, "/oauth/authorize", url.Values{"request_uri": {oauth.EncodeRequestUri(id)}, "did": {acct.Did}, "accept_or_reject": {tt.answer}})
 		body := w.Body.String()
 		if w.Code != 200 || strings.Contains(body, state) {
 			t.Fatalf("%d %v\n%s", w.Code, w.Header(), body)

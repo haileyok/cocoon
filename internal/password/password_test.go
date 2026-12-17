@@ -17,6 +17,17 @@ func mustHash(t *testing.T, p string) string {
 	return h
 }
 
+// What people's passwords are stored with, as before this package.
+func TestHashCost(t *testing.T) {
+	h, err := Hash("hunter2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := bcrypt.Cost([]byte(h)); err != nil || got != 10 {
+		t.Fatalf("cost %d, %v, want 10", got, err)
+	}
+}
+
 func TestHashesMadeBeforeThisPackageStillMatch(t *testing.T) {
 	for _, p := range []string{"hunter2", "", "pässwörd", strings.Repeat("x", 72)} {
 		old, err := bcrypt.GenerateFromPassword([]byte(p), bcrypt.MinCost)

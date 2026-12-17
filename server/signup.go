@@ -333,7 +333,7 @@ func (s *Server) storeNewAccount(ctx context.Context, in *signup, repo *models.R
 				return nil, errSignupInviteSpent
 			}
 		}
-		if err := sqlite_blockstore.New(ctx, repo.Did, tx).PutMany(genesis.blocks); err != nil {
+		if err := sqlite_blockstore.New(ctx, repo.Did, tx).AtRev(genesis.rev).PutMany(genesis.blocks); err != nil {
 			return nil, fmt.Errorf("inserting the genesis repo: %w", err)
 		}
 		if in.did != "" {

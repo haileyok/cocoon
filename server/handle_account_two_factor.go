@@ -249,6 +249,9 @@ func (s *Server) handleAccountTwoFactorTOTPPost(e echo.Context) error {
 	if err != nil {
 		return s.twoFactorSessionError(e, err)
 	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account/2fa")
+	}
 	var req twoFactorManageInput
 	if err := e.Bind(&req); err != nil {
 		return helpers.InputError(e, nil)
@@ -316,6 +319,9 @@ func (s *Server) handleAccountTwoFactorYubiKeyPost(e echo.Context) error {
 	repo, sess, creds, err := s.twoFactorSession(e)
 	if err != nil {
 		return s.twoFactorSessionError(e, err)
+	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account/2fa")
 	}
 	var req twoFactorManageInput
 	if err := e.Bind(&req); err != nil {
@@ -427,6 +433,9 @@ func (s *Server) handleAccountTwoFactorEmailCode(e echo.Context) error {
 	if err != nil {
 		return s.twoFactorSessionError(e, err)
 	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account/2fa")
+	}
 	next := e.FormValue("next")
 	if next != "/account/2fa/totp" && next != "/account/2fa/yubikey" {
 		next = "/account/2fa"
@@ -448,6 +457,9 @@ func (s *Server) handleAccountTwoFactorRemove(e echo.Context) error {
 	repo, sess, creds, err := s.twoFactorSession(e)
 	if err != nil {
 		return s.twoFactorSessionError(e, err)
+	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account/2fa")
 	}
 	var req twoFactorManageInput
 	if err := e.Bind(&req); err != nil {
@@ -496,6 +508,9 @@ func (s *Server) handleAccountTwoFactorBackupCodes(e echo.Context) error {
 	repo, sess, creds, err := s.twoFactorSession(e)
 	if err != nil {
 		return s.twoFactorSessionError(e, err)
+	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account/2fa")
 	}
 	var req twoFactorManageInput
 	if err := e.Bind(&req); err != nil {

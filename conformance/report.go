@@ -31,7 +31,10 @@ type Report struct {
 	Routes       *routes    `json:"routes,omitempty"`
 }
 
-var listIndex = regexp.MustCompile(`\[\d+\]`)
+var (
+	listIndex  = regexp.MustCompile(`\[\d+\]`)
+	frameIndex = regexp.MustCompile(`^#(\w+) \d+`)
+)
 
 // group is one difference, however many steps and endpoints show it.
 type group struct {
@@ -45,7 +48,9 @@ func (rep *Report) groups() []*group {
 	index := map[string]*group{}
 	var out []*group
 	for _, f := range rep.Findings {
-		f.Path = listIndex.ReplaceAllString(f.Path, "[n]") // one per list, not one per entry
+		// One per list, not one per entry, and one per kind of firehose event.
+		f.Path = listIndex.ReplaceAllString(f.Path, "[n]")
+		f.Path = frameIndex.ReplaceAllString(f.Path, "#$1 n")
 		k := f.Allowed + "\x00" + f.Path + "\x00" + f.A + "\x00" + f.B
 		g := index[k]
 		if g == nil {

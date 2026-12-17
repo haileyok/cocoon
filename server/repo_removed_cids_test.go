@@ -423,17 +423,13 @@ func TestApplyWritesFirehoseAfterRemovals(t *testing.T) {
 	})
 	evt = waitCommit()
 
-	// the delete event CAR embeds the deleted record block's bytes (op.Prev)
-	// so consumers can apply the op without the blockstore; those bytes are
-	// intentionally no longer in the store. Assert the CAR is well-formed and
-	// self-contained, and that every non-record block (commit + MST nodes from
-	// the write log) is still present.
+	// The delete's CAR is well-formed, leaves the deleted record out, as the
+	// reference's does, and holds no other block that the store lacks.
 	cr, err = car.NewCarReader(bytes.NewReader(evt.Blocks))
 	if err != nil {
 		t.Fatalf("parse delete event car: %v", err)
 	}
 	deletedPrev := evt.Ops[0].Prev
-	nDeletedBlocks := 0
 	for {
 		blk, err := cr.Next()
 		if err == io.EOF {
@@ -443,15 +439,11 @@ func TestApplyWritesFirehoseAfterRemovals(t *testing.T) {
 			t.Fatalf("read car block: %v", err)
 		}
 		if deletedPrev != nil && blk.Cid().String() == deletedPrev.String() {
-			nDeletedBlocks++
-			continue // embedded prev block: expected absent from store
+			t.Fatal("the event CAR holds the deleted record")
 		}
 		if _, err := bs.Get(ctx, blk.Cid()); err != nil {
 			t.Fatalf("delete event car advertises block %s which is not in the blockstore: %v", blk.Cid(), err)
 		}
-	}
-	if nDeletedBlocks == 0 {
-		t.Fatal("expected the deleted record block bytes to be embedded in the event CAR")
 	}
 }
 

@@ -3,9 +3,11 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
@@ -40,7 +42,7 @@ func TestListMissingBlobsPagination(t *testing.T) {
 			for i := count - 1; i >= 0; i-- {
 				for duplicate := range 2 {
 					rkey := fmt.Sprintf("%04d-%d", count-i, duplicate)
-					records = append(records, models.Record{Did: account.Did, Nsid: "app.bsky.feed.post", Rkey: rkey, Value: values[all[i]]})
+					records = append(records, models.Record{Did: account.Did, Nsid: "app.bsky.feed.post", Rkey: rkey, Cid: "x", Value: values[all[i]]})
 					if uris[all[i]] == nil {
 						uris[all[i]] = make(map[string]bool)
 					}
@@ -87,6 +89,9 @@ func TestListMissingBlobsPagination(t *testing.T) {
 						t.Fatalf("incorrect record URI: %+v", blob)
 					}
 				}
+				if (response.Cursor == nil) != (len(response.Blobs) == 0) {
+					t.Fatalf("a page of %d has cursor %v", len(response.Blobs), response.Cursor)
+				}
 				if response.Cursor == nil {
 					break
 				}
@@ -100,6 +105,46 @@ func TestListMissingBlobsPagination(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Clients that migrate an account poll these two. Reading every record for
+// them took a second and more on a large account, so they use the index.
+func TestBlobCountsDoNotReadRecords(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		attachStatusDID(t, s, acct, acct.Did, "valid")
+		publishBlob(t, s, acct, "uploaded", "text/plain")
+		missing, record := blobRecord(t, "missing")
+		insertTestRecord(t, s, acct.Did, "com.example.file", "missing", map[string]any(record))
+		if err := s.db.Exec(t.Context(), "INSERT INTO public_blob_refs (did, nsid, rkey, blob_cid, rev) VALUES (?, 'com.example.file', 'missing', ?, '')", nil, acct.Did, missing.String()).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.Exec(t.Context(), "UPDATE records SET value = ? WHERE did = ?", nil, []byte("unreadable"), acct.Did).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		status := checkAccountStatus(t, s, acct)
+		if status.IndexedRecords != 2 || status.ExpectedBlobs != 2 || status.ImportedBlobs != 1 || status.RepoBlocks == 0 {
+			t.Errorf("checkAccountStatus: %+v", status)
+		}
+		session, err := s.createSession(t.Context(), &mustRepoActor(t, s, acct.Did).Repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list := func(query string) string {
+			w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.listMissingBlobs"+query, "", map[string]string{"Authorization": "Bearer " + session.AccessToken})
+			return fmt.Sprint(w.Code, " ", strings.TrimSpace(w.Body.String()))
+		}
+		c := missing.String()
+		if got, want := list(""), `200 {"cursor":"`+c+`","blobs":[{"cid":"`+c+`","recordUri":"at://`+acct.Did+`/com.example.file/missing"}]}`; got != want {
+			t.Errorf("listMissingBlobs: %s, want %s", got, want)
+		}
+		if got, want := list("?cursor="+c), `200 {"blobs":[]}`; got != want {
+			t.Errorf("listMissingBlobs after the last: %s, want %s", got, want)
+		}
+		if got := list("?limit=1001"); !strings.HasPrefix(got, `400 {"error":"InvalidRequest"`) {
+			t.Errorf("listMissingBlobs with a limit over 1000: %s", got)
+		}
+	})
 }
 
 func TestListMissingBlobsLookupError(t *testing.T) {
