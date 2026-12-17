@@ -31,10 +31,14 @@ func (s *Server) fetchDidDoc(ctx context.Context, did string, fresh bool) (*iden
 }
 
 // didDocKey returns the did:key of a DID document's verification method
-// (keyID without '#', e.g. "atproto").
+// (keyID without '#', e.g. "atproto"). It applies the controller rule of
+// identity.ParseAtprotoIdentity: a method counts only when its controller is
+// the document's DID (which FetchDidDoc has checked is the DID asked for),
+// and one with another controller does not hide a later method with the same
+// id. Its id matching and key-type handling still differ from that parser's.
 func didDocKey(doc *identity.DidDoc, keyID string) (string, bool) {
 	for _, vm := range doc.VerificationMethods {
-		if vm.Id == "#"+keyID || vm.Id == doc.Id+"#"+keyID {
+		if (vm.Id == "#"+keyID || vm.Id == doc.Id+"#"+keyID) && vm.Controller == doc.Id {
 			pub, err := atcrypto.ParsePublicMultibase(vm.PublicKeyMultibase)
 			if err != nil {
 				return "", false
@@ -66,6 +70,15 @@ func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 	return func(iss string, fresh bool) (string, error) {
 		doc, err := s.fetchDidDoc(ctx, iss, fresh)
 		if err != nil {
+			// When the resolver rejects a document for another DID, the
+			// reference's resolveSpaceKey throws and its verifySpaceToken
+			// answers BadJwt ("Invalid <type> token: ..."). Returned as is,
+			// verifySpaceToken does the same here. BadJwtIss stays for the
+			// rest.
+			var mismatch *identity.DidDocIdMismatchError
+			if errors.As(err, &mismatch) {
+				return "", err
+			}
 			return "", errAuthRequired("BadJwtIss", "could not resolve DID: %s", iss)
 		}
 		didKey, ok := didDocKey(doc, "atproto")

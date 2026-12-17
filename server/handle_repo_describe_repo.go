@@ -46,6 +46,14 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 
 	diddoc, err := s.passport.FetchDoc(e.Request().Context(), repo.Repo.Did)
 	if err != nil {
+		// The reference answers a failed resolution with 400 InvalidRequest
+		// "Could not resolve DID: ..." (describeRepo.ts), a document for
+		// another DID included.
+		var mismatch *identity.DidDocIdMismatchError
+		if errors.As(err, &mismatch) {
+			logger.Warn("did document is for another did", "did", repo.Repo.Did, "error", err)
+			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Could not resolve DID: " + err.Error()})
+		}
 		logger.Error("error fetching diddoc", "error", err)
 		return helpers.ServerError(e, nil)
 	}

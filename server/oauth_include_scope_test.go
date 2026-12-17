@@ -439,3 +439,45 @@ func TestRefreshLegacyUnparseableInclude(t *testing.T) {
 		t.Fatalf("requested_scope = %q", rs)
 	}
 }
+
+// withdraw unpublishes a set: resolving it fails until it is published again.
+func (p *publishedSets) withdraw(nsid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.sets, nsid)
+}
+
+// A set that fails at refresh leaves the session on the scope it was last
+// issued. Once the set resolves again, the next refresh recalculates the
+// grant from the consented scope, with what the set says now, rather than
+// keeping the fallback.
+func TestRefreshRecalculatesOnceSetResolvesAgain(t *testing.T) {
+	s, account := endpointTestServer(t)
+	sets := &publishedSets{}
+	sets.publish("com.evilapp.auth", repoPerm("com.evilapp.thing"))
+	s.scopeResolver = sets
+
+	const requested = "atproto include:com.evilapp.auth"
+	first, refresh := oauthTokenFlow(t, s, account, "http://localhost", requested)
+	if !hasScope(first.Scope, "repo:com.evilapp.thing") {
+		t.Fatalf("initial grant missing: %q", first.Scope)
+	}
+	before := testutil.ToFloat64(metrics.OauthRefreshScopeFallbacks)
+
+	sets.withdraw("com.evilapp.auth")
+	if fallback := refresh(); fallback.Scope != first.Scope {
+		t.Fatalf("fallback changed the scope:\n%s\n%s", first.Scope, fallback.Scope)
+	}
+
+	sets.publish("com.evilapp.auth", repoPerm("com.evilapp.other"))
+	got := refresh()
+	if !hasScope(got.Scope, "repo:com.evilapp.other") || hasScope(got.Scope, "repo:com.evilapp.thing") {
+		t.Fatalf("refresh after the set resolved again: %q", got.Scope)
+	}
+	if tok := storedToken(t, s); tok.Parameters.Scope != got.Scope || tok.RequestedScope != requested {
+		t.Fatalf("stored scope %q / requested %q", tok.Parameters.Scope, tok.RequestedScope)
+	}
+	if n := testutil.ToFloat64(metrics.OauthRefreshScopeFallbacks) - before; n != 1 {
+		t.Fatalf("fallbacks counted %v, want 1", n)
+	}
+}
