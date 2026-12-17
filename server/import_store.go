@@ -106,7 +106,7 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 		// A COMMIT can take effect and still report an error.
 		switched, undoErr := s.settleImport(ctx, did)
 		if switched {
-			s.logger.Warn("a repo was imported although its transaction reported an error", "did", did, "error", err)
+			s.logger.Warn("a repo was imported although its transaction reported an error", "did", did, "error", errors.Join(err, undoErr))
 			return nil
 		}
 		return errors.Join(err, undoErr)
