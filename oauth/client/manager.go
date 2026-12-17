@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -52,8 +51,10 @@ func NewManager(args ManagerArgs) *Manager {
 	}
 }
 
+// GetClient looks up a client. Its errors are *oautherr.Error: safe to send, with
+// the cause kept for logs.
 func (cm *Manager) GetClient(ctx context.Context, clientId string) (*Client, error) {
-	metadata, err := cm.getClientMetadata(ctx, clientId)
+	metadata, err := cm.GetMetadata(ctx, clientId)
 	if err != nil {
 		return nil, err
 	}
@@ -65,11 +66,11 @@ func (cm *Manager) GetClient(ctx context.Context, clientId string) (*Client, err
 			for _, rawKey := range metadata.JWKS.Keys {
 				b, err := json.Marshal(rawKey)
 				if err != nil {
-					return nil, err
+					return nil, unobtainable(`Unable to obtain client metadata for "`+clientId+`"`, err)
 				}
 				k, err := helpers.ParseJWKFromBytes(b)
 				if err != nil {
-					return nil, err
+					return nil, unobtainable(`Unable to obtain client metadata for "`+clientId+`"`, err)
 				}
 				s.AddKey(k)
 			}
@@ -77,12 +78,12 @@ func (cm *Manager) GetClient(ctx context.Context, clientId string) (*Client, err
 		} else if metadata.JWKSURI != nil {
 			maybeJwks, err := cm.getClientJwks(ctx, clientId, *metadata.JWKSURI)
 			if err != nil {
-				return nil, err
+				return nil, unobtainable(`Unable to obtain jwks from "`+*metadata.JWKSURI+`" for "`+clientId+`"`, err)
 			}
 
 			jwks = maybeJwks
 		} else {
-			return nil, fmt.Errorf("no valid jwks found in oauth client metadata")
+			return nil, invalidMetadata("private_key_jwt auth method requires jwks or jwks_uri")
 		}
 	}
 
@@ -96,7 +97,11 @@ func (cm *Manager) GetClient(ctx context.Context, clientId string) (*Client, err
 // GetMetadata returns a client's metadata without resolving its JWKS. Use it
 // when only display details (name, URI, logo) are needed.
 func (cm *Manager) GetMetadata(ctx context.Context, clientId string) (*Metadata, error) {
-	return cm.getClientMetadata(ctx, clientId)
+	metadata, err := cm.getClientMetadata(ctx, clientId)
+	if err != nil {
+		return nil, unobtainable(`Unable to obtain client metadata for "`+clientId+`"`, err)
+	}
+	return metadata, nil
 }
 
 func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Metadata, error) {
@@ -120,12 +125,12 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 
 		if resp.StatusCode != http.StatusOK {
 			io.Copy(io.Discard, resp.Body)
-			return nil, fmt.Errorf("fetching client metadata returned response code %d", resp.StatusCode)
+			return nil, &documentError{reason: http.StatusText(resp.StatusCode)}
 		}
 
 		b, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return nil, fmt.Errorf("error reading bytes from client response: %w", err)
+			return nil, fmt.Errorf("reading the response: %w", err)
 		}
 
 		validated, err := validateAndParseMetadata(clientId, b)
@@ -158,16 +163,16 @@ func (cm *Manager) getClientJwks(ctx context.Context, clientId, jwksUri string) 
 
 		if resp.StatusCode != http.StatusOK {
 			io.Copy(io.Discard, resp.Body)
-			return nil, fmt.Errorf("fetching client jwks returned response code %d", resp.StatusCode)
+			return nil, &documentError{reason: http.StatusText(resp.StatusCode)}
 		}
 
 		s, err := jwk.ParseReader(resp.Body)
 		if err != nil {
-			return nil, fmt.Errorf("error parsing jwks response: %w", err)
+			return nil, &documentError{reason: "Unable to parse response as JSON", cause: err}
 		}
 
 		if s.Len() == 0 {
-			return nil, errors.New("no keys in jwks response")
+			return nil, invalidMetadata("private_key_jwt auth method requires at least one key in jwks")
 		}
 
 		jwks = s
@@ -180,13 +185,13 @@ func (cm *Manager) getClientJwks(ctx context.Context, clientId, jwksUri string) 
 func validateAndParseMetadata(clientId string, b []byte) (*Metadata, error) {
 	var metadataMap map[string]any
 	if err := json.Unmarshal(b, &metadataMap); err != nil {
-		return nil, fmt.Errorf("error unmarshaling metadata: %w", err)
+		return nil, &documentError{reason: "Unable to parse response as JSON", cause: err}
 	}
 
 	_, jwksOk := metadataMap["jwks"].(string)
 	_, jwksUriOk := metadataMap["jwks_uri"].(string)
 	if jwksOk && jwksUriOk {
-		return nil, errors.New("jwks_uri and jwks are mutually exclusive")
+		return nil, invalidMetadata("jwks_uri and jwks are mutually exclusive")
 	}
 
 	for _, k := range []string{
@@ -200,19 +205,19 @@ func validateAndParseMetadata(clientId string, b []byte) (*Metadata, error) {
 	} {
 		_, kOk := metadataMap[k]
 		if kOk {
-			return nil, fmt.Errorf("unsupported `%s` parameter", k)
+			return nil, invalidMetadata(`Unsupported "%s" parameter`, k)
 		}
 	}
 
 	var metadata Metadata
 	if err := json.Unmarshal(b, &metadata); err != nil {
-		return nil, fmt.Errorf("error unmarshaling metadata: %w", err)
+		return nil, &documentError{reason: "Unable to parse response as JSON", cause: err}
 	}
 
 	if metadata.ClientURI == "" {
 		u, err := url.Parse(metadata.ClientID)
 		if err != nil {
-			return nil, fmt.Errorf("unable to parse client id: %w", err)
+			return nil, invalidMetadata("client_id does not match")
 		}
 		u.RawPath = ""
 		u.RawQuery = ""
@@ -221,7 +226,7 @@ func validateAndParseMetadata(clientId string, b []byte) (*Metadata, error) {
 
 	u, err := url.Parse(metadata.ClientURI)
 	if err != nil {
-		return nil, fmt.Errorf("unable to parse client uri: %w", err)
+		return nil, invalidMetadata("client_uri hostname is invalid")
 	}
 
 	if metadata.ClientName == "" {
@@ -229,22 +234,22 @@ func validateAndParseMetadata(clientId string, b []byte) (*Metadata, error) {
 	}
 
 	if isLocalHostname(u.Hostname()) {
-		return nil, fmt.Errorf("`client_uri` hostname is invalid: %s", u.Hostname())
+		return nil, invalidMetadata("client_uri hostname is invalid")
 	}
 
 	if metadata.Scope == "" {
-		return nil, errors.New("missing `scopes` scope")
+		return nil, invalidMetadata("Missing scope property")
 	}
 
 	scopes := strings.Split(metadata.Scope, " ")
 	if !slices.Contains(scopes, "atproto") {
-		return nil, errors.New("missing `atproto` scope")
+		return nil, invalidMetadata(`Missing "atproto" scope`)
 	}
 
 	scopesMap := map[string]bool{}
 	for _, scope := range scopes {
 		if scopesMap[scope] {
-			return nil, fmt.Errorf("duplicate scope `%s`", scope)
+			return nil, invalidMetadata(`Duplicate scope "%s"`, scope)
 		}
 
 		// TODO: check for unsupported scopes
@@ -255,141 +260,114 @@ func validateAndParseMetadata(clientId string, b []byte) (*Metadata, error) {
 	grantTypesMap := map[string]bool{}
 	for _, gt := range metadata.GrantTypes {
 		if grantTypesMap[gt] {
-			return nil, fmt.Errorf("duplicate grant type `%s`", gt)
+			return nil, invalidMetadata(`Duplicate grant type "%s"`, gt)
 		}
 
 		switch gt {
 		case "implicit":
-			return nil, errors.New("grantg type `implicit` is not allowed")
+			return nil, invalidMetadata(`Grant type "%s" is not allowed`, gt)
 		case "authorization_code", "refresh_token":
 			// TODO check if this grant type is supported
 		default:
-			return nil, fmt.Errorf("grant tyhpe `%s` is not supported", gt)
+			return nil, invalidMetadata(`Grant type "%s" is not supported`, gt)
 		}
 
 		grantTypesMap[gt] = true
 	}
 
 	if metadata.ClientID != clientId {
-		return nil, errors.New("`client_id` does not match")
+		return nil, invalidMetadata("client_id does not match")
 	}
 
 	subjectType, subjectTypeOk := metadataMap["subject_type"].(string)
 	if subjectTypeOk && subjectType != "public" {
-		return nil, errors.New("only public `subject_type` is supported")
+		return nil, invalidMetadata(`Only "public" subject_type is supported`)
 	}
 
 	switch metadata.TokenEndpointAuthMethod {
 	case "none":
 		if metadata.TokenEndpointAuthSigningAlg != "" {
-			return nil, errors.New("token_endpoint_auth_method `none` must not have token_endpoint_auth_signing_alg")
+			return nil, invalidMetadata(`token_endpoint_auth_method "none" must not have token_endpoint_auth_signing_alg`)
 		}
 	case "private_key_jwt":
 		if metadata.JWKS == nil && metadata.JWKSURI == nil {
-			return nil, errors.New("private_key_jwt auth method requires jwks or jwks_uri")
+			return nil, invalidMetadata("private_key_jwt auth method requires jwks or jwks_uri")
 		}
 
 		if metadata.JWKS != nil && len(metadata.JWKS.Keys) == 0 {
-			return nil, errors.New("private_key_jwt auth method requires atleast one key in jwks")
+			return nil, invalidMetadata("private_key_jwt auth method requires at least one key in jwks")
 		}
 
 		if metadata.TokenEndpointAuthSigningAlg == "" {
-			return nil, errors.New("missing token_endpoint_auth_signing_alg in client metadata")
+			return nil, invalidMetadata("Missing token_endpoint_auth_signing_alg client metadata")
 		}
 	default:
-		return nil, fmt.Errorf("unsupported client authentication method `%s`", metadata.TokenEndpointAuthMethod)
+		return nil, invalidMetadata(`Unsupported client authentication method "%s". Make sure "token_endpoint_auth_method" is set to one of: "none", "private_key_jwt"`, metadata.TokenEndpointAuthMethod)
 	}
 
 	if !metadata.DpopBoundAccessTokens {
-		return nil, errors.New("dpop_bound_access_tokens must be true")
+		return nil, invalidMetadata(`"dpop_bound_access_tokens" must be true`)
 	}
 
 	if !slices.Contains(metadata.ResponseTypes, "code") {
-		return nil, errors.New("response_types must inclue `code`")
+		return nil, invalidMetadata(`response_types must include "code"`)
 	}
 
 	if !slices.Contains(metadata.GrantTypes, "authorization_code") {
-		return nil, errors.New("the `code` response type requires that `grant_types` contains `authorization_code`")
+		return nil, invalidMetadata(`The "code" response type requires that "grant_types" contains "authorization_code"`)
 	}
 
 	if len(metadata.RedirectURIs) == 0 {
-		return nil, errors.New("at least one `redirect_uri` is required")
+		return nil, invalidMetadata("At least one redirect_uri is required")
 	}
 
 	if metadata.ApplicationType == "native" && metadata.TokenEndpointAuthMethod != "none" {
-		return nil, errors.New("native clients must authenticate using `none` method")
-	}
-
-	if metadata.ApplicationType == "web" && slices.Contains(metadata.GrantTypes, "implicit") {
-		for _, ruri := range metadata.RedirectURIs {
-			u, err := url.Parse(ruri)
-			if err != nil {
-				return nil, fmt.Errorf("error parsing redirect uri: %w", err)
-			}
-
-			if u.Scheme != "https" {
-				return nil, errors.New("web clients must use https redirect uris")
-			}
-
-			if u.Hostname() == "localhost" {
-				return nil, errors.New("web clients must not use localhost as the hostname")
-			}
-		}
+		return nil, invalidMetadata(`Native clients must authenticate using "none" method`)
 	}
 
 	for _, ruri := range metadata.RedirectURIs {
 		u, err := url.Parse(ruri)
 		if err != nil {
-			return nil, fmt.Errorf("error parsing redirect uri: %w", err)
+			return nil, invalidRedirectURI("Invalid redirect URI")
 		}
 
-		if u.User != nil {
-			if u.User.Username() != "" {
-				return nil, fmt.Errorf("redirect uri %s must not contain credentials", ruri)
-			}
-
-			if _, hasPass := u.User.Password(); hasPass {
-				return nil, fmt.Errorf("redirect uri %s must not contain credentials", ruri)
-			}
+		if u.User != nil && u.User.String() != "" {
+			return nil, invalidRedirectURI("Redirect URI %s must not contain credentials", ruri)
 		}
 
 		switch true {
 		case u.Hostname() == "localhost":
-			return nil, errors.New("loopback redirect uri is not allowed (use explicit ips instead)")
+			return nil, invalidRedirectURI("Loopback redirect URI %s is not allowed (use explicit IPs instead)", ruri)
 		case u.Hostname() == "127.0.0.1", u.Hostname() == "[::1]":
 			if metadata.ApplicationType != "native" {
-				return nil, errors.New("loopback redirect uris are only allowed for native apps")
-			}
-
-			if u.Port() != "" {
-				// reference impl doesn't do anything with this?
+				return nil, invalidRedirectURI("Loopback redirect URIs are only allowed for native apps")
 			}
 
 			if u.Scheme != "http" {
-				return nil, fmt.Errorf("loopback redirect uri %s must use http", ruri)
+				return nil, invalidRedirectURI("Loopback redirect URI %s must use HTTP", ruri)
 			}
 		case u.Scheme == "http":
-			return nil, errors.New("only loopbvack redirect uris are allowed to use the `http` scheme")
+			return nil, invalidRedirectURI(`Only loopback redirect URIs are allowed to use the "http" scheme`)
 		case u.Scheme == "https":
 			if isLocalHostname(u.Hostname()) {
-				return nil, fmt.Errorf("redirect uri %s's domain must not be a local hostname", ruri)
+				return nil, invalidRedirectURI(`Redirect URI "%s"'s domain name must not be a local hostname`, ruri)
 			}
 		case strings.Contains(u.Scheme, "."):
 			if metadata.ApplicationType != "native" {
-				return nil, errors.New("private-use uri scheme redirect uris are only allowed for native apps")
+				return nil, invalidRedirectURI("Private-Use URI Scheme redirect URI are only allowed for native apps")
 			}
 
 			revdomain := reverseDomain(u.Scheme)
 
 			if isLocalHostname(revdomain) {
-				return nil, errors.New("private use uri scheme redirect uris must not be local hostnames")
+				return nil, invalidRedirectURI("Private-use URI Scheme redirect URI must not be a local hostname")
 			}
 
 			if strings.HasPrefix(u.String(), fmt.Sprintf("%s://", u.Scheme)) || u.Hostname() != "" || u.Port() != "" {
-				return nil, fmt.Errorf("private use uri scheme must be in the form ")
+				return nil, invalidRedirectURI("Private-Use URI Scheme must be in the form <scheme>:/{path} (notice the single slash!) as per RFC 8252")
 			}
 		default:
-			return nil, fmt.Errorf("invalid redirect uri scheme `%s`", u.Scheme)
+			return nil, invalidRedirectURI("Invalid redirect URI scheme \"%s:\"", u.Scheme)
 		}
 	}
 
@@ -410,7 +388,7 @@ func isLocalhostClientID(clientId string) bool {
 func buildLocalhostVirtualMetadata(clientId string) (*Metadata, error) {
 	u, err := url.Parse(clientId)
 	if err != nil {
-		return nil, fmt.Errorf("error parsing localhost client_id: %w", err)
+		return nil, invalidMetadata(`Invalid client ID "%s"`, clientId)
 	}
 
 	q := u.Query()
@@ -423,10 +401,10 @@ func buildLocalhostVirtualMetadata(clientId string) (*Metadata, error) {
 	for _, ruri := range redirectURIs {
 		ru, err := url.Parse(ruri)
 		if err != nil {
-			return nil, fmt.Errorf("invalid redirect_uri %q: %w", ruri, err)
+			return nil, invalidMetadata(`Invalid client ID "%s"`, clientId)
 		}
 		if ru.Scheme != "http" || !isLoopbackHost(ru.Hostname()) {
-			return nil, fmt.Errorf("localhost client redirect_uri must use a loopback address, got %q", ruri)
+			return nil, invalidMetadata(`Invalid client ID "%s"`, clientId)
 		}
 	}
 

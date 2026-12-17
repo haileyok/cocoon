@@ -6,13 +6,21 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 )
+
+// ClientAssertionAlgs are the algorithms the reference advertises for client
+// assertions and DPoP proofs, in its order (crypto.ts VERIFY_ALGOS).
+var ClientAssertionAlgs = []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES256K", "ES384", "ES512"}
 
 type AuthenticateClientOptions struct {
 	AllowMissingDpopProof bool
@@ -44,18 +52,21 @@ type AuthenticateClientRequestBase struct {
 	ClientAssertion     *string `form:"client_assertion" json:"client_assertion,omitempty" query:"client_assertion"`
 }
 
+// AuthenticateClient looks up the client and checks its credentials. Its errors
+// are *oautherr.Error: oautherr.Respond sends the reference's code and text, and
+// the cause stays with the error for logs.
 func (p *Provider) AuthenticateClient(ctx context.Context, req AuthenticateClientRequestBase, proof *dpop.Proof, opts *AuthenticateClientOptions) (*client.Client, *ClientAuth, error) {
 	client, err := p.ClientManager.GetClient(ctx, req.ClientID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get client: %w", err)
+		return nil, nil, err
 	}
 
 	if client.Metadata.DpopBoundAccessTokens && proof == nil && (opts == nil || !opts.AllowMissingDpopProof) {
-		return nil, nil, errors.New("dpop proof required")
+		return nil, nil, invalidDpopProof("DPoP proof required")
 	}
 
 	if proof != nil && !client.Metadata.DpopBoundAccessTokens {
-		return nil, nil, errors.New("dpop proof not allowed for this client")
+		return nil, nil, invalidDpopProof("DPoP proof not allowed for this client")
 	}
 
 	clientAuth, err := p.Authenticate(ctx, req, client)
@@ -67,7 +78,7 @@ func (p *Provider) AuthenticateClient(ctx context.Context, req AuthenticateClien
 		// As the reference does: clients must not sign DPoP proofs with their
 		// client assertion key.
 		if proof != nil && proof.JKT == clientAuth.Jkt {
-			return nil, nil, errors.New("the DPoP proof must be signed with a different key than the client assertion")
+			return nil, nil, oautherr.New(oautherr.InvalidRequest, "The DPoP proof must be signed with a different key than the client assertion", nil)
 		}
 
 	}
@@ -76,6 +87,15 @@ func (p *Provider) AuthenticateClient(ctx context.Context, req AuthenticateClien
 	// ConsumeParAssertion or ConsumeTokenAssertion once the request is
 	// otherwise valid, so failed requests do not fill the replay cache.
 	return client, clientAuth, nil
+}
+
+// invalidDpopProof is the reference's InvalidDpopProofError.
+func invalidDpopProof(description string) error {
+	return &oautherr.Error{
+		Code: oautherr.InvalidDpopProof, Description: description, Status: http.StatusUnauthorized,
+		WWWAuthenticate: fmt.Sprintf(`DPoP algs="%s", error="%s", error_description="%s"`,
+			strings.Join(ClientAssertionAlgs, " "), oautherr.InvalidDpopProof, description),
+	}
 }
 
 // ErrClientAssertionReplayed is returned when a client assertion's jti was
@@ -134,6 +154,12 @@ func clientAssertionReplayTTL(exp *float64, now time.Time) time.Duration {
 	return ttl + time.Second
 }
 
+// assertionFailed refuses a client assertion for a reason the caller is told.
+// The reasons are jose's, which the reference passes on.
+func assertionFailed(reason string, cause error) error {
+	return oautherr.New(oautherr.InvalidClient, `Validation of "client_assertion" failed: `+reason, cause)
+}
+
 func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequestBase, client *client.Client) (*ClientAuth, error) {
 	metadata := client.Metadata
 
@@ -144,35 +170,30 @@ func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequest
 	}
 
 	if metadata.TokenEndpointAuthMethod == "private_key_jwt" {
-		if req.ClientAssertion == nil {
-			return nil, errors.New(`client authentication method "private_key_jwt" requires a "client_assertion`)
-		}
-
-		if req.ClientAssertionType == nil {
-			return nil, errors.New(`client authentication method "private_key_jwt" requires a "client_assertion_type"`)
-		}
-
-		if *req.ClientAssertionType != constants.ClientAssertionTypeJwtBearer {
-			return nil, fmt.Errorf("unsupported client_assertion_type %s", *req.ClientAssertionType)
+		// The reference ignores an assertion that has another type or is not
+		// shaped like a signed JWT, and then finds none.
+		if req.ClientAssertion == nil || req.ClientAssertionType == nil ||
+			*req.ClientAssertionType != constants.ClientAssertionTypeJwtBearer || !signedJWT.MatchString(*req.ClientAssertion) {
+			return nil, oautherr.New(oautherr.InvalidRequest, `client authentication method "private_key_jwt" required a "client_assertion"`, nil)
 		}
 
 		token, _, err := jwt.NewParser().ParseUnverified(*req.ClientAssertion, jwt.MapClaims{})
 		if err != nil {
-			return nil, fmt.Errorf("error parsing client assertion: %w", err)
+			return nil, assertionFailed("JWS Protected Header is invalid", err)
 		}
 
 		kid, ok := token.Header["kid"].(string)
 		if !ok || kid == "" {
-			return nil, errors.New(`"kid" required in client_assertion`)
+			return nil, oautherr.New(oautherr.InvalidClient, `"kid" required in client_assertion`, nil)
 		}
 
 		var rawKey any
 		key, ok := client.JWKS.LookupKeyID(kid)
 		if !ok {
-			return nil, fmt.Errorf("no key with kid %q in client jwks", kid)
+			return nil, assertionFailed("no applicable key found in the JSON Web Key Set", nil)
 		}
 		if err := key.Raw(&rawKey); err != nil {
-			return nil, fmt.Errorf("failed to extract raw key: %w", err)
+			return nil, oautherr.New(oautherr.InvalidClient, `Unable to verify "client_assertion" JWT`, err)
 		}
 
 		// Skip MapClaims.Valid's zero-tolerance time checks and enforce them
@@ -186,61 +207,19 @@ func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequest
 
 			return rawKey, nil
 		})
-		if err != nil {
-			return nil, fmt.Errorf(`unable to verify "client_assertion" jwt: %w`, err)
-		}
-
-		if !token.Valid {
-			return nil, errors.New("client_assertion jwt is invalid")
+		if err != nil || !token.Valid {
+			return nil, assertionFailed("signature verification failed", err)
 		}
 
 		claims, ok := token.Claims.(jwt.MapClaims)
 		if !ok {
-			return nil, errors.New("no claims in client_assertion jwt")
+			return nil, assertionFailed("JWT Claims Set must be a top-level JSON object", nil)
 		}
-
-		// RFC 7523 §3, as the reference checks them: "iss" and "sub" are the
-		// client_id, and "aud" is required and must name this authorization
-		// server (a string, or an array containing it).
-		iss, _ := claims["iss"].(string)
-		if iss != metadata.ClientID {
-			return nil, errors.New("issuer must be client_id")
-		}
-
-		sub, _ := claims["sub"].(string)
-		if sub != metadata.ClientID {
-			return nil, errors.New("subject must be client_id")
-		}
-
-		if !audienceIncludes(claims["aud"], p.Issuer()) {
-			return nil, fmt.Errorf("audience must include %s", p.Issuer())
-		}
-
-		iat, iatOk := claims["iat"].(float64)
-		if !iatOk {
-			return nil, errors.New(`invalid client_assertion jwt: "iat" is missing`)
-		}
-
-		now := time.Now()
-		iatTime := time.Unix(int64(iat), 0)
-		if iatTime.After(now.Add(constants.ClientAssertionClockSkew)) {
-			return nil, errors.New("client_assertion jwt issued too far in the future")
-		}
-		if now.Sub(iatTime) > constants.ClientAssertionMaxAge {
-			return nil, errors.New("client_assertion jwt too old")
-		}
-
-		if nbf, ok := claims["nbf"].(float64); ok && time.Unix(int64(nbf), 0).After(now.Add(constants.ClientAssertionClockSkew)) {
-			return nil, errors.New("client_assertion jwt is not valid yet")
-		}
-		if exp, ok := claims["exp"].(float64); ok && time.Unix(int64(exp), 0).Before(now.Add(-constants.ClientAssertionClockSkew)) {
-			return nil, errors.New("client_assertion jwt is expired")
+		if err := checkAssertionClaims(claims, metadata.ClientID, p.Issuer(), time.Now()); err != nil {
+			return nil, err
 		}
 
 		jti, _ := claims["jti"].(string)
-		if jti == "" {
-			return nil, errors.New(`invalid client_assertion jwt: "jti" is missing`)
-		}
 
 		var exp *float64
 		if maybeExp, ok := claims["exp"].(float64); ok {
@@ -251,7 +230,7 @@ func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequest
 
 		thumbBytes, err := key.Thumbprint(crypto.SHA256)
 		if err != nil {
-			return nil, fmt.Errorf("failed to calculate thumbprint: %w", err)
+			return nil, oautherr.New(oautherr.InvalidClient, "Unable to compute JWK thumbprint", err)
 		}
 
 		thumb := base64.RawURLEncoding.EncodeToString(thumbBytes)
@@ -266,7 +245,66 @@ func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequest
 		}, nil
 	}
 
-	return nil, fmt.Errorf("auth method %s is not implemented in this pds", metadata.TokenEndpointAuthMethod)
+	return nil, oautherr.New(oautherr.InvalidClientMetadata, `Unsupported token_endpoint_auth_method "`+metadata.TokenEndpointAuthMethod+`"`, nil)
+}
+
+// signedJWT is the reference's signedJwtSchema: three base64url segments of at
+// least two characters.
+var signedJWT = regexp.MustCompile(`^[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{2,}$`)
+
+// checkAssertionClaims makes the RFC 7523 §3 checks in the order jose makes them
+// for the reference, so the first failure reported is the same. "iss" and "sub"
+// are the client_id, and "aud" must name this authorization server (a string, or
+// an array containing it). "exp" is optional, as in the reference.
+//
+// Times get ClientAssertionClockSkew of tolerance, where the reference allows
+// none. That is deliberate.
+func checkAssertionClaims(claims jwt.MapClaims, clientID, issuer string, now time.Time) error {
+	for _, claim := range []string{"iss", "sub", "aud", "iat", "jti"} {
+		if _, ok := claims[claim]; !ok {
+			return assertionFailed(`missing required "`+claim+`" claim`, nil)
+		}
+	}
+	if claims["iss"] != any(clientID) {
+		return assertionFailed(`unexpected "iss" claim value`, nil)
+	}
+	if claims["sub"] != any(clientID) {
+		return assertionFailed(`unexpected "sub" claim value`, nil)
+	}
+	if !audienceIncludes(claims["aud"], issuer) {
+		return assertionFailed(`unexpected "aud" claim value`, nil)
+	}
+
+	iat, ok := claims["iat"].(float64)
+	if !ok {
+		return assertionFailed(`"iat" claim must be a number`, nil)
+	}
+	epoch, skew := float64(now.Unix()), constants.ClientAssertionClockSkew.Seconds()
+	if v, ok := claims["nbf"]; ok {
+		if nbf, ok := v.(float64); !ok {
+			return assertionFailed(`"nbf" claim must be a number`, nil)
+		} else if nbf > epoch+skew {
+			return assertionFailed(`"nbf" claim timestamp check failed`, nil)
+		}
+	}
+	if v, ok := claims["exp"]; ok {
+		if exp, ok := v.(float64); !ok {
+			return assertionFailed(`"exp" claim must be a number`, nil)
+		} else if exp <= epoch-skew {
+			return assertionFailed(`"exp" claim timestamp check failed`, nil)
+		}
+	}
+	if epoch-iat > constants.ClientAssertionMaxAge.Seconds() {
+		return assertionFailed(`"iat" claim timestamp check failed (too far in the past)`, nil)
+	}
+	if iat > epoch+skew {
+		return assertionFailed(`"iat" claim timestamp check failed (it should be in the past)`, nil)
+	}
+
+	if jti, _ := claims["jti"].(string); jti == "" {
+		return assertionFailed(`missing required "jti" claim`, nil)
+	}
+	return nil
 }
 
 // audienceIncludes reports whether a JWT "aud" claim, a string or an array of

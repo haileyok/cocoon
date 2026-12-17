@@ -19,6 +19,7 @@ import (
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
@@ -74,7 +75,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 	})
 	if err != nil {
 		logger.Error("error authenticating client", "client_id", req.ClientID, "error", err)
-		return helpers.InputError(e, to.StringPtr(err.Error()))
+		return oautherr.Respond(e, err)
 	}
 	// Every client here is DPoP-bound. Like the reference's authenticateClient
 	// at the token endpoint, refuse a request without a proof before the code

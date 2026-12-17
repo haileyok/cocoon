@@ -9,6 +9,7 @@ import (
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo/v4"
 )
@@ -73,7 +74,7 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 	})
 	if err != nil {
 		logger.Error("error authenticating client", "client_id", parRequest.ClientID, "error", err)
-		return helpers.InputError(e, to.StringPtr(err.Error()))
+		return oautherr.Respond(e, err)
 	}
 
 	if !client.IsRedirectURIAllowed(parRequest.RedirectURI) {
