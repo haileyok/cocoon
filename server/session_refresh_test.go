@@ -215,8 +215,8 @@ func TestSignOutEndsWholeSession(t *testing.T) {
 // the reference PDS it can't end the session.
 func TestSignOutNeedsRefreshToken(t *testing.T) {
 	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
-		addAppPassword(t, s, acct.Did, "app", false)
 		for what, sess := range map[string]*Session{
+			"an app's":                      logInSession(t, s, acct.Handle, addAppPassword(t, s, acct.Did, "app", false)),
 			"a session":                     mustCreateSession(t, s, acct.Did),
 			"one from before the upgrade":   legacy{s}.signIn(t, acct.Did, accessScope, time.Now()),
 			"one that ended, as it happens": legacy{s}.signIn(t, acct.Did, accessScope, time.Now().Add(-8*24*time.Hour)),
