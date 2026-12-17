@@ -15,22 +15,26 @@
 #   DUR, WARMUP   measured time and warmup per run (default 20s, 5s)
 #   LOAD_CPUS     taskset CPU list for loadgen and plcstub
 #   LOADGEN_FLAGS extra loadgen flags
-#   ENV_<LABEL>   extra environment for that build (as COCOON_ENV)
+#   COCOON_ENV    extra environment for every build
+#   ENV_<LABEL>   for that build, instead of COCOON_ENV
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-[[ $# -ge 4 ]] || { sed -n '2,22p' "$0"; exit 2; }
+[[ $# -ge 4 ]] || { sed -n '2,23p' "$0"; exit 2; }
 TAG=$1 REPS=$2 WORKLOADS=$3
 shift 3
 export PERF_DIR=${PERF_DIR:-/tmp/cocoon-perf} RUN_DIR=${RUN_DIR:-/tmp/cocoon-perf}
 PORT=${PORT:-2583} PLC_PORT=${PLC_PORT:-2582} METRICS_PORT=${METRICS_PORT:-2584}
 OUT=$RUN_DIR/results/$TAG
+# Read once: run() exports COCOON_ENV, and a build without its own ENV_<LABEL>
+# must not inherit the one before it.
+DEFAULT_ENV=${COCOON_ENV:-}
 mkdir -p "$OUT"
 pin=()
 [[ -n ${LOAD_CPUS:-} ]] && pin=(taskset -c "$LOAD_CPUS")
 
 run() {
 	local label=$1 bin=$2 snap=$3 w=$4 rep=$5 envvar="ENV_$1"
-	export COCOON_BIN=$bin COCOON_ENV=${!envvar:-${COCOON_ENV:-}}
+	export COCOON_BIN=$bin COCOON_ENV=${!envvar-$DEFAULT_ENV}
 	"$HERE/run-cocoon.sh" restore "$snap" >/dev/null
 	: >"$RUN_DIR/cocoon.log"
 	"$HERE/run-cocoon.sh" start >/dev/null
