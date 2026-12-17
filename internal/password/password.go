@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"strings"
+	"testing"
 	"unicode/utf16"
 
 	"golang.org/x/crypto/bcrypt"
@@ -26,8 +27,6 @@ const (
 	MaxNewLength = 256
 	MaxLength    = 512
 
-	cost = 10
-
 	// bcryptMax is how much of a password bcrypt reads.
 	bcryptMax = 72
 
@@ -35,6 +34,21 @@ const (
 	// own hashes start with "$2".
 	longPrefix = "$hmac-sha256$bcrypt"
 )
+
+// cost is bcrypt's. Only LowerCostInTests changes it.
+var cost = 10
+
+// LowerCostInTests makes hashing cheap for the rest of a test binary. Call it
+// from an init function. Anywhere else than in a test binary it panics.
+//
+// Under the race detector one hash takes most of a second, and tests that make
+// an account for every database statement spent nearly all their time on them.
+func LowerCostInTests() {
+	if !testing.Testing() {
+		panic("password: LowerCostInTests outside a test")
+	}
+	cost = bcrypt.MinCost
+}
 
 // ErrTooLong is Hash's refusal of a password over MaxNewLength.
 var ErrTooLong = errors.New("password too long")

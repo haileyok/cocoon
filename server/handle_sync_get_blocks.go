@@ -1,17 +1,15 @@
 package server
 
 import (
-	"errors"
+	"context"
 	"fmt"
+	"math/bits"
 	"strings"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/cidutil"
-	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/jcalabro/atmos/mst"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
-	"gorm.io/gorm"
 )
 
 // getBlocksMaxCids bounds one getBlocks request. The reference PDS has no
@@ -19,30 +17,23 @@ import (
 // CIDs; Go's 1 MiB default would allow ~17,000.
 const getBlocksMaxCids = 1000
 
-type ComAtprotoSyncGetBlocksRequest struct {
-	Did  string   `query:"did"`
-	Cids []string `query:"cids"`
-}
-
 func (s *Server) handleGetBlocks(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleSyncGetBlocks")
 
-	// Query only: the repo read gate vets the did query parameter, so a JSON
-	// body must not be able to name a different repo.
-	var req ComAtprotoSyncGetBlocksRequest
-	if err := bindQuery(e, &req); err != nil {
-		return helpers.InputError(e, nil)
+	params, err := xrpc.GetParams(e, "com.atproto.sync.getBlocks")
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
 
 	// Duplicates are dropped, as the reference PDS's block map does, so a
 	// request can't ask for one large block over and over.
-	seen := make(map[cidutil.Key]struct{}, len(req.Cids))
+	wanted := params.Strings("cids")
+	seen := make(map[cidutil.Key]struct{}, len(wanted))
 	var cids []cidutil.Key
-	for _, cs := range req.Cids {
+	for _, cs := range wanted {
 		c, err := cidutil.DecodeKey(cs)
 		if err != nil {
-			return helpers.InputError(e, to.StringPtr("InvalidRequest"))
+			return xrpc.InvalidRequest(e, "Invalid CID: "+cs)
 		}
 		if _, dup := seen[c]; dup {
 			continue
@@ -51,65 +42,71 @@ func (s *Server) handleGetBlocks(e echo.Context) error {
 		cids = append(cids, c)
 	}
 	if len(cids) > getBlocksMaxCids {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": fmt.Sprintf("at most %d cids per request", getBlocksMaxCids)})
+		return xrpc.InvalidRequest(e, fmt.Sprintf("at most %d cids per request", getBlocksMaxCids))
 	}
 
-	urepo, err := s.getRepoActorByDid(ctx, req.Did)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
-	}
+	repo, err := s.repoForRead(e, params.String("did"))
 	if err != nil {
-		logger.Error("error looking up repo", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	rc, err := repoRootCID(urepo.Root)
-	if err != nil {
-		logger.Error("error parsing repo root", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.Write(e, err)
 	}
 
 	// Fetch every block before answering, so a missing one is a 400 rather
 	// than a truncated CAR. Memory is bounded by the dedupe and the cap above.
-	bs := s.getBlockstore(ctx, urepo.Repo.Did)
-	found := make([][]byte, 0, len(cids))
-	foundCids := make([]cidutil.Key, 0, len(cids))
+	blocks, err := s.readBlocks(ctx, repo.Did, cids)
+	if err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("reading blocks of %s: %w", repo.Did, err))
+	}
 	var missing []string
 	for _, c := range cids {
-		// Look rows up by their exact CID bytes, as before.
-		b, err := bs.GetRaw(c.Bytes())
-		if errors.Is(err, mst.ErrBlockNotFound) {
+		if _, ok := blocks[string(c.Bytes())]; !ok {
 			missing = append(missing, c.String())
-			continue
 		}
-		if err != nil {
-			logger.Error("error reading block", "cid", c.String(), "error", err)
-			return helpers.ServerError(e, nil)
-		}
-		found = append(found, b)
-		foundCids = append(foundCids, c)
 	}
 	if len(missing) > 0 {
-		return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "Could not find cids: " + strings.Join(missing, ",")})
+		return xrpc.InvalidRequest(e, "Could not find cids: "+strings.Join(missing, ","))
 	}
 
-	hb, err := carutil.Header(rc)
+	// The CAR has no root: these are some blocks, not a tree.
+	header, err := carutil.Header()
 	if err != nil {
-		logger.Error("error encoding car header", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, err)
 	}
-
-	// Write the CAR straight to the response.
 	res := e.Response()
-	res.Header().Set(echo.HeaderContentType, "application/vnd.ipld.car")
+	res.Header().Set(echo.HeaderContentType, carType)
 	res.WriteHeader(200)
-	if _, err := res.Write(hb); err != nil {
+	if _, err := res.Write(header); err != nil {
 		return nil // client went away
 	}
-	for i, b := range found {
-		if err := carutil.WriteBlock(res, foundCids[i].Bytes(), b); err != nil {
+	for _, c := range cids {
+		if err := carutil.WriteBlock(res, c.Bytes(), blocks[string(c.Bytes())]); err != nil {
 			return nil
 		}
 	}
 	return nil
+}
+
+// readBlocks returns those of the blocks that did has, by the bytes of their
+// CIDs.
+func (s *Server) readBlocks(ctx context.Context, did string, cids []cidutil.Key) (map[string][]byte, error) {
+	if len(cids) == 0 {
+		return nil, nil
+	}
+	list := make([][]byte, 0, 2*len(cids))
+	for _, c := range cids {
+		list = append(list, c.Bytes())
+	}
+	// Round up to a power of two. A statement for every length would push
+	// others out of each connection's cache of prepared statements.
+	for bits.OnesCount(uint(len(list))) > 1 {
+		list = append(list, list[0])
+	}
+	var rows []struct{ Cid, Value []byte }
+	if err := s.db.Raw(ctx, "SELECT cid, value FROM blocks WHERE did = ? AND cid IN ?", nil, did, list).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	blocks := make(map[string][]byte, len(rows))
+	for _, row := range rows {
+		blocks[string(row.Cid)] = row.Value
+	}
+	return blocks, nil
 }

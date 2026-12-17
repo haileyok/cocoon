@@ -713,13 +713,15 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 	})
 
 	// A subscriber that stops reading is sent ConsumerTooSlow once its 16384
-	// buffer fills, then its channel is closed.
+	// buffer fills, then its channel is closed. A deliberate difference: the
+	// frame has the reference PDS's message, where indigo's has none.
 	t.Run("slow-consumer", func(t *testing.T) {
 		if testing.Short() {
 			t.Skip("emits 16k events")
 		}
 		const buffer = 16 << 10
-		runScenario(t, func(t *testing.T, b broadcaster) []string {
+		for i, message := range []string{"", "Stream consumer too slow"} {
+			b := newSides()[i]
 			recv, cancel := b.subscribe(nil)
 			defer cancel()
 			for range buffer + 5 {
@@ -732,13 +734,12 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 					t.Fatalf("buffered event %d has seq %s", i, v)
 				}
 			}
-			return out[buffer:]
-		}, func(t *testing.T, got []string) {
-			wantFrame, _ := (&firehose.Event{Error: &firehose.ErrorFrame{Error: "ConsumerTooSlow"}}).AppendFrame(nil)
+			got := out[buffer:]
+			wantFrame, _ := (&firehose.Event{Error: &firehose.ErrorFrame{Error: "ConsumerTooSlow", Message: message}}).AppendFrame(nil)
 			if len(got) != 2 || got[0] != fmt.Sprintf("-1:%x", wantFrame) || got[1] != "closed" {
 				t.Fatalf("after the buffer: %v, want ConsumerTooSlow then close", seqsOf(got))
 			}
-		})
+		}
 	})
 }
 

@@ -491,7 +491,7 @@ func TestPasswordRecoveryOAuthExchange(t *testing.T) {
 						t.Fatal(err)
 					}
 					cookie := browserSignin(t, s, account, "new-recovery-password")
-					consent := url.Values{"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "accept_or_reject": {"accept"}}
+					consent := url.Values{"request_uri": {oauth.EncodeRequestUri(auth.RequestId)}, "did": {account.Did}, "accept_or_reject": {"accept"}}
 					r := httptest.NewRequest("POST", "/oauth/authorize", strings.NewReader(consent.Encode()))
 					r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 					r.Header.Set("Origin", "http://"+r.Host)

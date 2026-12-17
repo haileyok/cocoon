@@ -43,6 +43,251 @@
   a: (401 .*AuthMissing|200 ).*
   b: (200|401 .*invalid_token).*
 
+- id: token-of-gone-account
+  reason: Cocoon answers InvalidToken to every call with the token of an account that is gone or taken down, also after the takedown is lifted. The reference answers differently from method to method, and some still work.
+  scenario: server/lifecycle|(auth|status)/.*
+  step: 'unknown account|takendown(, as the owner)?|deleted|(taken down|deleted): .*|a session from before the takedown'
+  path: status
+  a: 200 .*|401 .*"(AccountTakedown|AuthenticationRequired)".*|403 .*"AccountNotFound".*|500 .*
+  b: &token 400 \{"error":"InvalidToken","message":"Token is invalid"\}
+
+- id: token-of-gone-account-error
+  reason: The same, where both answer 400.
+  scenario: server/lifecycle|(auth|status)/.*
+  step: &gone 'unknown account|takendown|deleted|(taken down|deleted): .*'
+  path: body\.error
+  a: '"(InvalidRequest|NotFound|RepoNotFound|BlobNotFound|AccountNotFound|NotAuthorized)"'
+  b: '"InvalidToken"'
+
+- id: token-of-gone-account-message
+  reason: The same, where both answer 400.
+  scenario: server/lifecycle|(auth|status)/.*
+  step: *gone
+  path: body\.message
+  a: '"(Could not find (user info|repo) for .*|Repo not found|Blob not found|[Aa]ccount not found|user not found|DID not registered: .*|Invalid operation|Not the space authority)"'
+  b: '"Token is invalid"'
+
+- id: token-from-before-a-reset
+  reason: resetPassword revokes the access tokens that were given out before it.
+  endpoint: com\.atproto\.server\.getSession
+  scenario: server/password reset
+  step: an access token from before
+  path: status
+  a: 200 .*
+  b: *token
+
+- id: token-alg
+  reason: Cocoon signs session tokens with ES256. The lifetimes are not part of that.
+  endpoint: &sessions com\.atproto\.server\.(createAccount|createSession|refreshSession)
+  path: body\.(access|refresh)Jwt\.\$jwt\.header\.alg
+  a: '"HS256"'
+  b: '"ES256"'
+
+- id: token-typ
+  reason: Cocoon's session tokens have the plain type.
+  endpoint: *sessions
+  path: body\.(access|refresh)Jwt\.\$jwt\.header\.typ
+  a: '"(at|refresh)\+jwt"'
+  b: '"JWT"'
+
+- id: token-ids
+  reason: Cocoon's access tokens name their key and share a jti with the refresh token.
+  endpoint: *sessions
+  path: body\.accessJwt\.\$jwt\.(header\.kid|claims\.jti)
+  a: \(absent\)
+  b: '"<random>"'
+
+- id: phone-verification
+  reason: describeServer also says that no phone number is needed.
+  endpoint: com\.atproto\.server\.describeServer|GET /xrpc/(com\.atproto\.server\.describeServer/|COM\.ATPROTO\.SERVER\.DESCRIBESERVER)
+  path: body\.phoneVerificationRequired
+  a: \(absent\)
+  b: 'false'
+
+- id: reset-for-unknown-address
+  reason: requestPasswordReset doesn't tell who has an account here.
+  endpoint: com\.atproto\.server\.requestPasswordReset
+  scenario: server/password reset|status/.*
+  step: request for an unknown address|deleted
+  path: status
+  a: 400 .*account does not have an email address.*
+  b: 200 ""
+
+- id: invite-counts
+  reason: Cocoon bounds the numbers of invite codes and uses, because an unbounded one can exhaust its memory.
+  endpoint: com\.atproto\.server\.createInviteCodes?
+  scenario: params/.*
+  step: 'body: ((useCount|codeCount) (zero|negative)|forAccounts empty)'
+  path: status
+  a: 200 .*
+  b: 400 .*"InvalidRequest","message":"((useCount|codeCount) must be|forAccounts must hold) .*
+
+- id: malformed-proxy-header
+  reason: An atproto-proxy header that names no DID is the client's mistake, so 400 and not 500.
+  endpoint: chat\.bsky\.convo\.listConvos
+  scenario: proxy
+  step: 'proxy header: not a did'
+  path: status
+  a: 500 .*
+  b: 400 \{"error":"InvalidRequest",.*
+
+- id: upstream-redirect
+  reason: Cocoon follows an upstream's redirect instead of passing it on.
+  endpoint: app\.bsky\.feed\.getLikes
+  scenario: proxy
+  step: 'upstream: redirect'
+  path: status
+  a: 302 ""
+  b: 200 .*
+
+- id: age-assurance
+  reason: Cocoon answers app.bsky.ageassurance.getState itself, always with "assured"; the reference asks the AppView. It stays like that until Hailey decides.
+  endpoint: app\.bsky\.ageassurance\.getState
+  scenario: proxy
+  step: age assurance state
+  path: body\.(metadata|state)|headers\.etag
+  a: \(absent\)
+  b: '\{"accountCreatedAt":"<now ms Z>"\}|\{"access":"full",.*"status":"assured"\}|"<random>"'
+
+- id: age-assurance-upstream
+  reason: The same, as seen from the AppView.
+  endpoint: app\.bsky\.ageassurance\.getState
+  scenario: proxy
+  step: age assurance state
+  path: body\.(bodyLength|echo|method|path|query)|upstream\[0\]
+  b: \(absent\)
+
+- id: delete-missing-record
+  reason: applyWrites accepts the deletion of a record that doesn't exist, with an empty commit.
+  endpoint: com\.atproto\.repo\.applyWrites
+  scenario: repo/apply writes
+  step: delete a missing record
+  path: status
+  a: 500 .*
+  b: 200 .*
+
+- id: delete-missing-record-event
+  reason: The empty commit of the same write.
+  endpoint: com\.atproto\.sync\.subscribeRepos
+  scenario: repo/apply writes
+  step: after deleting a missing record
+  path: '#commit 1|order'
+  a: \(absent\)|""
+  b: '.*"ops":\[\].*|"#commit"'
+
+- id: write-conflicts
+  reason: applyWrites answers 400, not 500, to an update of a missing record and to the creation of one that exists.
+  endpoint: com\.atproto\.repo\.applyWrites
+  scenario: repo/apply writes
+  step: create at a taken rkey|create twice at one rkey|update a missing record
+  path: status
+  a: 500 .*
+  b: '400 .*"InvalidRequest","message":"invalid write: (a record already exists|no record to update) at .*'
+
+- id: import-bad-car
+  reason: importRepo answers 400, not 500, to a file that isn't a whole CAR.
+  endpoint: com\.atproto\.repo\.importRepo
+  path: status
+  a: 500 .*
+  b: 400 \{"error":"InvalidRequest",.*
+
+- id: import-another-did
+  reason: importRepo refuses the repo of another DID. The reference imports it.
+  endpoint: com\.atproto\.repo\.importRepo
+  scenario: migration
+  step: 'import: another did'
+  path: status
+  a: 200 ""
+  b: 400 \{"error":"InvalidRequest",.*
+
+- id: import-another-did-status
+  reason: So nothing has been imported.
+  endpoint: com\.atproto\.server\.checkAccountStatus
+  scenario: migration
+  step: 'status after import: another did'
+  path: body\.(expectedBlobs|indexedRecords|repoBlocks)
+  a: '[124]'
+  b: '[02]'
+
+- id: import-re-signs
+  reason: importRepo signs the imported repo again with the account's key here, as a new revision. The reference keeps the commit of the CAR, whose signature is no longer valid.
+  endpoint: com\.atproto\.sync\.(getRepo|subscribeRepos)
+  scenario: migration
+  step: the repo|after activation
+  path: '(#sync 1\.)?body\.blocks\.(blocks\.)?commit\.(sig|value\.rev)'
+  a: '"(INVALID|3kaaaaaaaaa2z)"'
+  b: '"(valid|<tid .*>)"'
+
+- id: future-cursor
+  reason: A firehose cursor above the newest event stays connected and waits, instead of FutureCursor.
+  endpoint: com\.atproto\.sync\.subscribeRepos
+  scenario: sync/subscribe
+  step: cursor in the future
+  path: frames\[0\]|then
+  a: '.*"error":"FutureCursor".*|"more"'
+  b: \(absent\)|"silence"
+
+# The reference has rate limits too, but not by default; cocoon's are always on.
+# These are the methods where a run with REF_RATE_LIMITS=true showed the same
+# numbers on both. deleteAccount, reserveSigningKey and reserveKemKey differ.
+
+- id: rate-limit-100
+  reason: As on the reference with its limits on (REF_RATE_LIMITS=true).
+  endpoint: com\.atproto\.server\.createAccount
+  path: headers\.ratelimit-(limit|policy)
+  a: \(absent\)
+  b: '"100(;w=300)?"'
+
+- id: rate-limit-50
+  reason: As on the reference with its limits on (REF_RATE_LIMITS=true).
+  endpoint: com\.atproto\.server\.resetPassword
+  path: headers\.ratelimit-(limit|policy)
+  a: \(absent\)
+  b: '"50(;w=300)?"'
+
+- id: rate-limit-30
+  reason: As on the reference with its limits on (REF_RATE_LIMITS=true).
+  endpoint: com\.atproto\.server\.createSession
+  path: headers\.ratelimit-(limit|policy)
+  a: \(absent\)
+  b: '"30(;w=300)?"'
+
+- id: rate-limit-15-an-hour
+  reason: As on the reference with its limits on (REF_RATE_LIMITS=true).
+  endpoint: com\.atproto\.server\.requestPasswordReset
+  path: headers\.ratelimit-(limit|policy)
+  a: \(absent\)
+  b: '"15(;w=3600)?"'
+
+- id: rate-limit-10
+  reason: As on the reference with its limits on (REF_RATE_LIMITS=true).
+  endpoint: com\.atproto\.identity\.updateHandle
+  path: headers\.ratelimit-(limit|policy)
+  a: \(absent\)
+  b: '"10(;w=300)?"'
+
+- id: rate-limit-5-an-hour
+  reason: As on the reference with its limits on (REF_RATE_LIMITS=true).
+  endpoint: com\.atproto\.server\.(requestEmailConfirmation|requestEmailUpdate|requestAccountDelete)
+  path: headers\.ratelimit-(limit|policy)
+  a: \(absent\)
+  b: '"5(;w=3600)?"'
+
+- id: rate-limit-state
+  reason: The other headers that go with the limits above.
+  endpoint: com\.atproto\.(identity\.updateHandle|server\.(createAccount|resetPassword|createSession|requestPasswordReset|requestEmailConfirmation|requestEmailUpdate|requestAccountDelete))
+  path: headers\.(ratelimit-(remaining|reset)|access-control-expose-headers)
+  a: \(absent\)
+  b: '"(\d{1,2}|<now s>|ratelimit-limit, ratelimit-policy, ratelimit-remaining, ratelimit-reset)"'
+
+- id: unknown-path
+  reason: Where cocoon has no route it answers NotFound as JSON; the reference sends Express's HTML page and its headers.
+  scenario: http/routes
+  step: (GET|HEAD|POST) (/favicon\.ico|/nope|/xrpc|//xrpc/com\.atproto\.server\.describeServer)
+  path: body|headers\.(content-type|content-security-policy|x-content-type-options|etag)
+  a: '"<!DOCTYPE html>.*|"text/html; charset=utf-8"|"default-src ''none''"|"nosniff"|\(absent\)'
+  b: '\{"error":"NotFound","message":"Not Found"\}|"application/json; charset=utf-8"|\(absent\)|"<random>"'
+
 - id: own-banner
   reason: The text of cocoon's front page and robots.txt is its own.
   endpoint: GET /(robots\.txt)?

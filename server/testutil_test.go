@@ -18,6 +18,7 @@ import (
 	"github.com/go-playground/validator"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
@@ -40,6 +41,13 @@ const (
 // migrated database of each server it builds in that test's subtests.
 var testServerHooks sync.Map
 
+func init() {
+	password.LowerCostInTests()
+	// A server can be anywhere, and what it sends must not show it. Set before
+	// any goroutine reads the clock.
+	time.Local = time.FixedZone("elsewhere", 3*60*60)
+}
+
 // onSubtestServers runs hook on the database of every server newTestServer
 // builds in t's subtests, until t ends.
 func onSubtestServers(t *testing.T, hook func(*testing.T, *gorm.DB)) {
@@ -59,7 +67,7 @@ func newTestServer(t *testing.T) *Server {
 	dbPath := filepath.Join(t.TempDir(), "cocoon-test.db")
 	// Match production: every pooled connection waits for writers, and
 	// transactions reserve the write lock before reading a snapshot.
-	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_busy_timeout=10000&_txlock=immediate"), &gorm.Config{
+	gdb, err := gorm.Open(sqlite.New(sqlite.Config{DriverName: SQLiteDriverName, DSN: dbPath + "?_busy_timeout=10000&_txlock=immediate"}), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
 	})
 	if err != nil {

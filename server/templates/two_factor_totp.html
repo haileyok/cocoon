@@ -9,7 +9,8 @@
     <main class="page-narrow" style="max-width:520px">
       <a class="back" href="/account/2fa">&larr; Back</a>
       <section class="card">
-        <h1 style="font-size:1.35rem;margin-bottom:1rem">Add an authenticator app</h1>
+        <h1 style="font-size:1.35rem">Add an authenticator app</h1>
+        <p class="muted" style="margin-bottom:1rem">For {{ .Repo.Handle }}</p>
         {{ if .Error }}
         <div class="alert alert-danger" role="alert"><p>{{ .Error }}</p></div>
         {{ end }}
@@ -23,6 +24,7 @@
               replaces them, so first confirm you can read your email.
             </p>
             <form action="/account/2fa/email-code" method="post" style="margin-top:0.6rem">
+              <input type="hidden" name="did" value="{{ .Repo.Repo.Did }}" />
               <input type="hidden" name="next" value="/account/2fa/totp" />
               <button class="small" type="submit">Email me a code</button>
             </form>
@@ -40,6 +42,7 @@
           <li>Enter the 6-digit code it shows, and confirm it's you.</li>
         </ol>
         <form action="/account/2fa/totp" method="post">
+          <input type="hidden" name="did" value="{{ .Repo.Repo.Did }}" />
           <input type="hidden" name="secret" value="{{ .Secret }}" />
           <label for="name">Name</label>
           <input id="name" name="name" placeholder="Name (e.g. Phone)" maxlength="64" />

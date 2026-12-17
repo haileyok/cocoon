@@ -385,6 +385,9 @@ func (w *signupWorld) check() (did string) {
 	if w.count("blocks", "did = ?", repo.Did) != 2 || len(repo.Root) == 0 || repo.Rev == "" {
 		w.t.Error("the account has no repo")
 	}
+	if w.count("blocks", "did = ? AND rev = ?", repo.Did, repo.Rev) != 2 {
+		w.t.Error("the repo's blocks don't have the rev of their commit, which getRepo's since goes by")
+	}
 	if w.count("pending_signups", "true") != 0 {
 		w.t.Error("the account's pending signup is still there")
 	}

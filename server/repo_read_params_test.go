@@ -36,7 +36,11 @@ func TestRepoReadChecksTheRepoServed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rk, rec := rkey, MarshalableMap{"$type": collection, "text": "x"}
+	const payload = "a public blob"
+	blobCID, rec := blobRecord(t, payload)
+	rec["$type"] = collection
+	uploadTestBlob(t, s, account, payload)
+	rk := rkey
 	if _, err := s.repoman.applyWrites(t.Context(), head.Repo, []Op{{Type: OpTypeCreate, Collection: collection, Rkey: &rk, Record: &rec}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -55,15 +59,19 @@ func TestRepoReadChecksTheRepoServed(t *testing.T) {
 		return rec
 	}
 	record := "&collection=" + collection + "&rkey=" + rkey
-	routes := []struct{ method, param, rest string }{
-		{"com.atproto.repo.describeRepo", "repo", ""},
-		{"com.atproto.repo.listRecords", "repo", "&collection=" + collection},
-		{"com.atproto.repo.getRecord", "repo", record},
-		{"com.atproto.sync.getRecord", "did", record},
-		{"com.atproto.sync.getBlocks", "did", "&cids=" + root.String()},
-		{"com.atproto.sync.getLatestCommit", "did", ""},
-		{"com.atproto.sync.getRepo", "did", ""},
-		{"com.atproto.sync.listBlobs", "did", ""},
+	const takendown = "RepoTakendown"
+	routes := []struct{ method, param, rest, refusal string }{
+		{"com.atproto.repo.describeRepo", "repo", "", takendown},
+		{"com.atproto.repo.listRecords", "repo", "&collection=" + collection, "Could not find repo"},
+		{"com.atproto.repo.getRecord", "repo", record, "Could not locate record"},
+		{"com.atproto.sync.getRecord", "did", record, takendown},
+		{"com.atproto.sync.getBlocks", "did", "&cids=" + root.String(), takendown},
+		{"com.atproto.sync.getLatestCommit", "did", "", takendown},
+		{"com.atproto.sync.getRepo", "did", "", takendown},
+		{"com.atproto.sync.getCheckout", "did", "", takendown},
+		{"com.atproto.sync.getHead", "did", "", takendown},
+		{"com.atproto.sync.listBlobs", "did", "", takendown},
+		{"com.atproto.sync.getBlob", "did", "&cid=" + blobCID.String(), takendown},
 	}
 
 	// The requests are good ones: they work while the account is active.
@@ -82,12 +90,8 @@ func TestRepoReadChecksTheRepoServed(t *testing.T) {
 		for _, ident := range idents {
 			p, v := r.param, url.QueryEscape(ident)
 			named := p + "=" + v
-			want := "RepoTakendown"
-			if r.method == "com.atproto.repo.getRecord" {
-				want = "Could not locate record" // it would ask the AppView, if there was one
-			}
-			if rec := get(r.method, named+r.rest); rec.Code != 400 || !strings.Contains(rec.Body.String(), want) {
-				t.Errorf("%s?%s: %d %.200s, want %s", r.method, named, rec.Code, rec.Body, want)
+			if rec := get(r.method, named+r.rest); rec.Code != 400 || !strings.Contains(rec.Body.String(), r.refusal) {
+				t.Errorf("%s?%s: %d %.200s, want %s", r.method, named, rec.Code, rec.Body, r.refusal)
 			}
 			for _, q := range []string{
 				p + "=&" + named, p + "&" + named, named + "&" + p + "=", "=x&" + named, "&&" + named,

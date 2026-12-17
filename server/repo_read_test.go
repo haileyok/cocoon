@@ -83,7 +83,7 @@ func TestGetBlobRequiresPublicReferenceAndMetadata(t *testing.T) {
 			mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("public"), Record: &record})
 			w := get(account.Did)
 			if storage == "cdn" {
-				if w.Code != 302 || w.Header().Get("Location") != s.s3Config.CDNUrl+"/"+key {
+				if w.Code != 307 || w.Header().Get("Location") != s.s3Config.CDNUrl+"/"+key || w.Header().Get("Cache-Control") != "no-store" {
 					t.Fatalf("CDN redirect: %d %q", w.Code, w.Header().Get("Location"))
 				}
 			} else if w.Code != 200 || w.Body.String() != payload {
@@ -182,7 +182,11 @@ func TestInactiveRepoReads(t *testing.T) {
 					}
 					w := httptest.NewRecorder()
 					s.echo.ServeHTTP(w, r)
-					allowed := !inactive || (strings.HasPrefix(endpoint, "sync.") && (auth == "owner" || auth == "admin"))
+					sync := strings.HasPrefix(endpoint, "sync.")
+					allowed := !inactive || (sync && (auth == "owner" || auth == "admin"))
+					if sync && (auth == "refresh" || auth == "invalid") {
+						allowed = false // credentials have to be good even where none are needed
+					}
 					if allowed {
 						if w.Code != 200 || w.Body.Len() == 0 {
 							t.Fatalf("read: %d %s", w.Code, w.Body.String())
@@ -224,8 +228,8 @@ func TestInactiveRepoReads(t *testing.T) {
 							t.Fatal(err)
 						}
 						want := "RepoDeactivated"
-						if strings.HasPrefix(endpoint, "repo.getRecord?") {
-							want = "InvalidRequest" // there is no AppView to ask for it
+						if strings.HasPrefix(endpoint, "repo.getRecord") || strings.HasPrefix(endpoint, "repo.listRecords") {
+							want = "InvalidRequest"
 						}
 						if body["error"] != want {
 							t.Fatalf("wrong error: %s", w.Body.String())

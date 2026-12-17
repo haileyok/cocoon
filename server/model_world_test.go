@@ -136,6 +136,7 @@ func (w *world) start() {
 	s.echo = echo.New()
 	s.echo.Validator = newTestValidator()
 	s.addRoutes()
+	w.must(s.migrateSinceFloor(context.Background()), "migrate since_floor")
 	w.must(s.migratePublicBlobIndexes(context.Background()), "migrate public blob indexes")
 	w.s = s
 	w.evts, w.stopEvts, err = s.evtman.Subscribe(context.Background(), "model", nil, nil)
@@ -271,6 +272,10 @@ func (w *world) send(ctx context.Context, r request) *reply {
 		mime = "application/json"
 	}
 	req := httptest.NewRequest(r.method, target, bytes.NewReader(body)).WithContext(ctx)
+	if r.body != nil {
+		// As over HTTP, also for an empty body.
+		req.Header.Set("Content-Length", fmt.Sprint(len(body)))
+	}
 	if mime != "" {
 		req.Header.Set("Content-Type", mime)
 	}
@@ -598,6 +603,18 @@ func (w *world) checkRepo(a *mAccount) {
 	if a.broken {
 		return
 	}
+	// getRepo's since goes by the blocks' revs, so none may be from after the
+	// head, and the head is from its own. (The blocks of a new account's first
+	// commit have revs of their own, and what plant leaves behind has any.)
+	if len(a.recs) > 0 {
+		var late int64
+		w.must(w.mdb.gdb.Raw("SELECT COUNT(*) FROM blocks WHERE did = ? AND rev > ?", a.did, a.rev).Scan(&late).Error, "count blocks")
+		var head string
+		w.must(w.mdb.gdb.Raw("SELECT rev FROM blocks WHERE did = ? AND cid = ?", a.did, []byte(a.root)).Scan(&head).Error, "load the commit's block")
+		if late > 0 && !a.leftovers || head != a.rev {
+			w.failf("%s: %d blocks are from after the head, and the commit has rev %q, want %s", a.did, late, head, a.rev)
+		}
+	}
 	blocks := w.storedBlocks(a.did)
 	if a.leftovers {
 		_, _, reachable, err := repomodel.LoadRepo(blocks, a.root, a.key)
@@ -611,6 +628,39 @@ func (w *world) checkRepo(a *mAccount) {
 	}
 	if commit.DID != a.did || commit.Rev != a.rev {
 		w.failf("%s: the commit is for %s at %s, want rev %s", a.did, commit.DID, commit.Rev, a.rev)
+	}
+	w.checkSince(a)
+}
+
+// checkSince keeps a copy of the repo as a client would, with getRepo's since,
+// and checks that the copy is whole.
+func (w *world) checkSince(a *mAccount) {
+	if a.copied.checkedAt == a.rev {
+		return
+	}
+	a.copied.checkedAt = a.rev
+	query := url.Values{"did": {a.did}}
+	if a.copied.blocks != nil {
+		query.Set("since", a.copied.rev)
+	}
+	got := w.send(context.Background(), request{method: "GET", nsid: "com.atproto.sync.getRepo", query: query, auth: adminAuth})
+	if got.code != 200 {
+		w.failf("%s: getRepo %s: %s", a.did, query, got)
+	}
+	car, err := repomodel.ParseCAR(got.body)
+	w.must(err, "getRepo")
+	blocks := car.Map()
+	for c, data := range a.copied.blocks {
+		blocks[c] = data
+	}
+	_, records, _, err := repomodel.LoadRepo(blocks, a.root, a.key)
+	w.must(err, a.did+": a client's copy from "+a.copied.rev)
+	if !maps.Equal(records, a.cids()) {
+		w.failf("%s: a client's copy from %s has other records: %v", a.did, a.copied.rev, netOps(a.cids(), records))
+	}
+	// Some copies are kept for a few commits.
+	if a.copied.blocks == nil || car.Blocks[0].Data[len(car.Blocks[0].Data)-1]%4 == 0 {
+		a.copied.rev, a.copied.blocks = a.rev, blocks
 	}
 }
 

@@ -278,23 +278,23 @@ func (p *step5Pair) batch(t *testing.T, writes []legacyrepo.Write) (*newResult, 
 	// Every block the legacy CAR carried is in the new one, except records
 	// only legacy's per-write ops named (legacy carried the record of every
 	// create and update and the prev of every delete, the new CAR those of
-	// the net ops) and blocks the commit superseded (legacy carried every
-	// block it wrote). The new one may add path nodes, and the record a net
-	// delete removed.
+	// the creates and updates among the net ops) and blocks the commit
+	// superseded (legacy carried every block it wrote). The new one may add
+	// path nodes.
 	car := carBlocks(t, nres.car)
-	opRecords := func(ops []*repocore.Op) map[acbor.CID]bool {
+	opRecords := func(ops []*repocore.Op, deleted bool) map[acbor.CID]bool {
 		recs := map[acbor.CID]bool{}
 		for _, op := range ops {
 			switch {
 			case op.IsCreate() || op.IsUpdate():
 				recs[*op.Value] = true
-			case op.IsDelete():
+			case op.IsDelete() && deleted:
 				recs[*op.Prev] = true
 			}
 		}
 		return recs
 	}
-	legacyRecs, newRecs := opRecords(legacyOps(lres.Ops)), opRecords(nres.ops)
+	legacyRecs, newRecs := opRecords(legacyOps(lres.Ops), true), opRecords(nres.ops, false)
 	// A skipped block must be none the new commit needs: the commit, a
 	// path node, or a record a listed op names (newRecs, excluded below).
 	needed := map[acbor.CID]bool{nres.commit: true}
@@ -307,7 +307,7 @@ func (p *step5Pair) batch(t *testing.T, writes []legacyrepo.Write) (*newResult, 
 				t.Fatalf("legacy block %s skipped, but the new commit needs it", c)
 			}
 			if _, ok := car[toA(c)]; ok && !nres.written[toA(c)] {
-				t.Fatalf("new firehose CAR carries %s, a record no net op names", c)
+				t.Fatalf("new firehose CAR carries %s, a record no net op writes", c)
 			}
 			continue
 		}

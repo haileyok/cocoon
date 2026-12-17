@@ -465,6 +465,8 @@ var appPasswordAccess = map[string]string{
 	// Reads of the caller's own repo while it is inactive.
 	"com.atproto.sync.getBlob":         "standard",
 	"com.atproto.sync.getBlocks":       "standard",
+	"com.atproto.sync.getCheckout":     "standard",
+	"com.atproto.sync.getHead":         "standard",
 	"com.atproto.sync.getLatestCommit": "standard",
 	"com.atproto.sync.getRecord":       "standard",
 	"com.atproto.sync.getRepo":         "standard",

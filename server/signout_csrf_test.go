@@ -10,7 +10,7 @@ import (
 // Another site can't sign the user out: not with a link or image (GET), and
 // not with a form posted from its own origin.
 func TestSignoutNeedsASameOriginPost(t *testing.T) {
-	s, _, cookie := manageServer(t)
+	s, acct, cookie := manageServer(t)
 	signedIn := func() bool {
 		return browserDo(s, cookie, "GET", "/account", nil).Code == http.StatusOK
 	}
@@ -39,7 +39,7 @@ func TestSignoutNeedsASameOriginPost(t *testing.T) {
 		t.Fatal("signed out by a cross-site request")
 	}
 
-	w = sameOriginPost(s, cookie, "/account/signout", url.Values{})
+	w = sameOriginPost(s, cookie, "/account/signout", url.Values{"did": {acct.Did}})
 	if w.Code != http.StatusSeeOther {
 		t.Fatalf("same-origin signout: %d", w.Code)
 	}

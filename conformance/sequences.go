@@ -240,7 +240,6 @@ func repoApplyWrites(r *Run) {
 	do("create at a taken rkey", create(post, "3kaaaaaaaaa2b", rec("x")))
 	do("create twice at one rkey", create(post, "3kdddddddddd2", rec("x")), create(post, "3kdddddddddd2", rec("y")))
 	do("update a missing record", update("3kzzzzzzzzzz2", rec("x")))
-	do("delete a missing record", del("3kzzzzzzzzzz2"))
 	do("one bad write of two", create(post, "", rec("x")), create(post, "", jsonBody("$type", post)))
 	do("create without a value", jsonBody("$type", nsRepo+"applyWrites#create", "collection", post))
 	do("write without a $type", jsonBody("collection", post, "value", rec("x")))
@@ -260,6 +259,8 @@ func repoApplyWrites(r *Run) {
 		r.Do(fmt.Sprintf("invalid record, validate %v", v), write("alice", "applyWrites", "validate", v, "writes", []any{create(post, "", jsonBody("$type", post))}))
 	}
 	r.Events("the rest")
+	do("delete a missing record", del("3kzzzzzzzzzz2"))
+	r.NoEvents("after deleting a missing record")
 }
 
 func repoReads(r *Run) {
@@ -414,7 +415,9 @@ func subscribe(r *Run) {
 	r.Subscribe("float cursor", "cursor=1.5", 1)
 	r.Subscribe("negative cursor", "cursor=-1", 1)
 	r.Subscribe("empty cursor", "cursor=", 1)
-	r.Subscribe("cursor in the future", "cursor=999999999", 1)
+	// Ahead of both: the reference counts events, cocoon uses microseconds.
+	r.Subscribe("cursor in the future", "cursor=9007199254740991", 1)
+	r.Subscribe("cursor 0", "cursor=0", 1)
 	r.Subscribe("unknown parameter", "bogus=1", 1)
 	r.Subscribe("no cursor", "", 1)
 	r.Do("plain GET", Req{NSID: hoseNSID, Want: -1})
@@ -748,8 +751,9 @@ func handles(r *Run) {
 	r.Account("alice")
 	r.Account("bob")
 	r.Events("signup")
+	who := "alice"
 	up := func(step, h string) {
-		r.Do(step, Req{NSID: nsIdentity + "updateHandle", Auth: "alice", JSON: jsonBody("handle", h), Want: -1})
+		r.Do(step, Req{NSID: nsIdentity + "updateHandle", Auth: who, JSON: jsonBody("handle", h), Want: -1})
 	}
 	resolve := func(step, h string) {
 		r.Do(step, Req{NSID: nsIdentity + "resolveHandle", Query: "handle=" + h, Want: -1})
@@ -769,8 +773,12 @@ func handles(r *Run) {
 	up("too long", "abcdefghijklmnopqrst.${host}")
 	up("two labels under the host", "a.b.${host}")
 	up("a slur", "nazi-up-${tag}.${host}")
+	// Another account: ten changes of handle in five minutes are the limit.
+	who = "carol"
+	r.Account(who)
+	r.Events("another signup")
 	up("to an external handle nobody has set up", "someone.nx.${zone}")
-	r.txtFor("ext", "${alice.did}")
+	r.txtFor("ext", "${carol.did}")
 	up("to an external handle set up in DNS", "${ext}")
 	r.Events("to an external handle")
 	resolve("external handle", "${ext}")
