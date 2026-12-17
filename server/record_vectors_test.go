@@ -238,3 +238,42 @@ func BenchmarkPrepareRecord(b *testing.B) {
 		}
 	}
 }
+
+// The validator reads the JSON and the encoder the parsed record. Of a
+// repeated key both have to take the last, or an invalid value gets stored.
+func TestRepeatedKeysAreJudgedAsStored(t *testing.T) {
+	const post = `"createdAt":"2026-01-01T00:00:00Z"`
+	const foo, bsky = `"collection":"com.example.foo"`, `"collection":"app.bsky.feed.post"`
+	body := func(members ...string) string {
+		return `{"repo":"$DID","rkey":"3k2yihcrlxs2c",` + strings.Join(members, ",") + `}`
+	}
+	for _, tc := range []struct{ body, err string }{
+		{body(bsky, `"record":{"text":5,"text":"kept",`+post+`}`), ""},
+		{body(bsky, `"record":{"text":"a","text":5,`+post+`}`), `Expected string value type (got 5) at $.record.text`},
+		{body(bsky, `"record":{"text":"a","te\u0078t":5,`+post+`}`), `Expected string value type (got 5) at $.record.text`},
+		{body(bsky, `"record":{"Text":5,"text":"kept",`+post+`}`), ""},
+		{body(bsky, `"record":{"Text":"a",`+post+`}`), `Missing required key "text" at $.record`},
+		{body(bsky, `"record":{"$type":"com.example.foo","$type":"app.bsky.feed.post","text":"kept",`+post+`}`), ""},
+		{body(bsky, `"record":{"$type":"app.bsky.feed.post","$type":"com.example.foo","text":"a",`+post+`}`), `Invalid $type: expected app.bsky.feed.post, got com.example.foo`},
+		{body(bsky, `"record":{"text":5}`, `"record":{"text":"kept",`+post+`}`), ""},
+		{body(bsky, `"record":{"text":"a",`+post+`}`, `"record":{"text":5,`+post+`}`), `Expected string value type (got 5) at $.record.text`},
+		{body(foo, bsky, `"record":{"text":5,`+post+`}`), `Expected string value type (got 5) at $.record.text`},
+		{body(bsky, `"Collection":"com.example.foo"`, `"record":{"text":5,`+post+`}`), `Expected string value type (got 5) at $.record.text`},
+		{body(bsky, `"Validate":false`, `"record":{"text":5,`+post+`}`), `Expected string value type (got 5) at $.record.text`},
+		{body(bsky, `"validate":false`, `"validate":true`, `"record":{"text":5,`+post+`}`), `Expected string value type (got 5) at $.record.text`},
+		{body(bsky, `"repo":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"`, `"record":{"text":"a",`+post+`}`), `Account not found`},
+	} {
+		s := newRecordWriteServer(t)
+		code, out := s.post(t, "putRecord", tc.body)
+		records := s.records(t)
+		if tc.err != "" {
+			if msg, _ := out["message"].(string); code < 400 || !strings.HasSuffix(msg, tc.err) || len(records) != 0 {
+				t.Errorf("%s: %d %v and %d records, want an error ending in %s", tc.body, code, out, len(records), tc.err)
+			}
+			continue
+		}
+		if code != 200 || len(records) != 1 || !bytes.Contains(records[0].Value, []byte("dtextdkept")) {
+			t.Errorf("%s: %d %v %v", tc.body, code, out, records)
+		}
+	}
+}
