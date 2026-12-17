@@ -37,11 +37,12 @@ import (
 
 // world is one server under test together with its model.
 type world struct {
-	log serverLog
-	t   *testing.T
-	mdb *modelDB
-	plc *fakePLC
-	s   *Server
+	compareCommits bool // with wholeCommit's; needs that nothing runs beside a write
+	log            serverLog
+	t              *testing.T
+	mdb            *modelDB
+	plc            *fakePLC
+	s              *Server
 
 	accts   []*mAccount
 	deleted map[string]bool
