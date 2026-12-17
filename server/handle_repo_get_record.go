@@ -35,6 +35,9 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	if cid != "" {
 		query, args = query+" AND cid = ?", append(args, cid)
 	}
+	if !readerIsOperator(e) {
+		query, args = query+" AND "+notTakenDown, append(args, repo.Did, collection+"/"+rkey)
+	}
 	var record models.Record
 	if err := s.db.Raw(e.Request().Context(), query, nil, args...).Scan(&record).Error; err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("reading record: %w", err))

@@ -36,7 +36,7 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
-	blob, err := s.getPublicBlob(ctx, repo.Did, c)
+	blob, err := s.getPublicBlob(ctx, repo.Did, c, readerIsOperator(e))
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
@@ -47,7 +47,7 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 		if s.s3Config == nil || !s.s3Config.BlobstoreEnabled {
 			return xrpc.InternalError(e, errors.New("the blob is on S3, which is not configured"))
 		}
-		if s.s3Config.CDNUrl != "" {
+		if s.s3Config.CDNUrl != "" && blob.HiddenKey == "" {
 			h.Set(echo.HeaderCacheControl, "no-store")
 			return e.Redirect(http.StatusTemporaryRedirect, s.s3Config.CDNUrl+"/"+s3BlobKey(repo.Did, c))
 		}
@@ -66,7 +66,11 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 		}
 		send = func() error { return s.sendReadAhead(e, blob.contentType(), body) }
 	case blob.Storage == "s3":
-		body, err := s.getS3Blob(ctx, repo.Did, c)
+		key := blob.HiddenKey
+		if key == "" {
+			key = s3BlobKey(repo.Did, c)
+		}
+		body, err := s.getS3Object(ctx, key)
 		if isS3NoSuchKey(err) {
 			return xrpc.Write(e, errBlobNotFound)
 		}
@@ -106,6 +110,8 @@ type publicBlob struct {
 	Storage  string
 	MimeType *string // nil if it was uploaded before types were kept
 	Size     *int64  // nil if it isn't known without reading it
+	// HiddenKey is where S3 has the file of a blob that is taken down.
+	HiddenKey string
 }
 
 // contentType is the type to send the blob as. The reference's server takes text
@@ -129,15 +135,16 @@ func (b *publicBlob) contentType() string {
 
 // getPublicBlob returns the account's blob, or errBlobNotFound if there is none
 // that anyone may read. It goes by the same references as listBlobs: an upload
-// alone isn't public.
-func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key) (*publicBlob, error) {
+// alone isn't public. One that is taken down is only found for the operator.
+func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key, operator bool) (*publicBlob, error) {
 	var blob publicBlob
 	if err := s.db.Raw(ctx, `SELECT id, storage, mime_type,
-			COALESCE(size, (SELECT SUM(LENGTH(data)) FROM blob_parts WHERE blob_id = blobs.id)) AS size
-		FROM blobs
-		WHERE did = ? AND cid = ? AND EXISTS (
+			COALESCE(size, (SELECT SUM(LENGTH(data)) FROM blob_parts WHERE blob_id = blobs.id)) AS size,
+			COALESCE(t.s3_key, '') AS hidden_key
+		FROM blobs LEFT JOIN takedowns t ON t.did = blobs.did AND t.subject = ?
+		WHERE blobs.did = ? AND cid = ? AND (t.did IS NULL OR ?) AND EXISTS (
 			SELECT 1 FROM public_blob_refs WHERE did = blobs.did AND blob_cid = ?
-		) ORDER BY id LIMIT 1`, nil, did, c.Bytes(), c.String()).Scan(&blob).Error; err != nil {
+		) ORDER BY id LIMIT 1`, nil, c.String(), did, c.Bytes(), operator, c.String()).Scan(&blob).Error; err != nil {
 		return nil, fmt.Errorf("looking up blob: %w", err)
 	}
 	if blob.ID == 0 {

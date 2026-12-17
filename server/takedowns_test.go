@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -133,6 +135,61 @@ func TestRecordTakedown(t *testing.T) {
 			}
 		}
 
+		add := func(rkey string) {
+			t.Helper()
+			if code, res := w.post(context.Background(), "com.atproto.repo.createRecord", token, map[string]any{
+				"repo": did, "collection": collection, "rkey": rkey, "record": map[string]any{"$type": collection, "text": rkey},
+			}); code != 200 {
+				t.Fatalf("createRecord: %d %v", code, res)
+			}
+		}
+		add("neighbour-1")
+		add("three")
+		// reads checks who gets to see the record.
+		reads := func(what, cid, text string, shown bool) {
+			t.Helper()
+			query := "?repo=" + did + "&collection=" + collection
+			found := `{"uri":"at://DID/` + collection + `/` + rkey + `","cid":"` + cid + `","value":{"$type":"` + collection + `","text":"` + text + `"}}`
+			wantCode, want := 200, found
+			if !shown {
+				wantCode, want = 400, `{"error":"RecordNotFound","message":"Could not locate record: at://DID/`+collection+`/`+rkey+`"}`
+			}
+			for _, one := range []string{"&rkey=" + rkey, "&rkey=" + rkey + "&cid=" + cid} {
+				for who, header := range map[string]map[string]string{"anyone": nil, "the owner": {"Authorization": "Bearer " + token}} {
+					rec := serve(w.s, "GET", "/xrpc/com.atproto.repo.getRecord"+query+one, "", header)
+					w.expect(what+", getRecord by "+who+one, did, rec.Code, rec.Body.String(), wantCode, want)
+				}
+				code, body := w.admin("com.atproto.repo.getRecord"+query+one, nil)
+				w.expect(what+", getRecord by the operator"+one, did, code, body, 200, found)
+			}
+			// A page stays full without it, for the operator as well.
+			rkeys := []string{"three", "one"}
+			if !shown {
+				rkeys[1] = "neighbour-1"
+			}
+			for who, header := range map[string]map[string]string{"anyone": nil, "the operator": {"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:"+w.s.config.AdminPassword))}} {
+				rec := serve(w.s, "GET", "/xrpc/com.atproto.repo.listRecords"+query+"&limit=2", "", header)
+				var page struct {
+					Cursor  string
+					Records []struct{ Uri string }
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, r := range page.Records {
+					got = append(got, r.Uri[strings.LastIndex(r.Uri, "/")+1:])
+				}
+				if !slices.Equal(got, rkeys) || page.Cursor != rkeys[1] {
+					t.Errorf("%s, listRecords by %s: %v, cursor %q, want %v", what, who, got, page.Cursor, rkeys)
+				}
+			}
+			// The repo has it all the same.
+			if rec := serve(w.s, "GET", "/xrpc/com.atproto.sync.getRecord?did="+did+"&collection="+collection+"&rkey="+rkey, "", nil); rec.Code != 200 || !bytes.Contains(rec.Body.Bytes(), []byte(text)) {
+				t.Errorf("%s, sync.getRecord: %d, %d bytes", what, rec.Code, rec.Body.Len())
+			}
+		}
+
 		const anyCid = "bafyreiclp443lavogvhj3d2ob2cxbfuscni2k5jk7bebjzg7khl3esabwq"
 		missing("no record")
 		change(anyCid, `{"applied":true}`) // nothing to hide, and nothing stays
@@ -142,9 +199,11 @@ func TestRecordTakedown(t *testing.T) {
 		status("taken down", cid, `{"applied":true,"ref":"case 1"}`)
 		change(cid, `{"applied":true,"ref":"case 2"}`)
 		status("taken down again", cid, `{"applied":true,"ref":"case 2"}`)
+		reads("taken down", cid, "hello", false)
 
 		cid = write("putRecord", "changed")
 		status("changed", cid, `{"applied":true,"ref":"case 2"}`)
+		reads("changed", cid, "changed", false)
 		write("deleteRecord", "")
 		missing("deleted")
 		cid = write("createRecord", "back")
@@ -152,6 +211,7 @@ func TestRecordTakedown(t *testing.T) {
 
 		change(cid, `{"applied":false}`)
 		status("restored", cid, `{"applied":false}`)
+		reads("restored", cid, "back", true)
 		change(cid, `{"applied":true}`)
 		status("without a reference", cid, `{"applied":true,"ref":"T"}`)
 	})
@@ -261,6 +321,25 @@ func TestBlobTakedown(t *testing.T) {
 				{Ref: lexdata.CIDLink(taken), MimeType: "text/plain", Size: 9},
 			}}})
 		}
+		get := func(what string, shown bool) {
+			t.Helper()
+			for who, header := range map[string]map[string]string{"anyone": nil, "the owner": {"Authorization": "Bearer " + token}} {
+				rec := serve(w.s, "GET", "/xrpc/com.atproto.sync.getBlob?did="+did+"&cid="+c.String(), "", header)
+				if shown && (rec.Code != 200 || rec.Body.String() != "a picture") {
+					t.Errorf("%s, getBlob by %s: %d %s", what, who, rec.Code, rec.Body)
+				} else if !shown {
+					w.expect(what+", getBlob by "+who, did, rec.Code, rec.Body.String(), 400, `{"error":"BlobNotFound","message":"Blob not found"}`)
+				}
+			}
+		}
+		review := func(what string) {
+			t.Helper()
+			if code, body := w.admin("com.atproto.sync.getBlob?did="+did+"&cid="+c.String(), nil); code != 200 || body != "a picture" {
+				t.Errorf("%s, getBlob by the operator: %d %s", what, code, body)
+			}
+		}
+		get("a new blob", true)
+		review("a new blob")
 		hidden := func(what string) {
 			t.Helper()
 			if err := inSpace(); err == nil || err.Error() != "BlobNotFound: Could not find blob: "+c.String() {
@@ -269,6 +348,10 @@ func TestBlobTakedown(t *testing.T) {
 			if _, _, found, err := w.s.readBlob(ctx, did, c); err != nil || found {
 				t.Errorf("%s: the blob is readable (%v)", what, err)
 			}
+			const refused = `{"error":"InvalidRequest","message":"Blob has been takendown, cannot re-upload"}`
+			rec := serve(w.s, "POST", "/xrpc/com.atproto.repo.uploadBlob", "a picture", map[string]string{"Authorization": "Bearer " + token, "Content-Type": "text/plain"})
+			w.expect(what+", uploading it again", did, rec.Code, rec.Body.String(), 400, refused)
+			get(what, false)
 			if code, res := use("two", blob); code != 400 || res["error"] != "BlobNotFound" || res["message"] != "Could not find blob: "+c.String() {
 				t.Errorf("%s: a new record with the blob: %d %v", what, code, res)
 			}
@@ -284,6 +367,11 @@ func TestBlobTakedown(t *testing.T) {
 		change(`{"applied":true,"ref":"case 2"}`, 200)
 		status("taken down", `{"applied":true,"ref":"case 2"}`)
 		hidden("taken down")
+		review("taken down")
+		w.s.s3Config.CDNUrl = "https://cdn.test" // which doesn't have it
+		review("taken down, with a public address")
+		hidden("taken down, with a public address")
+		w.s.s3Config.CDNUrl = ""
 		if keys := bucket.keys(); len(keys) != 1 || !strings.HasPrefix(keys[0], "takendown/") || strings.Contains(keys[0], c.String()) {
 			t.Errorf("taken down, the bucket has %v", keys)
 		}
@@ -294,6 +382,7 @@ func TestBlobTakedown(t *testing.T) {
 		if keys := bucket.keys(); !slices.Equal(keys, []string{public}) {
 			t.Errorf("restored, the bucket has %v", keys)
 		}
+		get("restored", true)
 		if data, _, found, err := w.s.readBlob(ctx, did, c); err != nil || !found || string(data) != "a picture" {
 			t.Errorf("restored, the blob is %q, %t, %v", data, found, err)
 		}
@@ -312,6 +401,32 @@ func TestBlobTakedown(t *testing.T) {
 		}
 		if keys, n := bucket.keys(), w.count("takedowns", "true"); len(keys) != 0 || n != 0 {
 			t.Errorf("after the account's deletion the bucket has %v, and %d takedowns are left", keys, n)
+		}
+	})
+}
+
+// TestBlobTakedownInTheDatabase: a blob that isn't on S3.
+func TestBlobTakedownInTheDatabase(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		c := publishBlob(t, s, acct, "a picture", "text/plain")
+		for _, down := range []bool{false, true, false} {
+			if err := s.setBlobTakedown(t.Context(), acct.Did, cidutil.KeyOf(c), adminStatus{Applied: down}); err != nil {
+				t.Fatal(err)
+			}
+			for _, method := range []string{"GET", "HEAD"} {
+				want := 200
+				if down {
+					want = 400
+				}
+				target := "/xrpc/com.atproto.sync.getBlob?did=" + acct.Did + "&cid=" + c.String()
+				if rec := serve(s, method, target, "", nil); rec.Code != want {
+					t.Errorf("taken down: %t, %s: %d, want %d", down, method, rec.Code, want)
+				}
+				operator := map[string]string{"Authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:"+s.config.AdminPassword))}
+				if rec := serve(s, method, target, "", operator); rec.Code != 200 || (method == "GET" && rec.Body.String() != "a picture") {
+					t.Errorf("taken down: %t, %s by the operator: %d %s", down, method, rec.Code, rec.Body)
+				}
+			}
 		}
 	})
 }

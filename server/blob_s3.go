@@ -359,12 +359,15 @@ func isS3NoSuchKey(err error) bool {
 // fall back to the first object under that prefix. The caller must close the
 // returned body. A missing blob yields a NoSuchKey error (see isS3NoSuchKey).
 func (s *Server) getS3Blob(ctx context.Context, did string, c cidutil.Key) (io.ReadCloser, error) {
+	return s.getS3Object(ctx, s3BlobKey(did, c))
+}
+
+func (s *Server) getS3Object(ctx context.Context, key string) (io.ReadCloser, error) {
 	svc, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	key := s3BlobKey(did, c)
 	out, err := svc.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key)})
 	if err == nil {
 		return out.Body, nil

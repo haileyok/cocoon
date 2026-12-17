@@ -45,7 +45,7 @@ func (s *Server) handleListRecords(e echo.Context) error {
 	if params.Bool("reverse") {
 		order, after = "ASC", ">"
 	}
-	query, args := "SELECT * FROM records WHERE did = ? AND nsid = ?", []any{repo.Did, params.String("collection")}
+	query, args := "SELECT * FROM records WHERE did = ? AND nsid = ? AND "+recordNotTakenDown, []any{repo.Did, params.String("collection"), repo.Did}
 	if cursor := params.String("cursor"); cursor != "" {
 		query, args = query+" AND rkey "+after+" ?", append(args, cursor)
 	}

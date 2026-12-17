@@ -102,6 +102,11 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 	if urepo.Repo.TakenDown() {
 		return uploadTakenDown(e)
 	}
+	if ref, err := s.takedownOf(ctx, urepo.Repo.Did, c.String()); err != nil {
+		return xrpc.InternalError(e, err)
+	} else if ref != nil {
+		return xrpc.InvalidRequest(e, "Blob has been takendown, cannot re-upload")
+	}
 	if err := s.preparePublicBlobIndex(ctx, urepo.Repo.Did); err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("preparing blob references: %w", err))
 	}

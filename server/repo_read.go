@@ -86,6 +86,14 @@ func (s *Server) handleRepoReadMiddleware(next echo.HandlerFunc) echo.HandlerFun
 	}
 }
 
+// readerIsOperator reports whether a request is the admin's. The operator may
+// look at a single record or blob that is taken down, in getRecord and getBlob,
+// to review it. The reference shows those to nobody.
+func readerIsOperator(e echo.Context) bool {
+	reader, _ := e.Get(repoReaderKey).(repoReader)
+	return reader.admin || reader.moderator
+}
+
 // servedRepo is what the read handlers need to know about an account.
 type servedRepo struct {
 	Did         string

@@ -22,6 +22,9 @@ import (
 // listRecords and isn't used as a lexicon, and a taken-down blob can't be read,
 // uploaded again or put in another record. The repo doesn't change: exports,
 // sync.getRecord and the firehose still have the record.
+//
+// Unlike in the reference, getRecord and getBlob still show one to the operator
+// (readerIsOperator).
 
 // Conditions for a query on an account's blobs or records. Both are one lookup
 // a query, whatever it returns.
