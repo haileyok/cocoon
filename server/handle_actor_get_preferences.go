@@ -20,7 +20,7 @@ func (s *Server) handleActorGetPreferences(e echo.Context) error {
 	repo := e.Get("repo").(*models.RepoActor)
 
 	prefs := visiblePreferences(parsePreferences(repo.Preferences), hasFullAccess(e), time.Now())
-	return e.Blob(http.StatusOK, echo.MIMEApplicationJSON, encodePreferences(prefs))
+	return e.JSON(http.StatusOK, encodePreferences(prefs))
 }
 
 // visiblePreferences is what getPreferences answers with, out of everything

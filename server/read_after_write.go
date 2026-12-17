@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"io"
@@ -102,7 +101,7 @@ func (s *Server) handleReadAfterWrite(e echo.Context) error {
 	rule := readAfterWrites[method]
 	// The answer may have to be decoded here, so ask for what we can decode.
 	encoding := "identity"
-	if acceptsGzip(e.Request().Header.Get("Accept-Encoding")) {
+	if acceptsGzip(e.Request().Header.Values("Accept-Encoding")) {
 		encoding = "gzip"
 	}
 	repo := e.Get("repo").(*models.RepoActor)
@@ -113,7 +112,7 @@ func (s *Server) handleReadAfterWrite(e echo.Context) error {
 			local := s.localRecordsFor(e, repo, failed.header)
 			body, missingErr := rule.missing(s.newLocalViewer(e, repo, local), local)
 			if body != nil {
-				return writeMerged(e, body, encoding, local)
+				return writeMerged(e, body, local)
 			}
 			if missingErr != nil {
 				err = missingErr
@@ -147,10 +146,7 @@ func (s *Server) handleReadAfterWrite(e echo.Context) error {
 			if merged == nil {
 				merged = body
 			}
-			if resp.Header.Get("Content-Encoding") == "" {
-				encoding = "identity" // the AppView found it too small to compress
-			}
-			return writeMerged(e, merged, encoding, local)
+			return writeMerged(e, merged, local)
 		}
 	}
 	s.logMergeFailure(e, err)
@@ -214,40 +210,10 @@ func setUpstreamLag(e echo.Context, local *localRecords) {
 	e.Response().Header().Set("Atproto-Upstream-Lag", strconv.FormatInt(local.lag(time.Now()).Milliseconds(), 10))
 }
 
-// writeMerged answers with a body made here, in an encoding the client accepts.
-func writeMerged(e echo.Context, body []byte, encoding string, local *localRecords) error {
+// writeMerged answers with a body made here.
+func writeMerged(e echo.Context, body []byte, local *localRecords) error {
 	setUpstreamLag(e, local)
-	if encoding == "gzip" {
-		var compressed bytes.Buffer
-		z, _ := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
-		_, _ = z.Write(body) // neither fails on a bytes.Buffer
-		_ = z.Close()
-		e.Response().Header().Set("Content-Encoding", "gzip")
-		body = compressed.Bytes()
-	}
-	return e.Blob(http.StatusOK, "application/json; charset=utf-8", body)
-}
-
-// acceptsGzip reports whether an Accept-Encoding header allows gzip.
-func acceptsGzip(header string) bool {
-	accepted := false
-	for part := range strings.SplitSeq(header, ",") {
-		coding, params, _ := strings.Cut(part, ";")
-		coding = strings.ToLower(strings.TrimSpace(coding))
-		if coding != "gzip" && coding != "*" {
-			continue
-		}
-		allowed := true
-		if _, q, ok := strings.Cut(params, "="); ok {
-			weight, err := strconv.ParseFloat(strings.TrimSpace(q), 64)
-			allowed = err == nil && weight > 0
-		}
-		if coding == "gzip" {
-			return allowed
-		}
-		accepted = allowed
-	}
-	return accepted
+	return e.JSON(http.StatusOK, json.RawMessage(body))
 }
 
 func mergeProfile(v *localViewer, body []byte, local *localRecords) ([]byte, error) {

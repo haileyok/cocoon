@@ -1,0 +1,1036 @@
+200 admin/subjects / account deactivated through admin
+200 admin/subjects / blob
+200 admin/subjects / blob taken down
+400 admin/subjects / blob without a did
+200 admin/subjects / deactivate through admin
+200 admin/subjects / list it
+400 admin/subjects / missing record
+200 admin/subjects / no change asked
+400 admin/subjects / no subject
+400 admin/subjects / read it
+400 admin/subjects / read the blob
+200 admin/subjects / read the restored blob
+200 admin/subjects / record
+200 admin/subjects / record taken down
+200 admin/subjects / restore the blob
+200 admin/subjects / restore the record
+200 admin/subjects / take down a blob
+200 admin/subjects / take down a record
+400 admin/subjects / unknown account
+200 admin/subjects / unknown account#2
+400 admin/subjects / unknown subject type
+400 admin/subjects / upload the blob again
+200 blobs / JSON as a blob
+200 blobs / at the size limit
+200 blobs / blob limit in describeServer
+500 blobs / claims to be gzip
+200 blobs / empty
+400 blobs / empty without a type
+400 blobs / from another repo
+200 blobs / gzip encoded
+200 blobs / html
+200 blobs / html#2
+200 blobs / list
+200 blobs / list after deletion
+200 blobs / list page 1
+200 blobs / list page 2
+200 blobs / list since long ago
+200 blobs / list since now
+200 blobs / list with a malformed cursor
+200 blobs / listed before use
+400 blobs / malformed content type
+200 blobs / missing blobs
+200 blobs / mixed case content type
+400 blobs / no content type
+400 blobs / no longer used
+413 blobs / over the size limit
+200 blobs / png
+200 blobs / png again
+200 blobs / png called anything
+200 blobs / png called jpeg
+200 blobs / png called octet-stream
+200 blobs / png#2
+200 blobs / still used elsewhere
+200 blobs / svg
+200 blobs / text
+200 blobs / text with a charset
+200 blobs / text#2
+400 blobs / unknown blob
+415 blobs / unknown content encoding
+400 blobs / unreferenced blob
+200 blobs / with a range
+200 blobs / with if-none-match
+200 http/routes / GET /
+404 http/routes / GET /.well-known/atproto-did
+404 http/routes / GET /.well-known/did.json
+200 http/routes / GET /.well-known/oauth-authorization-server
+200 http/routes / GET /.well-known/oauth-protected-resource
+404 http/routes / GET //xrpc/com.atproto.server.describeServer
+404 http/routes / GET /favicon.ico
+404 http/routes / GET /nope
+200 http/routes / GET /oauth/jwks
+200 http/routes / GET /robots.txt
+404 http/routes / GET /xrpc
+400 http/routes / GET /xrpc/
+200 http/routes / GET /xrpc/COM.ATPROTO.SERVER.DESCRIBESERVER
+200 http/routes / GET /xrpc/_health
+401 http/routes / GET /xrpc/com.atproto.repo.strongRef
+400 http/routes / GET /xrpc/com.atproto.server.describeServer%2F
+200 http/routes / GET /xrpc/com.atproto.server.describeServer/
+401 http/routes / GET /xrpc/com.atproto.server.nope
+401 http/routes / GET /xrpc/com.example.nope
+401 http/routes / GET /xrpc/nope
+200 http/routes / HEAD /
+404 http/routes / HEAD /.well-known/atproto-did
+404 http/routes / HEAD /.well-known/did.json
+404 http/routes / HEAD /.well-known/oauth-authorization-server
+200 http/routes / HEAD /.well-known/oauth-protected-resource
+404 http/routes / HEAD //xrpc/com.atproto.server.describeServer
+404 http/routes / HEAD /favicon.ico
+404 http/routes / HEAD /nope
+404 http/routes / HEAD /oauth/jwks
+200 http/routes / HEAD /robots.txt
+404 http/routes / HEAD /xrpc
+400 http/routes / HEAD /xrpc/
+200 http/routes / HEAD /xrpc/COM.ATPROTO.SERVER.DESCRIBESERVER
+200 http/routes / HEAD /xrpc/_health
+401 http/routes / HEAD /xrpc/com.atproto.repo.strongRef
+400 http/routes / HEAD /xrpc/com.atproto.server.describeServer%2F
+200 http/routes / HEAD /xrpc/com.atproto.server.describeServer/
+401 http/routes / HEAD /xrpc/com.atproto.server.nope
+401 http/routes / HEAD /xrpc/com.example.nope
+401 http/routes / HEAD /xrpc/nope
+204 http/routes / OPTIONS /
+204 http/routes / OPTIONS /.well-known/atproto-did
+204 http/routes / OPTIONS /.well-known/did.json
+200 http/routes / OPTIONS /.well-known/oauth-authorization-server
+200 http/routes / OPTIONS /.well-known/oauth-protected-resource
+204 http/routes / OPTIONS //xrpc/com.atproto.server.describeServer
+204 http/routes / OPTIONS /favicon.ico
+204 http/routes / OPTIONS /nope
+200 http/routes / OPTIONS /oauth/jwks
+204 http/routes / OPTIONS /robots.txt
+204 http/routes / OPTIONS /xrpc
+204 http/routes / OPTIONS /xrpc/
+204 http/routes / OPTIONS /xrpc/COM.ATPROTO.SERVER.DESCRIBESERVER
+204 http/routes / OPTIONS /xrpc/_health
+204 http/routes / OPTIONS /xrpc/com.atproto.repo.strongRef
+204 http/routes / OPTIONS /xrpc/com.atproto.server.describeServer%2F
+204 http/routes / OPTIONS /xrpc/com.atproto.server.describeServer/
+204 http/routes / OPTIONS /xrpc/com.atproto.server.nope
+204 http/routes / OPTIONS /xrpc/com.example.nope
+204 http/routes / OPTIONS /xrpc/nope
+404 http/routes / POST /
+404 http/routes / POST /.well-known/atproto-did
+404 http/routes / POST /.well-known/did.json
+404 http/routes / POST /.well-known/oauth-authorization-server
+404 http/routes / POST /.well-known/oauth-protected-resource
+404 http/routes / POST //xrpc/com.atproto.server.describeServer
+404 http/routes / POST /favicon.ico
+404 http/routes / POST /nope
+404 http/routes / POST /oauth/jwks
+404 http/routes / POST /robots.txt
+404 http/routes / POST /xrpc
+400 http/routes / POST /xrpc/
+400 http/routes / POST /xrpc/COM.ATPROTO.SERVER.DESCRIBESERVER
+400 http/routes / POST /xrpc/_health
+401 http/routes / POST /xrpc/com.atproto.repo.strongRef
+400 http/routes / POST /xrpc/com.atproto.server.describeServer%2F
+400 http/routes / POST /xrpc/com.atproto.server.describeServer/
+401 http/routes / POST /xrpc/com.atproto.server.nope
+401 http/routes / POST /xrpc/com.example.nope
+401 http/routes / POST /xrpc/nope
+200 http/routes / health, accept-encoding *
+200 http/routes / health, accept-encoding br
+200 http/routes / health, accept-encoding deflate
+200 http/routes / health, accept-encoding gzip
+200 http/routes / health, accept-encoding gzip;q=0
+200 http/routes / signed in GET app.bsky.actor.nope
+200 http/routes / signed in GET com.atproto.server.nope
+200 http/routes / signed in GET com.atproto.sync.notifyOfUpdate
+200 http/routes / signed in GET com.atproto.temp.checkHandleAvailability
+200 http/routes / signed in GET com.example.nope
+200 http/routes / signed in GET nope
+200 http/routes / signed in POST app.bsky.actor.nope
+200 http/routes / signed in POST com.atproto.server.nope
+200 http/routes / signed in POST com.atproto.sync.notifyOfUpdate
+200 http/routes / signed in POST com.atproto.temp.checkHandleAvailability
+200 http/routes / signed in POST com.example.nope
+200 http/routes / signed in POST nope
+400 http/routes / two authorization values
+431 http/routes / very long query
+200 http/routes / well-known at ${alice.Handle}
+200 http/routes / well-known at ${alice.handle}
+200 http/routes / well-known at ${alice.handle}:443
+404 http/routes / well-known at ${host}
+404 http/routes / well-known at elsewhere.zz
+404 http/routes / well-known at nobody.${host}
+200 http/routes / well-known behind a proxy
+401 identity/drift / a service token with a bad signature
+200 identity/drift / account status after the handle moved
+200 identity/drift / describe after the handle moved
+200 identity/drift / session after the handle moved
+200 identity/drift / sign up with a recovery key
+400 identity/handles / a host on a private address
+400 identity/handles / a host that refuses connections
+400 identity/handles / a host whose DNS fails
+400 identity/handles / a host with a bad certificate
+200 identity/handles / a slur
+200 identity/handles / external handle
+200 identity/handles / identity after the change
+200 identity/handles / session shows it
+200 identity/handles / someone else's external handle
+200 identity/handles / the new handle
+400 identity/handles / the old handle
+400 identity/handles / the server's own name
+400 identity/handles / to a reserved handle
+400 identity/handles / to a taken handle
+400 identity/handles / to an external handle nobody has set up
+400 identity/handles / to an external handle of someone else
+200 identity/handles / to an external handle set up in DNS
+200 identity/handles / to another local handle
+200 identity/handles / to the same handle
+200 identity/handles / to upper case
+400 identity/handles / too long
+400 identity/handles / too short
+400 identity/handles / two labels under the host
+400 identity/handles / unknown external handle
+400 identity/handles / unknown local handle
+200 identity/handles / upper case
+200 identity/plc / identity after submitting
+200 identity/plc / identity at signup
+200 identity/plc / recommended credentials
+200 identity/plc / request a signature
+200 identity/plc / request: another service endpoint
+200 identity/plc / request: another signing key
+200 identity/plc / request: handle dropped
+200 identity/plc / request: without the server's rotation key
+200 identity/plc / sign
+400 identity/plc / sign twice with one token
+400 identity/plc / sign with a wrong token
+400 identity/plc / sign without a token
+200 identity/plc / sign: another service endpoint
+200 identity/plc / sign: another signing key
+200 identity/plc / sign: handle dropped
+200 identity/plc / sign: without the server's rotation key
+200 identity/plc / submit
+400 identity/plc / submit an invalid operation
+400 identity/plc / submit no operation
+400 identity/plc / submit the same operation again
+400 identity/plc / submit: another service endpoint
+400 identity/plc / submit: another signing key
+400 identity/plc / submit: handle dropped
+400 identity/plc / submit: without the server's rotation key
+200 migration / activate
+400 migration / activate before the DID document points here
+200 migration / create the account
+401 migration / createAccount for a did that is here already
+200 migration / identity after moving
+200 migration / import
+200 migration / import the same repo again
+200 migration / import: another did
+200 migration / import: no records
+400 migration / import: no root
+500 migration / import: not a CAR
+500 migration / import: root missing
+200 migration / import: signed by another key
+500 migration / import: truncated
+400 migration / import: two roots
+200 migration / import: version 2
+200 migration / missing blobs
+200 migration / missing blobs after the upload
+200 migration / recommended credentials
+200 migration / repo status before import
+401 migration / service auth expired
+401 migration / service auth for another method
+401 migration / service auth for another server
+401 migration / service auth from another did
+401 migration / service auth with a service in iss
+401 migration / service auth without a method
+200 migration / status after activation
+200 migration / status after import
+200 migration / status after import: another did
+200 migration / status after import: no records
+200 migration / status after import: signed by another key
+200 migration / status after import: version 2
+200 migration / status after the blob
+200 migration / status before activation
+200 migration / status before import
+200 migration / submit the operation
+200 migration / the repo
+200 migration / upload the blob
+401 migration / without auth
+400 oauth / PAR as JSON
+405 oauth / PAR by GET
+201 oauth / PAR to reject
+401 oauth / PAR with a stale proof
+401 oauth / PAR with a wrong htm
+401 oauth / PAR with a wrong htu
+400 oauth / PAR with a wrong nonce
+400 oauth / PAR with client_id https://nobody.nx.zz/c.json
+400 oauth / PAR with client_id nope
+201 oauth / PAR with code_challenge short
+400 oauth / PAR with code_challenge_method plain
+201 oauth / PAR with extra 1
+201 oauth / PAR with login_hint ${alice.handle}
+400 oauth / PAR with login_hint nope
+201 oauth / PAR with prompt login
+400 oauth / PAR with prompt nope
+400 oauth / PAR with redirect_uri https://elsewhere.zz/
+201 oauth / PAR with request x
+201 oauth / PAR with request_uri x
+201 oauth / PAR with response_mode fragment
+400 oauth / PAR with response_mode nope
+400 oauth / PAR with response_type token
+400 oauth / PAR with scope 
+400 oauth / PAR with scope atproto unknown:thing
+400 oauth / PAR with scope openid
+201 oauth / PAR without a nonce
+201 oauth / PAR without a proof
+400 oauth / PAR without client_id
+400 oauth / PAR without code_challenge
+400 oauth / PAR without code_challenge_method
+201 oauth / PAR without redirect_uri
+400 oauth / PAR without response_type
+400 oauth / PAR without scope
+201 oauth / PAR without state
+401 oauth / another key's proof
+400 oauth / as a bearer token
+403 oauth / atproto scope only: app.bsky.actor.getPreferences
+403 oauth / atproto scope only: app.bsky.actor.putPreferences
+403 oauth / atproto scope only: app.bsky.feed.getLikes
+403 oauth / atproto scope only: app.bsky.feed.getTimeline
+403 oauth / atproto scope only: chat.bsky.convo.listConvos
+401 oauth / atproto scope only: com.atproto.admin.getSubjectStatus
+200 oauth / atproto scope only: com.atproto.identity.getRecommendedDidCredentials
+403 oauth / atproto scope only: com.atproto.identity.requestPlcOperationSignature
+403 oauth / atproto scope only: com.atproto.identity.signPlcOperation
+403 oauth / atproto scope only: com.atproto.identity.updateHandle
+403 oauth / atproto scope only: com.atproto.repo.applyWrites
+403 oauth / atproto scope only: com.atproto.repo.createRecord
+403 oauth / atproto scope only: com.atproto.repo.createRecord#2
+403 oauth / atproto scope only: com.atproto.repo.deleteRecord
+200 oauth / atproto scope only: com.atproto.repo.getRecord
+403 oauth / atproto scope only: com.atproto.repo.importRepo
+200 oauth / atproto scope only: com.atproto.repo.listMissingBlobs
+403 oauth / atproto scope only: com.atproto.repo.putRecord
+403 oauth / atproto scope only: com.atproto.repo.uploadBlob
+403 oauth / atproto scope only: com.atproto.repo.uploadBlob#2
+403 oauth / atproto scope only: com.atproto.server.activateAccount
+200 oauth / atproto scope only: com.atproto.server.checkAccountStatus
+403 oauth / atproto scope only: com.atproto.server.confirmEmail
+403 oauth / atproto scope only: com.atproto.server.getServiceAuth
+403 oauth / atproto scope only: com.atproto.server.getServiceAuth#2
+403 oauth / atproto scope only: com.atproto.server.getServiceAuth#3
+200 oauth / atproto scope only: com.atproto.server.getSession
+401 oauth / atproto scope only: com.atproto.server.refreshSession
+403 oauth / atproto scope only: com.atproto.server.requestAccountDelete
+403 oauth / atproto scope only: com.atproto.server.requestEmailConfirmation
+403 oauth / atproto scope only: com.atproto.server.requestEmailUpdate
+403 oauth / atproto scope only: com.atproto.server.updateEmail
+403 oauth / atproto scope only: com.atproto.space.listSpaces
+401 oauth / deleteSession with an OAuth token
+200 oauth / full access: app.bsky.actor.getPreferences
+200 oauth / full access: app.bsky.actor.putPreferences
+200 oauth / full access: app.bsky.feed.getLikes
+200 oauth / full access: app.bsky.feed.getTimeline
+200 oauth / full access: chat.bsky.convo.listConvos
+401 oauth / full access: com.atproto.admin.getSubjectStatus
+200 oauth / full access: com.atproto.identity.getRecommendedDidCredentials
+403 oauth / full access: com.atproto.identity.requestPlcOperationSignature
+403 oauth / full access: com.atproto.identity.signPlcOperation
+403 oauth / full access: com.atproto.identity.updateHandle
+200 oauth / full access: com.atproto.repo.applyWrites
+200 oauth / full access: com.atproto.repo.createRecord
+200 oauth / full access: com.atproto.repo.createRecord#2
+200 oauth / full access: com.atproto.repo.deleteRecord
+200 oauth / full access: com.atproto.repo.getRecord
+403 oauth / full access: com.atproto.repo.importRepo
+200 oauth / full access: com.atproto.repo.listMissingBlobs
+200 oauth / full access: com.atproto.repo.putRecord
+200 oauth / full access: com.atproto.repo.uploadBlob
+200 oauth / full access: com.atproto.repo.uploadBlob#2
+403 oauth / full access: com.atproto.server.activateAccount
+200 oauth / full access: com.atproto.server.checkAccountStatus
+403 oauth / full access: com.atproto.server.confirmEmail
+200 oauth / full access: com.atproto.server.getServiceAuth
+200 oauth / full access: com.atproto.server.getServiceAuth#2
+200 oauth / full access: com.atproto.server.getServiceAuth#3
+200 oauth / full access: com.atproto.server.getSession
+401 oauth / full access: com.atproto.server.refreshSession
+403 oauth / full access: com.atproto.server.requestAccountDelete
+403 oauth / full access: com.atproto.server.requestEmailConfirmation
+403 oauth / full access: com.atproto.server.requestEmailUpdate
+403 oauth / full access: com.atproto.server.updateEmail
+403 oauth / full access: com.atproto.space.listSpaces
+201 oauth / granular login: PAR
+302 oauth / granular login: authorize
+201 oauth / granular login: first nonce
+200 oauth / granular login: token
+403 oauth / granular scopes: app.bsky.actor.getPreferences
+403 oauth / granular scopes: app.bsky.actor.putPreferences
+403 oauth / granular scopes: app.bsky.feed.getLikes
+200 oauth / granular scopes: app.bsky.feed.getTimeline
+403 oauth / granular scopes: chat.bsky.convo.listConvos
+401 oauth / granular scopes: com.atproto.admin.getSubjectStatus
+200 oauth / granular scopes: com.atproto.identity.getRecommendedDidCredentials
+403 oauth / granular scopes: com.atproto.identity.requestPlcOperationSignature
+403 oauth / granular scopes: com.atproto.identity.signPlcOperation
+403 oauth / granular scopes: com.atproto.identity.updateHandle
+200 oauth / granular scopes: com.atproto.repo.applyWrites
+200 oauth / granular scopes: com.atproto.repo.createRecord
+403 oauth / granular scopes: com.atproto.repo.createRecord#2
+403 oauth / granular scopes: com.atproto.repo.deleteRecord
+200 oauth / granular scopes: com.atproto.repo.getRecord
+403 oauth / granular scopes: com.atproto.repo.importRepo
+200 oauth / granular scopes: com.atproto.repo.listMissingBlobs
+403 oauth / granular scopes: com.atproto.repo.putRecord
+200 oauth / granular scopes: com.atproto.repo.uploadBlob
+403 oauth / granular scopes: com.atproto.repo.uploadBlob#2
+403 oauth / granular scopes: com.atproto.server.activateAccount
+200 oauth / granular scopes: com.atproto.server.checkAccountStatus
+403 oauth / granular scopes: com.atproto.server.confirmEmail
+200 oauth / granular scopes: com.atproto.server.getServiceAuth
+403 oauth / granular scopes: com.atproto.server.getServiceAuth#2
+403 oauth / granular scopes: com.atproto.server.getServiceAuth#3
+200 oauth / granular scopes: com.atproto.server.getSession
+401 oauth / granular scopes: com.atproto.server.refreshSession
+403 oauth / granular scopes: com.atproto.server.requestAccountDelete
+403 oauth / granular scopes: com.atproto.server.requestEmailConfirmation
+403 oauth / granular scopes: com.atproto.server.requestEmailUpdate
+403 oauth / granular scopes: com.atproto.server.updateEmail
+403 oauth / granular scopes: com.atproto.space.listSpaces
+201 oauth / login to end: PAR
+302 oauth / login to end: authorize
+201 oauth / login to end: first nonce
+200 oauth / login to end: token
+201 oauth / login: PAR
+302 oauth / login: authorize
+201 oauth / login: first nonce
+200 oauth / login: token
+400 oauth / no grant type
+401 oauth / no nonce
+200 oauth / refresh
+400 oauth / refresh with the old token
+302 oauth / reject
+200 oauth / revoke
+200 oauth / revoke an unknown token
+201 oauth / second login: PAR
+302 oauth / second login: authorize
+201 oauth / second login: first nonce
+200 oauth / second login: token
+200 oauth / session
+200 oauth / session after deleteSession
+401 oauth / session after reuse
+401 oauth / session after revoking
+200 oauth / session with the new token
+401 oauth / the token after its code was reused
+201 oauth / third login: PAR
+302 oauth / third login: authorize
+201 oauth / third login: first nonce
+200 oauth / third login: token
+400 oauth / unknown code
+400 oauth / unknown grant type
+400 oauth / unknown refresh token
+400 oauth / use the code twice
+401 oauth / without a proof
+401 oauth / wrong ath
+401 oauth / wrong htu
+200 proxy / HEAD
+200 proxy / POST
+200 proxy / POST gzip
+200 proxy / POST with bytes
+200 proxy / POST without a body
+400 proxy / PUT
+200 proxy / a local method with a proxy header
+200 proxy / a local public method with a proxy header
+200 proxy / a method outside every namespace
+200 proxy / a name that is not an nsid
+200 proxy / age assurance state
+200 proxy / an unknown app.bsky method
+200 proxy / an unknown com.atproto method
+200 proxy / chat method without a proxy header
+200 proxy / client headers
+200 proxy / createReport
+400 proxy / describeRepo of a repo elsewhere
+200 proxy / getFeed
+400 proxy / getFeed with a malformed feed
+400 proxy / getFeed without a feed
+200 proxy / getRecord of a repo elsewhere
+400 proxy / getRecord with a proxy header
+200 proxy / odd query text
+400 proxy / proxy header: a space
+400 proxy / proxy header: an empty service id
+200 proxy / proxy header: an empty value
+400 proxy / proxy header: an unknown did:plc
+500 proxy / proxy header: an unknown did:web
+500 proxy / proxy header: an unsupported did
+400 proxy / proxy header: another service id
+200 proxy / proxy header: chat
+400 proxy / proxy header: no did
+400 proxy / proxy header: no service id
+500 proxy / proxy header: not a did
+200 proxy / proxy header: the AppView by name
+400 proxy / proxy header: the AppView with another id
+400 proxy / proxy header: this server
+400 proxy / proxy header: two hashes
+200 proxy / queryLabels
+401 proxy / queryLabels without auth
+200 proxy / read after write: app.bsky.actor.getProfile
+200 proxy / read after write: app.bsky.actor.getProfiles
+200 proxy / read after write: app.bsky.feed.getActorLikes
+200 proxy / read after write: app.bsky.feed.getAuthorFeed
+200 proxy / read after write: app.bsky.feed.getTimeline
+200 proxy / to the AppView
+204 proxy / upstream: 204
+400 proxy / upstream: JSON that is no XRPC error
+400 proxy / upstream: an XRPC error
+400 proxy / upstream: an error that is not JSON
+404 proxy / upstream: an error without a message
+200 proxy / upstream: binary
+200 proxy / upstream: empty 200
+502 proxy / upstream: hangs up
+200 proxy / upstream: many headers
+302 proxy / upstream: redirect
+401 proxy / upstream: status 401
+403 proxy / upstream: status 403
+429 proxy / upstream: status 429
+502 proxy / upstream: status 500
+501 proxy / upstream: status 501
+502 proxy / upstream: status 502
+503 proxy / upstream: status 503
+504 proxy / upstream: status 504
+400 proxy / with a refresh token
+401 proxy / without auth
+200 repo/apply writes / 200 writes
+400 repo/apply writes / 201 writes
+400 repo/apply writes / bad collection
+200 repo/apply writes / create and delete one record
+200 repo/apply writes / create and update one record
+500 repo/apply writes / create at a taken rkey
+500 repo/apply writes / create twice at one rkey
+400 repo/apply writes / create without a value
+200 repo/apply writes / create, update and delete
+500 repo/apply writes / delete a missing record
+200 repo/apply writes / delete then create
+200 repo/apply writes / invalid record, validate false
+400 repo/apply writes / invalid record, validate true
+400 repo/apply writes / no writes
+400 repo/apply writes / one bad write of two
+200 repo/apply writes / unknown lexicon
+200 repo/apply writes / unknown lexicon, validate false
+400 repo/apply writes / unknown lexicon, validate true
+500 repo/apply writes / update a missing record
+200 repo/apply writes / update one record twice
+200 repo/apply writes / update without a change
+400 repo/apply writes / update without an rkey
+400 repo/apply writes / write with an unknown $type
+400 repo/apply writes / write without a $type
+200 repo/listing / after the last
+200 repo/listing / after the last&reverse=true
+200 repo/listing / all
+200 repo/listing / all&reverse=true
+200 repo/listing / by handle
+200 repo/listing / cursor past the end
+200 repo/listing / cursor that is no key
+200 repo/listing / cursor with a slash
+200 repo/listing / empty collection
+200 repo/listing / exactly a full page
+200 repo/listing / exactly a full page&reverse=true
+200 repo/listing / key order
+200 repo/listing / key order&reverse=true
+200 repo/listing / key order, in pages
+200 repo/listing / key order, in pages&reverse=true
+200 repo/listing / key order, second page
+200 repo/listing / key order, second page&reverse=true
+200 repo/listing / page 1
+200 repo/listing / page 1&reverse=true
+200 repo/listing / page 2
+200 repo/listing / page 2&reverse=true
+200 repo/listing / page 3
+200 repo/listing / page 3&reverse=true
+200 repo/listing / rkeyEnd
+200 repo/listing / rkeyStart
+400 repo/listing / unknown repo
+200 repo/reads / by did
+200 repo/reads / by handle
+200 repo/reads / by handle in upper case
+200 repo/reads / describe an empty repo
+200 repo/reads / describe by handle
+200 repo/reads / describe several collections
+400 repo/reads / missing collection
+400 repo/reads / missing record
+200 repo/reads / record with a blob
+200 repo/reads / repo on no server
+400 repo/reads / with another cid
+200 repo/reads / with the right cid
+200 repo/swaps / applyWrites, right swapCommit
+400 repo/swaps / applyWrites, wrong swapCommit
+200 repo/swaps / create, right swapCommit
+400 repo/swaps / create, wrong swapCommit
+200 repo/swaps / delete a missing record, some swapRecord
+200 repo/swaps / delete, right swapRecord
+400 repo/swaps / delete, wrong swapCommit
+400 repo/swaps / delete, wrong swapRecord
+200 repo/swaps / put a new record, null swapRecord
+400 repo/swaps / put a new record, some swapRecord
+200 repo/swaps / put, both right
+400 repo/swaps / put, null swapCommit
+400 repo/swaps / put, null swapRecord on an existing record
+200 repo/swaps / put, right swapCommit
+200 repo/swaps / put, right swapRecord
+200 repo/swaps / put, same content, wrong swapRecord
+400 repo/swaps / put, wrong swapCommit
+400 repo/swaps / put, wrong swapRecord
+200 repo/validation / 300 multi-byte graphemes
+200 repo/validation / 300 multi-byte graphemes, validate false
+200 repo/validation / 300 multi-byte graphemes, validate true
+400 repo/validation / another $type
+400 repo/validation / another $type, validate false
+400 repo/validation / another $type, validate true
+400 repo/validation / bad datetime
+200 repo/validation / bad datetime, validate false
+400 repo/validation / bad datetime, validate true
+400 repo/validation / bad language
+200 repo/validation / bad language, validate false
+400 repo/validation / bad language, validate true
+200 repo/validation / bytes object
+200 repo/validation / bytes object, validate false
+400 repo/validation / bytes object, validate true
+200 repo/validation / bytes with padding
+200 repo/validation / bytes with padding, validate false
+400 repo/validation / bytes with padding, validate true
+400 repo/validation / datetime without zone
+200 repo/validation / datetime without zone, validate false
+400 repo/validation / datetime without zone, validate true
+400 repo/validation / empty $type
+400 repo/validation / empty $type, validate false
+400 repo/validation / empty $type, validate true
+400 repo/validation / float
+400 repo/validation / float, validate false
+400 repo/validation / float, validate true
+200 repo/validation / image
+400 repo/validation / image never uploaded
+400 repo/validation / image never uploaded, validate false
+400 repo/validation / image never uploaded, validate true
+400 repo/validation / image over maxSize
+200 repo/validation / image over maxSize, validate false
+400 repo/validation / image over maxSize, validate true
+400 repo/validation / image with a type not accepted
+200 repo/validation / image with a type not accepted, validate false
+400 repo/validation / image with a type not accepted, validate true
+200 repo/validation / image with the wrong size
+200 repo/validation / image with the wrong size, validate false
+200 repo/validation / image with the wrong size, validate true
+200 repo/validation / image with the wrong type
+200 repo/validation / image with the wrong type, validate false
+200 repo/validation / image with the wrong type, validate true
+200 repo/validation / image, validate false
+200 repo/validation / image, validate true
+400 repo/validation / integer above 2^53
+400 repo/validation / integer above 2^53, validate false
+400 repo/validation / integer above 2^53, validate true
+200 repo/validation / large float without a fraction
+200 repo/validation / large float without a fraction, validate false
+400 repo/validation / large float without a fraction, validate true
+200 repo/validation / largest safe integer
+200 repo/validation / largest safe integer, validate false
+400 repo/validation / largest safe integer, validate true
+400 repo/validation / legacy blob ref
+400 repo/validation / legacy blob ref, validate false
+400 repo/validation / legacy blob ref, validate true
+200 repo/validation / link object
+200 repo/validation / link object, validate false
+400 repo/validation / link object, validate true
+400 repo/validation / link with another key
+400 repo/validation / link with another key, validate false
+400 repo/validation / link with another key, validate true
+200 repo/validation / lone surrogate
+200 repo/validation / lone surrogate, validate false
+400 repo/validation / lone surrogate, validate true
+400 repo/validation / malformed bytes
+400 repo/validation / malformed bytes, validate false
+400 repo/validation / malformed bytes, validate true
+400 repo/validation / malformed link
+400 repo/validation / malformed link, validate false
+400 repo/validation / malformed link, validate true
+400 repo/validation / missing required field
+200 repo/validation / missing required field, validate false
+400 repo/validation / missing required field, validate true
+400 repo/validation / nested unknown $type
+400 repo/validation / nested unknown $type, validate false
+400 repo/validation / nested unknown $type, validate true
+200 repo/validation / no $type
+200 repo/validation / no $type, validate false
+200 repo/validation / no $type, validate true
+400 repo/validation / null $type
+400 repo/validation / null $type, validate false
+400 repo/validation / null $type, validate true
+400 repo/validation / null optional field
+200 repo/validation / null optional field, validate false
+400 repo/validation / null optional field, validate true
+200 repo/validation / one point zero
+200 repo/validation / one point zero, validate false
+400 repo/validation / one point zero, validate true
+200 repo/validation / profile at self
+200 repo/validation / profile at self, validate false
+200 repo/validation / profile at self, validate true
+400 repo/validation / profile elsewhere
+200 repo/validation / profile elsewhere, validate false
+400 repo/validation / profile elsewhere, validate true
+400 repo/validation / profile without an rkey
+200 repo/validation / profile without an rkey, validate false
+400 repo/validation / profile without an rkey, validate true
+400 repo/validation / record is a string
+400 repo/validation / record is a string, validate false
+400 repo/validation / record is a string, validate true
+400 repo/validation / record is an array
+400 repo/validation / record is an array, validate false
+400 repo/validation / record is an array, validate true
+400 repo/validation / rkey dot dot
+400 repo/validation / rkey dot dot, validate false
+400 repo/validation / rkey dot dot, validate true
+400 repo/validation / rkey is not a tid
+200 repo/validation / rkey is not a tid, validate false
+400 repo/validation / rkey is not a tid, validate true
+400 repo/validation / rkey with a bad character
+400 repo/validation / rkey with a bad character, validate false
+400 repo/validation / rkey with a bad character, validate true
+400 repo/validation / text over 300 graphemes
+200 repo/validation / text over 300 graphemes, validate false
+400 repo/validation / text over 300 graphemes, validate true
+400 repo/validation / text over 3000 bytes
+200 repo/validation / text over 3000 bytes, validate false
+400 repo/validation / text over 3000 bytes, validate true
+400 repo/validation / too many languages
+200 repo/validation / too many languages, validate false
+400 repo/validation / too many languages, validate true
+200 repo/validation / unknown extra field
+200 repo/validation / unknown extra field, validate false
+200 repo/validation / unknown extra field, validate true
+200 repo/validation / unknown lexicon
+200 repo/validation / unknown lexicon without $type
+200 repo/validation / unknown lexicon without $type, validate false
+400 repo/validation / unknown lexicon without $type, validate true
+200 repo/validation / unknown lexicon, validate false
+400 repo/validation / unknown lexicon, validate true
+200 repo/validation / valid post
+200 repo/validation / valid post without an rkey
+200 repo/validation / valid post without an rkey, validate false
+200 repo/validation / valid post without an rkey, validate true
+200 repo/validation / valid post, validate false
+200 repo/validation / valid post, validate true
+400 repo/validation / wrong field type
+200 repo/validation / wrong field type, validate false
+400 repo/validation / wrong field type, validate true
+403 repo/writes / a repo that doesn't exist
+401 repo/writes / another account's repo
+401 repo/writes / another account's repo by handle
+500 repo/writes / create at a taken rkey
+200 repo/writes / create with an rkey
+200 repo/writes / create without an rkey
+200 repo/writes / delete
+200 repo/writes / delete it again
+200 repo/writes / get it back
+200 repo/writes / put a new record
+200 repo/writes / put new content
+200 repo/writes / put the same content
+200 repo/writes / repo given as a handle
+200 repo/writes / repo handle in another case
+200 server/email / confirm
+400 server/email / confirm another address
+200 server/email / confirm in another case
+400 server/email / confirm twice
+400 server/email / confirm with a wrong token
+401 server/email / old address in a login
+200 server/email / request an update
+200 server/email / request an update when unconfirmed
+200 server/email / request confirmation
+200 server/email / request confirmation for bob
+200 server/email / request confirmation when confirmed
+200 server/email / session after confirming
+200 server/email / session after updating
+400 server/email / turn on email 2FA unconfirmed
+200 server/email / update
+400 server/email / update a confirmed email without a token
+200 server/email / update an unconfirmed email
+400 server/email / update to a malformed address
+400 server/email / update to a taken address
+400 server/email / update with a wrong token
+200 server/email / updated address in a login
+200 server/lifecycle / a session from before the takedown
+200 server/lifecycle / activate
+200 server/lifecycle / activate again
+200 server/lifecycle / deactivate
+200 server/lifecycle / deactivate again
+200 server/lifecycle / deactivated: account status
+400 server/lifecycle / deactivated: blob
+400 server/lifecycle / deactivated: latest commit
+200 server/lifecycle / deactivated: login
+200 server/lifecycle / deactivated: login, allowTakendown
+200 server/lifecycle / deactivated: preferences
+200 server/lifecycle / deactivated: record
+200 server/lifecycle / deactivated: refresh
+200 server/lifecycle / deactivated: repo status
+400 server/lifecycle / deactivated: resolve handle
+200 server/lifecycle / deactivated: service auth
+200 server/lifecycle / deactivated: session
+401 server/lifecycle / deactivated: wrong password
+200 server/lifecycle / delete
+400 server/lifecycle / delete again
+400 server/lifecycle / delete another account
+401 server/lifecycle / delete with a wrong password
+400 server/lifecycle / delete with a wrong token
+400 server/lifecycle / deleted: account status
+400 server/lifecycle / deleted: blob
+400 server/lifecycle / deleted: latest commit
+401 server/lifecycle / deleted: login
+401 server/lifecycle / deleted: login, allowTakendown
+400 server/lifecycle / deleted: preferences
+200 server/lifecycle / deleted: record
+400 server/lifecycle / deleted: refresh
+400 server/lifecycle / deleted: repo status
+400 server/lifecycle / deleted: resolve handle
+500 server/lifecycle / deleted: service auth
+400 server/lifecycle / deleted: session
+403 server/lifecycle / deleted: write
+401 server/lifecycle / deleted: wrong password
+200 server/lifecycle / reactivated: account status
+200 server/lifecycle / reactivated: blob
+200 server/lifecycle / reactivated: latest commit
+200 server/lifecycle / reactivated: login
+200 server/lifecycle / reactivated: login, allowTakendown
+200 server/lifecycle / reactivated: preferences
+200 server/lifecycle / reactivated: record
+200 server/lifecycle / reactivated: refresh
+200 server/lifecycle / reactivated: repo status
+200 server/lifecycle / reactivated: resolve handle
+200 server/lifecycle / reactivated: service auth
+200 server/lifecycle / reactivated: session
+200 server/lifecycle / reactivated: write
+401 server/lifecycle / reactivated: wrong password
+200 server/lifecycle / request deletion
+200 server/lifecycle / restore
+200 server/lifecycle / restored: account status
+200 server/lifecycle / restored: blob
+200 server/lifecycle / restored: latest commit
+200 server/lifecycle / restored: login
+200 server/lifecycle / restored: login, allowTakendown
+200 server/lifecycle / restored: preferences
+200 server/lifecycle / restored: record
+400 server/lifecycle / restored: refresh
+200 server/lifecycle / restored: repo status
+200 server/lifecycle / restored: resolve handle
+200 server/lifecycle / restored: service auth
+200 server/lifecycle / restored: session
+200 server/lifecycle / restored: write
+401 server/lifecycle / restored: wrong password
+200 server/lifecycle / sign up with the freed handle
+200 server/lifecycle / subject status
+200 server/lifecycle / take down
+200 server/lifecycle / take down again
+200 server/lifecycle / taken down: account status
+400 server/lifecycle / taken down: blob
+400 server/lifecycle / taken down: latest commit
+401 server/lifecycle / taken down: login
+200 server/lifecycle / taken down: login, allowTakendown
+200 server/lifecycle / taken down: preferences
+200 server/lifecycle / taken down: record
+401 server/lifecycle / taken down: refresh
+200 server/lifecycle / taken down: repo status
+400 server/lifecycle / taken down: resolve handle
+200 server/lifecycle / taken down: service auth
+400 server/lifecycle / taken down: session
+401 server/lifecycle / taken down: write
+401 server/lifecycle / taken down: wrong password
+400 server/password reset / a refresh token from before
+200 server/password reset / an access token from before
+200 server/password reset / empty new password
+200 server/password reset / request
+400 server/password reset / request for an unknown address
+200 server/password reset / request for carol
+200 server/password reset / request in another case
+200 server/password reset / reset
+400 server/password reset / reset twice
+200 server/password reset / the new password
+401 server/password reset / the old password
+200 server/password reset / token in lower case
+400 server/password reset / wrong token
+200 server/sessions / by did
+200 server/sessions / by email
+200 server/sessions / by email in another case
+200 server/sessions / by handle
+200 server/sessions / by handle in another case
+401 server/sessions / by handle with an at sign
+401 server/sessions / by handle with spaces
+400 server/sessions / delete a session with an access token
+200 server/sessions / delete an expired session
+200 server/sessions / delete the session
+200 server/sessions / delete the session again
+200 server/sessions / get session
+401 server/sessions / password with a trailing space
+200 server/sessions / refresh
+400 server/sessions / refresh after deletion
+200 server/sessions / refresh again with the old token
+200 server/sessions / the access token after deletion
+200 server/sessions / the new access token works
+200 server/sessions / the old access token still works
+401 server/sessions / unknown did
+401 server/sessions / unknown email
+401 server/sessions / unknown handle
+401 server/sessions / very long password
+401 server/sessions / wrong password
+401 server/sessions / wrong password by email
+400 server/signup / bad recovery key
+200 server/signup / describe the server
+400 server/signup / disposable email
+400 server/signup / email with a space
+400 server/signup / email without a domain
+400 server/signup / empty email
+401 server/signup / existing did without auth
+400 server/signup / handle: another domain
+200 server/signup / handle: digits only
+400 server/signup / handle: disallowed tld
+200 server/signup / handle: double hyphen
+400 server/signup / handle: leading hyphen
+400 server/signup / handle: reserved
+200 server/signup / handle: slur
+400 server/signup / handle: the bare host
+400 server/signup / handle: too long
+400 server/signup / handle: too short
+400 server/signup / handle: trailing dot
+400 server/signup / handle: trailing hyphen
+400 server/signup / handle: two labels
+400 server/signup / handle: underscore
+200 server/signup / handle: upper case
+200 server/signup / identity with a recovery key
+400 server/signup / invite code not required
+200 server/signup / its identity
+200 server/signup / its session
+200 server/signup / its status
+400 server/signup / no email
+200 server/signup / no password
+400 server/signup / password of 257 characters
+400 server/signup / password of 600 characters
+200 server/signup / phone verification fields
+200 server/signup / plain
+400 server/signup / plcOp
+200 server/signup / recovery key
+200 server/signup / reserve a signing key
+200 server/signup / reserve it again
+200 server/signup / short password
+400 server/signup / taken email
+400 server/signup / taken email in upper case
+400 server/signup / taken handle
+400 spaces / a repo with nothing in it
+200 spaces / add bob
+200 spaces / add bob again
+200 spaces / another delegation token
+200 spaces / apply no writes
+200 spaces / apply writes
+200 spaces / archive
+200 spaces / authorize
+400 spaces / authorize a deleted space
+200 spaces / authorize a public space without a token
+400 spaces / authorize a stranger
+400 spaces / authorize for another space
+400 spaces / authorize twice with one token
+400 spaces / authorize with a malformed delegation token
+400 spaces / authorize with a token already refused
+400 spaces / authorize without a delegation token
+200 spaces / clear records
+200 spaces / create
+200 spaces / create a deleted space again
+200 spaces / create a managed space
+200 spaces / create a personal space
+200 spaces / create a public space
+400 spaces / create it again
+400 spaces / create with an unknown policy
+400 spaces / credential as a bearer token
+401 spaces / credential without a signature
+200 spaces / credential: a deleted space
+400 spaces / credential: another space
+401 spaces / credential: bad signature
+200 spaces / credential: getLatestCommit
+200 spaces / credential: getRecord
+200 spaces / credential: getRepo
+400 spaces / credential: getRepo without asking for a MAC
+200 spaces / credential: listBlobs
+200 spaces / credential: listRecords
+200 spaces / credential: listRepoOps
+200 spaces / credential: writers
+200 spaces / credential: writers after removal
+401 spaces / credential: wrong audience
+200 spaces / delegation token
+200 spaces / delegation token for a stranger
+200 spaces / delete
+200 spaces / delete again
+400 spaces / delete as a stranger
+200 spaces / delete the space
+200 spaces / delete the space again
+200 spaces / export meta
+200 spaces / get
+400 spaces / get a deleted space
+200 spaces / get after the update
+400 spaces / get as a stranger
+200 spaces / latest commit
+200 spaces / list after clearing
+200 spaces / list members
+400 spaces / list members as bob
+200 spaces / list ops
+200 spaces / list ops since long ago
+200 spaces / list ops, page 1
+200 spaces / list ops, page 2
+200 spaces / list records
+200 spaces / list records without values
+200 spaces / list records, page 1
+200 spaces / list records, page 2
+200 spaces / list spaces
+200 spaces / list spaces at the end
+200 spaces / list spaces, page 1
+200 spaces / list spaces, page 2
+200 spaces / ops after clearing
+200 spaces / put
+200 spaces / put the same
+200 spaces / remove a member
+200 spaces / remove a member again
+200 spaces / remove a writer
+400 spaces / someone else's repo with a session
+400 spaces / update a missing record
+200 spaces / update policy
+200 spaces / write a
+200 spaces / write as a stranger
+400 spaces / write at a taken rkey
+200 spaces / write b
+200 spaces / write c
+200 spaces / write to a deleted space
+403 spaces / write to someone else's repo
+400 sync/archive / a blob's cid
+400 sync/archive / a replaced commit
+200 sync/archive / empty repo
+200 sync/archive / full
+200 sync/archive / getCheckout (deprecated)
+200 sync/archive / getHead (deprecated)
+200 sync/archive / latest commit
+200 sync/archive / latest commit again
+200 sync/archive / latest commit of an empty repo
+200 sync/archive / one block
+200 sync/archive / one block twice
+400 sync/archive / one known and one unknown
+200 sync/archive / record proof 3kaaaaaaaaa2b
+200 sync/archive / record proof 3kaaaaaaaaa2c
+200 sync/archive / record proof 3kzzzzzzzzzz2
+200 sync/archive / record proof in an unused collection
+200 sync/archive / since a future rev
+200 sync/archive / since an old rev
+200 sync/archive / since the current rev
+200 sync/archive / since the previous rev
+200 sync/archive / status
+200 sync/archive / two blocks
+400 sync/list repos / malformed cursor
+400 sync/list repos / malformed cursor with a separator
+200 sync/list repos / next page
+200 sync/list repos / page of one
+200 sync/list repos / this scenario's accounts
+401 sync/subscribe / POST
+401 sync/subscribe / plain GET

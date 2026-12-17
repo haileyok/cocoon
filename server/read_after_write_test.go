@@ -446,10 +446,11 @@ func TestReadAfterWriteQuoteFails(t *testing.T) {
 }
 
 func TestReadAfterWriteGzip(t *testing.T) {
-	f := newMergeFixture(t, createPost("new", ""))
+	f := newMergeFixture(t, createPost("new", `,"tags":["`+strings.Repeat("x", compressThreshold)+`"]`))
+	f.s.echo.Use(compress)
 	f.header.Set("Content-Encoding", "gzip")
 	f.answers["app.bsky.feed.getTimeline"] = gzipped(`{"feed":[]}`)
-	for accept, want := range map[string]string{"br, gzip;q=0.5": "gzip", "": "identity", "br": "identity", "gzip;q=0, *": "identity", "*": "gzip", "identity, gzip ; q=0.1": "gzip"} {
+	for accept, want := range map[string]string{"br, gzip;q=0.5": "gzip", "": "identity", "br": "identity", "gzip;q=0, *": "identity", "*": "gzip", "gzip ; q=0.1": "gzip"} {
 		f.auth["Accept-Encoding"] = accept
 		f.up.take()
 		_, header, body := f.get(t, "app.bsky.feed.getTimeline", nil)
