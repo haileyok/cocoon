@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"slices"
 	"strings"
 	"time"
 
@@ -343,7 +344,9 @@ func (r *repoRows) transact(change func(tx *db.DB) error) error {
 	return nil
 }
 
-// rowBatch collects rows until there are enough for a transaction.
+// rowBatch collects rows until there are enough for a transaction. They have to
+// come in the order of the table's key: each transaction writes every page that it
+// changes to the disk twice, and in random order that is one or more for each row.
 type rowBatch[T any] struct {
 	rows  []T
 	bytes int
@@ -648,8 +651,13 @@ func (r *repoRows) writeBlobRefs(rev string) error {
 		if err != nil {
 			return err
 		}
-		for _, c := range cids {
-			if err := batch.add(models.PublicBlobRef{Did: r.did, Nsid: rec.Nsid, Rkey: rec.Rkey, BlobCid: c.String(), Rev: rev},
+		texts := make([]string, len(cids))
+		for i, c := range cids {
+			texts[i] = c.String()
+		}
+		slices.Sort(texts) // the order of the index: see rowBatch
+		for _, text := range texts {
+			if err := batch.add(models.PublicBlobRef{Did: r.did, Nsid: rec.Nsid, Rkey: rec.Rkey, BlobCid: text, Rev: rev},
 				keyBytes(r.did, rec.Nsid, rec.Rkey, rev)+3*cidChars); err != nil {
 				return err
 			}

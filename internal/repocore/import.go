@@ -2,6 +2,7 @@ package repocore
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"hash/maphash"
 	"iter"
 	"math/bits"
+	"slices"
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/carutil"
@@ -114,14 +116,32 @@ func (im *Import) Leaves(fn func(key string, c cbor.CID) error) error {
 func (im *Import) GetBlock(c cbor.CID) ([]byte, error) { return im.blocks.GetBlock(c) }
 
 // Blocks returns the blocks of the tree and its records, each once and in the
-// CAR's order. The commit is not among them, as a new one takes its place, nor
-// are blocks that the tree doesn't reach: no later write would remove those.
+// order of their hashes, which is that of the database's index. The commit is not
+// among them, as a new one takes its place, nor are blocks that the tree doesn't
+// reach: no later write would remove those.
 func (im *Import) Blocks() iter.Seq[carutil.Block] {
 	return func(yield func(carutil.Block) bool) {
-		for at, b := range im.blocks.all() {
-			slot, _ := im.blocks.find(b.CID)
-			repeated := im.blocks.slots[slot]&^blockRead != at
-			if !repeated && im.Has(b.CID) && !yield(b) {
+		type place struct {
+			hash uint64 // its first bytes
+			slot int
+		}
+		n := 0
+		for _, at := range im.blocks.slots {
+			n += int(at >> 31) // blockRead
+		}
+		order := make([]place, 0, n)
+		for slot, at := range im.blocks.slots {
+			if at&blockRead == 0 {
+				continue
+			}
+			if c := im.blocks.at(slot).CID; c != im.root {
+				hash := c.Hash()
+				order = append(order, place{binary.BigEndian.Uint64(hash[:]), slot})
+			}
+		}
+		slices.SortFunc(order, func(a, b place) int { return cmp.Compare(a.hash, b.hash) })
+		for _, p := range order {
+			if !yield(im.blocks.at(p.slot)) {
 				return
 			}
 		}
@@ -188,19 +208,6 @@ func (b *carBlocks) find(c cbor.CID) (slot int, ok bool) {
 func (b *carBlocks) at(slot int) carutil.Block {
 	block, _, _ := carutil.ParseBlock(b.body[b.slots[slot]&^blockRead:]) // it was read before
 	return block
-}
-
-// all returns the sections, repeated ones too, and their offsets.
-func (b *carBlocks) all() iter.Seq2[uint32, carutil.Block] {
-	return func(yield func(uint32, carutil.Block) bool) {
-		for at := b.header; at < len(b.body); {
-			block, size, err := carutil.ParseBlock(b.body[at:])
-			if err != nil || !yield(uint32(at), block) {
-				return
-			}
-			at += size
-		}
-	}
 }
 
 func (b *carBlocks) GetBlock(c cbor.CID) ([]byte, error) {

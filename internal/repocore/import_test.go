@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/haileyok/cocoon/internal/carutil"
@@ -288,15 +289,20 @@ func TestReadImportTakesLittleMemory(t *testing.T) {
 	}
 }
 
-// Each block that the tree reaches comes once, in the CAR's order.
+// Each block that the tree reaches comes once, in the order of the CIDs.
 func TestImportBlocks(t *testing.T) {
 	v := repomodel.EncodeCBOR(map[string]any{"n": int64(1)})
 	stray := repomodel.EncodeCBOR(map[string]any{"n": int64(2)})
-	car := importCAR(t, map[string][]byte{"a.b.c/1": v, "a.b.c/2": v}, repomodel.Blocks{repomodel.SumCID(stray): stray})
+	recs := map[string][]byte{"a.b.c/same": v, "a.b.c/same2": v}
+	for i := range 50 {
+		recs[fmt.Sprintf("a.b.c/%d", i)] = repomodel.EncodeCBOR(map[string]any{"n": int64(i + 10)})
+	}
+	car := importCAR(t, recs, repomodel.Blocks{repomodel.SumCID(stray): stray})
 	parsed, err := repomodel.ParseCAR(car)
 	if err != nil {
 		t.Fatal(err)
 	}
+	slices.SortFunc(parsed.Blocks, func(a, b repomodel.Block) int { return strings.Compare(string(b.CID), string(a.CID)) })
 	twice := repomodel.WriteCAR(parsed.Roots, append(slices.Clone(parsed.Blocks), parsed.Blocks...))
 	im, err := ReadImport(t.Context(), twice, importDID)
 	if err != nil {
@@ -306,7 +312,7 @@ func TestImportBlocks(t *testing.T) {
 	for b := range im.Blocks() {
 		got = append(got, b.CID.String())
 	}
-	for _, b := range parsed.Blocks {
+	for _, b := range slices.Backward(parsed.Blocks) {
 		if b.CID != parsed.Roots[0] && b.CID != repomodel.SumCID(stray) {
 			want = append(want, b.CID.String())
 		}

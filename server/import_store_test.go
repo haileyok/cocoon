@@ -293,6 +293,42 @@ func TestImportAnswersWhatHappened(t *testing.T) {
 	}
 }
 
+// Each of an import's many transactions writes every page that it changes, to the
+// WAL and later to the database. Rows in the order of the index change few pages,
+// and in random order about one for each row.
+func TestImportWritesInIndexOrder(t *testing.T) {
+	defer fatalFailure(t)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w := newWorld(t, mdb, 1)
+	a := w.accts[0]
+	defer func() { w.stopEvts() }()
+	car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
+	parsed, err := repomodel.ParseCAR(car)
+	w.must(err, "parse the CAR")
+	slices.Reverse(parsed.Blocks) // importCAR sorts them
+	car = repomodel.WriteCAR(parsed.Roots, parsed.Blocks)
+	if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+		t.Fatalf("import: %s", got)
+	}
+	w.imported(a, recs)
+	w.checkAll()
+	// A rowid tells when a row was added.
+	for _, key := range []string{
+		"hex(cid) FROM blocks WHERE cid <> (SELECT root FROM repos WHERE did = blocks.did) AND rev = (SELECT rev FROM repos WHERE did = blocks.did)",
+		"nsid || '/' || rkey FROM records WHERE 1",
+		"nsid || '/' || rkey || '/' || blob_cid FROM public_blob_refs WHERE 1",
+	} {
+		var keys []string
+		if err := mdb.gdb.Raw("SELECT "+key+" AND did = ? ORDER BY rowid", a.did).Scan(&keys).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(keys) < 5 || !slices.IsSorted(keys) {
+			t.Errorf("%d rows, not in the order of their key: %.600s", len(keys), key+" "+strings.Join(keys, " "))
+		}
+	}
+}
+
 // waitForImports returns once n imports of did hold or wait for its place.
 func waitForImports(t *testing.T, s *Server, did string, n int) {
 	t.Helper()
