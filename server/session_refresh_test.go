@@ -214,15 +214,20 @@ func TestSignOutEndsWholeSession(t *testing.T) {
 	})
 }
 
-// expectEnded checks that none of the tokens works any more.
-func expectEnded(t *testing.T, s *Server, name string, sessions ...*Session) {
+// expectEnded checks that none of the tokens works any more, and how they are
+// refused: access tokens with the first of names, refresh tokens with the last.
+func expectEnded(t *testing.T, s *Server, names string, sessions ...*Session) {
 	t.Helper()
+	access, refreshed, ok := strings.Cut(names, " ")
+	if !ok {
+		refreshed = access
+	}
 	for i, sess := range sessions {
-		if code, body := getSession(s, sess.AccessToken); code < 400 || body["error"] != name {
-			t.Errorf("access token %d: %d %v, want %s", i, code, body, name)
+		if code, body := getSession(s, sess.AccessToken); code < 400 || body["error"] != access {
+			t.Errorf("access token %d: %d %v, want %s", i, code, body, access)
 		}
-		if code, _, body := refresh(s, sess.RefreshToken); code < 400 || body["error"] != name {
-			t.Errorf("refresh token %d: %d %v, want %s", i, code, body, name)
+		if code, _, body := refresh(s, sess.RefreshToken); code < 400 || body["error"] != refreshed {
+			t.Errorf("refresh token %d: %d %v, want %s", i, code, body, refreshed)
 		}
 	}
 }
@@ -297,6 +302,96 @@ func TestRevocationBeatsSignInUnderWay(t *testing.T) {
 	})
 }
 
+// The token of an account that is gone or taken down gets the reference PDS's
+// answer, which depends on the method.
+func TestSessionOfAccountInSpecialState(t *testing.T) {
+	type answer struct {
+		code       int
+		name, text string
+	}
+	takendown := answer{401, "AccountTakedown", "Account has been taken down"}
+	deleted := answer{403, "AccountNotFound", "Account not found"}
+	// With %s for the account's DID. A method without a line for a state gets the
+	// answer above.
+	methods := map[string]struct{ takendown, deleted answer }{
+		"GET app.bsky.actor.getPreferences":          {deleted: answer{400, "NotFound", "Repo not found"}},
+		"POST app.bsky.actor.putPreferences":         {},
+		"GET app.bsky.feed.getTimeline":              {},
+		"POST com.atproto.repo.createRecord":         {},
+		"POST com.atproto.repo.uploadBlob":           {},
+		"GET com.atproto.repo.listMissingBlobs":      {deleted: answer{400, "NotFound", "Repo not found"}},
+		"POST com.atproto.identity.updateHandle":     {},
+		"GET com.atproto.server.checkAccountStatus":  {deleted: answer{400, "NotFound", "Repo not found"}},
+		"GET com.atproto.server.getServiceAuth":      {},
+		"POST com.atproto.server.createAppPassword":  {},
+		"GET com.atproto.space.getSpace":             {deleted: answer{400, "NotFound", "Repo not found"}},
+		"GET com.atproto.space.listSpaces":           {deleted: answer{400, "NotFound", "Repo not found"}},
+		"GET com.atproto.space.getRecord":            {deleted: answer{400, "RepoNotFound", "Could not find repo for DID: %s"}},
+		"GET com.atproto.space.getRepo":              {deleted: answer{400, "RepoNotFound", "Could not find repo for DID: %s"}},
+		"POST com.atproto.space.createRecord":        {},
+		"GET com.atproto.memberspace.listMembers":    {deleted: answer{400, "NotFound", "Repo not found"}},
+		"POST com.atproto.server.deactivateAccount":  {deleted: answer{400, "InvalidRequest", "Account not found"}},
+		"POST com.atproto.server.refreshSession":     {deleted: answer{400, "InvalidRequest", "Could not find user info for account: %s"}},
+		"POST com.atproto.identity.signPlcOperation": {},
+		"POST com.atproto.identity.requestPlcOperationSignature": {
+			deleted: answer{400, "InvalidRequest", "account not found"},
+		},
+		"GET com.atproto.server.getSession": {
+			takendown: answer{400, "InvalidRequest", "Could not find user info for account: %s"},
+			deleted:   answer{400, "InvalidRequest", "Could not find user info for account: %s"},
+		},
+		"POST com.atproto.server.activateAccount": {takendown: answer{400, "AccountNotFound", "user not found"}},
+	}
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		sess := mustCreateSession(t, s, acct.Did)
+		check := func(state string, want func(method string) answer) {
+			t.Helper()
+			for method := range methods {
+				verb, nsid, _ := strings.Cut(method, " ")
+				target := nsid
+				switch { // a query is checked before the token
+				case nsid == "com.atproto.server.getServiceAuth":
+					target += "?aud=did:web:other.test"
+				case verb == http.MethodGet && strings.Contains(nsid, "space.") && nsid != "com.atproto.space.listSpaces":
+					target += "?space=at:space/" + acct.Did + "/com.example.s/self"
+				}
+				switch nsid {
+				case "com.atproto.space.getRecord":
+					target += "&repo=" + acct.Did + "&collection=com.example.r&rkey=self"
+				case "com.atproto.space.getRepo":
+					target += "&repo=" + acct.Did
+				}
+				token := sess.AccessToken
+				if nsid == "com.atproto.server.refreshSession" {
+					token = sess.RefreshToken
+				}
+				w := want(method)
+				w.text = strings.ReplaceAll(w.text, "%s", acct.Did)
+				if code, body := bearer(s, verb, target, token); code != w.code || body["error"] != w.name || body["message"] != w.text {
+					t.Errorf("%s, %s: %d %v, want %v", state, method, code, body, w)
+				}
+			}
+		}
+		pick := func(special, usual answer) answer {
+			if special.code != 0 {
+				return special
+			}
+			return usual
+		}
+		if err := s.setRepoTakedown(context.Background(), acct.Did, true, nil); err != nil {
+			t.Fatal(err)
+		}
+		check("taken down", func(m string) answer { return pick(methods[m].takendown, takendown) })
+		if err := s.setRepoTakedown(context.Background(), acct.Did, false, nil); err != nil {
+			t.Fatal(err)
+		}
+		check("restored", func(string) answer { return answer{400, "ExpiredToken", "Token has been revoked"} })
+		mustExec(t, s, "DELETE FROM repos WHERE did = ?", acct.Did)
+		mustExec(t, s, "DELETE FROM actors WHERE did = ?", acct.Did)
+		check("deleted", func(m string) answer { return pick(methods[m].deleted, deleted) })
+	})
+}
+
 // A password reset and a takedown end access at once, not when the access
 // tokens expire.
 func TestRevocationIsImmediate(t *testing.T) {
@@ -314,7 +409,7 @@ func TestRevocationIsImmediate(t *testing.T) {
 		if err := s.setRepoTakedown(ctx, acct.Did, true, nil); err != nil {
 			t.Fatal(err)
 		}
-		expectEnded(t, s, "AccountTakedown", first, second)
+		expectEnded(t, s, "InvalidRequest AccountTakedown", first, second)
 		if err := s.setRepoTakedown(ctx, acct.Did, false, nil); err != nil {
 			t.Fatal(err)
 		}

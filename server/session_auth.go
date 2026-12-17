@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/xrpc"
@@ -56,7 +57,7 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 		// The handler checks the session as it exchanges the token.
 		repo, err := s.getRepoActorByDid(ctx, claims.Did)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return xrpc.InvalidRequest(e, "Could not find user info for account: "+claims.Did)
+			return xrpc.Write(e, errNoAccountInfo(claims.Did))
 		} else if err != nil {
 			return xrpc.InternalError(e, fmt.Errorf("looking up session: %w", err))
 		}
@@ -104,21 +105,67 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 	return next(e)
 }
 
-// refuseEndedSession answers a genuine token whose session is over. A takedown
-// ends an account's sessions here, where the reference leaves the tokens and
-// refuses each request, so say what the reference does: an app has to be able
-// to tell its user why. For anything else a client should refresh, which a
-// live session allows, and drop the session if that fails. ExpiredToken is
-// what makes the official one do so.
+// refuseEndedSession answers a genuine token whose session is over. For a
+// client that should mean to refresh, which a live session allows, and to drop
+// the session if that fails. ExpiredToken is what makes the official one do so.
+//
+// A takedown or deletion of the account ends its sessions here. The reference
+// PDS leaves the tokens, and its methods refuse them or not, each in its own
+// way. So those two get the answer they get there, where it is a refusal.
 func (s *Server) refuseEndedSession(e echo.Context, claims *sessionClaims) error {
 	repo, err := s.getRepoActorByDid(e.Request().Context(), claims.Did)
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	deleted := errors.Is(err, gorm.ErrRecordNotFound)
+	if err != nil && !deleted {
 		return xrpc.InternalError(e, fmt.Errorf("looking up session: %w", err))
 	}
-	if err == nil && repo.TakenDown() {
-		return accountTakedownError(e)
+	method := strings.TrimPrefix(e.Path(), "/xrpc/")
+	switch {
+	case deleted:
+		return xrpc.Write(e, deletedAccountError(method, claims.Did))
+	case !repo.TakenDown():
+		return xrpc.Fail(e, http.StatusBadRequest, "ExpiredToken", "Token has been revoked")
+	case method == "com.atproto.server.getSession":
+		return xrpc.Write(e, errNoAccountInfo(claims.Did))
+	case method == "com.atproto.server.activateAccount":
+		return xrpc.Fail(e, http.StatusBadRequest, "AccountNotFound", "user not found")
 	}
-	return xrpc.Fail(e, http.StatusBadRequest, "ExpiredToken", "Token has been revoked")
+	return accountTakedownError(e)
+}
+
+// deletedAccountError is what a method of the reference PDS says to a token
+// whose account is gone. Most look the account up first (AuthVerifier's
+// findAccount), and the rest fail where they need it. What fails there with a
+// server error, as getServiceAuth does, gets the first answer here.
+func deletedAccountError(method, did string) error {
+	switch method {
+	case "com.atproto.server.getSession", "com.atproto.server.refreshSession":
+		return errNoAccountInfo(did)
+	case "com.atproto.identity.requestPlcOperationSignature":
+		return xrpc.ErrInvalidRequest("account not found")
+	case "com.atproto.server.deactivateAccount":
+		return xrpc.ErrInvalidRequest("Account not found")
+	case "app.bsky.actor.getPreferences",
+		"com.atproto.memberspace.listMembers",
+		"com.atproto.repo.listMissingBlobs",
+		"com.atproto.server.checkAccountStatus",
+		"com.atproto.space.exportSpaceMeta",
+		"com.atproto.space.getSpace",
+		"com.atproto.space.listSpaces":
+		return xrpc.NewError(http.StatusBadRequest, "NotFound", "Repo not found")
+	case "com.atproto.space.getBlob",
+		"com.atproto.space.getLatestCommit",
+		"com.atproto.space.getRecord",
+		"com.atproto.space.getRepo",
+		"com.atproto.space.listBlobs",
+		"com.atproto.space.listRecords",
+		"com.atproto.space.listRepoOps":
+		return xrpc.NewError(http.StatusBadRequest, "RepoNotFound", "Could not find repo for DID: "+did)
+	}
+	return xrpc.NewError(http.StatusForbidden, "AccountNotFound", "Account not found")
+}
+
+func errNoAccountInfo(did string) error {
+	return xrpc.ErrInvalidRequest("Could not find user info for account: " + did)
 }
 
 func errUnverifiedToken(e echo.Context) error {

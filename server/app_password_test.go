@@ -178,7 +178,7 @@ func TestAppPasswordsOutliveTheAccounts(t *testing.T) {
 		if err := s.setRepoTakedown(ctx, acct.Did, true, nil); err != nil {
 			t.Fatal(err)
 		}
-		expectEnded(t, s, "AccountTakedown", sess)
+		expectEnded(t, s, "InvalidRequest AccountTakedown", sess)
 		for _, extra := range []string{`"allowTakendown":false`, `"allowTakendown":true`} {
 			code, body := logIn(s, acct.Handle, app, extra)
 			expectError(t, "signing in to a taken-down account, "+extra, code, body, 401, "AuthenticationRequired", "Invalid identifier or password")
@@ -312,7 +312,7 @@ func TestCreateAppPasswordInAnEndedSession(t *testing.T) {
 					t.Fatal(err)
 				}
 			}},
-			{"account deleted", "ExpiredToken", func(*Session) { mustExec(t, s, "DELETE FROM repos WHERE did = ?", acct.Did) }},
+			{"account deleted", "AccountNotFound", func(*Session) { mustExec(t, s, "DELETE FROM repos WHERE did = ?", acct.Did) }},
 		} {
 			sess := mustCreateSession(t, s, acct.Did)
 			const route = "/xrpc/com.atproto.server.createAppPassword"
