@@ -212,9 +212,9 @@ func countWrites(t *testing.T, s *Server) *atomic.Int64 {
 		}
 	}
 	for _, err := range []error{
-		s.db.Client().Callback().Raw().After("gorm:raw").Register("count-writes", count),
-		s.db.Client().Callback().Create().After("gorm:create").Register("count-writes", count),
-		s.db.Client().Callback().Delete().After("gorm:delete").Register("count-writes", count),
+		watched(s.db.Client()).Callback().Raw().After("gorm:raw").Register("count-writes", count),
+		watched(s.db.Client()).Callback().Create().After("gorm:create").Register("count-writes", count),
+		watched(s.db.Client()).Callback().Delete().After("gorm:delete").Register("count-writes", count),
 	} {
 		if err != nil {
 			t.Fatal(err)

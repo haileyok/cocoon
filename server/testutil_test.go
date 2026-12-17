@@ -312,3 +312,13 @@ func (s *Server) registerSpacesMigration(ctx context.Context, did string, deacti
 func (s *Server) consumeInviteCode(ctx context.Context, code string) (bool, error) {
 	return consumeInviteCode(ctx, s.db, code, "did:plc:"+code)
 }
+
+// watched returns gdb, whose callbacks then see every query: db.ReadAll would go
+// past them. A test that registers one for queries has to use it, or it may
+// find nothing because there was nothing to see.
+func watched(gdb *gorm.DB) *gorm.DB {
+	if pool, ok := gdb.Statement.ConnPool.(*db.SQLitePool); ok {
+		pool.ReadThroughDriver()
+	}
+	return gdb
+}

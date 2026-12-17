@@ -548,7 +548,7 @@ func TestImportCancellation(t *testing.T) {
 				cancel()
 			case "cancel-during": // too late: the rows are changing, and it finishes
 				want, changes = http.StatusOK, true
-				if err := s.db.Client().Callback().Create().After("gorm:create").Register("cancel-import", func(tx *gorm.DB) {
+				if err := watched(s.db.Client()).Callback().Create().After("gorm:create").Register("cancel-import", func(tx *gorm.DB) {
 					if tx.Statement.Table == "records" {
 						cancel()
 					}
@@ -654,7 +654,7 @@ func TestImportSerializesWithWrites(t *testing.T) {
 	c.Request().Body = io.NopCloser(bytes.NewReader(importCAR(t, []cid.Cid{root}, all)))
 	c.Set("repo", repo)
 	paused, resume := make(chan struct{}), make(chan struct{})
-	if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("pause-head", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("pause-head", func(tx *gorm.DB) {
 		if tx.Statement.SQL.String() == "UPDATE repos SET root = ?, rev = ? WHERE did = ?" {
 			close(paused)
 			<-resume

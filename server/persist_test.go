@@ -130,15 +130,15 @@ func TestPruneExpiredIsIndexedAndBatched(t *testing.T) {
 			deletes = append(deletes, tx.Statement.RowsAffected)
 		}
 	}
-	if err := gdb.Callback().Raw().After("gorm:raw").Register("test:prune-raw", record); err != nil {
+	if err := watched(gdb).Callback().Raw().After("gorm:raw").Register("test:prune-raw", record); err != nil {
 		t.Fatal(err)
 	}
-	if err := gdb.Callback().Delete().After("gorm:delete").Register("test:prune-delete", record); err != nil {
+	if err := watched(gdb).Callback().Delete().After("gorm:delete").Register("test:prune-delete", record); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = gdb.Callback().Raw().Remove("test:prune-raw")
-		_ = gdb.Callback().Delete().Remove("test:prune-delete")
+		_ = watched(gdb).Callback().Raw().Remove("test:prune-raw")
+		_ = watched(gdb).Callback().Delete().Remove("test:prune-delete")
 	})
 
 	if err := p.pruneExpired(ctx, time.Now()); err != nil {

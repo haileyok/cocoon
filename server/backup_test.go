@@ -243,7 +243,7 @@ func TestServeWaitsForSnapshotCleanup(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	finish := sync.OnceFunc(func() { close(release) })
 	defer finish()
-	if err := s.db.Client().Callback().Raw().After("gorm:raw").Register("test:slow_snapshot", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Raw().After("gorm:raw").Register("test:slow_snapshot", func(tx *gorm.DB) {
 		if strings.HasPrefix(tx.Statement.SQL.String(), "VACUUM INTO") {
 			close(started)
 			<-release

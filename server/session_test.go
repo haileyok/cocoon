@@ -127,7 +127,7 @@ func TestSessionAuthIsOneQuery(t *testing.T) {
 		sess := mustCreateSession(t, s, acct.Did)
 		var queries atomic.Int64
 		count := func(*gorm.DB) { queries.Add(1) }
-		cb := s.db.Client().Callback()
+		cb := watched(s.db.Client()).Callback()
 		for _, err := range []error{
 			cb.Query().Before("gorm:query").Register("test:count", count),
 			cb.Raw().Before("gorm:raw").Register("test:count", count),

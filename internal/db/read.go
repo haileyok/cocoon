@@ -99,6 +99,11 @@ func (p *SQLitePool) reader(ctx context.Context) *sqliteread.Pool {
 	return p.readers
 }
 
+// ReadThroughDriver makes ReadAll ask the driver from now on, as it does for a
+// database in memory. It is for tests that watch queries with gorm's callbacks,
+// which ReadAll goes past otherwise.
+func (p *SQLitePool) ReadThroughDriver() { p.closeReaders() }
+
 // HasReader tells whether ReadAll has used connections of its own.
 func (p *SQLitePool) HasReader() bool {
 	p.readerMu.RLock()
@@ -106,7 +111,7 @@ func (p *SQLitePool) HasReader() bool {
 	return p.readers != nil
 }
 
-// closeReaders is for when the pool is closed.
+// closeReaders closes the connections for ReadAll, for good.
 func (p *SQLitePool) closeReaders() {
 	p.readerMu.Lock()
 	defer p.readerMu.Unlock()
