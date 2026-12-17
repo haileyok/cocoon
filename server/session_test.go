@@ -278,6 +278,40 @@ func TestUpgradeKeepsSessions(t *testing.T) {
 	})
 }
 
+// Earlier versions stored times in SQLite as text in the server's own zone, and
+// SQL compares them as text. Whatever that zone is, sessions are copied until
+// the moment they expire, and not deleted before.
+func TestUpgradeReadsTimesOfAnyZone(t *testing.T) {
+	for _, hours := range []int{-12, -7, 0, 14} {
+		t.Run(fmt.Sprintf("UTC%+d", hours), func(t *testing.T) {
+			s, _ := setupRefreshTest(t)
+			acct := s.createTestAccount(t, "zone.pds.test")
+			zone := time.FixedZone("", hours*3600)
+			signIn := func(left time.Duration) *Session {
+				sess := legacy{s}.signIn(t, acct.Did, accessScope, time.Now().Add(left-7*24*time.Hour))
+				text := func(at time.Time) string { return at.In(zone).Format("2006-01-02 15:04:05.999999999-07:00") }
+				exp := time.Now().Add(left)
+				mustExec(t, s, "UPDATE refresh_tokens SET created_at = ?, expires_at = ? WHERE token = ?", text(exp.Add(-7*24*time.Hour)), text(exp), sess.RefreshToken)
+				return sess
+			}
+			live, over := signIn(30*time.Minute), signIn(-30*time.Minute)
+			if _, err := s.pruneSessions(context.Background(), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			mustMigrate(t, s)
+			if _, err := s.pruneSessions(context.Background(), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if n := countRows(t, s, "SELECT COUNT(*) FROM session_refresh_tokens WHERE id = ?", tokenClaims(t, over.RefreshToken)["jti"]); n != 0 {
+				t.Error("an expired session was copied")
+			}
+			if code, _, body := refresh(s, live.RefreshToken); code != 200 {
+				t.Errorf("a session with half an hour left: %d %v", code, body)
+			}
+		})
+	}
+}
+
 // A restricted session stays restricted, and can't be refreshed into a whole
 // one after the takedown is lifted.
 func TestUpgradeKeepsTakendownSessionsRestricted(t *testing.T) {
