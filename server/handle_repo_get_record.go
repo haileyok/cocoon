@@ -4,17 +4,10 @@ import (
 	"fmt"
 	"net/http"
 
-	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
-
-type ComAtprotoRepoGetRecordResponse struct {
-	Uri   string         `json:"uri"`
-	Cid   string         `json:"cid"`
-	Value map[string]any `json:"value"`
-}
 
 func (s *Server) handleRepoGetRecord(e echo.Context) error {
 	params, err := xrpc.GetParams(e, "com.atproto.repo.getRecord")
@@ -58,17 +51,16 @@ func (s *Server) handleRepoGetRecord(e echo.Context) error {
 			"Could not locate record: at://"+repo.Did+"/"+collection+"/"+rkey)
 	}
 
-	val, err := lexdata.DecodeStoredRecord(record.Value)
-	if err != nil {
-		s.logger.Warn("stored record is unreadable", "did", record.Did, "collection", record.Nsid, "rkey", record.Rkey, "error", err)
+	var unreadable error
+	err = xrpc.JSONFrom(e, func(b []byte) ([]byte, error) {
+		b, unreadable = appendRecord(b, record.Did, record.Nsid, record.Rkey, record.Cid, record.Value)
+		return b, unreadable
+	})
+	if unreadable != nil {
+		s.logger.Warn("stored record is unreadable", "did", record.Did, "collection", record.Nsid, "rkey", record.Rkey, "error", unreadable)
 		return xrpc.InternalError(e, nil)
 	}
-
-	return e.JSON(http.StatusOK, ComAtprotoRepoGetRecordResponse{
-		Uri:   "at://" + record.Did + "/" + record.Nsid + "/" + record.Rkey,
-		Cid:   record.Cid,
-		Value: val,
-	})
+	return err
 }
 
 // getRecordElsewhere asks an AppView for a record of a repo that isn't served

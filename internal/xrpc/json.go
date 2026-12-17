@@ -20,14 +20,16 @@ type JSONSerializer struct{ echo.DefaultJSONSerializer }
 
 var buffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
+func putBuffer(buf *bytes.Buffer) {
+	if buf.Cap() <= 1<<18 {
+		buf.Reset()
+		buffers.Put(buf)
+	}
+}
+
 func (JSONSerializer) Serialize(e echo.Context, v any, _ string) error {
 	buf := buffers.Get().(*bytes.Buffer)
-	defer func() {
-		if buf.Cap() <= 1<<18 {
-			buf.Reset()
-			buffers.Put(buf)
-		}
-	}()
+	defer putBuffer(buf)
 	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(v); err != nil {
@@ -42,6 +44,22 @@ func (JSONSerializer) Serialize(e echo.Context, v any, _ string) error {
 		h.Set("Content-Type", contentTypeJSON)
 	}
 	return send(e, body, !oauth)
+}
+
+// JSONFrom answers 200 with the JSON that build appends to b, as Context.JSON
+// does with a value. If build returns an error, nothing is written and the
+// error is returned. What it appends to isn't its own after it returns.
+func JSONFrom(e echo.Context, build func(b []byte) ([]byte, error)) error {
+	buf := buffers.Get().(*bytes.Buffer)
+	defer putBuffer(buf)
+	body, err := build(buf.AvailableBuffer())
+	if err != nil {
+		return err
+	}
+	*buf = *bytes.NewBuffer(body) // which may be new memory, to keep instead
+	e.Response().Header().Set("Content-Type", contentTypeJSON)
+	e.Response().Status = http.StatusOK
+	return send(e, body, true)
 }
 
 // Text answers with body as the reference's express does with a string.

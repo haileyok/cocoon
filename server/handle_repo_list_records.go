@@ -2,25 +2,12 @@ package server
 
 import (
 	"fmt"
-	"net/http"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
-
-type ComAtprotoRepoListRecordsResponse struct {
-	Cursor  *string                               `json:"cursor,omitempty"`
-	Records []ComAtprotoRepoListRecordsRecordItem `json:"records"`
-}
-
-type ComAtprotoRepoListRecordsRecordItem struct {
-	Uri   string         `json:"uri"`
-	Cid   string         `json:"cid"`
-	Value map[string]any `json:"value"`
-}
 
 func (s *Server) handleListRecords(e echo.Context) error {
 	params, err := xrpc.GetParams(e, "com.atproto.repo.listRecords")
@@ -60,33 +47,33 @@ func (s *Server) handleListRecords(e echo.Context) error {
 		return xrpc.Write(e, fmt.Errorf("listing records: %w", err))
 	}
 
-	items := []ComAtprotoRepoListRecordsRecordItem{}
-	for _, r := range records {
-		val, err := lexdata.DecodeStoredRecord(r.Value)
-		if err != nil {
-			// Written by an older version and refused by the current reader
-			// (see storedBlobCids). Leave it out rather than fail the page;
-			// the cursor still advances past it.
-			s.logger.Warn("skipping unreadable stored record", "did", r.Did, "collection", r.Nsid, "rkey", r.Rkey, "error", err)
-			continue
+	return xrpc.JSONFrom(e, func(b []byte) ([]byte, error) {
+		b = append(b, '{')
+		// Records are ordered by rkey, and the cursor is the last one's rkey,
+		// as in the reference PDS.
+		if len(records) > 0 {
+			b = append(b, `"cursor":`...)
+			b = lexdata.AppendJSONString(b, records[len(records)-1].Rkey)
+			b = append(b, ',')
 		}
-
-		items = append(items, ComAtprotoRepoListRecordsRecordItem{
-			Uri:   "at://" + r.Did + "/" + r.Nsid + "/" + r.Rkey,
-			Cid:   r.Cid,
-			Value: val,
-		})
-	}
-
-	// Records are ordered by rkey, and the cursor is the last one's rkey, as
-	// in the reference PDS.
-	var newcursor *string
-	if len(records) > 0 {
-		newcursor = to.StringPtr(records[len(records)-1].Rkey)
-	}
-
-	return e.JSON(http.StatusOK, ComAtprotoRepoListRecordsResponse{
-		Cursor:  newcursor,
-		Records: items,
+		b = append(b, `"records":[`...)
+		first := true
+		for _, r := range records {
+			before := b
+			if !first {
+				b = append(b, ',')
+			}
+			var err error
+			if b, err = appendRecord(b, r.Did, r.Nsid, r.Rkey, r.Cid, r.Value); err != nil {
+				// Written by an older version and refused by the current reader
+				// (see storedBlobCids). Leave it out rather than fail the page;
+				// the cursor still advances past it.
+				s.logger.Warn("skipping unreadable stored record", "did", r.Did, "collection", r.Nsid, "rkey", r.Rkey, "error", err)
+				b = before
+				continue
+			}
+			first = false
+		}
+		return append(b, ']', '}'), nil
 	})
 }
