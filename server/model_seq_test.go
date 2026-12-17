@@ -523,6 +523,9 @@ func (w *world) importCAR(a *mAccount, op mOp) (car []byte, recs map[string]*mRe
 	}
 	for _, c := range slices.Sorted(maps.Keys(blocks)) {
 		list = append(list, repomodel.Block{CID: c, Data: blocks[c]})
+		if op.A%4 == 0 { // a CAR may repeat a block
+			list = append(list, repomodel.Block{CID: c, Data: blocks[c]})
+		}
 	}
 	return repomodel.WriteCAR([]repomodel.CID{head}, list), recs
 }
