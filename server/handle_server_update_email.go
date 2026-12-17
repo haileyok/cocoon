@@ -79,7 +79,9 @@ func (s *Server) handleServerUpdateEmail(e echo.Context) error {
 		// not an address, then (after the token check below) one already
 		// held by another account, rather than leaving that to the unique
 		// index, whose violation surfaced as a 500.
-		if err := e.Validate(updateEmailAddress{Email: req.Email}); err != nil {
+		// The validator's email rule has no length bound, and no mailbox has
+		// an address longer than maxEmailBytes.
+		if len(req.Email) > maxEmailBytes || e.Validate(updateEmailAddress{Email: req.Email}) != nil {
 			return e.JSON(400, map[string]string{"error": "InvalidRequest", "message": "This email address is not supported, please use a different email."})
 		}
 		checkAvailable = true
