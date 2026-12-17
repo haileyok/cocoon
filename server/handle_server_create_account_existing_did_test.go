@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -129,7 +130,8 @@ func TestGetServiceAuthRefusesSelfCreateAccount(t *testing.T) {
 			c.Set("scopes", scopes)
 		}
 		if err := s.authorizeEndpoint(c, s.handleServerGetServiceAuth); err != nil {
-			t.Fatalf("getServiceAuth: %v", err)
+			c.Echo().HTTPErrorHandler = xrpc.ErrorHandler
+			c.Error(err)
 		}
 		return rec.Code
 	}
