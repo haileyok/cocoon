@@ -46,7 +46,8 @@ type groupTest struct {
 	calls int // of AfterPersist
 
 	event  func(n int) *firehose.Event
-	unsent string // whose event check doesn't expect to be sent
+	shared func(n int) bool // whether n is a shared write
+	unsent string           // whose event check doesn't expect to be sent
 
 	begin, commit error  // what BEGIN and COMMIT report. A COMMIT that fails takes effect
 	beginning     func() // runs before a BEGIN reports that
@@ -98,7 +99,7 @@ func newGroupTest(t *testing.T) *groupTest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &groupTest{t: t, p: p, d: s.db, event: numbered}
+	g := &groupTest{t: t, p: p, d: s.db, event: numbered, shared: func(int) bool { return false }}
 	if err := s.db.Exec(t.Context(), "CREATE TABLE g (n INTEGER PRIMARY KEY CHECK (n < 1000))", nil).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +122,13 @@ func (g *groupTest) insert(n int) func(context.Context, *db.DB) error {
 }
 
 func numbered(n int) *firehose.Event { return identityEvent(fmt.Sprintf("did:plc:%d", n), "x.test") }
+
+func (g *groupTest) storeOne(ctx context.Context, n int, write func(context.Context, *db.DB) error) error {
+	if g.shared(n) {
+		return g.p.storeShared(ctx, 100, write)
+	}
+	return g.p.persistCommit(ctx, fmt.Sprint(n), 100, g.event(n), write)
+}
 
 // store starts a commit for each of ns while another one is being stored, so that they
 // wait, in this order. finish lets that one go on and returns what became of each.
@@ -147,11 +155,11 @@ func (g *groupTest) store(ns []int, write func(n int) func(context.Context, *db.
 					errs[i] = fmt.Errorf("panicked: %v", v)
 				}
 			}()
-			errs[i] = g.p.persistCommit(ctx(n), fmt.Sprint(n), 100, g.event(n), write(n))
+			errs[i] = g.storeOne(ctx(n), n, write(n))
 		})
 		for waiting := 0; waiting <= i; time.Sleep(100 * time.Microsecond) {
 			g.p.queue.mu.Lock()
-			waiting = len(g.p.queue.waiting)
+			waiting = len(g.p.queue.waiting) + len(g.p.queue.shared)
 			g.p.queue.mu.Unlock()
 		}
 	}
@@ -174,7 +182,9 @@ func (g *groupTest) check(want ...int) {
 	}
 	var dids []string
 	for _, n := range want {
-		dids = append(dids, fmt.Sprintf("did:plc:%d", n))
+		if !g.shared(n) {
+			dids = append(dids, fmt.Sprintf("did:plc:%d", n))
+		}
 	}
 	var stored, sent []string
 	var last int64
@@ -201,8 +211,8 @@ func (g *groupTest) check(want ...int) {
 	if last != g.p.Seq || last != g.p.sentSeq {
 		g.t.Errorf("the last event is %d, and the persister is at %d and %d", last, g.p.Seq, g.p.sentSeq)
 	}
-	if q := &g.p.queue; q.led || len(q.waiting) > 0 {
-		g.t.Errorf("someone leads: %v, and %d wait", q.led, len(q.waiting))
+	if q := &g.p.queue; q.led || len(q.waiting)+len(q.shared) > 0 {
+		g.t.Errorf("someone leads: %v, and %d and %d wait", q.led, len(q.waiting), len(q.shared))
 	}
 	if !g.p.Lk.TryLock() {
 		g.t.Fatal("the numbering lock is held")
@@ -700,6 +710,7 @@ func errText(err error) string {
 func TestCommitGroupsUnderRandomFailures(t *testing.T) {
 	g := newGroupTest(t)
 	groupCommits, groupTime = 5, time.Millisecond
+	g.shared = func(n int) bool { return n%4 == 0 }
 	bad := errors.New("a bad commit")
 	const clients, each = 24, 60
 	var mu sync.Mutex
@@ -723,7 +734,7 @@ func TestCommitGroupsUnderRandomFailures(t *testing.T) {
 							err = errors.New("panicked")
 						}
 					}()
-					return g.p.persistCommit(ctx, fmt.Sprint(n), 1, numbered(n), func(ctx context.Context, tx *db.DB) error {
+					return g.storeOne(ctx, n, func(ctx context.Context, tx *db.DB) error {
 						if err := g.insert(n)(ctx, tx); err != nil {
 							return err
 						}
@@ -780,8 +791,13 @@ func TestCommitGroupsUnderRandomFailures(t *testing.T) {
 		}
 		want = append(want, n)
 	}
+	for n := range stored {
+		if g.shared(n) {
+			want = append(want, n)
+		}
+	}
 	if len(want) != len(stored) {
-		t.Errorf("sent %d, and %d clients heard that theirs is stored", len(want), len(stored))
+		t.Errorf("sent or shared %d, and %d clients heard that theirs is stored", len(want), len(stored))
 	}
 	g.check(want...)
 }

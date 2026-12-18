@@ -153,7 +153,7 @@ func (p *DbPersister) persistLocked(ctx context.Context, store func(*db.DB) ([]*
 			p.Broadcast(e)
 		}
 	}
-	if p.AfterPersist != nil {
+	if p.AfterPersist != nil && len(events) > 0 {
 		p.AfterPersist()
 	}
 	return committing, nil
