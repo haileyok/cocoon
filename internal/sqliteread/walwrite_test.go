@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -47,10 +48,11 @@ func walWriter(t testing.TB) string {
 	return name
 }
 
-// writeCalls returns how many system calls for writing this process has made.
+// writeCalls returns how many system calls for writing this thread has made. Those of the
+// process would have what Go and other tests write meanwhile.
 func writeCalls(t testing.TB) (n int) {
 	t.Helper()
-	b, err := os.ReadFile("/proc/self/io")
+	b, err := os.ReadFile("/proc/thread-self/io")
 	if err != nil {
 		t.Skip(err)
 	}
@@ -62,6 +64,8 @@ func writeCalls(t testing.TB) (n int) {
 }
 
 func TestWALWriterCalls(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	for _, tc := range []struct{ rows, most int }{{1, 1}, {10, 1}, {28, 1}, {200, 7}} {
 		for _, sync := range []string{"NORMAL", "FULL"} {
 			w := walConn(t, filepath.Join(t.TempDir(), "x.db"), walWriter(t), sync)
@@ -71,8 +75,8 @@ func TestWALWriterCalls(t *testing.T) {
 			before := writeCalls(t)
 			// Each on a page of its own, beside at most two of the tree.
 			mustExec(t, w, "WITH RECURSIVE n(k) AS (VALUES(1) UNION ALL SELECT k + 1 FROM n WHERE k < ?) INSERT INTO t SELECT k, zeroblob(4000) FROM n", tc.rows)
-			if n := writeCalls(t) - before; n > tc.most {
-				t.Errorf("%s: %d calls to write %d pages, want at most %d", sync, n, tc.rows, tc.most)
+			if n := writeCalls(t) - before; n < 1 || n > tc.most {
+				t.Errorf("%s: %d calls to write %d pages, want 1 to %d", sync, n, tc.rows, tc.most)
 			}
 		}
 	}
