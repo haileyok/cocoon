@@ -17,11 +17,14 @@ const (
 	// they lie in the table: that saves reading a page twice, and a spinning disk long
 	// ways. The export has to wait for the first of them, so it isn't more.
 	exportWindow = 1024
-	// exportPart is how many of them one query reads.
-	exportPart = 16
+	// exportPart is how many of them one query reads at most. A small window is read in
+	// smaller parts, so that there are some to read at once.
+	exportPart    = 16
+	exportMinPart = 4
 	// exportLook is after how many blocks an export looks whether it had to read
-	// from the disk.
-	exportLook = 64
+	// from the disk. The first time it's sooner: most accounts are small.
+	exportLook      = 64
+	exportFirstLook = 16
 )
 
 var (
@@ -79,7 +82,7 @@ func newExportAhead(ctx context.Context, s *Server, did, since string) *exportAh
 // next is called after each row that the export has read.
 func (a *exportAhead) next() {
 	a.rows++
-	if a.rows%exportLook != 0 {
+	if a.rows%exportLook != 0 && a.rows != exportFirstLook {
 		return
 	}
 	a.at.Store(a.rows)
@@ -120,7 +123,8 @@ func (a *exportAhead) run() {
 		next := make(chan []int64, 1)
 		go func() { next <- a.list() }()
 		var fromDisk atomic.Bool
-		for part := range slices.Chunk(window, exportPart) {
+		size := min(exportPart, max(exportMinPart, len(window)/readLimitMost))
+		for part := range slices.Chunk(window, size) {
 			if a.s.exportReads.take(a.ctx) != nil {
 				break
 			}

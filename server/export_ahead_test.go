@@ -154,11 +154,11 @@ func TestColdExportReadsAhead(t *testing.T) {
 	pages.Store(1)
 	if err := s.writeRepoCAR(t.Context(), &eachBlock{w: &cold, row: func(i int) error {
 		// The head comes first and once, so a block has at most one place more here.
-		if i > exportLook && i < len(rows) && !waitFor(t, "a block to be read ahead", func() bool { return seen.has(rows[i]) }) {
+		if i > exportFirstLook && i < len(rows) && !waitFor(t, "a block to be read ahead", func() bool { return seen.has(rows[i]) }) {
 			return errors.New("not read ahead")
 		}
-		if i == exportLook+2 {
-			ahead := rows[exportLook : exportLook+3*exportWindow]
+		if i == exportFirstLook+2 {
+			ahead := rows[exportFirstLook : exportFirstLook+3*exportWindow]
 			waitFor(t, "three windows", func() bool { return seen.has(ahead...) })
 			time.Sleep(20 * time.Millisecond)
 			seen.are(t, ahead)
@@ -167,7 +167,7 @@ func TestColdExportReadsAhead(t *testing.T) {
 	}}, did, ""); err != nil {
 		t.Fatal(err)
 	}
-	seen.are(t, rows[exportLook:])
+	seen.are(t, rows[exportFirstLook:])
 	if !bytes.Equal(warm.Bytes(), cold.Bytes()) {
 		t.Error("the CAR is another one than without reading ahead")
 	}
@@ -190,14 +190,14 @@ func TestColdExportReadsAheadSince(t *testing.T) {
 	seen := watchReads(s)
 	pretendDisk(t, 1)
 	if err := s.writeRepoCAR(t.Context(), &eachBlock{w: io.Discard, row: func(i int) error {
-		if i > exportLook && i < newer {
+		if i > exportFirstLook && i < newer {
 			waitFor(t, "a block to be read ahead", func() bool { return seen.has(rows[i]) })
 		}
 		return nil
 	}}, did, since); err != nil {
 		t.Fatal(err)
 	}
-	seen.are(t, rows[exportLook:newer])
+	seen.are(t, rows[exportFirstLook:newer])
 }
 
 // Once the blocks ahead are in memory nothing more is read ahead, and when the export
@@ -213,15 +213,15 @@ func TestExportReadsAheadOnlyWhatIsCold(t *testing.T) {
 	const again = 4000
 	if err := s.writeRepoCAR(t.Context(), &eachBlock{w: io.Discard, row: func(i int) error {
 		switch i {
-		case exportLook + 2:
+		case exportFirstLook + 2:
 			waitFor(t, "the first window", func() bool {
 				s.exportReads.mu.Lock()
 				defer s.exportReads.mu.Unlock()
-				return s.exportReads.busy == 0 && seen.has(rows[exportLook:exportLook+exportWindow]...)
+				return s.exportReads.busy == 0 && seen.has(rows[exportFirstLook:exportFirstLook+exportWindow]...)
 			})
 			time.Sleep(50 * time.Millisecond) // and that it notices
 		case again:
-			seen.are(t, rows[exportLook:exportLook+exportWindow])
+			seen.are(t, rows[exportFirstLook:exportFirstLook+exportWindow])
 			seen.mu.Lock()
 			clear(seen.times)
 			seen.mu.Unlock()
