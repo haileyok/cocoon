@@ -295,6 +295,29 @@ func TestExportOnSlowDiskReadsNothingAhead(t *testing.T) {
 	seen.are(t, nil)
 }
 
+// It ends when the disk becomes slow meanwhile.
+func TestExportStopsWhenTheDiskSlowsDown(t *testing.T) {
+	s, did, rows := exportServer(t, 6000)
+	seen := watchReads(s)
+	pretendDisk(t, 1)
+	s.exportReads.reading = func(ids []int64) {
+		seen.add(ids)
+		s.exportReads.saw(1, 100*time.Second)
+	}
+	enough := errors.New("enough")
+	if err := s.writeRepoCAR(t.Context(), &eachBlock{w: io.Discard, row: func(i int) error {
+		if i < exportFirstLook+2 {
+			return nil
+		}
+		waitFor(t, "the first window", func() bool { return seen.has(rows[exportFirstLook : exportFirstLook+exportWindow]...) })
+		time.Sleep(50 * time.Millisecond)
+		return enough
+	}}, did, ""); !errors.Is(err, enough) {
+		t.Fatal(err)
+	}
+	seen.are(t, rows[exportFirstLook:exportFirstLook+exportWindow])
+}
+
 // Reading ahead reads all of each block, also what is on overflow pages.
 func TestExportAheadReadsWholeBlocks(t *testing.T) {
 	read := func() (n int64) { // so far by this thread, whether from the disk or not
