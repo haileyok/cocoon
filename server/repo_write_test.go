@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/internal/repomodel"
 	"github.com/haileyok/cocoon/models"
@@ -262,11 +263,20 @@ func TestFailedCheckKeepsAnswer(t *testing.T) {
 // An imported record can have the bytes of one of the repo's tree nodes, of now or
 // of later. Its block is still needed when one of the two goes.
 func TestRecordsThatAreTreeNodes(t *testing.T) {
-	eachBackend(t, func(t *testing.T, backend string) {
+	eachDatabase(t, func(t *testing.T, backend string, newServer func(*testing.T) *Server) {
 		seeds := uint64(12)
-		newServer := newTestServer
 		if backend == "postgres" {
 			seeds = 4
+		}
+		recordsThatAreTreeNodes(t, seeds, newServer)
+	})
+}
+
+// eachDatabase runs a test with servers on SQLite and on PostgreSQL.
+func eachDatabase(t *testing.T, run func(t *testing.T, backend string, newServer func(*testing.T) *Server)) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		newServer := newTestServer
+		if backend == "postgres" {
 			m, err := newModelPostgres(t)
 			if err != nil {
 				t.Fatal(err)
@@ -280,7 +290,7 @@ func TestRecordsThatAreTreeNodes(t *testing.T) {
 				return s
 			}
 		}
-		recordsThatAreTreeNodes(t, seeds, newServer)
+		run(t, backend, newServer)
 	})
 }
 
@@ -565,6 +575,43 @@ func TestDamageInACheckedRepo(t *testing.T) {
 		mustApply(t, s, did, op(OpTypeDelete, "a"), op(OpTypeDelete, "b"))
 		checkLinks(t, s, did)
 	})
+}
+
+// The column allows a block without a rev. One more link to it counts all the same:
+// with a count too low, deleting one link would take the block from the other.
+func TestStoredBlockWithoutARev(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, _ string, newServer func(*testing.T) *Server) {
+		s := newServer(t)
+		s.evtman = s.newTestEvtman(t)
+		s.repoman = NewRepoMan(s)
+		acct := s.createTestAccount(t, "alice.pds.test")
+		s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+		op := func(typ OpType, key string) Op {
+			o := Op{Type: typ, Collection: "app.bsky.feed.post", Rkey: &key}
+			if typ == OpTypeCreate {
+				o.Record = rmPostRecord("same")
+			}
+			return o
+		}
+		mustApply(t, s, acct.Did, op(OpTypeCreate, "a"))
+		if err := s.db.Client().Exec("UPDATE blocks SET rev = NULL WHERE did = ?", acct.Did).Error; err != nil {
+			t.Fatal(err)
+		}
+		mustApply(t, s, acct.Did, op(OpTypeCreate, "b"))
+		mustApply(t, s, acct.Did, op(OpTypeDelete, "a"))
+		checkLinks(t, s, acct.Did)
+	})
+}
+
+// If the database says that some blocks were stored already, but none of them turns
+// up, the links can't be counted.
+func TestStoreBlocksRefusesToMiscount(t *testing.T) {
+	b := []byte("block")
+	c := repoChange{did: "did:plc:a", rev: "2", blocks: []carutil.Block{{CID: cbor.ComputeCID(cbor.CodecRaw, b), Data: b}}}
+	err := c.storeBlocks(func(string, ...any) (int64, error) { return 0, nil })
+	if err == nil {
+		t.Error("stored a commit with a block that is neither new nor stored")
+	}
 }
 
 // SQLite looks blocks and counts up by CID, also when its statistics say that an

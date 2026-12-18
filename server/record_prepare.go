@@ -123,8 +123,13 @@ func withMember(object []byte, member string) []byte {
 }
 
 // prepareRecordMap readies a record built inside the server. The JSON round
-// trip turns its Go values into data model ones.
+// trip turns its Go values into data model ones. Like a client's, it needs a
+// $type: without one its bytes could also be a tree node's, and
+// repoChange.storeBlocks counts on that not happening.
 func prepareRecordMap(record MarshalableMap) (*preparedRecord, error) {
+	if t, _ := record["$type"].(string); t == "" {
+		return nil, invalidWriteError("Record has no $type")
+	}
 	raw, err := json.Marshal(record)
 	if err != nil {
 		return nil, err

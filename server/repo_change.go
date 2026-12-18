@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -36,7 +37,10 @@ type repeatedRecords struct {
 	counts map[cbor.CID]int32
 	// fresh are the records that the commit links and the write found no other
 	// link to, with the number of keys it gives them. If such a block is stored
-	// already, it has another link.
+	// already, it has another link. None of them is also a node or the commit of
+	// the same write, whose link would be missing here: a record that a write
+	// puts has a $type, and those have none. See prepareRecord and
+	// prepareRecordMap.
 	fresh map[cbor.CID]int32
 	// known are the blocks among those written whose links don't change or are in
 	// counts. Any other that is stored already is a record that is now a tree
@@ -105,7 +109,7 @@ func (c *repoChange) storeBlocks(exec execFunc) error {
 		if int64(len(c.blocks)-len(stored)) == inserted {
 			break // the others are new
 		}
-		n, err := exec("UPDATE blocks SET rev = ?, value = ? WHERE did = ? AND cid = ? AND rev <> ?", c.rev, b.Data, c.did, b.CID.Bytes(), c.rev)
+		n, err := exec("UPDATE blocks SET rev = ?, value = ? WHERE did = ? AND cid = ? AND rev IS DISTINCT FROM ?", c.rev, b.Data, c.did, b.CID.Bytes(), c.rev)
 		if err != nil {
 			return err
 		}
@@ -113,6 +117,9 @@ func (c *repoChange) storeBlocks(exec execFunc) error {
 			continue
 		}
 		stored[b.CID] = true
+	}
+	if int64(len(c.blocks)-len(stored)) != inserted {
+		return fmt.Errorf("%d of a commit's %d blocks are new and %d were stored already", inserted, len(c.blocks), len(stored))
 	}
 	for _, b := range c.blocks {
 		links := r.fresh[b.CID]
