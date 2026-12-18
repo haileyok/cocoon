@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -107,5 +109,41 @@ func TestLogCheckpointFailure(t *testing.T) {
 	}
 	if got.Level != "ERROR" || got.Error != "database or disk is full" || got.RetryIn != "1m0s" || got.WalMB != 5 || got.NotCopiedMB != 5 || !strings.Contains(got.Msg, "keeps growing") {
 		t.Errorf("logged %s", out.Bytes())
+	}
+}
+
+// So does a WAL that can't be synced.
+func TestLogWALSyncFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	conn, err := gorm.Open(SQLiteDialector(path, false), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"PRAGMA journal_mode = WAL", "CREATE TABLE big (v TEXT)"} {
+		if err := conn.Exec(q).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(path + "-wal"); err != nil {
+		t.Fatal(err)
+	}
+	logged, out := io.Pipe()
+	s := &Server{db: db.NewDB(conn), logger: slog.New(slog.NewJSONHandler(out, nil))}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	go func() {
+		s.walSyncRoutine(ctx)
+		out.Close()
+	}()
+	var got struct{ Level, Msg, Error, RetryIn string }
+	if err := json.NewDecoder(logged).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Level != "ERROR" || got.Error == "" || got.RetryIn != "1m0s" || !strings.Contains(got.Msg, "power loss") {
+		t.Errorf("logged %+v", got)
+	}
+	cancel()
+	if n, err := logged.Read(make([]byte, 1)); n != 0 || err != io.EOF {
+		t.Error("the routine did not stop")
 	}
 }

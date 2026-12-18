@@ -120,8 +120,10 @@ For SQLite (default):
 COCOON_DB_TYPE="sqlite"
 COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # Optional: fsync on every commit (SQLite synchronous=FULL). The default,
-# NORMAL, is what the reference PDS runs; with it a power loss or OS crash
-# can roll back the last few commits, but never corrupts the database.
+# NORMAL, is what the reference PDS runs. With it Cocoon has the disk write the
+# log about a second after something was written, and nobody waits for that. A
+# power loss or OS crash can take the writes of the last second with it, or of
+# some more on a disk that can't keep up, but never corrupts the database.
 # With FULL, writers wait now and then while the write-ahead log is copied into
 # the database, for up to 2.5 seconds on a slow disk. On one that proves fast enough
 # that happens in the background.

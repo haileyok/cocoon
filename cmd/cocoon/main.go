@@ -59,7 +59,7 @@ func main() {
 			},
 			&cli.BoolFlag{
 				Name:    "sqlite-synchronous-full",
-				Usage:   "Run SQLite with synchronous=FULL (an fsync on every commit) instead of the default NORMAL, as the reference PDS's PDS_SQLITE_SYNCHRONOUS_FULL does. With NORMAL a power loss or OS crash can roll back the last commits; the database is not corrupted either way. With FULL, writers wait now and then while the write-ahead log is copied into the database, for up to 2.5 seconds on a slow disk. On one that proves fast enough that happens in the background.",
+				Usage:   "Run SQLite with synchronous=FULL (an fsync on every commit) instead of the default NORMAL, as the reference PDS's PDS_SQLITE_SYNCHRONOUS_FULL does. With NORMAL the disk writes the log about a second after something was written, and a power loss or OS crash can take the writes of the last second with it, or of some more on a disk that can't keep up; the database is not corrupted either way. With FULL, writers wait now and then while the write-ahead log is copied into the database, for up to 2.5 seconds on a slow disk. On one that proves fast enough that happens in the background.",
 				EnvVars: []string{"COCOON_SQLITE_SYNCHRONOUS_FULL"},
 			},
 			&cli.StringFlag{
