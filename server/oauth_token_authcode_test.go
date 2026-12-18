@@ -20,6 +20,7 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/lexschema"
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
@@ -773,12 +774,12 @@ func TestOauthCodeExchangeConcurrentValidExchanges(t *testing.T) {
 	if err := s.db.Create(ctx, &auth, nil).Error; err != nil {
 		t.Fatal(err)
 	}
-	// Hold each exchange at the statement that consumes the code until both
-	// have reached it.
+	// Hold each exchange, once it has found the code, until the other one has
+	// too.
 	var arrivals atomic.Int32
 	bothArrived := make(chan struct{})
 	hold := func(tx *gorm.DB) {
-		if !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM oauth_authorization_requests") {
+		if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.did, r.created_at") {
 			return
 		}
 		if n := arrivals.Add(1); n <= 2 {
@@ -791,10 +792,10 @@ func TestOauthCodeExchangeConcurrentValidExchanges(t *testing.T) {
 			}
 		}
 	}
-	if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("hold-code-consume", hold); err != nil {
+	if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("hold-exchange", hold); err != nil {
 		t.Fatal(err)
 	}
-	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("hold-code-consume", hold); err != nil {
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("hold-exchange", hold); err != nil {
 		t.Fatal(err)
 	}
 	// Whoever consumes the code waits in scope resolution until the other has
@@ -833,7 +834,7 @@ func TestOauthCodeExchangeConcurrentValidExchanges(t *testing.T) {
 		responses = append(responses, <-results)
 	}
 	if n := arrivals.Load(); n < 2 {
-		t.Fatalf("only %d exchange reached the consume", n)
+		t.Fatalf("only %d exchange found the code", n)
 	}
 	wins := 0
 	for _, w := range responses {
@@ -1005,21 +1006,17 @@ func TestOauthCodeExchangeLostRaceRevokesSession(t *testing.T) {
 			s, account := endpointTestServer(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			sqlDB, err := s.db.Client().DB()
-			if err != nil {
-				t.Fatal(err)
-			}
-			sqlDB.SetMaxOpenConns(1)
 			auth, form := authorizationCodeFixture(t, s, account)
 			if err := s.db.Create(ctx, &auth, nil).Error; err != nil {
 				t.Fatal(err)
 			}
-			// Once both exchanges have reached the consume, the first goes
-			// ahead; the second waits there until the first has its session.
+			// Once both exchanges have found the code, the first goes ahead. The
+			// second waits, before it uses the code up, until the first has its
+			// session.
 			var arrivals atomic.Int32
 			bothArrived, releaseLoser := make(chan struct{}), make(chan struct{})
 			hold := func(tx *gorm.DB) {
-				if !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM oauth_authorization_requests") {
+				if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.did, r.created_at") {
 					return
 				}
 				switch arrivals.Add(1) {
@@ -1036,10 +1033,10 @@ func TestOauthCodeExchangeLostRaceRevokesSession(t *testing.T) {
 					}
 				}
 			}
-			if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("hold-code-consume", hold); err != nil {
+			if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("hold-exchange", hold); err != nil {
 				t.Fatal(err)
 			}
-			if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("hold-code-consume", hold); err != nil {
+			if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("hold-exchange", hold); err != nil {
 				t.Fatal(err)
 			}
 			reqCtx, disconnect := context.WithCancel(ctx)
@@ -1062,11 +1059,18 @@ func TestOauthCodeExchangeLostRaceRevokesSession(t *testing.T) {
 			if winner.Code != 200 || countOauthTokens(t, s) != 1 {
 				t.Fatalf("winner: %d %s, %d sessions", winner.Code, winner.Body.String(), countOauthTokens(t, s))
 			}
-			if loser == "disconnected" {
-				disconnect()
-			}
-			close(releaseLoser)
-			w := <-results
+			var w *httptest.ResponseRecorder
+			inOrder(t, s, func() {
+				close(releaseLoser)
+				w = <-results
+			}, func() {
+				if loser == "disconnected" {
+					disconnect()
+				}
+				if err := s.evtpersister.storeShared(ctx, 0, func(context.Context, *db.DB) error { return nil }); err != nil {
+					t.Error(err)
+				}
+			})
 			if loser == "connected" {
 				assertInvalidGrant(t, w)
 			}

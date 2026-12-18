@@ -198,7 +198,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /oauth/authorize":                                         {stmts: 3, locks: 1, loops: 0},
 	"POST /oauth/authorize":                                        {stmts: 3, locks: 1, loops: 0},
 	"POST /oauth/authorize (reject)":                               {stmts: 2, locks: 1, loops: 0},
-	"POST /oauth/token (code)":                                     {stmts: 7, locks: 2, loops: 0},
+	"POST /oauth/token (code)":                                     {stmts: 9, locks: 2, loops: 0}, // with a BEGIN and COMMIT of the group that uses up the code
 	"POST /oauth/token (refresh)":                                  {stmts: 6, locks: 1, loops: 0},
 	"POST /oauth/revoke":                                           {stmts: 2, locks: 1, loops: 0},
 	"GET /account":                                                 {stmts: 3, locks: 0, loops: 0},
