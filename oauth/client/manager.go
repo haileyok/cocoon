@@ -6,16 +6,20 @@ import (
 	"net/http"
 	"time"
 
-	cache "github.com/go-pkgz/expirable-cache/v3"
+	"github.com/haileyok/cocoon/internal/untrusted"
 )
 
 const userAgent = "Cocoon (+https://github.com/haileyok/cocoon)"
 
+// cacheLimits are what is kept of clients' metadata, and as much again of their keys.
+// Real ones take a few KB. One that isn't kept is fetched each time.
+var cacheLimits = untrusted.Limits{Entries: 500, Bytes: 16 << 20, EntryBytes: 128 << 10}
+
 type Manager struct {
 	cli           *http.Client
 	logger        *slog.Logger
-	jwksCache     cache.Cache[string, []Key]
-	metadataCache cache.Cache[string, *Metadata]
+	jwksCache     *untrusted.Cache[[]Key]
+	metadataCache *untrusted.Cache[*Metadata]
 }
 
 type ManagerArgs struct {
@@ -32,14 +36,11 @@ func NewManager(args ManagerArgs) *Manager {
 		args.Cli = http.DefaultClient
 	}
 
-	jwksCache := cache.NewCache[string, []Key]().WithLRU().WithMaxKeys(500).WithTTL(5 * time.Minute)
-	metadataCache := cache.NewCache[string, *Metadata]().WithLRU().WithMaxKeys(500).WithTTL(5 * time.Minute)
-
 	return &Manager{
 		cli:           withoutRedirects(args.Cli),
 		logger:        args.Logger,
-		jwksCache:     jwksCache,
-		metadataCache: metadataCache,
+		jwksCache:     untrusted.NewCache[[]Key](cacheLimits),
+		metadataCache: untrusted.NewCache[*Metadata](cacheLimits),
 	}
 }
 
@@ -91,7 +92,7 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 			return nil, err
 		}
 
-		metadata, err = parseMetadata(u.href(), b)
+		err = untrusted.Decode(ctx, len(b), func() (err error) { metadata, err = parseMetadata(u.href(), b); return err })
 		if err != nil {
 			return nil, err
 		}
@@ -99,7 +100,8 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 			return nil, err
 		}
 
-		cm.metadataCache.Set(u.href(), metadata, 10*time.Minute)
+		kept, n := untrusted.Compact(metadata)
+		cm.metadataCache.Put(u.href(), kept, n, 10*time.Minute)
 	}
 
 	if metadata.ClientID != clientId {
@@ -122,10 +124,12 @@ func (cm *Manager) getClientKeys(ctx context.Context, jwksURI string) ([]Key, er
 	if err != nil {
 		return nil, err
 	}
-	keys, err := parseJWKS(b)
+	var keys []Key
+	err = untrusted.Decode(ctx, len(b), func() (err error) { keys, err = parseJWKS(b); return err })
 	if err != nil {
 		return nil, err
 	}
-	cm.jwksCache.Set(jwksURI, keys, 5*time.Minute)
+	kept, n := untrusted.Compact(keys)
+	cm.jwksCache.Put(jwksURI, kept, n, 5*time.Minute)
 	return keys, nil
 }
