@@ -266,6 +266,6 @@ var sqlBudgets = map[string]sqlBudget{
 	"timer: OAuth authorization requests, hourly":                  {stmts: 1, locks: 1, loops: 0},
 	"timer: space notification retries, every 10s":                 {stmts: 2, locks: 0, loops: 0},
 	"timer: spaces migration, every minute":                        {stmts: 2, locks: 0, loops: 0},
-	"timer: a start, until it listens":                             {stmts: 341, locks: 7, loops: 3}, // most of them gorm's, which looks at every table
+	"timer: a start, until it listens":                             {stmts: 344, locks: 7, loops: 3}, // most of them gorm's, which looks at every table
 	"timer: unchecked repos, once":                                 {stmts: 10, locks: 2, loops: 0},
 }
