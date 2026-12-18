@@ -256,13 +256,22 @@ func readPage(limit int, read func(limit int) (*sqliteread.Rows, error)) (*sqlit
 // listRecords pages a repo's records, newest rkey first: the uri, collection,
 // rkey, CID and value of each. With excludeValues the values are NULL, and not
 // read.
+//
+// The records of a collection are a range of URIs, as in the reference. With a
+// condition on the column it would go through those of the others as well: the
+// index is for the space.
 func (st *spaceStore) listRecords(uri string, limit int, cursor string, collection string, excludeValues bool) (*sqliteread.Rows, error) {
 	which := spaceRecordsQuery{postgres: st.isPostgres(), noValues: excludeValues, collection: collection != "", after: cursor != ""}
 	args := []any{st.did, uri}
 	if which.collection {
-		args = append(args, collection)
-	}
-	if which.after {
+		// '0' comes after '/'.
+		in := uri + "/" + st.did + "/" + collection
+		end := in + "0"
+		if which.after && cursor < end {
+			end = cursor
+		}
+		args, which.after = append(args, in+"/", end), false
+	} else if which.after {
 		args = append(args, cursor)
 	}
 	return st.readAll(spaceRecordsQueries[which], append(args, limit)...)
@@ -275,13 +284,16 @@ var spaceRecordsQueries = func() map[spaceRecordsQuery]*sqliteread.Query {
 	m := map[spaceRecordsQuery]*sqliteread.Query{}
 	for i := range 16 {
 		which := spaceRecordsQuery{i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0}
+		if which.collection && which.after {
+			continue // the cursor is the end of the range
+		}
 		uri, value := byBytes("uri", which.postgres), "value"
 		if which.noValues {
 			value = "NULL"
 		}
 		q := "SELECT uri, collection, rkey, cid, " + value + " FROM space_records WHERE did = ? AND space = ?"
 		if which.collection {
-			q += " AND collection = ?"
+			q += " AND " + uri + " > ? AND " + uri + " < ?"
 		}
 		if which.after {
 			q += " AND " + uri + " < ?"
@@ -470,7 +482,7 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 			}
 			c := w.Record.Cid
 			cur = &c
-			if err := st.setRecordBlobs(w.Uri, w.Blobs); err != nil {
+			if err := st.setRecordBlobs(uri, w.Uri, w.Blobs); err != nil {
 				return nil, err
 			}
 			for _, b := range w.Blobs {
@@ -526,12 +538,12 @@ func (st *spaceStore) ensureRepo(ref space.Ref) error {
 }
 
 // setRecordBlobs replaces the blobs a space record references.
-func (st *spaceStore) setRecordBlobs(recordURI string, blobs []lexdata.Blob) error {
+func (st *spaceStore) setRecordBlobs(uri, recordURI string, blobs []lexdata.Blob) error {
 	if err := st.db.Where("record_uri = ?", recordURI).Delete(&models.SpaceRecordBlob{}).Error; err != nil {
 		return err
 	}
 	for _, b := range blobs {
-		if err := st.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.SpaceRecordBlob{Did: st.did, BlobCid: b.Ref.String(), RecordUri: recordURI}).Error; err != nil {
+		if err := st.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.SpaceRecordBlob{Did: st.did, BlobCid: b.Ref.String(), RecordUri: recordURI, Space: uri}).Error; err != nil {
 			return err
 		}
 	}
@@ -561,20 +573,21 @@ func (st *spaceStore) deleteSpace(uri string) error {
 
 // dropSpaceBlobRefs removes the blob references of this account's records in a
 // space, leaving those in the keep collections, and returns the blobs that
-// were referenced, for the caller to collect once the records are gone.
+// were referenced, for the caller to collect once the records are gone. It gives
+// the references no account: SQLite would go through all of the account's.
 func (st *spaceStore) dropSpaceBlobRefs(uri string, keep []string) ([]string, error) {
 	where := "record_uri IN (SELECT uri FROM space_records WHERE did = ? AND space = ?"
-	args := []any{st.did, st.did, uri}
+	args := []any{st.did, uri}
 	if len(keep) > 0 {
 		where += " AND collection NOT IN ?"
 		args = append(args, keep)
 	}
 	where += ")"
 	var cids []string
-	if err := st.db.Raw("SELECT DISTINCT blob_cid FROM space_record_blobs WHERE did = ? AND "+where, args...).Scan(&cids).Error; err != nil {
+	if err := st.db.Raw("SELECT DISTINCT blob_cid FROM space_record_blobs WHERE "+where, args...).Scan(&cids).Error; err != nil {
 		return nil, err
 	}
-	return cids, st.db.Exec("DELETE FROM space_record_blobs WHERE did = ? AND "+where, args...).Error
+	return cids, st.db.Exec("DELETE FROM space_record_blobs WHERE "+where, args...).Error
 }
 
 // buildCommit is the repo's current commit. Nil when the repo has never been

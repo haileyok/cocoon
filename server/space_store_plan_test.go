@@ -29,6 +29,8 @@ func TestSpaceListRecordsUsesIndex(t *testing.T) {
 		}
 		if p := fmt.Sprint(plan); !strings.Contains(p, "idx_space_record_uri") || strings.Contains(p, "TEMP B-TREE") {
 			t.Errorf("%+v: plan %s, want idx_space_record_uri with no sort", which, p)
+		} else if which.collection && !strings.Contains(p, "(did=? AND space=? AND uri>? AND uri<?)") {
+			t.Errorf("%+v: plan %s goes through the other collections too", which, p)
 		}
 	}
 }

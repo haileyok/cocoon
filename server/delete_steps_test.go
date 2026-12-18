@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
@@ -112,7 +113,9 @@ func TestDeleteInSteps(t *testing.T) {
 			cancel()
 		}
 		return nil
-	}); !errors.Is(err, context.Canceled) || n > 7 {
+	}); !errors.Is(err, context.Canceled) && !errors.Is(err, sql.ErrTxDone) || n > 7 {
+		// ErrTxDone: database/sql had rolled the step back before it was to be
+		// committed.
 		t.Errorf("%d deleted and error %v after the context ended in the third step", n, err)
 	}
 

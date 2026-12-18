@@ -268,21 +268,31 @@ func TestWALChild(t *testing.T) {
 		fmt.Println("holder", lock.Type != syscall.F_UNLCK, lock.Pid)
 	case "die": // between a checkpoint and the sync that follows it
 		p := openPool(t, path)
-		p.longWAL = 300
-		writePages(t, p, 1)
-		p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (total, copied int, err error) {
-			total, copied, err = checkpoint(ctx, conn, mode)
-			writePages(t, p, 1) // so SQLite has no reason to sync
-			return total, copied, err
+		write := func(n int) {
+			writePages(t, p, 1)
+			fmt.Println("wrote", n)
 		}
+		for n := range 60 {
+			write(n)
+		}
+		// The checkpoint can't copy what is written after this read began. So SQLite
+		// doesn't sync, and the WAL doesn't start over.
+		rows, err := p.QueryContext(t.Context(), "SELECT v FROM big")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			t.Fatal(rows.Err())
+		}
+		write(60)
 		p.syncFile = func() error {
 			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
 			return nil
 		}
 		keepCheckpointed(t, p, 50)
-		for n := 2; n < 2000; n++ { // an end, or a failure would fill the disk
-			writePages(t, p, 1)
-			fmt.Println("wrote", n)
+		for n := 61; n < 2000; n++ { // an end, or a failure would fill the disk
+			write(n)
 		}
 		t.Fatal("nothing was synced")
 	}
@@ -332,8 +342,8 @@ func TestKilledBeforeSync(t *testing.T) {
 	if err := p.QueryRowContext(t.Context(), "PRAGMA integrity_check").Scan(&check); err != nil {
 		t.Fatal(err)
 	}
-	if wrote < 50 || rows < wrote+1 || check != "ok" {
-		t.Errorf("%d rows were written, %d are there: %s", wrote+1, rows, check)
+	if wrote <= 60 || rows < wrote || check != "ok" {
+		t.Errorf("%d rows were written, %d are there: %s", wrote, rows, check)
 	}
 }
 

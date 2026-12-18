@@ -962,6 +962,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := dropUnusedRecordIndexes(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
 	}
+	if err := dropReplacedIndexes(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("dropping replaced indexes failed: %w", err))
+	}
 	if err := migrateBacklinks(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
@@ -1020,6 +1023,29 @@ func dropUnusedRecordIndexes(gdb *gorm.DB) error {
 		}
 		if err := m.DropIndex(&models.Record{}, name); err != nil {
 			return fmt.Errorf("dropping %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// replacedIndexes are indexes older versions created on an account's sessions.
+// The one that takes the place of each starts with the same column.
+var replacedIndexes = []struct {
+	model    any
+	name, by string
+}{
+	{&models.Session{}, "idx_sessions_did", "idx_sessions_did_app_password"},
+	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_did", "idx_session_refresh_tokens_did_session"},
+}
+
+// dropReplacedIndexes drops replacedIndexes where the new one exists.
+func dropReplacedIndexes(gdb *gorm.DB) error {
+	for _, i := range replacedIndexes {
+		if !gdb.Migrator().HasIndex(i.model, i.by) {
+			continue
+		}
+		if err := gdb.Exec("DROP INDEX IF EXISTS " + i.name).Error; err != nil {
+			return fmt.Errorf("dropping %s: %w", i.name, err)
 		}
 	}
 	return nil
