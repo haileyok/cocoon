@@ -241,6 +241,19 @@ func checkBlockCount(t *testing.T, s *Server, did string) {
 	}
 }
 
+// statusRefused tells whether checkAccountStatus gives an error instead of a wrong count.
+func statusRefused(t *testing.T, s *Server, did string) bool {
+	t.Helper()
+	repo, err := s.getRepoActorByDid(t.Context(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachStatusDID(t, s, &testAccount{Did: did, SigningKey: repo.SigningKey}, did, "valid")
+	c, w := newRequestContext("GET", "/xrpc/com.atproto.server.checkAccountStatus", "", nil)
+	c.Set("repo", repo)
+	return s.handleServerCheckAccountStatus(c) != nil || w.Code != 200
+}
+
 // changeRow lets change have did's row and stores what comes out.
 func changeRow(t *testing.T, s *Server, did string, change func(*recentblocks.Row)) {
 	t.Helper()
@@ -1342,6 +1355,10 @@ func TestDamagedRow(t *testing.T) {
 				if err := s.db.Client().Exec("UPDATE recent_blocks SET data = ? WHERE did = ?", damages[name](row.Data[:size]), did).Error; err != nil {
 					t.Fatal(err)
 				}
+				// Where the sum is right the count is, too.
+				if !statusRefused(t, s, did) && name != "wrong when it was written" {
+					t.Error("checkAccountStatus counts the blocks without the row's")
+				}
 				switch i % 3 {
 				case 0:
 					mustUnpackAll(t, s)
@@ -1391,6 +1408,98 @@ func TestDamagedRow(t *testing.T) {
 				}
 				mustApply(t, s, did, recentPost(OpTypeCreate, "last", "x"))
 				checkLinks(t, s, did)
+			})
+		}
+	}
+}
+
+// A row that names another head than the repo's is an older version's leftover, and only
+// goes. But if the repo's head is nowhere else, it's what the row names that is damaged. Then
+// its blocks are still good, nobody may take them for lost, and the repo needs no new commit.
+// If they can't be read either, or the row was damaged where it names the account and so has
+// been removed, the repo gets one with all its records.
+func TestRowThatNamesAnotherHead(t *testing.T) {
+	const root = "UPDATE recent_blocks SET root = CAST(substr(root, 1, 20) || x'00' || substr(root, 22) AS BLOB) WHERE did = ?"
+	damages := map[string]struct {
+		how  []string
+		kept bool // the blocks
+	}{
+		"root":          {[]string{root}, true},
+		"root and data": {[]string{root, "UPDATE recent_blocks SET data = substr(data, 1, length(data) / 8) WHERE did = ?"}, false},
+		"account":       {[]string{"DELETE FROM recent_blocks WHERE did = ?"}, false},
+	}
+	acts := map[string]func(t *testing.T, s *Server, did string){
+		"a write": func(t *testing.T, s *Server, did string) {
+			mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
+		},
+		"an import's beginning": func(t *testing.T, s *Server, did string) {
+			defer s.lockRepoWrite(did)()
+			if err := s.unpackRecentBlocks(t.Context(), s.db, did); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"unpack-recent-blocks": func(t *testing.T, s *Server, did string) { mustUnpackAll(t, s) },
+		"the background check": func(t *testing.T, s *Server, did string) {
+			uncheck(t, s, did)
+			if err := s.checkRepos(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"gc-repos": func(t *testing.T, s *Server, did string) {
+			res, err := RunRepoGcMigration(t.Context(), s.db.Client(), RepoGcOptions{Dids: []string{did}, Logger: discardLogger()})
+			if err != nil || res[0].Err != nil {
+				t.Fatal(err, res)
+			}
+		},
+	}
+	for damage, d := range damages {
+		for name, act := range acts {
+			t.Run(damage+", "+name, func(t *testing.T) {
+				s, did := busyRepo(t, 20)
+				mustPack(t, s, did, 30, false, 1)
+				before, err := allBlocks(s.db.Client(), did)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, rev, head := recordRows(t, s, did), repoRev(t, s, did), currentRoot(t, s, did)
+				for _, sql := range d.how {
+					if err := s.db.Client().Exec(sql, did).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				key, err := cidutil.CastKey(head.Bytes())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := s.readBlocks(t.Context(), did, []cidutil.Key{key}); !errors.Is(err, recentblocks.ErrDamaged) {
+					t.Errorf("getBlocks takes the head for missing: %d blocks, %v", len(got), err)
+				}
+				if !statusRefused(t, s, did) {
+					t.Error("checkAccountStatus counts the blocks without the row's")
+				}
+
+				act(t, s, did)
+				if damage == "account" && name == "unpack-recent-blocks" {
+					// That has no trace of the account. Its next write has.
+					mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
+				}
+				mustUnpackAll(t, s)
+				got := recordRows(t, s, did)
+				delete(got, "app.bsky.feed.post/after")
+				if !maps.Equal(got, want) {
+					t.Errorf("the repo has %d records, want %d, or others", len(got), len(want))
+				}
+				checkWhole(t, s, did)
+				if name == "a write" || !d.kept {
+					if now := repoRev(t, s, did); now <= rev {
+						t.Errorf("the repo is at %s after %s", now, rev)
+					}
+				} else if after, err := allBlocks(s.db.Client(), did); err != nil || !reflect.DeepEqual(after, before) || repoRev(t, s, did) != rev {
+					t.Errorf("the repo had %d blocks at %s, and has %d at %s, %v", len(before), rev, len(after), repoRev(t, s, did), err)
+				}
+				mustApply(t, s, did, recentPost(OpTypeCreate, "last", "x"))
+				checkLinks(t, s, did)
+				checkBlockCount(t, s, did)
 			})
 		}
 	}
