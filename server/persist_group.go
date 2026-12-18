@@ -183,8 +183,8 @@ func (q *groupQueue) fail(at time.Time, err error) {
 }
 
 // persistCommit stores a commit and its event, and broadcasts the event. The caller has
-// the lock of the repository, which is did's. If ctx ends
-// before its turn in a transaction, it does nothing. After that ctx ending changes nothing.
+// the lock of the repository, which is did's. If ctx ends before the commit has its turn
+// in a transaction, it does nothing. After that ctx ending changes nothing.
 func (p *DbPersister) persistCommit(ctx context.Context, did string, size int, event *firehose.Event, write func(context.Context, *db.DB) error) error {
 	if p.Db.Name() != "sqlite" {
 		return p.persistWith(ctx, func(tx *db.DB) error { return write(ctx, tx) }, event)

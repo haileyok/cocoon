@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -26,8 +29,8 @@ func openFilePool(t *testing.T) *SQLitePool {
 	return p
 }
 
-// tempConn returns the number of the connection that q runs on. A temporary table
-// belongs to one connection.
+// markConn marks the connection that q runs on. A temporary table belongs to one
+// connection.
 func markConn(t *testing.T, q execer) {
 	t.Helper()
 	if _, err := q.ExecContext(t.Context(), "CREATE TEMP TABLE mark (x)"); err != nil {
@@ -238,5 +241,73 @@ func TestWriteConnectionAfterFailedWrites(t *testing.T) {
 	var n int
 	if err := other.QueryRow("SELECT COUNT(*) FROM n").Scan(&n); err != nil || n != stored {
 		t.Errorf("another process sees %d of %d rows, %v", n, stored, err)
+	}
+}
+
+// Without writes the connection for writers is closed, and the memory of its cache given
+// back. The next write opens another one.
+func TestIdleWriteConnectionIsClosed(t *testing.T) {
+	memory := func() (kB int) {
+		status, err := os.ReadFile("/proc/self/status")
+		if err != nil {
+			t.Skip(err)
+		}
+		_, after, _ := strings.Cut(string(status), "RssAnon:")
+		if _, err := fmt.Sscan(after, &kB); err != nil {
+			t.Skip("no RssAnon")
+		}
+		return kB
+	}
+	p := openFilePool(t)
+	markConn(t, p)
+	if _, err := p.ExecContext(t.Context(), `CREATE TABLE big AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12000)
+		SELECT randomblob(3500) AS v FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	reads, err := p.DB.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reads.Close()
+	runtime.LockOSThread() // malloc has memory for each thread
+	defer runtime.UnlockOSThread()
+	tx := begin(t, p)
+	for from := 0; from < 12000; from += 40 {
+		// What the other connection keeps lies in between, as in the server.
+		for conn, last := range map[rowQuerier]int{tx: from + 39, reads: from} {
+			var size int
+			if err := conn.QueryRowContext(t.Context(), "SELECT SUM(length(v)) FROM big WHERE rowid BETWEEN ? + 1 AND ? + 1", from, last).Scan(&size); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	full := memory()
+
+	tx = begin(t, p) // it isn't idle while someone writes
+	p.rest.Reset(0)
+	time.Sleep(50 * time.Millisecond)
+	if !hasMark(t, tx) {
+		t.Error("a transaction lost its connection")
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if open := p.writes.Stats().OpenConnections; open != 1 {
+		t.Errorf("%d connections for writers after a write, want 1", open)
+	}
+
+	p.rest.Reset(0)
+	for start := time.Now(); full-memory() < writeCacheKB*3/4; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatalf("%d of %d kB were given back, and %d connections are open", full-memory(), full, p.writes.Stats().OpenConnections)
+		}
+	}
+	tx = begin(t, p)
+	defer tx.Rollback()
+	if hasMark(t, tx) {
+		t.Error("the connection wasn't closed")
 	}
 }

@@ -43,6 +43,7 @@ type SQLitePool struct {
 	writes      *sql.DB
 	writesKnown bool         // writes is what it will be
 	writeLimit  atomic.Int64 // the connection's wal_autocheckpoint, if it isn't what it was opened with: then ownLimit
+	rest        *time.Timer  // closes it
 
 	readerMu     sync.RWMutex
 	readers      *sqliteread.Pool // for DB.ReadAll; nil unless the database is a file
@@ -89,8 +90,9 @@ func OpenSQLitePool(driverName, dsn string) (*SQLitePool, error) {
 	c.pool = NewSQLitePool(sql.OpenDB(c))
 	c.writes = sql.OpenDB(writeConnector{c})
 	c.writes.SetMaxOpenConns(1)
-	c.writes.SetConnMaxIdleTime(keepWriteConn)
 	c.pool.writes = c.writes
+	c.rest = time.AfterFunc(keepWriteConn, c.closeIdleWriter)
+	c.pool.rest = c.rest
 	return c.pool, nil
 }
 
@@ -99,6 +101,7 @@ type sqliteConnector struct {
 	dsn    string
 	pool   *SQLitePool
 	writes *sql.DB
+	rest   *time.Timer
 }
 
 func (c *sqliteConnector) Connect(context.Context) (driver.Conn, error) { return c.driver.Open(c.dsn) }
@@ -106,8 +109,16 @@ func (c *sqliteConnector) Driver() driver.Driver                        { return
 
 // Close is called by sql.DB.Close.
 func (c *sqliteConnector) Close() error {
+	c.rest.Stop()
 	c.pool.closeReaders()
 	return c.writes.Close()
+}
+
+// closeIdleWriter closes the connection for writers, unless one is using it.
+func (c *sqliteConnector) closeIdleWriter() {
+	c.writes.SetMaxIdleConns(0)
+	c.writes.SetMaxIdleConns(1)
+	freeMemory()
 }
 
 // SQLite keeps the pages that a connection has read, until another connection writes:
@@ -188,6 +199,9 @@ func (p *SQLitePool) takeTurn(ctx context.Context) error {
 // end gives the turn back.
 func (p *SQLitePool) end() {
 	<-p.turn
+	if p.rest != nil {
+		p.rest.Reset(keepWriteConn)
+	}
 	p.brake.turns.Add(1)
 	p.wake()
 	if p.brake.stale() {
