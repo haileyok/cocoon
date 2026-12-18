@@ -804,7 +804,7 @@ func TestGetRepoSinceAfterAnImport(t *testing.T) {
 	var once sync.Once
 	mdb.faults.mu.Lock()
 	mdb.faults.hook = func(query string) {
-		if strings.Contains(query, "ORDER BY rev DESC") {
+		if strings.Contains(query, "value FROM blocks") && strings.Contains(query, "ORDER BY rev DESC") { // getRepo's
 			once.Do(func() {
 				if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
 					t.Errorf("import: %s", got)
@@ -906,9 +906,9 @@ func TestServeAfterAShutdownDuringAnImport(t *testing.T) {
 	w.checkAll()
 }
 
-// An import over blocks that are there compares them with its own, and later deletes
-// those that it doesn't have. What it needs for that it reads before each transaction:
-// on a slow disk the longest one would keep other writers waiting until they give up.
+// An import over blocks that are there compares them with its own. It reads them
+// before each transaction: on a slow disk the longest one would keep other writers
+// waiting until they give up.
 func TestImportReadsBeforeItsTransactions(t *testing.T) {
 	eachBackend(t, func(t *testing.T, database string) {
 		defer fatalFailure(t)
@@ -925,26 +925,16 @@ func TestImportReadsBeforeItsTransactions(t *testing.T) {
 			there[string(b.Cid)] = true
 		}
 
-		compares, deletes := map[string]bool{}, map[string]bool{}
-		for i := range comparedQueries {
-			compares[comparedQueries[i].SQL()], deletes[prefetchBlockQueries[i].SQL()] = true, true
+		compares := map[string]bool{}
+		for _, q := range comparedQueries {
+			compares[q.SQL()] = true
 		}
 		var mu sync.Mutex
-		toCompare, toDelete := map[string]bool{}, map[string]bool{}
-		compared, deleted := 0, 0
-		cids := func(vars []any) (all []string) {
-			for _, v := range vars[1:] {
-				if raw, ok := v.([]byte); ok {
-					all = append(all, string(raw))
-				}
-			}
-			return all
-		}
+		ahead, compared := map[string]bool{}, 0
 		cb := watched(w.s.db.Client()).Callback()
 		w.must(cb.Row().Before("gorm:row").Register("test:ahead", func(tx *gorm.DB) {
 			sql := sqlNumbered.ReplaceAllString(tx.Statement.SQL.String(), "?") // PostgreSQL's $1
-			into := map[bool]map[string]bool{compares[sql]: toCompare, deletes[sql]: toDelete}[true]
-			if into == nil {
+			if !compares[sql] {
 				return
 			}
 			if _, inside := tx.Statement.ConnPool.(gorm.TxCommitter); inside {
@@ -952,8 +942,10 @@ func TestImportReadsBeforeItsTransactions(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			for _, c := range cids(tx.Statement.Vars) {
-				into[c] = true
+			for _, v := range tx.Statement.Vars {
+				if cid, ok := v.([]byte); ok {
+					ahead[string(cid)] = true
+				}
 			}
 		}), "watch the reads")
 		w.must(cb.Create().Before("gorm:create").Register("test:ahead", func(tx *gorm.DB) {
@@ -969,29 +961,17 @@ func TestImportReadsBeforeItsTransactions(t *testing.T) {
 							t.Errorf("change a block: %d rows, %v", res.RowsAffected, res.Error)
 						}
 					}
-					if compared++; toCompare[string(b.Cid)] != sqlite {
+					if compared++; ahead[string(b.Cid)] != sqlite {
 						t.Errorf("block %x, which is there: read before it is compared: %t", b.Cid, !sqlite)
 					}
 				}
 			}
 		}), "watch the blocks")
-		w.must(cb.Raw().Before("gorm:raw").Register("test:ahead", func(tx *gorm.DB) {
-			if !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") {
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			for _, c := range cids(tx.Statement.Vars) {
-				if deleted++; toDelete[c] != sqlite {
-					t.Errorf("block %x: read before it is deleted: %t", c, !sqlite)
-				}
-			}
-		}), "watch the deletions")
 		if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
 			t.Fatalf("import: %s", got)
 		}
-		if compared < 5 || deleted < 2 {
-			t.Errorf("only %d blocks were compared and %d deleted", compared, deleted)
+		if compared < 5 {
+			t.Errorf("only %d blocks were compared", compared)
 		}
 		w.imported(a, recs)
 		w.checkAll()
@@ -1001,4 +981,43 @@ func TestImportReadsBeforeItsTransactions(t *testing.T) {
 			t.Error("a block that changed after it was read ahead was left so")
 		}
 	})
+}
+
+// What an import deletes of the repo before it can take long on a slow disk, so it
+// follows from how long that takes how much is in one transaction.
+func TestImportDeletesInShortSteps(t *testing.T) {
+	defer fatalFailure(t)
+	importBatches(t, 100, 1<<20, 100)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w, a := importWorld(t, mdb)
+	defer func() { w.stopEvts() }()
+	const each = 5 * time.Millisecond
+	rec := recordSQL(t, mdb.gdb, sqliteDSN(mdb.path, false))
+	w.must(w.s.db.Client().Callback().Raw().Before("gorm:raw").Register("test:slow", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") {
+			time.Sleep(each * time.Duration(len(tx.Statement.Vars)-1))
+		}
+	}), "slow down deletions")
+	car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
+	if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+		t.Fatalf("import: %s", got)
+	}
+	deleted, all := map[int64]int64{}, int64(0)
+	for _, s := range rec.take() {
+		if strings.HasPrefix(s.Norm, "DELETE FROM blocks") {
+			deleted[s.Tx] += s.Rows
+			all += s.Rows
+		}
+	}
+	for _, n := range deleted {
+		if n > int64(deleteStepTime/each) {
+			t.Errorf("one transaction deleted %d of %d blocks, which took %v", n, all, each*time.Duration(n))
+		}
+	}
+	if all < 8 {
+		t.Errorf("only %d blocks were deleted", all)
+	}
+	w.imported(a, recs)
+	w.checkAll()
 }

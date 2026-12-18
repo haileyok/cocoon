@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
-	"iter"
 	"slices"
 	"strings"
 	"time"
@@ -180,7 +179,7 @@ func (s *Server) followHead(ctx context.Context, did string, blocksOnly bool) er
 	rev := ""
 	live := map[cbor.CID]bool{} // every stored block; true once the head is known to need it
 	if len(repo.Root) > 0 {
-		if err := r.eachBlock(func(raw []byte, _ int) {
+		if err := r.eachBlock(func(raw []byte) {
 			if c, err := cbor.ParseCIDBytes(raw); err == nil {
 				live[c] = false
 			}
@@ -365,11 +364,11 @@ func (r *repoRows) transact(change func(tx *db.DB) error) error {
 // comparison here says nothing, but makes SQLite read all of a value.
 var comparedQueries = lookups("SELECT value = x'' FROM blocks")
 
-// readAhead reads what a transaction will need of the blocks with cids, so that it
-// finds that in the page cache. On a slow disk a transaction that reads 2,000 blocks
-// itself takes half a minute, and other writers give up after 10 seconds. Nothing
-// that is read here is used, so it may fail or be out of date.
-func (r *repoRows) readAhead(qs []*sqliteread.Query, cids iter.Seq[[]byte]) error {
+// readAhead reads the blocks that a transaction will compare, so that it finds them in
+// the page cache. On a slow disk a transaction that reads 2,000 blocks itself takes
+// half a minute, and other writers give up after 10 seconds. Nothing that is read here
+// is used, so it may fail or be out of date.
+func (r *repoRows) readAhead(blocks []models.Block) error {
 	b := newBlockReader(r.ctx, r.s.db, r.did)
 	if !b.sqlite() {
 		return nil
@@ -377,13 +376,13 @@ func (r *repoRows) readAhead(qs []*sqliteread.Query, cids iter.Seq[[]byte]) erro
 	if err := r.waitForCheckpoint(); err != nil { // before it reads: that can take minutes
 		return err
 	}
-	var parsed []cbor.CID
-	for raw := range cids {
-		if c, err := cbor.ParseCIDBytes(raw); err == nil {
-			parsed = append(parsed, c)
+	cids := make([]cbor.CID, 0, len(blocks))
+	for _, block := range blocks {
+		if c, err := cbor.ParseCIDBytes(block.Cid); err == nil {
+			cids = append(cids, c)
 		}
 	}
-	_ = b.lookUp(qs, parsed, func(*sqliteread.Rows) error { return nil })
+	_ = b.lookUp(comparedQueries, cids, func(*sqliteread.Rows) error { return nil })
 	return nil
 }
 
@@ -446,13 +445,7 @@ func keyBytes(parts ...string) int {
 // there already stay as they are, unless their bytes are wrong.
 func (r *repoRows) addBlocks(im *repocore.Import, commit carutil.Block, rev string) error {
 	batch := rowBatch[models.Block]{store: func(rows []models.Block) error {
-		if err := r.readAhead(comparedQueries, func(yield func([]byte) bool) {
-			for _, b := range rows {
-				if !yield(b.Cid) {
-					return
-				}
-			}
-		}); err != nil {
+		if err := r.readAhead(rows); err != nil {
 			return err
 		}
 		return r.transact(func(tx *db.DB) error {
@@ -483,53 +476,54 @@ const (
 	cidChars = 59
 )
 
-// removeBlocks removes the blocks that keep doesn't want.
+// removeBlocks removes the blocks that keep doesn't want. When a page of the table
+// is almost empty, SQLite reads the ones beside it, which are other accounts', and
+// nothing here reads those ahead. So this goes in steps that follow from how long
+// that takes.
 func (r *repoRows) removeBlocks(keep func(cbor.CID) bool) error {
-	type block struct {
-		cid  []byte
-		size int
-	}
-	var unwanted []block
-	if err := r.eachBlock(func(raw []byte, size int) {
+	var unwanted [][]byte
+	if err := r.eachBlock(func(raw []byte) {
 		if c, err := cbor.ParseCIDBytes(raw); err != nil || !keep(c) {
-			unwanted = append(unwanted, block{bytes.Clone(raw), size})
+			unwanted = append(unwanted, bytes.Clone(raw))
 		}
 	}); err != nil {
 		return err
 	}
-	batch := rowBatch[[]byte]{store: func(cids [][]byte) error {
-		if err := r.readAhead(prefetchBlockQueries, slices.Values(cids)); err != nil {
+	for cids := range slices.Chunk(unwanted, 5*importBatchRows) {
+		if err := r.waitForCheckpoint(); err != nil {
 			return err
 		}
-		return r.transact(func(tx *db.DB) error {
-			return sqlite_blockstore.New(r.ctx, r.did, tx).DeleteRaw(r.ctx, cids)
-		})
-	}}
-	for _, b := range unwanted {
-		if err := batch.add(b.cid, b.size); err != nil {
+		if _, err := deleteInSteps(r.ctx, r.s.db, importBatchRows, func(tx *db.DB, n int) (int64, error) {
+			n = min(n, len(cids))
+			if err := sqlite_blockstore.New(r.ctx, r.did, tx).DeleteRaw(r.ctx, cids[:n]); err != nil {
+				return 0, err
+			}
+			if cids = cids[n:]; len(cids) == 0 {
+				return 0, nil // the last step
+			}
+			return int64(n), nil
+		}); err != nil {
 			return fmt.Errorf("removing blocks: %w", err)
 		}
-	}
-	if err := batch.flush(); err != nil {
-		return fmt.Errorf("removing blocks: %w", err)
 	}
 	return nil
 }
 
-// eachBlock calls fn for every stored block. cid is only valid until it returns.
-func (r *repoRows) eachBlock(fn func(cid []byte, size int)) error {
-	rows, err := r.s.db.Raw(r.ctx, "SELECT cid, length(value) FROM blocks WHERE did = ?", nil, r.did).Rows()
+// eachBlock calls fn for every stored block, newest first: that is about the order in
+// which they are in the table, and a transaction writes every page that it changes.
+// cid is only valid until fn returns.
+func (r *repoRows) eachBlock(fn func(cid []byte)) error {
+	rows, err := r.s.db.Raw(r.ctx, "SELECT cid FROM blocks WHERE did = ? ORDER BY rev DESC", nil, r.did).Rows()
 	if err != nil {
 		return fmt.Errorf("listing blocks: %w", err)
 	}
 	defer rows.Close()
 	var cid sql.RawBytes
-	var size int
 	for rows.Next() {
-		if err := rows.Scan(&cid, &size); err != nil {
+		if err := rows.Scan(&cid); err != nil {
 			return fmt.Errorf("listing blocks: %w", err)
 		}
-		fn(cid, size)
+		fn(cid)
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("listing blocks: %w", err)
