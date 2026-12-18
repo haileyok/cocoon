@@ -293,6 +293,11 @@ var runServe = &cli.Command{
 
 		logger := newServeLogger(os.Stdout, cmd.String("log-level"), cmd.Bool("debug"))
 		slog.SetDefault(logger)
+		// From now on no request waits for the log. Whatever ends this function, a panic too,
+		// has it written first. A panic elsewhere or a kill can cost the last lines.
+		lines := logging.LinesOf(logger)
+		lines.Buffer()
+		defer lines.Unbuffer()
 		telemetry.StartMetrics(cmd)
 
 		s, err := server.New(&server.Args{

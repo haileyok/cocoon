@@ -25,7 +25,7 @@ import (
 // writer hides the connection from http.ResponseController, so a proxied answer
 // that is cut off looks complete.
 func newRequestLogger(logger *slog.Logger) echo.MiddlewareFunc {
-	if lines := logging.Lines(logger); lines != nil {
+	if lines := logging.LinesOf(logger); lines != nil {
 		return requestLines(logger, lines)
 	}
 	config := slogecho.DefaultConfig()
