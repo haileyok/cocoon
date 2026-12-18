@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -36,7 +38,7 @@ func scatteredRepo(t *testing.T, s *Server, did string, n int) []int64 {
 	rng := rand.New(rand.NewPCG(1, 2))
 	if err := s.db.Transaction(t.Context(), func(tx *db.DB) error {
 		for i := range n {
-			rev := fmt.Sprintf("3l3qo2vut%04d", rng.IntN(n/3))
+			rev := fmt.Sprintf("3l3qo2vut%04d", rng.IntN(max(1, n/3)))
 			if i%3 == 0 {
 				rev = "3l3qo2vut0500"
 			}
@@ -250,6 +252,39 @@ func TestExportOnSlowDiskReadsNothingAhead(t *testing.T) {
 		t.Fatal(err)
 	}
 	seen.are(t, nil)
+}
+
+// Reading ahead reads all of each block, also what is on overflow pages.
+func TestExportAheadReadsWholeBlocks(t *testing.T) {
+	read := func() (n int64) { // so far by this thread, whether from the disk or not
+		b, err := os.ReadFile("/proc/thread-self/io")
+		if err != nil {
+			t.Skip(err)
+		}
+		if _, err := fmt.Sscanf(string(b), "rchar: %d", &n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	s, did, _ := exportServer(t, 0)
+	fillRepo(t, s, did, 3) // 100 KB each
+	var ids []int64
+	if err := s.db.Raw(t.Context(), "SELECT rowid FROM blocks WHERE did = ? AND rev = '2222222222222'", nil, did).Scan(&ids).Error; err != nil || len(ids) != 3 {
+		t.Fatal(ids, err)
+	}
+	a := newExportAhead(t.Context(), s, did, "")
+	defer a.stop()
+	a.list() // opens the connection
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := s.exportReads.take(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	before := read()
+	a.readRows(ids)
+	if got := read() - before; got < 300<<10 || got > 400<<10 {
+		t.Errorf("%d bytes were read for 3 blocks of 100 KB", got)
+	}
 }
 
 // How long an export takes says how fast the disk is, but not while it waits for pages that
