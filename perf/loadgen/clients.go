@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"os"
 	"net/url"
 	"slices"
 	"strings"
@@ -53,10 +54,14 @@ func someAccounts(all []*pclient.Account) []*pclient.Account {
 	return some
 }
 
+// ownNet differs from run to run: the ports of closed connections stay taken
+// for a minute.
+var ownNet = byte(1 + os.Getpid()%250)
+
 // dialFrom connects from the i'th loopback address: one address has too few
 // ports for all clients. Both servers trust every loopback address equally.
 func dialFrom(ctx context.Context, i int, host string) (net.Conn, error) {
-	d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 1, byte(1+i/10_000))}, Timeout: time.Minute}
+	d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, ownNet, byte(1+i/10_000))}, Timeout: time.Minute}
 	return d.DialContext(ctx, "tcp", host)
 }
 
