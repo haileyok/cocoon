@@ -470,7 +470,7 @@ func (st *spaceStore) applyWrites(ref space.Ref, writes []spaceWrite) (*spaceCom
 			}
 			c := w.Record.Cid
 			cur = &c
-			if err := st.setRecordBlobs(w.Uri, w.Blobs); err != nil {
+			if err := st.setRecordBlobs(uri, w.Uri, w.Blobs); err != nil {
 				return nil, err
 			}
 			for _, b := range w.Blobs {
@@ -526,12 +526,12 @@ func (st *spaceStore) ensureRepo(ref space.Ref) error {
 }
 
 // setRecordBlobs replaces the blobs a space record references.
-func (st *spaceStore) setRecordBlobs(recordURI string, blobs []lexdata.Blob) error {
+func (st *spaceStore) setRecordBlobs(uri, recordURI string, blobs []lexdata.Blob) error {
 	if err := st.db.Where("record_uri = ?", recordURI).Delete(&models.SpaceRecordBlob{}).Error; err != nil {
 		return err
 	}
 	for _, b := range blobs {
-		if err := st.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.SpaceRecordBlob{Did: st.did, BlobCid: b.Ref.String(), RecordUri: recordURI}).Error; err != nil {
+		if err := st.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.SpaceRecordBlob{Did: st.did, BlobCid: b.Ref.String(), RecordUri: recordURI, Space: uri}).Error; err != nil {
 			return err
 		}
 	}

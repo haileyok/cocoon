@@ -65,6 +65,8 @@ func migrateSpaceTables(db *gorm.DB, logger *slog.Logger) error {
 	}
 	if err := migrateSpaceURIs(db, logger); err != nil {
 		errs = append(errs, fmt.Errorf("space uris: %w", err))
+	} else if err := placeSpaceBlobs(db); err != nil {
+		errs = append(errs, fmt.Errorf("spaces of blobs: %w", err))
 	}
 	// On Postgres idx_space_record_uri has the database's collation, so it
 	// can't serve a query in byte order (spaceStore.byBytes). SQLite has only
@@ -76,6 +78,19 @@ func migrateSpaceTables(db *gorm.DB, logger *slog.Logger) error {
 	}
 	return errors.Join(errs...)
 }
+
+// placeSpaceBlobs gives the links that an older version wrote the space of their
+// record. They are in a partial index of their own, so a start that finds none
+// reads nothing for the others. One whose record is gone belongs nowhere.
+func placeSpaceBlobs(db *gorm.DB) error {
+	if err := db.Exec("CREATE INDEX IF NOT EXISTS idx_space_record_blobs_unplaced ON space_record_blobs (record_uri) WHERE space = ''").Error; err != nil {
+		return err
+	}
+	return db.Exec(placeSpaceBlobsQuery).Error
+}
+
+const placeSpaceBlobsQuery = `UPDATE space_record_blobs SET space = (SELECT r.space FROM space_records r WHERE r.uri = record_uri)
+	WHERE space = '' AND EXISTS (SELECT 1 FROM space_records r WHERE r.uri = record_uri)`
 
 // moveIncompatibleTable renames model's table if it is a different table
 // under the same name: it lacks a column the model requires (a primary key,
@@ -243,7 +258,8 @@ func quoteCol(db *gorm.DB, name string) string {
 var alphaSpaceURI = regexp.MustCompile(`at://(did:[a-z]+:[^/"\s]+)/space/`)
 
 // spaceURIColumns lists every column that holds a space URI or a space record
-// URI. A json column holds them inside a JSON document instead.
+// URI. A json column holds them inside a JSON document instead. The space of a
+// SpaceRecordBlob isn't here: placeSpaceBlobs copies it from the record afterwards.
 var spaceURIColumns = []struct {
 	model  any
 	column string

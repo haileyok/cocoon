@@ -205,17 +205,13 @@ func blobInSpaces(tx *gorm.DB, did, blobCid string) (in bool, err error) {
 }
 
 func (st *spaceStore) listBlobs(uri string, limit int, cursor string) ([]string, error) {
-	q := st.db.Table("space_record_blobs AS b").
-		Joins("JOIN space_records r ON r.uri = b.record_uri").
-		Where("r.did = ? AND r.space = ?", st.did, uri).
-		Group("b.blob_cid").Order("b.blob_cid asc").Limit(limit)
-	if cursor != "" {
-		q = q.Where("b.blob_cid > ?", cursor)
-	}
 	var cids []string
-	qerr := q.Pluck("b.blob_cid", &cids).Error
-	return cids, qerr
+	err := st.db.Raw(spaceBlobsQuery, st.did, uri, cursor, limit).Scan(&cids).Error
+	return cids, err
 }
+
+const spaceBlobsQuery = `SELECT DISTINCT blob_cid FROM space_record_blobs
+	WHERE did = ? AND space = ? AND blob_cid > ? ORDER BY blob_cid LIMIT ?`
 
 // It goes from the records that name the blob to their space. As a join SQLite
 // would do it the other way round, and go through all the records there.
