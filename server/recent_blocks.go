@@ -274,7 +274,7 @@ func (s *Server) rebuildRepo(ctx context.Context, did string, why error) error {
 // unpackRoutine moves the blocks of all rows, once. Afterwards any older version can be
 // started, and the log says so.
 func (s *Server) unpackRoutine(ctx context.Context) {
-	left, err := s.unpackAll(ctx)
+	left, err := s.unpackAll(ctx, false)
 	if err == nil && left == 0 {
 		s.noRecentBlocks.Store(true) // this version writes none
 	} else if err != nil && ctx.Err() == nil {
@@ -290,8 +290,9 @@ const (
 	unpackReport = time.Minute
 )
 
-// unpackAll returns how many accounts still have a row.
-func (s *Server) unpackAll(ctx context.Context) (left int64, err error) {
+// unpackAll returns how many accounts still have a row. Unless alone is set, it leaves the
+// disk and the write lock to others for half of the time.
+func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err error) {
 	// It logs what it does, but not each query that a slow disk takes long for.
 	d := db.NewDB(s.db.Client().Session(&gorm.Session{Logger: gormlogger.Discard}))
 	count := func() (n int64, err error) {
@@ -318,11 +319,20 @@ func (s *Server) unpackAll(ctx context.Context) (left int64, err error) {
 			}
 		}
 		for _, did := range dids {
+			start := time.Now()
 			if _, err := readAheadOfUnpacking(ctx, d, did); err != nil {
 				return left, err
 			}
+			if alone {
+				continue
+			}
+			select {
+			case <-time.After(time.Since(start)):
+			case <-ctx.Done():
+				return left, ctx.Err()
+			}
 		}
-		if err := s.unpackSome(ctx, d, dids); err != nil {
+		if err := s.unpackSome(ctx, d, dids, alone); err != nil {
 			return left, err
 		}
 		if left -= int64(len(dids)); time.Since(reported) > unpackReport {
@@ -343,9 +353,9 @@ func (s *Server) unpackAll(ctx context.Context) (left int64, err error) {
 
 // unpackSome moves the rows of dids, some in each transaction. It needs no locks: a commit
 // that is under way has moved its row before it read anything, and an import too.
-func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string) error {
+func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string, alone bool) error {
 	var damaged []string
-	if _, err := deleteInSteps(ctx, d, unpackPage, func(tx *db.DB, n int) (int64, error) {
+	step := func(tx *db.DB, n int) (int64, error) {
 		n = min(n, len(dids))
 		for _, did := range dids[:n] {
 			// In a savepoint, as a damaged row has to stay.
@@ -358,7 +368,17 @@ func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string) error 
 		}
 		dids = dids[n:]
 		return int64(n), nil
-	}); err != nil {
+	}
+	var err error
+	if alone {
+		err = d.Transaction(ctx, func(tx *db.DB) error {
+			_, err := step(tx, len(dids))
+			return err
+		})
+	} else {
+		_, err = deleteInSteps(ctx, d, unpackPage, step)
+	}
+	if err != nil {
 		return err
 	}
 	for _, did := range damaged {
@@ -399,5 +419,5 @@ func RunUnpackRecentBlocks(ctx context.Context, gdb *gorm.DB, logger *slog.Logge
 	}
 	s := &Server{db: db.NewDB(gdb), logger: logger, evtpersister: persister, config: &config{BlockstoreVariant: BlockstoreVariantSqlite}}
 	s.repoman = NewRepoMan(s)
-	return s.unpackAll(ctx)
+	return s.unpackAll(ctx, true)
 }

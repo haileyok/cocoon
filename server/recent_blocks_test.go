@@ -200,7 +200,7 @@ func (w *world) pack(a *mAccount, op mOp, counts map[string]int) {
 
 // unpack does what the server does in the background after a start.
 func (w *world) unpack() {
-	left, err := w.s.unpackAll(context.Background())
+	left, err := w.s.unpackAll(context.Background(), len(w.accts)%2 == 0)
 	w.must(err, "move the recent blocks")
 	if left != 0 {
 		w.failf("%d rows of recent blocks are left", left)
@@ -225,7 +225,7 @@ func mustPack(t *testing.T, s *Server, did string, n int, leave bool, seed uint6
 
 func mustUnpackAll(t *testing.T, s *Server) {
 	t.Helper()
-	if left, err := s.unpackAll(t.Context()); err != nil || left != 0 {
+	if left, err := s.unpackAll(t.Context(), false); err != nil || left != 0 {
 		t.Fatalf("%d rows are left: %v", left, err)
 	}
 	if n := countRows(t, s, "SELECT COUNT(*) FROM recent_blocks"); n != 0 {
@@ -683,7 +683,7 @@ func TestDamagedRowAndRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := getRepo(t, s, did)
-	left, err := s.unpackAll(t.Context())
+	left, err := s.unpackAll(t.Context(), false)
 	if err != nil || left != 1 {
 		t.Fatalf("%d are left, %v", left, err)
 	}
@@ -724,7 +724,7 @@ func TestUnpackAll(t *testing.T) {
 		}
 		return 0
 	})
-	if _, err := s.unpackAll(stopped); !errors.Is(err, context.Canceled) {
+	if _, err := s.unpackAll(stopped, false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("stopped: %v", err)
 	}
 	left := countRows(t, s, "SELECT COUNT(*) FROM recent_blocks")
