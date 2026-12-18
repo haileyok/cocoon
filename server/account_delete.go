@@ -284,7 +284,7 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 func (s *Server) accountDeletionRoutine(ctx context.Context) {
 	ticker := time.NewTicker(accountCleanupInterval)
 	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil { // both may be ready below
 		if err := s.finishAccountDeletions(ctx); err != nil && ctx.Err() == nil {
 			s.logger.Error("finishing interrupted account deletions", "error", err)
 		}

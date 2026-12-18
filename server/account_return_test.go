@@ -324,3 +324,19 @@ func TestDeletionsInTurn(t *testing.T) {
 		}
 	}
 }
+
+// A stop is no failure. The routine's next turn may be due when the server stops in the
+// middle of a long deletion, and a query after that would be logged as an error.
+func TestAccountDeletionRoutineStops(t *testing.T) {
+	s := newTestServer(t)
+	queries := 0
+	if err := s.db.Client().Callback().Query().Before("gorm:query").Register("test:count", func(*gorm.DB) { queries++ }); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s.accountDeletionRoutine(ctx)
+	if queries != 0 {
+		t.Errorf("%d queries after the stop", queries)
+	}
+}
