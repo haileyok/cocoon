@@ -1,0 +1,127 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"io"
+	"os"
+	"time"
+)
+
+// SQLite asks for one page at a time, wherever it is in the file. A spinning disk
+// needs about 12 ms for each that the system hasn't cached, so on a server that has
+// just started, a write to a large account can take minutes, and the copy for a
+// backup a quarter of an hour for each GB. The same GB in order takes such a disk ten
+// seconds.
+//
+// Preload therefore has the system read db's whole file into its page cache, if that
+// has room for it. What is cached already isn't read again. On a disk that answers at
+// once it changes little, and takes a second.
+//
+// The WAL comes first. It is small, and each commit needs it: SQLite's frames don't end
+// where pages do, so where it starts over the system has to read each page that isn't
+// cached before it can write into it.
+//
+// All other reads wait behind the ones that are under way, so those are few. While
+// rush says so they are many: requests that read much one by one would keep getting in
+// between, and all of them are better off when this is done. nil never says so.
+//
+// It does nothing for a database in memory, and only Linux says how much room there
+// is.
+func Preload(ctx context.Context, db *sql.DB, rush func() bool) (Preloaded, error) {
+	var p Preloaded
+	if !canPreload {
+		return p, nil
+	}
+	f, err := openForever(ctx, db)
+	if f == nil {
+		return p, err
+	}
+	files := []*os.File{f}
+	wal, err := os.Open(f.Name() + "-wal")
+	if err == nil {
+		defer wal.Close() // SQLite has no locks on this one
+		files = []*os.File{wal, f}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return p, err
+	}
+	sizes := make([]int64, len(files))
+	for i, f := range files {
+		info, err := f.Stat()
+		if err != nil {
+			return p, err
+		}
+		sizes[i] = info.Size()
+		p.Size += sizes[i]
+	}
+	if p.Room, err = availableMemory(); err != nil || p.Size > p.Room {
+		return p, err
+	}
+	start := time.Now()
+	for i, f := range files {
+		r := inOrder{size: sizes[i], rush: rush, ask: askFor(f), read: readerOf(f)}
+		if err = r.run(ctx); err != nil {
+			break
+		}
+	}
+	p.Took, p.Done = time.Since(start), err == nil
+	return p, err
+}
+
+// A variable for tests.
+var availableMemory = func() (int64, error) { return memoryRoom("/") }
+
+// Preloaded is what Preload did. Without Done and an error, there was nothing to do
+// or not enough room.
+type Preloaded struct {
+	Done bool
+	Size int64 // of the file and the WAL
+	Room int64 // for them, in bytes
+	Took time.Duration
+}
+
+const (
+	// preloadStep is how much is asked for at a time. The system reads no more for one
+	// request than its read-ahead or the largest transfer of the disk, and leaves out the
+	// rest without saying so. 128 KB is Linux's usual read-ahead.
+	preloadStep = 128 << 10
+
+	rushAhead = 32 << 20
+	// One at a time: others wait no longer than they do for one more client.
+	calmAhead = preloadStep
+)
+
+// inOrder reads a file from front to back.
+type inOrder struct {
+	size int64
+	rush func() bool
+	ask  func(at, n int64)                     // has the system read n bytes from at on, and doesn't wait for it
+	read func(p []byte, at int64) (int, error) // waits
+}
+
+func (r *inOrder) run(ctx context.Context) error {
+	buf := make([]byte, preloadStep)
+	for asked, read := int64(0), int64(0); read < r.size; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ahead := int64(calmAhead)
+		if r.rush != nil && r.rush() {
+			ahead = rushAhead
+		}
+		for ; asked < r.size && asked < read+ahead; asked += preloadStep {
+			r.ask(asked, preloadStep)
+		}
+		// Reading what was asked for waits for it. Where asking does nothing, this
+		// does the work.
+		n, err := r.read(buf, read)
+		if errors.Is(err, io.EOF) || err == nil && n == 0 { // VACUUM made the file shorter
+			return nil
+		} else if err != nil {
+			return err
+		}
+		read += int64(n)
+	}
+	return nil
+}
