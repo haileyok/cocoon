@@ -82,7 +82,7 @@ func TestPreloadedIsMapped(t *testing.T) {
 		return n
 	}
 	before := calls()
-	rows, err := s.db.ReadAll(t.Context(), sqliteread.NewQuery("SELECT value FROM blocks NOT INDEXED"))
+	rows, err := s.db.ReadAll(t.Context(), sqliteread.NewQuery("SELECT value FROM blocks WHERE did = ?"), blocks[0].Did)
 	if err != nil {
 		t.Fatal(err)
 	}

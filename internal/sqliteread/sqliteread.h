@@ -76,7 +76,7 @@ typedef struct cocoon_mapping {
 	uint64_t renewed; // the value of failed when there was no empty page left
 	int64_t when; // the last failure, on the monotonic clock
 	int64_t rest; // how long after it the file is mapped again, in ns
-	uint64_t *cached; // a bit for each page of memory: the page cache has had it lately
+	uint64_t *cached, *seen; // a bit for each page of memory: the page cache has had it lately; it was read once
 	int64_t checked, faults; // when, in s, and how many faults had read from the disk by then
 	unsigned char *base;
 	int64_t len;

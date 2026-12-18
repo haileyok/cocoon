@@ -17,8 +17,9 @@ import (
 // see in it what a read of the file returns at that moment.
 //
 // Without one a connection copies each page with a system call, and keeps it only until
-// another connection commits. With one it does that the first time that anyone needs the
-// page, and again after the system has used the memory for something else.
+// another connection commits. With one it does that the first two times that anyone needs
+// the page, so that pages that are read once in a while never cost a fault from the disk.
+// It starts over when the system has used the memory for something else.
 //
 // Where the disk can't read a page the query runs again without the mapping, and returns
 // what a query without one returns. For a minute from then on nobody uses it.

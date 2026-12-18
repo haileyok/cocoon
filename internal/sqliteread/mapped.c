@@ -39,6 +39,15 @@ static int64_t now(void) {
 	return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
+// map_file maps the file, at base if that isn't 0. A fault in the mapping reads its own page
+// from the disk and none around it. The system would read 128 KB or more otherwise, which
+// drops as many other pages when memory is short.
+static void *map_file(void *base, int64_t len, int fd) {
+	void *p = mmap(base, len, PROT_READ, MAP_SHARED | MAP_NORESERVE | (base ? MAP_FIXED : 0), fd, 0);
+	if (p != MAP_FAILED) madvise(p, len, MADV_RANDOM);
+	return p;
+}
+
 // A page that the disk can't read, or that is no longer in the file, is a SIGBUS for
 // whoever touches it, where a system call would have returned an error. on_bus puts an
 // empty page there, so that the reader can go on to its end. Before that it counts the
@@ -72,33 +81,40 @@ static void on_bus(int sig, siginfo_t *si, void *ctx) {
 
 // A page that the system hasn't cached is a fault that reads from the disk. A system call
 // is the better way for those: the kernel then sees whether someone reads in order, and
-// reads ahead. So fetch only gives pages that count as cached: those that a system call has
-// read before, or mincore has seen (cocoon_map_look). To ask for each page would cost as
-// much as to read it.
+// reads ahead. So fetch only gives pages that count as cached, which are those that system
+// calls have read twice, or that mincore has seen (cocoon_map_look). To ask for each page
+// would cost as much as to read it.
+//
+// Once isn't enough: a page in the mapping, and up to 15 around it, look used to the kernel,
+// which then keeps them longer than others. When memory is short, that is for pages that
+// many ask for.
 static int64_t first_page(int64_t off) { return off / page_size; }
 static int64_t last_page(int64_t off, int64_t n) { return (off + n - 1) / page_size; }
 
+static int has(uint64_t *bits, int64_t page) { return __atomic_load_n(&bits[page / 64], __ATOMIC_RELAXED) >> page % 64 & 1; }
+static void note(uint64_t *bits, int64_t page) { __atomic_fetch_or(&bits[page / 64], (uint64_t)1 << page % 64, __ATOMIC_RELAXED); }
+
 static int is_cached(cocoon_mapping *m, int64_t off, int n) {
 	for (int64_t i = first_page(off); i <= last_page(off, n); i++) {
-		if (!(__atomic_load_n(&m->cached[i / 64], __ATOMIC_RELAXED) >> i % 64 & 1)) return 0;
+		if (!has(m->cached, i)) return 0;
 	}
 	return 1;
 }
 
-static void note_cached(cocoon_mapping *m, int64_t page) {
-	uint64_t bit = (uint64_t)1 << page % 64;
-	if (!(__atomic_load_n(&m->cached[page / 64], __ATOMIC_RELAXED) & bit)) __atomic_fetch_or(&m->cached[page / 64], bit, __ATOMIC_RELAXED);
-}
+static size_t bits_size(int64_t len) { return (len / page_size / 64 + 1) * 8; } // of cached, and of seen
 
 static void forget_cached(cocoon_mapping *m) {
-	madvise(m->cached, m->len / page_size / 8, MADV_DONTNEED); // all bits are 0 then
+	madvise(m->cached, 2 * bits_size(m->len), MADV_DONTNEED); // and of seen: all bits are 0 then
 }
 
 static int read_page(sqlite3_file *f, void *p, int n, sqlite3_int64 off) {
 	cocoon_mapping *m = OWN(f);
 	int rc = REAL(f)->pMethods->xRead(REAL(f), p, n, off);
 	if (rc || off + n > m->len) return rc;
-	for (int64_t i = first_page(off); i <= last_page(off, n); i++) note_cached(m, i);
+	for (int64_t i = first_page(off); i <= last_page(off, n); i++) {
+		if (!has(m->seen, i)) note(m->seen, i);
+		else if (!has(m->cached, i)) note(m->cached, i);
+	}
 	return rc;
 }
 
@@ -123,7 +139,7 @@ void cocoon_map_look(cocoon_mapping *m, int64_t off, int64_t n) {
 		if (pages > (int64_t)sizeof in) pages = sizeof in;
 		if (mincore(m->base + off, pages * page_size, in)) return;
 		for (int64_t i = 0; i < pages; i++) {
-			if (in[i] & 1) note_cached(m, off / page_size + i);
+			if (in[i] & 1) note(m->cached, off / page_size + i);
 		}
 	}
 }
@@ -149,7 +165,7 @@ static int renew(cocoon_mapping *m) {
 	uint64_t replaced = __atomic_load_n(&m->replaced, __ATOMIC_SEQ_CST);
 	uint64_t failed = __atomic_load_n(&m->failed, __ATOMIC_SEQ_CST);
 	if (replaced == failed && m->renewed != failed &&
-	    mmap(m->base, m->len, PROT_READ, MAP_SHARED | MAP_NORESERVE | MAP_FIXED, m->fd, 0) != MAP_FAILED) {
+	    map_file(m->base, m->len, m->fd) != MAP_FAILED) {
 		forget_cached(m);
 		__atomic_store_n(&m->renewed, failed, __ATOMIC_SEQ_CST);
 	}
@@ -213,10 +229,10 @@ int cocoon_map(int fd, cocoon_mapping **out) {
 	while (len <= st.st_size || (len < 8 * st.st_size && len < (int64_t)1 << 40)) len *= 2;
 	void *p = MAP_FAILED;
 	for (; len > st.st_size && len >= 1 << 20; len /= 2) {
-		p = mmap(0, len, PROT_READ, MAP_SHARED | MAP_NORESERVE, fd, 0);
+		p = map_file(0, len, fd);
 		if (p != MAP_FAILED || errno != ENOMEM) break;
 	}
-	void *cached = p == MAP_FAILED ? MAP_FAILED : mmap(0, len / page_size / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	void *cached = p == MAP_FAILED ? MAP_FAILED : mmap(0, 2 * bits_size(len), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if (cached == MAP_FAILED) {
 		int err = errno;
 		if (p != MAP_FAILED) munmap(p, len);
@@ -225,7 +241,7 @@ int cocoon_map(int fd, cocoon_mapping **out) {
 	}
 	struct rusage r;
 	getrusage(RUSAGE_SELF, &r);
-	*m = (cocoon_mapping){.faults = r.ru_majflt, .base = p, .len = len, .cached = cached, .fd = fd, .dev = st.st_dev, .ino = st.st_ino, .rest = 60000000000LL};
+	*m = (cocoon_mapping){.faults = r.ru_majflt, .base = p, .len = len, .cached = cached, .seen = (uint64_t *)((char *)cached + bits_size(len)), .fd = fd, .dev = st.st_dev, .ino = st.st_ino, .rest = 60000000000LL};
 	pthread_mutex_lock(&mu);
 	m->next = all;
 	__atomic_store_n(&all, m, __ATOMIC_RELEASE);

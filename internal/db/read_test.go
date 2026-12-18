@@ -301,11 +301,9 @@ func TestMapReads(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			rows, err := read(t.Context(), readT, 1) // from now on the pages count as cached
-			if err != nil {
+			if err := pool.LookAtCached(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			rows.Close()
 			if err := os.Truncate(path, 3*4096); err != nil { // both tables' roots are there, but none of the rows
 				t.Fatal(err)
 			}
