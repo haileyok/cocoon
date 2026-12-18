@@ -155,7 +155,7 @@ func headStored(ctx context.Context, d *db.DB, did string) error {
 }
 
 // unpackRow moves the blocks of did's row to blocks and removes the row, in tx. A row that
-// isn't of the repo's head only goes: what is right is in blocks. The error is
+// isn't of a repo's head only goes: what is right is in blocks. The error is
 // recentblocks.ErrDamaged if the row can't be read, or recentblocks.ErrVersion.
 func (s *Server) unpackRow(ctx context.Context, tx *db.DB, did string) error {
 	var row models.RecentBlocks
@@ -163,11 +163,22 @@ func (s *Server) unpackRow(ctx context.Context, tx *db.DB, did string) error {
 		return err
 	}
 	var repo models.Repo
-	if err := tx.Raw(ctx, "SELECT did, root FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
+	const head = "SELECT did, root FROM repos WHERE did = ?"
+	if err := tx.Raw(ctx, head, nil, did).Scan(&repo).Error; err != nil {
 		return err
 	}
 	if repo.Did == "" {
-		return nil
+		// An older version has deleted the account, or the row's DID is damaged. The commit
+		// in the row has it too.
+		owner, err := rowOwner(row)
+		if err != nil || owner == did {
+			return err
+		}
+		if err := tx.Raw(ctx, head, nil, owner).Scan(&repo).Error; err != nil {
+			return err
+		}
+		s.logger.Warn("the row of an account's last blocks had another DID than its commit", "did", owner, "row_did", did)
+		did = owner
 	}
 	if string(repo.Root) != string(row.Root) {
 		err := headStored(ctx, tx, did)
@@ -230,6 +241,19 @@ func (s *Server) unpackRow(ctx context.Context, tx *db.DB, did string) error {
 		}
 	}
 	return nil
+}
+
+// rowOwner returns whose row it is by the commit in it, whatever its DID says.
+func rowOwner(row models.RecentBlocks) (string, error) {
+	content, err := recentblocks.Decode(row.Root, row.Data)
+	if err != nil {
+		return "", err
+	}
+	commit, err := repocore.DecodeCommit(content.Entries[len(content.Entries)-1].Data)
+	if err != nil {
+		return "", fmt.Errorf("%w: its commit can't be read: %w", recentblocks.ErrDamaged, err)
+	}
+	return commit.DID, nil
 }
 
 // rebuildRepo gives a repo whose last commit and tree can't be read a new commit of the
