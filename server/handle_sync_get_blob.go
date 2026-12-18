@@ -143,19 +143,34 @@ func (b *publicBlob) contentType() string {
 	return t
 }
 
+// A size of -1 isn't known. On PostgreSQL a sum of lengths would be a numeric.
+var publicBlobQuery = sqliteread.NewQuery(`SELECT id, storage, mime_type,
+		COALESCE(size, CAST((SELECT SUM(LENGTH(data)) FROM blob_parts WHERE blob_id = blobs.id) AS BIGINT), -1),
+		t.did IS NOT NULL, COALESCE(t.s3_key, '')
+	FROM blobs LEFT JOIN takedowns t ON t.did = blobs.did AND t.subject = ?
+	WHERE blobs.did = ? AND cid = ? AND EXISTS (
+		SELECT 1 FROM public_blob_refs WHERE did = blobs.did AND blob_cid = ?
+	) ORDER BY id LIMIT 1`)
+
 // getPublicBlob returns the account's blob, or errBlobNotFound if there is none
 // that anyone may read. It goes by the same references as listBlobs: an upload
 // alone isn't public. The caller has to look at TakenDown.
 func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key) (*publicBlob, error) {
 	blob, err := readRepo(ctx, s, did, func() (blob publicBlob, err error) {
-		err = s.db.Raw(ctx, `SELECT id, storage, mime_type,
-			COALESCE(size, (SELECT SUM(LENGTH(data)) FROM blob_parts WHERE blob_id = blobs.id)) AS size,
-			t.did IS NOT NULL AS taken_down, COALESCE(t.s3_key, '') AS hidden_key
-		FROM blobs LEFT JOIN takedowns t ON t.did = blobs.did AND t.subject = ?
-		WHERE blobs.did = ? AND cid = ? AND EXISTS (
-			SELECT 1 FROM public_blob_refs WHERE did = blobs.did AND blob_cid = ?
-		) ORDER BY id LIMIT 1`, nil, c.String(), did, c.Bytes(), c.String()).Scan(&blob).Error
-		return blob, err
+		rows, err := s.db.ReadAll(ctx, publicBlobQuery, c.String(), did, c.Bytes(), c.String())
+		if err != nil {
+			return blob, err
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			return blob, nil
+		}
+		blob.ID, blob.Storage, blob.MimeType = uint(rows.Int()), rows.String(), rows.StringPtr()
+		if size := rows.Int(); size >= 0 {
+			blob.Size = &size
+		}
+		blob.TakenDown, blob.HiddenKey = rows.Bool(), rows.String()
+		return blob, nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("looking up blob: %w", err)
