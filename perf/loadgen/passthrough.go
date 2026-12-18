@@ -39,6 +39,7 @@ var pt struct {
 	idleConns int
 	within    time.Duration
 	appPws    int
+	oneClient bool
 }
 
 func init() {
@@ -48,12 +49,13 @@ func init() {
 	flag.IntVar(&pt.behind, "behind", 1, "pt:timeline.merge: posts of every account that the AppView hasn't seen yet")
 	flag.IntVar(&pt.blobBytes, "blob-bytes", 500_000, "pt:upload, pt:getblob: size of a blob")
 	flag.IntVar(&pt.blobs, "blobs", 64, "pt:getblob: how many different blobs")
-	flag.Float64Var(&pt.probeRate, "probe-rate", 0, "pt: also send this many getSession, listRecords and getTimeline a second each and, at a tenth of the rate, createRecord, to see what other clients notice")
+	flag.Float64Var(&pt.probeRate, "probe-rate", 0, "pt: also send this many getSession, getRecord, listRecords and getTimeline a second each and, at a tenth of the rate, createRecord and, for pt:login*, some createSession, to see what other clients notice")
 	flag.IntVar(&pt.sessions, "sessions", 64, "pt:oauth: OAuth sessions to open (at least -concurrency for pt:oauth.refresh)")
 	flag.IntVar(&pt.active, "active", 0, "pt: how many accounts, picked at random, the load comes from (0 = all normal ones)")
 	flag.IntVar(&pt.idleConns, "idle-conns", 0, "pt: client connections that stay open beside the load, each after one request")
 	flag.DurationVar(&pt.within, "within", time.Minute, "pt:comeback: the time in which all clients come back")
 	flag.IntVar(&pt.appPws, "app-passwords", 3, "pt:login.app: how many app passwords each account has")
+	flag.BoolVar(&pt.oneClient, "one-address", false, "pt:login*: all from the same address (at most 2,000 an hour)")
 	flag.IntVar(&pt.stalled, "stalled", 0, "pt:fanout, pt:replay: more consumers, that never read")
 }
 
@@ -77,6 +79,18 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 		return workers(lg.loginOp)
 	case "pt:login.app":
 		return workers(lg.appLoginOp)
+	case "pt:login.wrong":
+		return workers(lg.wrongLoginOp("server.createSession(wrong)", func(*rand.Rand) string { return "not the password" }))
+	case "pt:login.wrongapp": // what could be an app password
+		return workers(lg.wrongLoginOp("server.createSession(wrong app)", func(r *rand.Rand) string {
+			b := []byte("xxxx-xxxx-xxxx-xxxx")
+			for i := range b {
+				if b[i] == 'x' {
+					b[i] = byte('a' + r.IntN(26))
+				}
+			}
+			return string(b)
+		}))
 	case "pt:refresh":
 		return workers(lg.refreshOp)
 	case "pt:oauth.par":
@@ -108,6 +122,11 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 	if err := lg.openIdle(ctx); err != nil {
 		return err
 	}
+	if pt.probeRate > 0 {
+		if err := lg.setupReads(ctx); err != nil {
+			return err
+		}
+	}
 	switch name {
 	case "pt:comeback":
 		if err := lg.openSessions(); err != nil {
@@ -119,6 +138,9 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 	case "pt:timeline.merge":
 		return lg.fallBehind(ctx)
 	case "pt:login.app":
+		if err := lg.plainStub(ctx); err != nil { // for the probe
+			return err
+		}
 		return lg.makeAppPasswords(ctx)
 	case "pt:refresh":
 		return lg.openSessions()
@@ -174,6 +196,10 @@ func (lg *loadgen) withProbe(ctx context.Context, fn func()) {
 		probe("getSession", pclient.Req{NSID: "com.atproto.server.getSession", Token: lg.anyone(r).Token})
 	})
 	every(pt.probeRate, func(r *rand.Rand) {
+		k := lg.pickKnown(r)
+		probe("getRecord", pclient.Req{NSID: "com.atproto.repo.getRecord", Params: url.Values{"repo": {k.did}, "collection": {k.collection}, "rkey": {k.rkey}}})
+	})
+	every(pt.probeRate, func(r *rand.Rand) {
 		probe("listRecords", pclient.Req{NSID: "com.atproto.repo.listRecords",
 			Params: url.Values{"repo": {lg.anyone(r).DID}, "collection": {"app.bsky.feed.post"}, "limit": {"50"}}})
 	})
@@ -184,6 +210,20 @@ func (lg *loadgen) withProbe(ctx context.Context, fn func()) {
 		a := lg.anyone(r)
 		probe("createRecord", pclient.Req{NSID: "com.atproto.repo.createRecord", Token: a.Token, Body: post(a.DID, "probe", nil)})
 	})
+	if strings.HasPrefix(lg.cfg.workload, "pt:login") { // others sign in: each from an address of their own, or all from the same
+		signIn := func(name, address string) func(*rand.Rand) {
+			return func(r *rand.Rand) {
+				req := login(lg.anyone(r), "")
+				req.Headers = map[string]string{"X-Forwarded-For": address}
+				if address == "" {
+					req.Headers["X-Forwarded-For"] = pclient.AnyIP()
+				}
+				probe(name, req)
+			}
+		}
+		every(pt.probeRate/20, signIn("createSession", ""))
+		every(pt.probeRate/50, signIn("createSession(shared address)", "203.0.113.7"))
+	}
 	fn()
 	wg.Wait()
 }
@@ -291,9 +331,36 @@ func (lg *loadgen) appOp(ctx context.Context, r *rand.Rand) {
 
 func (lg *loadgen) loginOp(ctx context.Context, r *rand.Rand) {
 	a := lg.anyone(r)
-	lg.timed(ctx, "server.createSession", func() (int64, error) {
-		return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": a.Password}}, nil)
-	})
+	lg.timed(ctx, "server.createSession", func() (int64, error) { return lg.c.Do(ctx, login(a, ""), nil) })
+}
+
+// login signs in with the account's own password, or another if given.
+func login(a *pclient.Account, password string) pclient.Req {
+	if password == "" {
+		password = a.Password
+	}
+	req := pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": password}}
+	if pt.oneClient {
+		req.Headers = map[string]string{"X-Forwarded-For": "198.51.100.7"}
+	}
+	return req
+}
+
+// wrongLoginOp counts as a success if the server refuses the password.
+func (lg *loadgen) wrongLoginOp(name string, password func(*rand.Rand) string) opFunc {
+	return func(ctx context.Context, r *rand.Rand) {
+		a := lg.anyone(r)
+		lg.timed(ctx, name, func() (int64, error) {
+			n, err := lg.c.Do(ctx, login(a, password(r)), nil)
+			if err == nil {
+				return n, errors.New("a wrong password was accepted")
+			}
+			if refused := (*pclient.Error)(nil); errors.As(err, &refused) && refused.Status == http.StatusUnauthorized {
+				return n, nil
+			}
+			return n, err
+		})
+	}
 }
 
 // appPasswords are by DID.
@@ -323,7 +390,7 @@ func (lg *loadgen) appLoginOp(ctx context.Context, r *rand.Rand) {
 	a := lg.anyone(r)
 	pws := appPasswords[a.DID]
 	lg.timed(ctx, "server.createSession(app)", func() (int64, error) {
-		return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": pws[r.IntN(len(pws))]}}, nil)
+		return lg.c.Do(ctx, login(a, pws[r.IntN(len(pws))]), nil)
 	})
 }
 
