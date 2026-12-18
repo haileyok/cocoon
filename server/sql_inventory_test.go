@@ -1203,10 +1203,10 @@ func inventoryTimers() []inventoryCase {
 			_, err := iv.s.spacesMigrationStep(iv.t.Context(), time.Now().Add(-time.Hour), time.Now())
 			return err
 		}),
-		timer("unchecked repos, once", func(iv *inventory) error {
+		{"timer: unchecked repos, once", func(iv *inventory) inventoryCall {
 			iv.exec("UPDATE repos SET checked_rev = CASE did WHEN ? THEN '' ELSE COALESCE(rev, '') END", iv.alice.did)
-			return iv.s.checkRepos(iv.t.Context())
-		}),
+			return timer("unchecked repos, once", func(iv *inventory) error { return iv.s.checkRepos(iv.t.Context()) }).setup(iv)
+		}},
 	}
 }
 
@@ -1405,6 +1405,7 @@ var readsWhole = map[string]string{
 	"WITH RECURSIVE collection(nsid)":          "describeRepo, which goes from one collection to the next",
 	"SELECT root, (SELECT value FROM blocks":   "getRepo returns them all",
 	"SELECT COUNT(*) FROM records WHERE did":   "an import, which has just replaced them all",
+	"FROM repos WHERE checked_rev IS DISTINCT": "checkRepos returns them all: the index has only the unchecked ones",
 
 	// Few for each account.
 	"FROM two_factor_credentials WHERE did":                                 "authenticators",
