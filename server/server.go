@@ -948,10 +948,13 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := migrateBacklinks(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
+	if err := gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_outdated ON repos (created_at, did) WHERE " + outdatedAccount).Error; err != nil {
+		errs = append(errs, fmt.Errorf("listing the accounts stored by older versions: %w", err))
+	}
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
 	}
-	if err := gdb.Exec("UPDATE repos SET deactivated_at = ? WHERE deactivated AND deactivated_at IS NULL", time.Now().UTC()).Error; err != nil {
+	if err := gdb.Exec(dateDeactivationsQuery, time.Now().UTC()).Error; err != nil {
 		errs = append(errs, fmt.Errorf("dating deactivations from before this was recorded: %w", err))
 	}
 	if err := markAgentRepos(gdb); err != nil {
@@ -962,6 +965,21 @@ func (s *Server) Migrate(ctx context.Context) error {
 	}
 	return errors.Join(errs...)
 }
+
+// outdatedAccount is what the migrations of accounts look for. A partial index
+// with this condition keeps a start from reading every account to find, as a
+// rule, none. It is used only by statements that repeat all of it.
+const (
+	outdatedAccount = "(" + mixedCaseEmail + " OR " + undatedDeactivation + " OR " + unmarkedAgent + ")"
+
+	mixedCaseEmail      = "(email <> lower(email))"
+	undatedDeactivation = "(deactivated AND deactivated_at IS NULL)"
+	unmarkedAgent       = "(NOT agent AND lower(email) LIKE '%@" + agentEmailDomain + "')"
+
+	mixedCaseEmailsQuery   = "SELECT did, email FROM repos WHERE " + outdatedAccount + " AND " + mixedCaseEmail + " ORDER BY created_at, did"
+	dateDeactivationsQuery = "UPDATE repos SET deactivated_at = ? WHERE " + outdatedAccount + " AND " + undatedDeactivation
+	markAgentsQuery        = "UPDATE repos SET agent = true WHERE " + outdatedAccount + " AND " + unmarkedAgent
+)
 
 // unusedRecordIndexes are indexes older versions created on records. No query
 // filters or sorts records by created_at, and the primary key (did, nsid,

@@ -94,6 +94,41 @@ func TestStartLooksOnlyAtOlderWrites(t *testing.T) {
 	})
 }
 
+// Nor does it read every account to find rows that an older version stored in
+// another form. On PostgreSQL this only runs the statements.
+func TestStartReadsOnlyOutdatedAccounts(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		gdb := s.db.Client().WithContext(t.Context())
+		for i, set := range []string{"email = 'Mixed@Case.test'", "deactivated = true, deactivated_at = NULL", "agent = false, email = 'x@" + agentEmailDomain + "'"} {
+			old := s.createTestAccount(t, fmt.Sprintf("old%d.pds.test", i))
+			if err := gdb.Exec("UPDATE repos SET "+set+" WHERE did = ?", old.Did).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		for start, want := range []int64{3, 0} {
+			var n int64
+			if err := gdb.Raw("SELECT COUNT(*) FROM repos WHERE " + outdatedAccount).Scan(&n).Error; err != nil || n != want {
+				t.Fatalf("before start %d there are %d outdated accounts, %v, want %d", start, n, err, want)
+			}
+			if err := s.Migrate(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var fixed int64
+		if err := gdb.Raw("SELECT COUNT(*) FROM repos WHERE email = 'mixed@case.test' OR deactivated_at IS NOT NULL OR agent").Scan(&fixed).Error; err != nil || fixed != 3 {
+			t.Errorf("%d accounts were put right, %v", fixed, err)
+		}
+		if s.db.Client().Dialector.Name() != "sqlite" {
+			return
+		}
+		for _, query := range []string{mixedCaseEmailsQuery, strings.Replace(dateDeactivationsQuery, "?", "''", 1), markAgentsQuery} {
+			if plan := sqliteQueryPlan(t, s, query); !strings.Contains(plan, "idx_repos_outdated") {
+				t.Errorf("a start reads every account: %s", plan)
+			}
+		}
+	})
+}
+
 // A start passes new accounts by, though they have no blob index until they need
 // one.
 func TestNewAccountsAreNotOlderWrites(t *testing.T) {
