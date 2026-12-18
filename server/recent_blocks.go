@@ -145,10 +145,10 @@ func readAheadOfUnpacking(ctx context.Context, d *db.DB, did string) (found bool
 // so everybody takes it for an old one, or it has been removed as such. Nobody has lost a
 // record by that: see rebuildRepo. Whoever finds no row and misses a block asks this.
 func headStored(ctx context.Context, d *db.DB, did string) error {
-	var lost bool
-	if err := d.Raw(ctx, "SELECT EXISTS (SELECT 1 FROM repos WHERE did = ? AND length(root) > 0"+
+	var lost string
+	if err := d.Raw(ctx, "SELECT did FROM repos WHERE did = ? AND length(root) > 0"+
 		" AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocks.did = repos.did AND blocks.cid = repos.root)"+
-		" AND NOT EXISTS (SELECT 1 FROM recent_blocks WHERE "+recentblocks.Current+" AND recent_blocks.did = repos.did AND length(recent_blocks.data) > 0))", nil, did).Scan(&lost).Error; err != nil || !lost {
+		" AND NOT EXISTS (SELECT 1 FROM recent_blocks WHERE "+recentblocks.Current+" AND recent_blocks.did = repos.did AND length(recent_blocks.data) > 0)", nil, did).Scan(&lost).Error; err != nil || lost == "" {
 		return err
 	}
 	return fmt.Errorf("%w: it isn't known as the one of the repo's head, which isn't stored elsewhere", recentblocks.ErrDamaged)
