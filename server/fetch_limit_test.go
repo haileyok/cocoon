@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +11,12 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/untrusted"
+	"github.com/haileyok/cocoon/internal/xrpc"
+	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/space"
 	"github.com/jcalabro/atmos"
+	"github.com/labstack/echo/v4"
 )
 
 // fetchFrom counts n documents for the client at ip.
@@ -90,8 +96,8 @@ func TestFetchLimitForCredentials(t *testing.T) {
 	mustOK(t, a.attestExchange(t, sp, a.app.attest(t, a.hostAud(), attestOpts{}))) // all known
 	limited := func(what string, r xres) {
 		t.Helper()
-		if r.status != 429 || r.errName() != "RateLimitExceeded" {
-			t.Errorf("%s: %d %s", what, r.status, r.raw)
+		if r.status != 429 || r.errName() != "RateLimitExceeded" || r.header.Get("RateLimit-Limit") != "3000" || r.header.Get("Retry-After") != "300" {
+			t.Errorf("%s: %d %s %v", what, r.status, r.raw, r.header)
 		}
 	}
 	limited("another app", a.attestExchange(t, sp, app.attest(t, a.hostAud(), attestOpts{})))
@@ -103,4 +109,61 @@ func TestFetchLimitForCredentials(t *testing.T) {
 
 	s.passport.BustDoc(t.Context(), a.dan.did)
 	limited("the account", a.attestExchange(t, sp, a.app.attest(t, a.hostAud(), attestOpts{})))
+}
+
+// Echo uses a context again for another request once the one it was for has ended. What a
+// limit is asked after that, by work that goes on, must not reach the other request.
+func TestFetchLimitAskedAfterItsRequest(t *testing.T) {
+	s, _, _ := limitsServer(t)
+	setLimit(t, &clientFetchLimit, 1)
+	origin := serveClientDocs(t, http.NotFoundHandler())
+	begin := func(e echo.Context, ip string) *httptest.ResponseRecorder {
+		r, w := httptest.NewRequest("GET", "/", nil), httptest.NewRecorder()
+		r.RemoteAddr = ip + ":1"
+		e.Reset(r, w)
+		return w
+	}
+	const first, second = "192.0.2.1", "192.0.2.2"
+	fetchFrom(s, first, 2999)
+	e := s.echo.NewContext(nil, nil)
+	begin(e, first)
+	late := s.limitFetches(e)
+	var lateClient context.Context
+	if err := s.limitClientFetches(func(e echo.Context) error { lateClient = e.Request().Context(); return nil })(e); err != nil {
+		t.Fatal(err)
+	}
+
+	w := begin(e, second)
+	if err := untrusted.MayFetch(late); err != nil {
+		t.Errorf("the 3,000th of the first address: %v", err)
+	}
+	err := untrusted.MayFetch(late)
+	if err == nil {
+		t.Error("the first address got one more")
+	}
+	if len(w.Header()) != 0 {
+		t.Errorf("the other request's answer got %v", w.Header())
+	}
+	if st := s.fetchLimits.countClient(fetchRule, "", second, s.limitNow()); st.remaining != 2999 {
+		t.Errorf("the other address has %d left", st.remaining)
+	}
+	// Its own request is told.
+	w = begin(e, first)
+	if err := xrpc.Write(e, tooManyFetches(err)); err != nil {
+		t.Fatal(err)
+	}
+	if h := w.Header(); w.Code != 429 || h.Get("Retry-After") != "300" || h.Get("RateLimit-Limit") != "3000" || h.Get("RateLimit-Remaining") != "0" || h.Get("RateLimit-Policy") != "3000;w=300" {
+		t.Errorf("%d %v", w.Code, h)
+	}
+
+	begin(e, second)
+	if _, err := s.oauthProvider.ClientManager.GetClient(lateClient, origin+"/late.json"); err == nil || errors.Is(err, client.ErrFetchLimit) {
+		t.Fatal(err)
+	}
+	if s.oauthLimits.allow(clientFetchLimit, "fetch", first, s.limitNow()) {
+		t.Error("a late fetch of an app's document didn't count for the first address")
+	}
+	if !s.oauthLimits.allow(clientFetchLimit, "fetch", second, s.limitNow()) {
+		t.Error("it counted for the other address")
+	}
 }

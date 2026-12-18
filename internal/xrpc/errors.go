@@ -29,6 +29,8 @@ type Error struct {
 	Status  int
 	Name    string
 	Message string
+	// Headers, unless nil, sets what else the response says. Only Write calls it.
+	Headers func(http.Header)
 
 	cause error
 }
@@ -175,6 +177,9 @@ func Write(e echo.Context, err error) error {
 		}
 	}
 	h := e.Response().Header()
+	if xe.Headers != nil {
+		xe.Headers(h)
+	}
 	if IsOAuth(e.Request().URL.Path) {
 		body = oauthErrorBody(status, xe.Name, xe.Message)
 		h.Set("Content-Type", echo.MIMEApplicationJSON)
