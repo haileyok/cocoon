@@ -40,7 +40,7 @@ func (s *Server) handleRefreshSession(e echo.Context) error {
 		return xrpc.InternalError(e, fmt.Errorf("refreshing session: %w", err))
 	}
 
-	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo.Repo)
+	hasSecondFactor, err := s.hasSecondFactor(ctx, repo)
 	if err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
 	}

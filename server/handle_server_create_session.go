@@ -113,7 +113,7 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 		}
 	}
 
-	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo.Repo)
+	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo)
 	if err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
 	}

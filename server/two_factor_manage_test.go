@@ -97,6 +97,47 @@ func TestTwoFactorPagesRequireSignin(t *testing.T) {
 	}
 }
 
+// An authenticator counts from the moment that a code from it has come back, for everything
+// that says whether there is one.
+func TestSessionsSayWhenATOTPIsSetUp(t *testing.T) {
+	s, acct, cookie := manageServer(t)
+	sess := mustCreateSession(t, s, acct.Did)
+	check := func(when string, want bool) {
+		t.Helper()
+		_, now := getSession(s, sess.AccessToken)
+		code, next, refreshed := refresh(s, sess.RefreshToken)
+		if code != 200 {
+			t.Fatalf("%s: refresh: %d %v", when, code, refreshed)
+		}
+		sess = next
+		if now["emailAuthFactor"] != want || refreshed["emailAuthFactor"] != want {
+			t.Errorf("%s: getSession says %v and refreshSession %v, want %v", when, now["emailAuthFactor"], refreshed["emailAuthFactor"], want)
+		}
+		wantCode := http.StatusOK
+		if want {
+			wantCode = http.StatusUnauthorized // it asks for a code
+		}
+		if rec := createSessionWith(t, s, acct, nil); rec.Code != wantCode {
+			t.Errorf("%s: createSession: %d %s", when, rec.Code, rec.Body)
+		}
+	}
+	check("none", false)
+	encoded, secret := startTOTPSetup(t, s, cookie)
+	check("on the page", false)
+	form := url.Values{"did": {acct.Did}, "secret": {encoded}, "name": {"phone"}, "code": {"000000"}, "password": {acct.Password}}
+	if w := browserDo(s, cookie, "POST", "/account/2fa/totp", form); w.Code != 400 {
+		t.Fatalf("a wrong code: %d", w.Code)
+	}
+	check("after a wrong code", false)
+	form.Set("code", totp.Code(secret, time.Now()))
+	if w := browserDo(s, cookie, "POST", "/account/2fa/totp", form); w.Code != 200 {
+		t.Fatalf("the right code: %d", w.Code)
+	}
+	check("set up", true)
+	mustExec(t, s, "DELETE FROM two_factor_credentials WHERE did = ?", acct.Did)
+	check("removed", false)
+}
+
 func TestAddTOTP(t *testing.T) {
 	s, acct, cookie := manageServer(t)
 	encoded, secret := startTOTPSetup(t, s, cookie)

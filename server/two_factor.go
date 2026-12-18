@@ -55,11 +55,14 @@ func (s *Server) getTwoFactorCredentials(ctx context.Context, did string) ([]mod
 }
 
 // hasSecondFactor reports whether signing in needs a code of any kind.
-func (s *Server) hasSecondFactor(ctx context.Context, repo *models.Repo) (bool, error) {
-	if repo.TwoFactorType != models.TwoFactorTypeNone {
+func (s *Server) hasSecondFactor(ctx context.Context, acct *models.RepoActor) (bool, error) {
+	if acct.TwoFactorType != models.TwoFactorTypeNone {
 		return true, nil
 	}
-	rows, err := s.db.ReadAll(ctx, authenticatorQuery, repo.Did)
+	if acct.HasAuthenticator != nil {
+		return *acct.HasAuthenticator, nil
+	}
+	rows, err := s.db.ReadAll(ctx, authenticatorQuery, acct.Repo.Did)
 	if err != nil {
 		return false, err
 	}

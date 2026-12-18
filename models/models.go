@@ -175,6 +175,10 @@ type Actor struct {
 type RepoActor struct {
 	Repo
 	Actor
+
+	// HasAuthenticator says if there is a TwoFactorCredential for the account. It is nil
+	// if that wasn't read with the account.
+	HasAuthenticator *bool `gorm:"-"`
 }
 
 // PendingSignup is a new account's DID and keys, stored before the DID is

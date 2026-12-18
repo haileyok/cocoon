@@ -31,7 +31,7 @@ func (s *Server) handleGetSession(e echo.Context) error {
 	if s.hasEndpointScope(e, "account:email") {
 		response.Email = &repo.Email
 		response.EmailConfirmed = to.BoolPtr(repo.EmailConfirmedAt != nil)
-		hasSecondFactor, err := s.hasSecondFactor(e.Request().Context(), &repo.Repo)
+		hasSecondFactor, err := s.hasSecondFactor(e.Request().Context(), repo)
 		if err != nil {
 			return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
 		}

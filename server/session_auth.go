@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	getSessionRoute     = "/xrpc/com.atproto.server.getSession"
 	refreshSessionRoute = "/xrpc/com.atproto.server.refreshSession"
 	deleteSessionRoute  = "/xrpc/com.atproto.server.deleteSession"
 )
@@ -48,7 +49,7 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 
 	if claims.isRefresh() {
 		// The handler checks the session as it exchanges the token.
-		repo, err := s.getRepoActorByDid(ctx, claims.Did)
+		repo, err := s.readAccount(ctx, authenticatorByDidQuery, claims.Did)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return xrpc.Write(e, errNoAccountInfo(claims.Did))
 		} else if err != nil {
