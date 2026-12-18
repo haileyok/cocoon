@@ -507,7 +507,10 @@ func (r *repoRows) removeBlocks(keep func(cbor.CID) bool) error {
 	}); err != nil {
 		return err
 	}
-	for cids := range slices.Chunk(unwanted, 5*importBatchRows) {
+	// An old account's blocks lie far apart, so each writes about two pages, and nearly
+	// four if a slow disk lets only one go at a time. What is deleted without a look at
+	// the WAL has to stay well below what importWALPages leaves until db.LongWALPages.
+	for cids := range slices.Chunk(unwanted, importBatchRows) {
 		if err := r.waitForCheckpoint(); err != nil {
 			return err
 		}
