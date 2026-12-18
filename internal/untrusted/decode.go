@@ -1,16 +1,18 @@
 package untrusted
 
-import "context"
-
-const (
-	// smallText is the size up to which a text is decoded at once. Nearly all are
-	// smaller, and even a bad one of this size takes only a few MB.
-	smallText = 32 << 10
-	// largeTexts is how many larger ones are decoded at a time.
-	largeTexts = 4
+import (
+	"context"
+	"runtime"
 )
 
-var largeTextPlaces = make(chan struct{}, largeTexts)
+// smallText is the size up to which a text is decoded at once. Nearly all are smaller,
+// and even a bad one of this size takes only a few MB.
+const smallText = 32 << 10
+
+// largeTextPlaces has a place for each larger text that is decoded. One of 512 KB can
+// take 0.1 s, so they get a quarter of the processors at most, and there are four in
+// all because of the memory they take.
+var largeTextPlaces = make(chan struct{}, min(4, max(1, runtime.GOMAXPROCS(0)/4)))
 
 // Decode calls decode, which reads a text of n bytes that another server sent. A text
 // can take 100 times its size while it is decoded, so only a few large ones are at a

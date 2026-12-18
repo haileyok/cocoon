@@ -11,10 +11,10 @@ import (
 
 // Only a few large texts are decoded at a time, and small ones don't wait for them.
 func TestDecodeFewAtATime(t *testing.T) {
-	places := largeTextPlaces
+	places, largeTexts := largeTextPlaces, 3
 	defer func() { largeTextPlaces = places }()
 	synctest.Test(t, func(t *testing.T) {
-		largeTextPlaces = make(chan struct{}, cap(places)) // one that is a part of the test's time
+		largeTextPlaces = make(chan struct{}, largeTexts) // one that is a part of the test's time
 		var now, most, done atomic.Int32
 		for range 5 * largeTexts {
 			go Decode(t.Context(), smallText+1, func() error {
@@ -26,7 +26,7 @@ func TestDecodeFewAtATime(t *testing.T) {
 			})
 		}
 		synctest.Wait()
-		if n := now.Load(); n != largeTexts {
+		if n := int(now.Load()); n != largeTexts {
 			t.Errorf("%d are decoded at once", n)
 		}
 		want := errors.New("bad")
@@ -41,7 +41,7 @@ func TestDecodeFewAtATime(t *testing.T) {
 			t.Errorf("got %v after %v", err, time.Since(start))
 		}
 		time.Sleep(10 * time.Second)
-		if most.Load() != largeTexts || done.Load() != 5*largeTexts {
+		if int(most.Load()) != largeTexts || int(done.Load()) != 5*largeTexts {
 			t.Errorf("at most %d at once, %d in all", most.Load(), done.Load())
 		}
 	})
@@ -49,7 +49,7 @@ func TestDecodeFewAtATime(t *testing.T) {
 
 // A decoder that fails or panics gives its place back.
 func TestDecodeGivesPlacesBack(t *testing.T) {
-	for range 2 * largeTexts {
+	for range 2 * cap(largeTextPlaces) {
 		if err := Decode(t.Context(), smallText+1, func() error { return errors.New("bad") }); err == nil {
 			t.Error("no error")
 		}
