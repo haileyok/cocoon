@@ -16,4 +16,7 @@ import "C"
 
 // freeMemory gives the system what SQLite has freed. glibc keeps nearly all of it, as
 // the pages of a cache lie between others that are in use. musl doesn't.
+//
+// It takes 3 ms for each 100 MB that is free in single pages. 128 connections with full
+// caches have 256 MB.
 func freeMemory() { C.free_memory() }
