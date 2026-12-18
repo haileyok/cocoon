@@ -114,6 +114,11 @@ type groupQueue struct {
 // The one who gives way comes back after all that is ready to run. If that is mostly
 // reads, a commit waits for them and hardly any others come. So this does it again only
 // if it was worth it, and otherwise tries after 1, 2, 4 ... groups.
+//
+// It is for commits that wait for the disk, so that more of them share a sync. Without
+// syncs a commit costs little, and giving way brings the writers into step: they then come
+// at the same time, meet here and wait for all readers once more before they can answer.
+// With 4 writers beside 28 readers their requests took 14% longer.
 func (q *groupQueue) giveWay() {
 	if runtime.GOMAXPROCS(0) > 1 {
 		return
@@ -355,7 +360,9 @@ func (p *DbPersister) storeGroup(ctx context.Context, first *groupCommit) {
 		}
 	}()
 	came := time.Now()
-	p.queue.giveWay()
+	if p.syncs {
+		p.queue.giveWay()
+	}
 	p.Lk.Lock()
 	defer p.Lk.Unlock()
 

@@ -29,6 +29,7 @@ type DbPersister struct {
 	Seq, sentSeq int64
 
 	queue groupQueue // of commits
+	syncs bool       // each commit waits until the disk has it: SQLite with synchronous=FULL
 
 	Broadcast func(*firehose.Event)
 	// AfterPersist, when set, runs once after each stored batch of events
@@ -70,6 +71,14 @@ func NewDbPersister(db *gorm.DB, retention time.Duration) (*DbPersister, error) 
 		p.Seq = lastEvent.Seq
 	}
 	p.sentSeq = p.Seq
+
+	if db.Name() == "sqlite" {
+		var synchronous int
+		if err := db.Raw("PRAGMA synchronous").Scan(&synchronous).Error; err != nil {
+			return nil, fmt.Errorf("reading how SQLite syncs: %w", err)
+		}
+		p.syncs = synchronous >= 2
+	}
 
 	go p.cleanupRoutine()
 

@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -318,11 +319,37 @@ func TestGivingWayWithOneProcessorOnly(t *testing.T) {
 	}
 }
 
+func TestGivingWayWithSyncsOnly(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	for _, full := range []bool{false, true} {
+		gdb, err := gorm.Open(SQLiteDialector(filepath.Join(t.TempDir(), "a.db"), full), &gorm.Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := gdb.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		p, err := NewDbPersister(gdb, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.persistCommit(t.Context(), "did:plc:1", 1, numbered(1), func(context.Context, *db.DB) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if gave := p.queue.skipped > 0; gave != full { // nobody came, so it would skip the next one
+			t.Errorf("synchronous=FULL %v: gave way: %v", full, gave)
+		}
+	}
+}
+
 // With one processor whoever stores first gives way to the others that are ready, so that
 // they are stored with it.
 func TestCommitsReadyAtOnceAreStoredTogether(t *testing.T) {
 	const clients, rounds = 8, 20
 	g := newGroupTest(t)
+	g.p.syncs = true
 	defer func(limit time.Duration) { worthWaiting = limit }(worthWaiting)
 	worthWaiting = time.Hour
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
