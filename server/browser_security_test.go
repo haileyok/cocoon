@@ -288,7 +288,7 @@ func newServerFromArgs(t *testing.T, version string) *Server {
 	return newServerFromArgsWithLogger(t, version, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
-func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logger) *Server {
+func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logger, change ...func(*Args)) *Server {
 	t.Helper()
 	serverDir, err := os.Getwd()
 	if err != nil {
@@ -333,7 +333,7 @@ func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logg
 	prometheus.DefaultRegisterer = prometheus.NewRegistry()
 	t.Cleanup(func() { prometheus.DefaultRegisterer = registerer })
 
-	s, err := New(&Args{
+	args := &Args{
 		Logger:           logger,
 		Addr:             "127.0.0.1:0",
 		DbName:           filepath.Join(dir, "test.db"),
@@ -346,7 +346,11 @@ func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logg
 		AdminPassword:    "admin-test-password",
 		SessionSecret:    "browser-cookie-test-signing-key-32",
 		SessionCookieKey: "session",
-	})
+	}
+	for _, f := range change {
+		f(args)
+	}
+	s, err := New(args)
 	if err != nil {
 		t.Fatal(err)
 	}

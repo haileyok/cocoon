@@ -29,10 +29,11 @@ type ReplayLimits struct {
 }
 
 // replayNamespace counts one (pool, namespace) pair's live entries. Entries
-// point at it, so a namespace's name is stored once, not per entry.
+// point at it, so a namespace's name is stored once, not per entry. Of the name
+// only a digest is kept, so that all take the same.
 type replayNamespace struct {
 	pool  int
-	name  string
+	name  replayDigest
 	count int
 }
 
@@ -48,7 +49,7 @@ type replayBucket struct {
 
 type replayNamespaceKey struct {
 	pool int
-	name string
+	name replayDigest
 }
 
 // ReplayCache remembers single-use identifiers (DPoP proof and client
@@ -114,7 +115,7 @@ func (r *ReplayCache) Unique(pool int, namespace, key string, ttl time.Duration)
 	if ttl < time.Second {
 		ttl = time.Second
 	}
-	digest := replayKeyDigest(key)
+	digest, name := replayKeyDigest(key), replayKeyDigest(namespace)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -138,13 +139,13 @@ func (r *ReplayCache) Unique(pool int, namespace, key string, ttl time.Duration)
 	if r.poolCount[pool] >= lim.Max {
 		return false, ErrReplayCacheFull
 	}
-	nk := replayNamespaceKey{pool, namespace}
+	nk := replayNamespaceKey{pool, name}
 	ns := r.namespaces[nk]
 	if ns != nil && ns.count >= lim.MaxPerNamespace {
 		return false, ErrReplayCacheFull
 	}
 	if ns == nil {
-		ns = &replayNamespace{pool: pool, name: namespace}
+		ns = &replayNamespace{pool: pool, name: name}
 		r.namespaces[nk] = ns
 	}
 
