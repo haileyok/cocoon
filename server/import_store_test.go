@@ -18,6 +18,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/repomodel"
 	"github.com/haileyok/cocoon/models"
+	"gorm.io/gorm"
 )
 
 var usualBatchRows, usualPageRows = importBatchRows, importPageRows
@@ -903,4 +904,101 @@ func TestServeAfterAShutdownDuringAnImport(t *testing.T) {
 	w.start()
 	defer func() { w.stopEvts() }()
 	w.checkAll()
+}
+
+// An import over blocks that are there compares them with its own, and later deletes
+// those that it doesn't have. What it needs for that it reads before each transaction:
+// on a slow disk the longest one would keep other writers waiting until they give up.
+func TestImportReadsBeforeItsTransactions(t *testing.T) {
+	eachBackend(t, func(t *testing.T, database string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, database).open()
+		defer done()
+		w, a := importWorld(t, mdb)
+		defer func() { w.stopEvts() }()
+		car, recs := w.importCAR(a, mOp{A: 3, Seed: 11}) // with all that the account has
+		sqlite := mdb.gdb.Name() == "sqlite"
+		var stored []models.Block
+		w.must(mdb.gdb.Find(&stored, "did = ?", a.did).Error, "read the blocks")
+		there := map[string]bool{}
+		for _, b := range stored {
+			there[string(b.Cid)] = true
+		}
+
+		compares, deletes := map[string]bool{}, map[string]bool{}
+		for i := range comparedQueries {
+			compares[comparedQueries[i].SQL()], deletes[prefetchBlockQueries[i].SQL()] = true, true
+		}
+		var mu sync.Mutex
+		toCompare, toDelete := map[string]bool{}, map[string]bool{}
+		compared, deleted := 0, 0
+		cids := func(vars []any) (all []string) {
+			for _, v := range vars[1:] {
+				if raw, ok := v.([]byte); ok {
+					all = append(all, string(raw))
+				}
+			}
+			return all
+		}
+		cb := watched(w.s.db.Client()).Callback()
+		w.must(cb.Row().Before("gorm:row").Register("test:ahead", func(tx *gorm.DB) {
+			sql := sqlNumbered.ReplaceAllString(tx.Statement.SQL.String(), "?") // PostgreSQL's $1
+			into := map[bool]map[string]bool{compares[sql]: toCompare, deletes[sql]: toDelete}[true]
+			if into == nil {
+				return
+			}
+			if _, inside := tx.Statement.ConnPool.(gorm.TxCommitter); inside {
+				t.Errorf("read inside a transaction: %.80s", sql)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, c := range cids(tx.Statement.Vars) {
+				into[c] = true
+			}
+		}), "watch the reads")
+		w.must(cb.Create().Before("gorm:create").Register("test:ahead", func(tx *gorm.DB) {
+			rows, _ := tx.Statement.Dest.([]models.Block)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, b := range rows {
+				if there[string(b.Cid)] {
+					if compared == 0 {
+						// Whatever was read ahead, what counts is what is there now.
+						res := tx.Session(&gorm.Session{NewDB: true}).Exec("UPDATE blocks SET value = ? WHERE did = ? AND cid = ?", []byte("other"), a.did, b.Cid)
+						if res.Error != nil || res.RowsAffected != 1 {
+							t.Errorf("change a block: %d rows, %v", res.RowsAffected, res.Error)
+						}
+					}
+					if compared++; toCompare[string(b.Cid)] != sqlite {
+						t.Errorf("block %x, which is there: read before it is compared: %t", b.Cid, !sqlite)
+					}
+				}
+			}
+		}), "watch the blocks")
+		w.must(cb.Raw().Before("gorm:raw").Register("test:ahead", func(tx *gorm.DB) {
+			if !strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, c := range cids(tx.Statement.Vars) {
+				if deleted++; toDelete[c] != sqlite {
+					t.Errorf("block %x: read before it is deleted: %t", c, !sqlite)
+				}
+			}
+		}), "watch the deletions")
+		if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+			t.Fatalf("import: %s", got)
+		}
+		if compared < 5 || deleted < 2 {
+			t.Errorf("only %d blocks were compared and %d deleted", compared, deleted)
+		}
+		w.imported(a, recs)
+		w.checkAll()
+		var other int64
+		w.must(mdb.gdb.Model(&models.Block{}).Where("did = ? AND value = ?", a.did, []byte("other")).Count(&other).Error, "count changed blocks")
+		if other != 0 {
+			t.Error("a block that changed after it was read ahead was left so")
+		}
+	})
 }

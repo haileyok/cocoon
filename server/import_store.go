@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"iter"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
@@ -359,6 +361,32 @@ func (r *repoRows) transact(change func(tx *db.DB) error) error {
 	return nil
 }
 
+// comparedQueries read the blocks that an import compares with its own. The
+// comparison here says nothing, but makes SQLite read all of a value.
+var comparedQueries = lookups("SELECT value = x'' FROM blocks")
+
+// readAhead reads what a transaction will need of the blocks with cids, so that it
+// finds that in the page cache. On a slow disk a transaction that reads 2,000 blocks
+// itself takes half a minute, and other writers give up after 10 seconds. Nothing
+// that is read here is used, so it may fail or be out of date.
+func (r *repoRows) readAhead(qs []*sqliteread.Query, cids iter.Seq[[]byte]) error {
+	b := newBlockReader(r.ctx, r.s.db, r.did)
+	if !b.sqlite() {
+		return nil
+	}
+	if err := r.waitForCheckpoint(); err != nil { // before it reads: that can take minutes
+		return err
+	}
+	var parsed []cbor.CID
+	for raw := range cids {
+		if c, err := cbor.ParseCIDBytes(raw); err == nil {
+			parsed = append(parsed, c)
+		}
+	}
+	_ = b.lookUp(qs, parsed, func(*sqliteread.Rows) error { return nil })
+	return nil
+}
+
 // waitForCheckpoint waits as importWALPages says.
 func (r *repoRows) waitForCheckpoint() error {
 	pool, ok := r.s.db.Client().ConnPool.(*db.SQLitePool)
@@ -418,6 +446,15 @@ func keyBytes(parts ...string) int {
 // there already stay as they are, unless their bytes are wrong.
 func (r *repoRows) addBlocks(im *repocore.Import, commit carutil.Block, rev string) error {
 	batch := rowBatch[models.Block]{store: func(rows []models.Block) error {
+		if err := r.readAhead(comparedQueries, func(yield func([]byte) bool) {
+			for _, b := range rows {
+				if !yield(b.Cid) {
+					return
+				}
+			}
+		}); err != nil {
+			return err
+		}
 		return r.transact(func(tx *db.DB) error {
 			return tx.Client().WithContext(r.ctx).Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "did"}, {Name: "cid"}},
@@ -461,6 +498,9 @@ func (r *repoRows) removeBlocks(keep func(cbor.CID) bool) error {
 		return err
 	}
 	batch := rowBatch[[]byte]{store: func(cids [][]byte) error {
+		if err := r.readAhead(prefetchBlockQueries, slices.Values(cids)); err != nil {
+			return err
+		}
 		return r.transact(func(tx *db.DB) error {
 			return sqlite_blockstore.New(r.ctx, r.did, tx).DeleteRaw(r.ctx, cids)
 		})
