@@ -148,7 +148,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/app.bsky.notification.unregisterPush":        {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.repo.createRecord":               {stmts: 14, locks: 1, loops: 0}, // 11, reading nodes, keeping nodes
 	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":       {stmts: 16, locks: 1, loops: 0}, // and the record has the content of another: see storeBlocks
-	"POST /xrpc/com.atproto.repo.createRecord (with a blob)": {stmts: 19, locks: 1, loops: 0},
+	"POST /xrpc/com.atproto.repo.createRecord (with a blob)": {stmts: 20, locks: 1, loops: 0}, // 19, or one node more to keep: that depends on the new key, so on the clock
 	"POST /xrpc/com.atproto.repo.putRecord (create)":         {stmts: 16, locks: 1, loops: 0}, // also with the content of another
 	"POST /xrpc/com.atproto.repo.putRecord (update)":         {stmts: 16, locks: 1, loops: 0}, // reads and drops the count of the old record's links
 	"POST /xrpc/com.atproto.repo.putRecord (no change)":      {stmts: 5, locks: 0, loops: 0},  // and are there recent blocks, or is the head there without
