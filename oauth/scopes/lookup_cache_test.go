@@ -199,8 +199,8 @@ func TestLookupErrorsAreShort(t *testing.T) {
 			}
 		}
 	}
-	if *asked != len(lookups) {
-		t.Errorf("asked %d times, want once for each of %d", *asked, len(lookups))
+	if *asked != 1 {
+		t.Errorf("asked %d times, want once for all %d", *asked, len(lookups))
 	}
 	// Nor more of an error that quotes the lexicon.
 	r, asked = lookupTestResolver(t, func(string) map[string]any {
@@ -220,7 +220,7 @@ func TestLookupErrorsAreShort(t *testing.T) {
 	c := newLookupCache()
 	before := heapInUse()
 	for i := range 10 {
-		lookup(t.Context(), c, fmt.Sprint(i), time.Hour, time.Hour, func() (int, error) { return 0, &errorWithMore{more: make([]byte, 1<<20)} })
+		lookup(t.Context(), c, fmt.Sprint(i), time.Hour, time.Hour, func(context.Context) (int, error) { return 0, &errorWithMore{more: make([]byte, 1<<20)} })
 	}
 	if kept := heapInUse() - before; kept > 1<<20 {
 		t.Errorf("%d MB are kept with errors", kept>>20)
@@ -244,9 +244,11 @@ func TestLookupsForgetCallersThatLeft(t *testing.T) {
 	for name, look := range lookups {
 		t.Run(name, func(t *testing.T) {
 			var leave context.CancelFunc
+			gone := make(chan bool)
 			r, asked := lookupTestResolver(t, func(nsid string) map[string]any {
 				if leave != nil {
 					leave()
+					<-gone
 					return nil
 				}
 				if name == "space" {
@@ -260,6 +262,7 @@ func TestLookupsForgetCallersThatLeft(t *testing.T) {
 				t.Fatalf("got %v, want a cancellation", err)
 			}
 			leave = nil
+			close(gone)
 			if n, err := look(r, t.Context(), "com.example.name"); n != 1 || err != nil {
 				t.Errorf("the next caller gets %d, %v", n, err)
 			}
@@ -296,9 +299,10 @@ type leavingDirectory struct {
 
 func (d *leavingDirectory) LookupDID(ctx context.Context, did atmos.DID) (*identity.AtprotoIdentity, error) {
 	d.asked++
-	if d.leave != nil {
-		d.leave()
+	if leave := d.leave; leave != nil {
 		d.leave = nil
+		leave()
+		<-ctx.Done()
 		return nil, ctx.Err()
 	}
 	return &identity.AtprotoIdentity{DID: did.String()}, nil
@@ -375,7 +379,7 @@ func TestLookupsRunOut(t *testing.T) {
 		asked := 0
 		find := func(name string, err error, wantAsked int) {
 			t.Helper()
-			_, got := lookup(t.Context(), c, name, time.Hour, time.Minute, func() (string, error) { asked++; return name, err })
+			_, got := lookup(t.Context(), c, name, time.Hour, time.Minute, func(context.Context) (string, error) { asked++; return name, err })
 			if (got == nil) != (err == nil) || asked != wantAsked {
 				t.Errorf("%s: %v, asked %d times, want %d", name, got, asked, wantAsked)
 			}
