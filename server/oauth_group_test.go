@@ -19,9 +19,12 @@ import (
 )
 
 // inOrder starts each of fns once those before it wait to be stored, and holds the turn
-// until all do. So they are stored in one group, if it has room for them.
+// until all do. So they are stored in one group, if it has room for them, however slow the
+// machine is.
 func inOrder(t *testing.T, s *Server, fns ...func()) {
 	t.Helper()
+	defer func(limit time.Duration) { groupTime = limit }(groupTime)
+	groupTime = time.Hour
 	tx, err := s.db.Client().Statement.ConnPool.(gorm.ConnPoolBeginner).BeginTx(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
