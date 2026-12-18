@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bytes"
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
@@ -27,7 +28,19 @@ func (ca *ClientAuth) Scan(value any) error {
 }
 
 func (ca ClientAuth) Value() (driver.Value, error) {
-	return json.Marshal(ca)
+	return StoredJSON(ca)
+}
+
+// StoredJSON is how a ClientAuth or a ParRequest is stored: json.Marshal without
+// its escapes for HTML, which make six bytes of each "&", "<" and ">".
+func StoredJSON(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
 // ParRequest is the parameters of an authorization request, as stored with the
@@ -58,7 +71,7 @@ func (opr *ParRequest) Scan(value any) error {
 }
 
 func (opr ParRequest) Value() (driver.Value, error) {
-	return json.Marshal(opr)
+	return StoredJSON(opr)
 }
 
 type OauthToken struct {

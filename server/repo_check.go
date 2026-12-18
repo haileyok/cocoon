@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/db"
@@ -43,13 +44,59 @@ func indexUncheckedRepos(gdb *gorm.DB, logger *slog.Logger) error {
 	return gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_unchecked ON repos (rev, did) WHERE checked_rev IS NOT rev").Error
 }
 
-// The check takes a tenth of the time. All that it reads goes through the page cache
+// The check takes a twentieth of the time. All that it reads goes through the page cache
 // and drives out what requests need. The pause has a limit because a large repo on a
-// slow disk can take minutes.
+// slow disk can take minutes. If nobody else uses the disk, and that can be seen, the
+// check takes half of the time.
 const (
-	checkPause    = 9 // times as long as the repo took
+	checkPause    = 19 // times as long as the repo took
 	maxCheckPause = time.Minute
+	idleAfter     = 5 * time.Second // of pauses in which nobody used the disk
+	checkLook     = time.Second     // how often a long pause looks for that
 )
+
+// checkPauses knows how long the check has to pause.
+type checkPauses struct {
+	disk  func() (n int64, known bool) // see processDiskIO
+	quiet time.Duration                // for how long nobody has used the disk in the pauses
+}
+
+func (s *Server) newCheckPauses() *checkPauses {
+	// With PostgreSQL another process reads and writes, maybe on another machine.
+	if s.db.Client().Name() != "sqlite" || !seesDiskReads(filepath.Dir(s.dbName)) {
+		return &checkPauses{disk: func() (int64, bool) { return 0, false }}
+	}
+	return &checkPauses{disk: processDiskIO}
+}
+
+// after pauses after work. The check itself does nothing meanwhile, so whatever the
+// process reads and writes then is for others. That includes a checkpoint of what the
+// check has stored, after which the pauses are long again for a while.
+func (p *checkPauses) after(ctx context.Context, work time.Duration) error {
+	short, long := min(work, maxCheckPause), min(checkPause*work, maxCheckPause)
+	start := time.Now()
+	before, _ := p.disk()
+	for waited := time.Duration(0); waited < long && (waited < short || p.quiet < idleAfter); {
+		until := min(long, waited+idleAfter-p.quiet)
+		if waited < short {
+			until = short
+		}
+		select {
+		case <-time.After(min(until-waited, checkLook)):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		n, known := p.disk()
+		now := time.Since(start)
+		if known && n == before {
+			p.quiet += now - waited
+		} else {
+			before, p.quiet = n, 0
+		}
+		waited = now
+	}
+	return nil
+}
 
 // checkReposRoutine checks the repos that are unchecked now, once, so that no write
 // has to.
@@ -69,7 +116,7 @@ func (s *Server) checkRepos(ctx context.Context) error {
 		return err
 	}
 	s.logger.Info("checking repos in the background, or their next writes would have to", "repos", len(dids))
-	began, left := time.Now(), 0
+	began, left, pauses := time.Now(), 0, s.newCheckPauses()
 	for _, did := range dids {
 		start := time.Now()
 		ok, err := quiet.checkRepo(ctx, did)
@@ -79,10 +126,8 @@ func (s *Server) checkRepos(ctx context.Context) error {
 		if !ok {
 			left++
 		}
-		select {
-		case <-time.After(min(checkPause*time.Since(start), maxCheckPause)):
-		case <-ctx.Done():
-			return ctx.Err()
+		if err := pauses.after(ctx, time.Since(start)); err != nil {
+			return err
 		}
 	}
 	s.logger.Info("checked the repos", "repos", len(dids)-left, "leftToTheirNextWrites", left, "duration", time.Since(began).Round(time.Millisecond).String())

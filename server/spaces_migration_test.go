@@ -435,6 +435,55 @@ func TestHealthCountsAreKept(t *testing.T) {
 	}
 }
 
+// _health answers while the accounts are still being counted, and that goes on without
+// it: after a start on a slow disk no request might last long enough.
+func TestHealthDoesNotWaitForCounts(t *testing.T) {
+	t.Parallel()
+	m := newMigrationEnv(t)
+	m.account(t, "first.pds.test")
+	var counts atomic.Int64
+	release := make(chan struct{})
+	if err := watched(m.s.db.Client()).Callback().Query().Before("gorm:query").Register("test:slow", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Model.(*models.Repo); ok {
+			counts.Add(1)
+			<-release
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	health := func(ctx context.Context) (map[string]any, time.Duration) {
+		c, rec := newRequestContext(http.MethodGet, "/xrpc/_health", "", nil)
+		c.SetRequest(c.Request().WithContext(ctx))
+		start := time.Now()
+		if err := m.s.handleHealth(c); err != nil || rec.Code != http.StatusOK {
+			t.Error(rec.Code, err)
+		}
+		var out struct {
+			Version         string
+			SpacesMigration map[string]any
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Version == "" {
+			t.Errorf("%s: %v", rec.Body, err)
+		}
+		return out.SpacesMigration, time.Since(start)
+	}
+
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	health(gone)
+	got, took := health(t.Context())
+	if len(got) != 1 || got["publisher"] == nil || took < healthCountsWait || took > healthCountsWait+5*time.Second {
+		t.Errorf("%v after %v while the accounts are counted", got, took)
+	}
+	close(release)
+	if got, _ := health(t.Context()); got["total"] != float64(1) || got["publisher"] == nil {
+		t.Errorf("%v once they are", got)
+	}
+	if n := counts.Load(); n != 1 {
+		t.Errorf("counted %d times", n)
+	}
+}
+
 func TestReserveKemKey(t *testing.T) {
 	t.Parallel()
 	s := newTestServer(t)

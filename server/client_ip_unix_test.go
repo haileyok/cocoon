@@ -160,8 +160,9 @@ func TestUnixSocketLoginLimitPerClient(t *testing.T) {
 }
 
 // Pushed authorization requests are limited per client, so one client can't
-// use up the 30 a minute and block OAuth sign-in for every other.
+// use up the limit and block OAuth sign-in for every other.
 func TestUnixSocketOAuthParLimitPerClient(t *testing.T) {
+	setLimit(t, &parAddressLimit, 30)
 	s := newServerFromArgs(t, "dev")
 	client := serveOnUnixSocket(t, s)
 	par := func(xff string) int {
@@ -169,7 +170,7 @@ func TestUnixSocketOAuthParLimitPerClient(t *testing.T) {
 		return status
 	}
 
-	for i := range oauthEndpointLimits["par"] {
+	for i := range parAddressLimit.limit {
 		if code := par("203.0.113.7"); code == http.StatusTooManyRequests {
 			t.Fatalf("request %d limited early", i+1)
 		}

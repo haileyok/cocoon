@@ -32,9 +32,9 @@ func TestServeWhilePreloading(t *testing.T) {
 	}
 	s.echo = echo.New()
 	s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
-	began, release := make(chan func() db.Pace, 1), make(chan struct{})
-	s.preloadFile = func(ctx context.Context, _ *sql.DB, pace func() db.Pace) (db.Preloaded, error) {
-		began <- pace
+	began, release := make(chan struct{}, 1), make(chan struct{})
+	s.preloadFile = func(ctx context.Context, _ *sql.DB, pace db.Pace) (db.Preloaded, error) {
+		began <- struct{}{}
 		select {
 		case <-release:
 			return db.Preloaded{Done: true, Size: 1}, nil
@@ -48,9 +48,7 @@ func TestServeWhilePreloading(t *testing.T) {
 	go func() { done <- s.Serve(ctx) }()
 	waitForStatus(t, "http://"+s.httpd.Addr+"/xrpc/_health", nil)
 	defer s.stopSpaceWorkers()
-	if pace := <-began; pace() != db.Rush {
-		t.Error("no rush at the start")
-	}
+	<-began
 	time.Sleep(200 * time.Millisecond)
 	if checked() {
 		t.Error("the repos were checked before the file was read")
@@ -78,7 +76,7 @@ func TestServeStopsPreload(t *testing.T) {
 	s.echo = echo.New()
 	s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
 	stopped := make(chan struct{})
-	s.preloadFile = func(ctx context.Context, _ *sql.DB, _ func() db.Pace) (db.Preloaded, error) {
+	s.preloadFile = func(ctx context.Context, _ *sql.DB, _ db.Pace) (db.Preloaded, error) {
 		<-ctx.Done()
 		time.Sleep(50 * time.Millisecond) // the read under way
 		close(stopped)
@@ -118,10 +116,10 @@ func TestBackupPreloads(t *testing.T) {
 	defer endpoint.Close()
 	s.s3Config = &S3Config{BackupsEnabled: true, Endpoint: endpoint.URL, Bucket: "bucket", Region: "test", AccessKey: "test", SecretKey: "test"}
 	calls := 0
-	s.preloadFile = func(_ context.Context, sqlDB *sql.DB, pace func() db.Pace) (db.Preloaded, error) {
+	s.preloadFile = func(_ context.Context, sqlDB *sql.DB, pace db.Pace) (db.Preloaded, error) {
 		calls++
-		if pace != nil {
-			t.Error("a backup is in a rush")
+		if pace != db.One {
+			t.Error("a backup reads more than one step at a time")
 		}
 		if err := sqlDB.Ping(); err != nil {
 			t.Error(err)
@@ -156,10 +154,10 @@ func TestPreloadLog(t *testing.T) {
 		{db.Preloaded{}, errors.New("disk trouble"), "level=WARN", "disk trouble"},
 		{db.Preloaded{}, nil, "", ""},
 	} {
-		s.preloadFile = func(context.Context, *sql.DB, func() db.Pace) (db.Preloaded, error) { return c.result, c.err }
+		s.preloadFile = func(context.Context, *sql.DB, db.Pace) (db.Preloaded, error) { return c.result, c.err }
 		for i, want := range []string{c.start, c.backup} {
 			var out strings.Builder
-			s.preload(t.Context(), slog.New(slog.NewTextHandler(&out, nil)), i == 0, nil)
+			s.preload(t.Context(), slog.New(slog.NewTextHandler(&out, nil)), i == 0, db.One)
 			if want == "" && out.Len() > 0 || !strings.Contains(out.String(), want) {
 				t.Errorf("%+v, %v: %q, want %q", c.result, c.err, out.String(), want)
 			}
@@ -168,7 +166,7 @@ func TestPreloadLog(t *testing.T) {
 }
 
 // It leaves the disk to migrations that are done in a few seconds, but not to longer
-// ones, and is in a rush for a while only.
+// ones.
 func TestPreloadAtStart(t *testing.T) {
 	s := newTestServer(t)
 	for _, c := range []struct{ listens, begins time.Duration }{
@@ -176,15 +174,9 @@ func TestPreloadAtStart(t *testing.T) {
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			start, listening, began := time.Now(), make(chan struct{}), time.Duration(-1)
-			s.preloadFile = func(_ context.Context, _ *sql.DB, pace func() db.Pace) (db.Preloaded, error) {
-				began = time.Since(start)
-				time.Sleep(startRush - time.Second)
-				if pace() != db.Rush {
-					t.Error("the rush ended early")
-				}
-				time.Sleep(time.Second)
-				if pace() != db.One {
-					t.Error("the rush doesn't end")
+			s.preloadFile = func(_ context.Context, _ *sql.DB, pace db.Pace) (db.Preloaded, error) {
+				if began = time.Since(start); pace != db.Half {
+					t.Errorf("pace %d", pace)
 				}
 				return db.Preloaded{}, nil
 			}
@@ -199,7 +191,7 @@ func TestPreloadAtStart(t *testing.T) {
 			time.Sleep(c.listens)
 		})
 	}
-	s.preloadFile = func(context.Context, *sql.DB, func() db.Pace) (db.Preloaded, error) {
+	s.preloadFile = func(context.Context, *sql.DB, db.Pace) (db.Preloaded, error) {
 		t.Error("began after the server was stopped")
 		return db.Preloaded{}, nil
 	}
@@ -216,11 +208,11 @@ func TestPreloadBefore(t *testing.T) {
 		takes := time.Second // without pauses
 		var began, ended time.Duration
 		var next time.Time
-		s.preloadFile = func(ctx context.Context, _ *sql.DB, pace func() db.Pace) (db.Preloaded, error) {
+		s.preloadFile = func(ctx context.Context, _ *sql.DB, pace db.Pace) (db.Preloaded, error) {
 			began = time.Until(next)
 			defer func() { ended = time.Until(next) }()
-			if pace() != db.Tenth {
-				t.Errorf("pace %d", pace())
+			if pace != db.Tenth {
+				t.Errorf("pace %d", pace)
 			}
 			select {
 			case <-time.After(10 * takes):
@@ -280,8 +272,8 @@ func TestBackupRoutineReadsAhead(t *testing.T) {
 			}
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
 		})
-		s.preloadFile = func(ctx context.Context, _ *sql.DB, pace func() db.Pace) (db.Preloaded, error) {
-			if pace == nil {
+		s.preloadFile = func(ctx context.Context, _ *sql.DB, pace db.Pace) (db.Preloaded, error) {
+			if pace == db.One {
 				note("rest")
 				return db.Preloaded{Done: true, Size: 1}, nil
 			}

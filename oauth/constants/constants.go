@@ -17,33 +17,32 @@ const (
 	NonceMaxRotationInterval = DpopNonceMaxAge / 3
 	NonceMinRotationInterval = 1 * time.Second
 
-	// Replay cache limits. Live entries are never evicted: a pool, or a
-	// namespace's share of it, at its cap refuses new credentials (503).
-	// Entries are about 100 bytes, so the defaults bound the five pools to
-	// about 60 MiB in all, sized for a home server.
-	//
-	// DPoP proofs at PAR, per pool and per client_id.
-	ParProofReplayMax       = 100_000
-	ParProofReplayPerClient = 10_000
-	// DPoP proofs at the token endpoint, per pool and per account. Only
-	// requests with a valid code or refresh token are recorded.
-	TokenProofReplayMax        = 100_000
-	TokenProofReplayPerAccount = 1_000
-	// DPoP proofs on resource requests, per pool and per account: one
-	// account may make about 100 authenticated requests a second over the
-	// proof window before only its own requests are refused.
-	ResourceProofReplayMax        = 250_000
-	ResourceProofReplayPerAccount = 25_000
-	// Client assertions, per pool (PAR, token) and per client_id.
-	ClientAssertionReplayMax       = 100_000
-	ClientAssertionReplayPerClient = 10_000
+	// Used DPoP proofs are remembered until their nonce is no longer accepted,
+	// at most three minutes. Live entries are never evicted: a pool, or a
+	// namespace's share of it, at its cap refuses new credentials (503). The
+	// proofs may take a sixteenth of the memory that is free at the start, within
+	// these bounds, or ProofMemoryDefault where that can't be told. Requests with an
+	// access token have 5/8 of it, token requests 1/4 and PAR 1/8. A proof takes at
+	// most 14 bytes, so that 16 MB are enough for 3,800 requests a second, 64 MB for
+	// 16,000 and 96 MB for 24,000.
+	ProofMemoryMin     = 16 << 20
+	ProofMemoryMax     = 96 << 20
+	ProofMemoryDefault = 32 << 20
 
-	// DpopReplayTTL is the longest a DPoP proof's jti is remembered. Each is
-	// kept until its own proof's iat is too old, so a proof from a correct
-	// clock takes a little over half of this; only one from a clock that is
-	// DpopClockTolerance fast takes all of it. The extra second covers the
-	// boundary, as for client assertions.
-	DpopReplayTTL = DpopProofMaxAge + 2*DpopClockTolerance + time.Second
+	// One account or client may hold at most 1/share of what is free. Accounts are
+	// many. A client may have all accounts as its users.
+	ReplayAccountShare = 16
+	ReplayClientShare  = 2
+	// And no account more than this. At the token endpoint only requests with a
+	// valid code or refresh token are recorded. One account may make about 140
+	// authenticated requests a second before only its own requests are refused.
+	TokenProofReplayPerAccount    = 1_000
+	ResourceProofReplayPerAccount = 25_000
+
+	// Client assertions. At the token endpoint one client alone may refresh at
+	// least 1,000 tokens a second.
+	ParAssertionMemory   = 4 << 20
+	TokenAssertionMemory = 8 << 20
 
 	ClientAssertionTypeJwtBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 	ParExpiresIn                 = 5 * time.Minute

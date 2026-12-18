@@ -141,7 +141,7 @@ func (n *spaceNet) newPDS() *spacePDS {
 	s.passport = identity.NewPassport(n.http, noCache{}, identity.WithPlcURL(n.dir.srv.URL))
 	s.oauthProvider = provider.NewProvider(provider.Args{
 		Hostname:        host,
-		DpopManagerArgs: dpop.ManagerArgs{Hostname: host, NonceSecret: []byte("0123456789abcdef0123456789abcdef"), Logger: s.logger},
+		DpopManagerArgs: dpop.ManagerArgs{Hostname: host, Logger: s.logger},
 	})
 	s.repoman = NewRepoMan(s)
 	s.evtman = s.newTestEvtman(t)

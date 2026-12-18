@@ -1,13 +1,17 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -203,5 +207,76 @@ func TestCreateAccountLooksUpNoHandleForStrangers(t *testing.T) {
 	code, res := postCreateAccount(w.s, "", map[string]any{"handle": "alice.example.com", "email": signupEmail, "inviteCode": signupInvite, "did": broughtDid})
 	if want := "Missing auth to create account with did: " + broughtDid; code != 401 || res["message"] != want {
 		t.Errorf("%d %v, want 401 %s", code, res, want)
+	}
+}
+
+// TestSignupInHandleDomainAsksNobody: who runs the server says who has a name under its
+// handle domains, as in the reference. So a signup doesn't ask the network for one, and
+// doesn't wait for a network that never answers.
+func TestSignupInHandleDomainAsksNobody(t *testing.T) {
+	for _, kind := range signupKinds {
+		t.Run(kind, func(t *testing.T) {
+			w := newSignupWorld(t, signupDBs(t, "sqlite")(), kind)
+			defer w.stopRelay()
+			var asked atomic.Int32
+			w.lookUp = func(ctx context.Context, name string) ([]string, error) {
+				asked.Add(1)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if _, failure := w.signUp(ctx, nil); failure != "" {
+				t.Error(failure)
+			}
+			if n := asked.Load(); n != 0 {
+				t.Errorf("%d questions to the network", n)
+			}
+		})
+	}
+}
+
+// TestSignupWithHandleElsewhere: a handle outside the handle domains has to name the DID
+// that the account brings. As in the reference, that comes before whether it is taken here.
+func TestSignupWithHandleElsewhere(t *testing.T) {
+	const (
+		handle     = "alice.custom.com"
+		txt        = "_atproto." + handle + "."
+		unresolved = "400 External handle did not resolve to DID"
+	)
+	for _, tc := range []struct {
+		name  string
+		names string // the DID that the handle has in DNS
+		taken bool   // by an account here
+		want  string
+		asked []string
+	}{
+		{"names nobody", "", false, unresolved, []string{txt, handle}},
+		{"names someone else", "did:plc:cccccccccccccccccccccccc", false, unresolved, []string{txt}},
+		{"names the DID", broughtDid, false, "", []string{txt}},
+		{"taken, names nobody", "", true, unresolved, []string{txt, handle}},
+		{"taken, names the DID", broughtDid, true, "400 Handle already taken: " + handle, []string{txt}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newSignupWorld(t, signupDBs(t, "sqlite")(), "brought")
+			defer w.stopRelay()
+			if tc.taken {
+				w.s.createTestAccount(t, handle)
+			}
+			var asked []string
+			w.lookUp = func(_ context.Context, name string) ([]string, error) {
+				asked = append(asked, name)
+				if tc.names == "" {
+					return nil, &net.DNSError{IsNotFound: true}
+				}
+				return []string{"did=" + tc.names}, nil
+			}
+			if _, failure := w.signUp(t.Context(), map[string]any{"handle": handle}); failure != tc.want {
+				t.Errorf("%q, want %q", failure, tc.want)
+			}
+			if !slices.Equal(asked, tc.asked) {
+				t.Errorf("asked for %q, want %q", asked, tc.asked)
+			}
+		})
 	}
 }

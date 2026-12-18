@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
@@ -71,15 +72,21 @@ func didDocService(doc *identity.DidDoc, id string) (string, bool) {
 func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 	return func(iss string, fresh bool) (string, error) {
 		doc, err := s.fetchDidDoc(ctx, iss, fresh)
-		if err != nil {
+		if limited := tooManyFetches(err); limited != nil {
+			return "", limited
+		} else if err != nil {
 			// When the resolver rejects a document for another DID, the
 			// reference's resolveSpaceKey throws and its verifySpaceToken
 			// answers BadJwt ("Invalid <type> token: ..."). Returned as is,
 			// verifySpaceToken does the same here. BadJwtIss stays for the
 			// rest.
+			// The same goes for a document that is too large.
 			var mismatch *identity.DidDocIdMismatchError
 			if errors.As(err, &mismatch) {
 				return "", err
+			}
+			if errors.Is(err, gttp.ErrResponseTooLarge) {
+				return "", errors.New("Response too large")
 			}
 			return "", errAuthRequired("BadJwtIss", "could not resolve DID: %s", iss)
 		}
@@ -126,7 +133,7 @@ func (s *Server) verifyRequestSignature(e echo.Context, keyID string) error {
 // that it has not been revoked. Handlers check the space and audience.
 func (s *Server) verifySpaceCredentialRequest(e echo.Context) (*spaceCredentialAuth, error) {
 	setAuthHeaders(e)
-	ctx := e.Request().Context()
+	ctx := s.limitFetches(e)
 	scheme, jwt, err := parseAuthorization(e.Request())
 	if err != nil {
 		return nil, err
@@ -303,7 +310,7 @@ func serviceAuthOf(e echo.Context) *serviceAuthClaims {
 // audience to the caller. The issuer may carry a service fragment.
 func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClaims, error) {
 	setAuthHeaders(e)
-	ctx := e.Request().Context()
+	ctx := s.limitFetches(e)
 	scheme, jwt, err := parseAuthorization(e.Request())
 	if err != nil {
 		return nil, err
@@ -360,7 +367,11 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 	input := []byte(parts[0] + "." + parts[1])
 	key := func(fresh bool) (atcrypto.PublicKey, error) {
 		doc, err := s.fetchDidDoc(ctx, did, fresh)
-		if err != nil {
+		if limited := tooManyFetches(err); limited != nil {
+			return nil, limited
+		} else if errors.Is(err, gttp.ErrResponseTooLarge) {
+			return nil, fmt.Errorf("resolving the issuer of a service token: %w", err) // a 500, as in the reference
+		} else if err != nil {
 			return nil, errAuthRequired("", "could not resolve iss did")
 		}
 		didKey, ok := didDocKey(doc, keyID)
