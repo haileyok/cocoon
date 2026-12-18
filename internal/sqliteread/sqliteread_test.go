@@ -340,7 +340,7 @@ func TestStreamEndsEarly(t *testing.T) {
 	t.Cleanup(p.Close)
 	mustExec(t, w, "INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5000) SELECT i, zeroblob(100) FROM n")
 	q := NewQuery("SELECT k, v, 'x' FROM t ORDER BY k")
-	begin := func(ctx context.Context, rows int) *Stream {
+	begin := func(ctx context.Context, q *Query, rows int) *Stream {
 		s, err := p.Stream(ctx, q)
 		if err != nil {
 			t.Fatal(err)
@@ -351,7 +351,7 @@ func TestStreamEndsEarly(t *testing.T) {
 		return s
 	}
 	for _, rows := range []int{0, 1, 5} {
-		s := begin(t.Context(), rows)
+		s := begin(t.Context(), q, rows)
 		if _, err := p.Stream(t.Context(), q); !errors.Is(err, ErrOpen) || !errors.Is(err, errBusy) {
 			t.Fatalf("a second one of one: %v", err)
 		}
@@ -359,9 +359,12 @@ func TestStreamEndsEarly(t *testing.T) {
 		s.Close()
 		checkNoReader(t, w)
 	}
+	// The cancellation gets to SQLite from another goroutine, so an answer with an end could
+	// be there as a whole before.
+	endless := NewQuery("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT t.k, t.v, 'x' FROM n CROSS JOIN t")
 	for _, rows := range []int{0, 1, 5} {
 		ctx, cancel := context.WithCancel(t.Context())
-		s := begin(ctx, rows)
+		s := begin(ctx, endless, rows)
 		cancel()
 		for deadline := time.Now().Add(10 * time.Second); s.Next(1) != nil; {
 			if time.Now().After(deadline) {

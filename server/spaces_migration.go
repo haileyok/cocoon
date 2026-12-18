@@ -110,6 +110,9 @@ func (s *Server) spacesMigrationRoutine(ctx context.Context) {
 		if startAt, err = s.spacesMigrationStart(ctx, time.Now()); err == nil {
 			break
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		s.logger.Error("spaces migration could not start, will retry", "error", err)
 		if !s.spacesMigrationSleep(ctx, spacesMigrationPollInterval) {
 			return
@@ -128,6 +131,8 @@ func (s *Server) spacesMigrationRoutine(ctx context.Context) {
 			var err error
 			delay, err = s.spacesMigrationStep(ctx, startAt, now)
 			switch {
+			case err != nil && ctx.Err() != nil:
+				return
 			case isPlcPushback(err):
 				backoffs++
 				delay = spacesMigrationBackoff(backoffs, spacesMigrationBackoffBase, spacesMigrationBackoffCap)

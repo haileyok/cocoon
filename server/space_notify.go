@@ -562,7 +562,7 @@ type spaceWorker struct {
 func (s *Server) startSpaceWorkers() {
 	s.spaceWorker.once.Do(func() {
 		var ctx context.Context
-		ctx, s.spaceWorker.cancel = context.WithCancel(context.Background())
+		ctx, s.spaceWorker.cancel = backgroundUntilStop()
 		s.spaceWorker.done = make(chan struct{})
 		go func() {
 			defer close(s.spaceWorker.done)

@@ -455,10 +455,11 @@ func (s *Server) oauthTokenCleanupRoutine(ctx context.Context) {
 	run := func() {
 		now := time.Now()
 		n, err := s.pruneOauthTokens(ctx, now)
-		if err != nil {
-			s.logger.Error("pruning expired oauth tokens", "error", err)
-		} else if n > 0 {
+		if n > 0 {
 			s.logger.Info("pruned expired oauth tokens", "count", n)
+		}
+		if err != nil && ctx.Err() == nil {
+			s.logger.Error("pruning expired oauth tokens", "error", err)
 		}
 
 		n, err = s.pruneOauthAuthorizationRequests(ctx, now)

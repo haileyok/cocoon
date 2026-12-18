@@ -320,7 +320,7 @@ func (s *Server) reserveSpaceJob() *spaceJob {
 		return nil
 	}
 	if j.parent == nil {
-		j.parent, j.cancel = context.WithCancel(context.Background())
+		j.parent, j.cancel = backgroundUntilStop()
 	}
 	j.wg.Add(1)
 	return &spaceJob{jobs: j}
