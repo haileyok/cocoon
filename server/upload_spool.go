@@ -26,6 +26,39 @@ type uploadSpool struct {
 	closed bool
 }
 
+// uploadReads are for what has no place in the spool yet.
+var uploadReads = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
+// fill reads r to its end, and gives sum what it reads. It reads into the chunk that has
+// room left. A new one is taken only when something has arrived for it, as a client may
+// send nothing for a long time.
+func (u *uploadSpool) fill(r io.Reader, sum io.Writer) (int64, error) {
+	buf := uploadReads.Get().(*[32 << 10]byte)
+	defer uploadReads.Put(buf)
+	for {
+		var n int
+		var err error
+		if used := u.size % readAheadChunkSize; u.file == nil && used > 0 {
+			free := u.chunks[len(u.chunks)-1][used:]
+			n, err = r.Read(free)
+			_, _ = sum.Write(free[:n]) // a hash returns no error
+			u.size += int64(n)
+		} else {
+			n, err = r.Read(buf[:])
+			_, _ = sum.Write(buf[:n])
+			if _, err := u.Write(buf[:n]); err != nil {
+				return u.size, err
+			}
+		}
+		if err == io.EOF {
+			return u.size, nil
+		}
+		if err != nil {
+			return u.size, err
+		}
+	}
+}
+
 func (u *uploadSpool) Write(p []byte) (int, error) {
 	n := 0
 	for u.file == nil && n < len(p) {

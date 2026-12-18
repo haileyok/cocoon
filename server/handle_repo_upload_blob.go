@@ -72,13 +72,13 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		}
 	}
 	hash, md5Hash := sha256.New(), md5.New()
-	w := []io.Writer{&spool, hash}
+	var sum io.Writer = hash
 	if s3Upload {
-		w = append(w, md5Hash)
+		sum = io.MultiWriter(hash, md5Hash)
 		// A slow S3 has uploads wait for it. The other half stays for downloads.
 		spool.limit /= 2
 	}
-	read, err := copyUpload(io.MultiWriter(w...), e, s.blobUploadLimit())
+	read, err := copyUpload(&spool, sum, e, s.blobUploadLimit())
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
@@ -250,10 +250,10 @@ func uploadTakenDown(e echo.Context) error {
 	return xrpc.Fail(e, http.StatusUnauthorized, "AccountTakedown", "Account has been taken down")
 }
 
-// copyUpload copies the request's body to w, decoded, and returns its size. The
-// error is the one to answer with. More than limit bytes are refused, before
+// copyUpload copies the request's body to spool and sum, decoded, and returns its size.
+// The error is the one to answer with. More than limit bytes are refused, before
 // decoding or after.
-func copyUpload(w io.Writer, e echo.Context, limit int64) (int64, error) {
+func copyUpload(spool *uploadSpool, sum io.Writer, e echo.Context, limit int64) (int64, error) {
 	r := e.Request()
 	tooLarge := func() error {
 		// Wrapped response writers hide net/http's requestTooLarge hook.
@@ -272,7 +272,7 @@ func copyUpload(w io.Writer, e echo.Context, limit int64) (int64, error) {
 	var n int64
 	body, err := decodeUpload(raw, r.Header.Values("Content-Encoding"))
 	if err == nil {
-		n, err = io.Copy(w, io.LimitReader(body, limit+1))
+		n, err = spool.fill(io.LimitReader(body, limit+1), sum)
 	}
 	var known *xrpc.Error
 	var tooLong *http.MaxBytesError
