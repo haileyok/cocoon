@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -236,5 +237,42 @@ func TestReplayCachePoolsShareKeysNotCapacity(t *testing.T) {
 	}
 	if ok, err := c.Unique(1, "", "first", time.Minute); ok || err != nil {
 		t.Fatalf("a key used in pool 0 was accepted in pool 1: %v %v", ok, err)
+	}
+}
+
+// An entry takes the same however long its namespace's name is.
+func TestReplayCacheKeepsNoLongNames(t *testing.T) {
+	const n = 500
+	c, _ := newTestReplayCachePools(ReplayLimits{Max: n, MaxPerNamespace: n})
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := range n {
+		name := fmt.Sprintf("http://localhost?redirect_uri=http://127.0.0.1/%0100000d", i)
+		if unique, err := c.Unique(0, name, fmt.Sprint(i), time.Minute); !unique || err != nil {
+			t.Fatal(unique, err)
+		}
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if each := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) / n; each > 1000 {
+		t.Errorf("an entry takes %d bytes", each)
+	}
+	if c.Len(0) != n {
+		t.Errorf("%d are remembered, want %d", c.Len(0), n)
+	}
+}
+
+// Names are different however late they differ, and so are their counts.
+func TestReplayCacheLongNamesShareNoCount(t *testing.T) {
+	c, _ := newTestReplayCachePools(ReplayLimits{Max: 10, MaxPerNamespace: 1})
+	long := strings.Repeat("a", 100_000)
+	for _, name := range []string{long, long + "a", long + "b", long[1:], "a", ""} {
+		if unique, err := c.Unique(0, name, "first of "+name, time.Minute); !unique || err != nil {
+			t.Errorf("%d bytes ending in %.1q: %v, %v", len(name), name[max(0, len(name)-1):], unique, err)
+		}
+		if _, err := c.Unique(0, name, "second of "+name, time.Minute); !errors.Is(err, ErrReplayCacheFull) {
+			t.Errorf("%d bytes: a second one gives %v, want ErrReplayCacheFull", len(name), err)
+		}
 	}
 }
