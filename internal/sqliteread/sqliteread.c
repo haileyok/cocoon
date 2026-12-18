@@ -1,4 +1,4 @@
-#include "sqliteread.h"
+#include "vfs.h"
 
 // stop_wanted is called every so many steps of SQLite's virtual machine.
 static int stop_wanted(void *p) { return __atomic_load_n(&((cocoon_reader *)p)->stop, __ATOMIC_RELAXED); }
@@ -153,5 +153,6 @@ const char *cocoon_read_missing(void) {
 	NEED(sqlite3_bind_text) NEED(sqlite3_bind_blob) NEED(sqlite3_column_count) NEED(sqlite3_column_type)
 	NEED(sqlite3_column_int64) NEED(sqlite3_column_double) NEED(sqlite3_column_blob)
 	NEED(sqlite3_column_text) NEED(sqlite3_column_bytes)
+	NEED(sqlite3_vfs_find) NEED(sqlite3_vfs_register)
 	return 0;
 }

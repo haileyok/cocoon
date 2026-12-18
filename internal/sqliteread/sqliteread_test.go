@@ -526,6 +526,11 @@ func TestDeclarations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	vfs, err := os.ReadFile("vfs.h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours = append(ours, vfs...)
 	source, err := os.ReadFile("sqliteread.c")
 	if err != nil {
 		t.Fatal(err)
@@ -555,6 +560,21 @@ func TestDeclarations(t *testing.T) {
 	}
 	if n < 25 {
 		t.Errorf("found only %d declarations", n)
+	}
+	structs := regexp.MustCompile(`(?ms)^struct (sqlite3_\w+) \{.*?^\};`)
+	theirStructs := map[string]string{}
+	for _, m := range structs.FindAllSubmatch(comments.ReplaceAll(theirs, nil), -1) {
+		theirStructs[string(m[1])] = strings.ReplaceAll(squash(string(m[0])), " ", "")
+	}
+	n = 0
+	for _, m := range structs.FindAllSubmatch(ours, -1) {
+		n++
+		if got, want := strings.ReplaceAll(squash(string(m[0])), " ", ""), theirStructs[string(m[1])]; got != want {
+			t.Errorf("struct %s is\n%s\nin the library\n%s", m[1], got, want)
+		}
+	}
+	if n != 3 {
+		t.Errorf("found %d structs", n)
 	}
 	for _, m := range regexp.MustCompile(`#define (SQLITE_\w+)\s+(\w+)`).FindAllSubmatch(ours, -1) {
 		if !regexp.MustCompile(`#\s*define\s+` + string(m[1]) + `\s+` + string(m[2]) + `\b`).Match(theirs) {
