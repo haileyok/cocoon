@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -196,6 +197,10 @@ type signupWorld struct {
 	relay      *relayView
 	stopRelay  func()
 	refreshJwt string // of the last signup that succeeded, not yet used
+
+	// lookUp, if set, answers for the network beyond the PLC directory: TXT queries,
+	// and requests to other hosts.
+	lookUp func(ctx context.Context, name string) ([]string, error)
 }
 
 // newSignupWorld starts a server on an empty database, with what kind needs.
@@ -265,7 +270,13 @@ func (w *signupWorld) start(replay bool) {
 		t.Fatal(err)
 	}
 	s.evtman = firehose.NewEventManager(s.evtpersister)
-	cli := &http.Client{Transport: w.plc}
+	cli := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if w.lookUp == nil || r.URL.Host == "plc.test" {
+			return w.plc.RoundTrip(r)
+		}
+		_, err := w.lookUp(r.Context(), r.URL.Host)
+		return nil, cmp.Or(err, errors.New("connection refused"))
+	})}
 	if s.plcClient, err = plc.NewClient(&plc.ClientArgs{H: cli, Service: "https://plc.test", PdsHostname: testHostname, RotationKey: modelRotationKey()}); err != nil {
 		t.Fatal(err)
 	}
@@ -275,8 +286,13 @@ func (w *signupWorld) start(replay bool) {
 	}}}); err != nil {
 		t.Fatal(err)
 	}
-	noTXT := func(context.Context, string) ([]string, error) { return nil, errors.New("no DNS in tests") }
-	s.passport = identity.NewPassport(cli, cache, identity.WithPlcURL("https://plc.test"), identity.WithTXTLookup(noTXT))
+	txt := func(ctx context.Context, name string) ([]string, error) {
+		if w.lookUp == nil {
+			return nil, errors.New("no DNS in tests")
+		}
+		return w.lookUp(ctx, name)
+	}
+	s.passport = identity.NewPassport(cli, cache, identity.WithPlcURL("https://plc.test"), identity.WithTXTLookup(txt))
 	attachOauthProvider(t, s)
 	s.echo = echo.New()
 	s.echo.Validator = newTestValidator()

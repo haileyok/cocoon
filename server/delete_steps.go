@@ -19,7 +19,17 @@ const deleteStepTime = 20 * time.Millisecond
 // rarely in memory, and on a spinning disk each can take many. So n follows
 // from how long the step before took; it is never more than limit. Between
 // steps the others have as much time as the step took.
+//
+// All the pages that this changes go to the disk twice, to the WAL and to the
+// database file. So between steps it also waits for the disk to catch up: see
+// waitForCheckpoint. That can take minutes, and it needs the caller to have no read open.
 func deleteInSteps(ctx context.Context, d *db.DB, limit int, step func(tx *db.DB, n int) (int64, error)) (int64, error) {
+	return deleteInStepsWith(ctx, d, limit, func() error { return waitForCheckpoint(ctx, d) }, step)
+}
+
+// deleteInStepsWith is deleteInSteps with something else to do between the steps: for
+// what can't wait for long.
+func deleteInStepsWith(ctx context.Context, d *db.DB, limit int, between func() error, step func(tx *db.DB, n int) (int64, error)) (int64, error) {
 	var total int64
 	for n := 1; ; {
 		var deleted int64
@@ -44,5 +54,23 @@ func deleteInSteps(ctx context.Context, d *db.DB, limit int, step func(tx *db.DB
 			return total, ctx.Err()
 		case <-time.After(took):
 		}
+		if err := between(); err != nil {
+			return total, err
+		}
 	}
+}
+
+// Deletions and imports write faster than a slow disk can take it. While SQLite's WAL has
+// patientWALPages pages or more, they wait for checkpointRoutine to copy them. A longer
+// WAL (db.LongWALPages) slows down all other writers too, so there is room left for what
+// they write during that, which can take more than a minute. A variable, so that tests
+// can make it small.
+var patientWALPages = db.LongWALPages * 2 / 3
+
+// waitForCheckpoint waits as patientWALPages says. On PostgreSQL there is no need.
+func waitForCheckpoint(ctx context.Context, d *db.DB) error {
+	if pool, ok := d.Client().ConnPool.(*db.SQLitePool); ok {
+		return pool.WaitForCheckpoint(ctx, patientWALPages)
+	}
+	return nil
 }

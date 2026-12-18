@@ -74,12 +74,6 @@ no S3. The space notifications it sends to itself are delivered in process.
 During runs `ss -tnp` shows cocoon and the load generator connected only to
 127.0.0.1.
 
-One exception: cocoon resolves handles with real DNS. `createAccount`
-checks that a new handle doesn't already resolve, and `describeRepo` checks
-the handle on every call. Those `_atproto.<name>.perf.test` TXT lookups go to
-the system resolver and come back NXDOMAIN. They are DNS queries only; no
-connection follows.
-
 ## Known noise
 
 - `error validating request ... 'Did' failed on the 'atproto-did' tag` on

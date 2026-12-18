@@ -167,7 +167,7 @@ func newInventory(t *testing.T, scale int) *inventory {
 	t.Cleanup(plcSrv.Close)
 
 	dir := t.TempDir()
-	t.Chdir(dir) // New writes nonce.secret to the working directory
+	t.Chdir(dir)
 	rotation, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)

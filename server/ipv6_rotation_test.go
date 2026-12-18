@@ -64,28 +64,33 @@ func rotateIPv6(t *testing.T, n int, allow func(ip string) bool, tracked func(ip
 	}
 }
 
-// The OAuth endpoints' limiter, rotated through more /64s than it tracks.
+// The OAuth endpoints' limiters, rotated through more /64s than they track.
 func TestOauthRateLimitResistsIPv6Rotation(t *testing.T) {
-	saved := oauthEndpointLimits["revoke"]
-	oauthEndpointLimits["revoke"] = 1
-	t.Cleanup(func() { oauthEndpointLimits["revoke"] = saved })
-	s := &Server{}
+	setLimit(t, &parAddressLimit, 1)
+	setLimit(t, &clientFetchLimit, 1)
+	setLimit(t, &parRenewalLimit, 1)
 	now := time.Now()
-	s.limitClock = func() time.Time { return now }
-	h := s.oauthRateLimit("revoke")(func(e echo.Context) error { return e.NoContent(http.StatusOK) })
-	e := echo.New()
-	r := httptest.NewRequest(http.MethodPost, "/oauth/revoke", nil)
-	rotateIPv6(t, oauthLimiterMaxKeys+64, func(ip string) bool {
-		r.RemoteAddr = net.JoinHostPort(ip, "1234")
-		w := httptest.NewRecorder()
-		if err := h(e.NewContext(r, w)); err != nil {
-			t.Fatal(err)
-		}
-		return w.Code == http.StatusOK
-	}, func(ip string) bool {
-		_, ok := s.oauthLimits.keys.entries["revoke-"+clientAddressKey(ip)]
-		return ok
-	})
+	for _, tt := range []struct {
+		name    string
+		allow   func(l *oauthLimiter, ip string) bool
+		tracked func(l *oauthLimiter, key string) bool
+	}{
+		{"requests", func(l *oauthLimiter, ip string) bool { return l.allowPar(ip, now) },
+			func(l *oauthLimiter, key string) bool { _, ok := l.parAddresses.keys.entries["par-"+key]; return ok }},
+		{"renewals", func(l *oauthLimiter, ip string) bool { return l.allowRenewal(ip, now) },
+			func(l *oauthLimiter, key string) bool {
+				_, ok := l.parAddresses.keys.entries["renewal-"+key]
+				return ok
+			}},
+		{"fetches", func(l *oauthLimiter, ip string) bool { return l.allow(clientFetchLimit, "fetch", ip, now) },
+			func(l *oauthLimiter, key string) bool { _, ok := l.minute.keys.entries["fetch-"+key]; return ok }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var l oauthLimiter
+			rotateIPv6(t, oauthLimiterMaxKeys+64, func(ip string) bool { return tt.allow(&l, ip) },
+				func(ip string) bool { return tt.tracked(&l, clientAddressKey(ip)) })
+		})
+	}
 }
 
 // The unauthenticated limiters (here signing-key reservations, whose pool an

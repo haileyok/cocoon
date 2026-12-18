@@ -159,11 +159,14 @@ func TestDeleteAccountIsWhole(t *testing.T) {
 		if announced := types[len(types)-1] == firehose.TypeAccount; announced == exists {
 			t.Errorf("the account exists: %v, and its events are %v", exists, types)
 		}
-		if cancelled := mode == faultCancel || mode == faultCancelAfter; cancelled && countWhere(t, w.s, "account_deletions", "did = ?", did) != 0 {
+		if cancelled := mode == faultCancel || mode == faultCancelAfter; cancelled && countWhere(t, w.s, "account_deletions", "did = ? AND NOT events_only", did) != 0 {
 			t.Error("a client that left stopped the clean-up")
 		}
 		if !exists {
-			if err := w.s.finishAccountDeletions(context.Background()); err != nil {
+			if types := replayedTypesFor(t, w.s, did); len(types) != 1 {
+				t.Errorf("deleted, and a replay has its events %v", types)
+			}
+			if err := errors.Join(w.s.finishAccountDeletions(context.Background()), w.s.removeDeletedEvents(context.Background())); err != nil {
 				t.Fatal(err)
 			}
 			if types := eventTypesFor(t, w.s, did); len(types) != 1 {
