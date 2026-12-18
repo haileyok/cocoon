@@ -1414,7 +1414,7 @@ func checkReferencePlans(t *testing.T, s *Server, results []inventoryResult) {
 var readsWhole = map[string]string{
 	"SELECT count(*) FROM `repos` WHERE 1 = 1": "the health check, which keeps the counts for a while",
 	"SELECT count(*) FROM `spaces_migrations`": "the same",
-	"AS repo_blocks, (SELECT COUNT(*) FROM":    "checkAccountStatus counts",
+	"AS repo_blocks, (SELECT data FROM":        "checkAccountStatus counts",
 	"WITH RECURSIVE collection(nsid)":          "describeRepo, which goes from one collection to the next",
 	"SELECT root, (SELECT value FROM blocks":   "getRepo returns them all",
 	"SELECT COUNT(*) FROM records WHERE did":   "an import, which has just replaced them all",

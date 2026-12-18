@@ -19,6 +19,7 @@ import (
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/recording_blockstore"
+	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/atmos/api/lextypes"
@@ -355,6 +356,9 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		return nil, nil, err
 	}
 	defer unlock()
+	if err := rm.s.unpackRecentBlocks(ctx, rm.db, urepo.Did); err != nil {
+		return nil, nil, fmt.Errorf("moving the recent blocks: %w", err)
+	}
 	// A taken-down account cannot write, and writes within this process are
 	// serialized by the write lock.
 	current, err := rm.s.getRepoActorByDid(ctx, urepo.Did)
@@ -799,11 +803,15 @@ const publicBlobBackfillBatch = 2048
 // can't be read. repos.rev should be the same, but applyWrites doesn't trust it
 // either.
 func headCommitRev(ctx context.Context, tx *db.DB, did string) (string, error) {
-	var block models.Block
-	if err := tx.Raw(ctx, "SELECT value FROM blocks WHERE did = ? AND cid = (SELECT root FROM repos WHERE did = ?)", nil, did, did).Scan(&block).Error; err != nil {
+	var repo models.Repo
+	if err := tx.Raw(ctx, "SELECT root FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
 		return "", err
 	}
-	commit, err := repocore.DecodeCommit(block.Value)
+	block, err := sqlite_blockstore.NewReadOnly(ctx, did, tx).GetRaw(repo.Root)
+	if err != nil && !errors.Is(err, mst.ErrBlockNotFound) {
+		return "", err
+	}
+	commit, err := repocore.DecodeCommit(block)
 	if err != nil {
 		return "", nil
 	}

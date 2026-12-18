@@ -395,6 +395,33 @@ type Block struct {
 	Value []byte
 }
 
+// RecentBlocks holds the blocks that an account's last commits wrote and that are still
+// in its repo, together in one value: see internal/recentblocks. Root is the repo's head
+// when that was written. A row with another head than the repo's counts as none: a version
+// that doesn't know these rows has replaced the repo.
+//
+// A block can be here and in blocks. The version that writes these rows doesn't look
+// whether blocks has a new one already, as that would be a read at another place on the
+// disk. So each place has its own link to it, and repeated_records doesn't count the one of
+// the row, until its blocks move to blocks. A tree node can also be there because an older
+// version left it behind. A record that only the row has is counted with all its links.
+//
+// What a later version wants to keep here has two places. If it is only a copy, to save
+// reads, it goes in a column of its own: this version reads no others than these, and
+// deletes a row as a whole. An older version that writes to a repo doesn't update such a
+// column, so whoever reads it compares Root first. What is nowhere else goes in Data, whose
+// first byte is then another one (recentblocks.Version), or whose blocks have a new kind.
+// This version refuses to read such a row and leaves it as it is, so the account can't be
+// used until the later version runs again.
+//
+// This version writes none. It reads those that a later one has left, and moves them to
+// blocks: see server/recent_blocks.go.
+type RecentBlocks struct {
+	Did  string `gorm:"primaryKey"`
+	Root []byte `gorm:"not null"`
+	Data []byte `gorm:"not null"`
+}
+
 // RepeatedRecord is a block that an account's repo links more than once: a record
 // that several keys hold, or one whose bytes are also a tree node's. Links is the
 // number of keys, plus one if it is a node or the commit too. A block without a

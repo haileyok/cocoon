@@ -224,6 +224,10 @@ type Server struct {
 	// limitClock, if set, is the time unauthLimits, oauthLimits and
 	// deleteAccountLimits count at; for tests.
 	limitClock func() time.Time
+	// noRecentBlocks is set once recent_blocks has no row, as this version adds
+	// none.
+	noRecentBlocks atomic.Bool
+
 	// resetMail sends password reset mail for requests made without a
 	// session, one at a time, from a bounded queue.
 	resetMail mailQueue
@@ -957,6 +961,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
+		&models.RecentBlocks{},
 		&models.RepeatedRecord{},
 		&models.Record{},
 		&models.PublicBlobRef{},
@@ -1285,6 +1290,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
+	routines.Go(func() { s.unpackRoutine(routinesCtx) })
 	routines.Go(func() { s.walSyncRoutine(routinesCtx) })
 	routines.Go(func() {
 		if err := s.evtpersister.dropDidIndex(routinesCtx); err != nil && routinesCtx.Err() == nil {

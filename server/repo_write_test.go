@@ -105,8 +105,8 @@ func storedLinks(t *testing.T, s *Server, did string) (nodes map[cbor.CID]bool, 
 func checkLinks(t *testing.T, s *Server, did string) {
 	t.Helper()
 	_, _, links := storedLinks(t, s, did)
-	var blocks []models.Block
-	if err := s.db.Client().Find(&blocks, "did = ?", did).Error; err != nil {
+	blocks, err := allBlocks(s.db.Client(), did)
+	if err != nil {
 		t.Fatal(err)
 	}
 	stored := map[cbor.CID]bool{}
@@ -269,8 +269,24 @@ func TestRecordsThatAreTreeNodes(t *testing.T) {
 		if backend == "postgres" {
 			seeds = 4
 		}
-		recordsThatAreTreeNodes(t, seeds, newServer)
+		recordsThatAreTreeNodes(t, seeds, newServer, nil)
 	})
+}
+
+// The same if a later version had the repo before each write: a node is in its row of
+// recent blocks and its record in blocks, or both are in the row.
+func TestRecentRecordsThatAreTreeNodes(t *testing.T) {
+	both := 0
+	recordsThatAreTreeNodes(t, 24, newTestServer, func(t *testing.T, s *Server, did string, r *mrand.Rand) {
+		if _, err := packRecent(t.Context(), s.db.Client(), did, r.IntN(60), false, r); err != nil {
+			t.Fatal(err)
+		}
+		both += countRows(t, s, "SELECT COUNT(*) FROM recent_blocks r, blocks b WHERE r.did = ? AND b.did = r.did AND instr(r.data, b.cid) > 0", did)
+	})
+	if both == 0 {
+		t.Error("no block was in both places")
+	}
+	t.Log(both, "blocks were in both places")
 }
 
 // eachDatabase runs a test with servers on SQLite and on PostgreSQL.
@@ -295,10 +311,10 @@ func eachDatabase(t *testing.T, run func(t *testing.T, backend string, newServer
 	})
 }
 
-func recordsThatAreTreeNodes(t *testing.T, seeds uint64, newServer func(*testing.T) *Server) {
+func recordsThatAreTreeNodes(t *testing.T, seeds uint64, newServer func(*testing.T) *Server, before func(t *testing.T, s *Server, did string, r *mrand.Rand)) {
 	seen := map[string]int{}
 	for seed := range seeds {
-		t.Run(fmt.Sprint(seed), func(t *testing.T) { testRecordsThatAreTreeNodes(t, newServer(t), seed, seen) })
+		t.Run(fmt.Sprint(seed), func(t *testing.T) { testRecordsThatAreTreeNodes(t, newServer(t), seed, seen, before) })
 	}
 	for _, want := range []string{"both", "node goes first", "record goes first", "record becomes a node", "both go"} {
 		if seen[want] == 0 {
@@ -308,7 +324,8 @@ func recordsThatAreTreeNodes(t *testing.T, seeds uint64, newServer func(*testing
 	t.Log(seen)
 }
 
-func testRecordsThatAreTreeNodes(t *testing.T, s *Server, seed uint64, seen map[string]int) {
+func testRecordsThatAreTreeNodes(t *testing.T, s *Server, seed uint64, seen map[string]int, before func(t *testing.T, s *Server, did string, r *mrand.Rand)) {
+	r2 := mrand.New(mrand.NewPCG(seed, 2))
 	r := mrand.New(mrand.NewPCG(seed, 1))
 	s.evtman = s.newTestEvtman(t)
 	s.repoman = NewRepoMan(s)
@@ -369,6 +386,9 @@ func testRecordsThatAreTreeNodes(t *testing.T, s *Server, seed uint64, seen map[
 		}
 		for i, data := range extra {
 			put(fmt.Sprintf("%s/n%03d", nodes, i), data)
+			if i%3 == 0 {
+				put(fmt.Sprintf("%s/m%03d", nodes, i), data)
+			}
 		}
 		key, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 		if err != nil {
@@ -423,7 +443,7 @@ func testRecordsThatAreTreeNodes(t *testing.T, s *Server, seed uint64, seen map[
 		step = slices.Clone(step)
 		oldNodes, oldKeys, _ := storedLinks(t, s, did)
 		for range r.IntN(8) {
-			key := fmt.Sprintf("n%03d", r.IntN(len(extra)))
+			key := fmt.Sprintf("%c%03d", "nnnm"[r.IntN(4)], r.IntN(len(extra)))
 			if slices.ContainsFunc(step, func(op Op) bool { return *op.Rkey == key }) || !recordExists(t, s, did, nodes, key) {
 				continue
 			}
@@ -436,6 +456,9 @@ func testRecordsThatAreTreeNodes(t *testing.T, s *Server, seed uint64, seen map[
 		whole := r.IntN(10) == 0
 		if whole {
 			uncheck(t, s, did)
+		}
+		if before != nil {
+			before(t, s, did, r2)
 		}
 		was := wholes.Load()
 		mustApply(t, s, did, step...)
@@ -744,7 +767,9 @@ func TestRepoWritePlans(t *testing.T) {
 			t.Fatalf("%s: %v", q.sql, err)
 		}
 		for _, step := range plan {
-			scans := strings.HasPrefix(step.Detail, "SCAN ") || strings.HasSuffix(step.Detail, "(did=?)")
+			// An account has one row of repos and of recent_blocks.
+			one := strings.Contains(step.Detail, "autoindex_repos_1") || strings.Contains(step.Detail, "autoindex_recent_blocks_1")
+			scans := strings.HasPrefix(step.Detail, "SCAN ") || strings.HasSuffix(step.Detail, "(did=?)") && !one
 			if scans && q.sql != "DELETE FROM repeated_records WHERE did = ?" {
 				t.Errorf("%.150s: %s", q.sql, step.Detail)
 			}

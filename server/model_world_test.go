@@ -580,21 +580,16 @@ func (w *world) checkAccount(a *mAccount) {
 // storedBlocks reads a's blocks.
 func (w *world) storedBlocks(did string) repomodel.Blocks {
 	blocks := repomodel.Blocks{}
-	w.rows("SELECT cid, value FROM blocks WHERE did = ?", []any{did}, func(scan func(...any) error) error {
-		var c, v []byte
-		if err := scan(&c, &v); err != nil {
-			return err
+	rows, err := allBlocks(w.mdb.gdb, did)
+	w.must(err, "load blocks")
+	for _, b := range rows {
+		id, err := repomodel.CIDFromBytes(b.Cid)
+		w.must(err, "parse a block's CID")
+		if !id.Matches(b.Value) {
+			w.failf("block %s does not match its CID", id)
 		}
-		id, err := repomodel.CIDFromBytes(c)
-		if err != nil {
-			return err
-		}
-		if !id.Matches(v) {
-			return fmt.Errorf("block %s does not match its CID", id)
-		}
-		blocks[id] = bytes.Clone(v)
-		return nil
-	})
+		blocks[id] = b.Value
+	}
 	return blocks
 }
 
@@ -642,10 +637,17 @@ func (w *world) checkRepo(a *mAccount) {
 	// head, and the head is from its own. (The blocks of a new account's first
 	// commit have revs of their own, and what plant leaves behind has any.)
 	if len(a.recs) > 0 {
-		var late int64
-		w.must(w.mdb.gdb.Raw("SELECT COUNT(*) FROM blocks WHERE did = ? AND rev > ?", a.did, a.rev).Scan(&late).Error, "count blocks")
-		var head string
-		w.must(w.mdb.gdb.Raw("SELECT rev FROM blocks WHERE did = ? AND cid = ?", a.did, []byte(a.root)).Scan(&head).Error, "load the commit's block")
+		late, head := 0, ""
+		rows, err := allBlocks(w.mdb.gdb, a.did)
+		w.must(err, "load blocks")
+		for _, b := range rows {
+			if b.Rev > a.rev {
+				late++
+			}
+			if string(b.Cid) == string(a.root) {
+				head = b.Rev
+			}
+		}
 		if late > 0 && !a.leftovers || head != a.rev {
 			w.failf("%s: %d blocks are from after the head, and the commit has rev %q, want %s", a.did, late, head, a.rev)
 		}
@@ -770,7 +772,9 @@ func (w *world) checkRepeats(a *mAccount) {
 		want[r.cid.String()]++
 	}
 	maps.DeleteFunc(want, func(_ string, n int64) bool { return n < 2 })
-	if got := w.repeats(a.did); !maps.Equal(got, want) && !a.leftovers {
+	got := w.repeats(a.did)
+	w.addRowLinks(a.did, got)
+	if !maps.Equal(got, want) && !a.leftovers {
 		w.failf("%s: repeated_records has %v, want %v", a.did, got, want)
 	}
 }

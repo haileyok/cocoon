@@ -29,6 +29,7 @@ import (
 
 	"github.com/haileyok/cocoon/compat/atmoscompat/legacyrecord"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/recentblocks"
 )
 
 // Dialect names the SQL database flavour, matching cocoon's --db-type.
@@ -195,7 +196,20 @@ func (in *inspector) cat(k string) *Category { return in.r.Categories[k] }
 
 // tableExists reports whether table exists, recording it as missing if not.
 // Table names are compile-time constants, never user input.
+// tableExists also notes a table that is missing.
 func (in *inspector) tableExists(table string) (bool, error) {
+	ok, err := in.hasTable(table)
+	if err == nil && !ok && !in.missing[table] {
+		if in.missing == nil {
+			in.missing = map[string]bool{}
+		}
+		in.missing[table] = true
+		in.r.MissingTables = append(in.r.MissingTables, table)
+	}
+	return ok, err
+}
+
+func (in *inspector) hasTable(table string) (bool, error) {
 	var q string
 	switch in.dialect {
 	case SQLite:
@@ -209,17 +223,7 @@ func (in *inspector) tableExists(table string) (bool, error) {
 	if err := in.tx.QueryRowContext(in.ctx, q).Scan(&n); err != nil {
 		return false, fmt.Errorf("checking for table %s: %w", table, err)
 	}
-	if n == 0 {
-		if in.missing == nil {
-			in.missing = map[string]bool{}
-		}
-		if !in.missing[table] {
-			in.missing[table] = true
-			in.r.MissingTables = append(in.r.MissingTables, table)
-		}
-		return false, nil
-	}
-	return true, nil
+	return n > 0, nil
 }
 
 // scan runs q over table, if it exists, calling fn per row.
@@ -249,13 +253,8 @@ func (in *inspector) blocks() error {
 	size := in.cat(KeyBlockOverMaxSize)
 	hash := in.cat(KeyBlockHashMismatch)
 	strict := in.cat(KeyBlockStrictReject)
-	return in.scan("blocks", "SELECT did, cid, value FROM blocks", func(rows *sql.Rows) error {
-		var did sql.NullString
-		var cidb, value []byte
-		if err := rows.Scan(&did, &cidb, &value); err != nil {
-			return err
-		}
-		id := "blocks " + did.String + " " + hex.EncodeToString(cidb)
+	check := func(id string, cidb, value []byte) {
+		id += " " + hex.EncodeToString(cidb)
 		cids.Scanned++
 		size.Scanned++
 		// atmos's CAR reader limits the whole section: CID plus data.
@@ -265,7 +264,7 @@ func (in *inspector) blocks() error {
 		c, err := acbor.ParseCIDBytes(cidb)
 		if err != nil {
 			cids.flag(err.Error(), id)
-			return nil
+			return
 		}
 		hash.Scanned++
 		if c.Hash() != sha256.Sum256(value) {
@@ -276,6 +275,36 @@ func (in *inspector) blocks() error {
 			if _, err := acbor.Unmarshal(value); err != nil {
 				strict.flag(err.Error(), id)
 			}
+		}
+	}
+	if err := in.scan("blocks", "SELECT did, cid, value FROM blocks", func(rows *sql.Rows) error {
+		var did sql.NullString
+		var cidb, value []byte
+		if err := rows.Scan(&did, &cidb, &value); err != nil {
+			return err
+		}
+		check("blocks "+did.String, cidb, value)
+		return nil
+	}); err != nil {
+		return err
+	}
+	// Databases of older versions don't have it.
+	if ok, err := in.hasTable("recent_blocks"); err != nil || !ok {
+		return err
+	}
+	return in.scan("recent_blocks", "SELECT did, root, data FROM recent_blocks", func(rows *sql.Rows) error {
+		var did string
+		var root, data []byte
+		if err := rows.Scan(&did, &root, &data); err != nil {
+			return err
+		}
+		row, err := recentblocks.Decode(root, data)
+		if err != nil {
+			hash.flag(err.Error(), "recent_blocks "+did)
+			return nil
+		}
+		for _, e := range row.Entries {
+			check("recent_blocks "+did, e.CID.Bytes(), e.Data)
 		}
 		return nil
 	})
