@@ -127,7 +127,7 @@ type Server struct {
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
 	// preloadFile is db.Preload if nil; tests swap it.
-	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace func() db.Pace) (db.Preloaded, error)
+	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace db.Pace) (db.Preloaded, error)
 	// slowestPreload is the longest that reading the file took so far, without pauses.
 	slowestPreload atomic.Int64
 	echo           *echo.Echo
