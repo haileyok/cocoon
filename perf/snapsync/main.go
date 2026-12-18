@@ -30,6 +30,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -336,9 +338,5 @@ func forget(f *os.File) error {
 	if err := syscall.Fdatasync(int(f.Fd())); err != nil {
 		return err
 	}
-	const dontNeed = 4 // POSIX_FADV_DONTNEED
-	if _, _, e := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, dontNeed, 0, 0); e != 0 {
-		return e
-	}
-	return nil
+	return unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
 }

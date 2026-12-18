@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 var opened struct {
@@ -223,12 +225,10 @@ func onDisk(t testing.TB, path string) *os.File {
 	return f
 }
 
-const adviceRandom, adviceDontNeed = 1, 4 // POSIX_FADV_*
-
-func advise(t testing.TB, f *os.File, advice uintptr) {
+func advise(t testing.TB, f *os.File, advice int) {
 	t.Helper()
-	if _, _, errno := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, advice, 0, 0); errno != 0 {
-		t.Fatal(errno)
+	if err := unix.Fadvise(int(f.Fd()), 0, 0, advice); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -247,7 +247,7 @@ func TestMapNeedsTheFile(t *testing.T) {
 	}
 	page := int64(os.Getpagesize())
 	pages := info.Size() / page
-	advise(t, f, adviceRandom) // or the system reads more than it is asked for
+	advise(t, f, unix.FADV_RANDOM) // or the system reads more than it is asked for
 	for _, c := range []struct {
 		name    string
 		missing func(page int64) bool
@@ -261,7 +261,7 @@ func TestMapNeedsTheFile(t *testing.T) {
 		{"not one part", func(i int64) bool { return i/100 == 30 }, false},
 		{"not the last 20", func(i int64) bool { return i >= pages-20 }, false},
 	} {
-		advise(t, f, adviceDontNeed)
+		advise(t, f, unix.FADV_DONTNEED)
 		for i := range pages {
 			if c.missing(i) {
 				continue
@@ -288,7 +288,7 @@ func (m *Mapping) dropPages(t testing.TB, f *os.File) {
 	if err := syscall.Madvise(unsafe.Slice((*byte)(unsafe.Pointer(m.m.base)), info.Size()), syscall.MADV_DONTNEED); err != nil {
 		t.Fatal(err)
 	}
-	advise(t, f, adviceDontNeed)
+	advise(t, f, unix.FADV_DONTNEED)
 }
 
 func diskFaults(t testing.TB) int64 {
@@ -297,7 +297,7 @@ func diskFaults(t testing.TB) int64 {
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &r); err != nil {
 		t.Fatal(err)
 	}
-	return r.Majflt
+	return int64(r.Majflt)
 }
 
 // TestMappingGivesWay: when the system has dropped much of the file, so that faults read
@@ -338,8 +338,8 @@ func TestMappingGivesWay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, errno := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), uintptr(info.Size()/2), uintptr(info.Size()/20), adviceDontNeed, 0, 0); errno != 0 {
-		t.Fatal(errno)
+	if err := unix.Fadvise(int(f.Fd()), info.Size()/2, info.Size()/20, unix.FADV_DONTNEED); err != nil {
+		t.Fatal(err)
 	}
 	wait(m)
 	if m.over() {
