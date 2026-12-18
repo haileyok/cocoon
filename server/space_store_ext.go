@@ -239,7 +239,7 @@ func (st *spaceStore) importRepo(ref space.Ref, records []space.VerifiedRecord) 
 		if err := st.db.Create(&row).Error; err != nil {
 			return err
 		}
-		if err := st.setRecordBlobs(recURI, lexdata.ExtractBlobs(r.Record)); err != nil {
+		if err := st.setRecordBlobs(uri, recURI, lexdata.ExtractBlobs(r.Record)); err != nil {
 			return err
 		}
 		repo.Add(r.Collection, r.Rkey, r.Cid)
