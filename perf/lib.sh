@@ -10,6 +10,7 @@ BIN=$PERF_DIR/bin
 STATE=$PERF_DIR/state
 SNAPS=$PERF_DIR/snapshots
 LIVE_DIR=$(realpath -m "${LIVE_DIR:-$PERF_DIR/live}")
+[[ -L $STATE && ! -e $STATE ]] && rm "$STATE" # it was in memory, or removed
 mkdir -p "$BIN" "$STATE" "$SNAPS" "$RUN_DIR"
 
 alive() { [[ -f $1 ]] && kill -0 "$(cat "$1")" 2>/dev/null; }
