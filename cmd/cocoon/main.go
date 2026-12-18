@@ -730,11 +730,15 @@ var runUnpackRecentBlocks = &cli.Command{
 		}
 		fmt.Fprintf(cmd.App.Writer, "%d accounts to move. Ensure the PDS is STOPPED.\n", left)
 		logger := slog.New(slog.NewTextHandler(cmd.App.Writer, &slog.HandlerOptions{Level: slog.LevelInfo}))
-		_, err = server.RunUnpackRecentBlocks(ctx, gdb, logger)
+		left, err = server.RunUnpackRecentBlocks(ctx, gdb, logger)
 		stopped := ctx.Err() != nil
-		if left, countErr := server.CountRecentBlocks(context.Background(), gdb); countErr != nil {
-			return errors.Join(err, countErr)
-		} else if left > 0 {
+		if err != nil { // then left can be from before it
+			var countErr error
+			if left, countErr = server.CountRecentBlocks(context.Background(), gdb); countErr != nil {
+				return errors.Join(err, countErr)
+			}
+		}
+		if left > 0 {
 			fmt.Fprintf(cmd.App.Writer, "%d accounts are left. Run this again before you start an older version.\n", left)
 			if stopped {
 				return nil

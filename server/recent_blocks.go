@@ -146,39 +146,83 @@ func readAheadOfUnpacking(ctx context.Context, d *db.DB, did string) (found bool
 // record by that: see rebuildRepo. Whoever finds no row and misses a block asks this.
 func headStored(ctx context.Context, d *db.DB, did string) error {
 	var lost string
-	if err := d.Raw(ctx, "SELECT did FROM repos WHERE did = ? AND length(root) > 0"+
-		" AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocks.did = repos.did AND blocks.cid = repos.root)"+
-		" AND NOT EXISTS (SELECT 1 FROM recent_blocks WHERE "+recentblocks.Current+" AND recent_blocks.did = repos.did AND length(recent_blocks.data) > 0)", nil, did).Scan(&lost).Error; err != nil || lost == "" {
+	if err := d.Raw(ctx, "SELECT did FROM repos WHERE did = ? AND "+headLost, nil, did).Scan(&lost).Error; err != nil || lost == "" {
 		return err
 	}
 	return fmt.Errorf("%w: it isn't known as the one of the repo's head, which isn't stored elsewhere", recentblocks.ErrDamaged)
 }
 
+const headLost = "COALESCE(length(repos.root), 0) > 0" +
+	" AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocks.did = repos.did AND blocks.cid = repos.root)" +
+	" AND NOT EXISTS (SELECT 1 FROM recent_blocks WHERE " + recentblocks.Current + " AND recent_blocks.did = repos.did AND length(recent_blocks.data) > 0)"
+
+// headsLost returns the accounts of which headStored would say so. It looks at all of them,
+// so it takes some minutes for 100,000.
+func headsLost(ctx context.Context, d *db.DB) (dids []string, err error) {
+	for last := ""; ; {
+		var repos []struct {
+			Did  string
+			Lost bool
+		}
+		if err := d.Raw(ctx, "SELECT did, "+headLost+" AS lost FROM repos WHERE did > ? ORDER BY did LIMIT ?", nil, last, unpackPage).Scan(&repos).Error; err != nil || len(repos) == 0 {
+			return dids, err
+		}
+		for _, r := range repos {
+			if last = r.Did; r.Lost {
+				dids = append(dids, r.Did)
+			}
+		}
+	}
+}
+
+// errNobodysRow is an error of unpackRow, together with why it can't read the row.
+var errNobodysRow = errors.New("no account has the DID of the row")
+
+// A misnamedRow is the error of unpackRow for a row whose DID no account has, but whose
+// commit is of another one. See unpackMisnamed.
+type misnamedRow struct{ owner string }
+
+func (e misnamedRow) Error() string { return "the row's commit is of " + e.owner }
+
 // unpackRow moves the blocks of did's row to blocks and removes the row, in tx. A row that
 // isn't of a repo's head only goes: what is right is in blocks. The error is
 // recentblocks.ErrDamaged if the row can't be read, or recentblocks.ErrVersion.
 func (s *Server) unpackRow(ctx context.Context, tx *db.DB, did string) error {
+	return s.unpackRowOf(ctx, tx, did, did)
+}
+
+// unpackMisnamed does what unpackRow does for a row that has a damaged DID instead of its
+// owner's. It takes the write lock of the owner's repo. A write there that found no row
+// makes a new commit, and would fail if the blocks came between its reading and writing.
+func (s *Server) unpackMisnamed(ctx context.Context, d *db.DB, rowDID, owner string) error {
+	unlock, err := s.waitForRepoWrite(ctx, owner)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	s.logger.Warn("the row of an account's last blocks had another DID than its commit", "did", owner, "row_did", rowDID)
+	return d.Transaction(ctx, func(tx *db.DB) error { return s.unpackRowOf(ctx, tx, rowDID, owner) })
+}
+
+func (s *Server) unpackRowOf(ctx context.Context, tx *db.DB, rowDID, did string) error {
 	var row models.RecentBlocks
-	if err := tx.Raw(ctx, "DELETE FROM recent_blocks WHERE did = ? RETURNING did, root, data", nil, did).Scan(&row).Error; err != nil || row.Did == "" {
+	if err := tx.Raw(ctx, "DELETE FROM recent_blocks WHERE did = ? RETURNING did, root, data", nil, rowDID).Scan(&row).Error; err != nil || row.Did == "" {
 		return err
 	}
 	var repo models.Repo
-	const head = "SELECT did, root FROM repos WHERE did = ?"
-	if err := tx.Raw(ctx, head, nil, did).Scan(&repo).Error; err != nil {
+	if err := tx.Raw(ctx, "SELECT did, root FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
 		return err
 	}
-	if repo.Did == "" {
+	if repo.Did == "" && did == rowDID {
 		// An older version has deleted the account, or the row's DID is damaged. The commit
 		// in the row has it too.
 		owner, err := rowOwner(row)
-		if err != nil || owner == did {
-			return err
+		if err != nil {
+			return fmt.Errorf("%w: %w", errNobodysRow, err)
 		}
-		if err := tx.Raw(ctx, head, nil, owner).Scan(&repo).Error; err != nil {
-			return err
+		if owner != did {
+			return misnamedRow{owner}
 		}
-		s.logger.Warn("the row of an account's last blocks had another DID than its commit", "did", owner, "row_did", did)
-		did = owner
 	}
 	if string(repo.Root) != string(row.Root) {
 		err := headStored(ctx, tx, did)
@@ -388,7 +432,7 @@ const (
 	unpackReport = time.Minute
 )
 
-// unpackAll returns how many accounts still have a row. Unless alone is set, it leaves the
+// unpackAll returns how many accounts still have a row that an older version would miss. Unless alone is set, it leaves the
 // disk and the write lock to others for half of the time.
 func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err error) {
 	// It logs what it does, but not each query that a slow disk takes long for.
@@ -401,7 +445,8 @@ func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err err
 		return left, err
 	}
 	all, began, reported := left, time.Now(), time.Now()
-	var later []string // accounts whose row only a later version can read
+	var later []string   // accounts whose row only a later version can read
+	var nobodys []string // rows that can't be read, and whose DID no account has
 	s.logger.Info("a later version has kept the last blocks of accounts where older versions don't look. Moving them; don't start an older version before this is done", "accounts", all)
 	for last := ""; ; {
 		var dids []string
@@ -431,11 +476,11 @@ func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err err
 				return left, ctx.Err()
 			}
 		}
-		more, err := s.unpackSome(ctx, d, dids, alone)
+		more, unread, err := s.unpackSome(ctx, d, dids, alone)
 		if err != nil {
 			return left, err
 		}
-		later = append(later, more...)
+		later, nobodys = append(later, more...), append(nobodys, unread...)
 		if left -= int64(len(dids)); time.Since(reported) > unpackReport {
 			reported = time.Now()
 			s.logger.Info("moving the last blocks of accounts to where older versions look for them", "left", max(left, 0), "of", all)
@@ -447,6 +492,19 @@ func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err err
 	if len(later) > 0 {
 		s.logger.Error("only a later version of cocoon can read the last blocks of some accounts, so they stay where they are. These accounts can't be used until that version has been started again", "accounts", len(later), "first", later[0])
 	}
+	if len(nobodys) > 0 {
+		lost, err := headsLost(ctx, d)
+		if err != nil {
+			return left, err
+		}
+		if len(lost) == 0 {
+			left = max(left-int64(len(nobodys)), 0)
+			s.logger.Warn("some rows of last blocks can't be read, and no account has their DID. No repo needs them, as each has its last commit without them. They stay where they are and don't keep an older version from being started", "rows", len(nobodys), "first", nobodys[0])
+		} else {
+			s.logger.Error("some rows of last blocks can't be read, and no account has their DID. They can be of the repos that lack their last commit. A write to such a repo makes it a new one, and so does gc-repos --confirm. Do that before an older version is started",
+				"rows", len(nobodys), "first", nobodys[0], "repos", len(lost), "dids", lost[:min(len(lost), 10)])
+		}
+	}
 	if left > 0 {
 		s.logger.Error("the last blocks of some accounts could not be moved. An older version won't find them", "left", left)
 		return left, nil
@@ -457,15 +515,22 @@ func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err err
 
 // unpackSome moves the rows of dids, some in each transaction. It needs no locks: a commit
 // that is under way has moved its row before it read anything, and an import too. It
-// returns those of dids whose rows only a later version can read, which it leaves alone.
-func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string, alone bool) (later []string, err error) {
+// returns those of dids whose rows only a later version can read, and those that it can't
+// read and no account has. It leaves both alone.
+func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string, alone bool) (later, nobodys []string, err error) {
 	var damaged []string
+	owners := map[string]string{} // by the DID of a misnamed row
 	step := func(tx *db.DB, n int) (int64, error) {
 		n = min(n, len(dids))
 		for _, did := range dids[:n] {
 			// In a savepoint, as a row that can't be read has to stay.
 			err := tx.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error { return s.unpackRow(ctx, db.NewDB(tx), did) })
+			var misnamed misnamedRow
 			switch {
+			case errors.As(err, &misnamed):
+				owners[did] = misnamed.owner
+			case errors.Is(err, errNobodysRow):
+				nobodys = append(nobodys, did)
 			case errors.Is(err, recentblocks.ErrDamaged):
 				damaged = append(damaged, did)
 			case errors.Is(err, recentblocks.ErrVersion):
@@ -486,23 +551,30 @@ func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string, alone 
 		_, err = deleteInSteps(ctx, d, unpackPage, step)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	for did, owner := range owners {
+		if err := s.unpackMisnamed(ctx, d, did, owner); errors.Is(err, recentblocks.ErrDamaged) {
+			nobodys = append(nobodys, did) // though it isn't: unpackAll says whose head is missing
+		} else if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", did, err)
+		}
 	}
 	for _, did := range damaged {
 		unlock, err := s.waitForRepoWrite(ctx, did)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		err = s.unpackRecentBlocks(ctx, d, did)
 		unlock()
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 		if err != nil {
 			s.logger.Error("the last blocks of a repo are damaged and could not be made anew, so writes to it will fail", "did", did, "error", err)
 		}
 	}
-	return later, nil
+	return later, nobodys, nil
 }
 
 // CountRecentBlocks returns how many accounts have blocks where older versions don't look.
@@ -514,7 +586,8 @@ func CountRecentBlocks(ctx context.Context, gdb *gorm.DB) (n int64, err error) {
 	return n, err
 }
 
-// RunUnpackRecentBlocks moves them with the server stopped, and returns how many are left.
+// RunUnpackRecentBlocks moves them with the server stopped, and returns how many are left
+// that an older version would miss.
 // It can be stopped at any time and run again.
 func RunUnpackRecentBlocks(ctx context.Context, gdb *gorm.DB, logger *slog.Logger) (left int64, err error) {
 	if n, err := CountRecentBlocks(ctx, gdb); err != nil || n == 0 {
