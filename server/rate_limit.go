@@ -135,14 +135,20 @@ var fetchRule = limitRule{limits: []rateLimit{{5 * time.Minute, 3000}}}
 
 // limitFetches is the context for what comes before e's caller is known. An answer only
 // says how the client stands with fetchRule if it is refused by it.
+//
+// The context can outlive the request, and echo then uses e for another one. So what it
+// carries doesn't touch e: the headers are for whoever answers with the error.
 func (s *Server) limitFetches(e echo.Context) context.Context {
+	ip := e.RealIP()
 	return untrusted.LimitFetches(e.Request().Context(), func() error {
 		now := s.limitNow()
-		if st := s.fetchLimits.countClient(fetchRule, "", e.RealIP(), now); !st.ok {
-			withinLimit(e, st, now)
-			return errRateLimited()
+		st := s.fetchLimits.countClient(fetchRule, "", ip, now)
+		if st.ok {
+			return nil
 		}
-		return nil
+		err := errRateLimited()
+		err.Headers = func(h http.Header) { st.setHeaders(h, now) }
+		return err
 	})
 }
 
@@ -313,8 +319,9 @@ func (s *Server) parRateLimit(next echo.HandlerFunc) echo.HandlerFunc {
 // all its users from one address.
 func (s *Server) limitClientFetches(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
+		ip := e.RealIP() // now: a fetch can outlive the request, and e is then another's
 		ctx := client.WithFetchLimit(e.Request().Context(), func() bool {
-			return s.oauthLimits.allow(clientFetchLimit, "fetch", e.RealIP(), s.limitNow())
+			return s.oauthLimits.allow(clientFetchLimit, "fetch", ip, s.limitNow())
 		})
 		e.SetRequest(e.Request().WithContext(ctx))
 		return next(e)
