@@ -459,6 +459,30 @@ func TestPowerLossBesideWriters(t *testing.T) {
 	}
 }
 
+// The longer writers have had to wait for the disk, the longer one waits at most. Without
+// that the WAL of a very slow disk grew without end.
+func TestBrakePausesGrow(t *testing.T) {
+	p := openWAL(t, "0")
+	b := &p.brake
+	b.copied(0, 1000, 10*time.Second, true)
+	b.saw(10000, 100)
+	for after, want := range map[time.Duration]time.Duration{
+		0: longestBrake, longerBrake - time.Second: longestBrake, longerBrake: 2 * longestBrake, 3 * longerBrake: 8 * longestBrake,
+		time.Hour: 1000 / 35 * time.Second, // all of it
+	} {
+		now := time.Now()
+		b.last, b.owed, b.since = now, 1000, now.Add(-after)
+		if d := b.next(now); d.Round(time.Second) != want.Round(time.Second) && d.Round(time.Second) != want+time.Second {
+			t.Errorf("after %v a writer waits %v, want %v", after, d, want)
+		}
+	}
+	b.saw(10, 100)
+	b.saw(10000, 100)
+	if d := time.Since(b.since); d > time.Minute {
+		t.Errorf("the WAL started over, and writers have had to wait for %v", d)
+	}
+}
+
 // Short reads at any time don't keep the WAL from starting over.
 func TestSlowDiskWithReads(t *testing.T) {
 	p := openWAL(t, "0")
