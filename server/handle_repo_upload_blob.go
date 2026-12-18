@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -158,13 +159,11 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		spool.close()
 	}
 	if err := s.db.Transaction(ctx, func(tx *db.DB) error {
-		if err := tx.Create(ctx, &blob, nil).Error; err != nil {
+		id, err := storeBlob(ctx, tx, &blob)
+		if err != nil || s3Upload {
 			return err
 		}
-		if s3Upload {
-			return nil
-		}
-		return storeBlobParts(ctx, tx, blob.ID, &spool)
+		return storeBlobParts(ctx, tx, id, &spool)
 	}); err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("storing a blob: %w", err))
 	}
@@ -205,17 +204,27 @@ func (s *Server) readUploadState(ctx context.Context, did string, c cbor.CID) (u
 	}, nil
 }
 
+// storeBlob inserts the row of a new blob, and returns its id.
+func storeBlob(ctx context.Context, tx *db.DB, b *models.Blob) (int64, error) {
+	ids, err := tx.Strings(ctx, `INSERT INTO blobs (created_at, did, cid, ref_count, storage, mime_type, size, untethered)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, b.CreatedAt, b.Did, b.Cid, b.RefCount, b.Storage, *b.MimeType, *b.Size, b.Untethered)
+	if err != nil {
+		return 0, err
+	}
+	if len(ids) != 1 {
+		return 0, fmt.Errorf("%d rows for a new blob", len(ids))
+	}
+	return strconv.ParseInt(ids[0], 10, 64)
+}
+
 // uploadStatementParts is how many parts of a blob one statement stores: a
 // megabyte.
 const uploadStatementParts = 16
 
 var uploadBuffers = sync.Pool{New: func() any { return new([uploadStatementParts * blockSize]byte) }}
 
-func storeBlobParts(ctx context.Context, tx *db.DB, id uint, spool *uploadSpool) error {
-	exec := func(query string, args ...any) (int64, error) {
-		res := tx.Exec(ctx, query, nil, args...)
-		return res.RowsAffected, res.Error
-	}
+func storeBlobParts(ctx context.Context, tx *db.DB, id int64, spool *uploadSpool) error {
+	exec := func(query string, args ...any) (int64, error) { return tx.Do(ctx, query, args...) }
 	parts := make([][]byte, 0, uploadStatementParts)
 	var buf []byte
 	if spool.file != nil {

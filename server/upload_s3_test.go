@@ -13,11 +13,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"gorm.io/gorm"
 )
 
 // An upload that goes to S3 takes memory for as long as the PUT needs, up to a megabyte
@@ -48,6 +50,13 @@ func TestUploadToS3Memory(t *testing.T) {
 	}))
 	defer endpoint.Close()
 	s.s3Config = &S3Config{BlobstoreEnabled: true, Bucket: "uploads", Region: "us-east-1", Endpoint: endpoint.URL, AccessKey: "test", SecretKey: "test"}
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("memory", func(tx *gorm.DB) {
+		if n := s.readAheads.memory.Load(); n != 0 && strings.HasPrefix(tx.Statement.SQL.String(), "INSERT INTO blobs ") {
+			t.Errorf("%d bytes still in memory for the database", n)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for i, tc := range []struct {
 		name       string
 		size, room int64

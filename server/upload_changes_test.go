@@ -89,8 +89,8 @@ func TestUploadWhileTheAccountChanges(t *testing.T) {
 				done := make(chan error, 1)
 				// On PostgreSQL the next server has the same callbacks.
 				started := false
-				if err := watched(s.db.Client()).Callback().Create().After("gorm:create").Register("change", func(tx *gorm.DB) {
-					if started || tx.Statement.Table != "blobs" {
+				if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("change", func(tx *gorm.DB) {
+					if started || !strings.HasPrefix(tx.Statement.SQL.String(), "INSERT INTO blob_parts") {
 						return
 					}
 					started = true

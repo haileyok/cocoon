@@ -581,8 +581,8 @@ func TestUploadPublicationSerializesWithImport(t *testing.T) {
 	paused, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	if err := watched(s.db.Client()).Callback().Create().Before("gorm:create").Register("pause-upload-publication", func(tx *gorm.DB) {
-		if tx.Statement.Table == "blobs" {
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("pause-upload-publication", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "INSERT INTO blobs ") {
 			close(paused)
 			select {
 			case <-resume:
