@@ -193,6 +193,29 @@ func TestClientsInUse(t *testing.T) {
 	})
 }
 
+// Whoever asks while an abandoned fetch is still ending gets one of their own.
+func TestAskedAfterAnAbandonedFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newDocuments[string](time.Minute)
+		ended := make(chan struct{})
+		ctx, leave := context.WithCancel(t.Context())
+		go func() {
+			_, _ = d.get(ctx, anApp, func(ctx context.Context) (string, error) { <-ended; return "", ctx.Err() })
+		}()
+		synctest.Wait()
+		leave()
+		synctest.Wait()
+		go func() { time.Sleep(time.Second); close(ended) }()
+		v, err := d.get(t.Context(), anApp, func(context.Context) (string, error) { time.Sleep(2 * time.Second); return "a", nil })
+		if v != "a" || err != nil {
+			t.Errorf("%q, %v", v, err)
+		}
+		if len(d.fetching) != 0 {
+			t.Error("a fetch is left")
+		}
+	})
+}
+
 // Nothing in a client's document ends the server.
 func TestPanicInAFetch(t *testing.T) {
 	d := newDocuments[string](time.Minute)
