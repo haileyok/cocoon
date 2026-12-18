@@ -1434,7 +1434,8 @@ var readsWhole = map[string]string{
 	"WHERE record_uri IN (SELECT uri FROM space_records WHERE did": "clearRecords, deleteSpace and an import",
 
 	// Tables that stay small.
-	"FROM unfinished_imports": "the imports that a stop interrupted",
+	"FROM unfinished_imports":                                         "the imports that a stop interrupted",
+	"FROM account_deletions WHERE events_before IS NULL":              "the accounts deleted in the last days, whose events aren't gone yet",
 	"FROM `space_syncer_notification_retries` WHERE notice_json LIKE": "what couldn't be delivered yet",
 	"WHERE 1 = 0":            "takes the write lock and reads nothing",
 	"FROM reserved_keys":     "there is a limit for all of them",
