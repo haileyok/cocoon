@@ -255,3 +255,22 @@ func TestClientIPOverTCPListenerMatchesEcho(t *testing.T) {
 		}
 	}
 }
+
+// What the README says about proxies that connect over TCP.
+func TestClientIPOverTCP(t *testing.T) {
+	x := newClientIPExtractor(slog.New(slog.DiscardHandler))
+	for _, tc := range []struct{ what, peer, header, want string }{
+		{"a proxy on a private address", "10.0.0.1", "203.0.113.7", "203.0.113.7"},
+		{"one on a public address", "198.51.100.1", "203.0.113.7", "198.51.100.1"},
+		{"one that connects over Tailscale", "100.64.0.1", "203.0.113.7", "100.64.0.1"},
+		{"one behind a CDN", "10.0.0.1", "203.0.113.7, 198.51.100.9", "198.51.100.9"},
+		{"one behind a CDN that puts the client last", "10.0.0.1", "203.0.113.7, 203.0.113.7", "203.0.113.7"},
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = net.JoinHostPort(tc.peer, "1234")
+		r.Header.Set("X-Forwarded-For", tc.header)
+		if got := x.extract(r); got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.what, got, tc.want)
+		}
+	}
+}

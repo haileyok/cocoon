@@ -159,7 +159,7 @@ func (s *Server) handleAdminUpdateAccountPassword(e echo.Context) error {
 	if req.Password == "" || password.Length(req.Password) > password.MaxNewLength {
 		return xrpc.Write(e, errPasswordLength)
 	}
-	hash, err := password.Hash(req.Password)
+	hash, err := s.passwords.Hash(e.Request().Context(), clientAddressKey(e.RealIP()), req.Password)
 	if err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("hashing the password: %w", err))
 	}

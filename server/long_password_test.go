@@ -40,7 +40,7 @@ func TestLongPasswords(t *testing.T) {
 			}
 			repo := mustRepoActor(t, s, acct.Did)
 			twoFactor := func(pw string) string {
-				msg, err := s.authorizeTwoFactorChange(t.Context(), repo, nil, pw, "")
+				msg, err := s.authorizeTwoFactorChange(t.Context(), "", repo, nil, pw, "")
 				if err != nil {
 					t.Fatal(err)
 				}
