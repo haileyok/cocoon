@@ -1694,7 +1694,7 @@ func TestUnreadableRowOfNobody(t *testing.T) {
 					t.Errorf("it doesn't say %q, or it says %q:\n%s", says, not, got)
 				}
 			}
-			unpack(1, "repos=1 dids=["+did+"]", "Any version can be started now")
+			unpack(1, "repos=1 dids=["+did+"]", "moved the last blocks of all accounts")
 			checkWhole(t, s, other.Did)
 
 			mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
@@ -1859,7 +1859,7 @@ func TestUnpackAll(t *testing.T) {
 	if left == 0 || left > 150 {
 		t.Fatalf("%d of 150 are left after it was stopped", left)
 	}
-	if strings.Contains(log.String(), "Any version can be started") {
+	if strings.Contains(log.String(), "moved the last blocks of all accounts") {
 		t.Error("it says that it is done")
 	}
 
@@ -1888,7 +1888,7 @@ func TestUnpackAll(t *testing.T) {
 		checkLinks(t, s, did)
 		checkWhole(t, s, did)
 	}
-	if n := strings.Count(log.String(), "Any version can be started"); n != 1 {
+	if n := strings.Count(log.String(), "moved the last blocks of all accounts"); n != 1 {
 		t.Errorf("it says %d times that it is done: %s", n, log.String())
 	}
 	said := log.String()
