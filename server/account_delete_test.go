@@ -80,6 +80,60 @@ func TestDeleteAccountRemovesGrants(t *testing.T) {
 	}
 }
 
+// TestDeleteAccountKeepsNoOauthSession: the used refresh tokens are deleted after
+// the account. If that fails, the account and its sessions are gone all the same,
+// and the hourly cleanup removes what is left.
+func TestDeleteAccountKeepsNoOauthSession(t *testing.T) {
+	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
+	gone := s.createTestAccount(t, "gone.test")
+	kept := s.createTestAccount(t, "kept.test")
+	const used = 25
+	for _, a := range []*testAccount{gone, kept} {
+		for i := range 2 {
+			key := fmt.Sprint(a.Did, "-", i)
+			tok := insertOauthToken(t, s, provider.OauthToken{Sub: a.Did, ClientId: "https://client.example", Token: "at-" + key, RefreshToken: "rt-" + key, ExpiresAt: time.Now().Add(time.Hour)})
+			for j := range used {
+				if err := s.db.Client().Create(&provider.OauthUsedRefreshToken{TokenHash: fmt.Sprint(key, "-", j), OauthTokenID: tok.ID}).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	left := func(did string) [2]int64 {
+		return [2]int64{countWhere(t, s, "oauth_tokens", "sub = ?", did), countWhere(t, s, "oauth_used_refresh_tokens", "token_hash LIKE ? || '-%'", did)}
+	}
+	if err := s.db.Client().Exec("CREATE TRIGGER stop BEFORE DELETE ON oauth_used_refresh_tokens BEGIN SELECT RAISE(ABORT, 'stopped'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	deleteTestAccount(t, s, gone, http.StatusOK)
+	if n := countWhere(t, s, "repos", "did = ?", gone.Did); n != 0 {
+		t.Error("the account is still there")
+	}
+	if n := left(gone.Did); n != [2]int64{0, 2 * used} {
+		t.Errorf("%d sessions and used refresh tokens are left, want no session and %d", n, 2*used)
+	}
+
+	if err := s.db.Client().Exec("DROP TRIGGER stop").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pruneOauthTokens(t.Context(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if n := left(gone.Did); n != [2]int64{} {
+		t.Errorf("%d sessions and used refresh tokens are left after the cleanup, want none", n)
+	}
+	if n := left(kept.Did); n != [2]int64{2, 2 * used} {
+		t.Errorf("the other account has %d sessions and used refresh tokens, want 2 and %d", n, 2*used)
+	}
+
+	// Without the failure nothing waits for the cleanup.
+	deleteTestAccount(t, s, kept, http.StatusOK)
+	if n := left(kept.Did); n != [2]int64{} {
+		t.Errorf("%d sessions and used refresh tokens are left, want none", n)
+	}
+}
+
 // TestDeleteAccountPrunesEvents: after deleteAccount, replay from before the
 // account's events carries only its #account deleted event, as in the
 // reference's sequenceAccountDeletion, while other accounts' events stay.
