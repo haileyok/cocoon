@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -60,7 +61,43 @@ const (
 	// default of 2 makes a burst of client requests open and close
 	// connections constantly.
 	proxyMaxIdleConnsPerHost = 32
+
+	// proxyMaxConnsPerHost is how many connections to an upstream may be
+	// opened at a time. Without a limit every request that finds none opens
+	// one, also when hundreds are being opened already: 10,000 requests at once
+	// opened 29,000. It doesn't limit the requests over HTTP/2: net/http stops
+	// counting a connection that is full, which takes 100 of them or more. An
+	// upstream that speaks only HTTP/1 gets this many requests at a time.
+	proxyMaxConnsPerHost = 300
+
+	// proxyConnTimeout bounds the wait for a connection: as long as dialing and
+	// the TLS handshake may take. When nothing can connect to an upstream,
+	// that is also how long a request waits behind the proxyMaxConnsPerHost
+	// that are trying.
+	proxyConnTimeout = proxyDialTimeout + proxyTLSHandshakeTimeout
 )
+
+// errNoConnection is a timeout, like the dialer's.
+var errNoConnection = fmt.Errorf("no connection within %s: %w", proxyConnTimeout, context.DeadlineExceeded)
+
+// connTimeout fails requests that wait longer than proxyConnTimeout for a
+// connection.
+type connTimeout struct{ http.RoundTripper }
+
+func (t connTimeout) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx, cancel := context.WithCancelCause(req.Context())
+	timer := time.AfterFunc(proxyConnTimeout, func() { cancel(errNoConnection) })
+	defer timer.Stop()
+	resp, err := t.RoundTripper.RoundTrip(req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { timer.Stop() },
+	})))
+	if err != nil {
+		cancel(nil)
+		return nil, err
+	}
+	resp.Request = req
+	return resp, nil // whose body needs ctx until the inbound request ends
+}
 
 // newProxyHTTPClient builds the client used for requests cocoon forwards to
 // another service on a client's behalf.
@@ -85,7 +122,7 @@ func newProxyHTTPClient(opts ...gttp.Option) *http.Client {
 		gttp.WithIdleConnTimeout(proxyIdleConnTimeout),
 		gttp.WithMaxIdleConns(100),
 		gttp.WithMaxIdleConnsPerHost(proxyMaxIdleConnsPerHost),
-		gttp.WithMaxConnsPerHost(0),
+		gttp.WithMaxConnsPerHost(proxyMaxConnsPerHost),
 		gttp.WithRedirectPolicy(10),
 		// Preserve streaming bytes and the existing timeout/retry policy.
 		gttp.WithNoRetries(),
@@ -122,7 +159,7 @@ func newProxyHTTPClient(opts ...gttp.Option) *http.Client {
 		return nil
 	}
 	// Each redirect hop is a separate RoundTrip and so a separate sample.
-	client.Transport = outbound.NewTransport(client.Transport, outbound.ServiceAppViewProxy)
+	client.Transport = outbound.NewTransport(connTimeout{client.Transport}, outbound.ServiceAppViewProxy)
 	return client
 }
 
