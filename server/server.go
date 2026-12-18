@@ -122,6 +122,9 @@ type Server struct {
 	spaceWriteLimiter spaceWriteLimiter
 	// oauthLimits counts requests to the OAuth endpoints per endpoint and IP.
 	oauthLimits limitPool
+	// lastRequestExpiry is when the last OAuth authorization request expires,
+	// in Unix nanoseconds. See authorizationRequestExpires.
+	lastRequestExpiry atomic.Int64
 
 	http   *http.Client
 	httpd  *http.Server
@@ -1261,6 +1264,11 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.backupRoutine(routinesCtx) })
 	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
 	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
+	routines.Go(func() {
+		ticker := time.NewTicker(authorizationRequestCleanupInterval)
+		defer ticker.Stop()
+		s.authorizationRequestCleanupRoutine(routinesCtx, ticker.C)
+	})
 	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })

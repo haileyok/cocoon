@@ -102,6 +102,7 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 	if err := s.db.Exec(ctx, addAuthorizationRequestSQL, nil, now, now, client.Metadata.ClientID, *clientAuth, *authParams, eat, id).Error; err != nil {
 		return oauthError(e, logger, "error creating auth request in db", err)
 	}
+	s.authorizationRequestExpires(eat)
 
 	uri := oauth.EncodeRequestUri(id)
 

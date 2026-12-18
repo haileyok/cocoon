@@ -148,9 +148,10 @@ const invalidScope = "invalid_scope"
 // client and atproto's rules, in the reference's order (client.ts
 // validateRequest, then request-manager.ts validate), and returns the request
 // to store: with its redirect_uri filled in, the scopes this server doesn't
-// know dropped, and the login hint in lower case.
+// know dropped, the login hint in lower case, and no credentials.
 func checkAuthorizationRequest(c *client.Client, confidential bool, p *authorizationParams) (*provider.ParRequest, error) {
 	req := p.ParRequest
+	req.ClientAssertionType, req.ClientAssertion = nil, nil
 
 	if p.hasRedirectURI {
 		if !c.IsRedirectURIAllowed(req.RedirectURI) {
