@@ -52,8 +52,9 @@ type repeatedRecords struct {
 // wrote it again.
 const renewBlockSQL = "UPDATE blocks SET rev = ?, value = ? WHERE did = ? AND cid = ? AND rev IS DISTINCT FROM ?"
 
-// moveHeadSQL makes a commit the account's current one.
-const moveHeadSQL = "UPDATE repos SET root = ?, rev = ?, checked_rev = ? WHERE did = ?"
+// moveHeadSQL makes a commit the account's current one. It takes the rev three
+// times.
+const moveHeadSQL = "UPDATE repos SET root = ?, rev = ?, checked_rev = ?, written_rev = ? WHERE did = ?"
 
 // execFunc runs a statement in the caller's transaction and returns how many rows
 // it changed.

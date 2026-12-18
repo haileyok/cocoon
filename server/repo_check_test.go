@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -213,6 +214,52 @@ func TestCheckRepoDuringAWrite(t *testing.T) {
 				mustApply(t, s, did, newPost("last", "last"))
 				checkLinks(t, s, did)
 			})
+		}
+	})
+}
+
+// A check that an import interrupts reads the repo that came with it.
+func TestCheckRepoDuringAnImport(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, _ string, newServer func(*testing.T) *Server) {
+		s, log := newCheckServer(t, newServer)
+		acct := s.createTestAccount(t, "alice.pds.test")
+		s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+		fill := func(text string) {
+			for from := range 3 {
+				var ops []Op
+				for i := range 200 {
+					op := newPost(fmt.Sprintf("%04d", from*200+i), fmt.Sprint(text, i%150))
+					op.Type, op.Upsert = OpTypeUpdate, true
+					ops = append(ops, op)
+				}
+				mustApply(t, s, acct.Did, ops...)
+			}
+		}
+		fill("imported")
+		var car bytes.Buffer
+		if err := s.writeRepoCAR(t.Context(), &car, acct.Did, ""); err != nil {
+			t.Fatal(err)
+		}
+		fill("other")
+		forgetCheck(t, s, acct.Did)
+
+		was := getRepo(t, s, acct.Did).Rev
+		var imported models.Repo
+		called := onBlockLookup(t, s, func() {
+			if code, body := callImportRepo(t, s, acct, &car); code != 200 {
+				t.Errorf("import: %d %s", code, body)
+			}
+			imported = getRepo(t, s, acct.Did)
+		})
+		if ok, err := s.checkRepo(t.Context(), acct.Did); !ok || err != nil || !*called {
+			t.Fatalf("got %t, %v; looked up: %t", ok, err, *called)
+		}
+		if now := getRepo(t, s, acct.Did); imported.Rev == was || imported.CheckedRev == imported.Rev || now.Rev != imported.Rev {
+			t.Fatalf("the import went from %s to %s, checked at %q, and the check left it at %s", was, imported.Rev, imported.CheckedRev, now.Rev)
+		}
+		checkLinks(t, s, acct.Did)
+		if errs := log.errors(5); errs != "" {
+			t.Error(errs)
 		}
 	})
 }

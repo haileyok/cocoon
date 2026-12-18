@@ -253,7 +253,7 @@ var opWeights = map[string]int{
 	"older-write": 5, "read": 10, "restart": 2, "deactivate": 2, "activate": 4,
 	"takedown": 1, "untakedown": 2, "admin-deactivate": 1, "admin-activate": 1,
 	"import": 3, "bad-import": 1, "break-tree": 2, "gc": 2, "recommit": 1,
-	"new-account": 1, "delete-account": 1, "prune": 1, "check-repos": 2,
+	"new-account": 1, "delete-account": 1, "prune": 1, "check-repos": 3,
 }
 
 // genOps makes a sequence of n operations.

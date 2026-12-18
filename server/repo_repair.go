@@ -168,7 +168,7 @@ func (r *repoRepair) deletes() []models.Record {
 // returns errRepairConflict. A write committed in the same transaction then
 // moves the head on to its own commit.
 func (r *repoRepair) store(ctx context.Context, tx *db.DB) error {
-	res := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ? AND root = ?", nil, r.head.Bytes(), r.rev, r.repo.did, r.oldHead.Bytes())
+	res := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ?, written_rev = ? WHERE did = ? AND root = ?", nil, r.head.Bytes(), r.rev, r.rev, r.repo.did, r.oldHead.Bytes())
 	if res.Error != nil {
 		return res.Error
 	}

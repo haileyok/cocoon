@@ -260,8 +260,9 @@ func (w *world) checkRepos(counts map[string]int) {
 // olderKind is what an "older-write" does.
 func (op mOp) olderKind() string { return []string{"create", "put", "delete", "batch"}[op.A%4] }
 
-// olderWrite is a write by a version of cocoon from before repos.checked_rev and
-// repeated_records. It does the same to all other tables.
+// olderWrite is a write by a version of cocoon from before repos.checked_rev,
+// repos.written_rev and repeated_records, and what this one's next start does
+// about it. It does the same to all other tables.
 func (w *world) olderWrite(a *mAccount, op mOp, counts map[string]int) {
 	var repo models.Repo
 	w.must(w.mdb.gdb.First(&repo, "did = ?", a.did).Error, "load the account")
@@ -273,10 +274,12 @@ func (w *world) olderWrite(a *mAccount, op mOp, counts map[string]int) {
 	if a.rev == wasAt {
 		return
 	}
-	w.must(w.mdb.gdb.Exec("UPDATE repos SET checked_rev = ? WHERE did = ?", repo.CheckedRev, a.did).Error, "put checked_rev back")
+	w.must(w.mdb.gdb.Exec("UPDATE repos SET checked_rev = ?, written_rev = ? WHERE did = ?", repo.CheckedRev, repo.WrittenRev, a.did).Error, "put checked_rev and written_rev back")
 	w.must(w.mdb.gdb.Exec("DELETE FROM repeated_records WHERE did = ?", a.did).Error, "put repeated_records back")
 	if len(rows) > 0 {
 		w.must(w.mdb.gdb.Create(&rows).Error, "put repeated_records back")
 	}
+	w.must(w.s.migrateSinceFloor(context.Background()), "migrate since_floor")
+	w.must(w.s.migratePublicBlobIndexes(context.Background()), "migrate public blob indexes")
 	counts["older-write"]++
 }

@@ -1195,6 +1195,10 @@ func inventoryTimers() []inventoryCase {
 			_, err := iv.s.spacesMigrationStep(iv.t.Context(), time.Now().Add(-time.Hour), time.Now())
 			return err
 		}),
+		timer("unchecked repos, once", func(iv *inventory) error {
+			iv.exec("UPDATE repos SET checked_rev = CASE did WHEN ? THEN '' ELSE COALESCE(rev, '') END", iv.alice.did)
+			return iv.s.checkRepos(iv.t.Context())
+		}),
 	}
 }
 
