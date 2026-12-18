@@ -23,13 +23,11 @@ import (
 // where pages do, so where it starts over the system has to read each page that isn't
 // cached before it can write into it.
 //
-// All other reads wait behind the ones that are under way, so those are few. While
-// rush says so they are many: requests that read much one by one would keep getting in
-// between, and all of them are better off when this is done. nil never says so.
+// pace is asked again and again how fast it should go; nil means One.
 //
 // It does nothing for a database in memory, and only Linux says how much room there
 // is.
-func Preload(ctx context.Context, db *sql.DB, rush func() bool) (Preloaded, error) {
+func Preload(ctx context.Context, db *sql.DB, pace func() Pace) (Preloaded, error) {
 	var p Preloaded
 	if !canPreload {
 		return p, nil
@@ -60,8 +58,10 @@ func Preload(ctx context.Context, db *sql.DB, rush func() bool) (Preloaded, erro
 	}
 	start := time.Now()
 	for i, f := range files {
-		r := inOrder{size: sizes[i], rush: rush, ask: askFor(f), read: readerOf(f)}
-		if err = r.run(ctx); err != nil {
+		r := inOrder{size: sizes[i], pace: pace, ask: askFor(f), read: readerOf(f)}
+		err = r.run(ctx)
+		p.Paused += r.paused
+		if err != nil {
 			break
 		}
 	}
@@ -79,7 +79,19 @@ type Preloaded struct {
 	Size int64 // of the file and the WAL
 	Room int64 // for them, in bytes
 	Took time.Duration
+	// Paused is how much of that it left the disk to others.
+	Paused time.Duration
 }
+
+// Pace is how much of the disk Preload takes. All other reads wait behind the ones
+// that are under way.
+type Pace int
+
+const (
+	One   Pace = iota // One read at a time, without a break.
+	Rush              // Many at once. Requests that read much one by one would keep getting in between, and all of them are better off when this is done.
+	Tenth             // A few at a time, and then nothing for nine times as long as they took.
+)
 
 const (
 	// preloadStep is how much is asked for at a time. The system reads no more for one
@@ -90,25 +102,42 @@ const (
 	rushAhead = 32 << 20
 	// One at a time: others wait no longer than they do for one more client.
 	calmAhead = preloadStep
+	// More than one step, or the disk would spend most of a turn on finding the place.
+	tenthAhead = 1 << 20
 )
+
+const tenthPause = 9 // times as long as the reads before it took
 
 // inOrder reads a file from front to back.
 type inOrder struct {
 	size int64
-	rush func() bool
+	pace func() Pace
 	ask  func(at, n int64)                     // has the system read n bytes from at on, and doesn't wait for it
 	read func(p []byte, at int64) (int, error) // waits
+
+	paused time.Duration
 }
 
 func (r *inOrder) run(ctx context.Context) error {
 	buf := make([]byte, preloadStep)
+	turn := time.Now() // when the reads of a Tenth began
 	for asked, read := int64(0), int64(0); read < r.size; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		ahead := int64(calmAhead)
-		if r.rush != nil && r.rush() {
-			ahead = rushAhead
+		if r.pace != nil {
+			switch r.pace() {
+			case Rush:
+				ahead = rushAhead
+			case Tenth:
+				if ahead = 0; read >= asked {
+					if err := r.pause(ctx, tenthPause*time.Since(turn)); err != nil {
+						return err
+					}
+					turn, ahead = time.Now(), tenthAhead
+				}
+			}
 		}
 		for ; asked < r.size && asked < read+ahead; asked += preloadStep {
 			r.ask(asked, preloadStep)
@@ -124,4 +153,15 @@ func (r *inOrder) run(ctx context.Context) error {
 		read += int64(n)
 	}
 	return nil
+}
+
+func (r *inOrder) pause(ctx context.Context, d time.Duration) error {
+	start := time.Now()
+	defer func() { r.paused += time.Since(start) }()
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
