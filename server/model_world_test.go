@@ -119,7 +119,6 @@ func (w *world) start() {
 	w.build()
 	s := w.s
 	w.must(s.indexOlderWrites(context.Background()), "index what an older version wrote")
-	w.must(s.migrateSinceFloor(context.Background()), "migrate since_floor")
 	w.must(s.closeUnfinishedImports(context.Background()), "close unfinished imports")
 	w.must(s.migratePublicBlobIndexes(context.Background()), "migrate public blob indexes")
 	w.must(s.settleImports(context.Background()), "settle imports")

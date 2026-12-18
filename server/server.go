@@ -991,7 +991,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := migrateBacklinks(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
-	if err := indexUncheckedRepos(gdb); err != nil {
+	if err := indexUncheckedRepos(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("listing the repos that are unchecked: %w", err))
 	}
 	if err := gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_outdated ON repos (created_at, did) WHERE " + outdatedAccount).Error; err != nil {
@@ -1233,8 +1233,6 @@ func (s *Server) Serve(ctx context.Context) error {
 	// account.
 	if err = s.indexOlderWrites(ctx); err != nil {
 		err = fmt.Errorf("listing the accounts that an older version wrote to failed: %w", err)
-	} else if err = s.migrateSinceFloor(ctx); err != nil {
-		err = fmt.Errorf("checking the stored blocks' revs failed: %w", err)
 	} else if err = s.closeUnfinishedImports(ctx); err != nil {
 		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
 	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
@@ -1246,7 +1244,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		// Cancellation may roll back a transaction before Commit sees it,
 		// producing ErrTxDone rather than the context error.
 		if ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone)) {
-			logger.Info("startup stopped; public blob indexing will resume on next start")
+			logger.Info("startup stopped; what an older version wrote will be checked on next start")
 			return nil
 		}
 		return err

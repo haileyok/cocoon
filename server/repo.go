@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -947,8 +948,17 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 			return fmt.Errorf("dating blob references: %w", err)
 		}
 	}
-	last := ""
-	for {
+	return s.migrateOlderWrites(ctx)
+}
+
+// migrateOlderWrites looks at each account that an older version may have written to:
+// whether readers can trust its blocks' revs, and its blob index. It keeps what it has
+// done after every few hundred accounts. The first start of this version on a large
+// server can take many minutes on a slow disk, and may be killed for it.
+func (s *Server) migrateOlderWrites(ctx context.Context) error {
+	var left int64
+	told := time.Now()
+	for last, first := "", true; ; first = false {
 		var accounts []olderWrite
 		if err := s.db.Raw(ctx, olderWritesQuery, nil, last).Scan(&accounts).Error; err != nil {
 			return err
@@ -956,9 +966,25 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 		if len(accounts) == 0 {
 			return nil
 		}
+		if first && len(accounts) == olderWritesBatch {
+			if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM repos WHERE "+writtenByOlder, nil).Scan(&left).Error; err != nil {
+				return err
+			}
+			s.logger.Info("checking what an older version wrote; this can take minutes on a slow disk, and a start that is stopped goes on where it was", "accounts", left)
+		}
+		if left > 0 && time.Since(told) >= tellProgress {
+			told = time.Now()
+			s.logger.Info("still checking what an older version wrote", "accountsLeft", left)
+		}
+		left -= int64(len(accounts))
+
+		after := last
+		last = accounts[len(accounts)-1].Did
+		if err := s.migrateSinceFloor(ctx, after, last); err != nil {
+			return fmt.Errorf("checking the stored blocks' revs: %w", err)
+		}
 		done := make([]string, 0, len(accounts))
 		for _, a := range accounts {
-			last = a.Did
 			if s.repoGates.broken(a.Did) {
 				// Its records are a mix of two repos. settleImport indexes them.
 				continue
@@ -983,12 +1009,17 @@ type olderWrite struct {
 	Complete bool
 }
 
+// tellProgress is how often a migration that takes long says how far it is.
+const tellProgress = time.Minute
+
 const (
 	writtenByOlder   = "repos.written_rev IS DISTINCT FROM repos.rev"
-	olderWritesQuery = `SELECT repos.did, COALESCE(repos.rev, '') AS rev, i.rev AS index_rev, COALESCE(i.complete, false) AS complete
-		FROM repos LEFT JOIN public_blob_indices i ON i.did = repos.did
-		WHERE ` + writtenByOlder + ` AND repos.did > ? ORDER BY repos.did LIMIT 500`
+	olderWritesBatch = 500
 )
+
+var olderWritesQuery = `SELECT repos.did, COALESCE(repos.rev, '') AS rev, i.rev AS index_rev, COALESCE(i.complete, false) AS complete
+	FROM repos LEFT JOIN public_blob_indices i ON i.did = repos.did
+	WHERE ` + writtenByOlder + ` AND repos.did > ? ORDER BY repos.did LIMIT ` + strconv.Itoa(olderWritesBatch)
 
 // indexOlderWrites keeps the accounts of olderWrite in a partial index of their
 // own, so that a start which finds none reads nothing for each account. An older

@@ -372,11 +372,11 @@ func TestGetRepoSinceCoversBlocksOfOlderVersions(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := s.migrateSinceFloor(t.Context()); err != nil { // this version starts
+		if err := s.migratePublicBlobIndexes(t.Context()); err != nil { // this version starts
 			t.Fatal(err)
 		}
 		third := create("third")
-		if err := s.migrateSinceFloor(t.Context()); err != nil {
+		if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		create("fourth")
