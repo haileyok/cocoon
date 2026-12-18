@@ -68,7 +68,7 @@ func (s *Set) Has(k Key) bool {
 	return false
 }
 
-// Add remembers k. Its signature must have been verified.
+// Add remembers k. Its signature must have been verified, or made here.
 func (s *Set) Add(k Key) {
 	if s == nil || s.Has(k) {
 		return

@@ -391,6 +391,9 @@ func (s *Server) storeNewAccount(ctx context.Context, in *signup, repo *models.R
 		})
 	}
 	if err == nil {
+		if sess != nil {
+			s.rememberTokens(sess)
+		}
 		return sess, nil
 	}
 	return s.settleNewAccount(ctx, in, repo, sess, err)

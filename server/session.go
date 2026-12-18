@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -58,6 +60,10 @@ func (s *Server) createSession(ctx context.Context, repo *models.Repo) (*Session
 	return s.createSessionWithDB(ctx, s.db, repo)
 }
 
+// risingID returns a UUID that comes after those before it. So all that are new
+// go to the last page of an index, where random ones each write another page.
+func risingID() string { return uuid.Must(uuid.NewV7()).String() }
+
 // createSessionWithDB is createSession in the caller's transaction.
 func (s *Server) createSessionWithDB(ctx context.Context, database *db.DB, repo *models.Repo) (*Session, error) {
 	return s.beginSession(ctx, database, repo, accessScope, nil)
@@ -68,7 +74,7 @@ func (s *Server) createSessionWithDB(ctx context.Context, database *db.DB, repo 
 func (s *Server) beginSession(ctx context.Context, database *db.DB, repo *models.Repo, scope string, app *models.AppPassword) (*Session, error) {
 	now := time.Now().UTC()
 	sess := models.Session{
-		ID:             uuid.NewString(),
+		ID:             risingID(),
 		Did:            repo.Did,
 		SessionVersion: repo.SessionVersion,
 		Scope:          scope,
@@ -76,7 +82,7 @@ func (s *Server) beginSession(ctx context.Context, database *db.DB, repo *models
 		ExpiresAt:      now.Add(refreshTokenLifetime + sessionExpiryMargin),
 	}
 	refresh := models.SessionRefreshToken{
-		ID:        uuid.NewString(),
+		ID:        risingID(),
 		SessionID: sess.ID,
 		Did:       repo.Did,
 		CreatedAt: now,
@@ -142,7 +148,20 @@ func (s *Server) refreshSession(ctx context.Context, claims *sessionClaims) (*Se
 	if nextID == "" {
 		return nil, errSessionEnded
 	}
-	return s.signSessionTokens(&sess, nextID, now)
+	tokens, err := s.signSessionTokens(&sess, nextID, now)
+	if err != nil {
+		return nil, err
+	}
+	s.rememberTokens(tokens)
+	return tokens, nil
+}
+
+// rememberTokens spares the check of the signature when tokens come back that this
+// server has just signed. Only that: whether they still count is asked each time. Even
+// so, it is for tokens of a session that is stored by now.
+func (s *Server) rememberTokens(tokens *Session) {
+	s.sessionSigs.Add(s.sessionSignature(tokens.AccessToken))
+	s.refreshSigs.Add(s.sessionSignature(tokens.RefreshToken))
 }
 
 const (
@@ -177,7 +196,7 @@ func exchangeRefreshToken(ctx context.Context, tx *db.DB, claims *sessionClaims,
 			return "", "", err
 		}
 	}
-	nextID = uuid.NewString()
+	nextID = risingID()
 	grace := now.Add(refreshGracePeriod)
 	found, err := tx.Strings(ctx, useRefreshTokenSQL, append(append([]any{nextID, grace, grace, claims.TokenID, claims.SessionID, now}, session...), last)...)
 	if err != nil {
@@ -283,38 +302,63 @@ type sessionClaims struct {
 func (c *sessionClaims) isRefresh() bool { return c.Scope == refreshScope }
 
 func (s *Server) signSessionTokens(sess *models.Session, refreshID string, now time.Time) (*Session, error) {
-	access, err := s.signSessionToken(jwt.MapClaims{
-		"scope": sess.Scope,
-		"aud":   s.config.Did,
-		"sub":   sess.Did,
-		"iat":   now.Unix(),
-		"exp":   now.Add(accessTokenLifetime).Unix(),
-		"sid":   sess.ID,
-	})
+	claims := issuedClaims{
+		Audience:  s.config.Did,
+		ExpiresAt: now.Add(accessTokenLifetime).Unix(),
+		IssuedAt:  now.Unix(),
+		Scope:     sess.Scope,
+		SessionID: sess.ID,
+		Subject:   sess.Did,
+	}
+	access, err := s.signToken(s.publicKid, claims)
 	if err != nil {
 		return nil, err
 	}
-	refresh, err := s.signSessionToken(jwt.MapClaims{
-		"scope": refreshScope,
-		"aud":   s.config.Did,
-		"sub":   sess.Did,
-		"iat":   now.Unix(),
-		"exp":   now.Add(refreshTokenLifetime).Unix(),
-		"sid":   sess.ID,
-		"jti":   refreshID,
-	})
+	claims.ExpiresAt = now.Add(refreshTokenLifetime).Unix()
+	claims.Scope = refreshScope
+	claims.TokenID = refreshID
+	refresh, err := s.signToken("", claims)
 	if err != nil {
 		return nil, err
 	}
 	return &Session{AccessToken: access, RefreshToken: refresh}, nil
 }
 
-func (s *Server) signSessionToken(claims jwt.MapClaims) (string, error) {
-	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
-	if claims["scope"] != refreshScope {
-		token.Header["kid"] = s.publicKid
+// issuedClaims is what a session token says, in the order of the names.
+type issuedClaims struct {
+	Audience  string `json:"aud"`
+	ExpiresAt int64  `json:"exp"`
+	IssuedAt  int64  `json:"iat"`
+	TokenID   string `json:"jti,omitempty"`
+	Scope     string `json:"scope"`
+	SessionID string `json:"sid"`
+	Subject   string `json:"sub"`
+}
+
+// signToken signs a JWT, naming the key unless kid is empty. jwt.Token wants
+// maps for this, which take three times as long to write as structs.
+func (s *Server) signToken(kid string, claims any) (string, error) {
+	header := struct {
+		Algorithm string `json:"alg"`
+		KeyID     string `json:"kid,omitempty"`
+		Type      string `json:"typ"`
+	}{jwt.SigningMethodES256.Alg(), kid, "JWT"}
+	var text []byte
+	for i, part := range []any{header, claims} {
+		b, err := json.Marshal(part)
+		if err != nil {
+			return "", err
+		}
+		if i > 0 {
+			text = append(text, '.')
+		}
+		text = base64.RawURLEncoding.AppendEncode(text, b)
 	}
-	return token.SignedString(s.privateKey)
+	signature, err := jwt.SigningMethodES256.Sign(string(text), s.privateKey)
+	if err != nil {
+		return "", err
+	}
+	return string(text) + "." + signature, nil
 }
 
 // parseSessionToken checks that this server signed a session token, and reads
@@ -324,7 +368,7 @@ func (s *Server) signSessionToken(claims jwt.MapClaims) (string, error) {
 func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 	parser := jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}, SkipClaimsValidation: true}
 	signature, claims := s.sessionSignature(tokenstr), jwt.MapClaims{}
-	good := s.sessionSigs.Has(signature)
+	good := s.sessionSigs.Has(signature) || s.refreshSigs.Has(signature)
 	var err error
 	if good {
 		_, _, err = parser.ParseUnverified(tokenstr, claims)
@@ -338,7 +382,7 @@ func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 		return nil, errors.New("a session token for another server")
 	}
 	c, err := sessionClaimsFrom(claims)
-	if err == nil && !good && !c.isRefresh() { // a refresh token is used once
+	if err == nil && !good && !c.isRefresh() { // a refresh token hardly comes twice
 		s.sessionSigs.Add(signature)
 	}
 	return c, err

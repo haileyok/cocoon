@@ -56,11 +56,16 @@ func Key(did, collection string, record []byte) *int64 {
 	}
 	var key int64
 	if subject := Subject(collection, record); subject != "" {
-		account := sha256.Sum256([]byte(did))
-		link := sha256.Sum256([]byte(did + "\x00" + collection + "\x00" + subject))
-		key = join(binary.BigEndian.Uint32(account[:]), binary.BigEndian.Uint32(link[:]))
+		key = KeyOf(did, collection, subject)
 	}
 	return &key
+}
+
+// KeyOf is Key for a record with that subject.
+func KeyOf(did, collection, subject string) int64 {
+	account := sha256.Sum256([]byte(did))
+	link := sha256.Sum256([]byte(did + "\x00" + collection + "\x00" + subject))
+	return join(binary.BigEndian.Uint32(account[:]), binary.BigEndian.Uint32(link[:]))
 }
 
 // join makes a key of its two halves. It is never 0.

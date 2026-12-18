@@ -34,7 +34,7 @@ import (
 //	a did:key or multikey         <key first:step.path>
 //	opaque random strings         <random>, only under the keys in opaqueKeys
 //	                              and for the patterns in opaquePatterns
-//	a version 4 UUID              <uuid>
+//	a version 4 or 7 UUID         <uuid>
 //	x and y of a JWK              <random>
 //
 //	expires_in                    rounded up to the minute when within 3 s of it
@@ -87,7 +87,7 @@ var opaquePatterns = []struct {
 	// Accounts that pair.sh check made.
 	{regexp.MustCompile(`\bissuer-[ab]-[0-9a-f]{10}\b`), "issuer-<check>"},
 	// The reference's invite codes start with its hostname, dots as dashes.
-	{regexp.MustCompile(`\b[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b`), "<uuid>"},
+	{regexp.MustCompile(`\b[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b`), "<uuid>"},
 	{regexp.MustCompile(`\b[ab]-[a-z]+-[a-z2-7]{5}-[a-z2-7]{5}\b`), "<host-with-dashes>-<invite>"},
 }
 
