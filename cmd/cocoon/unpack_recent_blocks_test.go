@@ -64,6 +64,12 @@ func TestUnpackRecentBlocksCommand(t *testing.T) {
 	run("DRY RUN: 2 accounts are left")
 	run("Done. 0 accounts are left", "--confirm")
 	run("DRY RUN: 0 accounts are left")
+	// Nobody can say what this one is, but no repo lacks anything.
+	if err := database.Create(&models.RecentBlocks{Did: "did:plc:cccccccccccccccccccccccc", Root: []byte{1}, Data: []byte{2}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	run("No repo needs them", "--confirm")
+	run("Done. 0 accounts are left", "--confirm")
 	var blocks []models.Block
 	if err := database.Find(&blocks).Error; err != nil {
 		t.Fatal(err)
