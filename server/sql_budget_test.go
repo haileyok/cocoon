@@ -116,13 +116,13 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.repo.listRecords":                      {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.repo.listRecords (by handle)":          {stmts: 3, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.repo.getRecord":                        {stmts: 2, locks: 0, loops: 0},
-	"GET /xrpc/com.atproto.sync.getRecord":                        {stmts: 2, locks: 0, loops: 0},
+	"GET /xrpc/com.atproto.sync.getRecord":                        {stmts: 3, locks: 0, loops: 0}, // the first block, with the recent ones, and the others
 	"GET /xrpc/com.atproto.sync.getBlocks":                        {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.sync.getHead":                          {stmts: 1, locks: 0, loops: 0},
-	"GET /xrpc/com.atproto.sync.getCheckout":                      {stmts: 2, locks: 0, loops: 0},
+	"GET /xrpc/com.atproto.sync.getCheckout":                      {stmts: 3, locks: 0, loops: 0}, // as getRepo
 	"GET /xrpc/com.atproto.sync.getLatestCommit":                  {stmts: 1, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.sync.getRepoStatus":                    {stmts: 1, locks: 0, loops: 0},
-	"GET /xrpc/com.atproto.sync.getRepo":                          {stmts: 2, locks: 0, loops: 0},
+	"GET /xrpc/com.atproto.sync.getRepo":                          {stmts: 3, locks: 0, loops: 0}, // one only until it is known that recent_blocks has no rows
 	"GET /xrpc/com.atproto.sync.listBlobs":                        {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.sync.getBlob":                          {stmts: 3, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.sync.subscribeRepos":                   {stmts: 3, locks: 0, loops: 0}, // it asks for the lengths of a page of events first
@@ -146,19 +146,19 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.label.queryLabels":                {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/app.bsky.notification.registerPush":          {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/app.bsky.notification.unregisterPush":        {stmts: 1, locks: 0, loops: 0},
-	"POST /xrpc/com.atproto.repo.createRecord":               {stmts: 14, locks: 1, loops: 0}, // 12, reading nodes, keeping nodes
-	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":       {stmts: 16, locks: 1, loops: 0}, // and the record has the content of another: see storeBlocks
+	"POST /xrpc/com.atproto.repo.createRecord":               {stmts: 13, locks: 1, loops: 0}, // 11, reading nodes, keeping nodes
+	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":       {stmts: 15, locks: 1, loops: 0}, // and the record has the content of another: see storeBlocks
 	"POST /xrpc/com.atproto.repo.createRecord (with a blob)": {stmts: 19, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.repo.putRecord (create)":         {stmts: 16, locks: 1, loops: 0}, // also with the content of another
-	"POST /xrpc/com.atproto.repo.putRecord (update)":         {stmts: 14, locks: 1, loops: 0}, // reads and drops the count of the old record's links
-	"POST /xrpc/com.atproto.repo.putRecord (no change)":      {stmts: 3, locks: 0, loops: 0},
-	"POST /xrpc/com.atproto.repo.deleteRecord":               {stmts: 14, locks: 1, loops: 0}, // reads nodes and the count of the record's links
-	"POST /xrpc/com.atproto.repo.deleteRecord (with a blob)": {stmts: 18, locks: 1, loops: 0}, // is it named elsewhere, and its rows
+	"POST /xrpc/com.atproto.repo.putRecord (update)":         {stmts: 15, locks: 1, loops: 0}, // reads and drops the count of the old record's links
+	"POST /xrpc/com.atproto.repo.putRecord (no change)":      {stmts: 4, locks: 0, loops: 0},  // and are there recent blocks
+	"POST /xrpc/com.atproto.repo.deleteRecord":               {stmts: 15, locks: 1, loops: 0}, // reads nodes and the count of the record's links
+	"POST /xrpc/com.atproto.repo.deleteRecord (with a blob)": {stmts: 19, locks: 1, loops: 0}, // is it named elsewhere, and its rows
 	"POST /xrpc/com.atproto.repo.deleteRecord (missing)":     {stmts: 4, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.repo.applyWrites":                {stmts: 34, locks: 1, loops: 2}, // one of the records has the content of another
 	"POST /xrpc/com.atproto.repo.uploadBlob":                 {stmts: 6, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.repo.uploadBlob (again)":         {stmts: 6, locks: 3, loops: 0},
-	"POST /xrpc/com.atproto.repo.importRepo":                 {stmts: 37, locks: 7, loops: 0}, // in steps: see storeImport
+	"POST /xrpc/com.atproto.repo.importRepo":                 {stmts: 39, locks: 7, loops: 0}, // in steps: see storeImport
 	"POST /xrpc/app.bsky.actor.putPreferences":               {stmts: 5, locks: 1, loops: 0},
 	"GET /xrpc/com.atproto.space.listSpaces":                 {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.space.getSpace":                   {stmts: 3, locks: 0, loops: 0},
@@ -229,7 +229,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.admin.updateAccountEmail":              {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateAccountHandle":             {stmts: 8, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateAccountPassword":           {stmts: 9, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.admin.deleteAccount":                   {stmts: 123, locks: 28, loops: 3}, // a transaction for each step, the first of each table for one row
+	"POST /xrpc/com.atproto.admin.deleteAccount":                   {stmts: 126, locks: 29, loops: 3}, // a transaction for each step, the first of each table for one row
 	"POST /xrpc/com.atproto.server.createAppPassword":              {stmts: 2, locks: 1, loops: 0},
 	"GET /xrpc/com.atproto.server.listAppPasswords":                {stmts: 2, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.server.revokeAppPassword":              {stmts: 6, locks: 1, loops: 0},
@@ -260,11 +260,12 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.admin.getSubjectStatus":                 {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateSubjectStatus":             {stmts: 11, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.requestAccountDelete":           {stmts: 4, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.server.deleteAccount":                  {stmts: 161, locks: 40, loops: 3},
+	"POST /xrpc/com.atproto.server.deleteAccount":                  {stmts: 164, locks: 41, loops: 3},
 	"timer: event retention, hourly":                               {stmts: 4, locks: 1, loops: 0}, // reads the pages first, then a transaction that measures how long it has the lock
 	"timer: OAuth tokens, hourly":                                  {stmts: 9, locks: 2, loops: 0}, // three queries for each 1000 sessions, a transaction for each step
 	"timer: OAuth authorization requests, hourly":                  {stmts: 1, locks: 1, loops: 0},
 	"timer: space notification retries, every 10s":                 {stmts: 2, locks: 0, loops: 0},
 	"timer: spaces migration, every minute":                        {stmts: 2, locks: 0, loops: 0},
+	"timer: a start, until it listens":                             {stmts: 344, locks: 7, loops: 3}, // most of them gorm's, which looks at every table
 	"timer: unchecked repos, once":                                 {stmts: 10, locks: 2, loops: 0},
 }

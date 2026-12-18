@@ -23,6 +23,7 @@ type repoChange struct {
 	removed          []cbor.CID      // to delete once blocks are stored
 	records          []models.Record // written; without a Cid: deleted
 	events           []*firehose.Event
+	created          []bool // for each of records, whether the tree had none at its key
 	repeats          repeatedRecords
 }
 

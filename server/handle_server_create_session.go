@@ -179,6 +179,9 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	if err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("creating session: %w", err))
 	}
+	if scope != takendownScope { // whose refresh token isn't stored
+		s.rememberTokens(sess)
+	}
 
 	return e.JSON(200, ComAtprotoServerCreateSessionResponse{
 		AccessJwt:       sess.AccessToken,

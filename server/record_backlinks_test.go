@@ -363,6 +363,23 @@ func TestSameSubjectBehindForeignRows(t *testing.T) {
 	})
 }
 
+// Records too large to read at once don't keep the account from its next like.
+func TestSameSubjectAmongLargeRecords(t *testing.T) {
+	s := newTestServer(t)
+	prepared, err := prepareRecordMap(linkRecord("app.bsky.feed.like", postA, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Create(t.Context(), &models.Record{Did: userA, Nsid: "app.bsky.feed.like", Rkey: "own", Value: prepared.cbor}, nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	mustExec(t, s, "INSERT INTO records (did, nsid, rkey, value, backlink) SELECT did, nsid, 'large' || n.value, zeroblob(50000000), backlink FROM records, json_each('[1,2,3]') n")
+	dups, err := sameSubject(t.Context(), s.db, userA, Op{Collection: "app.bsky.feed.like", prepared: prepared})
+	if err != nil || len(dups) != 1 || *dups[0].Rkey != "own" {
+		t.Fatalf("duplicates %v, %v; want the account's own", dups, err)
+	}
+}
+
 // Neither query may read an account's likes one by one.
 func TestBacklinkQueryPlans(t *testing.T) {
 	backlinkDatabases(t, func(t *testing.T, gdb *gorm.DB) {
@@ -389,8 +406,8 @@ func TestBacklinkQueryPlans(t *testing.T) {
 				}
 			}
 			for query, index := range map[string]string{
-				strings.NewReplacer("backlink = ?", "backlink = 5", "LIMIT ?", "LIMIT 199", "?", "'did:plc:x'").Replace(sameSubjectQuery): "idx_records_backlink",
-				"SELECT did, nsid, rkey, value FROM records WHERE " + withoutBacklink + " LIMIT 500":                                      "idx_records_without_backlink",
+				strings.NewReplacer("backlink = ?", "backlink = 5", "LIMIT ?", "LIMIT 199", "?", "'did:plc:x'").Replace(sameSubjectQuery.SQL()): "idx_records_backlink",
+				"SELECT did, nsid, rkey, value FROM records WHERE " + withoutBacklink + " LIMIT 500":                                            "idx_records_without_backlink",
 			} {
 				rows, err := gdb.Raw(explain + query).Rows()
 				if err != nil {

@@ -58,7 +58,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		AllowMissingDpopProof: true,
 	})
 	if err != nil {
-		logger.Error("error authenticating client", "client_id", req.ClientID, "error", err)
+		logger.Error("error authenticating client", "client_id", logText(req.ClientID), "error", err)
 		return oautherr.Respond(e, err)
 	}
 	// Every client here is DPoP-bound. Like the reference's authenticateClient
@@ -193,7 +193,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 				// The reference's code for this here, unlike at PAR.
 				err = unresolvedLexicon(oautherr.InvalidRequest, unresolved.Nsid, err)
 			}
-			return oauthError(e, logger.With("client_id", authReq.ClientId, "scope", requestedScope), "refusing to issue token: scope could not be resolved", err)
+			return oauthError(e, logger.With("client_id", logText(authReq.ClientId), "scope", logText(requestedScope)), "refusing to issue token: scope could not be resolved", err)
 		}
 		authReq.Parameters.Scope = expandedScope
 
@@ -383,7 +383,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			if legacy {
 				return oauthError(e, logger, "refusing to refresh legacy token: scope could not be resolved", serverError("Unable to resolve the session's permissions; try again later", err))
 			}
-			s.logger.Warn("re-issuing previous scope: consented scope could not be resolved", "client_id", oauthToken.ClientId, "scope", oauthToken.RequestedScope, "error", err)
+			s.logger.Warn("re-issuing previous scope: consented scope could not be resolved", "client_id", logText(oauthToken.ClientId), "scope", logText(oauthToken.RequestedScope), "error", err)
 			metrics.OauthRefreshScopeFallbacks.Inc()
 			// Edge case: until the set resolves again, the session keeps
 			// grants the set may since have dropped. RequestedScope is left

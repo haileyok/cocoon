@@ -68,6 +68,7 @@ func TestNormalizingKeepsFormats(t *testing.T) {
 		{"offset", now.Format("2006-01-02T15:04:05.000") + "+00:00", "<now ms +00:00>"},
 		{"SQL", now.Format("2006-01-02 15:04:05.000000000") + "+00:00", "<now with a space, not-ms +00:00>"},
 		{"a uuid", "de883894-c667-4c08-a61f-2e60efa31f61", "<uuid>"},
+		{"a uuid that rises", "01a28a4a-2115-7672-9431-ab33052aceda", "<uuid>"},
 		{"an old time", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"},
 		{"an old tid", "3kaaaaaaaaa2b", "3kaaaaaaaaa2b"},
 		{"a known did", "at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/x", "at://<did:alice>/x"},

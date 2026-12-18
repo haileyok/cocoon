@@ -353,6 +353,10 @@ func (s *Server) storeNewAccount(ctx context.Context, in *signup, repo *models.R
 			if err := registerSpacesMigration(ctx, tx, repo.Did, repo.Deactivated); err != nil {
 				return nil, fmt.Errorf("registering spaces migration: %w", err)
 			}
+			// See pruneLostAppPasswords: those of an account it had here before.
+			if err := tx.Exec(ctx, "DELETE FROM app_passwords WHERE did = ?", nil, repo.Did).Error; err != nil {
+				return nil, fmt.Errorf("deleting the app passwords of an earlier account: %w", err)
+			}
 		}
 		// A reservation may already be the DID's published key. Only the one
 		// used goes, and only as the account's own copy is stored.
@@ -387,6 +391,9 @@ func (s *Server) storeNewAccount(ctx context.Context, in *signup, repo *models.R
 		})
 	}
 	if err == nil {
+		if sess != nil {
+			s.rememberTokens(sess)
+		}
 		return sess, nil
 	}
 	return s.settleNewAccount(ctx, in, repo, sess, err)

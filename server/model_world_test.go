@@ -14,8 +14,10 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,7 +121,6 @@ func (w *world) start() {
 	w.build()
 	s := w.s
 	w.must(s.indexOlderWrites(context.Background()), "index what an older version wrote")
-	w.must(s.migrateSinceFloor(context.Background()), "migrate since_floor")
 	w.must(s.closeUnfinishedImports(context.Background()), "close unfinished imports")
 	w.must(s.migratePublicBlobIndexes(context.Background()), "migrate public blob indexes")
 	w.must(s.settleImports(context.Background()), "settle imports")
@@ -324,28 +325,41 @@ func (w *world) collect() {
 }
 
 // eventsSoFar takes every event broadcast so far off a live stream of s. They are
-// all before one that is broadcast now. That is an #identity, which filters in
-// tests let through.
+// all before one that is broadcast now, an #identity, which filters in tests let
+// through. It isn't stored, so a stream with a cursor gets it only once it has
+// joined the live one, and until then it is sent again.
 func eventsSoFar(s *Server, stream <-chan *firehose.Event) (evts []*firehose.Event, err error) {
 	const marker = "did:plc:marker"
-	s.evtpersister.Broadcast(&firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: marker}})
+	did := marker + strconv.FormatInt(markers.Add(1), 10)
+	again := time.NewTicker(100 * time.Millisecond)
+	defer again.Stop()
+	end := time.After(10 * time.Second)
 	for {
-		select {
-		case evt, ok := <-stream:
-			switch {
-			case !ok:
-				return evts, errors.New("it ended")
-			case evt.Error != nil:
-				return evts, errors.New(evt.Error.Error)
-			case evt.RepoIdentity != nil && evt.RepoIdentity.DID == marker:
-				return evts, nil
+		s.evtpersister.Broadcast(&firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}})
+		for waiting := true; waiting; {
+			select {
+			case evt, ok := <-stream:
+				switch {
+				case !ok:
+					return evts, errors.New("it ended")
+				case evt.Error != nil:
+					return evts, errors.New(evt.Error.Error)
+				case evt.RepoIdentity != nil && evt.RepoIdentity.DID == did:
+					return evts, nil
+				case evt.RepoIdentity != nil && strings.HasPrefix(evt.RepoIdentity.DID, marker):
+					continue // of an earlier call
+				}
+				evts, end = append(evts, evt), time.After(10*time.Second)
+			case <-again.C:
+				waiting = false
+			case <-end:
+				return evts, errors.New("it hangs")
 			}
-			evts = append(evts, evt)
-		case <-time.After(10 * time.Second):
-			return evts, errors.New("it hangs")
 		}
 	}
 }
+
+var markers atomic.Int64
 
 // drain runs every event broadcast so far through the live consumer, and
 // checks that each is stored exactly as it was sent.
@@ -580,21 +594,16 @@ func (w *world) checkAccount(a *mAccount) {
 // storedBlocks reads a's blocks.
 func (w *world) storedBlocks(did string) repomodel.Blocks {
 	blocks := repomodel.Blocks{}
-	w.rows("SELECT cid, value FROM blocks WHERE did = ?", []any{did}, func(scan func(...any) error) error {
-		var c, v []byte
-		if err := scan(&c, &v); err != nil {
-			return err
+	rows, err := allBlocks(w.mdb.gdb, did)
+	w.must(err, "load blocks")
+	for _, b := range rows {
+		id, err := repomodel.CIDFromBytes(b.Cid)
+		w.must(err, "parse a block's CID")
+		if !id.Matches(b.Value) {
+			w.failf("block %s does not match its CID", id)
 		}
-		id, err := repomodel.CIDFromBytes(c)
-		if err != nil {
-			return err
-		}
-		if !id.Matches(v) {
-			return fmt.Errorf("block %s does not match its CID", id)
-		}
-		blocks[id] = bytes.Clone(v)
-		return nil
-	})
+		blocks[id] = b.Value
+	}
 	return blocks
 }
 
@@ -642,10 +651,17 @@ func (w *world) checkRepo(a *mAccount) {
 	// head, and the head is from its own. (The blocks of a new account's first
 	// commit have revs of their own, and what plant leaves behind has any.)
 	if len(a.recs) > 0 {
-		var late int64
-		w.must(w.mdb.gdb.Raw("SELECT COUNT(*) FROM blocks WHERE did = ? AND rev > ?", a.did, a.rev).Scan(&late).Error, "count blocks")
-		var head string
-		w.must(w.mdb.gdb.Raw("SELECT rev FROM blocks WHERE did = ? AND cid = ?", a.did, []byte(a.root)).Scan(&head).Error, "load the commit's block")
+		late, head := 0, ""
+		rows, err := allBlocks(w.mdb.gdb, a.did)
+		w.must(err, "load blocks")
+		for _, b := range rows {
+			if b.Rev > a.rev {
+				late++
+			}
+			if string(b.Cid) == string(a.root) {
+				head = b.Rev
+			}
+		}
 		if late > 0 && !a.leftovers || head != a.rev {
 			w.failf("%s: %d blocks are from after the head, and the commit has rev %q, want %s", a.did, late, head, a.rev)
 		}
@@ -770,7 +786,9 @@ func (w *world) checkRepeats(a *mAccount) {
 		want[r.cid.String()]++
 	}
 	maps.DeleteFunc(want, func(_ string, n int64) bool { return n < 2 })
-	if got := w.repeats(a.did); !maps.Equal(got, want) && !a.leftovers {
+	got := w.repeats(a.did)
+	w.addRowLinks(a.did, got)
+	if !maps.Equal(got, want) && !a.leftovers {
 		w.failf("%s: repeated_records has %v, want %v", a.did, got, want)
 	}
 }

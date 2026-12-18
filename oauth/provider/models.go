@@ -75,11 +75,17 @@ func (opr ParRequest) Value() (driver.Value, error) {
 }
 
 type OauthToken struct {
-	gorm.Model
-	ClientId       string     `gorm:"index"`
+	// The columns of gorm.Model, but deleted_at without its index: no query looks for
+	// deleted sessions, those of a client in all accounts, or those whose access token has
+	// expired, and each refresh would write to the index on expires_at twice.
+	ID             uint `gorm:"primaryKey"`
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+	DeletedAt      gorm.DeletedAt
+	ClientId       string
 	ClientAuth     ClientAuth `gorm:"type:json"`
 	Parameters     ParRequest `gorm:"type:json"`
-	ExpiresAt      time.Time  `gorm:"index"`
+	ExpiresAt      time.Time
 	DeviceId       string
 	Sub            string `gorm:"index"`
 	SessionVersion int64  `gorm:"not null;default:0"`

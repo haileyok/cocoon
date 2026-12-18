@@ -159,7 +159,7 @@ func TestReadLocalLexiconPostgresConcurrentCommit(t *testing.T) {
 	if err := pg.Raw("SELECT current_schema()").Scan(&currentSchema).Error; err != nil || currentSchema != schemaName {
 		t.Fatalf("isolated schema not selected: schema=%q err=%v", currentSchema, err)
 	}
-	if err := pg.AutoMigrate(&models.Repo{}, &models.Record{}, &models.Takedown{}, &models.Block{}); err != nil {
+	if err := pg.AutoMigrate(&models.Repo{}, &models.Record{}, &models.Takedown{}, &models.Block{}, &models.RecentBlocks{}); err != nil {
 		t.Fatal(err)
 	}
 
