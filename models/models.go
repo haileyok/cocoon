@@ -199,6 +199,13 @@ type PendingSignup struct {
 type AccountDeletion struct {
 	Did       string    `gorm:"primaryKey"`
 	CreatedAt time.Time `gorm:"index"`
+	// EventsBefore is the first number that the event announcing the deletion can
+	// have. Those of the account before it are not replayed any more, and go in the
+	// background. It is nil if an older version deleted the account.
+	EventsBefore *int64
+	// EventsOnly is set once nothing else is left. Then the DID may have an
+	// account again.
+	EventsOnly bool `gorm:"not null;default:false"`
 }
 
 // UnfinishedImport is an import that has begun to change the rows of an
@@ -434,7 +441,9 @@ type EventRecord struct {
 	Seq int64 `gorm:"primaryKey;autoIncrement:false"`
 	// CreatedAt is indexed for the retention sweep, which selects by it.
 	CreatedAt time.Time `gorm:"index"`
-	Did       string    `gorm:"index"`
-	Type      string
-	Data      []byte
+	// Did has no index: every write would pay for it, and only the deletion of an
+	// account looks for its events. See removeDeletedEvents.
+	Did  string
+	Type string
+	Data []byte
 }

@@ -336,8 +336,8 @@ func TestPruneOauthTokensLooksWithoutLock(t *testing.T) {
 	}
 }
 
-// TestReadPruneBatch checks that SQLite reads the events' entries in the index
-// of DIDs, not only their rows, and the last byte of what they hold.
+// TestReadPruneBatch checks that SQLite reads the events' rows, to the last byte
+// of what they hold.
 func TestReadPruneBatch(t *testing.T) {
 	s := newTestServer(t)
 	for i := range 5 {
@@ -358,10 +358,8 @@ func TestReadPruneBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := fmt.Sprint(plan)
-	for _, want := range []string{"idx_event_records_did (did=? AND rowid=?)", "idx_event_records_created_at (created_at<?)"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("the plan doesn't use %s: %s", want, text)
-		}
+	if want := "idx_event_records_created_at (created_at<?)"; !strings.Contains(text, want) {
+		t.Errorf("the plan doesn't use %s: %s", want, text)
 	}
 }
 
@@ -451,7 +449,7 @@ func TestDeletionWaitsForCheckpoints(t *testing.T) {
 	}
 	end()
 	eventually(t, "the deletion ends", func() bool {
-		return countWhere(t, s, "blocks", "did = ?", a.Did) == 0 && countWhere(t, s, "account_deletions", "did = ?", a.Did) == 0
+		return countWhere(t, s, "blocks", "did = ?", a.Did) == 0 && countWhere(t, s, "account_deletions", "did = ? AND NOT events_only", a.Did) == 0
 	})
 	s.lockRepoWrite(a.Did)() // it is done with the database
 }

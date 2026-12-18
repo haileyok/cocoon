@@ -148,6 +148,9 @@ func TestAccountReturnsDuringItsDeletion(t *testing.T) {
 			if code, body := w.get("com.atproto.server.checkAccountStatus", token); code != 200 || !strings.Contains(body, `"indexedRecords":1,`) {
 				t.Errorf("checkAccountStatus: %d %s, want the imported record alone", code, body)
 			}
+			if err := w.s.removeDeletedEvents(ctx); err != nil {
+				t.Error(err)
+			}
 			for table, want := range map[string]int{"records": 1, "blobs": 0, "account_deletions": 0} {
 				if n := w.count(table, "did = ?", did); n != want {
 					t.Errorf("%s has %d rows of the new account, want %d", table, n, want)
@@ -265,7 +268,7 @@ func TestDeletionDuringASignup(t *testing.T) {
 	if err := <-deleted; err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the deletion ends", func() bool { return w.count("account_deletions", "true") == 0 })
+	eventually(t, "the deletion ends", func() bool { return w.count("account_deletions", "NOT events_only") == 0 })
 	deletionsDone(t, w.s)
 	repos, actors := w.count("repos", "did = ?", broughtDid), w.count("actors", "did = ?", broughtDid)
 	if n := w.count("blocks", "did = ?", broughtDid); actors != repos || n != 2*repos {
@@ -314,7 +317,7 @@ func TestDeletionsInTurn(t *testing.T) {
 		t.Error("the routine did not wait for its turn")
 	}
 	end()
-	eventually(t, "both are done", func() bool { return countWhere(t, s, "account_deletions", "true") == 0 })
+	eventually(t, "both are done", func() bool { return countWhere(t, s, "account_deletions", "NOT events_only") == 0 })
 	deletionsDone(t, s)
 	if n := countWhere(t, s, "blocks", "true"); n != 0 {
 		t.Errorf("%d blocks are left", n)

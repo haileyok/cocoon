@@ -488,6 +488,9 @@ func (s *Server) accountCleanupRoutine(ctx context.Context) {
 		if err := s.settleImports(ctx); err != nil && ctx.Err() == nil {
 			s.logger.Error("finishing interrupted imports", "error", err)
 		}
+		if err := s.removeDeletedEvents(ctx); err != nil && ctx.Err() == nil {
+			s.logger.Error("removing the past events of deleted accounts; will try again", "error", err)
+		}
 		if err := s.retirePendingSignups(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			s.logger.Error("retiring the DIDs of unfinished signups", "error", err)
 		}
