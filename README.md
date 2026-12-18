@@ -333,6 +333,32 @@ backup at a time. Slow uploads can run longer than an hour. Cocoon cancels an
 upload if it makes no progress for an hour. Only a successful upload updates
 the last backup time.
 
+Each backup is one object, `cocoon-backup-<time>.db`, and a complete SQLite
+database. Above 5 GB, which is the most that S3 takes at once, Cocoon uploads it
+in parts. That needs `s3:PutObject`, as before. Grant
+`s3:AbortMultipartUpload` on `cocoon-backup-*` as well, so that Cocoon can
+remove the parts of an upload that failed. If Cocoon is killed during such an
+upload, its parts stay in the bucket. They are in no list of objects, but cost
+as much as one. A lifecycle rule that aborts incomplete multipart uploads
+after two days removes them.
+
+Cocoon logs an error for each backup that fails, with the time of the last
+good one. Watch for that, or have Prometheus do it:
+
+- `cocoon_backup_last_success_timestamp_seconds` is the time of the last good
+  backup, or 0 if there has been none. An alert on
+  `time() - cocoon_backup_last_success_timestamp_seconds > 3 * 3600` goes off
+  after three hours without one. Choose more if your uploads take longer.
+- `cocoon_backup_failures_total` counts the failures since the start.
+
+Servers that don't make backups themselves, such as those on PostgreSQL, don't
+have these metrics.
+
+If Cocoon is killed during a backup, its temporary file stays. The next backup
+removes it. Files that versions before this one left
+(`cocoon-backup-<number>.db` in the temporary directory) are removed when they
+are a day old.
+
 On shutdown, Cocoon cancels the backup and waits for SQLite to finish any
 pending disk sync before removing the temporary file. If you run Cocoon in a
 container, allow enough time for that cleanup before forcing it to stop.

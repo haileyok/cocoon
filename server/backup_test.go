@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +37,9 @@ func TestBackupRestore(t *testing.T) {
 		files, err := os.ReadDir(tmp)
 		if err != nil || len(files) != 1 {
 			t.Errorf("expected one temporary snapshot: %v, %v", files, err)
-		} else if info, err := files[0].Info(); err != nil || info.Mode().Perm() != 0600 {
+		} else if info, err := files[0].Info(); err != nil || info.Mode().Perm() != 0700 {
+			t.Errorf("the snapshot's directory should be private: %v, %v", info, err)
+		} else if info, err := os.Stat(filepath.Join(tmp, files[0].Name(), "snapshot.db")); err != nil || info.Mode().Perm() != 0600 {
 			t.Errorf("snapshot should be private: %v, %v", info, err)
 		}
 		data, err := io.ReadAll(r.Body)
