@@ -401,6 +401,14 @@ func TestReadsOfRecentBlocks(t *testing.T) {
 				if !reflect.DeepEqual(after, blocks) {
 					t.Error("other blocks than before, or with other revs")
 				}
+				s.noRecentBlocks.Store(true) // as unpackRoutine does
+				for k, v := range reads() {
+					if want[k] != v {
+						t.Errorf("%s without any row: %.300s\nwant %.300s", k, v, want[k])
+					}
+				}
+				checkExport(t, s, did, "")
+				s.noRecentBlocks.Store(false)
 				if leave {
 					// They count twice now, so none that the repo needs can go. A check
 					// of the whole repo sets that right.

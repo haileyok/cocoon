@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/carutil"
@@ -17,8 +18,9 @@ import (
 // errNoRepoBlocks is a repo that turned out to have no blocks, or no head.
 var errNoRepoBlocks = errors.New("no blocks were read for the repo")
 
-// repoCARQuery is the one statement that reads a repo for its CAR. repoCARArgs
-// are what it takes.
+// repoCARQuery is the one statement that reads a repo for its CAR. If recent isn't
+// set, recent_blocks is known to be empty. Looking there anyway made the shortest
+// answers with since 12% dearer.
 //
 // The head and the blocks come from one statement, so from one snapshot. A
 // write commits its new head and deletes the blocks the old head no longer
@@ -28,9 +30,7 @@ var errNoRepoBlocks = errors.New("no blocks were read for the repo")
 // On SQLite the first row is the head and its commit, or the row of recent_blocks
 // that has the commit and other blocks. In that case the second row lists the revs
 // of the blocks newer than the oldest of those, so that these can be put in between.
-// (SQLite could name the rev with each block, but in a large repo that costs a tenth of
-// the time, and these are a few.) The rest are blocks, the commit among
-// them if it is in no such row. SQLite runs the arms of a UNION ALL in order. Neither
+// The rest are blocks, the commit among them if it is in no such row. SQLite runs the arms of a UNION ALL in order. Neither
 // has rows once the account is deleted, though its blocks go later (see
 // account_delete.go): the first of those would be taken for the head.
 // Postgres doesn't promise to, so there every row carries the head. It is an
@@ -46,19 +46,25 @@ var errNoRepoBlocks = errors.New("no blocks were read for the repo")
 // tell a reader nothing. (On SQLite the commit is the first of them all.)
 //
 // recent_blocks has rows only on SQLite.
-func repoCARQuery(sqlite, since bool) string {
-	newer := ""
-	if since {
-		newer = " AND rev > ?"
+func repoCARQuery(sqlite, recent bool, did, since string) (query string, args []any) {
+	newer, sinceArg := "", []any{}
+	if since != "" {
+		newer, sinceArg = " AND rev > ?", []any{since}
 	}
 	if !sqlite {
-		return "SELECT (SELECT root FROM repos WHERE did = ?) AS root, cid, value FROM blocks WHERE did = ?" + newer + " ORDER BY rev DESC"
+		return "SELECT (SELECT root FROM repos WHERE did = ?) AS root, cid, value FROM blocks WHERE did = ?" + newer + " ORDER BY rev DESC",
+			append([]any{did, did}, sinceArg...)
 	}
-	recent := "FROM recent_blocks WHERE did = repos.did AND root = repos.root"
-	return "SELECT root, COALESCE((SELECT data " + recent + "), (SELECT value FROM blocks WHERE did = repos.did AND cid = repos.root)) FROM repos WHERE did = ?" +
-		" UNION ALL SELECT NULL, (SELECT group_concat(rev) FROM (SELECT rev FROM blocks WHERE did = repos.did" + newer +
-		fmt.Sprintf(" AND rev > (SELECT CAST(substr(data, %d, %d) AS TEXT) %s) ORDER BY rev DESC)) FROM repos WHERE did = ?", recentblocks.OldestRev, recentblocks.RevSize, recent) +
-		" UNION ALL SELECT * FROM (SELECT cid, value FROM blocks WHERE did = (SELECT did FROM repos WHERE did = ?)" + newer + " ORDER BY rev DESC)"
+	commit := "(SELECT value FROM blocks WHERE did = repos.did AND cid = repos.root)"
+	blocks := " UNION ALL SELECT * FROM (SELECT cid, value FROM blocks WHERE did = (SELECT did FROM repos WHERE did = ?)" + newer + " ORDER BY rev DESC)"
+	if !recent {
+		return "SELECT root, " + commit + " FROM repos WHERE did = ?" + blocks, append([]any{did, did}, sinceArg...)
+	}
+	row := "FROM recent_blocks WHERE did = repos.did AND root = repos.root"
+	revs := fmt.Sprintf(" UNION ALL SELECT NULL, (SELECT group_concat(rev) FROM (SELECT rev FROM blocks WHERE did = repos.did%s"+
+		" AND rev > (SELECT CAST(substr(data, %d, %d) AS TEXT) %s) ORDER BY rev DESC)) FROM repos WHERE did = ?", newer, recentblocks.OldestRev, recentblocks.RevSize, row)
+	return "SELECT root, COALESCE((SELECT data " + row + "), " + commit + ") FROM repos WHERE did = ?" + revs + blocks,
+		slices.Concat([]any{did}, sinceArg, []any{did, did}, sinceArg)
 }
 
 // writeRepoCAR writes did's repo to w as a CAR: a header naming the head
@@ -76,7 +82,8 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 		defer ahead.stop()
 		step = ahead.step
 	}
-	rows, err := s.db.Raw(ctx, repoCARQuery(sqlite, since != ""), nil, repoCARArgs(sqlite, did, since)...).Rows()
+	query, args := repoCARQuery(sqlite, !s.noRecentBlocks.Load(), did, since)
+	rows, err := s.db.Raw(ctx, query, nil, args...).Rows()
 	if err != nil {
 		return fmt.Errorf("reading repo: %w", err)
 	}
@@ -117,18 +124,6 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 		return fmt.Errorf("reading repo: %w", err)
 	}
 	return out.end()
-}
-
-func repoCARArgs(sqlite bool, did, since string) []any {
-	switch {
-	case !sqlite && since == "":
-		return []any{did, did}
-	case !sqlite:
-		return []any{did, did, since}
-	case since == "":
-		return []any{did, did, did}
-	}
-	return []any{did, since, did, did, since}
 }
 
 // carOrder writes a repo's CAR. It puts the blocks of the row in recent_blocks, if there

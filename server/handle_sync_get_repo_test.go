@@ -136,12 +136,15 @@ func TestRepoCARQueryPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	for search, since := range map[string]string{"(did=?)": "", "(did=? AND rev>?)": "3l3qo2vutsx22"} {
-		plan := sqliteQueryPlan(t, s, repoCARQuery(true, since != ""), repoCARArgs(true, acct.Did, since)...)
-		byRev := strings.Contains(plan, "SEARCH blocks USING INDEX idx_blocks_by_rev "+search) ||
-			strings.Contains(plan, "SEARCH blocks USING COVERING INDEX idx_blocks_by_rev "+search)
-		all := strings.Contains(plan, "idx_blocks_by_rev (did=?)")
-		if strings.Contains(plan, "TEMP B-TREE") || !byRev || all != (since == "") {
-			t.Errorf("getRepo query plan, want %s:\n%s", search, plan)
+		for _, recent := range []bool{true, false} {
+			query, args := repoCARQuery(true, recent, acct.Did, since)
+			plan := sqliteQueryPlan(t, s, query, args...)
+			byRev := strings.Contains(plan, "SEARCH blocks USING INDEX idx_blocks_by_rev "+search) ||
+				strings.Contains(plan, "SEARCH blocks USING COVERING INDEX idx_blocks_by_rev "+search)
+			all := strings.Contains(plan, "idx_blocks_by_rev (did=?)")
+			if strings.Contains(plan, "TEMP B-TREE") || !byRev || all != (since == "") {
+				t.Errorf("getRepo query plan, want %s:\n%s", search, plan)
+			}
 		}
 	}
 }
