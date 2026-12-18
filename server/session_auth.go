@@ -29,7 +29,6 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 	} else if err != nil {
 		return errUnverifiedToken(e)
 	}
-	e.Set("token", token.text)
 	e.Set("did", claims.Did)
 	e.Set("session", claims)
 

@@ -580,6 +580,12 @@ func TestRememberedSessionTokenIsLookedAt(t *testing.T) {
 			t.Errorf("%s: %d %v, and %d %v if it isn't remembered", tc.name, code, body, wantCode, want)
 		}
 	}
+	if code, body := bearer(s, http.MethodGet, "com.atproto.server.getSession", sess.AccessToken); code != 200 || !s.sessionSigs.Has(s.sessionSignature(sess.AccessToken)) {
+		t.Fatalf("%d %v, and it isn't remembered", code, body)
+	}
+	if code, body := bearer(s, http.MethodGet, "com.atproto.server.getSession", sess.AccessToken+"="); body["error"] != "InvalidToken" {
+		t.Errorf("a remembered token with something behind it: %d %v", code, body)
+	}
 }
 
 // failCommits lets every statement of a transaction that inserts into table succeed,
