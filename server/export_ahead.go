@@ -27,9 +27,10 @@ const (
 	exportLook      = 64
 	exportLookRows  = 8
 	exportFirstLook = 16
-	// exportOften is after how many blocks an export looks whether it's time to let others
-	// go on: four take 8 us from memory, and 300 from a fast disk.
-	exportOften = 4
+	// exportPiece is how many blocks an export reads at most before it sends them, and
+	// before it looks whether it's time to let others go on. 16 take 20 us from memory. From
+	// a fast disk it's a millisecond, but waiting for that takes nothing from others.
+	exportPiece = 16
 )
 
 var (
@@ -78,7 +79,7 @@ type exportAhead struct {
 	rowid  int64
 }
 
-// newExportAhead is for an export that has step read each row and calls stop at its end,
+// newExportAhead is for an export that has step read its rows and calls stop at its end,
 // in one goroutine.
 func newExportAhead(ctx context.Context, s *Server, did, since string) *exportAhead {
 	ctx, cancel := context.WithCancel(ctx)
@@ -87,25 +88,30 @@ func newExportAhead(ctx context.Context, s *Server, did, since string) *exportAh
 	return a
 }
 
-// step calls next, which reads the export's next row.
-func (a *exportAhead) step(next func() bool) bool {
+// step calls read, which reads up to most of the export's next rows and returns how many
+// there were. It returns false if there were none.
+func (a *exportAhead) step(read func(most int) int) bool {
+	place := int(a.rows % exportLook)
 	if a.looking {
+		end := exportLook - place
+		if a.rows < exportFirstLook {
+			end = exportFirstLook - place
+		}
 		start := time.Now()
-		more := next()
+		n := read(min(exportPiece, end))
 		a.took += time.Since(start)
-		if a.rows++; a.rows == exportFirstLook || a.rows%exportLook == 0 {
+		if a.rows += int64(n); n == end {
 			a.looked()
 		}
-		return more
+		return n > 0
 	}
-	if a.rows%exportOften == 0 {
-		a.work.Often()
-	}
-	more := next()
-	if a.rows++; a.rows%exportLook == exportLook-exportLookRows {
+	a.work.Often()
+	start := exportLook - exportLookRows // of the next look
+	n := read(min(exportPiece, start-place))
+	if a.rows += int64(n); place+n == start {
 		a.look()
 	}
-	return more
+	return n > 0
 }
 
 // look begins to count what the next rows read from the disk.

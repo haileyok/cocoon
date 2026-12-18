@@ -72,6 +72,16 @@ static int bind_all(sqlite3_stmt *st, const unsigned char *a, const unsigned cha
 	return rc;
 }
 
+// row_size is how many bytes the row takes that st stands at.
+static int64_t row_size(sqlite3_stmt *st, int ncol) {
+	int64_t n = 0;
+	for (int i = 0; i < ncol; i++) {
+		int type = sqlite3_column_type(st, i);
+		n += type == SQLITE_NULL ? 1 : type == SQLITE_INTEGER || type == SQLITE_FLOAT ? 9 : 5 + (int64_t)sqlite3_column_bytes(st, i);
+	}
+	return n + 9; // put_row wants that much for the last one, whatever it is
+}
+
 // put_row copies the row st stands at, or returns READ_FULL and changes nothing.
 static int put_row(sqlite3_stmt *st, int ncol, unsigned char *out, int64_t cap, cocoon_result *res) {
 	int64_t n = res->len;
@@ -107,13 +117,14 @@ static int put_row(sqlite3_stmt *st, int ncol, unsigned char *out, int64_t cap, 
 	return SQLITE_OK;
 }
 
-// rows copies rows until there are no more, from the one st stands at if at_row.
-// Unless it returns READ_FULL, the statement is reset, which ends the read
-// transaction.
-static int rows(sqlite3_stmt *st, int at_row, unsigned char *out, int64_t cap, cocoon_result *res) {
+// rows copies rows until there are no more or it has most of them, from the one st stands
+// at if at_row. Unless it returns READ_FULL or READ_ENOUGH, the statement is reset, which
+// ends the read transaction.
+static int rows(sqlite3_stmt *st, int at_row, int64_t most, unsigned char *out, int64_t cap, cocoon_result *res) {
 	int ncol = at_row ? sqlite3_column_count(st) : 0;
 	for (;;) {
 		if (!at_row) {
+			if (res->rows == most) return READ_ENOUGH;
 			int rc = sqlite3_step(st);
 			if (rc != SQLITE_ROW) {
 				int rr = sqlite3_reset(st); // says again what the step said
@@ -124,7 +135,10 @@ static int rows(sqlite3_stmt *st, int at_row, unsigned char *out, int64_t cap, c
 		}
 		at_row = 0;
 		int rc = put_row(st, ncol, out, cap, res);
-		if (rc == READ_FULL) return rc;
+		if (rc == READ_FULL) {
+			res->next = row_size(st, ncol);
+			return rc;
+		}
 		if (rc) {
 			sqlite3_reset(st);
 			return rc;
@@ -134,11 +148,17 @@ static int rows(sqlite3_stmt *st, int at_row, unsigned char *out, int64_t cap, c
 
 int cocoon_read_query(cocoon_reader *r, sqlite3_stmt *st, int64_t narg, unsigned char *out, int64_t cap, cocoon_result *res) {
 	int rc = bind_all(st, r->arg, r->arg + narg);
-	return rc ? rc : rows(st, 0, out, cap, res);
+	return rc ? rc : rows(st, 0, INT64_MAX, out, cap, res);
 }
 
 int cocoon_read_more(sqlite3_stmt *st, unsigned char *out, int64_t cap, cocoon_result *res) {
-	return rows(st, 1, out, cap, res);
+	return rows(st, 1, INT64_MAX, out, cap, res);
+}
+
+int cocoon_read_begin(cocoon_reader *r, sqlite3_stmt *st, int64_t narg) { return bind_all(st, r->arg, r->arg + narg); }
+
+int cocoon_read_some(sqlite3_stmt *st, int at_row, int64_t most, unsigned char *out, int64_t cap, cocoon_result *res) {
+	return rows(st, at_row, most, out, cap, res);
 }
 
 void cocoon_read_end(sqlite3_stmt *st) { sqlite3_reset(st); }

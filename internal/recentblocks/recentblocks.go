@@ -179,6 +179,27 @@ func Decode(root, data []byte) (Row, error) {
 	return row, nil
 }
 
+// Raw is an entry as it is in a row. It points into it.
+type Raw struct{ Rev, CID, Data []byte }
+
+// CIDSize is how long each CID in a row is.
+const CIDSize = cidSize
+
+// Blocks returns the entries like Decode, but for one who only passes them on.
+func Blocks(root, data []byte) ([]Raw, error) {
+	_, n, rest, err := parse(root, data)
+	if err != nil {
+		return nil, err
+	}
+	blocks := make([]Raw, n)
+	for i := range blocks {
+		var b block
+		b, rest, _ = next(rest)
+		blocks[i] = Raw{Rev: b.rev, CID: b.cid, Data: b.data}
+	}
+	return blocks, nil
+}
+
 // Sent is a block as getRepo sends it. It points into the row.
 type Sent struct{ CID, Data []byte }
 

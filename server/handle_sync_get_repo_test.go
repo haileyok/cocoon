@@ -3,15 +3,19 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos/cbor"
@@ -188,10 +192,6 @@ func fillRepo(t *testing.T, s *Server, did string, n int) {
 func TestGetRepoReadDoesNotWaitForTheClient(t *testing.T) {
 	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
 		fillRepo(t, s, acct.Did, 300) // more than a connection buffers
-		db, err := s.db.Client().DB()
-		if err != nil {
-			t.Fatal(err)
-		}
 		srv := httptest.NewServer(s.echo)
 		defer srv.Close()
 		res, err := http.Get(srv.URL + "/xrpc/com.atproto.sync.getRepo?did=" + acct.Did)
@@ -199,7 +199,7 @@ func TestGetRepoReadDoesNotWaitForTheClient(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer res.Body.Close()
-		for deadline := time.Now().Add(10 * time.Second); db.Stats().InUse > 0; time.Sleep(5 * time.Millisecond) {
+		for deadline := time.Now().Add(10 * time.Second); readsOpen(t, s) > 0; time.Sleep(5 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatal("the read is still open while the client takes nothing")
 			}
@@ -225,14 +225,108 @@ func TestGetRepoClientGone(t *testing.T) {
 		}
 		cancel()
 		car.stop()
-		db, err := s.db.Client().DB()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n := db.Stats().InUse; n != 0 {
+		if n := readsOpen(t, s); n != 0 {
 			t.Fatalf("%d connections still in use", n)
 		}
 	})
+}
+
+// readsOpen is how many connections are in use, the driver's and those of exports.
+func readsOpen(t *testing.T, s *Server) int {
+	t.Helper()
+	conns, err := s.db.Client().DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := conns.Stats().InUse
+	if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok {
+		n += pool.Streaming()
+	}
+	return n
+}
+
+// leaving is a client that goes away after so many writes.
+type leaving int
+
+func (n *leaving) Write(p []byte) (int, error) {
+	if *n--; *n < 0 {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+// The connection of an export is free as soon as its client has left, and so is the old
+// state of the database that it read.
+func TestExportWhoseClientLeaves(t *testing.T) {
+	s, did := busyRepo(t, 40)
+	fillRepo(t, s, did, 300)
+	for _, packed := range []bool{false, true} {
+		if packed {
+			mustPack(t, s, did, 10, false, 1)
+		}
+		for _, writes := range []int{0, 1, 5, 50, 500} {
+			w := leaving(writes)
+			if err := s.writeRepoCAR(t.Context(), &w, did, ""); !errors.Is(err, io.ErrClosedPipe) {
+				t.Errorf("after %d writes: %v", writes, err)
+			}
+			if n := readsOpen(t, s); n != 0 {
+				t.Fatalf("after %d writes %d connections are still in use", writes, n)
+			}
+		}
+	}
+}
+
+// An export that comes when as many run as have connections of their own doesn't wait for
+// them. It goes through the driver, and sends the same.
+func TestExportBesideManyOthers(t *testing.T) {
+	s, did := busyRepo(t, 40)
+	fillRepo(t, s, did, 3)
+	large := append(make([]byte, 1100<<10), 1)
+	if err := sqlite_blockstore.New(t.Context(), did, s.db).AtRev("2222222222222").PutMany([]carutil.Block{{CID: cbor.ComputeCID(cbor.CodecRaw, large), Data: large}}); err != nil {
+		t.Fatal(err)
+	}
+	sinces, _ := sincesOf(t, s, did)
+	export := func(since string, own bool) []byte {
+		t.Helper()
+		pool, conns := s.db.Client().ConnPool.(*db.SQLitePool), 0
+		var b bytes.Buffer
+		if err := s.writeRepoCAR(t.Context(), &writeHook{w: &b, at: 5, fn: func() { conns = pool.Stats().InUse }}, did, since); err != nil {
+			t.Fatal(err)
+		}
+		// With another since, the row of recent blocks can be all it needs.
+		if got := conns == 0; since == "" && got != own {
+			t.Errorf("since %q the driver has %d connections in use; one of its own: %v", since, conns, own)
+		}
+		return b.Bytes()
+	}
+	for _, packed := range []bool{false, true} {
+		if packed {
+			mustPack(t, s, did, 10, false, 1)
+		}
+		var want [][]byte
+		for _, since := range sinces {
+			want = append(want, export(since, true))
+		}
+		var others []*sqliteread.Stream
+		for range db.Streams {
+			other, err := s.db.ReadStream(t.Context(), repoCARStreams[carForm{}], did, did)
+			if err != nil || other == nil {
+				t.Fatal(other, err)
+			}
+			others = append(others, other)
+		}
+		for i, since := range sinces {
+			if !bytes.Equal(export(since, false), want[i]) {
+				t.Errorf("since %q it sends something else", since)
+			}
+		}
+		for _, other := range others {
+			other.Close()
+		}
+	}
+	if n := readsOpen(t, s); n != 0 {
+		t.Errorf("%d connections still in use", n)
+	}
 }
 
 // When reading fails after part of the repo was sent, the client must not take
@@ -246,6 +340,7 @@ func TestGetRepoFailureMidwayBreaksTheTransfer(t *testing.T) {
 			if err := s.db.Exec(t.Context(), "UPDATE blocks SET value = zeroblob(400000) WHERE rowid = (SELECT MAX(rowid) FROM blocks WHERE rev = '2222222222222')", nil).Error; err != nil {
 				t.Fatal(err)
 			}
+			s.db.Client().ConnPool.(*db.SQLitePool).ReadThroughDriver() // it has the limit; see the next test for the other way
 			pool, err := s.db.Client().DB()
 			if err != nil {
 				t.Fatal(err)
@@ -265,22 +360,49 @@ func TestGetRepoFailureMidwayBreaksTheTransfer(t *testing.T) {
 		} else if err := s.db.Exec(t.Context(), "DELETE FROM blocks WHERE cid = (SELECT root FROM repos WHERE did = ?)", nil, acct.Did).Error; err != nil {
 			t.Fatal(err)
 		}
-		s.echo.Use(compress) // as in the server; what it has to send, it must not finish
-		srv := httptest.NewServer(s.echo)
-		defer srv.Close()
-		res, err := http.Get(srv.URL + "/xrpc/com.atproto.sync.getRepo?did=" + acct.Did)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer res.Body.Close()
-		if !res.Uncompressed {
-			t.Fatal("the CAR was not sent compressed")
-		}
-		n, err := io.Copy(io.Discard, res.Body)
-		if res.StatusCode != http.StatusOK || n == 0 || err == nil {
-			t.Fatalf("status %d, %d bytes, then %v; want a transfer that breaks", res.StatusCode, n, err)
-		}
+		wantBrokenTransfer(t, s, acct.Did)
 	})
+}
+
+// The same if a page can't be read.
+func TestGetRepoOfDamagedFileBreaksTheTransfer(t *testing.T) {
+	s, acct, _ := getRepoRaceServer(t)
+	fillRepo(t, s, acct.Did, 300)
+	var file string
+	if err := s.db.Raw(t.Context(), "SELECT file FROM pragma_database_list WHERE name = 'main'", nil).Scan(&file).Error; err != nil || file == "" {
+		t.Fatal(file, err)
+	}
+	if err := s.db.Exec(t.Context(), "PRAGMA wal_checkpoint(TRUNCATE)", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The blocks that were written last are sent last.
+	if err := os.Truncate(file, info.Size()-3<<20); err != nil {
+		t.Fatal(err)
+	}
+	wantBrokenTransfer(t, s, acct.Did)
+}
+
+func wantBrokenTransfer(t *testing.T, s *Server, did string) {
+	t.Helper()
+	s.echo.Use(compress) // as in the server; what it has to send, it must not finish
+	srv := httptest.NewServer(s.echo)
+	defer srv.Close()
+	res, err := http.Get(srv.URL + "/xrpc/com.atproto.sync.getRepo?did=" + did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if !res.Uncompressed {
+		t.Fatal("the CAR was not sent compressed")
+	}
+	n, err := io.Copy(io.Discard, res.Body)
+	if res.StatusCode != http.StatusOK || n == 0 || err == nil {
+		t.Fatalf("status %d, %d bytes, then %v; want a transfer that breaks", res.StatusCode, n, err)
+	}
 }
 
 // With since, getRepo sends the blocks written after that rev. Together with

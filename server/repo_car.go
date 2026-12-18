@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"strings"
 
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/recentblocks"
@@ -28,13 +27,13 @@ var errNoRepoBlocks = errors.New("no blocks were read for the repo")
 // shares in one transaction, so a head read in a statement of its own could be
 // paired with blocks from after it was replaced: a CAR missing its own commit.
 //
-// On SQLite the first row is the head and its commit, or the row of recent_blocks
-// that has the commit and other blocks. In that case the second row lists the revs
-// of the blocks newer than the oldest of those, so that these can be put in between.
-// The rest are blocks, the commit among them if it is in no such row. SQLite runs the
-// arms of a UNION ALL in order. Neither has rows once the account is deleted, though its blocks go later (see
-// account_delete.go): the first of those would be taken for the head.
-// Postgres doesn't promise to, so there every row carries the head. It is an
+// On SQLite the first row is the head and its commit, or the row of recent_blocks that
+// has the commit and other blocks. The rest are blocks, the commit among them if it is in
+// no such row. SQLite runs the arms of a UNION ALL in order. Neither has rows once the
+// account is deleted, though its blocks go later (see account_delete.go): the first of
+// those would be taken for the head. If recent is set, each block comes with its rev, so
+// that those of the row can be put in between.
+// Postgres doesn't promise to keep the order, so there every row carries the head. It is an
 // uncorrelated scalar subquery, evaluated once, but on SQLite copying it into
 // every row made reading a large repo 14% slower. A join from repos to blocks
 // reads one snapshot too, but sorts every block: on Postgres always, and on
@@ -57,15 +56,14 @@ func repoCARQuery(sqlite, recent bool, did, since string) (query string, args []
 			append([]any{did, did}, sinceArg...)
 	}
 	commit := "(SELECT value FROM blocks WHERE did = repos.did AND cid = repos.root)"
-	blocks := " UNION ALL SELECT * FROM (SELECT cid, value FROM blocks WHERE did = (SELECT did FROM repos WHERE did = ?)" + newer + " ORDER BY rev DESC)"
-	if !recent {
-		return "SELECT root, " + commit + " FROM repos WHERE did = ?" + blocks, append([]any{did, did}, sinceArg...)
+	rev := "NULL"
+	if recent {
+		rev = "rev"
+		commit = "COALESCE((SELECT data FROM recent_blocks WHERE did = repos.did AND root = repos.root), " + commit + ")"
 	}
-	row := "FROM recent_blocks WHERE did = repos.did AND root = repos.root"
-	revs := fmt.Sprintf(" UNION ALL SELECT NULL, (SELECT group_concat(rev) FROM (SELECT rev FROM blocks WHERE did = repos.did%s"+
-		" AND rev > (SELECT CAST(substr(data, %d, %d) AS TEXT) %s) ORDER BY rev DESC)) FROM repos WHERE did = ?", newer, recentblocks.OldestRev, recentblocks.RevSize, row)
-	return "SELECT root, COALESCE((SELECT data " + row + "), " + commit + ") FROM repos WHERE did = ?" + revs + blocks,
-		slices.Concat([]any{did}, sinceArg, []any{did, did}, sinceArg)
+	return "SELECT root, " + commit + ", NULL FROM repos WHERE did = ?" +
+			" UNION ALL SELECT * FROM (SELECT cid, value, " + rev + " FROM blocks WHERE did = (SELECT did FROM repos WHERE did = ?)" + newer + " ORDER BY rev DESC)",
+		append([]any{did, did}, sinceArg...)
 }
 
 // writeRepoCAR writes did's repo to w as a CAR: a header naming the head
@@ -89,54 +87,122 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 			return err
 		}
 	}
-	step := func(next func() bool) bool { return next() }
+	rows, err := s.repoCARRows(ctx, sqlite, recent, did, since)
+	if err != nil {
+		return fmt.Errorf("reading repo: %w", err)
+	}
+	defer rows.close()
+	step := func(read func(most int) int) bool { return read(1) > 0 }
 	if sqlite {
 		ahead := newExportAhead(ctx, s, did, since)
 		defer ahead.stop()
 		step = ahead.step
 	}
-	query, args := repoCARQuery(sqlite, recent, did, since)
-	rows, err := s.db.Raw(ctx, query, nil, args...).Rows()
-	if err != nil {
-		return fmt.Errorf("reading repo: %w", err)
-	}
-	defer rows.Close()
-
-	var root, cid, value sql.RawBytes
-	dest := []any{&root, &cid, &value}
-	if sqlite {
-		dest = []any{&cid, &value}
-	}
-	next := rows.Next
 	out := carOrder{w: w, since: since}
-	for step(next) {
-		if err := rows.Scan(dest...); err != nil {
-			return fmt.Errorf("reading repo: %w", err)
-		}
-		var err error
-		switch {
-		case !sqlite:
-			if out.head == nil {
-				err = out.begin(root)
+	for step(rows.read) {
+		if err := rows.each(func(a, b, c []byte) error {
+			switch {
+			case sqlite && out.head == nil:
+				return out.first(a, b)
+			case sqlite:
+				return out.block(a, b, c)
+			case out.head == nil:
+				if err := out.begin(a); err != nil {
+					return err
+				}
 			}
-			if err == nil {
-				err = out.block(cid, value)
-			}
-		case out.head == nil:
-			err = out.first(cid, value)
-		case cid == nil:
-			out.revs = strings.FieldsFunc(string(value), func(c rune) bool { return c == ',' })
-		default:
-			err = out.block(cid, value)
-		}
-		if err != nil {
+			return out.block(b, c, nil)
+		}); err != nil {
 			return err
 		}
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.err; err != nil {
 		return fmt.Errorf("reading repo: %w", err)
 	}
 	return out.end()
+}
+
+// repoCARStreams are repoCARQuery's statements for SQLite.
+var repoCARStreams = func() map[carForm]*sqliteread.Query {
+	qs := map[carForm]*sqliteread.Query{}
+	for _, since := range []string{"", "a rev"} {
+		for _, recent := range []bool{false, true} {
+			query, _ := repoCARQuery(true, recent, "", since)
+			qs[carForm{recent, since != ""}] = sqliteread.NewQuery(query)
+		}
+	}
+	return qs
+}()
+
+type carForm struct{ recent, since bool }
+
+// carRows are the rows of repoCARQuery, read in pieces.
+type carRows struct {
+	stream *sqliteread.Stream
+	piece  *sqliteread.Rows
+
+	// Without a stream, as on PostgreSQL, a piece is one row from the driver.
+	rows *sql.Rows
+	cols [3]sql.RawBytes
+
+	err error
+}
+
+func (s *Server) repoCARRows(ctx context.Context, sqlite, recent bool, did, since string) (*carRows, error) {
+	query, args := repoCARQuery(sqlite, recent, did, since)
+	r := &carRows{}
+	if sqlite {
+		var err error
+		if r.stream, err = s.db.ReadStream(ctx, repoCARStreams[carForm{recent, since != ""}], args...); err != nil || r.stream != nil {
+			return r, err
+		}
+	}
+	rows, err := s.db.Raw(ctx, query, nil, args...).Rows()
+	if err != nil {
+		return nil, err
+	}
+	r.rows = rows
+	return r, nil
+}
+
+// read reads the next piece, of up to most rows, and returns how many it has: none at the
+// end or if there is an err.
+func (r *carRows) read(most int) int {
+	if r.stream != nil {
+		r.piece = r.stream.Next(most)
+		r.err = r.stream.Err()
+		return r.piece.Len()
+	}
+	if !r.rows.Next() {
+		r.err = r.rows.Err()
+		return 0
+	}
+	if r.err = r.rows.Scan(&r.cols[0], &r.cols[1], &r.cols[2]); r.err != nil {
+		return 0
+	}
+	return 1
+}
+
+// each calls row with the columns of each row of the piece. They are valid until the next
+// read.
+func (r *carRows) each(row func(a, b, c []byte) error) error {
+	if r.stream == nil {
+		return row(r.cols[0], r.cols[1], r.cols[2])
+	}
+	for r.piece.Next() {
+		if err := row(r.piece.Bytes(), r.piece.Bytes(), r.piece.Bytes()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *carRows) close() {
+	if r.stream != nil {
+		r.stream.Close()
+	} else {
+		_ = r.rows.Close()
+	}
 }
 
 var recentCARQuery = sqliteread.NewQuery("SELECT root, data FROM recent_blocks WHERE did = ? AND " + recentblocks.Current)
@@ -177,10 +243,11 @@ type carOrder struct {
 
 	head     []byte
 	sentHead bool
-	recent   []recentblocks.Entry // of the row, still to send, the newest last
-	sent     map[string]bool      // each block that the row has
-	revs     []string             // of the next ones from blocks, as far as recent has older ones
+	recent   []recentblocks.Raw // of the row, still to send, the newest last
+	sent     map[rowCID]bool    // each block that the row has
 }
+
+type rowCID [recentblocks.CIDSize]byte
 
 // begin writes the header.
 func (o *carOrder) begin(root []byte) error {
@@ -205,20 +272,17 @@ func (o *carOrder) begin(root []byte) error {
 func (o *carOrder) first(root, value []byte) error {
 	commit := value
 	if recentblocks.IsRow(value) {
-		row, err := recentblocks.Decode(root, bytes.Clone(value))
-		if err != nil {
+		var err error
+		if o.recent, err = recentblocks.Blocks(root, bytes.Clone(value)); err != nil {
 			return err
 		}
-		entries := row.Entries
-		o.sent = make(map[string]bool, len(entries))
-		for _, e := range entries {
-			o.sent[string(e.CID.Bytes())] = false
-			if e.Rev > o.since {
-				o.recent = append(o.recent, e)
-			}
+		o.sent = make(map[rowCID]bool, len(o.recent))
+		for _, b := range o.recent {
+			o.sent[rowCID(b.CID)] = false
 		}
-		o.sent[string(root)] = true
-		commit = entries[len(entries)-1].Data
+		o.sent[rowCID(root)] = true
+		commit = o.recent[len(o.recent)-1].Data
+		o.recent = slices.DeleteFunc(o.recent, func(b recentblocks.Raw) bool { return string(b.Rev) <= o.since })
 	}
 	if _, err := repocore.DecodeCommit(commit); err != nil {
 		return fmt.Errorf("the repo's head is not a commit among its blocks: %w", err)
@@ -230,13 +294,9 @@ func (o *carOrder) first(root, value []byte) error {
 	return carutil.WriteBlock(o.w, root, commit)
 }
 
-// block takes a row of blocks.
-func (o *carOrder) block(cid, value []byte) error {
+// block takes a row of blocks. The rev is needed only if there is a row of recent_blocks.
+func (o *carOrder) block(cid, value, rev []byte) error {
 	if len(o.recent) > 0 {
-		rev := ""
-		if len(o.revs) > 0 {
-			rev, o.revs = o.revs[0], o.revs[1:]
-		}
 		if err := o.sendRecent(rev); err != nil {
 			return err
 		}
@@ -246,27 +306,27 @@ func (o *carOrder) block(cid, value []byte) error {
 			return nil
 		}
 		o.sentHead = true
-	} else if sent, ok := o.sent[string(cid)]; ok {
+	} else if len(o.sent) > 0 && len(cid) == len(rowCID{}) {
 		// The same bytes can be a record and a tree node, so in both places.
-		if sent {
+		if sent, ok := o.sent[rowCID(cid)]; sent {
 			return nil
+		} else if ok {
+			o.sent[rowCID(cid)] = true
 		}
-		o.sent[string(cid)] = true
 	}
 	return carutil.WriteBlock(o.w, cid, value)
 }
 
 // sendRecent sends what the row has from rev on.
-func (o *carOrder) sendRecent(rev string) error {
-	for n := len(o.recent) - 1; n >= 0 && o.recent[n].Rev >= rev; n-- {
-		e := o.recent[n]
+func (o *carOrder) sendRecent(rev []byte) error {
+	for n := len(o.recent) - 1; n >= 0 && string(o.recent[n].Rev) >= string(rev); n-- {
+		b := o.recent[n]
 		o.recent = o.recent[:n]
-		raw := e.CID.Bytes()
-		if o.sent[string(raw)] {
+		if o.sent[rowCID(b.CID)] {
 			continue
 		}
-		o.sent[string(raw)] = true
-		if err := carutil.WriteBlock(o.w, raw, e.Data); err != nil {
+		o.sent[rowCID(b.CID)] = true
+		if err := carutil.WriteBlock(o.w, b.CID, b.Data); err != nil {
 			return err
 		}
 	}
@@ -277,7 +337,7 @@ func (o *carOrder) end() error {
 	if o.head == nil {
 		return errNoRepoBlocks
 	}
-	if err := o.sendRecent(""); err != nil {
+	if err := o.sendRecent(nil); err != nil {
 		return err
 	}
 	if !o.sentHead {
