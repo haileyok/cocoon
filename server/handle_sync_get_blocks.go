@@ -116,12 +116,13 @@ func (s *Server) readBlocks(ctx context.Context, did string, cids []cidutil.Key)
 	if err != nil {
 		return nil, err
 	}
-	blocks := make(map[string][]byte, len(rows))
+	blocks, hasRow := make(map[string][]byte, len(rows)), false
 	for _, row := range rows {
 		if row.Root == nil {
 			blocks[string(row.Cid)] = row.Value
 			continue
 		}
+		hasRow = true
 		recent, err := recentblocks.Decode(row.Root, row.Value)
 		if err != nil {
 			return nil, err
@@ -130,6 +131,11 @@ func (s *Server) readBlocks(ctx context.Context, did string, cids []cidutil.Key)
 			if raw := e.CID.Bytes(); slices.ContainsFunc(list, func(c []byte) bool { return bytes.Equal(c, raw) }) {
 				blocks[string(raw)] = e.Data
 			}
+		}
+	}
+	if !hasRow && len(blocks) < len(cids) {
+		if err := headStored(ctx, s.db, did); err != nil {
+			return nil, err
 		}
 	}
 	return blocks, nil

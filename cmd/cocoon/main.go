@@ -37,7 +37,14 @@ import (
 var Version = "dev"
 
 func main() {
-	app := &cli.App{
+	if err := newApp().Run(os.Args); err != nil {
+		fmt.Printf("Error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func newApp() *cli.App {
+	return &cli.App{
 		Name:  "cocoon",
 		Usage: "An atproto PDS",
 		Flags: []cli.Flag{
@@ -271,11 +278,6 @@ func main() {
 		ErrWriter: os.Stdout,
 		Version:   Version,
 	}
-
-	if err := app.Run(os.Args); err != nil {
-		fmt.Printf("Error: %v\n", err)
-		os.Exit(1)
-	}
 }
 
 var runServe = &cli.Command{
@@ -293,6 +295,11 @@ var runServe = &cli.Command{
 
 		logger := newServeLogger(os.Stdout, cmd.String("log-level"), cmd.Bool("debug"))
 		slog.SetDefault(logger)
+		// From now on no request waits for the log. Whatever ends this function, a panic too,
+		// has it written first. A panic elsewhere or a kill can cost the last lines.
+		lines := logging.LinesOf(logger)
+		lines.Buffer()
+		defer lines.Unbuffer()
 		telemetry.StartMetrics(cmd)
 
 		s, err := server.New(&server.Args{
@@ -730,11 +737,15 @@ var runUnpackRecentBlocks = &cli.Command{
 		}
 		fmt.Fprintf(cmd.App.Writer, "%d accounts to move. Ensure the PDS is STOPPED.\n", left)
 		logger := slog.New(slog.NewTextHandler(cmd.App.Writer, &slog.HandlerOptions{Level: slog.LevelInfo}))
-		_, err = server.RunUnpackRecentBlocks(ctx, gdb, logger)
+		left, err = server.RunUnpackRecentBlocks(ctx, gdb, logger)
 		stopped := ctx.Err() != nil
-		if left, countErr := server.CountRecentBlocks(context.Background(), gdb); countErr != nil {
-			return errors.Join(err, countErr)
-		} else if left > 0 {
+		if err != nil { // then left can be from before it
+			var countErr error
+			if left, countErr = server.CountRecentBlocks(context.Background(), gdb); countErr != nil {
+				return errors.Join(err, countErr)
+			}
+		}
+		if left > 0 {
 			fmt.Fprintf(cmd.App.Writer, "%d accounts are left. Run this again before you start an older version.\n", left)
 			if stopped {
 				return nil
@@ -848,7 +859,20 @@ func newAgentServer(cmd *cli.Context) (*server.Server, error) {
 	})
 }
 
-func newDb(cmd *cli.Context) (*gorm.DB, error) {
+// newDb opens the database, unless it needs something that this version doesn't know. A
+// command that undoes such a thing passes its name.
+func newDb(cmd *cli.Context, undoes ...string) (*gorm.DB, error) {
+	gdb, err := openDb(cmd)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.CheckNeeds(gdb, undoes...); err != nil {
+		return nil, err
+	}
+	return gdb, nil
+}
+
+func openDb(cmd *cli.Context) (*gorm.DB, error) {
 	dbType := cmd.String("db-type")
 	if dbType == "" {
 		dbType = "sqlite"

@@ -44,7 +44,8 @@ type RepoGcResult struct {
 // then deletes every other block row for that did.
 //
 // The repo itself is never mutated: no new commit, no re-signing, no
-// firehose events. It is still safest to run with the PDS stopped (a
+// firehose events. The exception is one whose recent blocks are damaged, which
+// can't be read before it has a new commit (see rebuildRepo). It is still safest to run with the PDS stopped (a
 // concurrent write would race this pass), and a VACUUM may be needed
 // afterwards to return SQLite file space to the OS.
 func RunRepoGcMigration(ctx context.Context, gdb *gorm.DB, opts RepoGcOptions) ([]RepoGcResult, error) {
@@ -66,6 +67,13 @@ func RunRepoGcMigration(ctx context.Context, gdb *gorm.DB, opts RepoGcOptions) (
 		config: &config{BlockstoreVariant: bsv},
 	}
 	s.repoman = NewRepoMan(s)
+	if !opts.DryRun {
+		persister, err := NewDbPersister(gdb, 0)
+		if err != nil {
+			return nil, fmt.Errorf("init event persister: %w", err)
+		}
+		s.evtpersister = persister
+	}
 
 	// It may run before any server of this version.
 	if err := gdb.WithContext(ctx).AutoMigrate(&models.RecentBlocks{}); err != nil {

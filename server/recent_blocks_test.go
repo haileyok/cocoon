@@ -12,12 +12,15 @@ import (
 	"log/slog"
 	"maps"
 	mrand "math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/cidutil"
@@ -239,6 +242,19 @@ func checkBlockCount(t *testing.T, s *Server, did string) {
 	if status := checkAccountStatus(t, s, acct); status.RepoBlocks != int64(len(blocks)) {
 		t.Errorf("checkAccountStatus counts %d blocks of %d", status.RepoBlocks, len(blocks))
 	}
+}
+
+// statusRefused tells whether checkAccountStatus gives an error instead of a wrong count.
+func statusRefused(t *testing.T, s *Server, did string) bool {
+	t.Helper()
+	repo, err := s.getRepoActorByDid(t.Context(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachStatusDID(t, s, &testAccount{Did: did, SigningKey: repo.SigningKey}, did, "valid")
+	c, w := newRequestContext("GET", "/xrpc/com.atproto.server.checkAccountStatus", "", nil)
+	c.Set("repo", repo)
+	return s.handleServerCheckAccountStatus(c) != nil || w.Code != 200
 }
 
 // changeRow lets change have did's row and stores what comes out.
@@ -1342,6 +1358,10 @@ func TestDamagedRow(t *testing.T) {
 				if err := s.db.Client().Exec("UPDATE recent_blocks SET data = ? WHERE did = ?", damages[name](row.Data[:size]), did).Error; err != nil {
 					t.Fatal(err)
 				}
+				// Where the sum is right the count is, too.
+				if !statusRefused(t, s, did) && name != "wrong when it was written" {
+					t.Error("checkAccountStatus counts the blocks without the row's")
+				}
 				switch i % 3 {
 				case 0:
 					mustUnpackAll(t, s)
@@ -1394,6 +1414,349 @@ func TestDamagedRow(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A row that names another head than the repo's is an older version's leftover, and only
+// goes. But if the repo's head is nowhere else, it's what the row names that is damaged. Then
+// its blocks are still good, nobody may take them for lost, and the repo needs no new commit.
+// If they can't be read either, or the row was damaged where it names the account and so has
+// been removed, the repo gets one with all its records.
+func TestRowThatNamesAnotherHead(t *testing.T) {
+	const root = "UPDATE recent_blocks SET root = CAST(substr(root, 1, 20) || x'00' || substr(root, 22) AS BLOB) WHERE did = ?"
+	damages := map[string]struct {
+		how  []string
+		kept bool // the blocks
+	}{
+		"root":          {[]string{root}, true},
+		"root and data": {[]string{root, "UPDATE recent_blocks SET data = substr(data, 1, length(data) / 8) WHERE did = ?"}, false},
+		"account":       {[]string{"DELETE FROM recent_blocks WHERE did = ?"}, false},
+	}
+	acts := map[string]func(t *testing.T, s *Server, did string){
+		"a write": func(t *testing.T, s *Server, did string) {
+			mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
+		},
+		"an import's beginning": func(t *testing.T, s *Server, did string) {
+			defer s.lockRepoWrite(did)()
+			if err := s.unpackRecentBlocks(t.Context(), s.db, did); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"unpack-recent-blocks": func(t *testing.T, s *Server, did string) { mustUnpackAll(t, s) },
+		"the background check": func(t *testing.T, s *Server, did string) {
+			uncheck(t, s, did)
+			if err := s.checkRepos(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"gc-repos": func(t *testing.T, s *Server, did string) {
+			res, err := RunRepoGcMigration(t.Context(), s.db.Client(), RepoGcOptions{Dids: []string{did}, Logger: discardLogger()})
+			if err != nil || res[0].Err != nil {
+				t.Fatal(err, res)
+			}
+		},
+	}
+	for damage, d := range damages {
+		for name, act := range acts {
+			t.Run(damage+", "+name, func(t *testing.T) {
+				s, did := busyRepo(t, 20)
+				mustPack(t, s, did, 30, false, 1)
+				before, err := allBlocks(s.db.Client(), did)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, rev, head := recordRows(t, s, did), repoRev(t, s, did), currentRoot(t, s, did)
+				for _, sql := range d.how {
+					if err := s.db.Client().Exec(sql, did).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				key, err := cidutil.CastKey(head.Bytes())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := s.readBlocks(t.Context(), did, []cidutil.Key{key}); !errors.Is(err, recentblocks.ErrDamaged) {
+					t.Errorf("getBlocks takes the head for missing: %d blocks, %v", len(got), err)
+				}
+				if !statusRefused(t, s, did) {
+					t.Error("checkAccountStatus counts the blocks without the row's")
+				}
+
+				act(t, s, did)
+				if damage == "account" && name == "unpack-recent-blocks" {
+					// That has no trace of the account. Its next write has.
+					mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
+				}
+				mustUnpackAll(t, s)
+				got := recordRows(t, s, did)
+				delete(got, "app.bsky.feed.post/after")
+				if !maps.Equal(got, want) {
+					t.Errorf("the repo has %d records, want %d, or others", len(got), len(want))
+				}
+				checkWhole(t, s, did)
+				if name == "a write" || !d.kept {
+					if now := repoRev(t, s, did); now <= rev {
+						t.Errorf("the repo is at %s after %s", now, rev)
+					}
+				} else if after, err := allBlocks(s.db.Client(), did); err != nil || !reflect.DeepEqual(after, before) || repoRev(t, s, did) != rev {
+					t.Errorf("the repo had %d blocks at %s, and has %d at %s, %v", len(before), rev, len(after), repoRev(t, s, did), err)
+				}
+				mustApply(t, s, did, recentPost(OpTypeCreate, "last", "x"))
+				checkLinks(t, s, did)
+				checkBlockCount(t, s, did)
+			})
+		}
+	}
+}
+
+// Whatever bit of a row changes, also where it says whose it is, every reader gives what is
+// right or an error, a write loses nothing, and nobody hears that an older version can be
+// started while that one wouldn't find the repo.
+func TestEachByteOfRow(t *testing.T) {
+	s, did := busyRepo(t, 5)
+	mustPack(t, s, did, 7, false, 1)
+	attachStatusDID(t, s, &testAccount{Did: did, SigningKey: mustRepoActor(t, s, did).SigningKey}, did, "valid")
+	client := s.db.Client()
+	var was models.RecentBlocks
+	if err := client.Take(&was, "did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+	stored, err := allBlocks(client, did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []cidutil.Key
+	for _, b := range stored {
+		key, err := cidutil.CastKey(b.Cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, key)
+	}
+	records := recordRows(t, s, did)
+	answer := func(c echo.Context, w *httptest.ResponseRecorder, h echo.HandlerFunc) (string, error) {
+		c.Logger().SetOutput(io.Discard)
+		if err := h(c); err != nil {
+			return "", err
+		}
+		if w.Code != http.StatusOK {
+			return "", errors.New(w.Body.String())
+		}
+		return w.Body.String(), nil
+	}
+	readers := map[string]func() (string, error){
+		"getRepo": func() (string, error) {
+			var b bytes.Buffer
+			err := s.writeRepoCAR(t.Context(), &b, did, "")
+			return b.String(), err
+		},
+		"getBlocks": func() (string, error) {
+			blocks, err := s.readBlocks(t.Context(), did, keys)
+			return fmt.Sprint(blocks), err // in the order of the keys
+		},
+		"checkAccountStatus": func() (string, error) {
+			c, w := newRequestContext("GET", "/xrpc/com.atproto.server.checkAccountStatus", "", nil)
+			c.Set("repo", mustRepoActor(t, s, did))
+			return answer(c, w, s.handleServerCheckAccountStatus)
+		},
+	}
+	for path := range records {
+		collection, rkey, _ := strings.Cut(path, "/")
+		readers["getRecord "+rkey] = func() (string, error) {
+			c, w := newRequestContext("GET", "/xrpc/com.atproto.sync.getRecord?did="+did+"&collection="+collection+"&rkey="+rkey, "", nil)
+			return answer(c, w, s.handleSyncGetRecord)
+		}
+	}
+	want, refused := map[string]string{}, map[string]int{}
+	for name, read := range readers {
+		if want[name], err = read(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+
+	var tables []string
+	if err := client.Raw("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%'").Scan(&tables).Error; err != nil {
+		t.Fatal(err)
+	}
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if err := client.Exec(sql, args...).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, table := range tables {
+		exec("CREATE TABLE saved_" + table + " AS SELECT * FROM " + table)
+	}
+	// damage stores everything as it was, but for the row.
+	damage := func(row models.RecentBlocks) {
+		t.Helper()
+		if err := client.Transaction(func(tx *gorm.DB) error {
+			for _, table := range tables {
+				if err := tx.Exec("DELETE FROM " + table).Error; err != nil {
+					return err
+				}
+				if err := tx.Exec("INSERT INTO " + table + " SELECT * FROM saved_" + table).Error; err != nil {
+					return err
+				}
+			}
+			return tx.Exec("UPDATE recent_blocks SET did = ?, root = ?, data = ?", row.Did, row.Root, row.Data).Error
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(row models.RecentBlocks) {
+		t.Helper()
+		damage(row)
+		for name, read := range readers {
+			if got, err := read(); err != nil {
+				refused[name]++
+			} else if got != want[name] {
+				t.Errorf("%s gives something else", name)
+			}
+		}
+		mustUnpackAll(t, s)
+		if got := recordRows(t, s, did); !maps.Equal(got, records) {
+			t.Errorf("without the row there are %d records of %d, or others", len(got), len(records))
+		}
+		checkWhole(t, s, did)
+		damage(row)
+		mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
+		mustUnpackAll(t, s)
+		after := recordRows(t, s, did)
+		if after["app.bsky.feed.post/after"] == "" {
+			t.Error("the write is lost")
+		}
+		delete(after, "app.bsky.feed.post/after")
+		if !maps.Equal(after, records) {
+			t.Errorf("a write leaves %d records of %d, or others", len(after), len(records))
+		}
+		checkWhole(t, s, did)
+	}
+
+	check(was)
+	if len(refused) > 0 {
+		t.Fatalf("the row as it was is refused: %v", refused)
+	}
+	changes := 0
+	for column, value := range map[string][]byte{"did": []byte(was.Did), "root": was.Root, "data": was.Data} {
+		for i := range value {
+			for bit := range 8 {
+				if bit != i%8 && (column != "data" || i > 0) {
+					continue // all 8 of the version, and one of any other byte
+				}
+				row, changed := was, bytes.Clone(value)
+				changed[i] ^= 1 << bit
+				switch column {
+				case "did":
+					row.Did = string(changed)
+				case "root":
+					row.Root = changed
+				case "data":
+					row.Data = changed
+				}
+				check(row)
+				if changes++; t.Failed() {
+					t.Fatalf("that was bit %d of byte %d of %s", bit, i, column)
+				}
+			}
+		}
+	}
+	t.Logf("%d changes of a row of %d bytes, and the errors: %v", changes, len(was.Data), refused)
+}
+
+// A row that can't be read, and whose DID no account has, can be of a deleted account. It
+// keeps nobody from going back unless a repo lacks its last commit, which the log names.
+func TestUnreadableRowOfNobody(t *testing.T) {
+	for name, run := range map[string]func(s *Server) (int64, error){
+		"beside others": func(s *Server) (int64, error) { return s.unpackAll(t.Context(), false) },
+		"the command":   func(s *Server) (int64, error) { return RunUnpackRecentBlocks(t.Context(), s.db.Client(), s.logger) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, did := busyRepo(t, 10)
+			mustPack(t, s, did, 8, false, 1)
+			other := s.createTestAccount(t, "bob.pds.test")
+			s.seedGenesisRepo(t, other.Did, other.SigningKey)
+			mustApply(t, s, other.Did, recentPost(OpTypeCreate, "one", "x"))
+			mustPack(t, s, other.Did, 3, false, 1)
+			if err := s.db.Client().Exec("UPDATE recent_blocks SET did = 'did:plc:nobody', data = substr(data, 1, 200) WHERE did = ?", did).Error; err != nil {
+				t.Fatal(err)
+			}
+			unpack := func(want int64, says, not string) {
+				t.Helper()
+				log := &lockedBuffer{}
+				s.logger = slog.New(slog.NewTextHandler(log, nil))
+				if left, err := run(s); err != nil || left != want {
+					t.Errorf("%d are left, want %d: %v", left, want, err)
+				}
+				if n := countRows(t, s, "SELECT COUNT(*) FROM recent_blocks WHERE did = 'did:plc:nobody'"); n != 1 {
+					t.Error("the row that can't be read is gone")
+				}
+				if got := log.String(); !strings.Contains(got, says) || strings.Contains(got, not) {
+					t.Errorf("it doesn't say %q, or it says %q:\n%s", says, not, got)
+				}
+			}
+			unpack(1, "repos=1 dids=["+did+"]", "Any version can be started now")
+			checkWhole(t, s, other.Did)
+
+			mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
+			unpack(0, "No repo needs them", "repos=")
+			checkWhole(t, s, did)
+		})
+	}
+}
+
+// If an account has come to the DID of a row that was to be given back, the row is its own.
+func TestDontGiveAwayAnothersRow(t *testing.T) {
+	s, did := busyRepo(t, 10)
+	mustPack(t, s, did, 8, false, 1)
+	other := s.createTestAccount(t, "bob.pds.test")
+	s.seedGenesisRepo(t, other.Did, other.SigningKey)
+	if err := s.unpackMisnamed(t.Context(), s.db, did, other.Did); err == nil {
+		t.Error("it says that the row was given back")
+	}
+	if n := countRows(t, s, "SELECT COUNT(*) FROM recent_blocks"); n != 1 {
+		t.Error("the row is gone")
+	}
+	checkWhole(t, s, did)
+}
+
+// The owner of a row with a damaged DID can write while its blocks are given back. That
+// waits, as the write finds no row and makes a new commit out of the blocks that it found.
+func TestGiveRowBackBesideWrite(t *testing.T) {
+	s, did := busyRepo(t, 20)
+	mustPack(t, s, did, 30, false, 1)
+	records := recordRows(t, s, did)
+	if err := s.db.Client().Exec("UPDATE recent_blocks SET did = 'did:plc:damaged'").Error; err != nil {
+		t.Fatal(err)
+	}
+	unlock := s.lockRepoWrite(did)
+	done := make(chan error)
+	go func() {
+		left, err := s.unpackAll(t.Context(), false)
+		if left != 0 {
+			err = errors.Join(err, fmt.Errorf("%d rows are left", left))
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Errorf("the row was given back beside a write: %v", err)
+		close(done)
+	case <-time.After(200 * time.Millisecond):
+	}
+	err := s.unpackRecentBlocks(t.Context(), s.db, did) // as every write begins
+	unlock()
+	if err = errors.Join(err, <-done); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, s, "SELECT COUNT(*) FROM recent_blocks"); n != 0 {
+		t.Errorf("%d rows are left", n)
+	}
+	if got := recordRows(t, s, did); !maps.Equal(got, records) {
+		t.Errorf("there are %d records of %d, or others", len(got), len(records))
+	}
+	checkWhole(t, s, did)
+	mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
+	checkLinks(t, s, did)
 }
 
 // If the records can't make up for the row, everything stays as it is, for somebody to look

@@ -735,28 +735,56 @@ func TestCommitGroupsOfTwoServers(t *testing.T) {
 	var sentByOther []*firehose.Event
 	other.SetEventBroadcaster(func(e *firehose.Event) { sentByOther = append(sentByOther, e) })
 
-	const clients, each = 10, 30
+	if _, err := g.d.Do(t.Context(), "CREATE TABLE both (n INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	// They go on until both have had their turn often enough. On a busy machine one can be
+	// done with any number of commits before the other gets the processor.
+	const clients, each, enough = 10, 30, 10
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	var mu sync.Mutex
+	turns, last, want := 0, -1, map[string]bool{}
+	tookTurns := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return turns >= enough
+	}
 	var wg sync.WaitGroup
 	for i, p := range []*DbPersister{g.p, other} {
 		for client := range clients {
 			wg.Go(func() {
 				rnd := rand.New(rand.NewPCG(uint64(i), uint64(client)))
-				for j := range each {
+				for j := 0; ctx.Err() == nil && (j < each || !tookTurns()); j++ {
 					// SQLite sleeps while it waits for another process. Without
 					// breaks one server would be done before the other begins.
 					time.Sleep(time.Duration(rnd.IntN(10)) * time.Millisecond)
-					n := (i*clients+client)*each + j
-					if err := p.persistCommit(t.Context(), fmt.Sprint(n), 1, numbered(n), g.insert(n)); err != nil {
+					n := 2*clients*j + i*clients + client
+					err := p.persistCommit(ctx, fmt.Sprint(n), 1, numbered(n), func(ctx context.Context, tx *db.DB) error {
+						if _, err := tx.Do(ctx, "INSERT INTO both VALUES (?)", n); err != nil {
+							return err
+						}
+						mu.Lock() // SQLite lets only one of them write, so this is the order that they store in
+						defer mu.Unlock()
+						if i != last {
+							turns, last = turns+1, i
+						}
+						return nil
+					})
+					if err != nil {
 						t.Errorf("commit %d: %v", n, err)
+						continue
 					}
+					mu.Lock()
+					want[fmt.Sprintf("did:plc:%d", n)] = true
+					mu.Unlock()
 				}
 			})
 		}
 	}
 	wg.Wait()
-	want := map[string]bool{}
-	for n := range 2 * clients * each {
-		want[fmt.Sprintf("did:plc:%d", n)] = true
+	if turns < enough {
+		t.Fatalf("in two minutes the servers took turns only %d times, with %d commits", turns, len(want))
 	}
 	for name, p := range map[string]*DbPersister{"one": g.p, "other": other} {
 		if err := p.catchUp(t.Context()); err != nil { // as every second
@@ -778,21 +806,10 @@ func TestCommitGroupsOfTwoServers(t *testing.T) {
 		}
 	}
 	var stored int
-	if err := g.d.Raw(t.Context(), "SELECT COUNT(*) FROM g", nil).Scan(&stored).Error; err != nil || stored != len(want) {
-		t.Errorf("%d commits are stored, %v", stored, err)
+	if err := g.d.Raw(t.Context(), "SELECT COUNT(*) FROM both", nil).Scan(&stored).Error; err != nil || stored != len(want) {
+		t.Errorf("%d commits are stored, %v, want %d", stored, err, len(want))
 	}
-	switches, last := 0, ""
-	for _, e := range g.sent {
-		var n int
-		_, _ = fmt.Sscanf(e.RepoIdentity.DID, "did:plc:%d", &n)
-		if by := fmt.Sprint(n < clients*each); by != last {
-			switches, last = switches+1, by
-		}
-	}
-	if switches < 10 {
-		t.Errorf("the servers took turns only %d times", switches)
-	}
-	t.Logf("%d commits, one server's in %d transactions; the servers took turns %d times", stored, g.begun, switches)
+	t.Logf("%d commits, one server's in %d transactions; the servers took turns %d times", stored, g.begun, turns)
 }
 
 // A bug in what happens after the COMMIT stops the request that ran into it, and
