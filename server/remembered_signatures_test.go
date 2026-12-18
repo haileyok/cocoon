@@ -2,14 +2,18 @@ package server
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/haileyok/cocoon/internal/sigmemo"
 	"github.com/haileyok/cocoon/space"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -18,10 +22,10 @@ import (
 // signature. It returns the answer.
 func answersWithout(t *testing.T, s *Server, call func() xres) xres {
 	t.Helper()
-	with, sessions, credentials, requests := call(), s.sessionSigs, s.credentialSigs, s.requestSigs
-	s.sessionSigs, s.credentialSigs, s.requestSigs = nil, nil, nil
+	with, sessions, refreshes, credentials, requests := call(), s.sessionSigs, s.refreshSigs, s.credentialSigs, s.requestSigs
+	s.sessionSigs, s.refreshSigs, s.credentialSigs, s.requestSigs = nil, nil, nil, nil
 	without := call()
-	s.sessionSigs, s.credentialSigs, s.requestSigs = sessions, credentials, requests
+	s.sessionSigs, s.refreshSigs, s.credentialSigs, s.requestSigs = sessions, refreshes, credentials, requests
 	if with.status != without.status || string(with.raw) != string(without.raw) {
 		t.Errorf("%d %s, want %d %s as with no signature remembered", with.status, with.raw, without.status, without.raw)
 	}
@@ -279,4 +283,188 @@ func TestRememberedSpaceCredential(t *testing.T) {
 			t.Error("remembered")
 		}
 	})
+}
+
+// The tokens of a sign-in, a refresh and a sign-up are known when they come back.
+func TestIssuedTokensAreRemembered(t *testing.T) {
+	known := func(t *testing.T, s *Server, access, refresh string) (a, r bool) {
+		t.Helper()
+		a, r = s.sessionSigs.Has(s.sessionSignature(access)), s.refreshSigs.Has(s.sessionSignature(refresh))
+		if s.sessionSigs.Has(s.sessionSignature(refresh)) || s.refreshSigs.Has(s.sessionSignature(access)) {
+			t.Error("a token is in the other kind's table")
+		}
+		return a, r
+	}
+	check := func(t *testing.T, s *Server, w *httptest.ResponseRecorder) (access, refresh string) {
+		t.Helper()
+		var out struct{ AccessJwt, RefreshJwt string }
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != 200 {
+			t.Fatal(w.Code, w.Body, err)
+		}
+		if a, r := known(t, s, out.AccessJwt, out.RefreshJwt); !a || !r {
+			t.Errorf("knows the access token: %v, and the refresh token: %v", a, r)
+		}
+		return out.AccessJwt, out.RefreshJwt
+	}
+	size := func(s *Server) int { return s.sessionSigs.Len() + s.refreshSigs.Len() }
+	refresh := func(s *Server, token string) *httptest.ResponseRecorder {
+		return serve(s, http.MethodPost, "/xrpc/"+"com.atproto.server.refreshSession", "", map[string]string{"Authorization": "Bearer " + token})
+	}
+
+	s := newServerFromArgs(t, "test")
+	acct := s.createTestAccount(t, "alice.pds.test")
+	_, first := check(t, s, signIn(s, acct, false))
+	_, second := check(t, s, refresh(s, first))
+
+	t.Run("not one that differs", func(t *testing.T) {
+		parts := strings.Split(second, ".")
+		for i := range len(second) {
+			if second[i] == '.' {
+				continue
+			}
+			changed := []byte(second)
+			if changed[i]++; s.refreshSigs.Has(s.sessionSignature(string(changed))) || s.sessionSigs.Has(s.sessionSignature(string(changed))) {
+				t.Fatalf("knows it with another byte %d", i)
+			}
+		}
+		_, other := check(t, s, signIn(s, acct, false))
+		for name, token := range map[string]string{
+			"no signature":       parts[0] + "." + parts[1] + ".",
+			"another signature":  parts[0] + "." + parts[1] + "." + strings.Split(other, ".")[2],
+			"something after it": second + ".",
+		} {
+			for range 2 {
+				if w := refresh(s, token); w.Code != 400 || !strings.Contains(w.Body.String(), "InvalidToken") {
+					t.Errorf("%s: %d %s", name, w.Code, w.Body)
+				}
+			}
+		}
+	})
+
+	t.Run("not with another key", func(t *testing.T) {
+		key, kid := s.privateKey, s.publicKid
+		defer func() { s.privateKey, s.publicKid = key, kid }()
+		s.privateKey = modelServerKey()
+		var err error
+		if _, s.publicKid, err = derivePublicJWK(s.privateKey, ""); err != nil {
+			t.Fatal(err)
+		}
+		if w := refresh(s, second); w.Code != 400 || !strings.Contains(w.Body.String(), "InvalidToken") {
+			t.Errorf("%d %s", w.Code, w.Body)
+		}
+	})
+
+	t.Run("so its signature isn't checked", func(t *testing.T) {
+		access, token := check(t, s, signIn(s, acct, false))
+		key := s.privateKey
+		defer func() { s.privateKey = key }()
+		s.privateKey = modelServerKey() // under the same ID, so a check would fail
+		if code, body := bearer(s, http.MethodGet, "com.atproto.server.getSession", access); code != 200 {
+			t.Error("the access token's was:", code, body)
+		}
+		if w := refresh(s, token); w.Code != 200 {
+			t.Error("the refresh token's was:", w.Code, w.Body)
+		}
+	})
+
+	// Its kind still counts.
+	t.Run("a refresh token is no access token", func(t *testing.T) {
+		if code, body := bearer(s, http.MethodGet, "com.atproto.server.getSession", second); code != 400 || body["error"] != "InvalidToken" {
+			t.Error(code, body)
+		}
+	})
+
+	t.Run("not if it isn't stored", func(t *testing.T) {
+		allow := failCommits(t, s, "session_refresh_tokens")
+		before := size(s)
+		if w := signIn(s, acct, false); w.Code != 500 {
+			t.Error("a sign-in:", w.Code, w.Body)
+		}
+		if w := refresh(s, second); w.Code != 500 {
+			t.Error("a refresh:", w.Code, w.Body)
+		}
+		if n := size(s); n != before {
+			t.Errorf("remembers %d more tokens", n-before)
+		}
+		allow()
+		check(t, s, refresh(s, second))
+	})
+
+	// What ended a session counts for a remembered token as for any other.
+	t.Run("after the session's end", func(t *testing.T) {
+		for name, end := range map[string]func(token string){
+			"signed out": func(token string) {
+				if code, body := bearer(s, http.MethodPost, "com.atproto.server.deleteSession", token); code != 200 {
+					t.Fatal(code, body)
+				}
+			},
+			"all sessions ended": func(string) {
+				mustExec(t, s, "UPDATE repos SET session_version = session_version + 1 WHERE did = ?", acct.Did)
+			},
+			"used long ago": func(token string) {
+				check(t, s, refresh(s, token))
+				mustExec(t, s, "UPDATE session_refresh_tokens SET expires_at = ? WHERE id = ?", time.Now().Add(-time.Hour).UTC(), tokenClaims(t, token)["jti"])
+			},
+		} {
+			_, token := check(t, s, signIn(s, acct, false))
+			end(token)
+			before := size(s)
+			with := refresh(s, token)
+			sessions, refreshes := s.sessionSigs, s.refreshSigs
+			s.sessionSigs, s.refreshSigs = nil, nil
+			without := refresh(s, token)
+			s.sessionSigs, s.refreshSigs = sessions, refreshes
+			if with.Code != 400 || with.Code != without.Code || with.Body.String() != without.Body.String() {
+				t.Errorf("%s: %d %s, and %d %s if it isn't remembered", name, with.Code, with.Body, without.Code, without.Body)
+			}
+			if n := size(s); n != before {
+				t.Errorf("%s: remembers %d more tokens", name, n-before)
+			}
+		}
+	})
+
+	t.Run("a taken-down account's", func(t *testing.T) {
+		setTakedown(t, s, acct.Did, true, "")
+		before := size(s)
+		if w := signIn(s, acct, true); w.Code != 200 {
+			t.Fatal(w.Code, w.Body)
+		}
+		if n := size(s); n != before {
+			t.Errorf("remembers %d more tokens, but its refresh token isn't stored", n-before)
+		}
+	})
+}
+
+func TestTokensOfSignupAreRemembered(t *testing.T) {
+	w := newSignupWorld(t, signupDBs(t, "sqlite")(), "new")
+	w.s.sessionSigs, w.s.refreshSigs = sigmemo.New(1<<20), sigmemo.New(1<<20)
+	allow := failCommits(t, w.s, "session_refresh_tokens")
+	if did, failure := w.signUp(t.Context(), nil); failure == "" {
+		t.Fatal("signed up as", did)
+	}
+	if n := w.s.sessionSigs.Len() + w.s.refreshSigs.Len(); n != 0 {
+		t.Errorf("remembers %d tokens of a sign-up that failed", n)
+	}
+	allow()
+	if _, failure := w.signUp(t.Context(), nil); failure != "" {
+		t.Fatal(failure)
+	}
+	if a := w.s.sessionSigs.Len(); a != 1 || !w.s.refreshSigs.Has(w.s.sessionSignature(w.refreshJwt)) {
+		t.Errorf("remembers %d access tokens, and the refresh token: %v", a, w.s.refreshSigs.Has(w.s.sessionSignature(w.refreshJwt)))
+	}
+}
+
+// failCommits lets every statement of a transaction that inserts into table succeed,
+// but not its COMMIT, until the function that it returns is called.
+func failCommits(t *testing.T, s *Server, table string) func() {
+	t.Helper()
+	for _, q := range []string{
+		"PRAGMA foreign_keys = ON", // of the one connection that writes
+		"CREATE TABLE no_commit_parent (id INTEGER PRIMARY KEY)",
+		"CREATE TABLE no_commit (id INTEGER REFERENCES no_commit_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+		"CREATE TRIGGER no_commit_trigger AFTER INSERT ON " + table + " BEGIN INSERT INTO no_commit VALUES (1); END",
+	} {
+		mustExec(t, s, q)
+	}
+	return func() { mustExec(t, s, "DROP TRIGGER no_commit_trigger") }
 }

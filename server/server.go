@@ -83,7 +83,12 @@ type S3Config struct {
 // have a table of their own, since anyone can make good ones, for a space of
 // their own, and push out others.
 const (
-	sessionSignatureMemory    = 8 << 20
+	sessionSignatureMemory = 8 << 20
+	// Refresh tokens are remembered when they are issued, and come back two hours later.
+	// With 100,000 in that time 93% are still here then, with 200,000 half, and with
+	// 500,000 hardly any. They have a table of their own so as not to push out access
+	// tokens in use.
+	refreshSignatureMemory    = 8 << 20
 	credentialSignatureMemory = 4 << 20
 	// A client that signs each request anew fills this one, so credentials have
 	// theirs apart.
@@ -147,6 +152,7 @@ type Server struct {
 	publicJwk        jwk.Key
 	publicKid        string
 	sessionSigs      *sigmemo.Set // of access tokens
+	refreshSigs      *sigmemo.Set // of refresh tokens
 	credentialSigs   *sigmemo.Set // of space credentials
 	requestSigs      *sigmemo.Set // of requests with a space credential
 	signingKeys      signingKeys  // of accounts
@@ -667,6 +673,7 @@ func New(args *Args) (*Server, error) {
 		publicJwk:      publicJwk,
 		publicKid:      publicKid,
 		sessionSigs:    sigmemo.New(sessionSignatureMemory),
+		refreshSigs:    sigmemo.New(refreshSignatureMemory),
 		credentialSigs: sigmemo.New(credentialSignatureMemory),
 		requestSigs:    sigmemo.New(requestSignatureMemory),
 		config: &config{

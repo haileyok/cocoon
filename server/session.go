@@ -142,7 +142,20 @@ func (s *Server) refreshSession(ctx context.Context, claims *sessionClaims) (*Se
 	if nextID == "" {
 		return nil, errSessionEnded
 	}
-	return s.signSessionTokens(&sess, nextID, now)
+	tokens, err := s.signSessionTokens(&sess, nextID, now)
+	if err != nil {
+		return nil, err
+	}
+	s.rememberTokens(tokens)
+	return tokens, nil
+}
+
+// rememberTokens spares the check of the signature when tokens come back that this
+// server has just signed. Only that: whether they still count is asked each time. Even
+// so, it is for tokens of a session that is stored by now.
+func (s *Server) rememberTokens(tokens *Session) {
+	s.sessionSigs.Add(s.sessionSignature(tokens.AccessToken))
+	s.refreshSigs.Add(s.sessionSignature(tokens.RefreshToken))
 }
 
 const (
@@ -319,7 +332,7 @@ func (s *Server) signSessionToken(claims jwt.MapClaims) (string, error) {
 func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 	parser := jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}, SkipClaimsValidation: true}
 	signature, claims := s.sessionSignature(tokenstr), jwt.MapClaims{}
-	good := s.sessionSigs.Has(signature)
+	good := s.sessionSigs.Has(signature) || s.refreshSigs.Has(signature)
 	var err error
 	if good {
 		_, _, err = parser.ParseUnverified(tokenstr, claims)
@@ -333,7 +346,7 @@ func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 		return nil, errors.New("a session token for another server")
 	}
 	c, err := sessionClaimsFrom(claims)
-	if err == nil && !good && !c.isRefresh() { // a refresh token is used once
+	if err == nil && !good && !c.isRefresh() { // a refresh token hardly comes twice
 		s.sessionSigs.Add(signature)
 	}
 	return c, err
