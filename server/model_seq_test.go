@@ -41,7 +41,7 @@ func TestModelSequences(t *testing.T) {
 		t.Logf("%d sequences: %v", len(seeds), counts)
 		// A run that never reaches the interesting states proves nothing.
 		for _, k := range []string{"commit", "noop", "refused", "repair", "import", "gc", "replay", "inactive-commit", "blob-freed", "account-deleted", "like-replaced",
-			"repeat-written", "repeat-kept", "dropped-in-batch", "dropped-in-batch-kept", "older-write"} {
+			"repeat-written", "repeat-kept", "dropped-in-batch", "dropped-in-batch-kept", "older-write", "checked-again"} {
 			if counts[k] == 0 && len(seeds) >= 24 {
 				t.Errorf("no sequence reached %q: %v", k, counts)
 			}
@@ -214,6 +214,9 @@ func (w *world) apply(op mOp, counts map[string]int) {
 		return
 	case "prune":
 		w.prune()
+		return
+	case "check-repos":
+		w.checkRepos(counts)
 		return
 	}
 	if len(w.accts) == 0 {
