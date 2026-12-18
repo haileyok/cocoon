@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
@@ -32,13 +33,14 @@ import (
 // Once the first is done the account doesn't exist. Only a request that began
 // before can still come upon what is left, so getRepo looks for the account in
 // the statement that reads its blocks. The second makes way for all other writers
-// (see deleteInSteps), and can take long. If it is interrupted,
-// accountDeletionRoutine does it again, or createAccount does if the DID comes
-// back first.
+// (see deleteInSteps), and can take long: minutes, or hours for a large account whose
+// blocks aren't in memory. It is done for one account after the other. If it is
+// interrupted, accountDeletionRoutine does it again. createAccount does it if the DID
+// comes back first, and so never stores a new account beside what the old one left.
 
 // deletionAnswerWait is how long the answer to a deletion waits for the second step.
-// The first is all that the client has to know of. A variable, so that tests can make it
-// short.
+// The first is all that the client has to know of. If the second has to wait for that of
+// another account, the answer doesn't wait. A variable, so that tests can make it short.
 var deletionAnswerWait = 10 * time.Second
 
 // deleteAccount removes an account. allowed, unless it is nil, is asked about
@@ -51,13 +53,8 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 
 	// Deletion must serialize with lazy index backfill and blob publication,
 	// not just ordinary repository writes, and with the DID's return.
-	unlock := s.lockRepoWrite(did)
-	handedOver := false
-	defer func() {
-		if !handedOver {
-			unlock()
-		}
-	}()
+	unlock := sync.OnceFunc(s.lockRepoWrite(did))
+	defer unlock()
 
 	var repo models.Repo
 	if allowed != nil {
@@ -94,10 +91,17 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 
 	s.openRepo(did)
 
-	handedOver = true
+	// Not with the account's lock: the DID may come back while this waits for its turn.
+	unlock()
 	cleaned := make(chan struct{})
+	release, next := s.accountDeletions.tryLock("")
 	go func() {
 		defer close(cleaned)
+		if !next {
+			release, _ = s.accountDeletions.lock(ctx, "") // ctx doesn't end
+		}
+		defer release()
+		unlock := s.lockRepoWrite(did)
 		defer unlock()
 		if err := s.finishAccountDeletion(ctx, did); err != nil {
 			s.logger.Error("removing what a deleted account left; will try again", "did", did, "error", err)
@@ -107,9 +111,11 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 			s.logger.Error("removing the used refresh tokens of a deleted account; will try again", "did", did, "error", err)
 		}
 	}()
-	select {
-	case <-cleaned:
-	case <-time.After(deletionAnswerWait):
+	if next {
+		select {
+		case <-cleaned:
+		case <-time.After(deletionAnswerWait):
+		}
 	}
 	return nil
 }
@@ -189,6 +195,8 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 		s.logger.Warn("an account came back before its deletion was finished; leaving what is stored for it", "did", did)
 		return conn.Exec("DELETE FROM account_deletions WHERE did = ?", did).Error
 	}
+	s.logger.Info("removing what a deleted account left", "did", did)
+	start, blocks := time.Now(), int64(0)
 
 	if s.s3Config != nil && s.s3Config.BlobstoreEnabled {
 		var stored [][]byte
@@ -253,14 +261,22 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 			}
 		}
 		limit := max(accountDeletionBatch/max(stmt.share, 1), 1)
-		if _, err := deleteInSteps(ctx, s.db, limit, func(tx *db.DB, n int) (int64, error) {
+		n, err := deleteInSteps(ctx, s.db, limit, func(tx *db.DB, n int) (int64, error) {
 			res := tx.Client().Exec(stmt.sql, map[string]any{"did": did, "n": n})
 			return res.RowsAffected, res.Error
-		}); err != nil {
+		})
+		if err != nil {
 			return fmt.Errorf("%s: %w", stmt.sql, err)
 		}
+		if strings.HasPrefix(stmt.sql, "DELETE FROM blocks ") {
+			blocks = n
+		}
 	}
-	return conn.Exec("DELETE FROM account_deletions WHERE did = ?", did).Error
+	if err := conn.Exec("DELETE FROM account_deletions WHERE did = ?", did).Error; err != nil {
+		return err
+	}
+	s.logger.Info("removed what a deleted account left", "did", did, "blocks", blocks, "duration", time.Since(start).Round(time.Millisecond).String())
+	return nil
 }
 
 // accountDeletionRoutine removes what deleted accounts left, if the server stopped or
@@ -288,14 +304,20 @@ func (s *Server) finishAccountDeletions(ctx context.Context) error {
 	}
 	var errs []error
 	for _, did := range dids {
+		release, err := s.accountDeletions.lock(ctx, "")
+		if err != nil {
+			return err
+		}
 		unlock, err := s.waitForRepoWrite(ctx, did)
 		if err != nil {
+			release()
 			return err
 		}
 		if err := s.finishAccountDeletion(ctx, did); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", did, err))
 		}
 		unlock()
+		release()
 	}
 	return errors.Join(errs...)
 }

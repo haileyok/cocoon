@@ -167,6 +167,10 @@ type Server struct {
 	// handleLocks: one signup or update at a time that claims a handle, so
 	// that none publishes in PLC a handle another is about to take.
 	handleLocks keyedLocks
+
+	// accountDeletions has one lock, "": for one account after the other what is left
+	// of it is removed.
+	accountDeletions keyedLocks
 	// imports lets one importRepo at a time be parsed and stored.
 	imports      importQueue
 	relayStreams relayStreams
