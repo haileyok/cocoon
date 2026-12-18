@@ -237,7 +237,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.temp.checkSignupQueue":                  {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.server.createSession":                  {stmts: 7, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.refreshSession":                 {stmts: 8, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.server.deleteSession":                  {stmts: 6, locks: 1, loops: 0},
+	"POST /xrpc/com.atproto.server.deleteSession":                  {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.createAccount":                  {stmts: 19, locks: 2, loops: 0},
 	"POST /xrpc/com.atproto.server.createAccount (invite)":         {stmts: 22, locks: 2, loops: 0},
 	"POST /xrpc/com.atproto.server.createInviteCode":               {stmts: 3, locks: 1, loops: 0},
