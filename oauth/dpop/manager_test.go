@@ -43,8 +43,7 @@ func TestCheckProofClockSkew(t *testing.T) {
 	}
 
 	dm := NewManager(ManagerArgs{
-		NonceSecret: make([]byte, 32),
-		Hostname:    "pds.example.com",
+		Hostname: "pds.example.com",
 	})
 
 	sign := func(t *testing.T, iat time.Time, extra jwt.MapClaims) string {
@@ -171,10 +170,10 @@ func (s *testProofSigner) sign(t *testing.T, dm *Manager, typ string, iat time.T
 func TestCheckProofReplayWindow(t *testing.T) {
 	for _, ahead := range []time.Duration{-time.Minute, 0, constants.DpopClockTolerance} {
 		t.Run(ahead.String(), func(t *testing.T) {
-			dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+			dm := NewManager(ManagerArgs{Hostname: "pds.example.com"})
 			t0 := time.Unix(time.Now().Unix(), 0)
 			clock := &fakeClock{t: t0}
-			dm.now = clock.now
+			dm.now = clock.now // the nonce stays valid
 
 			h := newTestProofSigner(t).header(t, dm, t0.Add(ahead))
 			proof, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil)
@@ -202,11 +201,9 @@ func TestCheckProofReplayWindow(t *testing.T) {
 				t.Fatalf("after the window: err = %v, want too far in the past", err)
 			}
 
-			// And the caches follow the manager's clock: once the proof can no
-			// longer be accepted, the jti is soon forgotten.
-			clock.advance(time.Second)
-			if err := dm.ConsumeParProof(proof, "client"); err != nil {
-				t.Fatalf("jti still held after its TTL on the manager's clock: %v", err)
+			// It is remembered for as long as its nonce is accepted all the same.
+			if err := dm.ConsumeParProof(proof, "client"); !errors.Is(err, ErrProofReplayed) {
+				t.Fatalf("replay after the window: err = %v, want ErrProofReplayed", err)
 			}
 		})
 	}
@@ -215,7 +212,7 @@ func TestCheckProofReplayWindow(t *testing.T) {
 // CheckProof validates without recording, so a request that fails a later
 // check does not use up a cache entry; the caller records the jti.
 func TestCheckProofDoesNotRecord(t *testing.T) {
-	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	dm := NewManager(ManagerArgs{Hostname: "pds.example.com"})
 	h := newTestProofSigner(t).header(t, dm, time.Now())
 	for i := 0; i < 2; i++ {
 		if _, err := dm.CheckProof(http.MethodPost, "/oauth/par", h, nil); err != nil {
@@ -244,7 +241,7 @@ func TestCheckProofDoesNotRecord(t *testing.T) {
 // A full PAR pool refuses neither token requests nor resource requests.
 func TestProofCachesAreSeparate(t *testing.T) {
 	one := ReplayLimits{Max: 1, MaxPerNamespace: 1}
-	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com", ParProofLimits: one, TokenProofLimits: one, ResourceProofLimits: one})
+	dm := NewManager(ManagerArgs{Hostname: "pds.example.com", ParProofLimits: one, TokenProofLimits: one, ResourceProofLimits: one})
 	s := newTestProofSigner(t)
 	proofs := make([]*Proof, 4)
 	for i := range proofs {
@@ -272,7 +269,7 @@ func TestProofCachesAreSeparate(t *testing.T) {
 // for one endpoint is refused at another. Equivalent spellings of the same
 // URL are accepted.
 func TestCheckProofHtuPath(t *testing.T) {
-	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	dm := NewManager(ManagerArgs{Hostname: "pds.example.com"})
 	s := newTestProofSigner(t)
 	for _, tt := range []struct {
 		htu, reqURL string
@@ -306,7 +303,7 @@ func TestCheckProofHtuPath(t *testing.T) {
 // The texts are the reference's: its own (dpop-manager.ts) and, after "Failed
 // to verify DPoP proof: ", those of its JWT library.
 func TestCheckProofErrorDescriptions(t *testing.T) {
-	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	dm := NewManager(ManagerArgs{Hostname: "pds.example.com"})
 	s := newTestProofSigner(t)
 	now := time.Now().Unix()
 	token := "access-token"
@@ -418,7 +415,7 @@ func assertProofError(t *testing.T, dm *Manager, h http.Header, token *string, c
 // As in the reference, typ is compared without case and without its optional
 // "application/" prefix (RFC 7515 4.1.9).
 func TestCheckProofTyp(t *testing.T) {
-	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	dm := NewManager(ManagerArgs{Hostname: "pds.example.com"})
 	s := newTestProofSigner(t)
 	for typ, ok := range map[string]bool{
 		"dpop+jwt": true, "application/dpop+jwt": true, "DPoP+JWT": true,

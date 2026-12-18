@@ -10,10 +10,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,7 +42,6 @@ func attachOauthProviderWith(t *testing.T, s *Server, edit func(*provider.Args))
 		Hostname:          testHostname,
 		ClientManagerArgs: client.ManagerArgs{Cli: clientDocsHTTP, Logger: s.logger},
 		DpopManagerArgs: dpop.ManagerArgs{
-			NonceSecret:           []byte("test-nonce-secret"),
 			NonceRotationInterval: time.Hour,
 			Logger:                s.logger,
 			Hostname:              testHostname,
@@ -612,4 +616,175 @@ func TestTokenRefreshFailuresDoNotConsumeReplayCapacity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A restart makes new nonces, as the proofs that were used are forgotten: a used one is
+// refused, and the client goes on with the nonce it is told.
+func TestProofUsedBeforeARestart(t *testing.T) {
+	s, account := endpointTestServer(t)
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := "restart-access"
+	seedResourceGrant(t, s, account.Did, access, priv)
+	proof := newTestDpopProofWithKey(t, s, http.MethodGet, "https://"+testHostname+resourceTarget, &access, priv)
+	if w := resourceRequest(s, access, proof); w.Code != 200 {
+		t.Fatalf("before the restart: %d %s", w.Code, w.Body.String())
+	}
+
+	attachOauthProvider(t, s)
+	w := resourceRequest(s, access, proof)
+	if w.Code != 401 || decodeOauthError(t, w) != "use_dpop_nonce" || !strings.Contains(w.Header().Get("WWW-Authenticate"), `error="use_dpop_nonce"`) {
+		t.Fatalf("a used proof after the restart: %d %s, want 401 use_dpop_nonce", w.Code, w.Body.String())
+	}
+	if got, want := w.Header().Get("DPoP-Nonce"), s.oauthProvider.NextNonce(); got != want {
+		t.Fatalf("DPoP-Nonce %q, want %q", got, want)
+	}
+	again := newTestDpopProofWithKey(t, s, http.MethodGet, "https://"+testHostname+resourceTarget, &access, priv)
+	if w := resourceRequest(s, access, again); w.Code != 200 {
+		t.Fatalf("with the new nonce: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// PAR needs no login, and a client_id can be long: only its count is kept.
+func TestParKeepsLittlePerProof(t *testing.T) {
+	s := newTestServer(t)
+	attachOauthProvider(t, s)
+	heap := func() int {
+		runtime.GC()
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int(m.HeapAlloc)
+	}
+	const n = 200
+	for i := range n {
+		form, _ := url.ParseQuery(parForm("http://127.0.0.1/"))
+		uri := fmt.Sprintf("http://127.0.0.1/%d/%s", i, strings.Repeat("a", 40<<10))
+		form.Set("redirect_uri", uri)
+		form.Set("client_id", "http://localhost?scope=atproto&redirect_uri="+url.QueryEscape(uri))
+		if rec := pushPar(t, s, form, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)); rec.Code != 201 {
+			t.Fatalf("%d %.300s", rec.Code, rec.Body)
+		}
+	}
+	if held := s.oauthProvider.DpopManager.RecordedProofs(); held != n {
+		t.Fatalf("%d proofs remembered, want %d", held, n)
+	}
+	with := heap()
+	attachOauthProvider(t, s) // a new, empty store
+	// The counts take 256 KB, once per minute.
+	if kept := with - heap(); kept > 512<<10 {
+		t.Errorf("%d proofs keep %d bytes", n, kept)
+	}
+	runtime.KeepAlive(s)
+}
+
+// One client may refresh 1,000 tokens a second for its users. It can't use up the room
+// of the others by that, nor can ten.
+func TestTokenAssertionsPerClient(t *testing.T) {
+	const longest = 120 // seconds that an assertion is remembered at most
+	p := provider.NewProvider(provider.Args{DpopManagerArgs: dpop.ManagerArgs{Logger: slog.New(slog.DiscardHandler)}})
+	take := func(client string, most int) (n int) {
+		for ; n < most; n++ {
+			if err := p.ConsumeTokenAssertion(client, &provider.ClientAuth{Method: "private_key_jwt", Jti: fmt.Sprint(n)}); err != nil {
+				if !errors.Is(err, dpop.ErrReplayCacheFull) {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		return n
+	}
+	if n := take("https://large.example/client.json", 1<<30); n < 1000*longest {
+		t.Fatalf("a client that is alone has room for %d refreshes, want %d", n, 1000*longest)
+	}
+	for i := range 9 {
+		take(fmt.Sprint("https://greedy.example/", i), 1<<30)
+	}
+	if n := take("https://small.example/client.json", 1000); n != 1000 {
+		t.Fatalf("beside ten greedy clients another one has room for %d refreshes, want 1000", n)
+	}
+}
+
+func TestProofMemory(t *testing.T) {
+	for _, tt := range []struct {
+		room int64
+		err  error
+		want int
+	}{
+		{0, errors.ErrUnsupported, 32 << 20},
+		{0, nil, 16 << 20},
+		{512 << 20, nil, 32 << 20},
+		{1 << 30, nil, 64 << 20},
+		{4 << 30, nil, 96 << 20},
+		{math.MaxInt64, nil, 96 << 20},
+	} {
+		if got := proofMemory(tt.room, tt.err); got != tt.want {
+			t.Errorf("room %d, %v: %d bytes, want %d", tt.room, tt.err, got, tt.want)
+		}
+	}
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(512 << 20))
+	if got := proofMemory(4<<30, nil); got != 32<<20 {
+		t.Errorf("GOMEMLIMIT=512MiB: %d bytes, want %d", got, 32<<20)
+	}
+}
+
+// slowContext takes its time when somebody first asks whether it is done.
+type slowContext struct {
+	context.Context
+	once *sync.Once
+	wait time.Duration
+}
+
+func (c slowContext) Done() <-chan struct{} {
+	c.once.Do(func() { time.Sleep(c.wait) })
+	return c.Context.Done()
+}
+
+// A proof whose nonce ends while the token is looked up is refused as one that comes
+// later: the client is told the next nonce, not that it repeats itself.
+func TestNonceEndsWhileTheTokenIsLookedUp(t *testing.T) {
+	s, account := endpointTestServer(t)
+	attachOauthProviderWith(t, s, func(a *provider.Args) { a.DpopManagerArgs.NonceRotationInterval = 100 * time.Millisecond })
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := "slow-access"
+	seedResourceGrant(t, s, account.Did, access, priv)
+	proof := newTestDpopProofWithKey(t, s, http.MethodGet, "https://"+testHostname+resourceTarget, &access, priv)
+	r := httptest.NewRequest(http.MethodGet, resourceTarget, nil)
+	r = r.WithContext(slowContext{r.Context(), new(sync.Once), 350 * time.Millisecond})
+	r.Header.Set("Authorization", "DPoP "+access)
+	r.Header.Set("DPoP", proof)
+	w := httptest.NewRecorder()
+	c := s.echo.NewContext(r, w)
+	if err := s.handleOauthSessionMiddleware(func(e echo.Context) error { return e.NoContent(200) })(c); err != nil {
+		c.Error(err)
+	}
+	if w.Code != 401 || decodeOauthError(t, w) != "use_dpop_nonce" {
+		t.Fatalf("%d %s, want 401 use_dpop_nonce", w.Code, w.Body.String())
+	}
+
+	// And at the OAuth endpoints.
+	w = httptest.NewRecorder()
+	if err := replayRecordError(s.echo.NewContext(httptest.NewRequest(http.MethodPost, "/oauth/token", nil), w), s.oauthProvider.DpopManager.ConsumeTokenProof(endedProof(t, s, access, priv), account.Did)); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 400 && w.Code != 401 || decodeOauthError(t, w) != "use_dpop_nonce" {
+		t.Fatalf("token endpoint: %d %s, want use_dpop_nonce", w.Code, w.Body.String())
+	}
+}
+
+// endedProof returns a checked proof whose nonce has ended since.
+func endedProof(t *testing.T, s *Server, access string, priv *ecdsa.PrivateKey) *dpop.Proof {
+	t.Helper()
+	h := http.Header{"Dpop": {newTestDpopProofWithKey(t, s, http.MethodGet, "https://"+testHostname+resourceTarget, &access, priv)}}
+	proof, err := s.oauthProvider.DpopManager.CheckProof(http.MethodGet, resourceTarget, h, &access)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(350 * time.Millisecond)
+	return proof
 }

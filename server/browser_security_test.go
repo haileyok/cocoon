@@ -295,8 +295,7 @@ func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logg
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	// New writes nonce.secret to the working directory, and dev builds load
-	// templates from ./server/templates.
+	// Dev builds load templates from ./server/templates.
 	if err := os.Symlink(serverDir, filepath.Join(dir, "server")); err != nil {
 		t.Fatal(err)
 	}

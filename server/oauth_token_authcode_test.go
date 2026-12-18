@@ -38,7 +38,6 @@ func attachOauthProvider(t *testing.T, s *Server) {
 			Logger: s.logger,
 		},
 		DpopManagerArgs: dpop.ManagerArgs{
-			NonceSecret:           []byte("test-nonce-secret"),
 			NonceRotationInterval: time.Hour,
 			Logger:                s.logger,
 			Hostname:              testHostname,
