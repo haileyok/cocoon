@@ -1087,3 +1087,32 @@ func TestKeyedLocks(t *testing.T) {
 		t.Fatalf("%d locks are left", len(l.held))
 	}
 }
+
+// An older version leaves app passwords behind when it deletes an account. They don't
+// open the one that is made again with that DID, even before they are pruned, and the
+// pruning takes no others.
+func TestAppPasswordsOfAnEarlierAccount(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		const gone = "did:plc:goneaaaaaaaaaaaaaaaaaaaa"
+		for _, did := range []string{acct.Did, broughtDid, gone} {
+			addAppPassword(t, s, did, "app", false)
+		}
+		key, err := atcrypto.GenerateK256()
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := &signup{handle: "back.pds.test", email: "back@test.invalid", passwordHash: "x", did: broughtDid, signingKey: key, kemKey: testBroughtKem()}
+		if _, _, err := s.signUp(t.Context(), in); err != nil {
+			t.Fatal(err)
+		}
+		if n := countRows(t, s, "SELECT COUNT(*) FROM app_passwords WHERE did = ?", broughtDid); n != 0 {
+			t.Error("the new account has the app password of the earlier one")
+		}
+		if n, err := s.pruneLostAppPasswords(t.Context()); n != 1 || err != nil {
+			t.Errorf("pruned %d, %v", n, err)
+		}
+		if n := countRows(t, s, "SELECT COUNT(*) FROM app_passwords WHERE did = ?", acct.Did); n != 1 || countRows(t, s, "SELECT COUNT(*) FROM app_passwords") != 1 {
+			t.Error("the app password of an account that is there is gone, or another isn't")
+		}
+	})
+}

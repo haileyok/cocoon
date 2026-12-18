@@ -262,8 +262,8 @@ type Session struct {
 	AppPassword *string `gorm:"index:idx_sessions_did_app_password,priority:2"`
 	// Legacy means the session's tokens are still the pair an earlier version
 	// issued, whose rows are in tokens and refresh_tokens as well. Its first
-	// refresh ends that.
-	Legacy    bool      `gorm:"not null;default:false"`
+	// refresh ends that. Each start looks for them, so they have an index.
+	Legacy    bool      `gorm:"not null;default:false;index:idx_sessions_legacy,where:legacy"`
 	CreatedAt time.Time `gorm:"not null"`
 	// ExpiresAt is when the session can be deleted: when the last token issued for
 	// it expires or up to a day later, see sessionExpiryMargin. Nothing else goes by it.

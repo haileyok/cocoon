@@ -331,13 +331,19 @@ func rewriteSpaceURIColumn(tx *gorm.DB, model any, column string) (int64, error)
 	if tx.Dialector.Name() == "postgres" {
 		instr = "strpos"
 	}
-	col := quoteCol(tx, column)
+	table, col := quoteCol(tx, stmt.Schema.Table), quoteCol(tx, column)
+	// As a rule there are none. A partial index with this condition keeps a start
+	// from reading the whole table to find that out.
+	alpha := col + " LIKE 'at://did:%'"
+	if err := tx.Exec(fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s) WHERE %s",
+		quoteCol(tx, "idx_"+stmt.Schema.Table+"_alpha_"+column), table, col, alpha)).Error; err != nil {
+		return 0, err
+	}
 	slash := fmt.Sprintf("%s(substr(%s, 6), '/')", instr, col)
-	sql := fmt.Sprintf(
+	res := tx.Exec(fmt.Sprintf(
 		"UPDATE %s SET %s = 'at:space/' || substr(%s, 6, %s - 1) || '/' || substr(%s, 12 + %s) "+
-			"WHERE %s LIKE 'at://did:%%' AND %s > 0 AND substr(%s, 6 + %s, 6) = 'space/'",
-		quoteCol(tx, stmt.Schema.Table), col, col, slash, col, slash, col, slash, col, slash)
-	res := tx.Exec(sql)
+			"WHERE %s AND %s > 0 AND substr(%s, 6 + %s, 6) = 'space/'",
+		table, col, col, slash, col, slash, alpha, slash, col, slash))
 	return res.RowsAffected, res.Error
 }
 
