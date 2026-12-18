@@ -210,11 +210,19 @@ func (s *Server) recommitRepo(ctx context.Context, repo models.Repo, head cbor.C
 		return cbor.CID{}, "", fmt.Errorf("minted rev %q is not a valid TID", newRev)
 	}
 
-	if err := s.getBlockstore(ctx, repo.Did).AtRev(newRev).PutMany(bs.GetWriteLog()); err != nil {
+	if err := s.db.Transaction(ctx, func(tx *db.DB) error {
+		// written_rev stays as it is: there may be no such column yet. The next start
+		// looks at the account once more.
+		n, err := tx.Do(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ? AND root = ?", newHead.Bytes(), newRev, repo.Did, head.Bytes())
+		if err != nil {
+			return fmt.Errorf("update repo head: %w", err)
+		}
+		if n != 1 {
+			return errHeadMoved
+		}
+		return sqlite_blockstore.New(ctx, repo.Did, tx).AtRev(newRev).PutMany(bs.GetWriteLog())
+	}); err != nil {
 		return cbor.CID{}, "", fmt.Errorf("store commit: %w", err)
-	}
-	if err := s.UpdateRepo(ctx, repo.Did, newHead, newRev); err != nil {
-		return cbor.CID{}, "", fmt.Errorf("update repo head: %w", err)
 	}
 
 	return newHead, newRev, nil

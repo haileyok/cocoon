@@ -1067,8 +1067,8 @@ func TestRepairSyncIsAtomic(t *testing.T) {
 	}
 
 	// A write whose repair loses the head race stores neither the repair nor
-	// its #sync. authorize runs after the repair is prepared and before the
-	// write's transaction: another repair moves the head there.
+	// its #sync, and begins anew. authorize runs after the repair is prepared and
+	// before the write's transaction: another repair moves the head there.
 	s2, acct2 := newRepairServer(t)
 	untrimmedFixture(t, s2, acct2, 1, 1)
 	_, stale := headCheck(t, s2, acct2.Did)
@@ -1077,22 +1077,26 @@ func TestRepairSyncIsAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cancel2()
-	var winner string
+	winner, tries := "", 0
 	authorize := func(string, string) error {
-		if winner == "" {
-			if _, _, err := s2.repairRepoHead(ctx, *stale, repairOpts{}); err != nil {
-				return err
-			}
-			winner = repairState(t, s2, acct2.Did)
+		if tries++; tries == 1 {
+			_, rev, err := s2.repairRepoHead(ctx, *stale, repairOpts{})
+			winner = rev
+			return err
 		}
 		return nil
 	}
 	_, err = s2.repoman.applyWrites(ctx, *stale, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("zafter"), Record: rmPostRecord("x")}}, nil, authorize)
-	if !errors.Is(err, errRepairConflict) {
-		t.Fatalf("write whose repair lost the race: %v, want errRepairConflict", err)
+	if err != nil || tries != 2 {
+		t.Fatalf("write whose repair lost the race: %d tries, %v", tries, err)
 	}
-	if after := repairState(t, s2, acct2.Did); after != winner {
-		t.Fatalf("a write whose repair lost the race changed the repo:\nwinner %s\nafter  %s", winner, after)
+	select {
+	case e := <-evts2:
+		if e.RepoCommit == nil || e.RepoCommit.Since.ValOr("") != winner {
+			t.Fatalf("the write doesn't build on the other repair, %s: %+v", winner, e)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event of the write")
 	}
 	noEvent(t, evts2)
 }

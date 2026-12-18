@@ -628,8 +628,8 @@ var runGcRepos = &cli.Command{
 		"not reachable from it: superseded MST nodes, blocks of deleted or overwritten records, " +
 		"and historical commit objects — the strata accumulated before commits started deleting " +
 		"their removedCids. This shrinks the database and future getRepo exports.\n\n" +
-		"Dry-run by default; pass --confirm to apply. Run with the PDS STOPPED (a concurrent write " +
-		"would race this pass). For SQLite, run VACUUM afterwards to return the freed space to the OS. " +
+		"Dry-run by default; pass --confirm to apply. Best run with the PDS STOPPED: a repo that it " +
+		"changes meanwhile is left alone. For SQLite, run VACUUM afterwards to return the freed space to the OS. " +
 		"The repos themselves are never mutated: no new commits, no firehose events.",
 	Flags: []cli.Flag{
 		&cli.StringSliceFlag{
@@ -662,7 +662,7 @@ var runGcRepos = &cli.Command{
 		if dryRun {
 			fmt.Println("DRY RUN — no changes will be made. Re-run with --confirm to apply.")
 		} else {
-			fmt.Println("APPLYING changes. Ensure the PDS is STOPPED so no write races this pass.")
+			fmt.Println("APPLYING changes. Repos that a running PDS changes meanwhile are left alone.")
 		}
 
 		logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -676,8 +676,13 @@ var runGcRepos = &cli.Command{
 			return err
 		}
 
-		var failures int
+		var failures, leftAlone int
 		for _, r := range results {
+			if r.LeftAlone() {
+				leftAlone++
+				fmt.Printf("  %s: left alone: %v\n", r.Did, r.Err)
+				continue
+			}
 			if r.Err != nil {
 				failures++
 				fmt.Printf("  %s: ERROR: %v\n", r.Did, r.Err)
@@ -694,8 +699,11 @@ var runGcRepos = &cli.Command{
 				fmt.Printf("  %s: already clean (head %s, %d live)\n", r.Did, r.Head, r.LiveBlocks)
 			}
 		}
-		if failures > 0 {
-			return fmt.Errorf("%d repo(s) failed", failures)
+		if leftAlone > 0 {
+			fmt.Printf("%d repo(s) left alone. Run this again for them, best with the PDS stopped.\n", leftAlone)
+		}
+		if failures+leftAlone > 0 {
+			return fmt.Errorf("%d repo(s) failed and %d left alone", failures, leftAlone)
 		}
 		if !dryRun {
 			fmt.Println("Done. For SQLite, run VACUUM to return freed space to the OS.")

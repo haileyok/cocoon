@@ -357,12 +357,28 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		return nil, nil, err
 	}
 	defer unlock()
-	if err := rm.s.unpackRecentBlocks(ctx, rm.db, urepo.Did); err != nil {
+	for try := 1; ; try++ {
+		results, commit, err := rm.applyLocked(ctx, urepo.Did, writes, swapCommit, authorize, skipNoop)
+		if !errors.Is(err, errHeadMoved) || try == writeTries {
+			return results, commit, err
+		}
+		rm.s.logger.Info("another process has written to a repo at the same time, so a write begins anew", "did", urepo.Did, "try", try)
+	}
+}
+
+// writeTries is how often a write begins if other processes go on changing the repo.
+const writeTries = 10
+
+// applyLocked is applyWritesMode for a caller that holds the repo's lock. If the error is
+// errHeadMoved, nothing is stored, and it can be called again: it reads everything anew,
+// and compares the client's conditions with that.
+func (rm *RepoMan) applyLocked(ctx context.Context, did string, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error, skipNoop bool) ([]ApplyWriteResult, *RepoCommit, error) {
+	if err := rm.s.unpackRecentBlocks(ctx, rm.db, did); err != nil {
 		return nil, nil, fmt.Errorf("moving the recent blocks: %w", err)
 	}
 	// A taken-down account cannot write, and writes within this process are
 	// serialized by the write lock.
-	current, err := rm.s.getRepoActorByDid(ctx, urepo.Did)
+	current, err := rm.s.getRepoActorByDid(ctx, did)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil, errRepoGone
 	}
@@ -372,7 +388,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	if current.Repo.TakenDown() {
 		return nil, nil, errAccountTakenDown{}
 	}
-	urepo = current.Repo
+	urepo := current.Repo
 	rootcid, err := cbor.ParseCIDBytes(urepo.Root)
 	if err != nil {
 		return nil, nil, err
@@ -602,6 +618,9 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			if err == nil {
 				err = stage(w)
 			}
+			if (errors.Is(err, mst.ErrBlockNotFound) || treeUnlike(err)) && rm.headMoved(ctx, urepo) {
+				return errHeadMoved
+			}
 			if err == nil || whole || !treeUnlike(err) {
 				return err
 			}
@@ -686,15 +705,15 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			}
 			drops = repair.deletes()
 		}
+		if err := change.moveHead(execIn(ctx, tx)); err != nil {
+			return err
+		}
 		if err := change.storeBlocks(execIn(ctx, tx)); err != nil {
 			return err
 		}
 		var err error
 		s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, change.rev, change.records, drops, change.created)
 		if err != nil {
-			return err
-		}
-		if _, err := tx.Do(ctx, moveHeadSQL, change.newRoot.Bytes(), change.rev, change.rev, change.rev, urepo.Did); err != nil {
 			return err
 		}
 		return change.deleteBlocks(execIn(ctx, tx), tx.Client().Dialector.Name() != "sqlite")

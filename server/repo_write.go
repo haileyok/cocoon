@@ -441,6 +441,14 @@ func (w *repoWrite) count(bs *recording_blockstore.RecordingBlockstore, diff *re
 	return links, out, nil
 }
 
+// headMoved tells whether the repo has another head than repo by now. A write that is
+// about to fail asks it: it misses the blocks that another process has removed meanwhile.
+func (rm *RepoMan) headMoved(ctx context.Context, repo models.Repo) bool {
+	var same bool
+	err := rm.db.Raw(ctx, "SELECT EXISTS (SELECT 1 FROM repos WHERE did = ? AND root = ?)", nil, repo.Did, repo.Root).Scan(&same).Error
+	return err == nil && !same
+}
+
 // saveCheck stores that the whole tree was read and what it showed, for a write
 // that was refused, failed or changed nothing. Otherwise a client could have all
 // of it read again with every such write. It changes nothing if the repo has moved

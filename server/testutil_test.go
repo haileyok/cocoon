@@ -330,3 +330,8 @@ func watched(gdb *gorm.DB) *gorm.DB {
 	}
 	return gdb
 }
+
+// UpdateRepo sets the head of a repo whose blocks the test has stored.
+func (s *Server) UpdateRepo(ctx context.Context, did string, root cbor.CID, rev string) error {
+	return s.db.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, root.Bytes(), rev, did).Error
+}

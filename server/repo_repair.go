@@ -21,7 +21,7 @@ import (
 )
 
 // errRepairConflict means the repo head moved while a repair was prepared.
-var errRepairConflict = errors.New("repository changed during repair")
+var errRepairConflict = fmt.Errorf("%w, while it was repaired", errHeadMoved)
 
 // errRepairNeedsServer refuses, offline, a repair that would drop records:
 // releasing their blobs may need S3 deletes, which only the running PDS

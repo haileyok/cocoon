@@ -380,20 +380,21 @@ func (s *Server) rebuildRepo(ctx context.Context, did string, why error) error {
 
 	write := func(tx *db.DB) error {
 		exec := execIn(ctx, tx)
+		// What since can tell from an earlier rev is gone with the row. The next
+		// write reads the whole tree, as the rev isn't the checked one.
+		n, err := exec("UPDATE repos SET root = ?, rev = ?, written_rev = ?, since_floor = ? WHERE did = ? AND root = ?", head.Bytes(), rev, rev, rev, did, acct.Repo.Root)
+		if err == nil && n != 1 {
+			err = errRepairConflict // before the blocks: another process may have stored the same
+		}
+		if err != nil {
+			return err
+		}
 		if _, err := insertRows(exec, "blocks (did, cid, rev, value)", "(?, ?, ?, ?)", "", len(blocks), func(i int) []any {
 			return []any{did, blocks[i].Cid, blocks[i].Rev, blocks[i].Value}
 		}); err != nil {
 			return err
 		}
-		// What since can tell from an earlier rev is gone with the row. The next
-		// write reads the whole tree, as the rev isn't the checked one.
-		n, err := exec("UPDATE repos SET root = ?, rev = ?, written_rev = ?, since_floor = ? WHERE did = ? AND root = ?", head.Bytes(), rev, rev, rev, did, acct.Repo.Root)
-		if err == nil && n != 1 {
-			err = errRepairConflict
-		}
-		if err == nil {
-			_, err = exec("DELETE FROM recent_blocks WHERE did = ?", did)
-		}
+		_, err = exec("DELETE FROM recent_blocks WHERE did = ?", did)
 		return err
 	}
 	if acct.Active() && !acct.TakenDown() {
