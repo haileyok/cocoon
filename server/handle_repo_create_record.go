@@ -14,7 +14,7 @@ import (
 type ComAtprotoRepoCreateRecordInput struct {
 	Repo       string          `json:"repo" validate:"required,atproto-did"`
 	Collection string          `json:"collection" validate:"required,atproto-nsid"`
-	Rkey       *string         `json:"rkey,omitempty"`
+	Rkey       json.RawMessage `json:"rkey,omitempty"`
 	Validate   *bool           `json:"validate,omitempty"`
 	Record     MarshalableMap  `json:"record" validate:"required"`
 	SwapRecord json.RawMessage `json:"swapRecord,omitempty"`
@@ -30,7 +30,7 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 	var req ComAtprotoRepoCreateRecordInput
 	if err := e.Bind(&req); err != nil {
 		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+		return helpers.InputError(e, nil)
 	}
 
 	if err := e.Validate(req); err != nil {
@@ -43,12 +43,16 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
+	rkey, err := parseRepoRecordKey(req.Rkey)
+	if err != nil {
+		return helpers.InputError(e, nil)
+	}
 	swapCommit, err := parseRepoSwap(req.SwapCommit, false)
 	if err != nil {
 		return helpers.InputError(e, nil)
 	}
 	swapRecord, err := parseRepoSwap(req.SwapRecord, false)
-	if err != nil {
+	if err != nil || (swapRecord != nil && rkey == nil) {
 		return helpers.InputError(e, nil)
 	}
 
@@ -66,7 +70,7 @@ func (s *Server) handleCreateRecord(e echo.Context) error {
 		{
 			Type:       optype,
 			Collection: req.Collection,
-			Rkey:       req.Rkey,
+			Rkey:       rkey,
 			Validate:   req.Validate,
 			Record:     &req.Record,
 			SwapRecord: swapRecord,
