@@ -157,17 +157,9 @@ func TestRequestLogWriters(t *testing.T) {
 		func(w io.Writer) echo.MiddlewareFunc { return newRequestLogger(logging.New(w, slog.LevelInfo)) },
 		func(w io.Writer) echo.MiddlewareFunc { return slogEchoLogger(w, slog.LevelInfo) },
 	} {
-		written := make(lineChan, 3)
+		written := make(lineChan, 2)
 		e := echo.New()
 		e.Pre(logger(written))
-		e.GET("/copy", func(c echo.Context) error {
-			rf, ok := c.Response().Writer.(io.ReaderFrom)
-			if !ok {
-				return errors.New("no ReadFrom")
-			}
-			_, err := rf.ReadFrom(strings.NewReader("copied"))
-			return err
-		})
 		e.GET("/flush", func(c echo.Context) error {
 			_, _ = c.Response().Write([]byte("one"))
 			c.Response().Flush()
@@ -184,7 +176,7 @@ func TestRequestLogWriters(t *testing.T) {
 			return err
 		})
 		srv := httptest.NewServer(e)
-		for path, want := range map[string]string{"/copy": "copied", "/flush": "onetwo", "/hijack": "raw"} {
+		for path, want := range map[string]string{"/flush": "onetwo", "/hijack": "raw"} {
 			resp, err := http.Get(srv.URL + path)
 			if err != nil {
 				t.Fatal(path, err)
@@ -198,7 +190,7 @@ func TestRequestLogWriters(t *testing.T) {
 		srv.Close()
 		// It doesn't wait for the hijacked one's handler.
 		var buf bytes.Buffer
-		for range 3 {
+		for range 2 {
 			select {
 			case line := <-written:
 				buf.Write(line)

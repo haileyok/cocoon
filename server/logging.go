@@ -20,6 +20,8 @@ import (
 // with an empty message: slog-echo uses the status text for error responses,
 // and Go has none for codes such as a proxied upstream's 520. For the server's
 // own logger requestLines does that, with the same lines in a seventh of the time.
+// Other loggers are for tests: slog-echo's writer hides the connection from
+// http.ResponseController, so a proxied answer that is cut off looks complete.
 func newRequestLogger(logger *slog.Logger) echo.MiddlewareFunc {
 	if lines := logging.Lines(logger); lines != nil {
 		return requestLines(logger, lines)

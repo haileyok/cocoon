@@ -160,37 +160,22 @@ func (r *countedBody) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// countedWriter counts what is written of an answer's body. Like slog-echo's,
-// it offers what handlers here use of the writer under it: flushing,
-// connections of their own, and copying a file without reading it.
+// countedWriter counts what is written of an answer's body.
 type countedWriter struct {
 	http.ResponseWriter
 	bytes int64
 }
 
+// Unwrap gives http.ResponseController the connection's own writer, which
+// passThrough needs to make an answer fail.
+func (w *countedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// Hijack is for the websocket package, as limitedWriter's is.
+func (w *countedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
 func (w *countedWriter) Write(b []byte) (int, error) {
 	w.bytes += int64(len(b))
 	return w.ResponseWriter.Write(b)
-}
-
-func (w *countedWriter) ReadFrom(r io.Reader) (int64, error) {
-	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
-		n, err := rf.ReadFrom(r)
-		w.bytes += n
-		return n, err
-	}
-	return io.Copy(struct{ io.Writer }{w}, r)
-}
-
-func (w *countedWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (w *countedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return h.Hijack()
-	}
-	return nil, nil, errors.New("Hijack not supported")
 }
