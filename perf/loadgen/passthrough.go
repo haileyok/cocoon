@@ -26,21 +26,22 @@ import (
 // run against cocoon and against the reference PDS. See perf/README.md.
 
 var pt struct {
-	stub      string
-	stubDelay time.Duration
-	limit     int
-	behind    int
-	blobBytes int
-	blobs     int
-	probeRate float64
-	sessions  int
-	stalled   int
-	stalledAt int
-	active    int
-	idleConns int
-	within    time.Duration
-	appPws    int
-	oneClient bool
+	stub       string
+	stubDelay  time.Duration
+	limit      int
+	behind     int
+	blobBytes  int
+	blobs      int
+	probeRate  float64
+	sessions   int
+	stalled    int
+	prefsBytes int
+	stalledAt  int
+	active     int
+	idleConns  int
+	within     time.Duration
+	appPws     int
+	oneClient  bool
 }
 
 func init() {
@@ -57,6 +58,7 @@ func init() {
 	flag.DurationVar(&pt.within, "within", time.Minute, "pt:comeback: the time in which all clients come back")
 	flag.IntVar(&pt.appPws, "app-passwords", 3, "pt:login.app: how many app passwords each account has")
 	flag.BoolVar(&pt.oneClient, "one-address", false, "pt:login*: all from the same address (at most 2,000 an hour)")
+	flag.IntVar(&pt.prefsBytes, "prefs-bytes", 0, "pt: give each account about this many bytes of preferences first (0: leave them as they are); also what pt:prefs.put writes")
 	flag.IntVar(&pt.stalled, "stalled", 0, "pt:fanout, pt:replay: more consumers, that never read")
 	flag.IntVar(&pt.stalledAt, "stalled-read", 0, "pt:fanout: bytes a second that a stalled consumer does read")
 }
@@ -103,6 +105,24 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 		return workers(lg.oauthGet("com.atproto.server.getSession", ""))
 	case "pt:oauth.timeline":
 		return workers(lg.oauthGet("app.bsky.feed.getTimeline", fmt.Sprintf("limit=%d", pt.limit)))
+	case "pt:prefs.get":
+		return workers(func(ctx context.Context, r *rand.Rand) {
+			lg.timed(ctx, "actor.getPreferences", func() (int64, error) {
+				return lg.c.Do(ctx, pclient.Req{NSID: "app.bsky.actor.getPreferences", Token: lg.anyone(r).Token}, nil)
+			})
+		})
+	case "pt:prefs.put":
+		return workers(func(ctx context.Context, r *rand.Rand) {
+			a := lg.anyone(r)
+			lg.timed(ctx, "actor.putPreferences", func() (int64, error) { return lg.putPreferences(ctx, a, r.IntN(1e6)) })
+		})
+	case "pt:serviceauth":
+		return workers(func(ctx context.Context, r *rand.Rand) {
+			lg.timed(ctx, "server.getServiceAuth", func() (int64, error) {
+				return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.getServiceAuth", Token: lg.anyone(r).Token,
+					Params: url.Values{"aud": {"did:web:video.bsky.app"}, "lxm": {"app.bsky.video.getUploadLimits"}}}, nil)
+			})
+		})
 	case "pt:comeback":
 		return func(ctx context.Context) { lg.withProbe(ctx, func() { lg.runComeback(ctx) }) }
 	case "pt:upload":
@@ -126,6 +146,14 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 	}
 	if pt.probeRate > 0 {
 		if err := lg.setupReads(ctx); err != nil {
+			return err
+		}
+	}
+	if pt.prefsBytes > 0 {
+		if err := forEach(ctx, lg.normal, 8, func(a *pclient.Account) error {
+			_, err := lg.putPreferences(ctx, a, 0)
+			return err
+		}); err != nil {
 			return err
 		}
 	}
@@ -160,6 +188,34 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 		return lg.plainStub(ctx)
 	}
 	return nil
+}
+
+// putPreferences replaces a's preferences by about -prefs-bytes of them: what
+// the app keeps for everybody, saved feeds and labels, and muted words.
+func (lg *loadgen) putPreferences(ctx context.Context, a *pclient.Account, n int) (int64, error) {
+	type m = map[string]any
+	const defs = "app.bsky.actor.defs#"
+	prefs := []any{
+		m{"$type": defs + "adultContentPref", "enabled": false},
+		m{"$type": defs + "personalDetailsPref", "birthDate": "1990-01-01T00:00:00.000Z"},
+		m{"$type": defs + "threadViewPref", "sort": "hotness"},
+		m{"$type": defs + "feedViewPref", "feed": "home", "hideReplies": n%2 == 0},
+		m{"$type": defs + "savedFeedsPrefV2", "items": []any{
+			m{"type": "timeline", "value": "following", "pinned": true, "id": "3kzzzzzzzzz2a"},
+			m{"type": "feed", "value": "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot", "pinned": true, "id": "3kzzzzzzzzz2b"}}},
+	}
+	for _, l := range []string{"porn", "sexual", "nudity", "graphic-media"} {
+		prefs = append(prefs, m{"$type": defs + "contentLabelPref", "label": l, "visibility": "warn"})
+	}
+	const word = 100 // bytes of one below, about
+	var words []any
+	for i := 0; i < (pt.prefsBytes-1100)/word; i++ {
+		words = append(words, m{"id": fmt.Sprintf("3k%011d", i), "value": fmt.Sprintf("word %06d", n+i), "targets": []any{"content", "tag"}, "actorTarget": "all"})
+	}
+	if words != nil {
+		prefs = append(prefs, m{"$type": defs + "mutedWordsPref", "items": words})
+	}
+	return lg.c.Do(ctx, pclient.Req{Method: http.MethodPost, NSID: "app.bsky.actor.putPreferences", Token: a.Token, Body: m{"preferences": prefs}}, nil)
 }
 
 func (lg *loadgen) anyone(r *rand.Rand) *pclient.Account { return lg.any.pick(r) }
