@@ -185,12 +185,18 @@ func (s *Server) findAppPassword(ctx context.Context, client, did, secret string
 	if err := s.db.Raw(ctx, "SELECT * FROM app_passwords WHERE did = ? AND tag = ?", nil, did, appPasswordTag(did, secret)).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
-	if len(rows) == 0 {
-		rows = []models.AppPassword{{PasswordHash: unknownAccountHash}}
-	}
 	for i := range rows {
-		if ok, err := s.passwords.Matches(ctx, client, rows[i].PasswordHash, secret); err != nil || ok {
-			return &rows[i], err
+		if ok, err := s.passwords.Matches(ctx, client, rows[i].PasswordHash, secret); err != nil {
+			return nil, err
+		} else if ok {
+			return &rows[i], nil
+		}
+	}
+	if len(rows) == 0 {
+		// Only for the time it takes. A match must not count: that password
+		// would open every account.
+		if _, err := s.passwords.Matches(ctx, client, unknownAccountHash, secret); err != nil {
+			return nil, err
 		}
 	}
 	return nil, nil
