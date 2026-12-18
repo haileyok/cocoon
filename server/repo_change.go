@@ -105,7 +105,11 @@ func (c *repoChange) storeBlocks(exec execFunc) (checked string, err error) {
 		return "", err
 	}
 	stored := map[cbor.CID]bool{} // before this commit
-	for _, b := range c.blocks {
+	var order []carutil.Block
+	if inserted < int64(len(c.blocks)) {
+		order = c.likelyStored()
+	}
+	for _, b := range order {
 		if int64(len(c.blocks)-len(stored)) == inserted {
 			break // the others are new
 		}
@@ -137,6 +141,22 @@ func (c *repoChange) storeBlocks(exec execFunc) (checked string, err error) {
 		}
 	}
 	return checked, nil
+}
+
+// likelyStored returns the commit's blocks, those first that may be stored
+// already: nodes that came out as they were, then records with the content of
+// another one.
+func (c *repoChange) likelyStored() []carutil.Block {
+	place := func(b carutil.Block) int {
+		switch {
+		case c.repeats.known[b.CID]:
+			return 0
+		case c.repeats.fresh[b.CID] > 0:
+			return 1
+		}
+		return 2
+	}
+	return slices.SortedStableFunc(slices.Values(c.blocks), func(a, b carutil.Block) int { return place(a) - place(b) })
 }
 
 // setCounts writes counts to repeated_records. A count of 0 deletes the row.

@@ -25,15 +25,14 @@ import (
 	"gorm.io/gorm"
 )
 
-// countTreeReads counts how often a whole tree is read for a write.
-func countTreeReads(t *testing.T, s *Server) *atomic.Int64 {
+// countStatements adds up what count returns for every statement and the number
+// of its arguments.
+func countStatements(t *testing.T, s *Server, count func(sql string, args int) int) *atomic.Int64 {
 	t.Helper()
 	n := new(atomic.Int64)
-	if err := watched(s.db.Client()).Callback().Row().After("gorm:row").Register("test:tree-reads", func(tx *gorm.DB) {
-		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT cid, value FROM blocks WHERE did = ? AND cid IN") {
-			n.Add(1)
-		}
-	}); err != nil {
+	cb := watched(s.db.Client()).Callback()
+	add := func(tx *gorm.DB) { n.Add(int64(count(tx.Statement.SQL.String(), len(tx.Statement.Vars)))) }
+	if err := errors.Join(cb.Row().After("gorm:row").Register("test:count", add), cb.Raw().After("gorm:raw").Register("test:count", add)); err != nil {
 		t.Fatal(err)
 	}
 	return n
@@ -156,6 +155,11 @@ func TestWholeRepoIsReadOnce(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, did := newApplyWritesServer(t)
+			var fill []Op
+			for i := range 200 {
+				fill = append(fill, postOp(OpTypeCreate, fmt.Sprintf("%03d", i), rmPostRecord("same")))
+			}
+			mustApply(t, s, did, fill...)
 			for _, key := range []string{"one", "two", "three"} {
 				mustApply(t, s, did, postOp(OpTypeCreate, key, rmPostRecord("same")))
 			}
@@ -169,7 +173,12 @@ func TestWholeRepoIsReadOnce(t *testing.T) {
 				}
 			}
 			before := importState(t, s, did)
-			reads := countTreeReads(t, s)
+			lookups := countStatements(t, s, func(sql string, args int) int {
+				if strings.HasPrefix(sql, blockQueries[0].SQL()[:40]) && strings.Contains(sql, "cid IN") {
+					return args - 1
+				}
+				return 0
+			})
 			for range 3 {
 				ctx, cancel := context.WithCancel(t.Context())
 				authorize := tc.authorize
@@ -182,10 +191,9 @@ func TestWholeRepoIsReadOnce(t *testing.T) {
 				}
 				cancel()
 			}
-			if n := reads.Load(); n == 0 || n > 3 {
-				t.Errorf("%d statements read whole levels of the tree, want those of one reading", n)
-			} else if levels := treeLevels(t, s, did); n != levels {
-				t.Errorf("%d statements read whole levels of the tree, want %d", n, levels)
+			nodes, _, _ := storedLinks(t, s, did)
+			if n := int(lookups.Load()); n < len(nodes)/2 || n > len(nodes)*3/2 {
+				t.Errorf("%d nodes of a tree of %d were looked up, want each about once", n, len(nodes))
 			}
 			if !reflect.DeepEqual(before, importState(t, s, did)) {
 				t.Error("a write that committed nothing changed more than checked_rev")
@@ -193,33 +201,6 @@ func TestWholeRepoIsReadOnce(t *testing.T) {
 			checkLinks(t, s, did)
 		})
 	}
-}
-
-// treeLevels returns how many levels of nodes the stored tree has.
-func treeLevels(t *testing.T, s *Server, did string) int64 {
-	t.Helper()
-	bs := sqlite_blockstore.NewReadOnly(t.Context(), did, s.db)
-	root, err := cbor.ParseCIDBytes(getRepo(t, s, did).Root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commit, err := repocore.ReadCommit(bs, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	levels := int64(0)
-	for level := []cbor.CID{commit.Data}; len(level) > 0; levels++ {
-		var below []cbor.CID
-		for _, c := range level {
-			n, err := repocore.ReadNode(bs, c)
-			if err != nil {
-				t.Fatal(err)
-			}
-			below = append(below, n.Children()...)
-		}
-		level = below
-	}
-	return levels
 }
 
 // What was found out about one commit isn't stored once there is another.
@@ -233,7 +214,7 @@ func TestCheckOfOlderCommitIsDropped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old, err := s.repoman.openForWrite(t.Context(), repo, root, true)
+	old, err := s.repoman.openForWrite(t.Context(), repo, root, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -420,7 +401,12 @@ func testRecordsThatAreTreeNodes(t *testing.T, s *Server, seed uint64, seen map[
 	}
 
 	did := setUp("nodes.pds.test", extra)
-	reads := countTreeReads(t, s)
+	wholes := countStatements(t, s, func(sql string, args int) int {
+		if strings.HasPrefix(sql, "DELETE FROM repeated_records WHERE did = ") && args == 1 {
+			return 1
+		}
+		return 0
+	})
 	for i, step := range steps {
 		step = slices.Clone(step)
 		oldNodes, oldKeys, _ := storedLinks(t, s, did)
@@ -439,10 +425,10 @@ func testRecordsThatAreTreeNodes(t *testing.T, s *Server, seed uint64, seen map[
 		if whole {
 			uncheck(t, s, did)
 		}
-		was := reads.Load()
+		was := wholes.Load()
 		mustApply(t, s, did, step...)
-		if n := reads.Load() - was; i > 0 && n > 0 != whole && s.db.Client().Dialector.Name() == "sqlite" {
-			t.Errorf("step %d: %d statements read whole levels of the tree", i, n)
+		if n := wholes.Load() - was; i > 0 && n > 0 != whole {
+			t.Errorf("step %d: the whole tree was read %d times", i, n)
 		}
 		checkLinks(t, s, did)
 		if t.Failed() {

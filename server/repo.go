@@ -383,6 +383,15 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		writes = append(dups, writes...)
 	}
 
+	keys := make([]string, len(writes))
+	for i := range writes {
+		op := &writes[i]
+		if op.Rkey == nil { // of a create: see checkWriteKeys
+			op.Rkey = to.StringPtr(rm.clock.Next().String())
+		}
+		keys[i] = op.Collection + "/" + *op.Rkey
+	}
+
 	var results []ApplyWriteResult
 	var previous *arepo.Commit
 	var ops []*repocore.Op
@@ -407,13 +416,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		present := make(map[string]bool)
 		for i := range writes {
 			op := &writes[i]
-			if op.Rkey == nil {
-				if op.Type != OpTypeCreate {
-					return fmt.Errorf("invalid rkey")
-				}
-				op.Rkey = to.StringPtr(rm.clock.Next().String())
-			}
-			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
+			path := keys[i]
 			exists, seen := present[path]
 			if !seen {
 				existing, err := treeGet(r.tree, path)
@@ -466,8 +469,8 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		prevData := r.data
 		var written []cbor.CID
 
-		for _, op := range writes {
-			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
+		for i, op := range writes {
+			path := keys[i]
 
 			switch op.Type {
 			case OpTypeCreate, OpTypeUpdate:
@@ -576,7 +579,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		}
 	}()
 	for whole := urepo.CheckedRev == "" || urepo.CheckedRev != urepo.Rev; ; whole = true {
-		w, err = rm.openForWrite(ctx, urepo, rootcid, whole)
+		w, err = rm.openForWrite(ctx, urepo, rootcid, whole, keys)
 		if err == nil {
 			err = stage(w)
 		}

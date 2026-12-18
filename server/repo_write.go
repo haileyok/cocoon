@@ -1,19 +1,24 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"math/bits"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/atmos/mst"
+	"github.com/jcalabro/gt"
 )
 
 // blockReader reads an account's blocks for one write and keeps them until the
@@ -33,7 +38,7 @@ func newBlockReader(ctx context.Context, d *db.DB, did string) *blockReader {
 
 func (r *blockReader) GetBlock(c cbor.CID) ([]byte, error) {
 	if _, ok := r.blocks[c]; !ok {
-		if err := r.query("SELECT cid, value FROM blocks WHERE did = ? AND cid = ?", r.did, c.Bytes()); err != nil {
+		if err := r.lookUp(blockQueries, []cbor.CID{c}, r.keep); err != nil {
 			return nil, err
 		}
 	}
@@ -55,24 +60,63 @@ func (r *blockReader) PutBlock(c cbor.CID, data []byte) error {
 	return nil
 }
 
-// query keeps the blocks, CID and value, that a statement returns.
-func (r *blockReader) query(query string, args ...any) error {
-	rows, err := r.db.Raw(r.ctx, query, nil, args...).Rows()
+// keep takes the CID and value of a block from a row.
+func (r *blockReader) keep(rows *sqliteread.Rows) error {
+	raw, data := rows.Bytes(), rows.Bytes()
+	// A CID that atmos can't parse is an older version's and in no tree.
+	if c, err := cbor.ParseCIDBytes(raw); err == nil {
+		r.blocks[c] = bytes.Clone(data)
+	}
+	return nil
+}
+
+func (r *blockReader) query(q *sqliteread.Query, row func(*sqliteread.Rows) error, args ...any) error {
+	rows, err := r.db.ReadAll(r.ctx, q, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var raw, data []byte
-		if err := rows.Scan(&raw, &data); err != nil {
+		if err := row(rows); err != nil {
 			return err
 		}
-		// A CID that atmos can't parse is an older version's and in no tree.
-		if c, err := cbor.ParseCIDBytes(raw); err == nil {
-			r.blocks[c] = data
+	}
+	return nil
+}
+
+// The most CIDs that one statement looks up.
+const maxLookups = 256
+
+// lookups returns the statements that look up 1, 2, 4 and so on of an account's
+// CIDs. The space is for gorm, which takes a []byte right after a parenthesis
+// for a list.
+func lookups(query string) []*sqliteread.Query {
+	var qs []*sqliteread.Query
+	for n := 1; n <= maxLookups; n *= 2 {
+		qs = append(qs, sqliteread.NewQuery(query+" WHERE did = ? AND cid IN ( ?"+strings.Repeat(",?", n-1)+")"))
+	}
+	return qs
+}
+
+var (
+	blockQueries    = lookups("SELECT cid, value FROM blocks")
+	heldQueries     = lookups("SELECT cid FROM blocks")
+	repeatedQueries = lookups("SELECT cid, links FROM repeated_records")
+)
+
+// lookUp calls row with each row that one of those statements finds for cids.
+func (r *blockReader) lookUp(qs []*sqliteread.Query, cids []cbor.CID, row func(*sqliteread.Rows) error) error {
+	for cids := range slices.Chunk(cids, maxLookups) {
+		size := bits.Len(uint(len(cids) - 1))
+		args := []any{r.did}
+		for i := range 1 << size {
+			args = append(args, cids[min(i, len(cids)-1)].Bytes())
+		}
+		if err := r.query(qs[size], row, args...); err != nil {
+			return err
 		}
 	}
-	return rows.Err()
+	return nil
 }
 
 func (r *blockReader) sqlite() bool { return r.db.Client().Dialector.Name() == "sqlite" }
@@ -81,52 +125,76 @@ func (r *blockReader) sqlite() bool { return r.db.Client().Dialector.Name() == "
 // commit, the tree's root and the nodes down to where it wrote. They are next to
 // each other in the database, and most of them are what the next write needs.
 func (r *blockReader) readCommit(rev string) error {
-	last := ""
+	q := commitQuery
 	if r.sqlite() {
-		last = " ORDER BY rowid DESC" // the records come first, the commit last
+		q = commitQuerySQLite
 	}
-	// An import stores a whole repo with one rev.
-	return r.query("SELECT cid, value FROM blocks WHERE did = ? AND rev = ?"+last+" LIMIT 32", r.did, rev)
+	return r.query(q, r.keep, r.did, rev)
 }
 
-// The most blocks that one statement looks up.
-const maxBlockLookups = 256
+// An import stores a whole repo with one rev, hence the limit. In SQLite the
+// order is that of writing: the records come first, the commit last.
+var (
+	commitQuery       = sqliteread.NewQuery("SELECT cid, value FROM blocks WHERE did = ? AND rev = ? LIMIT 32")
+	commitQuerySQLite = sqliteread.NewQuery("SELECT cid, value FROM blocks WHERE did = ? AND rev = ? ORDER BY rowid DESC LIMIT 32")
+)
+
+// span is a subtree and the keys around it: "" at either end of the tree.
+type span struct {
+	node          cbor.CID
+	after, before string
+}
 
 // readTree reads all nodes of the tree at root, as far as they can be read, a
 // level at a time. It returns their CIDs. Loading the tree says what is wrong
-// with those that can't.
-func (r *blockReader) readTree(root cbor.CID) ([]cbor.CID, error) {
+// with those that can't. With keys it reads only the nodes that a change of those
+// keys needs.
+func (r *blockReader) readTree(root cbor.CID, keys []string) ([]cbor.CID, error) {
 	var nodes []cbor.CID
 	seen := map[cbor.CID]bool{root: true}
-	for level := []cbor.CID{root}; len(level) > 0; {
+	for level := []span{{node: root}}; len(level) > 0; {
+		from := len(nodes)
+		for _, s := range level {
+			nodes = append(nodes, s.node)
+		}
 		// PostgreSQL may answer a list of CIDs by going through all blocks of the
 		// account. There each node is a lookup.
 		if r.sqlite() {
-			for cids := range slices.Chunk(level, maxBlockLookups) {
-				raw := make([][]byte, len(cids))
-				for i, c := range cids {
-					raw[i] = c.Bytes()
-				}
-				if err := r.query("SELECT cid, value FROM blocks WHERE did = ? AND cid IN ?", r.did, raw); err != nil {
-					return nil, err
-				}
+			unread := slices.DeleteFunc(slices.Clone(nodes[from:]), func(c cbor.CID) bool { return r.blocks[c] != nil })
+			if err := r.lookUp(blockQueries, unread, r.keep); err != nil {
+				return nil, err
 			}
 		}
-		nodes = append(nodes, level...)
-		var below []cbor.CID
-		for _, c := range level {
-			n, err := repocore.ReadNode(r, c)
+		var below []span
+		for _, s := range level {
+			n, err := repocore.ReadNode(r, s.node)
 			if err != nil {
 				if r.ctx.Err() != nil {
 					return nil, r.ctx.Err()
 				}
 				continue
 			}
-			for _, child := range n.Children() {
-				if !seen[child] {
-					seen[child] = true
-					below = append(below, child)
+			child := func(c gt.Option[cbor.CID], after, before string) {
+				// The change of a key takes both of its neighbours.
+				touched := func(key string) bool { return key >= after && (before == "" || key <= before) }
+				if c.HasVal() && !seen[c.Val()] && (keys == nil || slices.ContainsFunc(keys, touched)) {
+					seen[c.Val()] = true
+					below = append(below, span{c.Val(), after, before})
 				}
+			}
+			after := s.after
+			for i, key := range n.Keys {
+				if i == 0 {
+					child(n.Data.Left, after, key)
+				} else {
+					child(n.Data.Entries[i-1].Right, after, key)
+				}
+				after = key
+			}
+			if last := len(n.Keys) - 1; last >= 0 {
+				child(n.Data.Entries[last].Right, after, s.before)
+			} else {
+				child(n.Data.Left, after, s.before)
 			}
 		}
 		level = below
@@ -137,40 +205,23 @@ func (r *blockReader) readTree(root cbor.CID) ([]cbor.CID, error) {
 // stored returns which of cids the account has a block of.
 func (r *blockReader) stored(cids []cbor.CID) (map[cbor.CID]bool, error) {
 	held := map[cbor.CID]bool{}
-	for _, c := range cids {
-		var n int
-		if err := r.db.Raw(r.ctx, "SELECT COUNT(*) FROM blocks WHERE did = ? AND cid = ?", nil, r.did, c.Bytes()).Scan(&n).Error; err != nil {
-			return nil, err
-		}
-		if n > 0 {
-			held[c] = true
-		}
-	}
-	return held, nil
+	err := r.lookUp(heldQueries, cids, func(rows *sqliteread.Rows) error {
+		c, err := cbor.ParseCIDBytes(rows.Bytes())
+		held[c] = true
+		return err
+	})
+	return held, err
 }
 
 // repeated returns the rows of repeated_records for those of cids that have one.
 func (r *blockReader) repeated(cids []cbor.CID) (map[cbor.CID]int32, error) {
 	counts := map[cbor.CID]int32{}
-	if len(cids) == 0 {
-		return counts, nil
-	}
-	raw := make([][]byte, len(cids))
-	for i, c := range cids {
-		raw[i] = c.Bytes()
-	}
-	var rows []models.RepeatedRecord
-	if err := r.db.Raw(r.ctx, "SELECT cid, links FROM repeated_records WHERE did = ? AND cid IN ?", nil, r.did, raw).Scan(&rows).Error; err != nil {
-		return nil, err
-	}
-	for _, row := range rows {
-		c, err := cbor.ParseCIDBytes(row.Cid)
-		if err != nil {
-			return nil, err
-		}
-		counts[c] = int32(row.Links)
-	}
-	return counts, nil
+	err := r.lookUp(repeatedQueries, cids, func(rows *sqliteread.Rows) error {
+		c, err := cbor.ParseCIDBytes(rows.Bytes())
+		counts[c] = int32(rows.Int())
+		return err
+	})
+	return counts, err
 }
 
 // repoWrite is a repo opened for one write. No opened tree outlives its write, so
@@ -193,7 +244,8 @@ type repoWrite struct {
 
 // openForWrite opens the repo at its head. With whole it reads and checks the
 // whole tree, and repairs it in memory if atmos refuses it: see prepareRepoRepair.
-func (rm *RepoMan) openForWrite(ctx context.Context, repo models.Repo, root cbor.CID, whole bool) (*repoWrite, error) {
+// keys are those that the write changes.
+func (rm *RepoMan) openForWrite(ctx context.Context, repo models.Repo, root cbor.CID, whole bool, keys []string) (*repoWrite, error) {
 	r := newBlockReader(ctx, rm.db, repo.Did)
 	if err := r.readCommit(repo.Rev); err != nil {
 		return nil, err
@@ -204,10 +256,16 @@ func (rm *RepoMan) openForWrite(ctx context.Context, repo models.Repo, root cbor
 	}
 	w := &repoWrite{base: r, reader: r, root: root, rev: repo.Rev}
 	if !whole {
+		// A single write finds most of its nodes in the last commit.
+		if len(keys) > 1 {
+			if _, err := r.readTree(commit.Data, keys); err != nil {
+				return nil, err
+			}
+		}
 		w.repo = &openedRepo{did: repo.Did, tree: mst.LoadTree(r, commit.Data), data: commit.Data, clock: repocore.ClockFor(commit.Rev)}
 		return w, nil
 	}
-	nodes, err := r.readTree(commit.Data)
+	nodes, err := r.readTree(commit.Data, nil)
 	if err != nil {
 		return nil, err
 	}
