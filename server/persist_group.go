@@ -107,13 +107,17 @@ type groupQueue struct {
 }
 
 // giveWay lets requests that are ready to go on hand in their commits before a group
-// begins. On few cores they otherwise don't get to it: whoever stores has the processor,
-// so nobody waits, and each commit has a transaction of its own.
+// begins. If Go has a single processor, they otherwise don't get to it: whoever stores
+// has it, so nobody waits, and each commit has a transaction of its own. With a second
+// one they hand them in meanwhile.
 //
 // The one who gives way comes back after all that is ready to run. If that is mostly
 // reads, a commit waits for them and hardly any others come. So this does it again only
 // if it was worth it, and otherwise tries after 1, 2, 4 ... groups.
 func (q *groupQueue) giveWay() {
+	if runtime.GOMAXPROCS(0) > 1 {
+		return
+	}
 	if q.skip > 0 {
 		q.skip--
 		return

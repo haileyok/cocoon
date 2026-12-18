@@ -306,6 +306,18 @@ func TestGivingWayOnlyWhileItIsWorthIt(t *testing.T) {
 	}
 }
 
+func TestGivingWayWithOneProcessorOnly(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
+	for processors, want := range map[int]bool{1: true, 2: false, 12: false} {
+		runtime.GOMAXPROCS(processors)
+		q := &groupQueue{led: true}
+		q.giveWay()
+		if gave := q.skipped > 0; gave != want { // nobody came, so it would skip the next one
+			t.Errorf("%d processors: gave way: %v, want %v", processors, gave, want)
+		}
+	}
+}
+
 // With one processor whoever stores first gives way to the others that are ready, so that
 // they are stored with it.
 func TestCommitsReadyAtOnceAreStoredTogether(t *testing.T) {
