@@ -1,11 +1,14 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/labstack/echo/v4"
@@ -122,6 +125,34 @@ var deleteAccountRule = limitRule{limits: []rateLimit{{deleteAccountWindow, dele
 func (s *Server) allowDeleteAccount(e echo.Context) bool {
 	now := s.limitNow()
 	return withinLimit(e, s.deleteAccountLimits.countClient(deleteAccountRule, "", e.RealIP(), now), now)
+}
+
+// fetchRule limits how many documents an address can have fetched by requests without
+// a login. Such a request names its issuer, or its app, and only that document says
+// whether it is genuine. The number is the reference PDS's limit for all requests of an
+// address, so nobody gets less than there.
+var fetchRule = limitRule{limits: []rateLimit{{5 * time.Minute, 3000}}}
+
+// limitFetches is the context for what comes before e's caller is known. An answer only
+// says how the client stands with fetchRule if it is refused by it.
+func (s *Server) limitFetches(e echo.Context) context.Context {
+	return untrusted.LimitFetches(e.Request().Context(), func() error {
+		now := s.limitNow()
+		if st := s.fetchLimits.countClient(fetchRule, "", e.RealIP(), now); !st.ok {
+			withinLimit(e, st, now)
+			return errRateLimited()
+		}
+		return nil
+	})
+}
+
+// tooManyFetches returns the answer that limitFetches gives as an error, if err is that.
+func tooManyFetches(err error) error {
+	var xe *xrpc.Error
+	if errors.As(err, &xe) && xe.Status == http.StatusTooManyRequests {
+		return xe
+	}
+	return nil
 }
 
 // Space notification limits, as in the reference PDS's notifyRepoUpdate and

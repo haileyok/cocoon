@@ -2,6 +2,7 @@ package untrusted
 
 import (
 	"io"
+	"strings"
 
 	"github.com/bluesky-social/gttp"
 )
@@ -17,4 +18,13 @@ func Read(r io.Reader) ([]byte, error) {
 		return nil, gttp.ErrResponseTooLarge
 	}
 	return b, err
+}
+
+// ShortText is s, or its beginning if it has more than n bytes, up to the last whole
+// character.
+func ShortText(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "") + "..."
 }

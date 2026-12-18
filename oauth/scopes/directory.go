@@ -220,7 +220,7 @@ func newCacheDirectory(inner directory, hitTTL, errTTL time.Duration) *cacheDire
 }
 
 func (d *cacheDirectory) LookupDID(ctx context.Context, did atmos.DID) (*identity.AtprotoIdentity, error) {
-	return lookup(ctx, d.cache, did.String(), d.hitTTL, d.errTTL, func() (*identity.AtprotoIdentity, error) {
+	return lookup(ctx, d.cache, did.String(), d.hitTTL, d.errTTL, func(ctx context.Context) (*identity.AtprotoIdentity, error) {
 		return d.Inner.LookupDID(ctx, did)
 	})
 }

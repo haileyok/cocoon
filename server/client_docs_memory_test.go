@@ -14,6 +14,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/haileyok/cocoon/internal/logging"
 	"github.com/haileyok/cocoon/internal/untrusted/untrustedtest"
@@ -112,6 +113,21 @@ func TestAttestingClientsKeepLittleMemory(t *testing.T) {
 		_, err := cachedClientDocument(ctx, func(context.Context, string) ([]byte, error) { return large, nil }, clients.metadata, "a", parseAttestingClient)
 		return err
 	})
+}
+
+// The answer names the address of an app's keys, which can be nearly as long as the app's
+// document.
+func TestRefusedAttestationsAreShort(t *testing.T) {
+	a := newAttestNet(t)
+	long := "https://keys.example.com/" + strings.Repeat("é", 100_000)
+	clientID, _ := attestRoutesApp(t, func(base string) map[string]any {
+		return map[string]any{"/client-metadata.json": attestClientMetadata(base+"/client-metadata.json", map[string]any{"jwks_uri": long})}
+	})
+	r := a.attestExchange(t, a.attestSpace(t, clientID), a.app.attest(t, a.hostAud(), attestOpts{iss: clientID}))
+	attestRejected(t, r, `Could not resolve client JWKS from "https://keys.example.com/éé`)
+	if len(r.raw) > 10_000 || !utf8.ValidString(r.message()) {
+		t.Errorf("%d bytes: %.300s", len(r.raw), r.raw)
+	}
 }
 
 // One that can't be read is fetched again the next time, so that its author can put it
