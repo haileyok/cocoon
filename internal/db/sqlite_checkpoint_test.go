@@ -14,6 +14,9 @@ func keepCheckpointed(t *testing.T, p *SQLitePool, pages int) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- p.KeepCheckpointed(ctx, pages) }()
+	for !p.kept.Load() {
+		time.Sleep(time.Millisecond)
+	}
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -125,6 +128,49 @@ func TestKeepCheckpointedWithOpenRead(t *testing.T) {
 	}
 	rows.Close()
 	writeUntilStartedOver(t, p)
+}
+
+// Who writes much waits for the checkpoints. An open read can hold those up, and
+// nobody else may write once it is done.
+func TestWaitForCheckpoint(t *testing.T) {
+	p := openWAL(t, "0")
+	writePages(t, p, 100)
+	waits := func(pages int) bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*checkpointPause)
+		defer cancel()
+		err := p.WaitForCheckpoint(ctx, pages)
+		if err != nil && ctx.Err() == nil {
+			t.Fatal(err)
+		}
+		return err != nil
+	}
+	if waits(50) {
+		t.Error("waits although nobody copies the WAL")
+	}
+	rows, err := p.QueryContext(t.Context(), "SELECT v FROM big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal(rows.Err())
+	}
+	writePages(t, p, 10)
+	keepCheckpointed(t, p, 50)
+	if !waits(50) {
+		t.Error("did not wait for the pages after an open read")
+	}
+	if waits(1000) {
+		t.Error("waits although the WAL is short enough")
+	}
+	rows.Close()
+	if waits(50) {
+		t.Error("still waits although nothing is in the way")
+	}
+	writePages(t, p, 1)
+	if total, _, err := p.checkpoint(t.Context(), "NOOP"); err != nil || total > 20 {
+		t.Errorf("the WAL has %d pages after the next write, so it did not start over: %v", total, err)
+	}
 }
 
 // A checkpoint doesn't wait for an open transaction, nor a transaction for it.

@@ -38,11 +38,16 @@ func bodyLimitForRoute(path string) int64 {
 	return defaultBodyLimit
 }
 
-func payloadTooLarge(e echo.Context) error {
+// closeAfterAnswer is for an answer to a request whose body isn't read.
+func closeAfterAnswer(e echo.Context) {
 	if e.Request().ProtoMajor == 1 {
 		// Otherwise net/http waits for the rest of the body before it answers.
 		e.Response().Header().Set("Connection", "close")
 	}
+}
+
+func payloadTooLarge(e echo.Context) error {
+	closeAfterAnswer(e)
 	return xrpc.Fail(e, http.StatusRequestEntityTooLarge, "PayloadTooLargeError", "request entity too large")
 }
 

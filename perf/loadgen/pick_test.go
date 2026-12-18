@@ -42,3 +42,20 @@ func TestPickerFollowsWeights(t *testing.T) {
 		})
 	}
 }
+
+func TestShuffledFollowsWeights(t *testing.T) {
+	heavy, light, none := &pclient.Account{Weight: 9}, &pclient.Account{Weight: 1}, &pclient.Account{}
+	p := newPicker([]*pclient.Account{light, none, heavy}, 1)
+	first := map[*pclient.Account]int{}
+	const n = 20_000
+	for range n {
+		got := p.shuffled()
+		if len(got) != 3 || got[2] != none {
+			t.Fatalf("%d accounts, want 3 with the one without weight last", len(got))
+		}
+		first[got[0]]++
+	}
+	if share := float64(first[heavy]) / n; math.Abs(share-0.9) > 0.02 {
+		t.Errorf("the heavy account came first in %.3f of the orders, want 0.9", share)
+	}
+}

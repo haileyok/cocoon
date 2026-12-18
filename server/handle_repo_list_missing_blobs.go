@@ -29,11 +29,13 @@ func (s *Server) handleListMissingBlobs(e echo.Context) error {
 		return xrpc.Write(e, err)
 	}
 	if err := s.indexPublicBlobs(ctx, did); err != nil {
-		return xrpc.InternalError(e, err)
+		return xrpc.Write(e, err)
 	}
-	blobs, err := s.missingBlobs(ctx, did, params.String("cursor"), params.Int("limit"))
+	blobs, err := readRepo(ctx, s, did, func() ([]ComAtprotoRepoListMissingBlobsRecordBlob, error) {
+		return s.missingBlobs(ctx, did, params.String("cursor"), params.Int("limit"))
+	})
 	if err != nil {
-		return xrpc.InternalError(e, fmt.Errorf("listing the missing blobs of %s: %w", did, err))
+		return xrpc.Write(e, fmt.Errorf("listing the missing blobs of %s: %w", did, err))
 	}
 	resp := ComAtprotoRepoListMissingBlobsResponse{Blobs: blobs}
 	if len(blobs) > 0 {
@@ -86,14 +88,21 @@ func (s *Server) missingBlobs(ctx context.Context, did, cursor string, limit int
 // name. It is complete for every account that existed at startup or has
 // written a record since; for the others it has next to nothing to do.
 func (s *Server) indexPublicBlobs(ctx context.Context, did string) error {
-	var complete bool
-	if err := s.db.Raw(ctx, "SELECT complete FROM public_blob_indices WHERE did = ?", nil, did).Scan(&complete).Error; err != nil {
+	complete, err := readRepo(ctx, s, did, func() (complete bool, err error) {
+		err = s.db.Raw(ctx, "SELECT complete FROM public_blob_indices WHERE did = ?", nil, did).Scan(&complete).Error
+		return complete, err
+	})
+	if err != nil {
 		return fmt.Errorf("reading the state of the blob index of %s: %w", did, err)
 	}
 	if complete {
 		return nil
 	}
-	defer s.lockRepoWrite(did)()
+	unlock, err := s.lockRepo(ctx, did)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := s.preparePublicBlobIndex(ctx, did); err != nil {
 		return fmt.Errorf("indexing the blobs of %s: %w", did, err)
 	}

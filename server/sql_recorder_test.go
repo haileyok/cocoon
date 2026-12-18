@@ -45,6 +45,7 @@ type recordedStmt struct {
 	// Request is false for statements from background goroutines.
 	Request bool `json:"request"`
 	args    []driver.NamedValue
+	stack   []string // as Site, but all of them
 }
 
 func (s recordedStmt) isWrite() bool {
@@ -92,7 +93,8 @@ func (r *sqlRecorder) stmt(c *recConn, query string, args []driver.NamedValue, s
 		s.Rows = 0 // SQLite reports the last write's count
 	}
 	s.Tables = sqlTables(s.Norm)
-	s.Site, s.Request = callSite()
+	s.stack, s.Request = callSite()
+	s.Site = s.stack[:min(len(s.stack), 4)]
 	for _, a := range args {
 		s.ArgBytes += valueBytes(a.Value)
 	}
@@ -159,8 +161,8 @@ func sqlTables(q string) []string {
 	return out
 }
 
-// callSite names the innermost cocoon functions on the calling goroutine's
-// stack, and whether it is serving an HTTP request.
+// callSite names the cocoon functions on the calling goroutine's stack, innermost
+// first, and tells whether it is serving an HTTP request.
 func callSite() (site []string, request bool) {
 	pcs := make([]uintptr, 96)
 	frames := runtime.CallersFrames(pcs[:runtime.Callers(4, pcs)])
@@ -170,7 +172,7 @@ func callSite() (site []string, request bool) {
 			request = true
 		}
 		name, ok := strings.CutPrefix(f.Function, "github.com/haileyok/cocoon/")
-		if ok && len(site) < 4 && !strings.HasSuffix(f.File, "_test.go") && !strings.Contains(name, "internal/db.(*DB)") {
+		if ok && !strings.HasSuffix(f.File, "_test.go") && !strings.Contains(name, "internal/db.(*DB)") {
 			site = append(site, strings.TrimPrefix(name, "server.")+" "+filepath.Base(f.File)+":"+strconv.Itoa(f.Line))
 		}
 		if !more {

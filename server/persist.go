@@ -235,41 +235,71 @@ func (p *DbPersister) insertEvent(ctx context.Context, tx *db.DB, e *firehose.Ev
 	}
 }
 
-func (p *DbPersister) Playback(ctx context.Context, since int64, cb func(*firehose.Event) error) error {
-	const pageSize = 500
+// What Playback has in memory at a time: so many events, and so many bytes of
+// them or a single larger one. An event can have 2 MB, and subscribeRepos, which
+// replays them, needs no login. Variables so tests can make them small.
+var playbackRows, playbackBytes = 500, 1 << 20
 
-	cursor := since
-	for {
+// Playback calls cb with the stored events after since, in order. No read is
+// open while cb runs, so it can take as long as it likes.
+func (p *DbPersister) Playback(ctx context.Context, since int64, cb func(*firehose.Event) error) error {
+	for more := true; more; {
+		var last int64
+		var err error
+		if last, more, err = p.playbackPage(ctx, since); err != nil {
+			return fmt.Errorf("failed to query events: %w", err)
+		}
+		if last == since {
+			return nil
+		}
 		var records []models.EventRecord
 		if err := p.Db.WithContext(ctx).
-			Where("seq > ?", cursor).
+			Where("seq > ? AND seq <= ?", since, last).
 			Order("seq asc").
-			Limit(pageSize).
 			Find(&records).Error; err != nil {
 			return fmt.Errorf("failed to query events: %w", err)
 		}
-
-		if len(records) == 0 {
-			return nil
-		}
-
-		for _, rec := range records {
+		for i := range records {
+			rec := &records[i]
 			evt, err := firehose.UnmarshalStored(rec.Type, rec.Data)
 			if err != nil {
 				return fmt.Errorf("failed to deserialize event %d: %w", rec.Seq, err)
 			}
-
+			rec.Data = nil // parts of evt point into it, so it goes when evt does
 			if err := cb(evt); err != nil {
 				return err
 			}
-
-			cursor = rec.Seq
 		}
-
-		if len(records) < pageSize {
-			return nil
-		}
+		// Not the last one read: what was there a moment ago may have expired.
+		since = last
 	}
+	return nil
+}
+
+// playbackPage returns the number of the last event in the page that starts
+// after since, and whether there are events after it. It asks for lengths only,
+// which neither database reads the data for. Reading the events themselves and
+// stopping at the limit would do on SQLite, but the driver for Postgres takes
+// in all the rows of a query before it lets go of it.
+func (p *DbPersister) playbackPage(ctx context.Context, since int64) (last int64, more bool, err error) {
+	rows, err := p.Db.WithContext(ctx).Raw("SELECT seq, length(data) FROM event_records WHERE seq > ? ORDER BY seq LIMIT ?", since, playbackRows+1).Rows()
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	last = since
+	for n, bytes := 0, 0; rows.Next(); n++ {
+		var seq int64
+		var size int
+		if err := rows.Scan(&seq, &size); err != nil {
+			return 0, false, err
+		}
+		if bytes += size; n > 0 && (n == playbackRows || bytes > playbackBytes) {
+			return last, true, nil
+		}
+		last = seq
+	}
+	return last, false, rows.Err()
 }
 
 // EventSeqRange reports the oldest and newest seq this host still retains.

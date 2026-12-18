@@ -211,7 +211,7 @@ func TestReadLocalLexiconPostgresConcurrentCommit(t *testing.T) {
 	// Force publication after the reader captures the old root, but before
 	// it reads the index or blocks. No timing sleeps or isolation assertions.
 	fired := false
-	if err := pg.Callback().Query().After("gorm:query").Register("local_lexicon_concurrent_commit", func(tx *gorm.DB) {
+	if err := watched(pg).Callback().Query().After("gorm:query").Register("local_lexicon_concurrent_commit", func(tx *gorm.DB) {
 		if !fired && tx.Statement.Table == "repos" {
 			fired = true
 			if err := copySnapshot(); err != nil {

@@ -162,7 +162,11 @@ func (s *Server) localRecordsFor(e echo.Context, repo *models.RepoActor, header 
 	if rev == "" || rev >= repo.Rev {
 		return &localRecords{}
 	}
-	local, err := s.recordsSince(e.Request().Context(), repo.Repo.Did, rev)
+	ctx, did := e.Request().Context(), repo.Repo.Did
+	if s.repoGates.isShut(did) {
+		return &localRecords{} // rather than keep the AppView's answer back
+	}
+	local, err := readRepo(ctx, s, did, func() (*localRecords, error) { return s.recordsSince(ctx, did, rev) })
 	if err != nil {
 		s.logMergeFailure(e, err)
 		return &localRecords{}

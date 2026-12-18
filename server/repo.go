@@ -355,6 +355,28 @@ func (s *Server) lockRepoWrite(did string) func() {
 	return mu.Unlock
 }
 
+// waitForRepoWrite is lockRepoWrite with a wait that ends with ctx. It costs a
+// goroutine. A lock that can be waited for like that, a channel, hands over to
+// whoever is next in line and not to whoever is running: several clients that
+// write to one account got 8% less done with it.
+func (s *Server) waitForRepoWrite(ctx context.Context, did string) (func(), error) {
+	locked := make(chan func())
+	go func() {
+		unlock := s.lockRepoWrite(did)
+		select {
+		case locked <- unlock:
+		case <-ctx.Done():
+			unlock()
+		}
+	}()
+	select {
+	case unlock := <-locked:
+		return unlock, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // treeGet is indigo's Tree.Get: an empty or over-long key is an error.
 func treeGet(t *mst.Tree, path string) (*cbor.CID, error) {
 	if len(path) == 0 || len(path) > 1024 {
@@ -385,7 +407,10 @@ func (rm *RepoMan) applyWritesSkipNoop(ctx context.Context, urepo models.Repo, w
 // applyWritesMode returns the result of each write and the commit, nil if
 // skipNoop found that there was nothing to commit.
 func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, writes []Op, swapCommit *repoSwap, authorize func(collection, action string) error, skipNoop bool) ([]ApplyWriteResult, *RepoCommit, error) {
-	unlock := rm.s.lockRepoWrite(urepo.Did)
+	unlock, err := rm.s.lockRepo(ctx, urepo.Did)
+	if err != nil {
+		return nil, nil, err
+	}
 	defer unlock()
 	// A taken-down account cannot write, and writes within this process are
 	// serialized by the write lock.
@@ -821,20 +846,6 @@ func storedBlobCids(record models.Record) ([]cidutil.Key, error) {
 	return cids, nil
 }
 
-func countBlobRefs(records []models.Record) (map[cidutil.Key]int, error) {
-	refs := make(map[cidutil.Key]int)
-	for _, record := range records {
-		cids, err := storedBlobCids(record)
-		if err != nil {
-			return nil, err
-		}
-		for _, c := range cids {
-			refs[c]++
-		}
-	}
-	return refs, nil
-}
-
 // Each transaction advances at most this many legacy records. Startup finishes
 // all batches before serving. The cursor and rows commit together, allowing a
 // failed upgrade to resume without treating a partial index as complete.
@@ -994,6 +1005,11 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 		if result.RowsAffected == 0 {
 			return nil
 		}
+		last = repo.Did
+		if s.repoGates.broken(repo.Did) {
+			// Its records are a mix of two repos. settleImport indexes them.
+			continue
+		}
 		// An older build that ran after this one changed records without
 		// maintaining the index: its revision no longer matches. Rebuild it
 		// rather than trust references that may be missing.
@@ -1018,7 +1034,6 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 		if err := s.preparePublicBlobIndex(ctx, repo.Did); err != nil {
 			return fmt.Errorf("indexing public blobs for %s: %w", repo.Did, err)
 		}
-		last = repo.Did
 	}
 }
 

@@ -407,6 +407,13 @@ func TestImportBlobRefsRollbackAndReplacement(t *testing.T) {
 			uploadTestBlob(t, s, account, "new")
 			mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("old"), Record: &old})
 			before := importState(t, s, account.Did)
+			// Going back writes the old record again. When it was written is then
+			// only known from its block.
+			for _, b := range before.Blocks {
+				if b.Rev == before.Repo.Rev {
+					before.Records[0].CreatedAt = b.Rev
+				}
+			}
 			if fail != "none" {
 				event := "UPDATE"
 				if fail == "public_blob_refs" {
@@ -419,6 +426,18 @@ func TestImportBlobRefsRollbackAndReplacement(t *testing.T) {
 			root, all, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/new"}, replacement)
 			status, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, all)))
 			if fail != "none" {
+				if fail == "public_blob_refs" {
+					// Going back failed too. It succeeds once the database works.
+					if !s.repoGates.broken(account.Did) {
+						t.Fatal("the repo is open to readers")
+					}
+				}
+				if err := s.db.Exec(context.Background(), "DROP TRIGGER fail_blob_import", nil).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := s.settleImports(context.Background()); err != nil {
+					t.Fatal(err)
+				}
 				if status != 500 || !reflect.DeepEqual(before, importState(t, s, account.Did)) {
 					t.Fatalf("failed import changed state: %d %s", status, msg)
 				}
@@ -494,7 +513,7 @@ func TestIndexRecordsConcurrentSQLiteWriter(t *testing.T) {
 	paused, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	if err := s.db.Client().Callback().Create().Before("gorm:create").Register("pause-index-insert", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Create().Before("gorm:create").Register("pause-index-insert", func(tx *gorm.DB) {
 		if tx.Statement.Table == "records" {
 			close(paused)
 			select {
@@ -562,7 +581,7 @@ func TestUploadPublicationSerializesWithImport(t *testing.T) {
 	paused, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	if err := s.db.Client().Callback().Create().Before("gorm:create").Register("pause-upload-publication", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Create().Before("gorm:create").Register("pause-upload-publication", func(tx *gorm.DB) {
 		if tx.Statement.Table == "blobs" {
 			close(paused)
 			select {

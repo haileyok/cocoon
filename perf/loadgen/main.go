@@ -311,13 +311,15 @@ func (lg *loadgen) withConsumers(ctx context.Context, n int, fn func()) {
 	wg.Wait()
 }
 
-// timed runs fn and records it under name. Context cancellation at the end
-// of the run is not counted as an error.
+// timed runs fn and records it under name. A request cut off by the end of the
+// run is not an error, but how long it had waited is kept: if the server stands
+// still, those are the only requests that show it.
 func (lg *loadgen) timed(ctx context.Context, name string, fn func() (int64, error)) error {
 	t := time.Now()
 	n, err := fn()
 	d := time.Since(t)
 	if err != nil && ctx.Err() != nil {
+		lg.stats.cutOff(d)
 		return err
 	}
 	lg.stats.record(name, d, n, err)
@@ -355,8 +357,11 @@ type opStats struct {
 type stats struct {
 	mu  sync.Mutex
 	ops map[string]*opStats
-	ok  atomic.Int64
-	bad atomic.Int64
+	// Requests still unanswered at the end, and the longest wait among them.
+	cut    int
+	cutMax time.Duration
+	ok     atomic.Int64
+	bad    atomic.Int64
 }
 
 func newStats() *stats { return &stats{ops: map[string]*opStats{}} }
@@ -430,6 +435,10 @@ type summary struct {
 	TotalErrors int64       `json:"totalErrors"`
 	OKPerSec    float64     `json:"okPerSec"`
 	Ops         []opSummary `json:"ops"`
+	// CutOff requests had no answer when the run ended; the longest had waited
+	// CutOffMaxMs. They are in no percentile.
+	CutOff      int     `json:"cutOff"`
+	CutOffMaxMs float64 `json:"cutOffMaxMs"`
 	// Server is what the server process used, with -server-pid.
 	Server map[string]float64 `json:"server,omitempty"`
 	Extra  map[string]any     `json:"extra,omitempty"`
@@ -443,10 +452,18 @@ func pct(xs []time.Duration, p float64) float64 {
 	return float64(xs[i].Microseconds()) / 1000
 }
 
+func (s *stats) cutOff(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cut++
+	s.cutMax = max(s.cutMax, d)
+}
+
 func (s *stats) summary(cfg config, elapsed time.Duration) *summary {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sum := &summary{Workload: cfg.workload, Duration: elapsed.Round(time.Millisecond).String(), Concurrency: cfg.concurrency, Extra: map[string]any{}}
+	sum := &summary{Workload: cfg.workload, Duration: elapsed.Round(time.Millisecond).String(), Concurrency: cfg.concurrency, Extra: map[string]any{},
+		CutOff: s.cut, CutOffMaxMs: float64(s.cutMax) / float64(time.Millisecond)}
 	for name, o := range s.ops {
 		sort.Slice(o.lat, func(i, j int) bool { return o.lat[i] < o.lat[j] })
 		os := opSummary{
@@ -470,6 +487,7 @@ func (s *stats) summary(cfg config, elapsed time.Duration) *summary {
 
 func (s *summary) print() {
 	fmt.Printf("\n== %s: %s, concurrency %d: %d ok (%.1f/s), %d errors\n", s.Workload, s.Duration, s.Concurrency, s.TotalOK, s.OKPerSec, s.TotalErrors)
+	fmt.Printf("%d requests were cut off at the end, the longest after %.1f ms\n", s.CutOff, s.CutOffMaxMs)
 	fmt.Printf("%-34s %9s %9s %9s %9s %9s %9s %8s %7s\n", "op", "count", "per_sec", "p50_ms", "p90_ms", "p99_ms", "max_ms", "MB/s", "errors")
 	for _, o := range s.Ops {
 		fmt.Printf("%-34s %9d %9.1f %9.2f %9.2f %9.2f %9.1f %8.2f %7d\n", o.Op, o.Count, o.PerSec, o.P50ms, o.P90ms, o.P99ms, o.MaxMs, o.MBPerSec, o.Errors)

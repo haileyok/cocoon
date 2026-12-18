@@ -196,7 +196,7 @@ func TestEventSeqRangeReadsTheEndsOnly(t *testing.T) {
 	capture := func(tx *gorm.DB) { query = tx.Statement.SQL.String() }
 	for _, p := range []interface {
 		Register(string, func(*gorm.DB)) error
-	}{gdb.Callback().Row().After("gorm:row"), gdb.Callback().Query().After("gorm:query"), gdb.Callback().Raw().After("gorm:raw")} {
+	}{watched(gdb).Callback().Row().After("gorm:row"), watched(gdb).Callback().Query().After("gorm:query"), watched(gdb).Callback().Raw().After("gorm:raw")} {
 		if err := p.Register("test:capture", capture); err != nil {
 			t.Fatal(err)
 		}
@@ -223,6 +223,8 @@ func TestSubscribeReposFromTheStart(t *testing.T) {
 		}
 		restart := func() {
 			t.Helper()
+			// A handler goes on after its first frame, and reads s.evtman then.
+			s.relayStreams.handlers.Wait()
 			var err error
 			if s.evtpersister, err = NewDbPersister(s.db.Client(), time.Hour); err != nil {
 				t.Fatal(err)

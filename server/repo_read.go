@@ -1,12 +1,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos/cbor"
@@ -117,16 +119,27 @@ func (r *servedRepo) head() (cbor.CID, error) {
 // getServedRepo reads the account with the DID, whatever its status, or
 // returns gorm.ErrRecordNotFound.
 func (s *Server) getServedRepo(ctx context.Context, did string) (*servedRepo, error) {
-	var r servedRepo
-	if err := s.db.Raw(ctx, `SELECT r.did, a.handle, r.rev, r.root, r.since_floor, r.deactivated, r.takedown_ref
-		FROM repos r LEFT JOIN actors a ON a.did = r.did WHERE r.did = ?`, nil, did).Scan(&r).Error; err != nil {
+	rows, err := s.db.ReadAll(ctx, servedRepoQuery, did)
+	if err != nil {
 		return nil, err
 	}
-	if r.Did == "" {
+	defer rows.Close()
+	if !rows.Next() {
 		return nil, gorm.ErrRecordNotFound
 	}
-	return &r, nil
+	return &servedRepo{
+		Did:         rows.String(),
+		Handle:      rows.String(),
+		Rev:         rows.String(),
+		Root:        bytes.Clone(rows.Bytes()),
+		SinceFloor:  rows.String(),
+		Deactivated: rows.Bool(),
+		TakedownRef: rows.StringPtr(),
+	}, nil
 }
+
+var servedRepoQuery = sqliteread.NewQuery(`SELECT r.did, a.handle, r.rev, r.root, r.since_floor, r.deactivated, r.takedown_ref
+	FROM repos r LEFT JOIN actors a ON a.did = r.did WHERE r.did = ?`)
 
 // hostedRepo returns the account that ident, a DID or a handle, names, whatever
 // its status, or the error to answer with.

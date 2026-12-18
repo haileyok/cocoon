@@ -15,10 +15,11 @@
 # with data and blobs on disk, rate limits off and logs at info, as cocoon has
 # them here. Telemetry is left out: it costs CPU and has nowhere to send. Its
 # hostname is not localhost, which would need dev mode, where it also checks every
-# answer against its schema.
+# answer against its schema. Its event stream goes back 72 hours, as far as cocoon
+# keeps events, and not its default of 24.
 #
-# Environment: PERF_DIR, RUN_DIR, PORT, PLC_PORT, CPUS, LOAD_CPUS and LOG_LEVEL as
-# in run-cocoon.sh, and
+# Environment: PERF_DIR, RUN_DIR, PORT, PLC_PORT, CPUS, LOAD_CPUS, LOG_LEVEL and
+# MEM_LIMIT as in run-cocoon.sh, and
 #   REF_DIR    checkout of atproto, built by conformance/pair/build-ref.sh
 #              (default ~/cocoon-perf/conformance/atproto)
 #   REF_ENV    extra environment, e.g. "PDS_BSKY_APP_VIEW_URL=https://appview.zz ..."
@@ -49,6 +50,7 @@ start() {
 	[[ -n ${CPUS:-} ]] && pin=(taskset -c "$CPUS")
 	(
 		cd "$REF_DIR/services/pds"
+		limit_memory
 		env -i PATH="$NODE_DIR:/usr/bin:/bin" HOME="$HOME" NODE_ENV=production UV_USE_IO_URING=0 \
 			LOG_ENABLED=true LOG_LEVEL="$LOG_LEVEL" \
 			PDS_PORT="$PORT" PDS_HOSTNAME=pds.perf.test \
@@ -59,7 +61,7 @@ start() {
 			PDS_BLOBSTORE_DISK_LOCATION="$STATE/blobs" PDS_BLOBSTORE_DISK_TMP_LOCATION="$STATE/blobs-tmp" \
 			PDS_DID_PLC_URL="http://plc.zz:$PLC_PORT" PDS_DISABLE_SSRF_PROTECTION=true \
 			PDS_CONTACT_EMAIL_ADDRESS=perf@perf.test PDS_INVITE_REQUIRED=false \
-			PDS_RATE_LIMITS_ENABLED=false \
+			PDS_RATE_LIMITS_ENABLED=false PDS_REPO_BACKFILL_LIMIT_MS=259200000 \
 			${REF_ENV:-} \
 			"${pin[@]}" node --enable-source-maps ${REF_NODE:-} index.ts >>"$RUN_DIR/ref.log" 2>&1 &
 		echo $! >"$RUN_DIR/ref.pid"
@@ -76,7 +78,7 @@ save) save "${2:-}" ;;
 restore) restore "${2:-}" ;;
 reset) reset ;;
 *)
-	sed -n '2,28p' "$0"
+	sed -n '2,29p' "$0"
 	exit 2
 	;;
 esac

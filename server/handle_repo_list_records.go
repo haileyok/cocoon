@@ -2,25 +2,12 @@ package server
 
 import (
 	"fmt"
-	"net/http"
 
-	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
-	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
-
-type ComAtprotoRepoListRecordsResponse struct {
-	Cursor  *string                               `json:"cursor,omitempty"`
-	Records []ComAtprotoRepoListRecordsRecordItem `json:"records"`
-}
-
-type ComAtprotoRepoListRecordsRecordItem struct {
-	Uri   string         `json:"uri"`
-	Cid   string         `json:"cid"`
-	Value map[string]any `json:"value"`
-}
 
 func (s *Server) handleListRecords(e echo.Context) error {
 	params, err := xrpc.GetParams(e, "com.atproto.repo.listRecords")
@@ -41,48 +28,77 @@ func (s *Server) handleListRecords(e echo.Context) error {
 		return xrpc.Write(e, err)
 	}
 
-	order, after := "DESC", "<"
-	if params.Bool("reverse") {
-		order, after = "ASC", ">"
-	}
-	query, args := "SELECT * FROM records WHERE did = ? AND nsid = ? AND "+recordNotTakenDown, []any{repo.Did, params.String("collection"), repo.Did}
+	collection := params.String("collection")
+	which := recordsQuery{reverse: params.Bool("reverse")}
+	args := []any{repo.Did, collection, repo.Did}
 	if cursor := params.String("cursor"); cursor != "" {
-		query, args = query+" AND rkey "+after+" ?", append(args, cursor)
+		which.after, args = true, append(args, cursor)
 	}
-	query, args = query+" ORDER BY rkey "+order+" LIMIT ?", append(args, params.Int("limit"))
+	args = append(args, params.Int("limit"))
 
-	var records []models.Record
-	if err := s.db.Raw(e.Request().Context(), query, nil, args...).Scan(&records).Error; err != nil {
-		return xrpc.InternalError(e, fmt.Errorf("listing records: %w", err))
+	ctx := e.Request().Context()
+	rows, err := readRepo(ctx, s, repo.Did, func() (*sqliteread.Rows, error) {
+		return s.db.ReadAll(ctx, recordsQueries[which], args...)
+	})
+	if err != nil {
+		return xrpc.Write(e, fmt.Errorf("listing records: %w", err))
 	}
+	defer rows.Close()
 
-	items := []ComAtprotoRepoListRecordsRecordItem{}
-	for _, r := range records {
-		val, err := lexdata.DecodeStoredRecord(r.Value)
-		if err != nil {
-			// Written by an older version and refused by the current reader
-			// (see storedBlobCids). Leave it out rather than fail the page;
-			// the cursor still advances past it.
-			s.logger.Warn("skipping unreadable stored record", "did", r.Did, "collection", r.Nsid, "rkey", r.Rkey, "error", err)
-			continue
+	return xrpc.JSONFrom(e, func(b []byte) ([]byte, error) {
+		b = append(b, '{')
+		// Records are ordered by rkey, and the cursor is the last one's rkey,
+		// as in the reference PDS.
+		var last []byte
+		for rows.Next() {
+			last = rows.Bytes()
+			rows.Skip(2)
 		}
-
-		items = append(items, ComAtprotoRepoListRecordsRecordItem{
-			Uri:   "at://" + r.Did + "/" + r.Nsid + "/" + r.Rkey,
-			Cid:   r.Cid,
-			Value: val,
-		})
-	}
-
-	// Records are ordered by rkey, and the cursor is the last one's rkey, as
-	// in the reference PDS.
-	var newcursor *string
-	if len(records) > 0 {
-		newcursor = to.StringPtr(records[len(records)-1].Rkey)
-	}
-
-	return e.JSON(http.StatusOK, ComAtprotoRepoListRecordsResponse{
-		Cursor:  newcursor,
-		Records: items,
+		rows.Rewind()
+		if rows.Len() > 0 {
+			b = append(b, `"cursor":`...)
+			b = lexdata.AppendJSONString(b, last)
+			b = append(b, ',')
+		}
+		b = append(b, `"records":[`...)
+		uris := newRecordURIs(repo.Did, collection)
+		for first := true; rows.Next(); {
+			rkey, cid, value := rows.Bytes(), rows.Bytes(), rows.Bytes()
+			before := b
+			if !first {
+				b = append(b, ',')
+			}
+			var err error
+			if b, err = appendRecord(b, uris.of(rkey), cid, value); err != nil {
+				// Written by an older version and refused by the current reader
+				// (see storedBlobCids). Leave it out rather than fail the page;
+				// the cursor still advances past it.
+				s.logger.Warn("skipping unreadable stored record", "did", repo.Did, "collection", collection, "rkey", string(rkey), "error", err)
+				b = before
+				continue
+			}
+			first = false
+		}
+		return append(b, ']', '}'), nil
 	})
 }
+
+// recordsQuery is which of listRecords' queries it is. Its arguments are the
+// DID, the collection, the DID, the cursor if after is set, and the limit.
+type recordsQuery struct{ reverse, after bool }
+
+var recordsQueries = func() map[recordsQuery]*sqliteread.Query {
+	m := map[recordsQuery]*sqliteread.Query{}
+	for _, which := range []recordsQuery{{false, false}, {false, true}, {true, false}, {true, true}} {
+		order, after := "DESC", "<"
+		if which.reverse {
+			order, after = "ASC", ">"
+		}
+		q := "SELECT rkey, cid, value FROM records WHERE did = ? AND nsid = ? AND " + recordNotTakenDown
+		if which.after {
+			q += " AND rkey " + after + " ?"
+		}
+		m[which] = sqliteread.NewQuery(q + " ORDER BY rkey " + order + " LIMIT ?")
+	}
+	return m
+}()

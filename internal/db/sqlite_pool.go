@@ -3,11 +3,14 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"regexp"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"gorm.io/gorm"
 )
 
@@ -27,12 +30,47 @@ type SQLitePool struct {
 	*sql.DB
 	turn    chan struct{} // holds one while someone has the turn
 	maxWait time.Duration
-	wrote   chan struct{} // holds one: a writer has ended since this was last received
+	wrote   chan struct{} // holds one: there may be something for KeepCheckpointed to do
+	kept    atomic.Bool   // KeepCheckpointed was called
+
+	readerMu     sync.RWMutex
+	readers      *sqliteread.Pool // for DB.ReadAll; nil unless the database is a file
+	readersKnown bool             // readers is what it will be
 }
 
 // NewSQLitePool returns a pool of db's connections.
 func NewSQLitePool(db *sql.DB) *SQLitePool {
 	return &SQLitePool{DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait, wrote: make(chan struct{}, 1)}
+}
+
+// OpenSQLitePool returns a pool for the database dsn of the named driver. When
+// its sql.DB is closed, the connections for DB.ReadAll are too.
+func OpenSQLitePool(driverName, dsn string) (*SQLitePool, error) {
+	named, err := sql.Open(driverName, dsn)
+	if err != nil {
+		return nil, err
+	}
+	c := &sqliteConnector{driver: named.Driver(), dsn: dsn}
+	if err := named.Close(); err != nil { // it has opened nothing yet
+		return nil, err
+	}
+	c.pool = NewSQLitePool(sql.OpenDB(c))
+	return c.pool, nil
+}
+
+type sqliteConnector struct {
+	driver driver.Driver
+	dsn    string
+	pool   *SQLitePool
+}
+
+func (c *sqliteConnector) Connect(context.Context) (driver.Conn, error) { return c.driver.Open(c.dsn) }
+func (c *sqliteConnector) Driver() driver.Driver                        { return c.driver }
+
+// Close is called by sql.DB.Close.
+func (c *sqliteConnector) Close() error {
+	c.pool.closeReaders()
+	return nil
 }
 
 // take waits for the turn. Whoever asks first gets it first.
@@ -49,9 +87,14 @@ func (p *SQLitePool) take(ctx context.Context) error {
 	}
 }
 
-// end gives the turn back and tells KeepCheckpointed.
+// end gives the turn back.
 func (p *SQLitePool) end() {
 	<-p.turn
+	p.wake()
+}
+
+// wake makes KeepCheckpointed look at the WAL.
+func (p *SQLitePool) wake() {
 	select {
 	case p.wrote <- struct{}{}:
 	default:

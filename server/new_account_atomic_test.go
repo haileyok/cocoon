@@ -62,7 +62,7 @@ func TestNewAccountIsWholeAndAnnounced(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				if fault == "client gone" {
-					if err := s.db.Client().Callback().Create().After("gorm:create").Register("test:disconnect", func(tx *gorm.DB) {
+					if err := watched(s.db.Client()).Callback().Create().After("gorm:create").Register("test:disconnect", func(tx *gorm.DB) {
 						if tx.Statement.Table == "repos" {
 							cancel()
 						}

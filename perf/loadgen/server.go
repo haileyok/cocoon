@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -17,7 +19,8 @@ import (
 type serverSample struct {
 	at           time.Time
 	userS, sysS  float64
-	writeBytes   float64
+	writeCalls   float64 // bytes passed to write calls
+	deviceWrites float64 // bytes written to the disk by everybody
 	readBytes    float64
 	mallocs      float64
 	allocBytes   float64
@@ -80,14 +83,18 @@ func (w *serverWatch) stop(ok int64) map[string]float64 {
 	wall := last.at.Sub(w.first.at).Seconds()
 	cpu := last.userS + last.sysS - w.first.userS - w.first.sysS
 	out := map[string]float64{
-		"cpuCores":          cpu / wall,
-		"cpuMsPerOp":        cpu * 1000 / n,
-		"userMsPerOp":       (last.userS - w.first.userS) * 1000 / n,
-		"sysMsPerOp":        (last.sysS - w.first.sysS) * 1000 / n,
-		"diskWriteKBPerOp":  (last.writeBytes - w.first.writeBytes) / 1024 / n,
-		"diskWriteMBPerSec": (last.writeBytes - w.first.writeBytes) / 1e6 / wall,
-		"diskReadMB":        (last.readBytes - w.first.readBytes) / 1e6,
-		"maxWALMB":          float64(w.maxWAL) / 1e6,
+		"cpuCores":    cpu / wall,
+		"cpuMsPerOp":  cpu * 1000 / n,
+		"userMsPerOp": (last.userS - w.first.userS) * 1000 / n,
+		"sysMsPerOp":  (last.sysS - w.first.sysS) * 1000 / n,
+		// Not write_bytes of /proc/PID/io: that adds the whole folio for each
+		// page that gets dirty in it, up to 30 times what reaches the disk.
+		// Write calls include answers and events. The device's figure is what
+		// the disk got, but from all processes.
+		"writeCallKBPerOp":   (last.writeCalls - w.first.writeCalls) / 1024 / n,
+		"deviceWriteKBPerOp": (last.deviceWrites - w.first.deviceWrites) / 1024 / n,
+		"diskReadMB":         (last.readBytes - w.first.readBytes) / 1e6,
+		"maxWALMB":           float64(w.maxWAL) / 1e6,
 	}
 	for k, v := range procStatus(w.pid) {
 		out[k] = v
@@ -118,17 +125,38 @@ func (w *serverWatch) sample() serverSample {
 			k, v, _ := strings.Cut(strings.TrimSpace(line), ": ")
 			n, _ := strconv.ParseFloat(v, 64)
 			switch k {
-			case "write_bytes":
-				s.writeBytes = n
+			case "wchar":
+				s.writeCalls = n
 			case "read_bytes":
 				s.readBytes = n
 			}
 		}
 	}
+	s.deviceWrites = deviceWrites(filepath.Dir(w.walPath))
 	if w.metrics != "" {
 		w.memStats(&s)
 	}
 	return s
+}
+
+// deviceWrites returns the bytes written so far to the disk that holds dir, or
+// 0 if it isn't a disk of its own in /proc/diskstats.
+func deviceWrites(dir string) float64 {
+	var st syscall.Stat_t
+	b, err := os.ReadFile("/proc/diskstats")
+	if err != nil || syscall.Stat(dir, &st) != nil {
+		return 0
+	}
+	// As gnu_dev_major and gnu_dev_minor in makedev(3).
+	major := strconv.FormatUint(st.Dev>>8&0xfff|st.Dev>>32&^0xfff, 10)
+	minor := strconv.FormatUint(st.Dev&0xff|st.Dev>>12&^0xff, 10)
+	for line := range strings.Lines(string(b)) {
+		if f := strings.Fields(line); len(f) > 9 && f[0] == major && f[1] == minor {
+			sectors, _ := strconv.ParseFloat(f[9], 64)
+			return sectors * 512
+		}
+	}
+	return 0
 }
 
 // memStats reads runtime.MemStats from the end of the text heap profile,
