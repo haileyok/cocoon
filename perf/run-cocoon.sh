@@ -21,6 +21,8 @@
 #   COCOON_BIN cocoon binary to run (default $PERF_DIR/bin/cocoon)
 #   COCOON_ENV extra environment for cocoon, e.g. "GOGC=200 GODEBUG=gctrace=1"
 #   GOMAXPROCS passed through to cocoon if set
+#   LOG_DIR    where the server's log goes instead (default RUN_DIR). On the disk that holds the data
+#              a request can wait in writing its log for what others write there
 #   LOG_LEVEL  cocoon log level (default info, as in production)
 #   MEM_LIMIT  most memory for the server, with its page cache, e.g. 12G (only
 #              under perf/net.sh)
@@ -28,7 +30,7 @@ set -euo pipefail
 
 . "$(dirname "$0")/lib.sh"
 METRICS_PORT=${METRICS_PORT:-2584}
-LOG_LEVEL=${LOG_LEVEL:-info}
+LOG_LEVEL=${LOG_LEVEL:-info} LOG_DIR=${LOG_DIR:-$RUN_DIR}
 COCOON_BIN=${COCOON_BIN:-$BIN/cocoon}
 HOSTNAME_=localhost:$PORT
 
@@ -84,11 +86,11 @@ start() {
 			COCOON_LOG_LEVEL="$LOG_LEVEL" \
 			METRICS_LISTEN_ADDRESS="127.0.0.1:$METRICS_PORT" \
 			${COCOON_ENV:-} \
-			"${pin[@]}" "$COCOON_BIN" run >>"$RUN_DIR/cocoon.log" 2>&1 &
+			"${pin[@]}" "$COCOON_BIN" run >>"$LOG_DIR/cocoon.log" 2>&1 &
 		echo $! >"$RUN_DIR/cocoon.pid"
 	)
 	wait_http "http://127.0.0.1:$PORT/xrpc/_health"
-	echo "cocoon pid $(cat "$RUN_DIR/cocoon.pid") on http://127.0.0.1:$PORT (pidfile $RUN_DIR/cocoon.pid, log $RUN_DIR/cocoon.log)"
+	echo "cocoon pid $(cat "$RUN_DIR/cocoon.pid") on http://127.0.0.1:$PORT (pidfile $RUN_DIR/cocoon.pid, log $LOG_DIR/cocoon.log)"
 }
 
 case ${1:-} in

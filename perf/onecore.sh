@@ -30,14 +30,15 @@ cores=${CORES:-1}
 export PERF_DIR=${ONE_DIR:-$HOME/cocoon-perf/passthrough/one}
 if [[ ${TRIAL:-} ]]; then
 	export PERF_DIR=/dev/shm/cocoon-passthrough/one CPUS=8-$((7 + cores)) LOAD_CPUS=0-7,24-31 NET_NAME=onecore-trial
-	export NET_MOUNTS=/dev/shm/cocoon-passthrough:/dev/shm/cocoon-passthrough
 else
 	[[ -n ${COCOON_BENCH:-} ]] || { echo "only inside bench.sh, or with TRIAL=1" >&2; exit 1; }
 	read -r CPUS LOAD_CPUS < <(perf/quietcores.sh "$cores" 60 12-23)
 	export CPUS LOAD_CPUS NET_NAME=onecore
 fi
+# The servers' logs go to memory: on the disk that holds the data, requests would wait for others' writes.
+export LOG_DIR=/dev/shm/cocoon-passthrough/logs/$NET_NAME NET_MOUNTS=/dev/shm/cocoon-passthrough:/dev/shm/cocoon-passthrough
 export RUN_DIR=$PERF_DIR/run DUR=${DUR:-4s} WARMUP=${WARMUP:-1s} FROM=${FROM:-1}
-mkdir -p "$PERF_DIR/bin" "$PERF_DIR/snapshots"
+mkdir -p "$PERF_DIR/bin" "$PERF_DIR/snapshots" "$LOG_DIR"
 for x in abstat appviewstub loadgen plcstub s3stub snapsync; do go build -o "$PERF_DIR/bin/$x" "./perf/$x"; done
 snap=${SNAP:-$HOME/cocoon-perf/scale/snapshots/cocoon-2kc}
 for s in "$snap" "$HOME/cocoon-perf/scale/snapshots/ref-2kc"; do ln -sfn "$s" "$PERF_DIR/snapshots/"; done
@@ -98,7 +99,7 @@ if [[ ${SYNCS:-} ]]; then
 	perf/syncs.sh & syncs=$!
 	export LOADGEN_FLAGS="-window $RUN_DIR/window"
 fi
-date -u +"%FT%TZ, server on CPUs $CPUS, load on $LOAD_CPUS, ${DUR} a run"
+date -u +"%FT%TZ, server on CPUs $CPUS, load on $LOAD_CPUS, ${DUR} a run, logs in $LOG_DIR"
 hook=(); [[ -z ${HOOK:-} ]] || hook=(HOOK="$HOOK"); [[ -z ${ANSWERS:-} ]] || hook=(HOOK="$PWD/perf/answers.py ask")
 perf/net.sh env BY=lines.sh FROM="$FROM" "${hook[@]}" "${only[@]}" perf/pt.sh "$tag" "$rounds" "$lines" "${args[@]}"
 [[ -z ${ANSWERS:-} ]] || for b in "$@"; do echo "ref and ${b%%=*}:"; python3 -I perf/answers.py compare ref "${b%%=*}"; done

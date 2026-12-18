@@ -18,7 +18,7 @@
 # answer against its schema. Its event stream goes back 72 hours, as far as cocoon
 # keeps events, and not its default of 24.
 #
-# Environment: PERF_DIR, RUN_DIR, PORT, PLC_PORT, CPUS, LOAD_CPUS, LOG_LEVEL and
+# Environment: PERF_DIR, RUN_DIR, PORT, PLC_PORT, CPUS, LOAD_CPUS, LOG_DIR, LOG_LEVEL and
 # MEM_LIMIT as in run-cocoon.sh, and
 #   REF_DIR    checkout of atproto, built by conformance/pair/build-ref.sh
 #              (default ~/cocoon-perf/conformance/atproto)
@@ -28,7 +28,7 @@
 set -euo pipefail
 
 . "$(dirname "$0")/lib.sh"
-LOG_LEVEL=${LOG_LEVEL:-info}
+LOG_LEVEL=${LOG_LEVEL:-info} LOG_DIR=${LOG_DIR:-$RUN_DIR}
 REF_DIR=${REF_DIR:-$HOME/cocoon-perf/conformance/atproto}
 NODE_DIR=${NODE_DIR:-$(dirname "$(readlink -f "$(command -v node)")")}
 
@@ -63,11 +63,11 @@ start() {
 			PDS_CONTACT_EMAIL_ADDRESS=perf@perf.test PDS_INVITE_REQUIRED=false \
 			PDS_RATE_LIMITS_ENABLED=false PDS_REPO_BACKFILL_LIMIT_MS=259200000 \
 			${REF_ENV:-} \
-			"${pin[@]}" node --enable-source-maps ${REF_NODE:-} index.ts >>"$RUN_DIR/ref.log" 2>&1 &
+			"${pin[@]}" node --enable-source-maps ${REF_NODE:-} index.ts >>"$LOG_DIR/ref.log" 2>&1 &
 		echo $! >"$RUN_DIR/ref.pid"
 	)
 	wait_http "http://127.0.0.1:$PORT/xrpc/_health"
-	echo "reference pid $(cat "$RUN_DIR/ref.pid") on http://127.0.0.1:$PORT (pidfile $RUN_DIR/ref.pid, log $RUN_DIR/ref.log)"
+	echo "reference pid $(cat "$RUN_DIR/ref.pid") on http://127.0.0.1:$PORT (pidfile $RUN_DIR/ref.pid, log $LOG_DIR/ref.log)"
 }
 
 case ${1:-} in

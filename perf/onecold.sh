@@ -21,8 +21,10 @@ cores=${CORES:-1} S=$HOME/cocoon-perf/scale K=$HOME/cocoon-perf/perf-profile
 export PERF_DIR=${ONE_DIR:-$HOME/cocoon-perf/passthrough/one} NET_NAME=onecore LIVE_DIR=$S/live MEM_LIMIT=12G WRITE_MB=200
 read -r CPUS LOAD_CPUS < <(perf/quietcores.sh "$cores" 60 12-23)
 export CPUS LOAD_CPUS
+# The servers' logs go to memory: on the disk that holds the data, requests would wait for others' writes.
+export LOG_DIR=/dev/shm/cocoon-passthrough/logs/$NET_NAME NET_MOUNTS=/dev/shm/cocoon-passthrough:/dev/shm/cocoon-passthrough
 export RUN_DIR=$PERF_DIR/run DUR=400s WARMUP=0s FROM=${FROM:-1}
-mkdir -p "$PERF_DIR/bin" "$PERF_DIR/snapshots"
+mkdir -p "$PERF_DIR/bin" "$PERF_DIR/snapshots" "$LOG_DIR"
 for x in abstat appviewstub loadgen plcstub s3stub snapsync; do go build -o "$PERF_DIR/bin/$x" "./perf/$x"; done
 coc=cocoon-100k-checked
 for s in $coc ref-100k; do ln -sfn "$(readlink -f "$S/snapshots/$s")" "$PERF_DIR/snapshots/$s"; done
@@ -53,7 +55,7 @@ if [[ ${SYNCS:-} ]]; then
 	perf/syncs.sh & syncs=$!
 	export LOADGEN_FLAGS="-window $RUN_DIR/window"
 fi
-date -u +"%FT%TZ, server on CPUs $CPUS, load on $LOAD_CPUS, $MEM_LIMIT"
+date -u +"%FT%TZ, server on CPUs $CPUS, load on $LOAD_CPUS, $MEM_LIMIT, logs in $LOG_DIR"
 perf/net.sh env BY=lines.sh FROM="$FROM" HOOK="$PWD/perf/evict.sh" perf/pt.sh "$tag" "$rounds" "$lines" "${args[@]}"
 python3 -I perf/lines.py "$out" >"$out.md"
 cat "$out.md"

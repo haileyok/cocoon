@@ -25,6 +25,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TAG=$1 REPS=$2 LINES_=$3
 shift 3
 export PERF_DIR=${PERF_DIR:-/tmp/cocoon-perf} RUN_DIR=${RUN_DIR:-/tmp/cocoon-perf}
+LOG_DIR=${LOG_DIR:-$RUN_DIR}
 PORT=${PORT:-2583} PLC_PORT=${PLC_PORT:-2582} METRICS_PORT=${METRICS_PORT:-2584}
 OUT=$RUN_DIR/results/$TAG KEEP=$RUN_DIR/keep.json
 DEFAULT_ENV=${COCOON_ENV:-} DEFAULT_REF_ENV=${REF_ENV:-}
@@ -64,14 +65,14 @@ run() {
 	"$HERE/$server" restore "$snap" >/dev/null
 	rm -f "$KEEP"
 	[[ -n ${MEM_LIMIT:-} ]] || "${pin[@]}" find -L "$PERF_DIR/state/data" -type f -exec cat {} + >/dev/null # warm
-	: >"$RUN_DIR/$name.log"
+	: >"$LOG_DIR/$name.log"
 	"$HERE/$server" start >/dev/null
-	if [[ $name == cocoon ]] && grep -qE 'fdatasync"?[:=]false' "$RUN_DIR/cocoon.log"; then
+	if [[ $name == cocoon ]] && grep -qE 'fdatasync"?[:=]false' "$LOG_DIR/cocoon.log"; then
 		echo "$bin was built without CGO_CFLAGS=\"-g -O2 -DHAVE_FDATASYNC=1\", which released builds have" >&2
 		"$HERE/$server" stop
 		exit 1
 	fi
-	if [[ $name == cocoon ]] && grep -q 'with system calls of its own' "$RUN_DIR/cocoon.log"; then
+	if [[ $name == cocoon ]] && grep -q 'with system calls of its own' "$LOG_DIR/cocoon.log"; then
 		echo "$bin runs without the layer that puts the WAL's pages together: its writes cost more than they should" >&2
 		"$HERE/$server" stop
 		exit 1

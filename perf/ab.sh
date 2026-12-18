@@ -44,9 +44,9 @@ run() {
 		export COCOON_BIN=$bin COCOON_ENV=${!envvar-$DEFAULT_ENV}
 	fi
 	"$HERE/$server" restore "$snap" >/dev/null
-	: >"$RUN_DIR/$name.log"
+	: >"${LOG_DIR:-$RUN_DIR}/$name.log"
 	"$HERE/$server" start >/dev/null
-	if [[ $name == cocoon ]] && grep -qE 'fdatasync"?[:=]false' "$RUN_DIR/cocoon.log"; then
+	if [[ $name == cocoon ]] && grep -qE 'fdatasync"?[:=]false' "${LOG_DIR:-$RUN_DIR}/cocoon.log"; then
 		echo "$bin was built without CGO_CFLAGS=\"-g -O2 -DHAVE_FDATASYNC=1\", which released builds have" >&2
 		"$HERE/$server" stop
 		exit 1
