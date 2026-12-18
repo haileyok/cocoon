@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,8 @@ func largeDocument(host string) string {
 // Many large documents at once don't take many times the memory of one, and little
 // of them stays.
 func TestManyLargeDocumentsAtOnce(t *testing.T) {
+	// Otherwise it depends on what other tests have left how much garbage is counted.
+	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	_, read := documentServer(t, largeDocument)
 	var m runtime.MemStats
 	heap := func() int {
@@ -80,7 +83,7 @@ func TestManyLargeDocumentsAtOnce(t *testing.T) {
 	requests.Wait()
 	close(done)
 	<-watched
-	if most > 800<<20 {
+	if most > 600<<20 {
 		t.Errorf("%d MB were used", most>>20)
 	}
 	runtime.GC()
