@@ -40,8 +40,12 @@ func TestModelSequences(t *testing.T) {
 		}
 		t.Logf("%d sequences: %v", len(seeds), counts)
 		// A run that never reaches the interesting states proves nothing.
-		for _, k := range []string{"commit", "noop", "refused", "repair", "import", "gc", "replay", "inactive-commit", "blob-freed", "account-deleted", "like-replaced",
-			"repeat-written", "repeat-kept", "dropped-in-batch", "dropped-in-batch-kept", "older-write", "checked-again"} {
+		reached := []string{"commit", "noop", "refused", "repair", "import", "gc", "replay", "inactive-commit", "blob-freed", "account-deleted", "like-replaced",
+			"repeat-written", "repeat-kept", "dropped-in-batch", "dropped-in-batch-kept", "older-write", "checked-again"}
+		if backend == "sqlite" {
+			reached = append(reached, "pack", "write-packed", "import-packed", "gc-packed")
+		}
+		for _, k := range reached {
 			if counts[k] == 0 && len(seeds) >= 24 {
 				t.Errorf("no sequence reached %q: %v", k, counts)
 			}
@@ -218,11 +222,24 @@ func (w *world) apply(op mOp, counts map[string]int) {
 	case "check-repos":
 		w.checkRepos(counts)
 		return
+	case "unpack":
+		w.unpack()
+		for _, a := range w.accts {
+			w.checkAccount(a)
+		}
+		return
 	}
 	if len(w.accts) == 0 {
 		return
 	}
 	a := w.accts[op.Acct%len(w.accts)]
+	if counts != nil && w.packed(a.did) {
+		counts[op.Kind+"-packed"]++
+		switch op.Kind {
+		case "create", "put", "delete", "batch":
+			counts["write-packed"]++
+		}
+	}
 	switch op.Kind {
 	case "create", "put", "delete", "batch":
 		w.write(context.Background(), a, op, counts)
@@ -249,6 +266,8 @@ func (w *world) apply(op mOp, counts map[string]int) {
 		w.breakTree(a)
 	case "gc":
 		w.gc(a, counts)
+	case "pack":
+		w.pack(a, op, counts)
 	case "recommit":
 		w.recommit(a)
 	case "delete-account":
@@ -621,6 +640,7 @@ func (w *world) plant(a *mAccount, rev string, data repomodel.CID, nodes repomod
 	head, commit, err := repomodel.SignCommit(a.did, rev, data, a.priv)
 	w.must(err, "sign")
 	ctx := context.Background()
+	w.unpack() // or no older version may run
 	exec := func(query string, args ...any) { w.must(w.mdb.wrap().Exec(ctx, query, nil, args...).Error, query) }
 	for c, data := range nodes {
 		exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", a.did, []byte(c), "3222222222222", data)

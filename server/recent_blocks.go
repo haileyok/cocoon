@@ -1,0 +1,403 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/recentblocks"
+	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/internal/sqliteread"
+	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/recording_blockstore"
+	"github.com/jcalabro/atmos/cbor"
+	"github.com/jcalabro/atmos/mst"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+// A later version keeps an account's last blocks in one row of recent_blocks. This one
+// reads such rows, writes none, and moves their blocks to blocks, where every version finds
+// them. So one can go back to it from the later version, and from it to any older one.
+//
+// Whoever is to change a repo first moves the row's blocks, with the repo locked. All that
+// comes after that is as if there had never been a row. The others are moved in the
+// background: see unpackRoutine. Blocks only ever move from the row to blocks. So who has
+// read the row together with its first look into blocks, in one statement, finds what it
+// needs either in that row or in blocks later on.
+
+var (
+	recentRowQuery   = sqliteread.NewQuery("SELECT root, data, (SELECT root FROM repos WHERE did = ?) FROM recent_blocks WHERE did = ?")
+	recentPlaceQuery = sqliteread.NewQuery("SELECT 1 FROM blocks WHERE did = ? AND rev > ? LIMIT 1")
+)
+
+// recentBlocks returns the blocks of did's row.
+func (s *Server) recentBlocks(ctx context.Context, did string) ([]recentblocks.Entry, error) {
+	var row models.RecentBlocks
+	if err := s.db.Raw(ctx, "SELECT root, data FROM recent_blocks WHERE did = ? AND "+recentblocks.Current, nil, did).Scan(&row).Error; err != nil || row.Data == nil {
+		return nil, err
+	}
+	return recentblocks.Decode(row.Root, row.Data)
+}
+
+// unpackRecentBlocks moves the blocks of did's row to blocks, if it has one. If the row is
+// damaged, it makes the repo a new commit instead, or else the error is
+// recentblocks.ErrDamaged. The caller holds the repo's write lock.
+func (s *Server) unpackRecentBlocks(ctx context.Context, d *db.DB, did string) error {
+	if s.noRecentBlocks.Load() {
+		return nil
+	}
+	found, err := readAheadOfUnpacking(ctx, d, did)
+	if err != nil || !found {
+		return err
+	}
+	err = d.Transaction(ctx, func(tx *db.DB) error { return unpackRow(ctx, tx, did) })
+	if errors.Is(err, recentblocks.ErrDamaged) {
+		if rebuildErr := s.rebuildRepo(ctx, did, err); rebuildErr != nil {
+			return fmt.Errorf("%w; making a new commit of the records: %w", err, rebuildErr)
+		}
+		return nil
+	}
+	return err
+}
+
+// readAheadOfUnpacking tells whether did has a row, and reads the pages that moving its
+// blocks needs, so that others don't wait for the disk meanwhile.
+func readAheadOfUnpacking(ctx context.Context, d *db.DB, did string) (found bool, err error) {
+	r := newBlockReader(ctx, d, did)
+	var cids []cbor.CID
+	var oldest string
+	if err := r.query(recentRowQuery, func(rows *sqliteread.Rows) error {
+		found = true
+		entries, _ := recentblocks.Decode(rows.Bytes(), rows.Bytes())
+		for i, e := range entries {
+			if i == 0 {
+				oldest = strings.Clone(e.Rev)
+			}
+			cids = append(cids, e.CID)
+		}
+		return nil
+	}, did, did); err != nil || !found || !r.sqlite() {
+		return found, err
+	}
+	// Nothing that is read here is used, so it may fail.
+	none := func(*sqliteread.Rows) error { return nil }
+	_ = r.lookUp(prefetchBlockQueries, cids, none)
+	_ = r.query(recentPlaceQuery, none, did, oldest)
+	return true, nil
+}
+
+// unpackRow moves the blocks of did's row to blocks and removes the row, in tx. A row that
+// isn't of the repo's head only goes: what is right is in blocks. The error is
+// recentblocks.ErrDamaged if the row can't be read.
+func unpackRow(ctx context.Context, tx *db.DB, did string) error {
+	var row models.RecentBlocks
+	if err := tx.Raw(ctx, "DELETE FROM recent_blocks WHERE did = ? RETURNING did, root, data", nil, did).Scan(&row).Error; err != nil || row.Did == "" {
+		return err
+	}
+	var repo models.Repo
+	if err := tx.Raw(ctx, "SELECT did, root FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
+		return err
+	}
+	if repo.Did == "" || string(repo.Root) != string(row.Root) {
+		return nil
+	}
+	entries, err := recentblocks.Decode(row.Root, row.Data)
+	if err == nil {
+		err = recentblocks.Check(entries)
+	}
+	if err != nil {
+		return err
+	}
+
+	held := map[cbor.CID]bool{}
+	var cids [][]byte
+	for _, e := range entries {
+		cids = append(cids, e.CID.Bytes())
+	}
+	var stored []models.Block
+	if err := tx.Raw(ctx, "SELECT cid FROM blocks WHERE did = ? AND cid IN ?", nil, did, cids).Scan(&stored).Error; err != nil {
+		return err
+	}
+	for _, b := range stored {
+		c, err := cbor.ParseCIDBytes(b.Cid)
+		if err != nil {
+			return err
+		}
+		held[c] = true
+	}
+	var fresh, again []recentblocks.Entry
+	for _, e := range entries {
+		if held[e.CID] {
+			again = append(again, e)
+		} else {
+			held[e.CID], fresh = true, append(fresh, e)
+		}
+	}
+	exec := execIn(ctx, tx)
+	if _, err := insertRows(exec, "blocks (did, cid, rev, value)", "(?, ?, ?, ?)", "", len(fresh), func(i int) []any {
+		return []any{did, fresh[i].CID.Bytes(), fresh[i].Rev, fresh[i].Data}
+	}); err != nil {
+		return err
+	}
+	for _, e := range again {
+		// A record that is a tree node too: now the block has both links. If an older
+		// version had left the node behind, that is one too many, and it stays behind.
+		if _, err := exec("UPDATE blocks SET rev = ? WHERE did = ? AND cid = ? AND COALESCE(rev, '') < ?", e.Rev, did, e.CID.Bytes(), e.Rev); err != nil {
+			return err
+		}
+		if _, err := exec("INSERT INTO repeated_records (did, cid, links) VALUES (?, ?, 2) ON CONFLICT (did, cid) DO UPDATE SET links = repeated_records.links + 1", did, e.CID.Bytes()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rebuildRepo gives a repo whose last commit and tree can't be read a new commit of the
+// same records, which are in a table of their own. why says what is wrong. Relays get a
+// #sync. The caller holds the repo's write lock.
+//
+// While an import isn't finished, the records can be those of either repo or of both. It
+// has to be repeated then.
+func (s *Server) rebuildRepo(ctx context.Context, did string, why error) error {
+	acct, err := s.storedAccount(ctx, did)
+	if err != nil {
+		return err
+	}
+	var importing int64
+	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM unfinished_imports WHERE did = ? AND NOT switched", nil, did).Scan(&importing).Error; err != nil {
+		return err
+	}
+	if importing > 0 {
+		return errRepoUnsettled
+	}
+	var records []models.Record
+	if err := s.db.Raw(ctx, "SELECT nsid, rkey, cid FROM records WHERE did = ? ORDER BY nsid, rkey", nil, did).Scan(&records).Error; err != nil {
+		return fmt.Errorf("reading the records: %w", err)
+	}
+	stored := map[cbor.CID]bool{}
+	rows := &repoRows{s: s, ctx: ctx, did: did}
+	if err := rows.eachBlock(func(raw []byte) {
+		if c, err := cbor.ParseCIDBytes(raw); err == nil {
+			stored[c] = true
+		}
+	}); err != nil {
+		return err
+	}
+	bs := recording_blockstore.New(mst.NewMemBlockStore())
+	var leaves []repocore.Leaf
+	var lost []models.Record
+	for _, r := range records {
+		c, err := cbor.ParseCIDString(r.Cid)
+		if err != nil {
+			return fmt.Errorf("the record %s/%s has no CID: %w", r.Nsid, r.Rkey, err)
+		}
+		leaves = append(leaves, repocore.Leaf{Key: r.Nsid + "/" + r.Rkey, Value: c})
+		if !stored[c] {
+			stored[c], lost = true, append(lost, r)
+		}
+	}
+	tree, err := repocore.RebuildTree(bs, leaves)
+	if err != nil {
+		return err
+	}
+	r := &openedRepo{did: did, tree: tree, clock: repocore.ClockFor(acct.Repo.Rev)}
+	head, rev, err := commitRepo(bs, r, acct.Repo.SigningKey)
+	if err != nil {
+		return err
+	}
+	if isValidRev(acct.Repo.Rev) && rev <= acct.Repo.Rev {
+		return fmt.Errorf("the revision cannot advance beyond %s", acct.Repo.Rev)
+	}
+	commit, err := bs.GetBlock(head)
+	if err != nil {
+		return err
+	}
+	var blocks []models.Block
+	for _, b := range bs.GetWriteLog() {
+		if !stored[b.CID] {
+			blocks = append(blocks, models.Block{Did: did, Cid: b.CID.Bytes(), Rev: rev, Value: b.Data})
+		}
+	}
+	for _, r := range lost {
+		var row models.Record
+		if err := s.db.Raw(ctx, "SELECT value FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, r.Nsid, r.Rkey).Scan(&row).Error; err != nil {
+			return err
+		}
+		c, err := cbor.ParseCIDString(r.Cid)
+		if err != nil || c != cbor.ComputeCID(c.Codec(), row.Value) {
+			return fmt.Errorf("the record %s/%s isn't stored as %s names it", r.Nsid, r.Rkey, r.Cid)
+		}
+		blocks = append(blocks, models.Block{Did: did, Cid: c.Bytes(), Rev: rev, Value: row.Value})
+	}
+
+	write := func(tx *db.DB) error {
+		exec := execIn(ctx, tx)
+		if _, err := insertRows(exec, "blocks (did, cid, rev, value)", "(?, ?, ?, ?)", "", len(blocks), func(i int) []any {
+			return []any{did, blocks[i].Cid, blocks[i].Rev, blocks[i].Value}
+		}); err != nil {
+			return err
+		}
+		// What since can tell from an earlier rev is gone with the row. The next
+		// write reads the whole tree, as the rev isn't the checked one.
+		n, err := exec("UPDATE repos SET root = ?, rev = ?, written_rev = ?, since_floor = ? WHERE did = ? AND root = ?", head.Bytes(), rev, rev, rev, did, acct.Repo.Root)
+		if err == nil && n != 1 {
+			err = errRepairConflict
+		}
+		if err == nil {
+			_, err = exec("DELETE FROM recent_blocks WHERE did = ?", did)
+		}
+		return err
+	}
+	if acct.Active() && !acct.TakenDown() {
+		repair := repoRepair{repo: r, head: head, rev: rev, commit: commit}
+		var event *firehose.Event
+		if event, err = repair.syncEvent(); err == nil {
+			err = s.evtpersister.persistWith(ctx, write, event)
+		}
+	} else {
+		err = s.db.Transaction(ctx, write)
+	}
+	if err != nil {
+		return err
+	}
+	s.logger.Warn("the last blocks of a repo were damaged; it has a new commit with all its records", "did", did, "error", why,
+		"old_rev", acct.Repo.Rev, "new_rev", rev, "records", len(records), "blocks_made_anew", len(blocks))
+	return nil
+}
+
+// unpackRoutine moves the blocks of all rows, once. Afterwards any older version can be
+// started, and the log says so.
+func (s *Server) unpackRoutine(ctx context.Context) {
+	left, err := s.unpackAll(ctx)
+	if err == nil && left == 0 {
+		s.noRecentBlocks.Store(true) // this version writes none
+	} else if err != nil && ctx.Err() == nil {
+		s.logger.Error("moving the accounts' last blocks to where older versions look for them stopped; don't start an older version now. The next start goes on", "error", err)
+	}
+}
+
+const (
+	// unpackPage is how many accounts unpackAll reads ahead together, and moves in one
+	// transaction at most.
+	unpackPage = 100
+	// unpackReport is how often it says how many are left.
+	unpackReport = time.Minute
+)
+
+// unpackAll returns how many accounts still have a row.
+func (s *Server) unpackAll(ctx context.Context) (left int64, err error) {
+	// It logs what it does, but not each query that a slow disk takes long for.
+	d := db.NewDB(s.db.Client().Session(&gorm.Session{Logger: gormlogger.Discard}))
+	count := func() (n int64, err error) {
+		err = d.Raw(ctx, "SELECT COUNT(*) FROM recent_blocks", nil).Scan(&n).Error
+		return n, err
+	}
+	if left, err = count(); err != nil || left == 0 {
+		return left, err
+	}
+	all, began, reported := left, time.Now(), time.Now()
+	s.logger.Info("a later version has kept the last blocks of accounts where older versions don't look. Moving them; don't start an older version before this is done", "accounts", all)
+	for last := ""; ; {
+		var dids []string
+		if err := d.Raw(ctx, "SELECT did FROM recent_blocks WHERE did > ? ORDER BY did LIMIT ?", nil, last, unpackPage).Scan(&dids).Error; err != nil {
+			return left, err
+		}
+		if len(dids) == 0 {
+			break
+		}
+		last = dids[len(dids)-1]
+		if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok {
+			if err := pool.WaitForCheckpoint(ctx, importWALPages); err != nil {
+				return left, err
+			}
+		}
+		for _, did := range dids {
+			if _, err := readAheadOfUnpacking(ctx, d, did); err != nil {
+				return left, err
+			}
+		}
+		if err := s.unpackSome(ctx, d, dids); err != nil {
+			return left, err
+		}
+		if left -= int64(len(dids)); time.Since(reported) > unpackReport {
+			reported = time.Now()
+			s.logger.Info("moving the last blocks of accounts to where older versions look for them", "left", max(left, 0), "of", all)
+		}
+	}
+	if left, err = count(); err != nil {
+		return left, err
+	}
+	if left > 0 {
+		s.logger.Error("the last blocks of some accounts could not be moved. An older version won't find them", "left", left)
+		return left, nil
+	}
+	s.logger.Info("moved the last blocks of all accounts to where older versions look for them. Any version can be started now", "accounts", all, "duration", time.Since(began).Round(time.Millisecond).String())
+	return 0, nil
+}
+
+// unpackSome moves the rows of dids, some in each transaction. It needs no locks: a commit
+// that is under way has moved its row before it read anything, and an import too.
+func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string) error {
+	var damaged []string
+	if _, err := deleteInSteps(ctx, d, unpackPage, func(tx *db.DB, n int) (int64, error) {
+		n = min(n, len(dids))
+		for _, did := range dids[:n] {
+			// In a savepoint, as a damaged row has to stay.
+			err := tx.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error { return unpackRow(ctx, db.NewDB(tx), did) })
+			if errors.Is(err, recentblocks.ErrDamaged) {
+				damaged = append(damaged, did)
+			} else if err != nil {
+				return 0, fmt.Errorf("%s: %w", did, err)
+			}
+		}
+		dids = dids[n:]
+		return int64(n), nil
+	}); err != nil {
+		return err
+	}
+	for _, did := range damaged {
+		unlock, err := s.waitForRepoWrite(ctx, did)
+		if err != nil {
+			return err
+		}
+		err = s.unpackRecentBlocks(ctx, d, did)
+		unlock()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			s.logger.Error("the last blocks of a repo are damaged and could not be made anew, so writes to it will fail", "did", did, "error", err)
+		}
+	}
+	return nil
+}
+
+// CountRecentBlocks returns how many accounts have blocks where older versions don't look.
+func CountRecentBlocks(ctx context.Context, gdb *gorm.DB) (n int64, err error) {
+	if !gdb.Migrator().HasTable(&models.RecentBlocks{}) {
+		return 0, nil
+	}
+	err = gdb.WithContext(ctx).Raw("SELECT COUNT(*) FROM recent_blocks").Scan(&n).Error
+	return n, err
+}
+
+// RunUnpackRecentBlocks moves them with the server stopped, and returns how many are left.
+// It can be stopped at any time and run again.
+func RunUnpackRecentBlocks(ctx context.Context, gdb *gorm.DB, logger *slog.Logger) (left int64, err error) {
+	if n, err := CountRecentBlocks(ctx, gdb); err != nil || n == 0 {
+		return n, err
+	}
+	persister, err := NewDbPersister(gdb, 0)
+	if err != nil {
+		return 0, fmt.Errorf("init event persister: %w", err)
+	}
+	s := &Server{db: db.NewDB(gdb), logger: logger, evtpersister: persister, config: &config{BlockstoreVariant: BlockstoreVariantSqlite}}
+	s.repoman = NewRepoMan(s)
+	return s.unpackAll(ctx)
+}

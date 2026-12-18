@@ -95,6 +95,16 @@ func (rm *RepoMan) checkRepo(ctx context.Context, did string) (ok bool, err erro
 		err = rm.db.Raw(ctx, "SELECT did, rev, root, checked_rev FROM repos WHERE did = ?", nil, did).Scan(&repo).Error
 		return repo, err
 	}
+	// Then openWhole needn't know the row.
+	if unlock, err := rm.s.waitForRepoWrite(ctx, did); err != nil {
+		return false, err
+	} else if err = func() error { defer unlock(); return rm.s.unpackRecentBlocks(ctx, rm.db, did) }(); err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		rm.s.logger.Error("a repo can't be read, so writes to it will fail", "did", did, "error", err)
+		return false, nil
+	}
 	var repo models.Repo
 	w, err := readRepo(ctx, rm.s, did, func() (*repoWrite, error) {
 		var err error

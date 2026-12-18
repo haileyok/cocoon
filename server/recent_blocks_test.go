@@ -1,0 +1,866 @@
+package server
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	mrand "math/rand/v2"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/recentblocks"
+	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/internal/repomodel"
+	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/sqlite_blockstore"
+	"github.com/jcalabro/atmos/cbor"
+	"github.com/jcalabro/atmos/mst"
+	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
+)
+
+// allBlocks is every block of did's repo and its rev, wherever it is: tests that look
+// at stored blocks go through it. A block in both places is an error, unless the row has
+// it as a tree node: then it has the newer one of its revs.
+func allBlocks(gdb *gorm.DB, did string) ([]models.Block, error) {
+	var blocks []models.Block
+	var row models.RecentBlocks
+	if err := gdb.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Find(&blocks, "did = ?", did).Error; err != nil {
+			return err
+		}
+		return tx.Find(&row, "did = ? AND "+recentblocks.Current, did).Error
+	}); err != nil {
+		return nil, err
+	}
+	var entries []recentblocks.Entry
+	if row.Data != nil {
+		var err error
+		if entries, err = recentblocks.Decode(row.Root, row.Data); err != nil {
+			return nil, err
+		}
+	}
+	at := map[string]int{}
+	for i, b := range blocks {
+		at[string(b.Cid)] = i
+	}
+	kinds := map[string]bool{}
+	for _, e := range entries {
+		raw := string(e.CID.Bytes())
+		if kinds[string(e.Kind)+raw] {
+			return nil, fmt.Errorf("the row has the block %s twice", e.CID)
+		}
+		kinds[string(e.Kind)+raw] = true
+		i, ok := at[raw]
+		if !ok {
+			at[raw] = len(blocks)
+			blocks = append(blocks, models.Block{Did: did, Cid: e.CID.Bytes(), Rev: e.Rev, Value: e.Data})
+			continue
+		}
+		if e.Kind != recentblocks.Node && !kinds[string(recentblocks.Node)+raw] {
+			return nil, fmt.Errorf("the block %s is in both places, and not as a tree node: %c %s, in blocks %s, %.60q", e.CID, e.Kind, e.Rev, blocks[i].Rev, e.Data)
+		}
+		blocks[i].Rev = max(blocks[i].Rev, e.Rev)
+	}
+	slices.SortFunc(blocks, func(a, b models.Block) int {
+		return cmp.Or(strings.Compare(b.Rev, a.Rev), bytes.Compare(a.Cid, b.Cid))
+	})
+	return blocks, nil
+}
+
+// packRecent moves the newest blocks of did's repo from blocks to a row, at most n, as the
+// version leaves them that writes such rows. It returns how many. A tree node goes there
+// alone, and isn't counted in repeated_records then: a record with the same bytes stays, or
+// goes too if r says so. With leave the other nodes stay in blocks too, as if an older
+// version had left them behind before. Either of the two can have an older rev then.
+func packRecent(ctx context.Context, gdb *gorm.DB, did string, n int, leave bool, r *mrand.Rand) (packed int, err error) {
+	err = gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var had int64
+		if err := tx.Raw("SELECT (SELECT COUNT(*) FROM recent_blocks WHERE did = ?) + (SELECT COUNT(*) FROM unfinished_imports WHERE did = ?)", did, did).Scan(&had).Error; err != nil || had > 0 {
+			return err
+		}
+		var repo models.Repo
+		if err := tx.Raw("SELECT did, root, rev FROM repos WHERE did = ?", did).Scan(&repo).Error; err != nil || len(repo.Root) == 0 {
+			return err
+		}
+		root, err := repoRootCID(repo.Root)
+		if err != nil {
+			return err
+		}
+		bs := sqlite_blockstore.NewReadOnly(ctx, did, db.NewDB(tx))
+		commit, err := readRepoCommit(bs, root)
+		if err != nil {
+			return err
+		}
+		nodes, records := map[cbor.CID]bool{}, map[cbor.CID]bool{}
+		if err := repocore.WalkNodes(bs, commit.Data, func(c cbor.CID) { nodes[c] = true }, func(_ string, c cbor.CID) { records[c] = true }); err != nil {
+			return err
+		}
+		var blocks []models.Block
+		if err := tx.Raw("SELECT cid, rev, value FROM blocks WHERE did = ? AND length(rev) = 13 ORDER BY rev DESC", did).Scan(&blocks).Error; err != nil {
+			return err
+		}
+		var entries []recentblocks.Entry
+		for _, b := range blocks {
+			c, err := cbor.ParseCIDBytes(b.Cid)
+			if err != nil {
+				return err
+			}
+			e := recentblocks.Entry{Rev: b.Rev, CID: c, Data: b.Value}
+			gone := true
+			switch {
+			case c == root:
+				if e.Kind = recentblocks.Commit; b.Rev != repo.Rev {
+					return nil // a new account's first commit
+				}
+				entries = append(entries, e)
+			case len(entries) >= n:
+				continue
+			case nodes[c]:
+				e.Kind = recentblocks.Node
+				entries = append(entries, e)
+				if records[c] {
+					if gone = r.IntN(2) == 0; gone {
+						e.Kind = recentblocks.Record
+						entries = append(entries, e)
+					}
+					if err := tx.Exec("UPDATE repeated_records SET links = links - 1 WHERE did = ? AND cid = ?", did, b.Cid).Error; err != nil {
+						return err
+					}
+					if err := tx.Exec("DELETE FROM repeated_records WHERE did = ? AND cid = ? AND links < 2", did, b.Cid).Error; err != nil {
+						return err
+					}
+				} else if leave {
+					gone = false
+					old := []any{nil, "2222222222222", b.Rev, b.Rev}[r.IntN(4)]
+					if old == b.Rev && r.IntN(2) == 0 {
+						entries[len(entries)-1].Rev = "2222222222223"
+					}
+					if err := tx.Exec("UPDATE blocks SET rev = ? WHERE did = ? AND cid = ?", old, did, b.Cid).Error; err != nil {
+						return err
+					}
+				}
+			case records[c]:
+				e.Kind = recentblocks.Record
+				entries = append(entries, e)
+			default:
+				continue // an older version's leftover
+			}
+			if gone {
+				if err := tx.Exec("DELETE FROM blocks WHERE did = ? AND cid = ?", did, b.Cid).Error; err != nil {
+					return err
+				}
+			}
+		}
+		last := func(e recentblocks.Entry) string {
+			if e.Kind == recentblocks.Commit {
+				return e.Rev + "~"
+			}
+			return e.Rev
+		}
+		slices.SortStableFunc(entries, func(a, b recentblocks.Entry) int { return strings.Compare(last(a), last(b)) })
+		data, err := recentblocks.Encode(entries, r.IntN(2)*12000)
+		if err != nil {
+			return err
+		}
+		packed = len(entries)
+		return tx.Create(&models.RecentBlocks{Did: did, Root: repo.Root, Data: data}).Error
+	})
+	return packed, err
+}
+
+func (w *world) packed(did string) (is bool) {
+	w.must(w.mdb.gdb.Raw("SELECT COUNT(*) > 0 FROM recent_blocks WHERE did = ?", did).Scan(&is).Error, "look for a row of recent blocks")
+	return is
+}
+
+// pack leaves the account as a later version does.
+func (w *world) pack(a *mAccount, op mOp, counts map[string]int) {
+	if w.mdb.gdb.Dialector.Name() != "sqlite" || a.broken || len(a.recs) == 0 {
+		return
+	}
+	n, err := packRecent(context.Background(), w.mdb.gdb, a.did, 1+op.A%20, false, mrand.New(mrand.NewPCG(op.Seed, 1)))
+	w.must(err, "pack the recent blocks")
+	if n > 0 {
+		counts["pack"]++
+	}
+}
+
+// unpack does what the server does in the background after a start.
+func (w *world) unpack() {
+	left, err := w.s.unpackAll(context.Background())
+	w.must(err, "move the recent blocks")
+	if left != 0 {
+		w.failf("%d rows of recent blocks are left", left)
+	}
+}
+
+func mustPack(t *testing.T, s *Server, did string, n int, leave bool, seed uint64) []recentblocks.Entry {
+	t.Helper()
+	packed, err := packRecent(t.Context(), s.db.Client(), did, n, leave, mrand.New(mrand.NewPCG(seed, 2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if packed == 0 {
+		t.Fatal("nothing was packed")
+	}
+	entries, err := s.recentBlocks(t.Context(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return entries
+}
+
+func mustUnpackAll(t *testing.T, s *Server) {
+	t.Helper()
+	if left, err := s.unpackAll(t.Context()); err != nil || left != 0 {
+		t.Fatalf("%d rows are left: %v", left, err)
+	}
+	if n := countRows(t, s, "SELECT COUNT(*) FROM recent_blocks"); n != 0 {
+		t.Fatalf("%d rows are left", n)
+	}
+}
+
+func recentPost(typ OpType, key, text string) Op {
+	op := Op{Type: typ, Collection: "app.bsky.feed.post", Rkey: &key}
+	if typ != OpTypeDelete {
+		op.Record = rmPostRecord(text)
+	}
+	return op
+}
+
+// busyRepo is an account with creates, updates, deletes and equal records.
+func busyRepo(t *testing.T, writes int) (*Server, string) {
+	s, did := newApplyWritesServer(t)
+	s.echo = echo.New()
+	s.echo.Validator = newTestValidator()
+	s.addRoutes()
+	for i := range writes {
+		mustApply(t, s, did, recentPost(OpTypeCreate, fmt.Sprintf("k%03d", i*7%writes), fmt.Sprint(i%11)))
+		if i%5 == 4 {
+			mustApply(t, s, did, recentPost(OpTypeUpdate, fmt.Sprintf("k%03d", (i-3)*7%writes), fmt.Sprint("again", i)))
+		}
+		if i%9 == 8 {
+			mustApply(t, s, did, recentPost(OpTypeDelete, fmt.Sprintf("k%03d", (i-5)*7%writes), ""))
+		}
+	}
+	return s, did
+}
+
+func exported(t *testing.T, s *Server, did, since string) []string {
+	t.Helper()
+	var b bytes.Buffer
+	if err := s.writeRepoCAR(t.Context(), &b, did, since); err != nil {
+		t.Fatalf("getRepo since %q: %v", since, err)
+	}
+	_, cids := carBlocks(t, b.Bytes())
+	return cids
+}
+
+// checkExport checks that getRepo sends what the repo has got since, each block once, the
+// commit first and the others by their revs, the newest first.
+func checkExport(t *testing.T, s *Server, did, since string) {
+	t.Helper()
+	blocks, err := allBlocks(s.db.Client(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revs := map[string]string{}
+	for _, b := range blocks {
+		if since == "" || b.Rev > since {
+			c, err := cbor.ParseCIDBytes(b.Cid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			revs[c.String()] = b.Rev
+		}
+	}
+	got := exported(t, s, did, since)
+	last := "~"
+	for i, c := range got {
+		rev, ok := revs[c]
+		if !ok {
+			// The commit is sent whatever since is.
+			if i == 0 && since != "" {
+				continue
+			}
+			t.Fatalf("getRepo since %q sends %s, which it has sent before or shouldn't", since, c)
+		}
+		delete(revs, c)
+		if rev > last {
+			t.Fatalf("getRepo since %q sends block %d, of %s, after one of %s", since, i, rev, last)
+		}
+		last = rev
+	}
+	if len(revs) > 0 {
+		t.Fatalf("getRepo since %q sends %d blocks and not %v", since, len(got), revs)
+	}
+	if root := toAtmos(t, currentRoot(t, s, did)).String(); got[0] != root {
+		t.Fatalf("getRepo since %q begins with %s, not with the commit %s", since, got[0], root)
+	}
+}
+
+// Every read of a repo has the same answer wherever its last blocks are.
+func TestReadsOfRecentBlocks(t *testing.T) {
+	s, did := busyRepo(t, 60)
+	ctx := t.Context()
+	blocks, err := allBlocks(s.db.Client(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revs := []string{""}
+	var keys []cidutil.Key
+	for _, b := range blocks {
+		k, err := cidutil.CastKey(b.Cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if keys = append(keys, k); !slices.Contains(revs, b.Rev) {
+			revs = append(revs, b.Rev)
+		}
+	}
+	absent, err := cidutil.CastKey(cbor.ComputeCID(cbor.CodecDagCBOR, []byte("absent")).Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads := func() map[string]string {
+		out := map[string]string{}
+		for _, rev := range revs {
+			cids := exported(t, s, did, rev)
+			slices.Sort(cids)
+			out["getRepo "+rev] = fmt.Sprint(cids)
+			if rev != "" {
+				local, err := s.recordsSince(ctx, did, rev)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out["recordsSince "+rev] = fmt.Sprintf("%+v", local)
+			}
+		}
+		for some := range slices.Chunk(append(slices.Clone(keys), absent), 7) {
+			got, err := s.readBlocks(ctx, did, some)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, k := range slices.Sorted(maps.Keys(got)) {
+				out["getBlocks"] += fmt.Sprintf("%x=%x ", k, got[k])
+			}
+		}
+		for i := range 60 {
+			res := serve(s, "GET", fmt.Sprintf("/xrpc/com.atproto.sync.getRecord?did=%s&collection=app.bsky.feed.post&rkey=k%03d", did, i), "", nil)
+			out[fmt.Sprint("getRecord ", i)] = fmt.Sprint(res.Code, " ", res.Body.String())
+		}
+		for _, path := range []string{"getLatestCommit", "getRepoStatus"} {
+			out[path] = serve(s, "GET", "/xrpc/com.atproto.sync."+path+"?did="+did, "", nil).Body.String()
+		}
+		gc, err := RunRepoGcMigration(ctx, s.db.Client(), RepoGcOptions{Dids: []string{did}, DryRun: true, Logger: discardLogger()})
+		if err != nil || gc[0].Err != nil {
+			t.Fatal(err, gc)
+		}
+		out["gc-repos"] = fmt.Sprintf("%+v", gc)
+		if err := s.db.Transaction(ctx, func(tx *db.DB) error {
+			rev, err := headCommitRev(ctx, tx, did)
+			out["headCommitRev"] = rev
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	want := reads()
+	for _, n := range []int{1, 2, 5, 17, 40, 1000} {
+		for _, leave := range []bool{false, true} {
+			t.Run(fmt.Sprint(n, leave), func(t *testing.T) {
+				entries := mustPack(t, s, did, n, leave, uint64(n))
+				got := reads()
+				for k, v := range want {
+					if got[k] != v {
+						t.Errorf("%s with %d blocks in the row: %.300s\nwant %.300s", k, len(entries), got[k], v)
+					}
+				}
+				for _, rev := range revs {
+					checkExport(t, s, did, rev)
+				}
+				mustUnpackAll(t, s)
+				after, err := allBlocks(s.db.Client(), did)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(after, blocks) {
+					t.Error("other blocks than before, or with other revs")
+				}
+				if leave {
+					// They count twice now, so none that the repo needs can go. A check
+					// of the whole repo sets that right.
+					if err := errors.Join(s.db.Client().Exec("UPDATE repos SET checked_rev = '' WHERE did = ?", did).Error, s.checkRepos(ctx)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				checkLinks(t, s, did)
+			})
+		}
+	}
+}
+
+// recordRows returns the account's records.
+func recordRows(t *testing.T, s *Server, did string) map[string]string {
+	t.Helper()
+	var rows []models.Record
+	if err := s.db.Client().Find(&rows, "did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, r := range rows {
+		out[r.Nsid+"/"+r.Rkey] = r.Cid
+	}
+	return out
+}
+
+// checkWhole checks that the repo has a block for each link and the records of the table,
+// and that another write works.
+func checkWhole(t *testing.T, s *Server, did string) {
+	t.Helper()
+	root := toAtmos(t, currentRoot(t, s, did))
+	blocks, err := allBlocks(s.db.Client(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	have := map[cbor.CID]bool{}
+	for _, b := range blocks {
+		c, err := cbor.ParseCIDBytes(b.Cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		have[c] = c == cbor.ComputeCID(c.Codec(), b.Value)
+	}
+	if !have[root] {
+		t.Fatal("the commit is missing")
+	}
+	bs := sqlite_blockstore.NewReadOnly(t.Context(), did, s.db)
+	commit, err := readRepoCommit(bs, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inTree := map[string]string{}
+	if err := repocore.WalkNodes(bs, commit.Data, nil, func(key string, c cbor.CID) {
+		if inTree[key] = c.String(); !have[c] {
+			t.Errorf("the repo has lost the block of %s, %s", key, c)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := recordRows(t, s, did); !maps.Equal(got, inTree) {
+		t.Errorf("the table has %d records, the tree %d, or others", len(got), len(inTree))
+	}
+	checkExport(t, s, did, "")
+}
+
+// A record in the row that this version writes again under a second key, and then deletes
+// there, is still in the repo.
+func TestRecentRecordWrittenAgain(t *testing.T) {
+	for n := range 6 {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			s, did := busyRepo(t, 1)
+			mustApply(t, s, did, recentPost(OpTypeCreate, "one", "x"))
+			mustPack(t, s, did, n, false, uint64(n))
+			mustApply(t, s, did, recentPost(OpTypeCreate, "two", "x"))
+			mustPack(t, s, did, n, false, uint64(n))
+			mustApply(t, s, did, recentPost(OpTypeDelete, "two", ""))
+			checkWhole(t, s, did)
+			checkLinks(t, s, did)
+			mustApply(t, s, did, recentPost(OpTypeDelete, "one", ""))
+			checkLinks(t, s, did)
+		})
+	}
+}
+
+// An older version that was started although there was a row, and that has written: the row
+// is of another head. No reader takes anything from it, and it goes without a trace.
+func TestRowOfAnotherHead(t *testing.T) {
+	setUp := func(t *testing.T) (s *Server, did, since, gone string, again cbor.CID) {
+		s, did = busyRepo(t, 3)
+		mustApply(t, s, did, recentPost(OpTypeCreate, "one", "x"))
+		mustApply(t, s, did, recentPost(OpTypeCreate, "secret", "deleted since"))
+		gone = recordRows(t, s, did)["app.bsky.feed.post/secret"]
+		mustPack(t, s, did, 100, false, 1)
+		var row models.RecentBlocks
+		if err := s.db.Client().Take(&row, "did = ?", did).Error; err != nil {
+			t.Fatal(err)
+		}
+		mustUnpackAll(t, s) // so that the older version can write at all
+		mustApply(t, s, did, recentPost(OpTypeDelete, "one", ""), recentPost(OpTypeDelete, "secret", ""))
+		since = repoRev(t, s, did)
+		mustApply(t, s, did, recentPost(OpTypeCreate, "again", "x")) // as "one" was
+		c, err := cbor.ParseCIDString(recordRows(t, s, did)["app.bsky.feed.post/again"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.Client().Create(&row).Error; err != nil {
+			t.Fatal(err)
+		}
+		return s, did, since, gone, c
+	}
+	reads := func(t *testing.T, s *Server, did, since, gone string, again cbor.CID) {
+		t.Helper()
+		c, err := cbor.ParseCIDString(gone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, err := cidutil.CastKey(c.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocks, err := allBlocks(s.db.Client(), did)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recent, err := s.blocksSince(t.Context(), did, "2222222222222"); err != nil || len(recent) != len(blocks) {
+			t.Errorf("read-after-write looks at %d blocks of %d, %v", len(recent), len(blocks), err)
+		}
+		if got, err := s.readBlocks(t.Context(), did, []cidutil.Key{k}); err != nil || len(got) > 0 {
+			t.Errorf("getBlocks sends a record that isn't in the repo any more: %d, %v", len(got), err)
+		}
+		if _, err := sqlite_blockstore.NewReadOnly(t.Context(), did, s.db).GetBlock(c); !errors.Is(err, mst.ErrBlockNotFound) {
+			t.Errorf("a record that isn't in the repo any more is found: %v", err)
+		}
+		if slices.Contains(exported(t, s, did, ""), gone) {
+			t.Error("getRepo sends a record that isn't in the repo any more")
+		}
+		if !slices.Contains(exported(t, s, did, since), again.String()) {
+			t.Error("getRepo doesn't send a record of after since")
+		}
+		if local, err := s.recordsSince(t.Context(), did, since); err != nil || len(local.posts) != 1 {
+			t.Errorf("read-after-write finds %+v, %v", local, err)
+		}
+		checkExport(t, s, did, "")
+	}
+	for name, act := range map[string]func(t *testing.T, s *Server, did string){
+		"nothing":       func(t *testing.T, s *Server, did string) {},
+		"in background": func(t *testing.T, s *Server, did string) { mustUnpackAll(t, s); checkLinks(t, s, did) },
+		"write": func(t *testing.T, s *Server, did string) {
+			mustApply(t, s, did, recentPost(OpTypeCreate, "third", "x"))
+			mustApply(t, s, did, recentPost(OpTypeDelete, "third", ""))
+			checkLinks(t, s, did)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, did, since, gone, again := setUp(t)
+			act(t, s, did)
+			reads(t, s, did, since, gone, again)
+			checkWhole(t, s, did)
+		})
+	}
+}
+
+// A damaged row costs an account nothing that is stored elsewhere too.
+func TestDamagedRow(t *testing.T) {
+	flip := func(at int) func([]byte) []byte {
+		return func(b []byte) []byte { b[(at+len(b))%len(b)] ^= 1; return b }
+	}
+	damages := map[string]func([]byte) []byte{
+		"cut off":        func(b []byte) []byte { return b[:len(b)/2] },
+		"empty":          func(b []byte) []byte { return []byte{} },
+		"zeros":          func(b []byte) []byte { return make([]byte, len(b)) },
+		"other version":  flip(0),
+		"other number":   flip(6),
+		"other sum":      flip(2),
+		"other rev":      flip(recentblocks.OldestRev + 5),
+		"other CID":      flip(recentblocks.OldestRev + recentblocks.RevSize + 20),
+		"a block's byte": flip(recentblocks.OldestRev + recentblocks.RevSize + 60),
+		"the last byte":  flip(-1),
+	}
+	names := slices.Sorted(maps.Keys(damages))
+	for i, name := range names {
+		for _, active := range []bool{true, false} {
+			t.Run(fmt.Sprint(name, " ", active), func(t *testing.T) {
+				s, did := busyRepo(t, 30)
+				ctx := t.Context()
+				want := recordRows(t, s, did)
+				if !active {
+					if err := s.setRepoDeactivated(ctx, did, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rev := repoRev(t, s, did)
+				var events int64
+				s.db.Client().Raw("SELECT MAX(seq) FROM event_records").Scan(&events)
+				if i%2 == 0 { // they may have expired
+					if err := s.db.Client().Exec("DELETE FROM event_records WHERE seq < ?", events).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				packed, err := packRecent(ctx, s.db.Client(), did, 5+i*4, false, mrand.New(mrand.NewPCG(1, 0)))
+				if err != nil || packed == 0 {
+					t.Fatal(packed, err)
+				}
+				var row models.RecentBlocks
+				if err := s.db.Client().Take(&row, "did = ?", did).Error; err != nil {
+					t.Fatal(err)
+				}
+				size := recentblocks.Size(func() []recentblocks.Entry { es, _ := recentblocks.Decode(row.Root, row.Data); return es }())
+				if err := s.db.Client().Exec("UPDATE recent_blocks SET data = ? WHERE did = ?", damages[name](row.Data[:size]), did).Error; err != nil {
+					t.Fatal(err)
+				}
+				switch i % 3 {
+				case 0:
+					mustUnpackAll(t, s)
+				case 1:
+					mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
+					want["app.bsky.feed.post/after"] = recordRows(t, s, did)["app.bsky.feed.post/after"]
+				case 2:
+					uncheck(t, s, did)
+					if err := s.checkRepos(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got := recordRows(t, s, did); !maps.Equal(got, want) {
+					t.Errorf("the table has %d records, want %d, or others", len(got), len(want))
+				}
+				checkWhole(t, s, did)
+				now := repoRev(t, s, did)
+				if now <= rev {
+					t.Errorf("the repo is at %s after %s", now, rev)
+				}
+				// A client that had the repo as it was gets all of it.
+				repo := getRepo(t, s, did)
+				if repo.SinceFloor <= rev {
+					t.Errorf("since_floor is %s, the rev was %s", repo.SinceFloor, rev)
+				}
+				var types []string
+				if err := s.evtpersister.Playback(ctx, events, func(e *firehose.Event) error {
+					switch {
+					case e.RepoSync != nil:
+						types = append(types, "sync")
+					case e.RepoCommit != nil:
+						types = append(types, "commit")
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wantTypes := []string{"sync"}
+				if i%3 == 1 {
+					wantTypes = append(wantTypes, "commit")
+				}
+				if !active {
+					wantTypes = nil
+				}
+				if !slices.Equal(types, wantTypes) {
+					t.Errorf("events %v, want %v", types, wantTypes)
+				}
+				mustApply(t, s, did, recentPost(OpTypeCreate, "last", "x"))
+				checkLinks(t, s, did)
+			})
+		}
+	}
+}
+
+// If the records can't make up for the row, everything stays as it is, for somebody to look
+// at, and other accounts don't suffer.
+func TestDamagedRowAndRecord(t *testing.T) {
+	s, did := busyRepo(t, 10)
+	other := s.createTestAccount(t, "bob.pds.test")
+	s.seedGenesisRepo(t, other.Did, other.SigningKey)
+	mustApply(t, s, other.Did, recentPost(OpTypeCreate, "one", "x"))
+	mustPack(t, s, did, 8, false, 1)
+	mustPack(t, s, other.Did, 8, false, 1)
+	if err := s.db.Client().Exec("UPDATE recent_blocks SET data = substr(data, 1, length(data) / 3) WHERE did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Client().Exec("UPDATE records SET value = x'a0' WHERE did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+	before := getRepo(t, s, did)
+	left, err := s.unpackAll(t.Context())
+	if err != nil || left != 1 {
+		t.Fatalf("%d are left, %v", left, err)
+	}
+	checkLinks(t, s, other.Did)
+	_, err = s.repoman.applyWrites(t.Context(), before, []Op{recentPost(OpTypeCreate, "after", "new")}, nil, nil)
+	if !errors.Is(err, recentblocks.ErrDamaged) {
+		t.Errorf("a write gives %v", err)
+	}
+	if after := getRepo(t, s, did); !reflect.DeepEqual(before, after) || countRows(t, s, "SELECT COUNT(*) FROM recent_blocks") != 1 {
+		t.Error("something has changed")
+	}
+}
+
+// The background moves rows while accounts write, are read and are deleted, stops when the
+// server does, and goes on at the next start.
+func TestUnpackAll(t *testing.T) {
+	s, _ := busyRepo(t, 1)
+	log := &lockedBuffer{}
+	s.logger = slog.New(slog.NewTextHandler(log, nil))
+	ctx := t.Context()
+	var dids []string
+	for i := range 150 {
+		acct := s.createTestAccount(t, fmt.Sprintf("user%d.pds.test", i))
+		s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+		for k := range 1 + i%4 {
+			mustApply(t, s, acct.Did, recentPost(OpTypeCreate, fmt.Sprint("k", k), "x"), recentPost(OpTypeCreate, fmt.Sprint("l", k), fmt.Sprint(k)))
+		}
+		dids = append(dids, acct.Did)
+		mustPack(t, s, acct.Did, 1+i%9, false, uint64(i))
+	}
+	stopped, stop := context.WithCancel(ctx)
+	var moved atomic.Int64
+	countStatements(t, s, func(sql string, _ int) int {
+		if strings.HasPrefix(sql, "DELETE FROM recent_blocks") {
+			if moved.Add(1) == 30 {
+				stop()
+			}
+		}
+		return 0
+	})
+	if _, err := s.unpackAll(stopped); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stopped: %v", err)
+	}
+	left := countRows(t, s, "SELECT COUNT(*) FROM recent_blocks")
+	if left == 0 || left > 150 {
+		t.Fatalf("%d of 150 are left after it was stopped", left)
+	}
+	if strings.Contains(log.String(), "Any version can be started") {
+		t.Error("it says that it is done")
+	}
+
+	var others sync.WaitGroup
+	for w := range 4 {
+		others.Go(func() {
+			for i := w; i < len(dids); i += 4 {
+				did := dids[len(dids)-1-i]
+				if err := s.writeRepoCAR(ctx, io.Discard, did, ""); err != nil {
+					t.Errorf("getRepo: %v", err)
+				}
+				repo, err := s.getRepoActorByDid(ctx, did)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := s.repoman.applyWrites(ctx, repo.Repo, []Op{recentPost(OpTypeCreate, "new", "x")}, nil, nil); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	mustUnpackAll(t, s)
+	others.Wait()
+	for _, did := range dids {
+		checkLinks(t, s, did)
+		checkWhole(t, s, did)
+	}
+	if n := strings.Count(log.String(), "Any version can be started"); n != 1 {
+		t.Errorf("it says %d times that it is done: %s", n, log.String())
+	}
+	said := log.String()
+	mustUnpackAll(t, s)
+	if more := strings.TrimPrefix(log.String(), said); more != "" {
+		t.Errorf("without any row it logs %s", more)
+	}
+}
+
+// An import is the way out for an owner whose repo can't be read any more.
+func TestImportOverDamagedRow(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprint("records lost ", lost), func(t *testing.T) {
+			defer fatalFailure(t)
+			mdb, done := newSeqRunner(t, "sqlite").open()
+			defer done()
+			w, a := importWorld(t, mdb)
+			defer func() { w.stopEvts() }()
+			ctx, op := t.Context(), mOp{A: 1, Seed: 11}
+			mustPack(t, w.s, a.did, 8, false, 1)
+			w.must(w.s.db.Exec(ctx, "UPDATE recent_blocks SET data = substr(data, 1, 100)", nil).Error, "damage the row")
+			if lost {
+				w.must(w.s.db.Exec(ctx, "UPDATE records SET value = x'a0'", nil).Error, "damage the records")
+				if got := w.get("com.atproto.sync.getRepo", "did", a.did); got.code != 500 {
+					t.Errorf("getRepo: %s", got)
+				}
+			} else {
+				// The old repo has a new commit then, so the client has to send its own again.
+				car, _ := w.importCAR(a, op)
+				if got := w.session(ctx, a, importRequest(car)); got.code != 409 {
+					t.Fatalf("import: %s", got)
+				}
+				repo := getRepo(t, w.s, a.did)
+				a.root, a.rev, a.indexBehind = repomodel.CID(repo.Root), repo.Rev, true
+				w.expectEvents(creationEvents(a.did)[2:3])
+				w.checkAccount(a)
+				a.indexBehind = false
+			}
+			w.importRepo(a, op, map[string]int{})
+			if n := countRows(t, w.s, "SELECT COUNT(*) FROM recent_blocks"); n != 0 {
+				t.Errorf("%d rows are left", n)
+			}
+			w.checkAll()
+			w.setActive(a, true)
+			w.quiet("put", single("put", 1, 2, 1)...)
+			w.checkAll()
+		})
+	}
+}
+
+// If the server stops in the middle of an import, and what came before it had a row, the
+// repo goes back to what that was.
+func TestUndoneImportAfterRow(t *testing.T) {
+	defer fatalFailure(t)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w, a := importWorld(t, mdb)
+	defer func() { w.stopEvts() }()
+	ctx := t.Context()
+	mustPack(t, w.s, a.did, 8, false, 1)
+	w.must(w.s.db.Exec(ctx, "CREATE TRIGGER fail_import BEFORE UPDATE OF root ON repos BEGIN SELECT RAISE(ABORT, 'test failure'); END", nil).Error, "create trigger")
+	car, _ := w.importCAR(a, mOp{A: 1, Seed: 11})
+	if got := w.session(ctx, a, importRequest(car)); got.code != 500 {
+		t.Fatalf("import: %s", got)
+	}
+	w.must(w.s.db.Exec(ctx, "DROP TRIGGER fail_import", nil).Error, "drop trigger")
+	w.checkAll()
+	w.quiet("put", single("put", 1, 2, 1)...)
+	w.checkAll()
+}
+
+// The other things that need the commit or all of an account's rows.
+func TestAccountWithRow(t *testing.T) {
+	s, did := busyRepo(t, 10)
+	ctx := t.Context()
+	for _, off := range []bool{true, false} {
+		mustPack(t, s, did, 7, false, 1)
+		if err := s.setRepoDeactivated(ctx, did, off); err != nil {
+			t.Fatal(err)
+		}
+		mustUnpackAll(t, s)
+	}
+	var synced *firehose.Event
+	if err := s.evtpersister.Playback(ctx, 0, func(e *firehose.Event) error {
+		if e.RepoSync != nil {
+			synced = e
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if synced == nil || synced.RepoSync.Rev != repoRev(t, s, did) {
+		t.Errorf("the activation sent %+v", synced)
+	}
+
+	mustPack(t, s, did, 7, false, 1)
+	if err := s.deleteAccount(ctx, did, nil); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, s, "SELECT (SELECT COUNT(*) FROM recent_blocks) + (SELECT COUNT(*) FROM blocks WHERE did = ?)", did); n != 0 {
+		t.Errorf("%d rows of the account are left", n)
+	}
+}

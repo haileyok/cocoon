@@ -205,6 +205,7 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 		space any
 	}{
 		{sql: "DELETE FROM blocks WHERE did = @did AND cid IN (SELECT cid FROM blocks WHERE did = @did LIMIT @n)"},
+		{sql: "DELETE FROM recent_blocks WHERE did IN (SELECT did FROM recent_blocks WHERE did = @did LIMIT @n)"},
 		{sql: "DELETE FROM repeated_records WHERE did = @did AND cid IN (SELECT cid FROM repeated_records WHERE did = @did LIMIT @n)"},
 		{sql: "DELETE FROM records WHERE did = @did AND (nsid, rkey) IN (SELECT nsid, rkey FROM records WHERE did = @did LIMIT @n)"},
 		{sql: "DELETE FROM public_blob_refs WHERE did = @did AND (nsid, rkey, blob_cid) IN (SELECT nsid, rkey, blob_cid FROM public_blob_refs WHERE did = @did LIMIT @n)"},
