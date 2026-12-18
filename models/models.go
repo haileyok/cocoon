@@ -208,6 +208,15 @@ type AccountDeletion struct {
 	EventsOnly bool `gorm:"not null;default:false"`
 }
 
+// Lexicon is the last good lexicon under a name that a token was issued with, see
+// scopes.LexiconStore. Did is the account of the first such token.
+type Lexicon struct {
+	Nsid     string `gorm:"primaryKey"`
+	Did      string `gorm:"not null;index"`
+	UsedAt   int64  `gorm:"not null"` // up to a day old while it is in use
+	Document []byte `gorm:"not null"`
+}
+
 // UnfinishedImport is an import that has begun to change the rows of an
 // account's repo and has not come to its end. See server/import_store.go.
 type UnfinishedImport struct {

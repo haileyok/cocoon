@@ -232,6 +232,7 @@ func checkResolvedLexicon(doc map[string]any, nsid atmos.NSID) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("lexicon main must be a permission-set or space")
+		// Of no use for scopes, but it is what its author has under the name now.
+		return nil
 	}
 }

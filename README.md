@@ -169,7 +169,7 @@ Some requests have no client IP:
 - requests that reach the socket without `X-Forwarded-For`;
 - requests where, reading from the right, the first entry that isn't a proxy address isn't an IP address at all. Unusable entries further left don't matter: `junk, 203.0.113.7` gives `203.0.113.7`, but `203.0.113.7, junk` gives no client IP.
 
-All such requests share one key in every per-IP rate limit. For them, those limits (password sign-in attempts per account, wrong admin passwords, OAuth requests, password resets, account deletion, key reservations) apply to the whole server rather than to each client, and an OAuth sign-in made that way shows its IP address as unknown.
+All such requests share one key in every per-IP rate limit. For them, those limits (password sign-in attempts per account, wrong admin passwords, OAuth requests, password resets, account deletion, key reservations, documents fetched for requests that need no login) apply to the whole server rather than to each client, and an OAuth sign-in made that way shows its IP address as unknown.
 
 Cocoon counts these requests in `cocoon_unix_socket_no_client_ip_total`, by `reason`:
 
@@ -483,7 +483,9 @@ These requests connect directly, ignoring `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PR
 
 #### Lexicon lookups
 
-OAuth permission-set and Spaces type lookups fetch identity documents and lexicon records directly, without environment proxies. Public fetches require HTTPS, a DNS hostname and port 443; private addresses are blocked even when returned by DNS or reached through a redirect. Identity-document redirects are not followed. Each HTTP request has a ten-second timeout and a 2 MiB response limit, with a thirty-second limit for the full lookup.
+OAuth permission-set and Spaces type lookups fetch identity documents and lexicon records directly, without environment proxies. Public fetches require HTTPS, a DNS hostname and port 443; private addresses are blocked even when returned by DNS or reached through a redirect. Identity-document redirects are not followed. Each HTTP request has a ten-second timeout, and a document of more than 512 KiB is refused, as in the reference PDS. One lookup has thirty seconds, and all of one sign-in request a minute.
+
+Cocoon keeps the permission sets and space types that tokens were issued with (`lexicons` table, at most 1,000 and 16 MB). As in the reference PDS, it uses the last good one while a lookup fails, also if the lexicon was deleted, and looks it up again after five minutes. To withdraw a permission set, publish one without permissions under the same name.
 
 Lexicon records must be returned by `com.atproto.sync.getRecord` with a signed repository commit and an inclusion proof for the requested record. Cocoon checks the signature against the authority's DID signing key, verifies the record's content and NSID, and bounds proof decoding. Unsigned `com.atproto.repo.getRecord` responses are no longer accepted. A valid proof authenticates a published record; it does not establish that the record is the latest version.
 

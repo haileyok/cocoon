@@ -152,6 +152,7 @@ func (s *Server) unlinkAccount(ctx context.Context, did string, repo *models.Rep
 			"DELETE FROM two_factor_backup_codes WHERE did = ?",
 			"DELETE FROM actors WHERE did = ?",
 			"DELETE FROM unfinished_imports WHERE did = ?",
+			"DELETE FROM lexicons WHERE did = ?",
 		); err != nil {
 			return nil, err
 		}

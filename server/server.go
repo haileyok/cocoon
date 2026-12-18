@@ -114,6 +114,9 @@ type Server struct {
 	serviceAuthRefresh refreshLimiter
 	// deleteAccountLimits counts deleteAccount calls per client /64 and /48.
 	deleteAccountLimits limitPool
+	// fetchLimits counts the documents of others that are fetched for requests
+	// without a login, per client /64 and /48.
+	fetchLimits limitPool
 	// notifyRepoUpdateLimits and notifyRevokedLimits count unauthenticated
 	// space notifications per service-auth issuer.
 	notifyRepoUpdateLimits spaceNotifyLimiter
@@ -723,7 +726,9 @@ func New(args *Args) (*Server, error) {
 	s.loadTemplates()
 
 	s.repoman = NewRepoMan(s) // TODO: this is way too lazy, stop it
-	s.scopeResolver.(*scopes.LexiconResolver).SetLocalLexiconReader(s.readLocalLexicon)
+	lexicons := s.scopeResolver.(*scopes.LexiconResolver)
+	lexicons.SetLocalLexiconReader(s.readLocalLexicon)
+	lexicons.SetStore(lexiconStore{s})
 
 	// TODO: should validate these args
 	if args.SmtpUser == "" || args.SmtpPass == "" || args.SmtpHost == "" || args.SmtpPort == "" || args.SmtpEmail == "" || args.SmtpName == "" {
@@ -942,6 +947,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.PendingSignup{},
 		&models.AccountDeletion{},
 		&models.UnfinishedImport{},
+		&models.Lexicon{},
 		&models.InviteCode{},
 		&models.InviteCodeUse{},
 		&models.Takedown{},

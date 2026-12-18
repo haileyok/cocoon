@@ -29,3 +29,15 @@ func TestRead(t *testing.T) {
 		}
 	}
 }
+
+func TestShortText(t *testing.T) {
+	for _, tt := range []struct {
+		s    string
+		n    int
+		want string
+	}{{"", 0, ""}, {"abc", 3, "abc"}, {"abcd", 3, "abc..."}, {"aé", 3, "aé"}, {"aéb", 2, "a..."}, {"aéb", 3, "aé..."}} {
+		if got := ShortText(tt.s, tt.n); got != tt.want {
+			t.Errorf("%q up to %d: %q, want %q", tt.s, tt.n, got, tt.want)
+		}
+	}
+}

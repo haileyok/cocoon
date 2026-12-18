@@ -32,18 +32,20 @@ type LocalLexiconReader func(context.Context, atmos.DID, atmos.NSID) (record []b
 
 // LexiconResolver resolves permission sets through lexicon resolution (DNS
 // TXT `_lexicon.<authority>` -> DID -> `com.atproto.lexicon.schema` record),
-// with a small in-memory TTL cache for both positive and negative results. The
-// cache also has the space types and the space permissions of sets.
+// with a small in-memory TTL cache for both positive and negative results. It
+// resolves space types and the space permissions of sets too.
 type LexiconResolver struct {
 	dir         directory
 	dns         nsidResolver
 	httpClient  *http.Client
 	localReader LocalLexiconReader
 
-	posTTL time.Duration
-	negTTL time.Duration
+	posTTL    time.Duration
+	negTTL    time.Duration
+	lastAfter time.Duration // see current
 
 	cache *lookupCache
+	store LexiconStore // may be nil
 }
 
 // SetLocalLexiconReader installs the local actor-store hook during startup,
@@ -82,9 +84,12 @@ func NewLexiconResolverWithDirectory(dir directory) *LexiconResolver {
 	return &LexiconResolver{
 		dir:        dir,
 		httpClient: newLexiconHTTPClient(""),
-		posTTL:     time.Hour,
-		negTTL:     time.Minute,
-		cache:      newLookupCache(),
+		// How soon a changed lexicon is used, as in the reference.
+		posTTL: 5 * time.Minute,
+		negTTL: time.Minute,
+		// What the reference gives each request of a lookup.
+		lastAfter: 10 * time.Second,
+		cache:     newLookupCache(),
 	}
 }
 
@@ -135,36 +140,15 @@ func (t *lexiconTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return t.public.RoundTrip(req)
 }
 
-func (r *LexiconResolver) ResolvePermissionSet(ctx context.Context, nsidStr string) (*lexschema.SchemaPermissionSet, error) {
-	return lookup(ctx, r.cache, "include:"+nsidStr, r.posTTL, r.negTTL, func() (*lexschema.SchemaPermissionSet, error) {
-		return r.resolve(ctx, nsidStr)
-	})
-}
-
-func (r *LexiconResolver) resolve(ctx context.Context, nsidStr string) (*lexschema.SchemaPermissionSet, error) {
-	nsid, err := atmos.ParseNSID(nsidStr)
+func (r *LexiconResolver) ResolvePermissionSet(ctx context.Context, nsid string) (*lexschema.SchemaPermissionSet, error) {
+	l, err := r.lexicon(ctx, nsid)
 	if err != nil {
-		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)
+		return nil, err
 	}
-
-	record, err := r.fetchLexicon(ctx, nsid)
-	if err != nil {
-		return nil, fmt.Errorf("could not resolve permission set %q: %w", nsidStr, err)
+	if l.Set == nil {
+		return nil, fmt.Errorf("lexicon %q is not a permission set", nsid)
 	}
-	var sf lexschema.SchemaFile
-	if err := untrusted.Decode(ctx, len(record), func() error { return json.Unmarshal(record, &sf) }); err != nil {
-		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
-	}
-
-	main, ok := sf.Defs["main"]
-	if !ok {
-		return nil, fmt.Errorf("lexicon %q has no main definition", nsidStr)
-	}
-	ps, ok := main.Inner.(lexschema.SchemaPermissionSet)
-	if !ok {
-		return nil, fmt.Errorf("lexicon %q main definition is not a permission-set", nsidStr)
-	}
-	return &ps, nil
+	return l.Set, nil
 }
 
 // fetchLexicon keeps the HTTP client under the resolver's control.
@@ -223,7 +207,7 @@ func (r *LexiconResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (js
 		if err := untrusted.Decode(ctx, len(body), func() error { return json.Unmarshal(body, &failure) }); err != nil {
 			return nil, &APIError{StatusCode: resp.StatusCode}
 		}
-		return nil, &APIError{StatusCode: resp.StatusCode, Name: shortText(failure.Name, 100), Message: shortText(failure.Message, 300)}
+		return nil, &APIError{StatusCode: resp.StatusCode, Name: untrusted.ShortText(failure.Name, 100), Message: untrusted.ShortText(failure.Message, 300)}
 	}
 	var record json.RawMessage
 	err = untrusted.Decode(ctx, len(body), func() (err error) {
