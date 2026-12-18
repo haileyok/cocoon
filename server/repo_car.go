@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/recentblocks"
@@ -242,9 +243,11 @@ type carOrder struct {
 
 	head     []byte
 	sentHead bool
-	recent   []recentblocks.Entry // of the row, still to send, the newest last
-	sent     map[string]bool      // each block that the row has
+	recent   []recentblocks.Raw // of the row, still to send, the newest last
+	sent     map[rowCID]bool    // each block that the row has
 }
+
+type rowCID [recentblocks.CIDSize]byte
 
 // begin writes the header.
 func (o *carOrder) begin(root []byte) error {
@@ -269,20 +272,17 @@ func (o *carOrder) begin(root []byte) error {
 func (o *carOrder) first(root, value []byte) error {
 	commit := value
 	if recentblocks.IsRow(value) {
-		row, err := recentblocks.Decode(root, bytes.Clone(value))
-		if err != nil {
+		var err error
+		if o.recent, err = recentblocks.Blocks(root, bytes.Clone(value)); err != nil {
 			return err
 		}
-		entries := row.Entries
-		o.sent = make(map[string]bool, len(entries))
-		for _, e := range entries {
-			o.sent[string(e.CID.Bytes())] = false
-			if e.Rev > o.since {
-				o.recent = append(o.recent, e)
-			}
+		o.sent = make(map[rowCID]bool, len(o.recent))
+		for _, b := range o.recent {
+			o.sent[rowCID(b.CID)] = false
 		}
-		o.sent[string(root)] = true
-		commit = entries[len(entries)-1].Data
+		o.sent[rowCID(root)] = true
+		commit = o.recent[len(o.recent)-1].Data
+		o.recent = slices.DeleteFunc(o.recent, func(b recentblocks.Raw) bool { return string(b.Rev) <= o.since })
 	}
 	if _, err := repocore.DecodeCommit(commit); err != nil {
 		return fmt.Errorf("the repo's head is not a commit among its blocks: %w", err)
@@ -297,7 +297,7 @@ func (o *carOrder) first(root, value []byte) error {
 // block takes a row of blocks. The rev is needed only if there is a row of recent_blocks.
 func (o *carOrder) block(cid, value, rev []byte) error {
 	if len(o.recent) > 0 {
-		if err := o.sendRecent(string(rev)); err != nil {
+		if err := o.sendRecent(rev); err != nil {
 			return err
 		}
 	}
@@ -306,27 +306,27 @@ func (o *carOrder) block(cid, value, rev []byte) error {
 			return nil
 		}
 		o.sentHead = true
-	} else if sent, ok := o.sent[string(cid)]; ok {
+	} else if len(o.sent) > 0 && len(cid) == len(rowCID{}) {
 		// The same bytes can be a record and a tree node, so in both places.
-		if sent {
+		if sent, ok := o.sent[rowCID(cid)]; sent {
 			return nil
+		} else if ok {
+			o.sent[rowCID(cid)] = true
 		}
-		o.sent[string(cid)] = true
 	}
 	return carutil.WriteBlock(o.w, cid, value)
 }
 
 // sendRecent sends what the row has from rev on.
-func (o *carOrder) sendRecent(rev string) error {
-	for n := len(o.recent) - 1; n >= 0 && o.recent[n].Rev >= rev; n-- {
-		e := o.recent[n]
+func (o *carOrder) sendRecent(rev []byte) error {
+	for n := len(o.recent) - 1; n >= 0 && string(o.recent[n].Rev) >= string(rev); n-- {
+		b := o.recent[n]
 		o.recent = o.recent[:n]
-		raw := e.CID.Bytes()
-		if o.sent[string(raw)] {
+		if o.sent[rowCID(b.CID)] {
 			continue
 		}
-		o.sent[string(raw)] = true
-		if err := carutil.WriteBlock(o.w, raw, e.Data); err != nil {
+		o.sent[rowCID(b.CID)] = true
+		if err := carutil.WriteBlock(o.w, b.CID, b.Data); err != nil {
 			return err
 		}
 	}
@@ -337,7 +337,7 @@ func (o *carOrder) end() error {
 	if o.head == nil {
 		return errNoRepoBlocks
 	}
-	if err := o.sendRecent(""); err != nil {
+	if err := o.sendRecent(nil); err != nil {
 		return err
 	}
 	if !o.sentHead {

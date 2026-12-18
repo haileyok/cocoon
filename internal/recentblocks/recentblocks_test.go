@@ -56,6 +56,15 @@ func TestRow(t *testing.T) {
 		if _, err := Decode(entry(Commit, "", []byte("another")).CID.Bytes(), row); !errors.Is(err, ErrDamaged) {
 			t.Fatalf("a row of another head: %v", err)
 		}
+		raw, err := Blocks(root, row)
+		if err != nil || len(raw) != len(entries) {
+			t.Fatalf("%d of %d raw entries, %v", len(raw), len(entries), err)
+		}
+		for i, e := range entries {
+			if !reflect.DeepEqual(raw[i], Raw{[]byte(e.Rev), e.CID.Bytes(), e.Data}) {
+				t.Fatalf("raw entry %d is %+v, want %+v", i, raw[i], e)
+			}
+		}
 		for i := range entries {
 			for _, since := range []string{entries[i].Rev, entries[i].Rev[:12], "", "zzzzzzzzzzzzz"} {
 				sent, err := Since(root, row, since)
@@ -89,6 +98,9 @@ func TestRow(t *testing.T) {
 			}
 			if _, err := Decode(root, bad); !errors.Is(err, ErrDamaged) {
 				t.Fatalf("a damaged row gives %v", err)
+			}
+			if _, err := Blocks(root, bad); !errors.Is(err, ErrDamaged) {
+				t.Fatalf("a damaged row gives %v for its raw entries", err)
 			}
 			if _, err := Since(root, bad, "zzzzzzzzzzzzz"); !errors.Is(err, ErrDamaged) {
 				t.Fatalf("a damaged row gives %v for since", err)
