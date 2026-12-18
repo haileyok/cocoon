@@ -201,10 +201,6 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 	if !authorized {
 		return nil, errMissingAuth
 	}
-	// A free handle can still name someone in DNS.
-	if did, err := s.passport.ResolveHandle(ctx, handle); err == nil && did != request.Did {
-		return nil, errHandleAlreadyTaken(handle)
-	}
 
 	in := &signup{
 		handle:           handle,
