@@ -64,13 +64,13 @@ func momentsOf(log []string) (out []moment) {
 	return out
 }
 
-// during runs do at a moment on m's connections. A transaction that do has to wait for goes
-// on after a short while. wait waits for do. It returns the statements that ran, and
-// whether do did.
+// during runs do at a moment on m's connections, whose statements go on once it is done, or
+// after a short while in a transaction, as do may have to wait for that. wait waits for do.
+// It returns the statements that ran, and whether do did.
 func during(m *modelDB, at moment, do func()) (wait func() (log []string, ran bool)) {
 	var mu sync.Mutex
 	var log []string
-	nth, ran, done := 0, false, make(chan struct{})
+	nth, ran, inTx, done := 0, false, false, make(chan struct{})
 	set := func(hook func(string)) {
 		m.faults.mu.Lock()
 		defer m.faults.mu.Unlock()
@@ -85,12 +85,17 @@ func during(m *modelDB, at moment, do func()) (wait func() (log []string, ran bo
 			nth++
 		}
 		ran = ran || now
+		patience := 10 * time.Second
+		if inTx {
+			patience = 30 * time.Millisecond
+		}
+		inTx = query == "BEGIN" || inTx && query != "COMMIT"
 		mu.Unlock()
 		if now {
 			go func() { defer close(done); do() }()
 			select {
 			case <-done:
-			case <-time.After(30 * time.Millisecond):
+			case <-time.After(patience):
 			}
 		}
 	})
