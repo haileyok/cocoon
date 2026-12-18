@@ -130,6 +130,8 @@ COCOON_SQLITE_SYNCHRONOUS_FULL=true
 
 > **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB (from 225 MB on, writes may have to wait for the disk if it can't keep up), and while a backup runs it grows by everything that is written meanwhile. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
 
+> **Note**: When Cocoon starts, and before each backup, it reads the database file once from front to back (on Linux), so that the system has it in memory. On a spinning disk that makes a great difference: otherwise each request waits for one place on the disk after the other, and a backup of 1 GB takes a quarter of an hour or more instead of half a minute. It only does this if the file is smaller than the available memory, and a container's limit counts. So give the server, or its container, more memory than `cocoon.db` has, plus some for Cocoon itself. The log says at each start whether the file was read. That memory isn't taken away from other programs: the system gives it up when they need it.
+
 > **Note**: When using PostgreSQL, database backups to S3 are not handled by Cocoon. Use `pg_dump` or your database provider's backup solution instead.
 
 #### Listener Configuration

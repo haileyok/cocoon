@@ -116,6 +116,10 @@ func (s *Server) backup(ctx context.Context, logger *slog.Logger) (key string, s
 	})
 	defer closeFile()
 
+	// The snapshot reads the tables in the order of their keys, so nearly each page
+	// is somewhere else on the disk. No rush: requests come first here.
+	s.preload(ctx, logger, nil)
+
 	// Report snapshot errors here so GORM doesn't log shutdown as a SQL error.
 	snapshot := s.db.Client().Session(&gorm.Session{Context: ctx, Logger: gormlogger.Discard})
 	if err := snapshot.Exec("VACUUM INTO ?", file.Name()).Error; err != nil {
