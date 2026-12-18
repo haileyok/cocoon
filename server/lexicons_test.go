@@ -288,6 +288,10 @@ func (k *keptSets) ResolveSpaceCollections(context.Context, string) ([]string, e
 	return []string{"com.example.record"}, nil
 }
 
+func (k *keptSets) ResolveSpacePermissions(context.Context, string) ([]*scopes.SpacePermission, error) {
+	return []*scopes.SpacePermission{scopes.ParseSpacePermission("space:com.example.inset")}, nil
+}
+
 func TestTokensKeepLexicons(t *testing.T) {
 	s, account := endpointTestServer(t)
 	sets := &keptSets{}
@@ -298,7 +302,7 @@ func TestTokensKeepLexicons(t *testing.T) {
 		t.Errorf("%d %v, kept %q before there is a token", code, body, sets.kept)
 	}
 	_, refresh := oauthTokenFlow(t, s, account, loopbackClient(scope), scope)
-	want := account.Did + " com.example.auth com.example.board com.example.other"
+	want := account.Did + " com.example.auth com.example.board com.example.other com.example.inset"
 	if len(sets.kept) != 1 || sets.kept[0] != want {
 		t.Errorf("kept %q, want %q", sets.kept, want)
 	}

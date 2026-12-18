@@ -135,7 +135,7 @@ func (s *Server) keepLexicons(ctx context.Context, did, requested, issued string
 		nsid := ""
 		if sc.Resource == scopes.ResourceInclude {
 			nsid = sc.Nsid
-		} else if sc.Space != nil && sc.Space.Type != "*" {
+		} else if sc.Space != nil {
 			nsid = sc.Space.Type
 		}
 		if nsid != "" && !slices.Contains(nsids, nsid) {
