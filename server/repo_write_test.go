@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/internal/repomodel"
 	"github.com/haileyok/cocoon/models"
@@ -461,6 +462,78 @@ func testRecordsThatAreTreeNodes(t *testing.T, s *Server, seed uint64, seen map[
 				seen["both go"]++
 			}
 		}
+	}
+}
+
+// The same in a repo that had to be repaired: a record with the bytes of a node of
+// the repaired tree keeps the block when the node goes, and the other way round.
+func TestRecordThatIsANodeOfARepairedTree(t *testing.T) {
+	const posts, record = "app.bsky.feed.post", "com.example.node/n"
+	for _, goes := range []string{"node", "record"} {
+		t.Run(goes+" goes", func(t *testing.T) {
+			s, acct := newRepairServer(t)
+			l := newLegacyCocoon(t, s, acct)
+			// High up in the tree, so that nodes of the keys before it don't depend on
+			// those after it. The repair drops the last record, for its key.
+			fence := ""
+			for i := 0; fence == ""; i++ {
+				if key := fmt.Sprintf("%s/z%d", posts, i); repomodel.KeyHeight(key) >= 5 {
+					fence = key
+				}
+			}
+			writes := []legacyWrite{{path: fence, record: post("fence")}, {path: "bad coll/x", record: post("bad")}}
+			for i := range 40 {
+				writes = append(writes, legacyWrite{path: fmt.Sprintf("%s/k%02d", posts, i), record: post(fmt.Sprint(i))})
+			}
+			l.apply(writes...)
+
+			bs := sqlite_blockstore.NewReadOnly(t.Context(), acct.Did, s.db)
+			nodes, _, _ := storedLinks(t, s, acct.Did)
+			var node cbor.CID
+			inNode := "" // one of its keys
+			for c := range nodes {
+				var keys []string
+				if err := repocore.WalkNodes(bs, c, nil, func(key string, _ cbor.CID) { keys = append(keys, key) }); err != nil {
+					t.Fatal(err)
+				}
+				if slices.Max(keys) < fence {
+					node, inNode = c, keys[0]
+				}
+			}
+			data, err := bs.GetBlock(node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			asRecord, err := lexdata.DecodeCBOR(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.apply(legacyWrite{path: record, record: asRecord})
+
+			mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "com.example.z", Rkey: strPtr("repairs"), Record: &MarshalableMap{"$type": "com.example.z"}})
+			if check, _ := headCheck(t, s, acct.Did); check.NeedsRepair() {
+				t.Fatalf("not repaired: %v", check.Problems())
+			}
+			if nodes, keys, _ := storedLinks(t, s, acct.Did); !nodes[node] || keys[node] != 1 {
+				t.Fatalf("after the repair %s is a node: %t, and the record of %d keys", node, nodes[node], keys[node])
+			}
+
+			gone := record
+			if goes == "node" {
+				gone = inNode
+			}
+			coll, key, _ := strings.Cut(gone, "/")
+			mustApply(t, s, acct.Did, Op{Type: OpTypeDelete, Collection: coll, Rkey: &key})
+			nodes, keys, links := storedLinks(t, s, acct.Did)
+			if nodes[node] != (goes == "record") || (keys[node] > 0) != (goes == "node") {
+				t.Fatalf("%s is a node: %t, and the record of %d keys", node, nodes[node], keys[node])
+			}
+			for c := range links {
+				if _, err := bs.GetBlock(c); err != nil {
+					t.Errorf("block %s has %d links: %v", c, links[c], err)
+				}
+			}
+		})
 	}
 }
 
