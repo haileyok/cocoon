@@ -4,6 +4,7 @@
 //
 //	coldrepo seed -pds URL -out seed.json -spec 10:100,300:100,10000:10,200000:3
 //	coldrepo run -pds URL -seed seed.json -pid PID -data DIR -records 300 -ops create,create,delete
+//	coldrepo check -db cocoon.db
 //
 // seed fills accounts with that many records each. The records of all accounts
 // but the very large ones are written a few at a time and in random order, so
@@ -57,11 +58,13 @@ type account struct {
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: coldrepo seed|run ...")
+		log.Fatal("usage: coldrepo seed|run|check ...")
 	}
 	switch os.Args[1] {
 	case "seed":
 		seed(os.Args[2:])
+	case "check":
+		check(os.Args[2:])
 	case "run":
 		run(os.Args[2:])
 	default:

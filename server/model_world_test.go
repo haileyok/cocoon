@@ -31,12 +31,14 @@ import (
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/atmos/cbor"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // world is one server under test together with its model.
 type world struct {
-	compareCommits bool // with wholeCommit's; needs that nothing runs beside a write
+	compareCommits bool                         // with wholeCommit's; needs that nothing runs beside a write
+	garbage        map[string]map[cbor.CID]bool // blocks without a link that a repair left, by account
 	log            serverLog
 	t              *testing.T
 	mdb            *modelDB

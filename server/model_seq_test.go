@@ -590,7 +590,10 @@ func (w *world) badImport(a *mAccount, op mOp) {
 	car, _ := w.importCAR(a, op)
 	switch op.B % 4 {
 	case 0:
-		car = car[:len(car)*(op.A%100)/100]
+		// The last byte begins another block: the CAR may repeat blocks, and lacks
+		// nothing if it is cut before such a one.
+		n := len(car) * (op.A % 100) / 100
+		car = append(car[:n:n], 0xff)
 	case 1:
 		car[len(car)-1-op.A%20] ^= 1
 	case 2: // another account's repo

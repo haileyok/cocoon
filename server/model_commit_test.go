@@ -139,6 +139,14 @@ func (k *commitCheck) check(a *mAccount, ws []resolvedWrite, counts map[string]i
 			// ends up as it was is stored again, with the new rev.
 			return
 		}
+	} else if path := ws[0].path(); len(ws) == 1 && implied(path) && !slices.ContainsFunc(first, func(rw resolvedWrite) bool { return rw.path() == path }) {
+		// It deleted the record at its own key and made the same one again. The
+		// commit has no op for that, but its nodes count as written.
+		if len(first) > 0 {
+			return // in which order isn't known here
+		}
+		first = append(first, deleteOf(path))
+		counts["same-like-again"]++
 	}
 	ws = append(first, ws...)
 
@@ -156,8 +164,13 @@ func (k *commitCheck) check(a *mAccount, ws []resolvedWrite, counts map[string]i
 			w.failf("%s: block %s has rev %s and %d bytes, want %s and %d", a.did, c, g.rev, len(g.data), b.rev, len(b.data))
 		}
 	}
+	if a.leftovers {
+		w.findGarbage(&k.a, k.before)
+	}
 	for c := range got {
-		if _, ok := want[c]; !ok {
+		// A block that a repair left without a link may stay when it has been a
+		// part of the repo again: a write can't tell that it had no other link.
+		if _, ok := want[c]; !ok && !(a.leftovers && w.garbage[a.did][c]) {
 			w.failf("%s: block %s should have been deleted", a.did, c)
 		}
 	}
@@ -184,6 +197,31 @@ func (k *commitCheck) check(a *mAccount, ws []resolvedWrite, counts map[string]i
 			counts["dropped-in-batch"]++
 		case uses[rw.rec.cid] > 1:
 			counts["repeat-written"]++
+		}
+	}
+}
+
+// findGarbage notes which of the account's blocks its repo doesn't link.
+func (w *world) findGarbage(a *mAccount, blocks map[cbor.CID]storedBlock) {
+	store := mst.NewMemBlockStore()
+	for c, b := range blocks {
+		w.must(store.PutBlock(c, []byte(b.data)), "copy a block")
+	}
+	root, err := cbor.ParseCIDBytes([]byte(a.root))
+	w.must(err, "parse root")
+	commit, err := repocore.ReadCommit(store, root)
+	w.must(err, "read the commit")
+	linked := map[cbor.CID]bool{root: true}
+	w.must(repocore.WalkNodes(store, commit.Data, func(c cbor.CID) { linked[c] = true }, func(_ string, c cbor.CID) { linked[c] = true }), "walk the tree")
+	if w.garbage == nil {
+		w.garbage = map[string]map[cbor.CID]bool{}
+	}
+	if w.garbage[a.did] == nil {
+		w.garbage[a.did] = map[cbor.CID]bool{}
+	}
+	for c := range blocks {
+		if !linked[c] {
+			w.garbage[a.did][c] = true
 		}
 	}
 }
