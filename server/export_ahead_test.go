@@ -351,31 +351,100 @@ func TestExportAheadReadsWholeBlocks(t *testing.T) {
 	}
 }
 
-// How long an export takes says how fast the disk is, but not while it waits for pages that
-// are being read ahead.
+// How long an export takes to read says how fast the disk is, but not while it waits for
+// pages that are being read ahead, and not how long its client takes.
 func TestExportTellsHowFastTheDiskIs(t *testing.T) {
 	s, did, _ := exportServer(t, 300)
 	seen := watchReads(s)
-	pretendDisk(t, 1)
+	pages := pretendDisk(t, 0)
 	a := newExportAhead(t.Context(), s, did, "")
 	defer a.stop()
-	look := func() {
-		a.looked = time.Now().Add(-time.Second)
-		for range exportLook {
-			a.next()
+	// The rest of a stretch and the rows that the export looks at after it.
+	rows := func(reading, sending time.Duration) {
+		for first := true; first || a.rows%exportLook != 0; first = false {
+			looking := a.looking
+			a.step(func() bool {
+				if looking {
+					time.Sleep(reading)
+				}
+				return true
+			})
+			if looking {
+				time.Sleep(sending)
+			}
 		}
 	}
+	rows(0, 0)
+	pages.Store(1)
 	a.running.Store(true)
-	look()
+	rows(5*time.Millisecond, 0)
 	if s.exportReads.page != 0 {
 		t.Errorf("%.3f s a page while something read ahead", s.exportReads.page)
 	}
 	a.running.Store(false)
-	look()
-	if s.exportReads.page < 1 || s.exportReads.any() || a.running.Load() {
-		t.Errorf("%.3f s a page, want a second and nothing read ahead", s.exportReads.page)
+	pages.Store(exportLookRows)
+	rows(5*time.Millisecond, 20*time.Millisecond)
+	if page := s.exportReads.page; page < .005 || page > .015 || s.exportReads.any() || a.running.Load() {
+		t.Errorf("%.3f s a page, want five milliseconds and nothing read ahead", page)
 	}
 	seen.are(t, nil)
+}
+
+// An export lets others go on, also if it finds everything in memory. With one processor
+// for two of them, others would wait for 20 ms at a time.
+func TestExportsLetOthersGoOn(t *testing.T) {
+	s, did, _ := exportServer(t, 3000)
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	ctx, cancel := context.WithCancel(t.Context())
+	var exports sync.WaitGroup
+	for range 2 {
+		exports.Go(func() {
+			for ctx.Err() == nil {
+				if err := s.writeRepoCAR(ctx, io.Discard, did, ""); err != nil && ctx.Err() == nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	var waits []time.Duration
+	for range 100 {
+		start := time.Now()
+		time.Sleep(time.Millisecond)
+		waits = append(waits, time.Since(start)-time.Millisecond)
+	}
+	cancel()
+	exports.Wait()
+	slices.Sort(waits)
+	if p50 := waits[len(waits)/2]; p50 > 3*time.Millisecond {
+		t.Errorf("others waited for %s, half of them longer", p50)
+	}
+}
+
+// The goroutine of an export, which goes on with the connection's next request, isn't bound
+// to a thread afterwards.
+func TestExportGivesItsThreadBack(t *testing.T) {
+	s, did, _ := exportServer(t, 0)
+	kept := func() bool {
+		stack := make([]byte, 100)
+		return bytes.Contains(stack[:runtime.Stack(stack, false)], []byte("locked to thread"))
+	}
+	looked := 0
+	for rows := range 3 * exportLook {
+		a := newExportAhead(t.Context(), s, did, "")
+		for range rows {
+			a.step(func() bool { return true })
+		}
+		if kept() {
+			looked++
+		}
+		a.stop()
+		if kept() {
+			t.Fatalf("it's kept after %d rows", rows)
+		}
+	}
+	if want := exportFirstLook + 3*exportLookRows; looked != want {
+		t.Errorf("an export stays on its thread for %d rows, want %d", looked, want)
+	}
 }
 
 // All exports together read no more than readLimitMost parts ahead at once, and those of

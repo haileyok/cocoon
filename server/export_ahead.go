@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/sqliteread"
+	"github.com/haileyok/cocoon/internal/yield"
 )
 
 const (
@@ -21,10 +22,14 @@ const (
 	// smaller parts, so that there are some to read at once.
 	exportPart    = 16
 	exportMinPart = 4
-	// exportLook is after how many blocks an export looks whether it had to read
-	// from the disk. The first time it's sooner: most accounts are small.
+	// exportLook is after how many blocks an export looks whether it had to read the last
+	// exportLookRows from the disk. The first time it's sooner: most accounts are small.
 	exportLook      = 64
+	exportLookRows  = 8
 	exportFirstLook = 16
+	// exportOften is after how many blocks an export looks whether it's time to let others
+	// go on: four take 8 us from memory, and 300 from a fast disk.
+	exportOften = 4
 )
 
 var (
@@ -54,11 +59,12 @@ type exportAhead struct {
 	cancel     context.CancelFunc
 	did, since string
 
-	// Only the export uses these: the rows it has read, and what threadDiskReads and the
-	// time were when it looked last.
-	rows   int64
-	read   int64
-	looked time.Time
+	// Only the export uses these.
+	rows    int64
+	work    yield.Work
+	looking bool          // it stays on its thread, whose reads are counted
+	read    int64         // threadDiskReads before the rows it looks at
+	took    time.Duration // reading them
 
 	at      atomic.Int64  // rows that the export has read
 	moved   chan struct{} // holds one: at has changed
@@ -72,35 +78,61 @@ type exportAhead struct {
 	rowid  int64
 }
 
-// newExportAhead is for an export that stays on its thread and calls stop at its end.
+// newExportAhead is for an export that has step read each row and calls stop at its end,
+// in one goroutine.
 func newExportAhead(ctx context.Context, s *Server, did, since string) *exportAhead {
 	ctx, cancel := context.WithCancel(ctx)
-	return &exportAhead{s: s, ctx: ctx, cancel: cancel, did: did, since: since,
-		read: threadDiskReads(), looked: time.Now(), moved: make(chan struct{}, 1)}
+	a := &exportAhead{s: s, ctx: ctx, cancel: cancel, did: did, since: since, work: yield.Begin(), moved: make(chan struct{}, 1)}
+	a.look()
+	return a
 }
 
-// next is called after each row that the export has read.
-func (a *exportAhead) next() {
-	a.rows++
-	if a.rows%exportLook != 0 && a.rows != exportFirstLook {
-		return
+// step calls next, which reads the export's next row.
+func (a *exportAhead) step(next func() bool) bool {
+	if a.looking {
+		start := time.Now()
+		more := next()
+		a.took += time.Since(start)
+		if a.rows++; a.rows == exportFirstLook || a.rows%exportLook == 0 {
+			a.looked()
+		}
+		return more
 	}
+	if a.rows%exportOften == 0 {
+		a.work.Often()
+	}
+	more := next()
+	if a.rows++; a.rows%exportLook == exportLook-exportLookRows {
+		a.look()
+	}
+	return more
+}
+
+// look begins to count what the next rows read from the disk.
+func (a *exportAhead) look() {
+	runtime.LockOSThread()
+	a.looking, a.read, a.took = true, threadDiskReads(), 0
+}
+
+// looked begins to read ahead if the rows since look came from the disk.
+func (a *exportAhead) looked() {
+	pages := diskPages(a.read, threadDiskReads())
+	a.looking = false
+	runtime.UnlockOSThread()
 	a.at.Store(a.rows)
 	select {
 	case a.moved <- struct{}{}:
 	default:
 	}
-	read, now := threadDiskReads(), time.Now()
 	// While something reads ahead, the export mostly waits for pages that it doesn't
 	// read itself, so its time says nothing about the disk.
-	if pages := diskPages(a.read, read); pages > 0 && !a.running.Load() {
-		a.s.exportReads.saw(pages, now.Sub(a.looked))
+	if pages > 0 && !a.running.Load() {
+		a.s.exportReads.saw(pages, a.took)
 		if a.s.exportReads.any() {
 			a.running.Store(true)
 			a.ended.Go(a.run)
 		}
 	}
-	a.read, a.looked = read, now
 }
 
 // diskPages is how many pages of 4 KB lie between two values of threadDiskReads.
@@ -108,6 +140,10 @@ func diskPages(before, after int64) int64 { return (after - before + 7) / 8 }
 
 // stop returns once nothing reads any more.
 func (a *exportAhead) stop() {
+	if a.looking {
+		runtime.UnlockOSThread()
+	}
+	a.work.End()
 	a.cancel()
 	a.ended.Wait()
 }

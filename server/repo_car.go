@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"runtime"
 
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/repocore"
@@ -64,13 +63,11 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 		args = append(args, since)
 	}
 	sqlite := s.db.Client().Dialector.Name() == "sqlite"
-	ahead := func() {}
+	step := func(next func() bool) bool { return next() }
 	if sqlite {
-		runtime.LockOSThread() // whose reads from the disk are counted
-		defer runtime.UnlockOSThread()
-		a := newExportAhead(ctx, s, did, since)
-		defer a.stop()
-		ahead = a.next
+		ahead := newExportAhead(ctx, s, did, since)
+		defer ahead.stop()
+		step = ahead.step
 	}
 	rows, err := s.db.Raw(ctx, repoCARQuery(sqlite, since != ""), nil, args...).Rows()
 	if err != nil {
@@ -85,7 +82,8 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 		dest = []any{&cid, &value}
 	}
 	sentHead := false
-	for rows.Next() {
+	next := rows.Next
+	for step(next) {
 		if err := rows.Scan(dest...); err != nil {
 			return fmt.Errorf("reading repo: %w", err)
 		}
@@ -120,7 +118,6 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 		if err := carutil.WriteBlock(w, cid, value); err != nil {
 			return err
 		}
-		ahead()
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("reading repo: %w", err)
