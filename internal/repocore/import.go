@@ -175,7 +175,7 @@ type carBlocks struct {
 const blockRead = 1 << 31
 
 func readCARBlocks(ctx context.Context, body []byte, header, sections int, work *yield.Work) (*carBlocks, error) {
-	if len(body) >= blockRead {
+	if uint64(len(body)) >= blockRead { // an int may have 32 bits
 		return nil, fmt.Errorf("a CAR of %d bytes is too large", len(body))
 	}
 	b := &carBlocks{body: body, header: header, seed: maphash.MakeSeed(),

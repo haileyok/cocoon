@@ -118,6 +118,7 @@ func TestReadAllWithoutReader(t *testing.T) {
 	file := filepath.Join(dir, "a.db")
 	d, pool := openDB(t, file+fileOptions, nil)
 	createT(t, d)
+	pool.reader(t.Context()) // the driver has a connection from now on, and this one none yet
 	if err := os.Rename(file, file+".away"); err != nil {
 		t.Fatal(err)
 	}
@@ -205,6 +206,11 @@ func TestReadAllLogs(t *testing.T) {
 func TestReadAllAfterWrite(t *testing.T) {
 	d, pool := openDB(t, filepath.Join(t.TempDir(), "a.db")+fileOptions+"&_synchronous=NORMAL", nil)
 	createT(t, d)
+	// A connection that opened the database when it was empty has to read before it
+	// checkpoints with TRUNCATE. Else SQLite waits for a read lock of its own there.
+	if _, err := pool.DB.ExecContext(t.Context(), "SELECT v FROM t"); err != nil {
+		t.Fatal(err)
+	}
 	one := sqliteread.NewQuery("SELECT v FROM t WHERE k = ?")
 	var wg sync.WaitGroup
 	done := make(chan struct{})

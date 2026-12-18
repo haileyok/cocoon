@@ -1,25 +1,9 @@
 package db
 
-/*
-#include <unistd.h>
-
-// The call SQLite is built to make (see Fdatasync). libc's, so that what replaces
-// that one to pretend a slow disk sees this one too.
-static int sync_like_sqlite(int fd) {
-#if HAVE_FDATASYNC && !defined(__APPLE__)
-	return fdatasync(fd);
-#else
-	return fsync(fd);
-#endif
-}
-*/
-import "C"
-
 import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
 	"sync"
 )
 
@@ -39,13 +23,13 @@ func openForSync(ctx context.Context, db *sql.DB) (func() error, error) {
 	if err != nil || name == "" {
 		return nil, err
 	}
-	f, err := os.Open(name)
+	f, err := openToSync(name)
 	if err != nil {
 		return nil, err
 	}
 	openForever.Store(f, true)
 	return func() error {
-		if r, err := C.sync_like_sqlite(C.int(f.Fd())); r != 0 {
+		if err := syncLikeSQLite(f); err != nil {
 			return fmt.Errorf("syncing %s: %w", name, err)
 		}
 		return nil

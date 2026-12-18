@@ -91,8 +91,13 @@ type OauthUsedRefreshToken struct {
 }
 
 type OauthAuthorizationRequest struct {
-	gorm.Model
-	ClientId   string     `gorm:"index"`
+	// The columns of gorm.Model, but deleted_at without its index: PAR writes a row for
+	// whoever asks, and no query looks for deleted ones. The same goes for client_id.
+	ID         uint `gorm:"primaryKey"`
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	DeletedAt  gorm.DeletedAt
+	ClientId   string
 	ClientAuth ClientAuth `gorm:"type:json"`
 	Parameters ParRequest `gorm:"type:json"`
 	ExpiresAt  time.Time  `gorm:"index"`
