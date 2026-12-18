@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"syscall"
 
 	"github.com/haileyok/cocoon/oauth/oautherr"
@@ -44,12 +45,45 @@ func (e *documentError) Unwrap() error { return e.cause }
 func unobtainable(message string, err error) error {
 	var oe *oautherr.Error
 	if errors.As(err, &oe) {
+		if len(oe.Description) > maxErrorText {
+			return oautherr.New(oe.Code, shortText(oe.Description), nil)
+		}
 		return err
 	}
 	if reason := publicReason(err); reason != "" {
 		message += ": " + reason
 	}
-	return oautherr.New(oautherr.InvalidClientMetadata, message, err)
+	if text := err.Error(); len(text) > maxErrorText {
+		err = errors.New(shortText(text))
+	}
+	return oautherr.New(oautherr.InvalidClientMetadata, shortText(message), err)
+}
+
+// keptError is a failed lookup without what it came from, such as a site's certificates.
+type keptError struct{ text, reason string }
+
+func (e *keptError) Error() string { return e.text }
+
+// shortError is err with nothing that takes much memory. unobtainable makes the same of
+// both.
+func shortError(err error) error {
+	var oe *oautherr.Error
+	if errors.As(err, &oe) {
+		return oautherr.New(oe.Code, shortText(oe.Description), nil)
+	}
+	return &keptError{shortText(err.Error()), shortText(publicReason(err))}
+}
+
+// maxErrorText is the most that is said about a client's document, which can have any
+// number of mistakes, and texts of any length. It is enough for 50 mistakes.
+const maxErrorText = 4000
+
+// shortText is s, or its beginning up to the last whole character.
+func shortText(s string) string {
+	if len(s) <= maxErrorText {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxErrorText], "") + "..."
 }
 
 // publicReason is the part of a fetch failure the reference tells the caller
@@ -58,12 +92,15 @@ func unobtainable(message string, err error) error {
 // this server's network through PAR.
 func publicReason(err error) string {
 	var (
+		kept     *keptError
 		doc      *documentError
 		dns      *net.DNSError
 		hostname x509.HostnameError
 		unknown  x509.UnknownAuthorityError
 	)
 	switch {
+	case errors.As(err, &kept):
+		return kept.reason
 	case errors.As(err, &doc):
 		return doc.reason
 	case errors.As(err, &dns) && dns.IsNotFound:

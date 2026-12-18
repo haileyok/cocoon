@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -108,6 +108,12 @@ func (d *baseDirectory) LookupDID(ctx context.Context, did atmos.DID) (*identity
 	if err != nil {
 		return nil, err
 	}
+	var ident *identity.AtprotoIdentity
+	err = untrusted.Decode(ctx, len(b), func() error { ident, err = parseDocument(did, b); return err })
+	return ident, err
+}
+
+func parseDocument(did atmos.DID, b []byte) (*identity.AtprotoIdentity, error) {
 	var doc didDocument
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return nil, fmt.Errorf("%w: JSON DID document parse: %w", ErrDIDResolutionFailed, err)
@@ -194,35 +200,27 @@ func (d *baseDirectory) resolveDIDBytes(ctx context.Context, did atmos.DID) ([]b
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, fmt.Errorf("%w: HTTP status %d", ErrDIDResolutionFailed, resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	b, err := untrusted.Read(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("%w: DID document fetch: %w", ErrDIDResolutionFailed, err)
+	}
+	return b, nil
 }
 
 // cacheDirectory caches lookups: successes for hitTTL, failures for errTTL.
 type cacheDirectory struct {
 	Inner  directory
+	hitTTL time.Duration
 	errTTL time.Duration
-	cache  *expirable.LRU[atmos.DID, cachedIdentity]
+	cache  *lookupCache
 }
 
-type cachedIdentity struct {
-	updated time.Time
-	ident   *identity.AtprotoIdentity
-	err     error
-}
-
-func newCacheDirectory(inner directory, capacity int, hitTTL, errTTL time.Duration) *cacheDirectory {
-	return &cacheDirectory{
-		Inner:  inner,
-		errTTL: errTTL,
-		cache:  expirable.NewLRU[atmos.DID, cachedIdentity](capacity, nil, hitTTL),
-	}
+func newCacheDirectory(inner directory, hitTTL, errTTL time.Duration) *cacheDirectory {
+	return &cacheDirectory{Inner: inner, hitTTL: hitTTL, errTTL: errTTL, cache: newLookupCache()}
 }
 
 func (d *cacheDirectory) LookupDID(ctx context.Context, did atmos.DID) (*identity.AtprotoIdentity, error) {
-	if e, ok := d.cache.Get(did); ok && (e.err == nil || time.Since(e.updated) <= d.errTTL) {
-		return e.ident, e.err
-	}
-	ident, err := d.Inner.LookupDID(ctx, did)
-	d.cache.Add(did, cachedIdentity{updated: time.Now(), ident: ident, err: err})
-	return ident, err
+	return lookup(ctx, d.cache, did.String(), d.hitTTL, d.errTTL, func(ctx context.Context) (*identity.AtprotoIdentity, error) {
+		return d.Inner.LookupDID(ctx, did)
+	})
 }

@@ -139,7 +139,7 @@ func (s *Server) handleSpaceAuthorizeSpaceSync(e echo.Context) error {
 		// space that does not gate on the account accepts.
 		repo := ""
 		if in.DelegationToken != "" {
-			d, err := s.verifyDelegationToken(ctx, in.DelegationToken)
+			d, err := s.verifyDelegationToken(s.limitFetches(e), in.DelegationToken)
 			if err != nil {
 				return nil, err
 			}
@@ -150,7 +150,7 @@ func (s *Server) handleSpaceAuthorizeSpaceSync(e echo.Context) error {
 		}
 		clientID := ""
 		if in.ClientAttestation != "" {
-			if clientID, err = s.verifyClientAttestation(ctx, in.ClientAttestation, ref.HostAud()); err != nil {
+			if clientID, err = s.verifyClientAttestation(s.limitFetches(e), in.ClientAttestation, ref.HostAud()); err != nil {
 				return nil, err
 			}
 		}

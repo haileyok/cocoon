@@ -7,10 +7,15 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/scopes"
 )
+
+// scopeLookupTime is how long the lookups for one request's scopes may take in all.
+// One lookup alone gets half of it, and an ordinary request needs a few.
+const scopeLookupTime = time.Minute
 
 // unresolvedLexicon refuses a scope that names a lexicon that could not be
 // used. The cause stays in the logs: it can name internal addresses.
@@ -28,6 +33,8 @@ func unresolvedLexicon(code, nsid string, cause error) error {
 // requires before it shows the consent screen: the declaration's name is what
 // the user is asked to approve, and a bare grant takes its collections from it.
 func (s *Server) validateRequestedScopes(ctx context.Context, scope string) error {
+	ctx, cancel := context.WithTimeout(ctx, scopeLookupTime)
+	defer cancel()
 	spaceTypes := map[string]bool{}
 	for _, raw := range strings.Fields(scope) {
 		sc, err := scopes.Parse(raw)
@@ -57,8 +64,13 @@ func (s *Server) validateRequestedScopes(ctx context.Context, scope string) erro
 				if err != nil {
 					return unresolvedLexicon(invalidScope, sc.Nsid, err)
 				}
+				// One set at a time, so that their types aren't all in memory at once.
+				setTypes := make(map[string]bool, len(perms))
 				for _, p := range perms {
-					spaceTypes[p.Type] = true
+					setTypes[p.Type] = true
+				}
+				if err := s.validateSpaceTypes(ctx, setTypes); err != nil {
+					return err
 				}
 			}
 		}

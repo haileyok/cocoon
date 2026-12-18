@@ -18,6 +18,9 @@ func TestReadQueriesUseIndexes(t *testing.T) {
 		t.Fatalf("only %d queries", len(queries))
 	}
 	for _, q := range queries {
+		if strings.HasPrefix(q.SQL(), "EXPLAIN") {
+			continue // from an earlier run of this test
+		}
 		if strings.Contains(q.SQL(), `COLLATE "C"`) {
 			continue // PostgreSQL's; see TestSpaceListsInByteOrderOnPostgres
 		}
@@ -26,10 +29,17 @@ func TestReadQueriesUseIndexes(t *testing.T) {
 		for i := range args {
 			args[i] = "1"
 		}
-		if err := s.db.Raw(t.Context(), "EXPLAIN QUERY PLAN "+q.SQL(), nil, args...).Scan(&plan).Error; err != nil {
+		// On the connections that run it: their plans don't depend on the arguments.
+		rows, err := s.db.ReadAll(t.Context(), sqliteread.NewQuery("EXPLAIN QUERY PLAN "+q.SQL()), args...)
+		if err != nil {
 			t.Errorf("%s: %v", q.SQL(), err)
 			continue
 		}
+		for rows.Next() {
+			rows.Skip(3)
+			plan = append(plan, struct{ Detail string }{rows.String()})
+		}
+		rows.Close()
 		if len(plan) == 0 {
 			t.Errorf("%s: no plan", q.SQL())
 		}
@@ -66,5 +76,22 @@ func TestUploadChecksDoNotGrow(t *testing.T) {
 	}
 	if strings.Contains(uploadStateQuery.SQL(), "COUNT") {
 		t.Error("it counts")
+	}
+}
+
+// A page of a space's operations begins at its cursor.
+func TestSpaceOpsBeginAtTheCursor(t *testing.T) {
+	s := newTestServer(t)
+	for which, q := range spaceOpsQueries {
+		if !which.after {
+			continue
+		}
+		var plan []struct{ Detail string }
+		if err := s.db.Raw(t.Context(), "EXPLAIN QUERY PLAN "+q.SQL(), nil, "1", "1", "1", 1, 1).Scan(&plan).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(plan) == 0 || !strings.HasSuffix(plan[0].Detail, "(did=? AND space=? AND (rev,idx)>(?,?))") {
+			t.Errorf("%+v: %v", which, plan)
+		}
 	}
 }

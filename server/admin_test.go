@@ -352,6 +352,9 @@ func TestAdminAccountMethods(t *testing.T) {
 			t.Errorf("after deleteAccount: %v %v", exists, err)
 		}
 		ok("com.atproto.admin.deleteAccount", map[string]any{"did": did})
+		if err := w.s.removeDeletedEvents(ctx); err != nil {
+			t.Fatal(err)
+		}
 		if types := eventTypesFor(t, w.s, did); len(types) != 1 || types[0] != firehose.TypeAccount {
 			t.Errorf("after deleting it twice its events are %v", types)
 		}

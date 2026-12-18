@@ -11,6 +11,7 @@ import (
 	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -115,6 +116,9 @@ func (p *Passport) FetchDoc(ctx context.Context, did string) (*DidDoc, error) {
 		}
 	}
 
+	if err := untrusted.MayFetch(ctx); err != nil {
+		return nil, err
+	}
 	doc, err := p.FetchDocLive(ctx, did)
 	if err != nil {
 		return nil, err

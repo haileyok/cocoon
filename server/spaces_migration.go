@@ -430,43 +430,76 @@ func (s *Server) wakeSpacesMigration() {
 	}
 }
 
-// spacesMigrationSummary is the migration's progress for _health.
-type spacesMigrationSummary struct {
-	Publisher      string `json:"publisher"`
-	Total          int64  `json:"total"`
-	StoresMigrated int64  `json:"storesMigrated"`
-	KeysPublished  int64  `json:"keysPublished"`
-	Unpublishable  int64  `json:"unpublishable"`
-	Deactivated    int64  `json:"deactivated"`
-	Failing        int64  `json:"failing"`
-	SweepFailing   int64  `json:"sweepFailing"`
+// spacesMigrationProgress is what _health says about the migration. Without a summary
+// the accounts haven't been counted yet.
+type spacesMigrationProgress struct {
+	Publisher string `json:"publisher"`
+	*spacesMigrationSummary
 }
 
-// healthCountsAge is how old the numbers in _health can be. Counting goes
-// through all accounts, and anybody can ask.
-const healthCountsAge = 5 * time.Second
+type spacesMigrationSummary struct {
+	Total          int64 `json:"total"`
+	StoresMigrated int64 `json:"storesMigrated"`
+	KeysPublished  int64 `json:"keysPublished"`
+	Unpublishable  int64 `json:"unpublishable"`
+	Deactivated    int64 `json:"deactivated"`
+	Failing        int64 `json:"failing"`
+	SweepFailing   int64 `json:"sweepFailing"`
+}
+
+const (
+	// healthCountsAge is how old the numbers in _health can be. Counting goes
+	// through all accounts, and anybody can ask.
+	healthCountsAge = 5 * time.Second
+	// healthCountsWait is how long _health waits for new ones. A disk may need far
+	// longer after a start, and whoever checks the server's health doesn't wait for that.
+	healthCountsWait = time.Second
+)
 
 // healthCounts keeps the last numbers for _health.
 type healthCounts struct {
-	mu  sync.Mutex // held while they are counted, so that is done once however many ask
-	at  time.Time
-	sum spacesMigrationSummary
+	mu       sync.Mutex
+	at       time.Time
+	sum      *spacesMigrationSummary // nil if there are none
+	err      error                   // why, if counting failed
+	counting chan struct{}           // closed after the count under way; nil without one. There is one however many ask.
 }
 
-func (s *Server) spacesMigrationSummary(ctx context.Context) (*spacesMigrationSummary, error) {
+// spacesMigrationProgress returns the last numbers if counting takes longer than
+// healthCountsWait, and none if there are no last ones.
+func (s *Server) spacesMigrationProgress(ctx context.Context) (*spacesMigrationProgress, error) {
 	c := &s.healthCounts
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if time.Since(c.at) >= healthCountsAge {
-		sum, err := s.countSpacesMigration(ctx)
-		if err != nil {
-			return nil, err
-		}
-		c.sum, c.at = *sum, time.Now()
+	if c.counting == nil && time.Since(c.at) >= healthCountsAge {
+		done := make(chan struct{})
+		c.counting = done
+		go func() { // it goes on when the request ends, or no count would ever get done
+			sum, err := s.countSpacesMigration(context.WithoutCancel(ctx))
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.sum, c.err, c.counting = sum, err, nil
+			if err == nil {
+				c.at = time.Now()
+			}
+			close(done)
+		}()
 	}
-	sum := c.sum
-	sum.Publisher = s.spacesMigration.State()
-	return &sum, nil
+	counting := c.counting
+	c.mu.Unlock()
+	if counting != nil {
+		select {
+		case <-counting:
+		case <-time.After(healthCountsWait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return nil, c.err
+	}
+	return &spacesMigrationProgress{Publisher: s.spacesMigration.State(), spacesMigrationSummary: c.sum}, nil
 }
 
 func (s *Server) countSpacesMigration(ctx context.Context) (*spacesMigrationSummary, error) {

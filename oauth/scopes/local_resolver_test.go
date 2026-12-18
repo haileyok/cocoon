@@ -3,6 +3,7 @@ package scopes
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -43,7 +44,8 @@ func TestLocalLexiconResolution(t *testing.T) {
 				r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
 				r.SetLocalLexiconReader(func(ctx context.Context, authority atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
 					if authority != did || nsid != "com.example.lexicon" || ctx.Err() != nil {
-						t.Fatalf("wrong authority or NSID: %s/%s", authority, nsid)
+						t.Errorf("wrong authority or NSID: %s/%s", authority, nsid) // not Fatalf: this isn't the test's goroutine
+						return nil, true, errors.New("wrong authority or NSID")
 					}
 					schemaKind := kind
 					if kind == "space permissions" {
@@ -65,8 +67,10 @@ func TestLocalLexiconResolution(t *testing.T) {
 					case "not hosted":
 						return nil, false, nil
 					case "canceled":
+						record := localLexiconCBOR(t, schemaKind, nsid.String())
 						cancel()
-						return localLexiconCBOR(t, schemaKind, nsid.String()), true, nil
+						<-ctx.Done() // until the caller has left
+						return record, true, nil
 					default:
 						return localLexiconCBOR(t, schemaKind, nsid.String()), true, nil
 					}
@@ -122,8 +126,8 @@ func TestLocalLexiconRequiresDNSAuthority(t *testing.T) {
 			r := NewLexiconResolverWithDirectory(mockDirectory{})
 			r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
 			r.SetLocalLexiconReader(func(context.Context, atmos.DID, atmos.NSID) ([]byte, bool, error) {
-				t.Fatal("local hook called without a valid DNS authority")
-				return nil, true, nil
+				t.Error("local hook called without a valid DNS authority")
+				return nil, true, errors.New("no authority")
 			})
 			if _, err := r.ResolvePermissionSet(t.Context(), nsid); err == nil {
 				t.Fatal("local resolution bypassed NSID/DNS validation")

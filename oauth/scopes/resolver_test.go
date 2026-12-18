@@ -16,7 +16,7 @@ import (
 
 	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/identity"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -217,7 +217,7 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 			}
 			proof, publicKey := lexiconProofFixture(t, kind, fixtureMode)
 			if strings.HasSuffix(mode, "limit") {
-				size := 2 << 20
+				size := untrusted.MaxText
 				if strings.Contains(mode, "over limit") {
 					size++
 				}
@@ -272,7 +272,7 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 					return
 				}
 				if mode == "oversized" {
-					fmt.Fprintf(w, `{"padding":%q,`, strings.Repeat("x", helpers.SafeFetchClientMaxBodyBytes))
+					fmt.Fprintf(w, `{"padding":%q,`, strings.Repeat("x", untrusted.MaxText))
 					return
 				}
 				if mode == "unsigned JSON" {
@@ -291,7 +291,8 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 			r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
 			r.SetLocalLexiconReader(func(_ context.Context, authority atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
 				if authority.String() != did || nsid != "com.example.lexicon" {
-					t.Fatalf("wrong local lookup before remote fallback: %s/%s", authority, nsid)
+					t.Errorf("wrong local lookup before remote fallback: %s/%s", authority, nsid)
+					return nil, true, errors.New("wrong local lookup")
 				}
 				return nil, false, nil
 			})
@@ -426,7 +427,7 @@ func TestLexiconConfiguredPLC(t *testing.T) {
 				case "redirect":
 					http.Redirect(w, req, target.URL, http.StatusFound)
 				case "oversized":
-					fmt.Fprintf(w, `{"id":%q,"padding":%q}`, did, strings.Repeat("x", helpers.SafeFetchClientMaxBodyBytes))
+					fmt.Fprintf(w, `{"id":%q,"padding":%q}`, did, strings.Repeat("x", untrusted.MaxText))
 				case "cancel":
 					close(started)
 					<-req.Context().Done()
