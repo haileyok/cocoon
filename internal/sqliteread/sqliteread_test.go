@@ -312,6 +312,28 @@ func TestStreamIsOneSnapshot(t *testing.T) {
 
 // A stream that is closed early, or whose context ends, lets go of the snapshot, and its
 // connection is good afterwards.
+// A row of many MB doesn't stay in memory for the rest of the answer.
+func TestStreamAfterLargeRow(t *testing.T) {
+	_, w, _ := newDB(t)
+	p := NewStreamPool(pathOf(t, w), 1)
+	t.Cleanup(p.Close)
+	mustExec(t, w, "INSERT INTO t SELECT value, zeroblob(CASE value WHEN 2 THEN 3000000 ELSE 10 END) FROM json_each('[1,2,3,4]')")
+	s, err := p.Stream(t.Context(), NewQuery("SELECT k, v, 'x' FROM t ORDER BY k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for k := range 4 {
+		r := s.Next(1)
+		if r.Len() != 1 {
+			t.Fatalf("row %d: %v", k, s.Err())
+		}
+		if size := cap(r.buf); (size > keepBuffer) != (k == 1) {
+			t.Errorf("a buffer of %d bytes for row %d", size, k)
+		}
+	}
+}
+
 func TestStreamEndsEarly(t *testing.T) {
 	_, w, _ := newDB(t)
 	p := NewStreamPool(pathOf(t, w), 1)
