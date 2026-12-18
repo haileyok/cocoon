@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -31,9 +32,9 @@ func TestServeWhilePreloading(t *testing.T) {
 	}
 	s.echo = echo.New()
 	s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
-	began, release := make(chan func() bool, 1), make(chan struct{})
-	s.preloadFile = func(ctx context.Context, _ *sql.DB, rush func() bool) (db.Preloaded, error) {
-		began <- rush
+	began, release := make(chan func() db.Pace, 1), make(chan struct{})
+	s.preloadFile = func(ctx context.Context, _ *sql.DB, pace func() db.Pace) (db.Preloaded, error) {
+		began <- pace
 		select {
 		case <-release:
 			return db.Preloaded{Done: true, Size: 1}, nil
@@ -47,7 +48,7 @@ func TestServeWhilePreloading(t *testing.T) {
 	go func() { done <- s.Serve(ctx) }()
 	waitForStatus(t, "http://"+s.httpd.Addr+"/xrpc/_health", nil)
 	defer s.stopSpaceWorkers()
-	if rush := <-began; !rush() {
+	if pace := <-began; pace() != db.Rush {
 		t.Error("no rush at the start")
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -77,7 +78,7 @@ func TestServeStopsPreload(t *testing.T) {
 	s.echo = echo.New()
 	s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
 	stopped := make(chan struct{})
-	s.preloadFile = func(ctx context.Context, _ *sql.DB, _ func() bool) (db.Preloaded, error) {
+	s.preloadFile = func(ctx context.Context, _ *sql.DB, _ func() db.Pace) (db.Preloaded, error) {
 		<-ctx.Done()
 		time.Sleep(50 * time.Millisecond) // the read under way
 		close(stopped)
@@ -117,9 +118,9 @@ func TestBackupPreloads(t *testing.T) {
 	defer endpoint.Close()
 	s.s3Config = &S3Config{BackupsEnabled: true, Endpoint: endpoint.URL, Bucket: "bucket", Region: "test", AccessKey: "test", SecretKey: "test"}
 	calls := 0
-	s.preloadFile = func(_ context.Context, sqlDB *sql.DB, rush func() bool) (db.Preloaded, error) {
+	s.preloadFile = func(_ context.Context, sqlDB *sql.DB, pace func() db.Pace) (db.Preloaded, error) {
 		calls++
-		if rush != nil {
+		if pace != nil {
 			t.Error("a backup is in a rush")
 		}
 		if err := sqlDB.Ping(); err != nil {
@@ -142,23 +143,23 @@ func TestBackupPreloads(t *testing.T) {
 // long.
 func TestPreloadLog(t *testing.T) {
 	s := newTestServer(t)
-	never := func() bool { return false }
 	for _, c := range []struct {
 		result db.Preloaded
 		err    error
 		start  string
 		backup string
 	}{
-		{db.Preloaded{Done: true, Size: 5, Took: 2 * time.Second}, nil, `msg="read the database file ahead" bytes=5 duration=2s`, "read the database file ahead"},
+		{db.Preloaded{Done: true, Size: 5, Took: 2 * time.Second}, nil, `msg="read the database file ahead" bytes=5 duration=2s paused=0s`, "read the database file ahead"},
+		{db.Preloaded{Done: true, Size: 5, Took: time.Minute, Paused: 59500 * time.Millisecond}, nil, "duration=1m0s paused=59.5s", ""},
 		{db.Preloaded{Done: true, Size: 5, Took: time.Millisecond}, nil, "read the database file ahead", ""},
 		{db.Preloaded{Size: 5, Room: 4}, nil, "bytes=5 available=4", ""},
 		{db.Preloaded{}, errors.New("disk trouble"), "level=WARN", "disk trouble"},
 		{db.Preloaded{}, nil, "", ""},
 	} {
-		s.preloadFile = func(context.Context, *sql.DB, func() bool) (db.Preloaded, error) { return c.result, c.err }
+		s.preloadFile = func(context.Context, *sql.DB, func() db.Pace) (db.Preloaded, error) { return c.result, c.err }
 		for i, want := range []string{c.start, c.backup} {
 			var out strings.Builder
-			s.preload(t.Context(), slog.New(slog.NewTextHandler(&out, nil)), []func() bool{never, nil}[i])
+			s.preload(t.Context(), slog.New(slog.NewTextHandler(&out, nil)), i == 0, nil)
 			if want == "" && out.Len() > 0 || !strings.Contains(out.String(), want) {
 				t.Errorf("%+v, %v: %q, want %q", c.result, c.err, out.String(), want)
 			}
@@ -175,14 +176,14 @@ func TestPreloadAtStart(t *testing.T) {
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			start, listening, began := time.Now(), make(chan struct{}), time.Duration(-1)
-			s.preloadFile = func(_ context.Context, _ *sql.DB, rush func() bool) (db.Preloaded, error) {
+			s.preloadFile = func(_ context.Context, _ *sql.DB, pace func() db.Pace) (db.Preloaded, error) {
 				began = time.Since(start)
 				time.Sleep(startRush - time.Second)
-				if !rush() {
+				if pace() != db.Rush {
 					t.Error("the rush ended early")
 				}
 				time.Sleep(time.Second)
-				if rush() {
+				if pace() != db.One {
 					t.Error("the rush doesn't end")
 				}
 				return db.Preloaded{}, nil
@@ -198,11 +199,105 @@ func TestPreloadAtStart(t *testing.T) {
 			time.Sleep(c.listens)
 		})
 	}
-	s.preloadFile = func(context.Context, *sql.DB, func() bool) (db.Preloaded, error) {
+	s.preloadFile = func(context.Context, *sql.DB, func() db.Pace) (db.Preloaded, error) {
 		t.Error("began after the server was stopped")
 		return db.Preloaded{}, nil
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	s.preloadAtStart(ctx, s.logger, nil)
+}
+
+// Ahead of a backup it takes a tenth of the time, begins early enough for that, and
+// never holds the backup up.
+func TestPreloadBefore(t *testing.T) {
+	s := newTestServer(t)
+	synctest.Test(t, func(t *testing.T) {
+		takes := time.Second // without pauses
+		var began, ended time.Duration
+		var next time.Time
+		s.preloadFile = func(ctx context.Context, _ *sql.DB, pace func() db.Pace) (db.Preloaded, error) {
+			began = time.Until(next)
+			defer func() { ended = time.Until(next) }()
+			if pace() != db.Tenth {
+				t.Errorf("pace %d", pace())
+			}
+			select {
+			case <-time.After(10 * takes):
+				return db.Preloaded{Done: true, Size: 1, Took: 10 * takes, Paused: 9 * takes}, nil
+			case <-ctx.Done():
+				return db.Preloaded{Size: 1}, ctx.Err()
+			}
+		}
+		for i, c := range []struct{ takes, began, ended time.Duration }{
+			{time.Second, minPreloadAhead, minPreloadAhead - 10*time.Second},
+			// Longer than ever before: it goes on until the backup, and has more time the next time.
+			{time.Minute, minPreloadAhead, 0},
+			{time.Minute, 30 * time.Minute, 20 * time.Minute},
+			{time.Second, 30 * time.Minute, 30*time.Minute - 10*time.Second},
+			{time.Hour, 30 * time.Minute, 0},
+		} {
+			takes, next = c.takes, time.Now().Add(time.Hour)
+			s.preloadBefore(t.Context(), s.logger, next)
+			if began != c.began || ended != c.ended {
+				t.Errorf("%d: began %v and ended %v before the backup, want %v and %v", i, began, ended, c.began, c.ended)
+			}
+			time.Sleep(time.Until(next))
+		}
+
+		// After that it goes by the slowest so far.
+		s.slowestPreload.Store(0)
+		for i, c := range []struct{ takes, began time.Duration }{
+			{29 * time.Second, minPreloadAhead}, {time.Second, 348 * time.Second}, {29 * time.Second, 348 * time.Second},
+		} {
+			takes, next = c.takes, time.Now().Add(time.Hour)
+			s.preloadBefore(t.Context(), s.logger, next)
+			if began != c.began || ended != began-10*takes {
+				t.Errorf("%d: began %v and ended %v before the backup, want %v", i, began, ended, c.began)
+			}
+		}
+	})
+}
+
+// The backups begin when they should, however long the reading takes, and each reads
+// what is missing.
+func TestBackupRoutineReadsAhead(t *testing.T) {
+	isolateAWSEnv(t)
+	t.Chdir(t.TempDir())
+	s := newTestServer(t)
+	s.s3Config = &S3Config{BackupsEnabled: true, Endpoint: "http://localhost:1", Bucket: "bucket", Region: "test", AccessKey: "test", SecretKey: "test"}
+	previous := http.DefaultTransport
+	defer func() { http.DefaultTransport = previous }()
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var events []string
+		note := func(what string) { events = append(events, what+" "+time.Since(start).String()) }
+		http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+			defer r.Body.Close()
+			note("upload")
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+		})
+		s.preloadFile = func(ctx context.Context, _ *sql.DB, pace func() db.Pace) (db.Preloaded, error) {
+			if pace == nil {
+				note("rest")
+				return db.Preloaded{Done: true, Size: 1}, nil
+			}
+			note("ahead")
+			<-ctx.Done()
+			return db.Preloaded{Size: 1}, ctx.Err()
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go s.backupRoutine(ctx)
+		time.Sleep(150 * time.Minute)
+		cancel()
+		synctest.Wait()
+		want := "rest 0s, upload 0s, ahead 55m0s, rest 1h0m0s, upload 1h0m0s, ahead 1h30m0s, rest 2h0m0s, upload 2h0m0s, ahead 2h30m0s"
+		if got := strings.Join(events, ", "); got != want {
+			t.Errorf("got  %s\nwant %s", got, want)
+		}
+	})
 }

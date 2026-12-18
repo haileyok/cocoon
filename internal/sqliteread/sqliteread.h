@@ -7,6 +7,7 @@
 // reports one that nobody defines.
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -85,7 +86,7 @@ enum { TAG_NULL = 0, TAG_INT = 1, TAG_FLOAT = 2, TAG_TEXT = 3, TAG_BLOB = 4 };
 // cocoon_read_more goes on with more room, cocoon_read_end gives up.
 #define READ_FULL 1000
 
-int cocoon_read_open(const char *path, int busy_ms, cocoon_reader **out);
+int cocoon_read_open(const char *path, int busy_ms, int cache_pages, cocoon_reader **out);
 void cocoon_read_close(cocoon_reader *r);
 int cocoon_read_prepare(cocoon_reader *r, const char *sql, int nsql, sqlite3_stmt **st);
 int cocoon_read_query(cocoon_reader *r, sqlite3_stmt *st, int64_t narg, unsigned char *out, int64_t cap, cocoon_result *res);
