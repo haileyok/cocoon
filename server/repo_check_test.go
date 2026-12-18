@@ -19,6 +19,7 @@ import (
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func newPost(key, text string) Op {
@@ -200,7 +201,7 @@ func TestCheckRepoDuringAWrite(t *testing.T) {
 					write(t, s, did)
 					s.db.Client().Find(&after, "did = ?", did)
 				})
-				if ok, err := s.checkRepo(t.Context(), did); !ok || err != nil {
+				if ok, err := s.repoman.checkRepo(t.Context(), did); !ok || err != nil {
 					t.Fatalf("got %t, %v", ok, err)
 				}
 				if !*called {
@@ -231,7 +232,7 @@ func TestCheckRepoWaitsToStore(t *testing.T) {
 	defer unlock()
 	done := make(chan error, 1)
 	go func() {
-		ok, err := s.checkRepo(context.Background(), did)
+		ok, err := s.repoman.checkRepo(context.Background(), did)
 		if err == nil && !ok {
 			err = errors.New("left to the next write")
 		}
@@ -285,7 +286,7 @@ func TestCheckRepoDuringAnImport(t *testing.T) {
 			}
 			imported = getRepo(t, s, acct.Did)
 		})
-		if ok, err := s.checkRepo(t.Context(), acct.Did); !ok || err != nil || !*called {
+		if ok, err := s.repoman.checkRepo(t.Context(), acct.Did); !ok || err != nil || !*called {
 			t.Fatalf("got %t, %v; looked up: %t", ok, err, *called)
 		}
 		if now := getRepo(t, s, acct.Did); imported.Rev == was || imported.CheckedRev == imported.Rev || now.Rev != imported.Rev {
@@ -355,7 +356,7 @@ func TestCheckReposBesideWrites(t *testing.T) {
 						t.Error(err)
 						return
 					}
-					if ok, err := s.checkRepo(context.Background(), did); !ok || err != nil {
+					if ok, err := s.repoman.checkRepo(context.Background(), did); !ok || err != nil {
 						t.Errorf("checking %s: %t, %v", did, ok, err)
 						return
 					}
@@ -442,4 +443,43 @@ func TestServeChecksRepos(t *testing.T) {
 			s.stopSpaceWorkers()
 		})
 	}
+}
+
+// The check logs its two lines, however long its queries take, and nothing about
+// those that a stop interrupts.
+func TestCheckReposIsQuiet(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, _ string, newServer func(*testing.T) *Server) {
+		s, log := newCheckServer(t, newServer)
+		for _, name := range []string{"a", "b"} {
+			newUncheckedRepo(t, s, name, 300)
+		}
+		s.db.Client().Logger = gormlogger.NewSlogLogger(s.logger, gormlogger.Config{SlowThreshold: 1, LogLevel: gormlogger.Warn})
+		watched(s.db.Client())
+		ctx, stop := context.WithCancel(t.Context())
+		stopping := true
+		if err := s.db.Client().Callback().Row().Before("gorm:row").Register("test:stop", func(tx *gorm.DB) {
+			if stopping && strings.Contains(tx.Statement.SQL.String(), "FROM blocks") {
+				stop()
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.checkRepos(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("a stopped check returned %v", err)
+		}
+		if out := strings.Join(log.lines, ""); strings.Count(out, "\n") != 1 {
+			t.Errorf("a stopped check logged %q", out)
+		}
+		stopping = false
+		if left := listUnchecked(t, s); len(left) != 2 {
+			t.Fatalf("%d repos are unchecked after a stop during the first one", len(left))
+		}
+		log.lines = nil
+		if err := s.checkRepos(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if out := strings.Join(log.lines, ""); strings.Count(out, "\n") != 2 {
+			t.Errorf("a check logged %q", out)
+		}
+	})
 }

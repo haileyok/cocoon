@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos/cbor"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 // uncheckedRepo is a repo whose next write has to read the whole tree: see
@@ -33,7 +35,13 @@ func indexUncheckedRepos(gdb *gorm.DB) error {
 	return gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_unchecked ON repos (rev, did) WHERE checked_rev IS NOT rev").Error
 }
 
-const maxCheckPause = 5 * time.Second
+// The check takes a tenth of the time. All that it reads goes through the page cache
+// and drives out what requests need. The pause has a limit because a large repo on a
+// slow disk can take minutes.
+const (
+	checkPause    = 9 // times as long as the repo took
+	maxCheckPause = time.Minute
+)
 
 // checkReposRoutine checks the repos that are unchecked now, once, so that no write
 // has to.
@@ -44,25 +52,27 @@ func (s *Server) checkReposRoutine(ctx context.Context) {
 }
 
 func (s *Server) checkRepos(ctx context.Context) error {
+	// The check logs its errors itself. gorm would also log each query that a stop
+	// interrupts, or that takes long on a slow disk.
+	quiet := *s.repoman
+	quiet.db = db.NewDB(s.db.Client().Session(&gorm.Session{Logger: gormlogger.Discard}))
 	var dids []string
-	if err := s.db.Raw(ctx, uncheckedReposQuery, nil).Scan(&dids).Error; err != nil || len(dids) == 0 {
+	if err := quiet.db.Raw(ctx, uncheckedReposQuery, nil).Scan(&dids).Error; err != nil || len(dids) == 0 {
 		return err
 	}
 	s.logger.Info("checking repos in the background, or their next writes would have to", "repos", len(dids))
 	began, left := time.Now(), 0
 	for _, did := range dids {
 		start := time.Now()
-		ok, err := s.checkRepo(ctx, did)
+		ok, err := quiet.checkRepo(ctx, did)
 		if err != nil {
 			return fmt.Errorf("%s: %w", did, err)
 		}
 		if !ok {
 			left++
 		}
-		// As much time for others as this took, up to a limit: a large repo on a slow
-		// disk can take minutes.
 		select {
-		case <-time.After(min(time.Since(start), maxCheckPause)):
+		case <-time.After(min(checkPause*time.Since(start), maxCheckPause)):
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -80,13 +90,13 @@ func (s *Server) checkRepos(ctx context.Context) error {
 // Blocks of the current tree are deleted only in the transaction that moves the
 // head, or by an import, which readRepo waits for. So if one is missing and the head
 // is where it was, it is lost.
-func (s *Server) checkRepo(ctx context.Context, did string) (ok bool, err error) {
+func (rm *RepoMan) checkRepo(ctx context.Context, did string) (ok bool, err error) {
 	head := func() (repo models.Repo, err error) {
-		err = s.db.Raw(ctx, "SELECT did, rev, root, checked_rev FROM repos WHERE did = ?", nil, did).Scan(&repo).Error
+		err = rm.db.Raw(ctx, "SELECT did, rev, root, checked_rev FROM repos WHERE did = ?", nil, did).Scan(&repo).Error
 		return repo, err
 	}
 	var repo models.Repo
-	w, err := readRepo(ctx, s, did, func() (*repoWrite, error) {
+	w, err := readRepo(ctx, rm.s, did, func() (*repoWrite, error) {
 		var err error
 		if repo, err = head(); err != nil || repo.CheckedRev == repo.Rev { // or deleted: both are ""
 			return nil, err
@@ -95,11 +105,13 @@ func (s *Server) checkRepo(ctx context.Context, did string) (ok bool, err error)
 		if err != nil {
 			return nil, err
 		}
-		return s.repoman.openWhole(ctx, repo, root)
+		return rm.openWhole(ctx, repo, root)
 	})
 	switch {
 	case needsRepair(err) || errors.Is(err, errRepoUnsettled):
 		return false, nil
+	case ctx.Err() != nil:
+		return false, ctx.Err()
 	case err != nil:
 		now, headErr := head()
 		if headErr != nil {
@@ -108,17 +120,17 @@ func (s *Server) checkRepo(ctx context.Context, did string) (ok bool, err error)
 		if moved := now.Rev != repo.Rev || !bytes.Equal(now.Root, repo.Root); moved {
 			return true, nil
 		}
-		s.logger.Error("a repo can't be read, so writes to it will fail", "did", did, "rev", repo.Rev, "error", err)
+		rm.s.logger.Error("a repo can't be read, so writes to it will fail", "did", did, "rev", repo.Rev, "error", err)
 		return false, nil
 	case w == nil:
 		return true, nil
 	}
 	// saveCheck does nothing if the head has moved. The lock is for PostgreSQL:
 	// a write locks the same rows in another order.
-	unlock, err := s.waitForRepoWrite(ctx, did)
+	unlock, err := rm.s.waitForRepoWrite(ctx, did)
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
-	return true, s.repoman.saveCheck(ctx, did, w)
+	return true, rm.saveCheck(ctx, did, w)
 }
