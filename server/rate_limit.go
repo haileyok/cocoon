@@ -194,6 +194,10 @@ var (
 	// parBytesLimit is for the bytes that PARs from one address leave in the
 	// database. An ordinary one leaves about 1 KB, but it can be 100 KB.
 	parBytesLimit = rateLimit{5 * time.Minute, 12 << 20}
+	// parRenewalLimit is for how often one address may open the page of requests
+	// older than renewedFreely. Each time gives the request five more minutes, as
+	// in the reference, so this is how many can be kept in the database for good.
+	parRenewalLimit = rateLimit{5 * time.Minute, 3000}
 	// clientFetchLimit is for the clients' documents that requests from one
 	// address have this server fetch, at any of the endpoints. Anyone can ask
 	// for any URL. An app that is in use here is fetched every few minutes,
@@ -201,15 +205,20 @@ var (
 	clientFetchLimit = rateLimit{time.Minute, 60}
 )
 
+// renewedFreely is how old a pushed authorization request can get before opening
+// its page counts. A sign-in opens it twice or more, and is mostly over by then,
+// so a whole school can sign in from one address.
+const renewedFreely = 10 * time.Minute
+
 // oauthLimiterMaxKeys caps the addresses (IPv4) and /64s (IPv6) each OAuth
 // limiter tracks, and separately the /48s, about 200 bytes each. At the cap
 // the least recently used key is evicted rather than a new address refused:
 // a single /48 holds 65k /64s, so failing closed would let one host refuse
 // every address it had not seen recently. Cycling through more /64s than the
 // cap resets each one's count, but every /64 is also counted against its
-// /48. The two limits of a pool share its /48 tier, so resetting a /48's
-// count by eviction would take half the cap in other /48s (50k), each
-// counted for both.
+// /48. The limits of a pool, three at most, share its /48 tier, so resetting
+// a /48's count by eviction would take a third of the cap in other /48s
+// (33.4k), each counted for all of them.
 const oauthLimiterMaxKeys = 100_000
 
 // parLimiterMaxClients caps the apps that are tracked. Whoever has a key for
@@ -231,6 +240,11 @@ func (l *oauthLimiter) allow(limit rateLimit, what, ip string, now time.Time) bo
 
 func (l *oauthLimiter) allowPar(ip string, now time.Time) bool {
 	return l.parAddresses.allowClient(limitRule{limits: []rateLimit{parAddressLimit}, maxKeys: oauthLimiterMaxKeys}, "par-", ip, now)
+}
+
+// allowRenewal counts an opened page that gives an old request more time.
+func (l *oauthLimiter) allowRenewal(ip string, now time.Time) bool {
+	return l.parAddresses.allowClient(limitRule{limits: []rateLimit{parRenewalLimit}, maxKeys: oauthLimiterMaxKeys}, "renewal-", ip, now)
 }
 
 // allowStored counts a PAR that is about to be stored as size bytes, for the

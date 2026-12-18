@@ -174,6 +174,10 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 	if refusal := authorizationRefusal(req, &clientId, device); refusal != "" {
 		return s.denyAuthorization(e, logger, req, refusal)
 	}
+	if time.Since(req.CreatedAt) > renewedFreely && !s.oauthLimits.allowRenewal(e.RealIP(), s.limitNow()) {
+		e.Response().Header().Set("Retry-After", "60")
+		return s.renderMessage(e, http.StatusTooManyRequests, "Too many sign-ins", "There were too many sign-ins from your network. Please try again in a few minutes.")
+	}
 	if device == "" {
 		device = s.newOauthDevice(e)
 	}

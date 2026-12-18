@@ -175,7 +175,7 @@ It also logs a warning for each reason at most every ten minutes, with the numbe
 
 An address that sends 30 wrong admin passwords within five minutes, or 300 within a day, gets a `429` until that time is over, even for the right password. Requests with the right password are never counted. The addresses are kept in memory, so a restart forgets them. If your proxy doesn't pass on client addresses, anyone can lock you out this way.
 
-For one address Cocoon accepts at most 3,000 starts of an OAuth sign-in in five minutes, with 12 MB of data in all, and 30 a minute by apps without a key of their own, and it fetches the documents of at most 60 unknown apps a minute. The reference PDS only limits the starts, and only with `PDS_RATE_LIMITS_ENABLED`. Here these limits always apply, because anyone can make the server store and fetch things this way.
+For one address Cocoon accepts at most 3,000 starts of an OAuth sign-in in five minutes, with 12 MB of data in all, and 30 a minute by apps without a key of their own, and it fetches the documents of at most 60 unknown apps a minute. A sign-in that takes longer than ten minutes stays valid while its page is opened again, which works 3,000 times in five minutes for all such sign-ins from one address. The reference PDS only limits the starts, and only with `PDS_RATE_LIMITS_ENABLED`. Here these limits always apply, because anyone can make the server store and fetch things this way.
 
 Each request that the admin password was accepted for is logged as `admin password used`, with its `method`, the `accounts` it named, the client's `ip` and the response's `status`.
 

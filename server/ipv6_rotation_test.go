@@ -68,6 +68,7 @@ func rotateIPv6(t *testing.T, n int, allow func(ip string) bool, tracked func(ip
 func TestOauthRateLimitResistsIPv6Rotation(t *testing.T) {
 	setLimit(t, &parAddressLimit, 1)
 	setLimit(t, &clientFetchLimit, 1)
+	setLimit(t, &parRenewalLimit, 1)
 	now := time.Now()
 	for _, tt := range []struct {
 		name    string
@@ -76,6 +77,11 @@ func TestOauthRateLimitResistsIPv6Rotation(t *testing.T) {
 	}{
 		{"requests", func(l *oauthLimiter, ip string) bool { return l.allowPar(ip, now) },
 			func(l *oauthLimiter, key string) bool { _, ok := l.parAddresses.keys.entries["par-"+key]; return ok }},
+		{"renewals", func(l *oauthLimiter, ip string) bool { return l.allowRenewal(ip, now) },
+			func(l *oauthLimiter, key string) bool {
+				_, ok := l.parAddresses.keys.entries["renewal-"+key]
+				return ok
+			}},
 		{"fetches", func(l *oauthLimiter, ip string) bool { return l.allow(clientFetchLimit, "fetch", ip, now) },
 			func(l *oauthLimiter, key string) bool { _, ok := l.minute.keys.entries["fetch-"+key]; return ok }},
 	} {

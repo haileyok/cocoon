@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/provider"
 )
@@ -379,5 +380,112 @@ func TestRevocationOverTheFetchLimit(t *testing.T) {
 	clientFetchLimit.limit = 1
 	if w := revoke(cc.id, "app"); w.Code != http.StatusOK || sessions("app") != 0 {
 		t.Errorf("later: %d %s, %d sessions left", w.Code, w.Body.String(), sessions("app"))
+	}
+}
+
+// openPage opens the page of a pushed request from ip, in the browser with these cookies.
+func openPage(s *Server, uri, clientID, ip string, browser []*http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+url.Values{"request_uri": {uri}, "client_id": {clientID}}.Encode(), nil)
+	for _, c := range browser {
+		r.AddCookie(c)
+	}
+	r.RemoteAddr = ip + ":1234"
+	w := httptest.NewRecorder()
+	s.echo.ServeHTTP(w, r)
+	return w
+}
+
+// Opening its page gives a request more time, any number of times. So how many old ones an
+// address can keep that way has a limit. A sign-in that takes no longer than most, with its
+// pages, doesn't count.
+func TestKeepingOldAuthorizationRequestsIsLimited(t *testing.T) {
+	setLimit(t, &parRenewalLimit, 3)
+	s, _, _ := manageServer(t)
+	attachOauthProvider(t, s)
+	now := time.Now()
+	s.limitClock = func() time.Time { return now }
+	push := func(ip string) (uri string) {
+		t.Helper()
+		w := parFrom(t, s, ip, nil, nil)
+		var out OauthParResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusCreated {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		return out.RequestURI
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if err := s.db.Exec(t.Context(), query, nil, args...).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := func(uri string) string {
+		id, err := oauth.DecodeRequestUri(uri)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	expires := func(uri string) (at time.Time) {
+		t.Helper()
+		if err := s.db.Raw(t.Context(), "SELECT expires_at FROM oauth_authorization_requests WHERE request_id = ?", nil, id(uri)).Scan(&at).Error; err != nil || at.IsZero() {
+			t.Fatalf("%v %v", at, err)
+		}
+		return at
+	}
+	const client, ip = "http://localhost", "198.51.100.1"
+	open := func(uri, ip string, browser []*http.Cookie) *httptest.ResponseRecorder {
+		return openPage(s, uri, client, ip, browser)
+	}
+
+	young := push(ip)
+	browser := open(young, ip, nil).Result().Cookies()
+	for range 10 {
+		if w := open(young, ip, browser); w.Code != http.StatusSeeOther {
+			t.Fatalf("a young request: %d %s", w.Code, w.Body.String())
+		}
+	}
+
+	old := push(ip)
+	exec("UPDATE oauth_authorization_requests SET created_at = ? WHERE request_id = ?", time.Now().Add(-renewedFreely-time.Second), id(old))
+	browser = nil
+	renew := func(ip string) *httptest.ResponseRecorder {
+		w := open(old, ip, browser)
+		if browser == nil {
+			browser = w.Result().Cookies()
+		}
+		return w
+	}
+	for i := range 3 {
+		// What isn't renewed doesn't count either: an unknown one, and one of another browser.
+		if w := open("urn:ietf:params:oauth:request_uri:req-00000000000000000000000000000000", ip, nil); w.Code != http.StatusBadRequest {
+			t.Fatalf("an unknown request: %d %s", w.Code, w.Body.String())
+		}
+		if w := renew(ip); w.Code != http.StatusSeeOther {
+			t.Fatalf("opened %d times: %d %s", i+1, w.Code, w.Body.String())
+		}
+	}
+	soon := time.Now().Add(time.Minute).Truncate(time.Second)
+	exec("UPDATE oauth_authorization_requests SET expires_at = ? WHERE request_id = ?", soon, id(old))
+	if w := renew(ip); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "60" || !strings.Contains(w.Header().Get("Content-Type"), "text/html") {
+		t.Errorf("once more: %d %q %.300s", w.Code, w.Header(), w.Body.String())
+	}
+	if at := expires(old); !at.Equal(soon) {
+		t.Errorf("a refused one was renewed until %v, want %v", at, soon)
+	}
+	young = push(ip)
+	if w := open(young, ip, nil); w.Code != http.StatusSeeOther {
+		t.Errorf("a young one after that: %d %s", w.Code, w.Body.String())
+	}
+	if w := renew("198.51.100.2"); w.Code != http.StatusSeeOther || !expires(old).After(soon) {
+		t.Errorf("from another address: %d %s", w.Code, w.Body.String())
+	}
+	now = now.Add(4 * time.Minute)
+	if w := renew(ip); w.Code != http.StatusTooManyRequests {
+		t.Errorf("four minutes later: %d %s", w.Code, w.Body.String())
+	}
+	now = now.Add(time.Minute)
+	if w := renew(ip); w.Code != http.StatusSeeOther {
+		t.Errorf("five minutes later: %d %s", w.Code, w.Body.String())
 	}
 }
