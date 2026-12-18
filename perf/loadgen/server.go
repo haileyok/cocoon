@@ -27,7 +27,7 @@ type serverSample struct {
 	gcCPUS       float64 // runtime's own estimate, without idle marking
 	gcCycles     float64
 	gcPauseS     float64
-	uptimeS      float64
+	started      float64 // Unix time
 	gomaxprocs   float64
 	hasRuntimeMs bool
 	hasGC        bool // only the collector's time and cycles
@@ -124,6 +124,13 @@ func (w *serverWatch) sample() serverSample {
 		u, _ := strconv.ParseFloat(f[11], 64)
 		sy, _ := strconv.ParseFloat(f[12], 64)
 		s.userS, s.sysS = u/100, sy/100 // USER_HZ is 100 on Linux
+		if up, err := os.ReadFile("/proc/uptime"); err == nil {
+			// Not process_start_time_seconds, which is up to a second off, as the boot time is in whole seconds.
+			after, _ := strconv.ParseFloat(f[19], 64)
+			now, _, _ := strings.Cut(string(up), " ")
+			sinceBoot, _ := strconv.ParseFloat(now, 64)
+			s.started = float64(time.Now().UnixNano())/1e9 - sinceBoot + after/100
+		}
 	}
 	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/io", w.pid)); err == nil {
 		for line := range strings.Lines(string(b)) {
@@ -176,7 +183,7 @@ func (w *serverWatch) memStats(s *serverSample) {
 		return
 	}
 	defer resp.Body.Close()
-	var frac float64
+	var frac, lastGC float64
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(nil, 16<<20)
 	for sc.Scan() {
@@ -192,17 +199,19 @@ func (w *serverWatch) memStats(s *serverSample) {
 			s.allocBytes = n
 		case "NumGC":
 			s.gcCycles = n
+		case "LastGC":
+			lastGC = n / 1e9
 		case "GCCPUFraction":
 			frac = n
 		}
 	}
-	m := promValues(w.metrics+"/metrics", "go_sched_gomaxprocs_threads", "process_start_time_seconds", "go_gc_duration_seconds_sum")
+	m := promValues(w.metrics+"/metrics", "go_sched_gomaxprocs_threads", "go_gc_duration_seconds_sum")
 	s.gomaxprocs = m["go_sched_gomaxprocs_threads"]
 	s.gcPauseS = m["go_gc_duration_seconds_sum"]
-	if start := m["process_start_time_seconds"]; start > 0 {
-		s.uptimeS = float64(time.Now().UnixNano())/1e9 - start
+	// The fraction is that of the time until the last collection, not until now.
+	if lastGC > s.started {
+		s.gcCPUS = frac * (lastGC - s.started) * s.gomaxprocs
 	}
-	s.gcCPUS = frac * s.uptimeS * s.gomaxprocs
 }
 
 func promValues(url string, names ...string) map[string]float64 {
