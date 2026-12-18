@@ -270,6 +270,9 @@ func TestMapReads(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "x.db")
 		d, pool := openDB(t, path+fileOptions, nil)
 		createT(t, d)
+		if err := d.Exec(t.Context(), "CREATE TABLE other (k)", nil).Error; err != nil {
+			t.Fatal(err)
+		}
 		if before {
 			readAllT(t, d)
 		}
@@ -285,14 +288,29 @@ func TestMapReads(t *testing.T) {
 		if err := d.Exec(t.Context(), "PRAGMA wal_checkpoint(TRUNCATE)", nil).Error; err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Truncate(path, 8192); err != nil { // the table's root is there, but none of its rows
+		whole, err := os.ReadFile(path)
+		if err != nil {
 			t.Fatal(err)
 		}
 		for i, read := range []func(context.Context, *sqliteread.Query, ...any) (*sqliteread.Rows, error){d.ReadAll, d.ReadAhead} {
 			if i > 0 {
+				if err := os.WriteFile(path, whole, 0o600); err != nil {
+					t.Fatal(err)
+				}
 				if err := pool.MapReads(t.Context(), func() { failed.Add(1) }); err != nil {
 					t.Fatal(err)
 				}
+			}
+			rows, err := read(t.Context(), readT, 1) // from now on the pages count as cached
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows.Close()
+			if err := os.Truncate(path, 3*4096); err != nil { // both tables' roots are there, but none of the rows
+				t.Fatal(err)
+			}
+			if err := d.Exec(t.Context(), "INSERT INTO other VALUES (1)", nil).Error; err != nil { // or SQLite has the pages
+				t.Fatal(err)
 			}
 			if _, err := read(t.Context(), readT, 1); err == nil {
 				t.Errorf("before %v, query %d: no error", before, i)

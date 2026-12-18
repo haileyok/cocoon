@@ -9,6 +9,7 @@ int cocoon_read_open(const char *path, cocoon_mapping *m, int busy_ms, int cache
 	cocoon_reader *r = calloc(1, sizeof *r);
 	*out = r;
 	if (!r) return SQLITE_NOMEM;
+	r->m = m;
 	cocoon_map_opening(m);
 	int rc = sqlite3_open_v2(path, &r->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, m ? COCOON_MAPPED_VFS : 0);
 	cocoon_map_opening(0);
@@ -138,6 +139,7 @@ static int rows(sqlite3_stmt *st, int at_row, unsigned char *out, int64_t cap, c
 }
 
 int cocoon_read_query(cocoon_reader *r, sqlite3_stmt *st, int64_t narg, unsigned char *out, int64_t cap, cocoon_result *res) {
+	if (r->m) cocoon_map_check(r->m);
 	int rc = bind_all(st, r->arg, r->arg + narg);
 	return rc ? rc : rows(st, 0, out, cap, res);
 }

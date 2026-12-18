@@ -76,6 +76,8 @@ typedef struct cocoon_mapping {
 	uint64_t renewed; // the value of failed when there was no empty page left
 	int64_t when; // the last failure, on the monotonic clock
 	int64_t rest; // how long after it the file is mapped again, in ns
+	uint64_t *cached; // a bit for each page of memory: the page cache has had it lately
+	int64_t checked, faults; // when, in s, and how many faults had read from the disk by then
 	unsigned char *base;
 	int64_t len;
 	int fd;
@@ -88,10 +90,14 @@ typedef struct cocoon_mapping {
 // They return an errno.
 int cocoon_map(int fd, cocoon_mapping **out);
 void cocoon_map_opening(cocoon_mapping *m);
+void cocoon_map_check(cocoon_mapping *m);
+void cocoon_map_look(cocoon_mapping *m, int64_t off, int64_t n);
+int cocoon_map_honest(cocoon_mapping *m);
 
 // A connection. Only one thread uses it at a time, but stop may be set by any.
 typedef struct {
 	sqlite3 *db;
+	cocoon_mapping *m;  // or 0
 	int stop;           // the query has to end
 	unsigned char *arg; // the arguments of the query that runs
 	int64_t arg_size;

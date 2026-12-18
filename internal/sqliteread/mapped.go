@@ -4,6 +4,7 @@ package sqliteread
 import "C"
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync/atomic"
@@ -16,28 +17,48 @@ import (
 // see in it what a read of the file returns at that moment.
 //
 // Without one a connection copies each page with a system call, and keeps it only until
-// another connection commits.
+// another connection commits. With one it does that the first time that anyone needs the
+// page, and again after the system has used the memory for something else.
 //
 // Where the disk can't read a page the query runs again without the mapping, and returns
 // what a query without one returns. For a minute from then on nobody uses it.
 type Mapping struct {
 	m        *C.cocoon_mapping
 	file     *os.File
-	reported atomic.Uint64
 	failed   func()
+	reported atomic.Int64 // the failure that failed was last called for, as in when
 }
 
 // Map maps the database file f for as long as the process runs. f must stay open, and
 // SQLite must have opened the file for writing before f was: only then is it surely the
 // same one in a container's image. Map fails where there is no room, and where the file
-// system can't do it. failed is called, if it isn't nil, when pages couldn't be read, by
-// the query that noticed.
+// system can't do it.
+//
+// failed is called, if it isn't nil, by the query that notices that a page couldn't be
+// read, but not twice within a minute.
 func Map(f *os.File, failed func()) (*Mapping, error) {
 	m := &Mapping{file: f, failed: failed}
 	if errno := C.cocoon_map(C.int(f.Fd()), &m.m); errno != 0 {
 		return nil, fmt.Errorf("mapping %s: %w", f.Name(), syscall.Errno(errno))
 	}
 	return m, nil
+}
+
+// Look has the pages that the system has cached now read from the mapping at once. It takes
+// about 15 ms of the CPU for each GB of the file.
+func (m *Mapping) Look(ctx context.Context) error {
+	info, err := m.file.Stat()
+	if err != nil {
+		return err
+	}
+	if C.cocoon_map_honest(m.m) == 0 {
+		return nil // the system won't tell this process
+	}
+	const piece = 64 << 20
+	for off := int64(0); off < info.Size() && ctx.Err() == nil; off += piece {
+		C.cocoon_map_look(m.m, C.int64_t(off), piece)
+	}
+	return ctx.Err()
 }
 
 func (m *Mapping) c() *C.cocoon_mapping {
@@ -70,8 +91,11 @@ func (c *conn) failed() bool {
 	if n == c.seen {
 		return false
 	}
-	if was := c.m.reported.Load(); was < n && c.m.reported.CompareAndSwap(was, n) && c.m.failed != nil {
-		c.m.failed()
+	if m := c.m; m.failed != nil {
+		was, when := m.reported.Load(), atomic.LoadInt64((*int64)(&m.m.when))
+		if (was == 0 || when-was >= int64(m.m.rest)) && m.reported.CompareAndSwap(was, when) {
+			m.failed()
+		}
 	}
 	return true
 }

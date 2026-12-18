@@ -71,6 +71,11 @@ func (s *Server) preload(ctx context.Context, logger *slog.Logger, atStart bool,
 	if p.Done && int64(busy) > s.slowestPreload.Load() {
 		s.slowestPreload.Store(int64(busy))
 	}
+	if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok && p.Done {
+		if err := pool.LookAtCached(ctx); err != nil && ctx.Err() == nil {
+			logger.Warn("could not see which parts of the database file are cached", "error", err)
+		}
+	}
 	switch {
 	case ctx.Err() != nil:
 	case err != nil:

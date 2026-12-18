@@ -6,13 +6,14 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 // A VFS over the usual one, for connections that only read. They get the pages of the
-// database file from one mapping of it that the whole process shares and that stays,
-// instead of copying each with a system call.
+// database file that are in the system's page cache from one mapping of it that the whole
+// process shares and that stays, instead of copying each with a system call.
 //
 // SQLite can map the file itself, but it does so for each connection, and has to drop the
 // mapping whenever another connection has committed. After that each page is a fault
@@ -69,8 +70,74 @@ static void on_bus(int sig, siginfo_t *si, void *ctx) {
 	}
 }
 
-// renew maps the file again some time after a failure, which removes the empty pages. The
-// disk may be fine now, and otherwise the next failure is as good as the last one.
+// A page that the system hasn't cached is a fault that reads from the disk. A system call
+// is the better way for those: the kernel then sees whether someone reads in order, and
+// reads ahead. So fetch only gives pages that count as cached: those that a system call has
+// read before, or mincore has seen (cocoon_map_look). To ask for each page would cost as
+// much as to read it.
+static int64_t first_page(int64_t off) { return off / page_size; }
+static int64_t last_page(int64_t off, int64_t n) { return (off + n - 1) / page_size; }
+
+static int is_cached(cocoon_mapping *m, int64_t off, int n) {
+	for (int64_t i = first_page(off); i <= last_page(off, n); i++) {
+		if (!(__atomic_load_n(&m->cached[i / 64], __ATOMIC_RELAXED) >> i % 64 & 1)) return 0;
+	}
+	return 1;
+}
+
+static void note_cached(cocoon_mapping *m, int64_t page) {
+	uint64_t bit = (uint64_t)1 << page % 64;
+	if (!(__atomic_load_n(&m->cached[page / 64], __ATOMIC_RELAXED) & bit)) __atomic_fetch_or(&m->cached[page / 64], bit, __ATOMIC_RELAXED);
+}
+
+static void forget_cached(cocoon_mapping *m) {
+	madvise(m->cached, m->len / page_size / 8, MADV_DONTNEED); // all bits are 0 then
+}
+
+static int read_page(sqlite3_file *f, void *p, int n, sqlite3_int64 off) {
+	cocoon_mapping *m = OWN(f);
+	int rc = REAL(f)->pMethods->xRead(REAL(f), p, n, off);
+	if (rc || off + n > m->len) return rc;
+	for (int64_t i = first_page(off); i <= last_page(off, n); i++) note_cached(m, i);
+	return rc;
+}
+
+// cocoon_map_check is called for each query. Once a second it looks how many faults had to
+// read from the disk. If the system needs its memory for other things, there are many: then
+// what was cached isn't, and every page is read again before it comes from the mapping.
+void cocoon_map_check(cocoon_mapping *m) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
+	int64_t checked = __atomic_load_n(&m->checked, __ATOMIC_RELAXED);
+	if (t.tv_sec == checked || !__atomic_compare_exchange_n(&m->checked, &checked, t.tv_sec, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+	struct rusage r;
+	getrusage(RUSAGE_SELF, &r);
+	if (r.ru_majflt - __atomic_exchange_n(&m->faults, r.ru_majflt, __ATOMIC_RELAXED) > 20) forget_cached(m);
+}
+
+// cocoon_map_look has the pages from off on, for n bytes, count as cached if they are.
+void cocoon_map_look(cocoon_mapping *m, int64_t off, int64_t n) {
+	unsigned char in[4096];
+	for (int64_t end = off + n < m->len ? off + n : m->len; off < end; off += sizeof in * page_size) {
+		int64_t pages = (end - off + page_size - 1) / page_size;
+		if (pages > (int64_t)sizeof in) pages = sizeof in;
+		if (mincore(m->base + off, pages * page_size, in)) return;
+		for (int64_t i = 0; i < pages; i++) {
+			if (in[i] & 1) note_cached(m, off / page_size + i);
+		}
+	}
+}
+
+// The system only says what it has cached to those who may write to the file. The others
+// hear that all is there, even what lies behind its end.
+int cocoon_map_honest(cocoon_mapping *m) {
+	unsigned char in;
+	return !mincore(m->base + m->len - page_size, page_size, &in) && !(in & 1);
+}
+
+// renew maps the file again some time after a failure, which removes the empty pages. Then
+// each page is read by a system call first. So one that still can't be read is an error, and
+// no failure of the mapping again.
 //
 // Queries that still run since before the failure can see pages change below them. They
 // are void anyway. Later ones have got no page from the mapping.
@@ -83,7 +150,7 @@ static int renew(cocoon_mapping *m) {
 	uint64_t failed = __atomic_load_n(&m->failed, __ATOMIC_SEQ_CST);
 	if (replaced == failed && m->renewed != failed &&
 	    mmap(m->base, m->len, PROT_READ, MAP_SHARED | MAP_NORESERVE | MAP_FIXED, m->fd, 0) != MAP_FAILED) {
-		madvise(m->base, m->len, MADV_RANDOM);
+		forget_cached(m);
 		__atomic_store_n(&m->renewed, failed, __ATOMIC_SEQ_CST);
 	}
 	pthread_mutex_unlock(&mu);
@@ -96,7 +163,7 @@ static int fetch(sqlite3_file *f, sqlite3_int64 off, int n, void **pp) {
 	if (__atomic_load_n(&m->failed, __ATOMIC_ACQUIRE) != __atomic_load_n(&m->renewed, __ATOMIC_ACQUIRE) && !renew(m)) return SQLITE_OK;
 	// SQLite can read a little past the end of a page that is damaged. Pages that the file
 	// doesn't have are up to on_bus: only a damaged database makes SQLite ask for them.
-	if (off + n + 256 <= m->len) *pp = m->base + off;
+	if (off + n + 256 <= m->len && is_cached(m, off, n)) *pp = m->base + off;
 	return SQLITE_OK;
 }
 
@@ -118,6 +185,7 @@ static int open_file(sqlite3_vfs *v, sqlite3_filename name, sqlite3_file *f, int
 static void get_ready(void) {
 	page_size = sysconf(_SC_PAGESIZE);
 	methods = cocoon_passing;
+	methods.xRead = read_page;
 	methods.xFetch = fetch;
 	methods.xUnfetch = unfetch;
 	if (cocoon_vfs_add(&vfs, COCOON_MAPPED_VFS, open_file)) {
@@ -148,15 +216,16 @@ int cocoon_map(int fd, cocoon_mapping **out) {
 		p = mmap(0, len, PROT_READ, MAP_SHARED | MAP_NORESERVE, fd, 0);
 		if (p != MAP_FAILED || errno != ENOMEM) break;
 	}
-	if (p == MAP_FAILED) {
+	void *cached = p == MAP_FAILED ? MAP_FAILED : mmap(0, len / page_size / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if (cached == MAP_FAILED) {
 		int err = errno;
+		if (p != MAP_FAILED) munmap(p, len);
 		free(m);
 		return err;
 	}
-	// A page is read when someone needs it, and none beside it: where SQLite puts the
-	// pages of an account has no order that the system could guess.
-	madvise(p, len, MADV_RANDOM);
-	*m = (cocoon_mapping){.base = p, .len = len, .fd = fd, .dev = st.st_dev, .ino = st.st_ino, .rest = 60000000000LL};
+	struct rusage r;
+	getrusage(RUSAGE_SELF, &r);
+	*m = (cocoon_mapping){.faults = r.ru_majflt, .base = p, .len = len, .cached = cached, .fd = fd, .dev = st.st_dev, .ino = st.st_ino, .rest = 60000000000LL};
 	pthread_mutex_lock(&mu);
 	m->next = all;
 	__atomic_store_n(&all, m, __ATOMIC_RELEASE);
@@ -171,5 +240,8 @@ void cocoon_map_opening(cocoon_mapping *m) { opening = m; }
 
 int cocoon_map(int fd, cocoon_mapping **out) { return ENOTSUP; }
 void cocoon_map_opening(cocoon_mapping *m) {}
+void cocoon_map_check(cocoon_mapping *m) {}
+void cocoon_map_look(cocoon_mapping *m, int64_t off, int64_t n) {}
+int cocoon_map_honest(cocoon_mapping *m) { return 0; }
 
 #endif
