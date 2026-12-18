@@ -18,6 +18,7 @@ import (
 	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/atmos/mst"
+	arepo "github.com/jcalabro/atmos/repo"
 	"github.com/jcalabro/gt"
 )
 
@@ -247,49 +248,85 @@ type repoWrite struct {
 // whole tree, and repairs it in memory if atmos refuses it: see prepareRepoRepair.
 // keys are those that the write changes.
 func (rm *RepoMan) openForWrite(ctx context.Context, repo models.Repo, root cbor.CID, whole bool, keys []string) (*repoWrite, error) {
+	if whole {
+		w, err := rm.openWhole(ctx, repo, root)
+		if needsRepair(err) {
+			return rm.openRepaired(ctx, repo)
+		}
+		return w, err
+	}
+	w, commit, err := rm.openHead(ctx, repo, root)
+	if err != nil {
+		return nil, err
+	}
+	// A single write finds most of its nodes in the last commit.
+	if len(keys) > 1 {
+		if _, err := w.reader.readTree(commit.Data, keys); err != nil {
+			return nil, err
+		}
+	}
+	w.repo = &openedRepo{did: repo.Did, tree: mst.LoadTree(w.base, commit.Data), data: commit.Data, clock: repocore.ClockFor(commit.Rev)}
+	return w, nil
+}
+
+// openHead reads the repo's last commit.
+func (rm *RepoMan) openHead(ctx context.Context, repo models.Repo, root cbor.CID) (*repoWrite, *arepo.Commit, error) {
 	r := newBlockReader(ctx, rm.db, repo.Did)
 	if err := r.readCommit(repo.Rev); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	commit, err := readRepoCommit(r, root)
+	return &repoWrite{base: r, reader: r, old: r.used, root: root, rev: repo.Rev}, commit, err
+}
+
+// openWhole reads the whole tree, checks that atmos accepts it and counts its
+// links. If only a repair helps, needsRepair says so of the error.
+func (rm *RepoMan) openWhole(ctx context.Context, repo models.Repo, root cbor.CID) (*repoWrite, error) {
+	w, commit, err := rm.openHead(ctx, repo, root)
 	if err != nil {
 		return nil, err
 	}
-	w := &repoWrite{base: r, reader: r, old: r.used, root: root, rev: repo.Rev}
-	if !whole {
-		// A single write finds most of its nodes in the last commit.
-		if len(keys) > 1 {
-			if _, err := r.readTree(commit.Data, keys); err != nil {
-				return nil, err
-			}
-		}
-		w.repo = &openedRepo{did: repo.Did, tree: mst.LoadTree(r, commit.Data), data: commit.Data, clock: repocore.ClockFor(commit.Rev)}
-		return w, nil
-	}
-	nodes, err := r.readTree(commit.Data, nil)
+	nodes, err := w.reader.readTree(commit.Data, nil)
 	if err != nil {
 		return nil, err
 	}
-	w.repo, err = openRepo(r, root, repo.Did)
-	if needsRepair(err) {
-		w.repair, err = rm.s.prepareRepoRepair(ctx, repo, repairOpts{})
-		if err != nil {
-			return nil, fmt.Errorf("repairing repository: %w", err)
-		}
-		w.base, w.reader, w.repo, w.root, w.rev = w.repair.dbs, nil, w.repair.repo, w.repair.head, w.repair.rev
-		nodes, w.old = nil, map[cbor.CID]bool{}
-		err = repocore.WalkNodes(w.base, w.repo.data, func(c cbor.CID) { nodes, w.old[c] = append(nodes, c), true }, nil)
+	if w.repo, err = openRepo(w.base, root, repo.Did); err != nil {
+		return nil, err
 	}
+	if err := w.countTree(nodes); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+// openRepaired is openWhole for a repo that needs a repair.
+func (rm *RepoMan) openRepaired(ctx context.Context, repo models.Repo) (*repoWrite, error) {
+	repair, err := rm.s.prepareRepoRepair(ctx, repo, repairOpts{})
 	if err != nil {
+		return nil, fmt.Errorf("repairing repository: %w", err)
+	}
+	w := &repoWrite{base: repair.dbs, repo: repair.repo, root: repair.head, rev: repair.rev, repair: repair, old: map[cbor.CID]bool{}}
+	var nodes []cbor.CID
+	if err := repocore.WalkNodes(w.base, w.repo.data, func(c cbor.CID) { nodes, w.old[c] = append(nodes, c), true }, nil); err != nil {
 		return nil, err
 	}
-	if w.links, err = repocore.BuildLeafRefs(w.repo.tree); err != nil {
+	if err := w.countTree(nodes); err != nil {
 		return nil, err
 	}
+	return w, nil
+}
+
+// countTree sets links. nodes are all of the tree's.
+func (w *repoWrite) countTree(nodes []cbor.CID) error {
+	links, err := repocore.BuildLeafRefs(w.repo.tree)
+	if err != nil {
+		return err
+	}
+	w.links = links
 	for _, c := range append(nodes, w.root) {
 		w.links[c]++
 	}
-	return w, nil
+	return nil
 }
 
 // treeUnlike reports whether a write that read only a part of the tree found it

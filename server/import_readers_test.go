@@ -160,6 +160,7 @@ func TestNobodyReadsHalfAnImport(t *testing.T) {
 		"GET /xrpc/app.bsky.actor.getProfile", "GET /xrpc/app.bsky.feed.getPostThread", "GET /xrpc/app.bsky.feed.getTimeline",
 		"POST /xrpc/com.atproto.repo.createRecord", "POST /xrpc/com.atproto.repo.uploadBlob", "a lexicon of an account here",
 		"POST /xrpc/com.atproto.admin.updateSubjectStatus (record)", "GET /xrpc/com.atproto.admin.getSubjectStatus (record)",
+		"timer: unchecked repos, once",
 	} {
 		if !uses[name] {
 			t.Errorf("%s doesn't read the repo, so this test can't tell anything about it", name)
