@@ -357,6 +357,33 @@ func TestCodesInCommitGroups(t *testing.T) {
 	}
 }
 
+// Two exchanges that have both found the code, and use it up in the same transaction: the
+// first gets a session, and it stays. The writes around them show that it is the same.
+func TestCodeUsedTwiceInOneGroup(t *testing.T) {
+	s, account := endpointTestServer(t)
+	exchange := seedExchangeCodes(t, s, account, nil, "code")
+	var in [2]*db.DB
+	var answers [2]*httptest.ResponseRecorder
+	mark := func(i int) func() {
+		return func() {
+			if err := s.evtpersister.storeShared(t.Context(), 1, func(_ context.Context, tx *db.DB) error { in[i] = tx; return nil }); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	redeem := func(i int) func() {
+		return func() { answers[i] = tokenRequest(t, s, exchange("code", ""), "") }
+	}
+	inOrder(t, s, mark(0), redeem(0), redeem(1), mark(1))
+	if in[0] == nil || in[0] != in[1] {
+		t.Fatal("not stored in one group")
+	}
+	if answers[0].Code != 200 || countOauthTokens(t, s) != 1 || countAuthRequests(t, s) != 0 {
+		t.Errorf("first: %d %s; %d sessions, %d codes", answers[0].Code, answers[0].Body, countOauthTokens(t, s), countAuthRequests(t, s))
+	}
+	assertOauthError(t, answers[1], 400, "invalid_grant", "Invalid code")
+}
+
 // A code can be used up between two attempts to store a group. Then an exchange that was
 // in both gets no session.
 func TestCodeUsedBetweenAttempts(t *testing.T) {
