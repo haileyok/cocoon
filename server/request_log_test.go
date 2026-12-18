@@ -36,6 +36,7 @@ var logTimes = regexp.MustCompile(`"time":"[^"]+"|"latency":\d+`)
 func TestRequestLines(t *testing.T) {
 	handlers := []echo.HandlerFunc{
 		func(c echo.Context) error { return c.NoContent(200) },
+		func(c echo.Context) error { time.Sleep(3 * time.Millisecond); return c.NoContent(200) }, // for the latency
 		func(c echo.Context) error { return c.JSON(200, map[string]any{"a": strings.Repeat("x", 3000)}) },
 		func(c echo.Context) error { _, err := io.Copy(c.Response(), c.Request().Body); return err },
 		func(c echo.Context) error { _, _ = c.Request().Body.Read(make([]byte, 3)); return c.String(403, "no") },

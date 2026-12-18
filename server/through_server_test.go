@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gorilla/websocket"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/logging"
 )
@@ -70,4 +71,21 @@ func TestCutOffAnswerThroughServer(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestFirehoseThroughServer: the writers around a handler also have to let the
+// websocket package take over the connection.
+func TestFirehoseThroughServer(t *testing.T) {
+	s := newServerFromArgsWithLogger(t, "test", logging.New(io.Discard, slog.LevelInfo))
+	frontend := httptest.NewServer(s.httpd.Handler)
+	t.Cleanup(frontend.Close)
+	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(frontend.URL, "http")+"/xrpc/com.atproto.sync.subscribeRepos", nil)
+	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("status %d: %v", status, err)
+	}
+	_ = conn.Close()
 }
