@@ -16,7 +16,8 @@ import (
 	"github.com/haileyok/cocoon/oauth/oautherr"
 )
 
-// appSites serves clients' metadata, and takes a second for each. broken, if set, is what
+// appSites serves clients' metadata, for a host with a k also its keys, and takes a second
+// for each. broken, if set, is what
 // it answers with instead. asked counts the requests, left those whose asker went away.
 type appSites struct {
 	broken atomic.Pointer[string]
@@ -32,7 +33,14 @@ func (s *appSites) RoundTrip(r *http.Request) (*http.Response, error) {
 		s.left.Add(1)
 		return nil, r.Context().Err()
 	}
-	doc := fmt.Sprintf(`{"client_id":"https://%[1]s/m.json","redirect_uris":["https://%[1]s/cb"],"response_types":["code"],"grant_types":["authorization_code"],"scope":"atproto","dpop_bound_access_tokens":true,"application_type":"web",%s}`, r.URL.Host, asPublic)
+	auth := asPublic
+	if strings.HasPrefix(r.URL.Host, "k") {
+		auth = strings.ReplaceAll(ownKeys, "HOST", r.URL.Host)
+	}
+	doc := fmt.Sprintf(`{"client_id":"https://%[1]s/m.json","redirect_uris":["https://%[1]s/cb"],"response_types":["code"],"grant_types":["authorization_code"],"scope":"atproto","dpop_bound_access_tokens":true,"application_type":"web",%[2]s}`, r.URL.Host, auth)
+	if r.URL.Path == "/jwks" {
+		doc = `{"keys":[` + ecKey("") + `]}`
+	}
 	if b := s.broken.Load(); b != nil {
 		doc = *b
 	}
@@ -155,40 +163,53 @@ func TestFetchLimit(t *testing.T) {
 	})
 }
 
-// Clients in use are kept apart from those that were only asked for, for as long as any
-// other: a changed document is seen as soon as before.
+// Clients in use are kept apart from those that were only asked for, and their keys too, for
+// as long as any other: a changed document is seen as soon as before.
 func TestClientsInUse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sites := &appSites{}
 		m := NewManager(ManagerArgs{Cli: &http.Client{Transport: sites}})
-		get := func(id string) {
+		// asks says how many documents were fetched for these clients.
+		asks := func(ids ...string) int64 {
 			t.Helper()
-			if _, err := m.GetClient(t.Context(), id); err != nil {
-				t.Fatal(err)
+			before := sites.asked.Load()
+			var wg sync.WaitGroup
+			for _, id := range ids {
+				wg.Go(func() {
+					if _, err := m.GetClient(t.Context(), id); err != nil {
+						t.Errorf("%s: %v", id, err)
+					}
+				})
 			}
+			wg.Wait()
+			return sites.asked.Load() - before
 		}
-		get(anApp)
-		get("https://b.apps.dev/m.json")
-		time.Sleep(metadataFor / 2)
-		m.InUse(anApp)
-		m.InUse(anApp)
-		m.InUse("https://unknown.apps.dev/m.json")
-		m.InUse("http://localhost")
-		for i := range 2 * cacheLimits.Entries {
-			get(fmt.Sprintf("https://n%d.apps.dev/m.json", i))
-			if i == cacheLimits.Entries/2 {
-				break // each takes a second
-			}
+		const withKeys = "https://k.apps.dev/m.json"
+		others := make([]string, 2*cacheLimits.Entries)
+		for i := range others {
+			others[i] = fmt.Sprintf("https://k%d.apps.dev/m.json", i)
 		}
-		before := sites.asked.Load()
-		get(anApp)
-		if n := sites.asked.Load(); n != before {
-			t.Error("a client in use was fetched again")
+		if n := asks(anApp, withKeys); n != 3 {
+			t.Fatalf("%d fetches at first, want 3", n)
 		}
-		time.Sleep(metadataFor / 2)
-		get(anApp)
-		if n := sites.asked.Load(); n != before+1 {
-			t.Errorf("a client in use is kept for longer than another: %d fetches, before %d", n, before)
+		time.Sleep(keysFor / 2)
+		for _, id := range []string{anApp, withKeys, withKeys, "https://unknown.apps.dev/m.json", "http://localhost", "nonsense"} {
+			m.InUse(id)
+		}
+		asks(others...)
+		if n := asks(anApp, withKeys); n != 0 {
+			t.Errorf("%d fetches for clients in use after others came", n)
+		}
+		if n := asks(others...); n == 0 {
+			t.Error("the others are all kept")
+		}
+		time.Sleep(keysFor / 2)
+		if n := asks(anApp, withKeys); n != 1 {
+			t.Errorf("%d fetches when the keys' time is over, want 1", n)
+		}
+		time.Sleep(metadataFor - keysFor)
+		if n := asks(anApp); n != 1 {
+			t.Errorf("%d fetches when the metadata's time is over, want 1", n)
 		}
 	})
 }
