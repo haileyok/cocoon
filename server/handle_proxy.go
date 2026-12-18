@@ -17,7 +17,6 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/xrpc"
-	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
@@ -280,8 +279,8 @@ func (s *Server) openUpstream(e echo.Context, target proxyTarget, aud, lxm, acce
 	}
 	req.Header.Set("Accept-Encoding", acceptEncoding)
 	req.Header.Set("User-Agent", "") // none, rather than Go's
-	if repo, ok := e.Get("repo").(*models.RepoActor); ok {
-		token, err := s.mintServiceToken(repo, aud, lxm)
+	if signer, ok := requestSigner(e); ok {
+		token, err := s.mintServiceToken(signer, aud, lxm)
 		if err != nil {
 			return nil, err
 		}
@@ -325,17 +324,17 @@ func (b cancelBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// mintServiceToken signs a token that lets the holder act as repo's account
+// mintServiceToken signs a token that lets the holder act as signer's account
 // for the method lxm at the service aud, for a minute.
-func (s *Server) mintServiceToken(repo *models.RepoActor, aud, lxm string) (string, error) {
+func (s *Server) mintServiceToken(signer tokenSigner, aud, lxm string) (string, error) {
 	now := int(time.Now().Unix())
-	return s.signTokenAs(repo, aud, lxm, now, now+60)
+	return s.signTokenAs(signer, aud, lxm, now, now+60)
 }
 
-// signTokenAs signs a token as repo's account, with times in seconds. An
+// signTokenAs signs a token as signer's account, with times in seconds. An
 // empty lxm leaves the claim out. The header has what the reference's has:
 // verifiers go by alg, and by the issuer's DID document for the curve.
-func (s *Server) signTokenAs(repo *models.RepoActor, aud, lxm string, iat, exp int) (string, error) {
+func (s *Server) signTokenAs(signer tokenSigner, aud, lxm string, iat, exp int) (string, error) {
 	// this is a little dumb. i should probably figure out a better way to do this, and use
 	// a single way of creating/signing jwts throughout the pds. kinda limited here because
 	// im using the atproto crypto lib for this though. will come back to it
@@ -344,7 +343,7 @@ func (s *Server) signTokenAs(repo *models.RepoActor, aud, lxm string, iat, exp i
 		return "", err
 	}
 	claims := map[string]any{
-		"iss": repo.Repo.Did,
+		"iss": signer.did,
 		"aud": aud,
 		"jti": uuid.NewString(),
 		"iat": iat,
@@ -358,7 +357,7 @@ func (s *Server) signTokenAs(repo *models.RepoActor, aud, lxm string, iat, exp i
 		return "", err
 	}
 	input := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
-	key, err := s.signingKeys.of(repo.Repo.Did, repo.SigningKey)
+	key, err := s.signingKeys.of(signer.did, signer.key)
 	if err != nil {
 		return "", fmt.Errorf("load signing key: %w", err)
 	}
