@@ -228,8 +228,8 @@ func TestLexiconsRunOut(t *testing.T) {
 	want := func(when string, n, times int) {
 		t.Helper()
 		got, err := lookups["set"](r, t.Context(), "com.example.set")
-		if got != n || err != nil || *asked != times {
-			t.Errorf("%s: got %d, %v, asked %d times; want %d, %d times", when, got, err, *asked, n, times)
+		if got != n || err != nil || int(asked.Load()) != times {
+			t.Errorf("%s: got %d, %v, asked %d times; want %d, %d times", when, got, err, asked.Load(), n, times)
 		}
 	}
 	runOut := func() { r.cache = newLookupCache() }
