@@ -21,11 +21,11 @@ func TestCheckPauses(t *testing.T) {
 		work    []time.Duration
 		want    []time.Duration
 	}{
-		"busy":               {busy, false, []time.Duration{s, 10 * time.Millisecond, 10 * s}, []time.Duration{9 * s, 90 * time.Millisecond, 60 * s}},
-		"unknown":            {idle, true, []time.Duration{s, s, 10 * s}, []time.Duration{9 * s, 9 * s, 60 * s}},
+		"busy":               {busy, false, []time.Duration{s, 10 * time.Millisecond, 10 * s}, []time.Duration{19 * s, 190 * time.Millisecond, 60 * s}},
+		"unknown":            {idle, true, []time.Duration{s, s, 10 * s}, []time.Duration{19 * s, 19 * s, 60 * s}},
 		"idle":               {idle, false, []time.Duration{s, s, 10 * time.Millisecond, 10 * s, 90 * s}, []time.Duration{5 * s, s, 10 * time.Millisecond, 10 * s, 60 * s}},
-		"idle, short work":   {idle, false, []time.Duration{s / 4, s / 4, s / 4, s / 4}, []time.Duration{9 * s / 4, 9 * s / 4, s / 2, s / 4}},
-		"others come back":   {func(at time.Duration) int64 { return int64(max(0, at-8*s) / s) }, false, []time.Duration{s, s, s}, []time.Duration{5 * s, s, 9 * s}},
+		"idle, short work":   {idle, false, []time.Duration{s / 4, s / 4, s / 4, s / 4}, []time.Duration{19 * s / 4, s / 4, s / 4, s / 4}},
+		"others come back":   {func(at time.Duration) int64 { return int64(max(0, at-8*s) / s) }, false, []time.Duration{s, s, s}, []time.Duration{5 * s, s, 19 * s}},
 		"others use it once": {func(at time.Duration) int64 { return min(1, int64(at/(9*s+s/2))) }, false, []time.Duration{s, s, s, s}, []time.Duration{5 * s, s, 6 * s, s}},
 	} {
 		t.Run(name, func(t *testing.T) {

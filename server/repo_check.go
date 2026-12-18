@@ -36,12 +36,12 @@ func indexUncheckedRepos(gdb *gorm.DB) error {
 	return gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_unchecked ON repos (rev, did) WHERE checked_rev IS NOT rev").Error
 }
 
-// The check takes a tenth of the time. All that it reads goes through the page cache
+// The check takes a twentieth of the time. All that it reads goes through the page cache
 // and drives out what requests need. The pause has a limit because a large repo on a
 // slow disk can take minutes. If nobody else uses the disk, and that can be seen, the
 // check takes half of the time.
 const (
-	checkPause    = 9 // times as long as the repo took
+	checkPause    = 19 // times as long as the repo took
 	maxCheckPause = time.Minute
 	idleAfter     = 5 * time.Second // of pauses in which nobody used the disk
 	checkLook     = time.Second     // how often a long pause looks for that

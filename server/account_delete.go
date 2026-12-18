@@ -351,6 +351,8 @@ func (s *Server) accountDeletionRoutine(ctx context.Context) {
 // variable so tests can make it small.
 var deletedEventsPage = 2000
 
+const deletedEventsPause = 9 // times as long as a page took
+
 // removeDeletedEvents removes the past events of deleted accounts, which are no longer
 // replayed. It goes through all stored events, as they have no index by DID, for all
 // those accounts at once. It reads without the write lock, and pauses for others. The
@@ -403,7 +405,7 @@ func (s *Server) removeDeletedEvents(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(min(checkPause*time.Since(start), maxCheckPause)):
+		case <-time.After(min(deletedEventsPause*time.Since(start), maxCheckPause)):
 		}
 	}
 	for _, d := range done {
