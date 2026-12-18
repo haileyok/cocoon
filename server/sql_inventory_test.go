@@ -2,16 +2,19 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1203,6 +1206,15 @@ func inventoryTimers() []inventoryCase {
 			_, err := iv.s.spacesMigrationStep(iv.t.Context(), time.Now().Add(-time.Hour), time.Now())
 			return err
 		}),
+		// A later one: the first has all the accounts to go through.
+		timer("a start, until it listens", func(iv *inventory) error {
+			listening := errors.New("listening")
+			iv.s.listen = func(context.Context, string) (net.Listener, error) { return nil, listening }
+			if err := iv.s.Serve(iv.t.Context()); !errors.Is(err, listening) {
+				return fmt.Errorf("Serve: %w", err)
+			}
+			return nil
+		}),
 		{"timer: unchecked repos, once", func(iv *inventory) inventoryCall {
 			iv.exec("UPDATE repos SET checked_rev = CASE did WHEN ? THEN '' ELSE COALESCE(rev, '') END", iv.alice.did)
 			return timer("unchecked repos, once", func(iv *inventory) error { return iv.s.checkRepos(iv.t.Context()) }).setup(iv)
@@ -1360,6 +1372,7 @@ func checkReferencePlans(t *testing.T, s *Server, results []inventoryResult) {
 		"FROM public_blob_refs WHERE did = ? LIMIT ?",           // an import
 		"FROM space_record_blobs WHERE did = ? LIMIT ?",         // a deletion of the account
 		"WHERE record_uri IN (SELECT uri FROM space_records",    // or of a space
+		"` LIMIT 1", // gorm reads a table's columns so
 	}
 	seen := map[string]bool{}
 	for _, r := range results {
@@ -1385,7 +1398,7 @@ func checkReferencePlans(t *testing.T, s *Server, results []inventoryResult) {
 			for _, step := range plan {
 				words := strings.Fields(step.Detail)
 				refs := len(words) > 1 && slices.Contains([]string{"public_blob_refs", "space_record_blobs", "b"}, words[1])
-				if strings.Contains(step.Detail, "TEMP B-TREE") || refs && (words[0] == "SCAN" || strings.HasSuffix(step.Detail, "(did=?)")) || strings.HasSuffix(step.Detail, "(did=? AND space=?)") {
+				if strings.Contains(step.Detail, "TEMP B-TREE") || refs && (words[0] == "SCAN" && !scansRare.MatchString(step.Detail) || strings.HasSuffix(step.Detail, "(did=?)")) || strings.HasSuffix(step.Detail, "(did=? AND space=?)") {
 					t.Errorf("%s goes through too much: %s\n%v", r.Name, sql, plan)
 				}
 			}
@@ -1421,6 +1434,8 @@ var readsWhole = map[string]string{
 	"WHERE record_uri IN (SELECT uri FROM space_records WHERE did": "clearRecords, deleteSpace and an import",
 
 	// Tables that stay small.
+	"FROM unfinished_imports": "the imports that a stop interrupted",
+	"FROM `space_syncer_notification_retries` WHERE notice_json LIKE": "what couldn't be delivered yet",
 	"WHERE 1 = 0":            "takes the write lock and reads nothing",
 	"FROM reserved_keys":     "there is a limit for all of them",
 	"FROM reserved_kem_keys": "the same",
@@ -1432,6 +1447,9 @@ var (
 	wholeColumns = regexp.MustCompile(`\b(did|space|sub|repo|used_by)=\?`)
 	wholeResult  = regexp.MustCompile("(?i)^(select .* from|delete from|update) [`a-z_]+ (set .* )?where ((did|space|sub|repo) (= \\?|in \\(\\?\\))( and )?){1,2}( order by [a-z_, ]+)?$")
 	aggregate    = regexp.MustCompile(`(?i)\b(count|distinct)\b`)
+	// scansRare is a step through an index of rows that only older versions leave,
+	// which a start looks for: as a rule it is empty.
+	scansRare = regexp.MustCompile(`^SCAN \w+ USING (COVERING )?INDEX idx_(\w+_alpha_\w+|repos_outdated|repos_written_by_older|space_record_blobs_unplaced|sessions_legacy)$`)
 )
 
 // checkWholeReads finds the statements that go through all the rows a table has,
@@ -1473,7 +1491,7 @@ func checkWholeReads(t *testing.T, s *Server, results []inventoryResult) {
 			for _, step := range plan {
 				_, index, _ := strings.Cut(strings.TrimSuffix(step.Detail, " LEFT-JOIN"), " INDEX ")
 				_, by, _ := strings.Cut(strings.TrimSuffix(index, ")"), "(")
-				if strings.HasPrefix(step.Detail, "SCAN") && step.Detail != "SCAN CONSTANT ROW" ||
+				if strings.HasPrefix(step.Detail, "SCAN") && step.Detail != "SCAN CONSTANT ROW" && !scansRare.MatchString(step.Detail) ||
 					by != "" && !all && !unique[index] && strings.Trim(wholeColumns.ReplaceAllString(by, ""), " AND") == "" {
 					whole = append(whole, step.Detail)
 				}
