@@ -94,7 +94,7 @@ func TestOauthClientAuthenticationErrors(t *testing.T) {
 		{"wrong aud", func(c jwt.MapClaims) { c["aud"] = "https://x.dev" }, nil, "invalid_client", failed + `unexpected "aud" claim value`},
 		{"expired", func(c jwt.MapClaims) { c["exp"] = 1 }, nil, "invalid_client", failed + `"exp" claim timestamp check failed`},
 		{"too old", func(c jwt.MapClaims) { c["iat"] = 1 }, nil, "invalid_client", failed + `"iat" claim timestamp check failed (too far in the past)`},
-		{"from the future", func(c jwt.MapClaims) { c["iat"] = 99999999999 }, nil, "invalid_client", failed + `"iat" claim timestamp check failed (it should be in the past)`},
+		{"from the future", func(c jwt.MapClaims) { c["iat"] = int64(99999999999) }, nil, "invalid_client", failed + `"iat" claim timestamp check failed (it should be in the past)`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newTestServer(t)
