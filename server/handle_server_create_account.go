@@ -241,7 +241,7 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 		// reset by email, so what is stored must match no password.
 		pw = crand.Text()
 	}
-	if in.passwordHash, err = password.Hash(pw); err != nil {
+	if in.passwordHash, err = s.passwords.Hash(ctx, clientAddressKey(e.RealIP()), pw); err != nil {
 		return nil, fmt.Errorf("hashing the password: %w", err)
 	}
 

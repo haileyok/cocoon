@@ -13,7 +13,6 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/httpclient"
-	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
@@ -89,7 +88,7 @@ func (s *Server) handleCreateAppPassword(e echo.Context) error {
 
 	secret := strings.ToLower(helpers.RandomVarchar(16))
 	secret = secret[:4] + "-" + secret[4:8] + "-" + secret[8:12] + "-" + secret[12:]
-	hash, err := password.Hash(secret)
+	hash, err := s.passwords.Hash(ctx, clientAddressKey(e.RealIP()), secret)
 	if err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("hashing app password: %w", err))
 	}
@@ -177,18 +176,27 @@ func (s *Server) revokeAppPassword(ctx context.Context, did, name string) error 
 	})
 }
 
-// findAppPassword returns the account's app password that secret is, or nil.
-func (s *Server) findAppPassword(ctx context.Context, did, secret string) (*models.AppPassword, error) {
-	if !isAppPasswordShaped(secret) {
-		return nil, nil
-	}
+// findAppPassword returns the account's app password that secret is, or nil. The
+// time it takes doesn't tell whether there are any, or an account: it compares a
+// hash in any case. (Anybody can find a secret with a given tag, so the tag alone
+// must not make a difference.)
+func (s *Server) findAppPassword(ctx context.Context, client, did, secret string) (*models.AppPassword, error) {
 	var rows []models.AppPassword
 	if err := s.db.Raw(ctx, "SELECT * FROM app_passwords WHERE did = ? AND tag = ?", nil, did, appPasswordTag(did, secret)).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	for i := range rows {
-		if password.Matches(rows[i].PasswordHash, secret) {
+		if ok, err := s.passwords.Matches(ctx, client, rows[i].PasswordHash, secret); err != nil {
+			return nil, err
+		} else if ok {
 			return &rows[i], nil
+		}
+	}
+	if len(rows) == 0 {
+		// Only for the time it takes. A match must not count: that password
+		// would open every account.
+		if _, err := s.passwords.Matches(ctx, client, unknownAccountHash, secret); err != nil {
+			return nil, err
 		}
 	}
 	return nil, nil

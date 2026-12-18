@@ -10,7 +10,6 @@ import (
 
 	"github.com/gorilla/sessions"
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/provider"
@@ -339,10 +338,12 @@ func (s *Server) handleAccountSigninPost(e echo.Context) error {
 		repo = &models.RepoActor{Repo: models.Repo{Password: unknownAccountHash}}
 	}
 
-	if !password.Matches(repo.Password, req.Password) {
-		return back("Handle or password is incorrect.")
+	right, err := s.passwords.Matches(ctx, clientAddressKey(e.RealIP()), repo.Password, req.Password)
+	if err != nil {
+		logger.Error("comparing the password", "error", err)
+		return back("Something went wrong. Please try again.")
 	}
-	if unknown {
+	if !right || unknown {
 		return back("Handle or password is incorrect.")
 	}
 
