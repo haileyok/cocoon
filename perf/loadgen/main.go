@@ -244,7 +244,7 @@ func (lg *loadgen) setup(ctx context.Context) error {
 			return err
 		}
 	}
-	if w == "spaces" || mix {
+	if w == "spaces" || w == "mixed" || w == "prod" || strings.HasPrefix(w, "op:space.") {
 		if err := lg.setupSpaces(ctx); err != nil {
 			return err
 		}

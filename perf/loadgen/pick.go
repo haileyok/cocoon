@@ -136,22 +136,36 @@ func (lg *loadgen) runColdLists(ctx context.Context) {
 }
 
 // runColdExports downloads the repos of cfg.n accounts once each, and then ends
-// the run: every tenth is one of the very large ones, as long as there are any,
-// the others are drawn without weights. They are the same ones each time.
+// the run: every tenth is one of the very large ones and, after those, the
+// largest that is left, the others are drawn without weights. They are the same
+// ones each time.
 func (lg *loadgen) runColdExports(ctx context.Context) {
 	<-lg.measuring
 	r := rand.New(rand.NewPCG(1, 2))
-	big, normal := r.Perm(len(lg.big)), r.Perm(len(lg.normal))
-	n := lg.cfg.n
-	if n <= 0 {
-		n = len(big) + len(normal)
+	var large, others []*pclient.Account
+	for _, i := range r.Perm(len(lg.big)) {
+		large = append(large, lg.big[i])
+	}
+	for _, i := range r.Perm(len(lg.normal)) {
+		others = append(others, lg.normal[i])
+	}
+	large = append(large, slices.SortedStableFunc(slices.Values(others), func(a, b *pclient.Account) int { return b.Records - a.Records })...)
+	n := len(large)
+	if lg.cfg.n > 0 {
+		n = min(n, lg.cfg.n)
 	}
 	var order []*pclient.Account
-	for len(order) < n && len(big)+len(normal) > 0 {
-		if len(big) > 0 && (len(order)%10 == 0 || len(normal) == 0) {
-			order, big = append(order, lg.big[big[0]]), big[1:]
-		} else {
-			order, normal = append(order, lg.normal[normal[0]]), normal[1:]
+	taken := map[*pclient.Account]bool{}
+	for len(order) < n {
+		from := &others
+		if len(order)%10 == 0 || len(others) == 0 {
+			from = &large
+		}
+		a := (*from)[0]
+		*from = (*from)[1:]
+		if !taken[a] {
+			taken[a] = true
+			order = append(order, a)
 		}
 	}
 	lg.runEach(ctx, len(order), func(ctx context.Context, _ *rand.Rand, i int) {
