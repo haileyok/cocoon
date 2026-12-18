@@ -105,8 +105,12 @@ func (s *Server) readBlocks(ctx context.Context, did string, cids []cidutil.Key)
 	}
 	type block struct{ Cid, Value, Root []byte }
 	rows, err := readStoredBlocks(ctx, s, did, func() (rows []block, err error) {
-		err = s.db.Raw(ctx, "SELECT cid, value, NULL AS root FROM blocks WHERE did = ? AND cid IN ?"+
-			" UNION ALL SELECT NULL, data, root FROM recent_blocks WHERE did = ? AND "+recentblocks.Current, nil, did, list, did).Scan(&rows).Error
+		query, args := "SELECT cid, value, NULL AS root FROM blocks WHERE did = ? AND cid IN ?", []any{did, list}
+		if !s.noRecentBlocks.Load() {
+			query += " UNION ALL SELECT NULL, data, root FROM recent_blocks WHERE did = ? AND " + recentblocks.Current
+			args = append(args, did)
+		}
+		err = s.db.Raw(ctx, query, nil, args...).Scan(&rows).Error
 		return rows, err
 	})
 	if err != nil {

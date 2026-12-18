@@ -705,6 +705,42 @@ func TestDamagedRowAndRecord(t *testing.T) {
 	}
 }
 
+// While an import isn't finished, the records can be a mix of the old repo and the new one.
+// No commit may be made of them, so the damaged row stays until the import is undone.
+func TestDamagedRowDuringImport(t *testing.T) {
+	s, did := busyRepo(t, 10)
+	mustPack(t, s, did, 8, false, 1)
+	exec := func(sql string) {
+		t.Helper()
+		if err := s.db.Client().Exec(sql, did).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("UPDATE recent_blocks SET data = substr(data, 1, length(data) / 3) WHERE did = ?")
+	exec("INSERT INTO unfinished_imports (did, switched) VALUES (?, FALSE)")
+	before := getRepo(t, s, did)
+	unpack := func() error {
+		defer s.lockRepoWrite(did)()
+		return s.unpackRecentBlocks(t.Context(), s.db, did)
+	}
+	if err := unpack(); !errors.Is(err, recentblocks.ErrDamaged) || !errors.Is(err, errRepoUnsettled) {
+		t.Errorf("got %v", err)
+	}
+	if after := getRepo(t, s, did); !reflect.DeepEqual(before, after) || countRows(t, s, "SELECT COUNT(*) FROM recent_blocks") != 1 {
+		t.Error("something has changed")
+	}
+	// Once it has the new repo's rows only, that is what the commit is made of.
+	exec("UPDATE unfinished_imports SET switched = TRUE WHERE did = ?")
+	if err := unpack(); err != nil {
+		t.Fatal(err)
+	}
+	if after := getRepo(t, s, did); after.Rev <= before.Rev || countRows(t, s, "SELECT COUNT(*) FROM recent_blocks") != 0 {
+		t.Error("the repo has no new commit")
+	}
+	mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
+	checkLinks(t, s, did)
+}
+
 // The background moves rows while accounts write, are read and are deleted, stops when the
 // server does, and goes on at the next start.
 func TestUnpackAll(t *testing.T) {
