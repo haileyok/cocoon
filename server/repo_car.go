@@ -138,12 +138,13 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 // it out without a word. So since is honoured from that last commit on, and any
 // earlier rev gets the whole repo.
 //
-// It runs at each start, before anything is written: an older version may have
-// run in between. A commit of this version hides the traces. The accounts stay
-// in the list until migratePublicBlobIndexes has seen them too.
-func (s *Server) migrateSinceFloor(ctx context.Context) error {
-	return s.db.Exec(ctx, sinceFloorQuery, nil).Error
+// migrateOlderWrites calls it at each start for the accounts that an older version
+// may have written to, a few hundred at a time: those after one DID and up to
+// another. That is before anything is written, as a commit of this version hides
+// the traces.
+func (s *Server) migrateSinceFloor(ctx context.Context, after, upTo string) error {
+	return s.db.Exec(ctx, sinceFloorQuery, nil, after, upTo).Error
 }
 
-const sinceFloorQuery = `UPDATE repos SET since_floor = rev WHERE ` + writtenByOlder + ` AND COALESCE(since_floor, '') <> rev
+const sinceFloorQuery = `UPDATE repos SET since_floor = rev WHERE ` + writtenByOlder + ` AND did > ? AND did <= ? AND COALESCE(since_floor, '') <> rev
 	AND EXISTS (SELECT 1 FROM blocks WHERE blocks.did = repos.did AND blocks.cid = repos.root AND blocks.rev <> repos.rev)`
