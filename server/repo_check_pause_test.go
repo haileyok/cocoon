@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -58,16 +59,34 @@ func TestCheckPauseEndsWithTheServer(t *testing.T) {
 	})
 }
 
-// With PostgreSQL another process reads the disk, so this one always looks idle.
-func TestCheckKnowsTheDiskOnlyWithSQLite(t *testing.T) {
-	was := processDiskIO
-	processDiskIO = func() (int64, bool) { return 1, true }
-	t.Cleanup(func() { processDiskIO = was })
+// With PostgreSQL, and on a disk that another process reads (as with FUSE), this one looks
+// idle all the time, whatever requests read. Then all pauses are long.
+func TestCheckKnowsWhetherItSeesTheDisk(t *testing.T) {
+	wasIO, wasSees := processDiskIO, seesDiskReads
+	t.Cleanup(func() { processDiskIO, seesDiskReads = wasIO, wasSees })
+	processDiskIO = func() (int64, bool) { return 1, true } // never moves
 	eachDatabase(t, func(t *testing.T, database string, newServer func(*testing.T) *Server) {
 		s := newServer(t)
-		sqlite := s.db.Client().Name() == "sqlite"
-		if _, known := s.newCheckPauses().disk(); known != sqlite {
-			t.Errorf("%s: known is %t", database, known)
+		for _, sees := range []bool{true, false} {
+			seesDiskReads = func(dir string) bool {
+				if dir != filepath.Dir(s.dbName) {
+					t.Errorf("asks about %q, but the database is %q", dir, s.dbName)
+				}
+				return sees
+			}
+			p := s.newCheckPauses()
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				for range 20 {
+					if err := p.after(t.Context(), time.Second); err != nil {
+						t.Fatal(err)
+					}
+				}
+				long := 20*checkPause*time.Second == time.Since(start)
+				if want := !sees || s.db.Client().Name() != "sqlite"; long != want {
+					t.Errorf("%s, sees the disk: %t: 20 pauses took %s", database, sees, time.Since(start))
+				}
+			})
 		}
 	})
 }

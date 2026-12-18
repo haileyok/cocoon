@@ -81,11 +81,7 @@ func TestProcessDiskIO(t *testing.T) {
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	var fs syscall.Statfs_t
-	const tmpfs = 0x01021994
-	if err := syscall.Fstatfs(int(f.Fd()), &fs); err != nil || fs.Type == tmpfs {
-		t.Skip("not on a disk", err)
-	}
+	onDisk(t, f)
 	page := make([]byte, 1<<16)
 	uses("a write", func() {
 		if _, err := f.Write(page); err != nil {
@@ -103,4 +99,39 @@ func TestProcessDiskIO(t *testing.T) {
 			t.Error(err)
 		}
 	})
+}
+
+func onDisk(t *testing.T, f *os.File) {
+	t.Helper()
+	var fs syscall.Statfs_t
+	const tmpfs = 0x01021994
+	if err := syscall.Fstatfs(int(f.Fd()), &fs); err != nil || fs.Type == tmpfs {
+		t.Skip("not on a disk", err)
+	}
+}
+
+func TestSeesDiskReads(t *testing.T) {
+	if seesDiskReads("/dev/shm") {
+		t.Error("memory counts as a disk")
+	}
+	if seesDiskReads(t.TempDir() + "/none") {
+		t.Error("a directory that doesn't exist is on a disk that can be seen")
+	}
+	dir, err := os.MkdirTemp(".", "disk-seen-*.tmp") // not in /tmp, which may be in memory
+	if err != nil {
+		t.Skip(err)
+	}
+	defer os.RemoveAll(dir)
+	f, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	onDisk(t, f)
+	if !seesDiskReads(dir) {
+		t.Error("reads from the disk don't count")
+	}
+	if left, err := f.Readdirnames(-1); err != nil || len(left) != 0 {
+		t.Errorf("left behind: %v, %v", left, err)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/db"
@@ -37,8 +38,8 @@ func indexUncheckedRepos(gdb *gorm.DB) error {
 
 // The check takes a tenth of the time. All that it reads goes through the page cache
 // and drives out what requests need. The pause has a limit because a large repo on a
-// slow disk can take minutes. If nobody else uses the disk, the check takes half of
-// the time.
+// slow disk can take minutes. If nobody else uses the disk, and that can be seen, the
+// check takes half of the time.
 const (
 	checkPause    = 9 // times as long as the repo took
 	maxCheckPause = time.Minute
@@ -53,7 +54,8 @@ type checkPauses struct {
 }
 
 func (s *Server) newCheckPauses() *checkPauses {
-	if s.db.Client().Name() != "sqlite" { // another process reads and writes, maybe on another machine
+	// With PostgreSQL another process reads and writes, maybe on another machine.
+	if s.db.Client().Name() != "sqlite" || !seesDiskReads(filepath.Dir(s.dbName)) {
 		return &checkPauses{disk: func() (int64, bool) { return 0, false }}
 	}
 	return &checkPauses{disk: processDiskIO}
