@@ -190,3 +190,47 @@ func TestVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A block of a kind that this version doesn't know makes the row a later one's, wherever it
+// is. So does a commit that isn't the last block.
+func TestKindOfALaterVersion(t *testing.T) {
+	c := cbor.ComputeCID(cbor.CodecDagCBOR, []byte("a"))
+	entry := func(kind byte) Entry { return Entry{Kind: kind, Rev: "3kaaaaaaaaa2a", CID: c, Data: []byte("a")} }
+	for kind := range 256 {
+		for at := range 3 {
+			row, err := Encode(Row{Entries: []Entry{entry(Record), entry(Node), entry(Commit)}}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			place := headSize + at*(entrySize+1)
+			known := kind == Record || kind == Node || kind == Commit
+			fits := known && (kind == Commit) == (at == 2)
+			row[place] = byte(kind)
+			if _, err := Decode(c.Bytes(), row); (err == nil) != (fits && []int{Record, Node, Commit}[at] == kind) || err != nil && !errors.Is(err, ErrDamaged) {
+				t.Fatalf("kind %d at %d without its sum: %v", kind, at, err)
+			}
+			binary.BigEndian.PutUint32(row[1:], checksum(row[5:]))
+			want := ErrVersion
+			if known && at == 2 && kind != Commit {
+				want = ErrDamaged // no commit
+			}
+			if fits {
+				want = nil
+			}
+			got, err := Decode(c.Bytes(), row)
+			if !errors.Is(err, want) || want == ErrVersion && errors.Is(err, ErrDamaged) {
+				t.Fatalf("kind %d at %d: %v, want %v", kind, at, err, want)
+			}
+			if sent, err := Since(c.Bytes(), row, "3kaaaaaaaaa22"); !errors.Is(err, want) || err != nil && len(sent) > 0 {
+				t.Fatalf("kind %d at %d: getRepo sends %d blocks, %v", kind, at, len(sent), err)
+			}
+			if !fits {
+				got.Entries = []Entry{entry(Record), entry(Node), entry(Commit)}
+				got.Entries[at].Kind = byte(kind)
+				if _, err := Encode(got, 0); err == nil {
+					t.Fatalf("kind %d at %d can be written", kind, at)
+				}
+			}
+		}
+	}
+}

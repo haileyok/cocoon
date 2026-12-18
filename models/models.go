@@ -390,6 +390,14 @@ type Block struct {
 // the row, until its blocks move to blocks. A tree node can also be there because an older
 // version left it behind. A record that only the row has is counted with all its links.
 //
+// What a later version wants to keep here has two places. If it is only a copy, to save
+// reads, it goes in a column of its own: this version reads no others than these, and
+// deletes a row as a whole. An older version that writes to a repo doesn't update such a
+// column, so whoever reads it compares Root first. What is nowhere else goes in Data, whose
+// first byte is then another one (recentblocks.Version), or whose blocks have a new kind.
+// This version refuses to read such a row and leaves it as it is, so the account can't be
+// used until the later version runs again.
+//
 // This version writes none. It reads those that a later one has left, and moves them to
 // blocks: see server/recent_blocks.go.
 type RecentBlocks struct {
