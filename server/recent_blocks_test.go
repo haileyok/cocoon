@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"maps"
@@ -33,8 +35,8 @@ import (
 )
 
 // allBlocks is every block of did's repo and its rev, wherever it is: tests that look
-// at stored blocks go through it. A block in both places is an error, unless the row has
-// it as a tree node: then it has the newer one of its revs.
+// at stored blocks go through it. A block in both places has the newer one of its revs. It
+// is an error unless the row has it as a tree node, or the repo links it more than once.
 func allBlocks(gdb *gorm.DB, did string) ([]models.Block, error) {
 	var blocks []models.Block
 	var row models.RecentBlocks
@@ -71,7 +73,13 @@ func allBlocks(gdb *gorm.DB, did string) ([]models.Block, error) {
 			continue
 		}
 		if e.Kind != recentblocks.Node && !kinds[string(recentblocks.Node)+raw] {
-			return nil, fmt.Errorf("the block %s is in both places, and not as a tree node: %c %s, in blocks %s, %.60q", e.CID, e.Kind, e.Rev, blocks[i].Rev, e.Data)
+			var keys int
+			if err := gdb.Raw("SELECT COUNT(*) FROM records WHERE did = ? AND cid = ?", did, e.CID.String()).Scan(&keys).Error; err != nil {
+				return nil, err
+			}
+			if e.Kind == recentblocks.Commit || keys < 2 {
+				return nil, fmt.Errorf("the block %s is in both places, but %d records have it: %c %s, in blocks %s, %.60q", e.CID, keys, e.Kind, e.Rev, blocks[i].Rev, e.Data)
+			}
 		}
 		blocks[i].Rev = max(blocks[i].Rev, e.Rev)
 	}
@@ -84,7 +92,8 @@ func allBlocks(gdb *gorm.DB, did string) ([]models.Block, error) {
 // packRecent moves the newest blocks of did's repo from blocks to a row, at most n, as the
 // version leaves them that writes such rows. It returns how many. A tree node goes there
 // alone, and isn't counted in repeated_records then: a record with the same bytes stays, or
-// goes too if r says so. With leave the other nodes stay in blocks too, as if an older
+// goes too if r says so. So does a record that several keys have: the row has it for one of
+// them, and blocks for the others if r says so. With leave the other nodes stay in blocks too, as if an older
 // version had left them behind before. Either of the two can have an older rev then. The
 // row says that it has all since the oldest rev of which this is true, or a newer one, or
 // nothing.
@@ -139,10 +148,7 @@ func packRecent(ctx context.Context, gdb *gorm.DB, did string, n int, leave bool
 						e.Kind = recentblocks.Record
 						entries = append(entries, e)
 					}
-					if err := tx.Exec("UPDATE repeated_records SET links = links - 1 WHERE did = ? AND cid = ?", did, b.Cid).Error; err != nil {
-						return err
-					}
-					if err := tx.Exec("DELETE FROM repeated_records WHERE did = ? AND cid = ? AND links < 2", did, b.Cid).Error; err != nil {
+					if err := countOneLess(tx, did, b.Cid); err != nil {
 						return err
 					}
 				} else if leave {
@@ -158,6 +164,16 @@ func packRecent(ctx context.Context, gdb *gorm.DB, did string, n int, leave bool
 			case records[c]:
 				e.Kind = recentblocks.Record
 				entries = append(entries, e)
+				var links int
+				if err := tx.Raw("SELECT links FROM repeated_records WHERE did = ? AND cid = ?", did, b.Cid).Scan(&links).Error; err != nil {
+					return err
+				}
+				if links > 1 && r.IntN(2) == 0 {
+					gone = false
+					if err := leaveInBlocks(tx, did, b.Cid, []any{nil, "2222222222222", b.Rev}[r.IntN(3)]); err != nil {
+						return err
+					}
+				}
 			default:
 				continue // an older version's leftover
 			}
@@ -194,10 +210,35 @@ func packRecent(ctx context.Context, gdb *gorm.DB, did string, n int, leave bool
 	return packed, err
 }
 
+// leaveInBlocks is for a block that is to be in the row and in blocks, there with rev.
+func leaveInBlocks(tx *gorm.DB, did string, cid []byte, rev any) error {
+	return errors.Join(tx.Exec("UPDATE blocks SET rev = ? WHERE did = ? AND cid = ?", rev, did, cid).Error, countOneLess(tx, did, cid))
+}
+
+// countOneLess takes the row's link to a block out of its count.
+func countOneLess(tx *gorm.DB, did string, cid []byte) error {
+	return errors.Join(tx.Exec("UPDATE repeated_records SET links = links - 1 WHERE did = ? AND cid = ?", did, cid).Error,
+		tx.Exec("DELETE FROM repeated_records WHERE did = ? AND cid = ? AND links < 2", did, cid).Error)
+}
+
 // newestElsewhere returns the newest rev in blocks.
 func newestElsewhere(gdb *gorm.DB, did string) (rev string, err error) {
 	err = gdb.Raw("SELECT COALESCE(MAX(rev), '') FROM blocks WHERE did = ?", did).Scan(&rev).Error
 	return rev, err
+}
+
+// checkBlockCount checks how many blocks checkAccountStatus counts.
+func checkBlockCount(t *testing.T, s *Server, did string) {
+	t.Helper()
+	blocks, err := allBlocks(s.db.Client(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct := &testAccount{Did: did, SigningKey: mustRepoActor(t, s, did).SigningKey}
+	attachStatusDID(t, s, acct, did, "valid")
+	if status := checkAccountStatus(t, s, acct); status.RepoBlocks != int64(len(blocks)) {
+		t.Errorf("checkAccountStatus counts %d blocks of %d", status.RepoBlocks, len(blocks))
+	}
 }
 
 // changeRow lets change have did's row and stores what comes out.
@@ -242,6 +283,24 @@ func moveOut(t *testing.T, s *Server, did string, raise bool, which func(recentb
 func (w *world) packed(did string) (is bool) {
 	w.must(w.mdb.gdb.Raw("SELECT COUNT(*) > 0 FROM recent_blocks WHERE did = ?", did).Scan(&is).Error, "look for a row of recent blocks")
 	return is
+}
+
+// addRowLinks adds the links to counts that the account's row has to records which are in
+// blocks too: see models.RecentBlocks.
+func (w *world) addRowLinks(did string, counts map[string]int64) {
+	var data []models.RecentBlocks
+	w.must(w.mdb.gdb.Find(&data, "did = ? AND "+recentblocks.Current, did).Error, "load the recent blocks")
+	for _, d := range data {
+		row, err := recentblocks.Decode(d.Root, d.Data)
+		w.must(err, "decode the recent blocks")
+		for _, e := range row.Entries {
+			var n int64
+			w.must(w.mdb.gdb.Raw("SELECT COUNT(*) FROM blocks WHERE did = ? AND cid = ?", did, e.CID.Bytes()).Scan(&n).Error, "look for a recent block")
+			if n > 0 && e.Kind == recentblocks.Record {
+				counts[e.CID.String()] = max(counts[e.CID.String()], 1) + 1
+			}
+		}
+	}
 }
 
 // pack leaves the account as a later version does.
@@ -709,7 +768,11 @@ func TestRowThatLacksBlocks(t *testing.T) {
 				sinces, revs := sincesOf(t, s, did)
 				want := exportsSince(t, s, did, sinces, revs)
 				mustPack(t, s, did, 1000, false, 1)
-				// All blocks are in the row now, those of the import too.
+				// All blocks are in the row now, those of the import too. What blocks has as
+				// well was there before.
+				if err := s.db.Client().Exec("UPDATE blocks SET rev = '2222222222222' WHERE did = ?", did).Error; err != nil {
+					t.Fatal(err)
+				}
 				changeRow(t, s, did, func(row *recentblocks.Row) { row.After = old })
 				if said := complaints(t, s, did, log); said != 0 {
 					t.Fatalf("%d complaints about a row that has everything", said)
@@ -762,9 +825,49 @@ func complaints(t *testing.T, s *Server, did string, log *lockedBuffer) int {
 	return strings.Count(log.String(), "can lack blocks") - before
 }
 
+// laterRows are the two ways in which a later version can write a row that this one can't
+// read. Each changes one of this version.
+var laterRows = map[string]func(data []byte) []byte{
+	"another first byte": func(data []byte) []byte {
+		data[0] = recentblocks.Version + 1
+		copy(data[1:], "\x01\x02\x03\x04") // its own sum, as that covers the version
+		return data
+	},
+	// If this one took such a block for a record or a node, it would be sent as one, and
+	// stored in blocks.
+	"another kind of block": func(data []byte) []byte {
+		data[recentblocks.OldestRev-2] = 'x' // the first one's
+		sum := crc32.Checksum(append([]byte{recentblocks.Version}, data[5:]...), crc32.MakeTable(crc32.Castagnoli))
+		binary.BigEndian.PutUint32(data[1:], sum)
+		return data
+	},
+}
+
+// makeLater has did's row written by a later version.
+func makeLater(t *testing.T, s *Server, did, how string) {
+	t.Helper()
+	changeRow(t, s, did, func(*recentblocks.Row) {}) // without zeros after the last block
+	var row models.RecentBlocks
+	if err := s.db.Client().First(&row, "did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Client().Exec("UPDATE recent_blocks SET data = ? WHERE did = ?", laterRows[how](row.Data), did).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.recentBlocks(t.Context(), did); !errors.Is(err, recentblocks.ErrVersion) || errors.Is(err, recentblocks.ErrDamaged) {
+		t.Fatalf("%s: %v", how, err)
+	}
+}
+
 // A row that a later version wrote in another format is an error for whoever needs it, and
 // stays as it is. Nobody takes it for empty, or for damaged.
 func TestRowOfALaterVersion(t *testing.T) {
+	for how := range laterRows {
+		t.Run(how, func(t *testing.T) { testRowOfALaterVersion(t, how) })
+	}
+}
+
+func testRowOfALaterVersion(t *testing.T, how string) {
 	defer fatalFailure(t)
 	mdb, done := newSeqRunner(t, "sqlite").open()
 	defer done()
@@ -775,9 +878,7 @@ func TestRowOfALaterVersion(t *testing.T) {
 	s.logger = slog.New(slog.NewTextHandler(log, nil))
 	w.setActive(a, false) // as an import needs it
 	entries := mustPack(t, s, did, 8, false, 1)
-	w.must(s.db.Exec(ctx, "UPDATE recent_blocks SET data = x'02' || substr(data, 2)", nil).Error, "make it another version")
-	// The sum of version 1 doesn't fit then, as it covers the version.
-	w.must(s.db.Exec(ctx, "UPDATE recent_blocks SET data = substr(data, 1, 1) || x'01020304' || substr(data, 6)", nil).Error, "with its own sum")
+	makeLater(t, s, did, how)
 	state := func() string {
 		var out string
 		w.must(s.db.Raw(ctx, "SELECT (SELECT hex(root) || rev FROM repos WHERE did = ?1) || (SELECT hex(data) FROM recent_blocks WHERE did = ?1) || (SELECT COUNT(*) FROM blocks WHERE did = ?1)", nil, did).Scan(&out).Error, "read the state")
@@ -801,8 +902,6 @@ func TestRowOfALaterVersion(t *testing.T) {
 		},
 		"recordsSince": func() error { _, err := s.recordsSince(ctx, did, rev); return err },
 		"moving it":    func() error { return s.unpackRecentBlocks(ctx, s.db, did) },
-		"moving all":   func() error { _, err := s.unpackAll(ctx, false); return err },
-		"the command":  func() error { _, err := RunUnpackRecentBlocks(ctx, s.db.Client(), s.logger); return err },
 		"another write": func() error {
 			repo, err := s.getRepoActorByDid(ctx, did)
 			w.must(err, "get the account")
@@ -842,6 +941,90 @@ func TestRowOfALaterVersion(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "a later version of cocoon") {
 		t.Errorf("the log doesn't say what is wrong: %s", log.String())
+	}
+}
+
+// What a later version keeps beside the row, to save reads, is in another column. Nobody
+// here minds it, and it goes with the row.
+func TestRowWithAColumnOfALaterVersion(t *testing.T) {
+	s, did := busyRepo(t, 5)
+	mustPack(t, s, did, 8, false, 1)
+	d := s.db.Client()
+	if err := errors.Join(d.Exec("ALTER TABLE recent_blocks ADD COLUMN copy blob").Error, d.Exec("UPDATE recent_blocks SET copy = x'01'").Error); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Migrate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, s, "SELECT COUNT(*) FROM recent_blocks WHERE copy = x'01'"); n != 1 {
+		t.Fatal("the migration removes it")
+	}
+	sinces, _ := sincesOf(t, s, did)
+	for _, since := range sinces {
+		checkExport(t, s, did, since)
+	}
+	checkWhole(t, s, did)
+	mustApply(t, s, did, recentPost(OpTypeCreate, "new", "x"))
+	if n := countRows(t, s, "SELECT COUNT(*) FROM recent_blocks"); n != 0 {
+		t.Fatal("the row is still there")
+	}
+	checkWhole(t, s, did)
+	checkLinks(t, s, did)
+}
+
+// Who moves the rows of all accounts passes over those that only a later version can read,
+// and says so once.
+func TestUnpackAllButLaterRows(t *testing.T) {
+	for name, run := range map[string]func(s *Server) (int64, error){
+		"beside others": func(s *Server) (int64, error) { return s.unpackAll(t.Context(), false) },
+		"the command":   func(s *Server) (int64, error) { return RunUnpackRecentBlocks(t.Context(), s.db.Client(), s.logger) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _ := busyRepo(t, 1)
+			log := &lockedBuffer{}
+			s.logger = slog.New(slog.NewTextHandler(log, nil))
+			var dids, later []string
+			for i := range 12 {
+				acct := s.createTestAccount(t, fmt.Sprintf("user%d.pds.test", i))
+				s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+				mustApply(t, s, acct.Did, recentPost(OpTypeCreate, "one", "x"))
+				mustPack(t, s, acct.Did, 5, false, uint64(i))
+				dids = append(dids, acct.Did)
+			}
+			slices.Sort(dids) // the order in which they are moved
+			for i, how := range map[int]string{0: "another first byte", 6: "another kind of block"} {
+				makeLater(t, s, dids[i], how)
+				later = append(later, dids[i])
+			}
+			slices.Sort(later)
+			rows := func() (rows []models.RecentBlocks) {
+				t.Helper()
+				if err := s.db.Client().Order("did").Find(&rows).Error; err != nil {
+					t.Fatal(err)
+				}
+				return rows
+			}
+			before := slices.DeleteFunc(rows(), func(r models.RecentBlocks) bool { return !slices.Contains(later, r.Did) })
+			for range 2 {
+				said := log.String()
+				if left, err := run(s); err != nil || left != 2 {
+					t.Fatalf("%d are left: %v", left, err)
+				}
+				if got := rows(); !reflect.DeepEqual(got, before) {
+					t.Fatalf("%d rows are left, or others than the two", len(got))
+				}
+				said = strings.TrimPrefix(log.String(), said)
+				if n := strings.Count(said, "only a later version of cocoon can read"); n != 1 || !strings.Contains(said, "accounts=2 first="+later[0]) || strings.Contains(said, "Any version can be started") {
+					t.Errorf("it says %d times what it has passed over: %s", n, said)
+				}
+			}
+			for _, did := range dids {
+				if !slices.Contains(later, did) {
+					checkWhole(t, s, did)
+					checkLinks(t, s, did)
+				}
+			}
+		})
 	}
 }
 
@@ -917,6 +1100,99 @@ func TestRecentRecordWrittenAgain(t *testing.T) {
 	}
 }
 
+// The version that writes rows doesn't look whether blocks has a new record already. So one
+// that two keys have is in both places, with a link in each.
+func TestRecentRecordInBothPlaces(t *testing.T) {
+	del := func(key string) Op { return recentPost(OpTypeDelete, key, "") }
+	for name, tc := range map[string]struct {
+		steps [][]Op
+		left  int // how many keys have the record then
+	}{
+		"moved":             {left: 2},
+		"older key goes":    {steps: [][]Op{{del("one")}}, left: 1},
+		"newer key goes":    {steps: [][]Op{{del("two")}}, left: 1},
+		"both go":           {steps: [][]Op{{del("one"), del("two")}}},
+		"one after another": {steps: [][]Op{{del("two")}, {del("one")}}},
+		"older key changes": {steps: [][]Op{{recentPost(OpTypeUpdate, "one", "y")}}, left: 1},
+		"a third key":       {steps: [][]Op{{recentPost(OpTypeCreate, "three", "x")}}, left: 3},
+		"another write":     {steps: [][]Op{{recentPost(OpTypeCreate, "three", "y")}}, left: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, did := busyRepo(t, 5)
+			ctx := t.Context()
+			mustApply(t, s, did, recentPost(OpTypeCreate, "one", "x"))
+			mustApply(t, s, did, recentPost(OpTypeCreate, "between", "z"))
+			mustApply(t, s, did, recentPost(OpTypeCreate, "two", "x"))
+			c, err := cbor.ParseCIDString(recordRows(t, s, did)["app.bsky.feed.post/two"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			sinces, _ := sincesOf(t, s, did)
+			want := map[string][]string{}
+			for _, since := range sinces {
+				want[since] = exported(t, s, did, since)
+			}
+
+			var data []byte
+			for _, e := range mustPack(t, s, did, 12, false, 1) {
+				if e.CID == c {
+					data = e.Data
+				}
+			}
+			if data == nil {
+				t.Fatal("the record isn't in the row")
+			}
+			if countRows(t, s, "SELECT COUNT(*) FROM blocks WHERE did = ? AND cid = ?", did, c.Bytes()) == 0 {
+				if err := errors.Join(s.db.Client().Create(&models.Block{Did: did, Cid: c.Bytes(), Rev: "2222222222222", Value: data}).Error,
+					countOneLess(s.db.Client(), did, c.Bytes())); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if n := repeatedRows(t, s, did)[c]; n != 0 {
+				t.Fatalf("it has a count of %d, with one link in each place", n)
+			}
+
+			for _, since := range sinces {
+				checkExport(t, s, did, since)
+				if got := exported(t, s, did, since); !slices.Equal(slices.Sorted(slices.Values(got)), slices.Sorted(slices.Values(want[since]))) {
+					t.Errorf("getRepo since %q has %d blocks, and %d before", since, len(got), len(want[since]))
+				}
+			}
+			key, err := cidutil.CastKey(c.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.readBlocks(ctx, did, []cidutil.Key{key}); err != nil || len(got) != 1 {
+				t.Errorf("getBlocks: %d, %v", len(got), err)
+			}
+			if _, err := sqlite_blockstore.NewReadOnly(ctx, did, s.db).GetBlock(c); err != nil {
+				t.Errorf("a proof: %v", err)
+			}
+			checkBlockCount(t, s, did)
+			checkWhole(t, s, did)
+
+			if tc.steps == nil {
+				if err := s.unpackRecentBlocks(ctx, s.db, did); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, step := range tc.steps {
+				mustApply(t, s, did, step...)
+				checkWhole(t, s, did)
+				checkLinks(t, s, did)
+			}
+			checkWhole(t, s, did)
+			checkLinks(t, s, did)
+			if n := repeatedRows(t, s, did)[c]; n > 1 != (tc.left > 1) || tc.left > 1 && int(n) != tc.left {
+				t.Errorf("a count of %d, want %d", n, tc.left)
+			}
+			if n := countRows(t, s, "SELECT COUNT(*) FROM blocks WHERE did = ? AND cid = ?", did, c.Bytes()); n > 0 != (tc.left > 0) {
+				t.Errorf("%d keys have the record, and blocks has it %d times", tc.left, n)
+			}
+		})
+	}
+}
+
 // An older version that was started although there was a row, and that has written: the row
 // is of another head. No reader takes anything from it, and it goes without a trace.
 func TestRowOfAnotherHead(t *testing.T) {
@@ -983,6 +1259,10 @@ func TestRowOfAnotherHead(t *testing.T) {
 		if local, err := s.recordsSince(t.Context(), did, since); err != nil || len(local.posts) != 1 {
 			t.Errorf("read-after-write finds %+v, %v", local, err)
 		}
+		checkBlockCount(t, s, did)
+		if row, err := s.recentBlocks(t.Context(), did); err != nil || len(row.Entries) > 0 {
+			t.Errorf("gc-repos looks at %d blocks of the other head, %v", len(row.Entries), err)
+		}
 		checkExport(t, s, did, "")
 	}
 	for name, act := range map[string]func(t *testing.T, s *Server, did string){
@@ -1019,6 +1299,12 @@ func TestDamagedRow(t *testing.T) {
 		"other CID":      flip(recentblocks.OldestRev + recentblocks.RevSize + 20),
 		"a block's byte": flip(recentblocks.OldestRev + recentblocks.RevSize + 60),
 		"the last byte":  flip(-1),
+		"wrong when it was written": func(b []byte) []byte { // so its sum is right
+			b[recentblocks.OldestRev+recentblocks.RevSize+60] ^= 1
+			sum := crc32.Checksum(append([]byte{b[0]}, b[5:]...), crc32.MakeTable(crc32.Castagnoli))
+			binary.BigEndian.PutUint32(b[1:], sum)
+			return b
+		},
 	}
 	names := slices.Sorted(maps.Keys(damages))
 	for i, name := range names {

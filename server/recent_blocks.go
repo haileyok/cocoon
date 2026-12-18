@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,6 +45,30 @@ func (s *Server) recentBlocks(ctx context.Context, did string) (recentblocks.Row
 		return recentblocks.Row{}, err
 	}
 	return recentblocks.Decode(row.Root, row.Data)
+}
+
+// countRecentBlocks returns how many blocks only did's row had, and blocks hadn't, when
+// root and data were read there.
+func (s *Server) countRecentBlocks(ctx context.Context, did string, root, data []byte) (int64, error) {
+	row, err := recentblocks.Decode(root, data)
+	if err != nil {
+		return 0, err
+	}
+	cids := map[cbor.CID]bool{} // a record can be a tree node too
+	for _, e := range row.Entries {
+		cids[e.CID] = true
+	}
+	held, err := newBlockReader(ctx, s.db, did).stored(slices.Collect(maps.Keys(cids)))
+	if err != nil || len(held) == 0 {
+		return int64(len(cids)), err
+	}
+	// If the row has been moved meanwhile, held says nothing. There is hardly ever a
+	// block in both places.
+	var same bool
+	if err := s.db.Raw(ctx, "SELECT EXISTS (SELECT 1 FROM recent_blocks WHERE did = ? AND root = ?)", nil, did, root).Scan(&same).Error; err != nil || !same {
+		return int64(len(cids)), err
+	}
+	return int64(len(cids) - len(held)), nil
 }
 
 // checkAfter looks whether the rule of recentblocks.Row.After holds for did's row. If it
@@ -325,6 +351,7 @@ func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err err
 		return left, err
 	}
 	all, began, reported := left, time.Now(), time.Now()
+	var later []string // accounts whose row only a later version can read
 	s.logger.Info("a later version has kept the last blocks of accounts where older versions don't look. Moving them; don't start an older version before this is done", "accounts", all)
 	for last := ""; ; {
 		var dids []string
@@ -354,9 +381,11 @@ func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err err
 				return left, ctx.Err()
 			}
 		}
-		if err := s.unpackSome(ctx, d, dids, alone); err != nil {
+		more, err := s.unpackSome(ctx, d, dids, alone)
+		if err != nil {
 			return left, err
 		}
+		later = append(later, more...)
 		if left -= int64(len(dids)); time.Since(reported) > unpackReport {
 			reported = time.Now()
 			s.logger.Info("moving the last blocks of accounts to where older versions look for them", "left", max(left, 0), "of", all)
@@ -364,6 +393,9 @@ func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err err
 	}
 	if left, err = count(); err != nil {
 		return left, err
+	}
+	if len(later) > 0 {
+		s.logger.Error("only a later version of cocoon can read the last blocks of some accounts, so they stay where they are. These accounts can't be used until that version has been started again", "accounts", len(later), "first", later[0])
 	}
 	if left > 0 {
 		s.logger.Error("the last blocks of some accounts could not be moved. An older version won't find them", "left", left)
@@ -374,24 +406,27 @@ func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err err
 }
 
 // unpackSome moves the rows of dids, some in each transaction. It needs no locks: a commit
-// that is under way has moved its row before it read anything, and an import too.
-func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string, alone bool) error {
+// that is under way has moved its row before it read anything, and an import too. It
+// returns those of dids whose rows only a later version can read, which it leaves alone.
+func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string, alone bool) (later []string, err error) {
 	var damaged []string
 	step := func(tx *db.DB, n int) (int64, error) {
 		n = min(n, len(dids))
 		for _, did := range dids[:n] {
-			// In a savepoint, as a damaged row has to stay.
+			// In a savepoint, as a row that can't be read has to stay.
 			err := tx.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error { return s.unpackRow(ctx, db.NewDB(tx), did) })
-			if errors.Is(err, recentblocks.ErrDamaged) {
+			switch {
+			case errors.Is(err, recentblocks.ErrDamaged):
 				damaged = append(damaged, did)
-			} else if err != nil {
+			case errors.Is(err, recentblocks.ErrVersion):
+				later = append(later, did)
+			case err != nil:
 				return 0, fmt.Errorf("%s: %w", did, err)
 			}
 		}
 		dids = dids[n:]
 		return int64(n), nil
 	}
-	var err error
 	if alone {
 		err = d.Transaction(ctx, func(tx *db.DB) error {
 			_, err := step(tx, len(dids))
@@ -401,23 +436,23 @@ func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string, alone 
 		_, err = deleteInSteps(ctx, d, unpackPage, step)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, did := range damaged {
 		unlock, err := s.waitForRepoWrite(ctx, did)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		err = s.unpackRecentBlocks(ctx, d, did)
 		unlock()
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		if err != nil {
 			s.logger.Error("the last blocks of a repo are damaged and could not be made anew, so writes to it will fail", "did", did, "error", err)
 		}
 	}
-	return nil
+	return later, nil
 }
 
 // CountRecentBlocks returns how many accounts have blocks where older versions don't look.

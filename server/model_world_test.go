@@ -772,7 +772,9 @@ func (w *world) checkRepeats(a *mAccount) {
 		want[r.cid.String()]++
 	}
 	maps.DeleteFunc(want, func(_ string, n int64) bool { return n < 2 })
-	if got := w.repeats(a.did); !maps.Equal(got, want) && !a.leftovers {
+	got := w.repeats(a.did)
+	w.addRowLinks(a.did, got)
+	if !maps.Equal(got, want) && !a.leftovers {
 		w.failf("%s: repeated_records has %v, want %v", a.did, got, want)
 	}
 }

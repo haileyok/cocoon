@@ -44,7 +44,8 @@ const (
 
 // Version is the first byte. A later version of cocoon that changes the format has to use
 // another one, under maxVersion, with the CRC in the same place. This one refuses to read
-// such a row then.
+// such a row then, and one that has a block of a kind that isn't above. See
+// models.RecentBlocks for what is worth that.
 const (
 	Version    = 1
 	maxVersion = 0x20 // no DAG-CBOR map begins with less
@@ -105,7 +106,8 @@ type block struct {
 	rev, cid, data []byte
 }
 
-// parse checks a row: its version, its sum, and that its last block is the commit root. It
+// parse checks a row: its version, its sum, that it knows the kind of each block, and that
+// the last one, and no other, is the commit root. It
 // returns After and the n blocks, for next to take them off one by one. The error is
 // ErrDamaged or ErrVersion.
 func parse(root, data []byte) (after string, n int, blocks []byte, err error) {
@@ -113,15 +115,19 @@ func parse(root, data []byte) (after string, n int, blocks []byte, err error) {
 	if whole {
 		n, blocks = int(binary.BigEndian.Uint16(data[headSize-2:])), data[headSize:]
 		var last block
-		rest := blocks
-		for range n {
+		known, rest := true, blocks
+		for i := range n {
 			if last, rest, whole = next(rest); !whole {
 				break
 			}
+			known = known && (last.kind == Record || last.kind == Node || last.kind == Commit && i == n-1)
 		}
 		blocks = blocks[:len(blocks)-len(rest)]
-		whole = whole && last.kind == Commit && string(last.cid) == string(root) &&
-			checksum(data[5:headSize+len(blocks)]) == binary.BigEndian.Uint32(data[1:])
+		whole = whole && checksum(data[5:headSize+len(blocks)]) == binary.BigEndian.Uint32(data[1:])
+		if whole && !known {
+			return "", 0, nil, fmt.Errorf("%w: it has a block of another kind", ErrVersion)
+		}
+		whole = whole && last.kind == Commit && string(last.cid) == string(root)
 	}
 	switch {
 	case !whole && len(data) > 0 && data[0] > Version && data[0] < maxVersion:
@@ -264,6 +270,9 @@ func Encode(row Row, size int) ([]byte, error) {
 	data = binary.BigEndian.AppendUint16(data, uint16(len(entries)))
 	for i, e := range entries {
 		cid := e.CID.Bytes()
+		if e.Kind != Record && e.Kind != Node && (e.Kind != Commit || i < len(entries)-1) {
+			return nil, fmt.Errorf("the recent block %s has the kind %q", e.CID, e.Kind)
+		}
 		if len(e.Rev) != revSize || !e.CID.Defined() || len(cid) != cidSize || i > 0 && e.Rev < entries[i-1].Rev {
 			return nil, fmt.Errorf("the recent block %s with rev %q has no place in a row", e.CID, e.Rev)
 		}

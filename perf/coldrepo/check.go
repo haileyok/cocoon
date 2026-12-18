@@ -71,10 +71,14 @@ func check(args []string) {
 			log.Fatal(err)
 		}
 		have := map[cbor.CID]bool{}
-		// A node of the row may be in blocks too, as a record with the same bytes.
+		// A block of the row may be in blocks too, with a link of its own there.
+		inBlocks := map[string]bool{}
+		for _, raw := range stored {
+			inBlocks[string(raw)] = true
+		}
 		inRow := map[cbor.CID]int64{}
 		for _, e := range row {
-			if have[e.CID] = true; e.Kind == recentblocks.Node {
+			if have[e.CID] = true; e.Kind == recentblocks.Node || inBlocks[string(e.CID.Bytes())] {
 				inRow[e.CID]++
 			}
 			if links[e.CID] == 0 {
