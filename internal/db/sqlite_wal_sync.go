@@ -12,15 +12,17 @@ const walSyncDelay = time.Second
 
 // KeepSynced has the disk write the WAL about a second after something was written, until
 // ctx ends or an error stops it. With synchronous=NORMAL SQLite only does that when a
-// checkpoint begins. A power loss would take with it all that was written since then: a
-// few seconds of writes on a busy server, and those of hours on a quiet one.
+// checkpoint begins. Until then the system decides when, and a power loss takes with it
+// what it still had: Linux writes a file about half a minute after it was changed.
 //
 // No writer waits for this. They add to the file meanwhile, which SQLite allows: after a
 // power loss it uses the WAL up to the last whole commit. While nothing is written, this
-// leaves the disk alone.
+// leaves the disk alone. If the disk doesn't answer, only this waits for it, and not even
+// this once ctx ends.
 //
-// With synchronous=FULL every commit has the disk write the WAL, so this returns at once.
-// So it does without a WAL, as for a database in memory.
+// It returns at once where it has nothing to do: with synchronous=FULL every commit has
+// the disk write the WAL, and a database in memory has none. And where writers would have
+// to wait for it (see syncHoldsUpWriters).
 func (p *SQLitePool) KeepSynced(ctx context.Context) error {
 	conn, err := p.DB.Conn(ctx)
 	if err != nil {
@@ -41,7 +43,7 @@ func (p *SQLitePool) KeepSynced(ctx context.Context) error {
 			return err
 		}
 	}
-	if name == "" || mode != "wal" || synchronous != 1 {
+	if name == "" || mode != "wal" || synchronous != 1 || syncHoldsUpWriters(name) {
 		return nil
 	}
 	// The first time this doesn't wait. The WAL may have commits from before a crash of
@@ -59,8 +61,15 @@ func (p *SQLitePool) KeepSynced(ctx context.Context) error {
 			return err
 		}
 		if version != synced {
-			if err := p.syncWAL(name + "-wal"); err != nil {
-				return err
+			done := make(chan error, 1)
+			go func() { done <- p.syncWAL(name + "-wal") }()
+			select {
+			case <-ctx.Done():
+				return nil
+			case err := <-done:
+				if err != nil {
+					return err
+				}
 			}
 			synced = version
 		}

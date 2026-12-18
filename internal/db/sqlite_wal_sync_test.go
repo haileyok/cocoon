@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -96,26 +97,51 @@ func TestKeepSynced(t *testing.T) {
 	quiet("twice for the same writes")
 }
 
-// Writers go on while the disk writes the WAL, however long it takes.
+// A disk that doesn't answer holds up neither writers nor the end of KeepSynced, and gets
+// no second sync.
 func TestWritersDoNotWaitForWALSync(t *testing.T) {
 	p := openPool(t, filepath.Join(t.TempDir(), "a.db"))
 	writePages(t, p, 1)
-	const slow = 2 * time.Second
-	began := make(chan struct{})
-	var once sync.Once
-	syncs := keepSynced(t, p, func(name string) error {
-		once.Do(func() { close(began) })
-		time.Sleep(slow)
+	var syncs atomic.Int32
+	began, answer := make(chan struct{}, 10), make(chan struct{})
+	p.syncWAL = func(name string) error {
+		syncs.Add(1)
+		began <- struct{}{}
+		<-answer
 		return syncWAL(name)
-	})
-	<-began
-	start := time.Now()
-	writePages(t, p, 50)
-	if took := time.Since(start); took > slow/2 {
-		t.Errorf("writes took %v while the WAL was synced", took)
 	}
-	<-syncs
-	waitForSync(t, syncs) // it can't know if the first one had those writes
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- p.KeepSynced(ctx) }()
+	<-began
+	var longest time.Duration
+	for start := time.Now(); time.Since(start) < 2*walSyncDelay; time.Sleep(10 * time.Millisecond) {
+		one := time.Now()
+		writePages(t, p, 1)
+		longest = max(longest, time.Since(one))
+	}
+	if longest > walSyncDelay {
+		t.Errorf("a write took %v while the WAL was synced", longest)
+	}
+	if n := syncs.Load(); n != 1 {
+		t.Errorf("%d syncs at a time", n)
+	}
+	answer <- struct{}{}
+	select {
+	case <-began: // it can't know if the first one had those writes
+	case <-time.After(10 * time.Second):
+		t.Fatal("what was written meanwhile was not synced")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("KeepSynced waits for the disk at its end")
+	}
+	close(answer)
 }
 
 // A failure is returned. The next call syncs again, though nothing was written since.
