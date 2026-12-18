@@ -132,3 +132,34 @@ func TestLargeClientsWaitForAPlace(t *testing.T) {
 		}
 	}
 }
+
+// Nobody is told all that is wrong with a document that has nothing right.
+func TestClientErrorsAreShort(t *testing.T) {
+	long := strings.Repeat("a", 400_000)
+	for _, tt := range []struct{ metadata, jwks, want string }{
+		{asPublic + `,"contacts":` + list("1", 400_000), "", `Validation of "contacts.0" failed with error: Expected string, received number Validation of "contacts.1" failed`},
+		{asPublic + `,"scope":"atproto ` + long + " " + long[:50_000] + `é"`, "", ""},
+		{asPublic + `,"grant_types":["authorization_code","` + long + `"]`, "", ""},
+		{ownKeys, `{"keys":` + list("1", 400_000) + `,"keys":"` + long + `"}`, ""},
+	} {
+		m, _ := clientSites(tt.metadata, tt.jwks)
+		_, err := m.GetClient(t.Context(), "https://a.apps.dev/m.json")
+		if tt.want == "" && err == nil {
+			continue // not a mistake
+		}
+		if err == nil || len(err.Error()) > 10_000 || !strings.Contains(err.Error(), tt.want) {
+			text := fmt.Sprint(err)
+			t.Errorf("%d bytes: %.500s", len(text), text)
+		}
+	}
+	// The reference stops at a URL that can't be parsed, also at one after many mistakes.
+	m, _ := clientSites(asPublic+`,"contacts":`+list("1", 10_000)+`,"redirect_uris":["https://[",1]`, "")
+	if _, err := m.GetClient(t.Context(), "https://a.apps.dev/m.json"); err == nil || !strings.HasSuffix(err.Error(), ": Invalid URL") {
+		t.Errorf("got %.500v", err)
+	}
+	// And all that is wrong with an ordinary one is said.
+	m, _ = clientSites(asPublic+`,"contacts":`+list("1", 60), "")
+	if _, err := m.GetClient(t.Context(), "https://a.apps.dev/m.json"); err == nil || strings.Count(err.Error(), "Expected string, received number") < 30 || strings.Contains(err.Error(), "...") {
+		t.Errorf("got %.5000v", err)
+	}
+}

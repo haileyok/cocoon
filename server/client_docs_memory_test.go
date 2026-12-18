@@ -1,15 +1,45 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/haileyok/cocoon/internal/logging"
 	"github.com/haileyok/cocoon/internal/untrusted/untrustedtest"
+	"github.com/haileyok/cocoon/oauth/provider"
 )
+
+// A client whose document has nothing right gets a short answer, and the log a short line.
+func TestRefusedClientsAreShort(t *testing.T) {
+	s := newTestServer(t)
+	var log bytes.Buffer
+	s.logger = logging.New(&log, slog.LevelInfo)
+	attachOauthProviderWith(t, s, func(a *provider.Args) {
+		a.ClientManagerArgs.Cli = &http.Client{Transport: handleUpdateRoundTripper(func(r *http.Request) (*http.Response, error) {
+			doc := `{"client_id":"` + r.URL.String() + `","contacts":[1` + strings.Repeat(",1", 200_000) + `]}`
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(doc))}, nil
+		})}
+	})
+	const redirect = "http://127.0.0.1/"
+	form, _ := url.ParseQuery(parForm(redirect))
+	form.Set("client_id", "https://a.apps.dev/m.json")
+	rec := pushPar(t, s, form, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil))
+	if rec.Code != 400 || decodeOauthError(t, rec) != "invalid_client_metadata" || !strings.Contains(rec.Body.String(), `Validation of \"contacts.0\" failed with error: Expected string, received number`) || rec.Body.Len() > 10_000 {
+		t.Errorf("%d, %d bytes: %.300s", rec.Code, rec.Body.Len(), rec.Body)
+	}
+	if log.Len() == 0 || log.Len() > 20_000 {
+		t.Errorf("%d bytes were logged: %.300s", log.Len(), log.String())
+	}
+}
 
 // What apps publish for their attestations is kept as it came, and little of it.
 func TestAttestingClientsKeepLittleMemory(t *testing.T) {
