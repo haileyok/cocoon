@@ -178,28 +178,30 @@ func TestColdExportReadsAhead(t *testing.T) {
 	}
 }
 
-// With since only the newer blocks are read ahead.
+// With since only the newer blocks are read ahead, whether they are more than a window
+// or less.
 func TestColdExportReadsAheadSince(t *testing.T) {
 	s, did, rows := exportServer(t, 3000)
-	var newer int
-	const since = "3l3qo2vut0500"
-	if err := s.db.Raw(t.Context(), "SELECT COUNT(*) FROM blocks WHERE did = ? AND rev > ?", nil, did, since).Scan(&newer).Error; err != nil {
-		t.Fatal(err)
-	}
-	if newer < 2*exportLook || newer > len(rows)/2 {
-		t.Fatalf("%d of %d blocks are newer", newer, len(rows))
-	}
-	seen := watchReads(s)
 	pretendDisk(t, 1)
-	if err := s.writeRepoCAR(t.Context(), &eachBlock{w: io.Discard, row: func(i int) error {
-		if i > exportFirstLook && i < newer {
-			waitFor(t, "a block to be read ahead", func() bool { return seen.has(rows[i]) })
+	for since, more := range map[string]bool{"3l3qo2vut0500": true, "3l3qo2vut0800": false} {
+		var newer int
+		if err := s.db.Raw(t.Context(), "SELECT COUNT(*) FROM blocks WHERE did = ? AND rev > ?", nil, did, since).Scan(&newer).Error; err != nil {
+			t.Fatal(err)
 		}
-		return nil
-	}}, did, since); err != nil {
-		t.Fatal(err)
+		if newer < 2*exportLook || newer > len(rows)/2 || newer > exportFirstLook+exportWindow != more {
+			t.Fatalf("%d of %d blocks are newer", newer, len(rows))
+		}
+		seen := watchReads(s)
+		if err := s.writeRepoCAR(t.Context(), &eachBlock{w: io.Discard, row: func(i int) error {
+			if i > exportFirstLook && i < newer {
+				waitFor(t, "a block to be read ahead", func() bool { return seen.has(rows[i]) })
+			}
+			return nil
+		}}, did, since); err != nil {
+			t.Fatal(err)
+		}
+		seen.are(t, rows[exportFirstLook:newer])
 	}
-	seen.are(t, rows[exportFirstLook:newer])
 }
 
 // Once the blocks ahead are in memory nothing more is read ahead, and when the export

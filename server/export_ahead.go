@@ -237,7 +237,7 @@ func (l *readLimit) take(ctx context.Context) error {
 		return err
 	}
 	l.mu.Lock()
-	if len(l.waiting) == 0 && l.busy < max(1, l.most()) {
+	if l.busy < max(1, l.most()) {
 		l.busy++
 		l.mu.Unlock()
 		return nil
