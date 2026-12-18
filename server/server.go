@@ -1265,6 +1265,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
+	routines.Go(func() { s.walSyncRoutine(routinesCtx) })
 	routines.Go(func() {
 		select {
 		case <-preloaded:
@@ -1473,13 +1474,65 @@ func (s *Server) checkpointRoutine(ctx context.Context) {
 	}
 }
 
+// walSyncRoutine has the disk write SQLite's WAL about a second after each write, beside
+// the writers, unless every commit does that or writers might have to wait for it. If it
+// fails it is started again.
+func (s *Server) walSyncRoutine(ctx context.Context) {
+	if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok {
+		keepWALSynced(ctx, s.logger, pool)
+	}
+}
+
+type walSyncer interface {
+	WALToSync(ctx context.Context) (wal string, beside bool, err error)
+	KeepSynced(ctx context.Context, wal string) error
+}
+
+func keepWALSynced(ctx context.Context, logger *slog.Logger, pool walSyncer) {
+	for said := false; ; {
+		wal, beside, err := pool.WALToSync(ctx)
+		if err == nil {
+			if wal == "" {
+				return
+			}
+			if !said {
+				logWALSync(logger, beside)
+				said = true
+			}
+			if !beside {
+				return
+			}
+			err = pool.KeepSynced(ctx, wal)
+		}
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		logger.Error("could not have the disk write SQLite's write-ahead log (WAL): until that works, a power loss can take more than the writes of the last second with it. Check the disk's health",
+			"error", err, "retryIn", checkpointRetry.String())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(checkpointRetry):
+		}
+	}
+}
+
+// logWALSync says what a power loss can cost.
+func logWALSync(logger *slog.Logger, beside bool) {
+	if beside {
+		logger.Info("the disk stores new writes about a second later: a power loss can cost those of about the last second")
+		return
+	}
+	logger.Info("the system decides when the disk stores new writes, on Linux after about half a minute: a power loss can cost those. On ext4 and XFS it would be about a second. On this file system writes might have to wait for that")
+}
+
 // logHeldUpWrites says why writes are slow.
 func logHeldUpWrites(logger *slog.Logger, held time.Duration, total, copied int) {
 	logger.Warn("writes had to wait because the disk is slower in copying SQLite's write-ahead log (WAL) into the database file than they fill it, or because a long read, like a backup, keeps it from being copied",
 		"waited", held.Round(time.Millisecond).String(), "walPages", total, "notCopiedPages", total-copied)
 }
 
-// checkpointRetry is how long checkpointRoutine waits after a failure.
+// checkpointRetry is how long checkpointRoutine and walSyncRoutine wait after a failure.
 const checkpointRetry = time.Minute
 
 // logCheckpointFailure says what a failed checkpoint means. Writes still succeed,

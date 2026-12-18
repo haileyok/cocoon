@@ -120,8 +120,13 @@ For SQLite (default):
 COCOON_DB_TYPE="sqlite"
 COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # Optional: fsync on every commit (SQLite synchronous=FULL). The default,
-# NORMAL, is what the reference PDS runs; with it a power loss or OS crash
-# can roll back the last few commits, but never corrupts the database.
+# NORMAL, is what the reference PDS runs. With it a power loss or OS crash can
+# take the newest writes with it, but never corrupts the database. On ext4 and
+# XFS (Linux 5.12 or newer) Cocoon has the disk store them about a second later,
+# and nobody waits for that: so it can cost about the last second, or two to three
+# seconds under constant full load. On others, like btrfs, ZFS and FUSE (Unraid's
+# user shares), writes might have to wait for it. There it's up to the system,
+# which stores them after about half a minute, ZFS after 5 to 10 seconds.
 # With FULL, writers wait now and then while the write-ahead log is copied into
 # the database, for up to 2.5 seconds on a slow disk. On one that proves fast enough
 # that happens in the background.
