@@ -404,8 +404,8 @@ func TestProxyHTTPClientHasTimeouts(t *testing.T) {
 	t.Parallel()
 	c := newProxyHTTPClient()
 
-	if c.Timeout != 2*time.Minute {
-		t.Errorf("client timeout = %v, want 2 minutes", c.Timeout)
+	if c.Timeout != 0 {
+		t.Errorf("client timeout = %v: doUpstream has one that takes no goroutine", c.Timeout)
 	}
 
 	for _, stage := range []string{"headers", "body"} {

@@ -32,7 +32,8 @@ const (
 	// proxyRequestTimeout is a backstop for the whole exchange, including
 	// reading the response body. Proxied payloads are JSON API responses, so
 	// minutes rather than seconds are generous enough to never fire in
-	// practice.
+	// practice. It is doUpstream's, as http.Client.Timeout takes a goroutine
+	// for each request.
 	proxyRequestTimeout = 2 * time.Minute
 
 	// proxyTLSHandshakeTimeout bounds the TLS handshake with an upstream.
@@ -115,7 +116,7 @@ func newProxyHTTPClient(opts ...gttp.Option) *http.Client {
 		// Disable gttp's separate DNS preflight so DNS shares the dial budget.
 		gttp.WithAllowPrivateRedirects(),
 		gttp.WithNoProxy(),
-		gttp.WithTimeout(proxyRequestTimeout),
+		gttp.WithTimeout(0), // see proxyRequestTimeout
 		gttp.WithTLSHandshakeTimeout(proxyTLSHandshakeTimeout),
 		gttp.WithResponseHeaderTimeout(proxyResponseHeaderTimeout),
 		gttp.WithExpectContinueTimeout(time.Second),
