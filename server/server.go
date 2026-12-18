@@ -87,6 +87,9 @@ type Server struct {
 	// jtiSweptAt is when useSpaceTokenOnce last deleted expired jtis (unix s).
 	jtiSweptAt atomic.Int64
 
+	// readAheads is what slow clients have yet to take of their downloads.
+	readAheads readAheads
+
 	// agentLimits counts agents each principal created in the last hour.
 	agentLimits agentLimiter
 	// loginLimits counts password attempts per client, and per identifier
