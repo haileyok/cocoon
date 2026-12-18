@@ -216,11 +216,11 @@ func (p *DbPersister) insertEvent(ctx context.Context, tx *db.DB, e *firehose.Ev
 		if err != nil {
 			return fmt.Errorf("failed to serialize event: %w", err)
 		}
-		res := tx.Exec(ctx, insertEventSQL, nil, p.Seq, time.Now(), did, evtType, data, p.Seq)
-		if res.Error != nil {
-			return fmt.Errorf("failed to persist event: %w", res.Error)
+		stored, err := tx.Do(ctx, insertEventSQL, p.Seq, time.Now(), did, evtType, data, p.Seq)
+		if err != nil {
+			return fmt.Errorf("failed to persist event: %w", err)
 		}
-		if res.RowsAffected > 0 {
+		if stored > 0 {
 			return nil
 		}
 		// Continue after what another process has stored.

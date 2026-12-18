@@ -413,8 +413,5 @@ func (rm *RepoMan) saveCheck(ctx context.Context, did string, w *repoWrite) erro
 
 // execIn returns an execFunc for the transaction tx.
 func execIn(ctx context.Context, tx *db.DB) execFunc {
-	return func(query string, args ...any) (int64, error) {
-		res := tx.Exec(ctx, query, nil, args...)
-		return res.RowsAffected, res.Error
-	}
+	return func(query string, args ...any) (int64, error) { return tx.Do(ctx, query, args...) }
 }

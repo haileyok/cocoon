@@ -29,7 +29,6 @@ import (
 	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // openedRepo is a repo opened at one commit: its tree and the clock its next
@@ -674,7 +673,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec(ctx, moveHeadSQL, nil, change.newRoot.Bytes(), change.rev, change.rev, change.rev, urepo.Did).Error; err != nil {
+		if _, err := tx.Do(ctx, moveHeadSQL, change.newRoot.Bytes(), change.rev, change.rev, change.rev, urepo.Did); err != nil {
 			return err
 		}
 		return change.deleteBlocks(execIn(ctx, tx), tx.Client().Dialector.Name() != "sqlite")
@@ -1008,8 +1007,8 @@ func (s *Server) catchUpPublicBlobIndex(ctx context.Context, a olderWrite) error
 // deletePublicBlobRefs takes a record out of the index and returns the blobs
 // the index had for it. In a complete index they are those in its value.
 func deletePublicBlobRefs(ctx context.Context, tx *db.DB, did, nsid, rkey string) ([]cidutil.Key, error) {
-	var texts []string
-	if err := tx.Raw(ctx, "DELETE FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ? RETURNING blob_cid", nil, did, nsid, rkey).Scan(&texts).Error; err != nil {
+	texts, err := tx.Strings(ctx, "DELETE FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ? RETURNING blob_cid", did, nsid, rkey)
+	if err != nil {
 		return nil, err
 	}
 	var cids []cidutil.Key
@@ -1021,6 +1020,18 @@ func deletePublicBlobRefs(ctx context.Context, tx *db.DB, did, nsid, rkey string
 		cids = append(cids, c)
 	}
 	return cids, nil
+}
+
+const storeRecordSQL = "INSERT INTO records (did, created_at, nsid, rkey, cid, backlink, value) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+	"ON CONFLICT (did, nsid, rkey) DO UPDATE SET created_at = excluded.created_at, cid = excluded.cid, backlink = excluded.backlink, value = excluded.value"
+
+// storeRecord does what gorm's Create does for a Record that may exist already.
+func storeRecord(ctx context.Context, tx *db.DB, r models.Record) error {
+	if err := r.BeforeCreate(nil); err != nil {
+		return err
+	}
+	_, err := tx.Do(ctx, storeRecordSQL, r.Did, r.CreatedAt, r.Nsid, r.Rkey, r.Cid, r.Backlink, r.Value)
+	return err
 }
 
 // addPublicBlobRefs indexes a record that is not in the index, and returns the
@@ -1062,13 +1073,12 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 	var missing []carriedOverMissing
 	// The index gets the commit's rev. This finds out on the way whether it is
 	// complete, as it is unless an older version left the account without one.
-	marked := tx.Exec(ctx, "UPDATE public_blob_indices SET rev = ? WHERE did = ? AND complete", nil, rev, did)
-	if marked.Error != nil {
-		return nil, nil, marked.Error
+	marked, err := tx.Do(ctx, "UPDATE public_blob_indices SET rev = ? WHERE did = ? AND complete", rev, did)
+	if err != nil {
+		return nil, nil, err
 	}
-	complete := marked.RowsAffected == 1
+	complete := marked == 1
 	if !complete {
-		var err error
 		if complete, err = advancePublicBlobIndex(ctx, tx, did, rev); err != nil {
 			return nil, nil, err
 		}
@@ -1112,7 +1122,7 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 		}
 		pathMissing[path] = nil
 		if entry.Cid == "" {
-			if err := tx.Delete(ctx, &entry, nil).Error; err != nil {
+			if _, err := tx.Do(ctx, "DELETE FROM records WHERE did = ? AND nsid = ? AND rkey = ?", entry.Did, entry.Nsid, entry.Rkey); err != nil {
 				return nil, nil, err
 			}
 			continue
@@ -1124,9 +1134,7 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := tx.Create(ctx, &entry, []clause.Expression{clause.OnConflict{
-			Columns: []clause.Column{{Name: "did"}, {Name: "nsid"}, {Name: "rkey"}}, UpdateAll: true,
-		}}).Error; err != nil {
+		if err := storeRecord(ctx, tx, entry); err != nil {
 			return nil, nil, err
 		}
 		for _, c := range current {
