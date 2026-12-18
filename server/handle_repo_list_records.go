@@ -31,7 +31,7 @@ func (s *Server) handleListRecords(e echo.Context) error {
 
 	collection := params.String("collection")
 	which := recordsQuery{reverse: params.Bool("reverse")}
-	args := []any{repo.Did, collection, repo.Did}
+	args := []any{repo.Did, collection, repo.Did, repo.Did}
 	if cursor := params.String("cursor"); cursor != "" {
 		which.after, args = true, append(args, cursor)
 	}
@@ -92,7 +92,7 @@ func (s *Server) handleListRecords(e echo.Context) error {
 }
 
 // recordsQuery is which of listRecords' queries it is. Its arguments are the
-// DID, the collection, the DID, the cursor if after is set, and the limit.
+// DID, the collection, the DID twice, the cursor if after is set, and the limit.
 type recordsQuery struct{ reverse, after bool }
 
 var recordsQueries = func() map[recordsQuery]*sqliteread.Query {
