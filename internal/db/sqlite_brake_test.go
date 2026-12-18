@@ -2,10 +2,12 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -520,6 +522,110 @@ func TestCommitsLeaveLongWAL(t *testing.T) {
 		}
 		if kept && (total < 400 || copied > 0) || !kept && total >= 310 {
 			t.Errorf("kept %v: %d of %d pages copied", kept, copied, total)
+		}
+	}
+}
+
+// When KeepCheckpointed stops with an error, nobody waits for it any more, and the
+// commits copy the WAL again: also those of a connection that left it to the routine.
+func TestWithoutRoutineCommitsCopy(t *testing.T) {
+	const limit = 400 // of the commits
+	p := openWAL(t, strconv.Itoa(limit))
+	p.longWAL = 100
+	broken := errors.New("broken disk")
+	var fails, copies atomic.Bool
+	p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {
+		if fails.Load() {
+			return 0, 0, broken
+		} else if !copies.Load() {
+			mode = "NOOP" // as when a read is in the way
+		}
+		return checkpoint(ctx, conn, mode)
+	}
+	write := func(pages int) (total, copied int, took time.Duration) {
+		t.Helper()
+		start := time.Now()
+		if _, err := p.ExecContext(t.Context(), `INSERT INTO big WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+			SELECT hex(randomblob(2000)) FROM n`, pages); err != nil {
+			t.Fatal(err)
+		}
+		took = time.Since(start)
+		total, copied, err := p.look(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return total, copied, took
+	}
+	leftAlone := func() {
+		t.Helper()
+		var total, copied int
+		for range 4 {
+			total, copied, _ = write(limit / 2)
+		}
+		if total < limit || copied > 0 {
+			t.Fatalf("a commit copied the WAL instead of the routine: %d of %d pages", copied, total)
+		}
+		if !p.brake.on.Load() {
+			t.Fatal("nobody waits for the disk")
+		}
+	}
+
+	writePages(t, p, 1)
+	p.DB.SetMaxOpenConns(2)                         // the routine has one, so all writes use the other
+	p.brake.copied(0, 1000, 1000*time.Second, true) // on this disk a writer waits for as long as one may
+	stopped := make(chan error, 1)
+	go func() { stopped <- p.KeepCheckpointed(t.Context(), 50) }()
+	for !p.kept.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	leftAlone()
+	waited := make(chan error, 1)
+	go func() { waited <- p.WaitForCheckpoint(t.Context(), 50) }()
+	select {
+	case err := <-waited:
+		t.Fatalf("did not wait for the routine: %v", err)
+	case <-time.After(4 * checkpointPause):
+	}
+
+	fails.Store(true)
+	p.wake()
+	if err := <-stopped; !errors.Is(err, broken) {
+		t.Fatalf("the routine ended with: %v", err)
+	}
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("an import still waits for the routine, which has stopped")
+	}
+	if err := p.KeepCheckpointed(t.Context(), 50); !errors.Is(err, broken) { // nor a retry
+		t.Fatalf("the routine ended with: %v", err)
+	}
+	// Such a commit copies everything, and the next one starts the WAL over.
+	var longest int
+	for i := range 20 {
+		total, _, took := write(50)
+		if took > 500*time.Millisecond {
+			t.Errorf("a writer waited %v for a routine that doesn't run", took)
+		}
+		if i > 1 {
+			longest = max(longest, total)
+		}
+	}
+	if longest > limit+100 {
+		t.Errorf("the WAL has up to %d pages, so commits don't copy it", longest)
+	}
+
+	fails.Store(false)
+	keepCheckpointed(t, p, 50)
+	leftAlone()
+	copies.Store(true)
+	p.wake()
+	for start := time.Now(); p.brake.on.Load(); time.Sleep(checkpointPause) {
+		if write(1); time.Since(start) > 10*time.Second {
+			t.Fatal("the routine doesn't end the long WAL after it was started again")
 		}
 	}
 }

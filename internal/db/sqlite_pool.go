@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"regexp"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,7 +32,9 @@ type SQLitePool struct {
 	turn    chan struct{} // holds one while someone has the turn
 	maxWait time.Duration
 	wrote   chan struct{} // holds one: there may be something for KeepCheckpointed to do
-	kept    atomic.Bool   // KeepCheckpointed was called
+	kept    atomic.Bool   // KeepCheckpointed runs
+
+	commitPages atomic.Int64 // from which length of the WAL on commits copy it without KeepCheckpointed; 0 if they never do, or it never ran
 
 	readerMu     sync.RWMutex
 	readers      *sqliteread.Pool // for DB.ReadAll; nil unless the database is a file
@@ -150,7 +153,8 @@ func (p *SQLitePool) ExecContext(ctx context.Context, query string, args ...any)
 		return nil, err
 	}
 	defer p.end()
-	if !p.leavesWAL() {
+	setting := p.autocheckpoint()
+	if setting == "" {
 		return p.DB.ExecContext(ctx, query, args...)
 	}
 	conn, err := p.DB.Conn(ctx)
@@ -158,19 +162,31 @@ func (p *SQLitePool) ExecContext(ctx context.Context, query string, args ...any)
 		return nil, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, noCheckpoint); err != nil {
+	if _, err := conn.ExecContext(ctx, setting); err != nil {
 		return nil, err
 	}
 	return conn.ExecContext(ctx, query, args...)
 }
 
-// noCheckpoint keeps the commits of a connection from copying the WAL.
-const noCheckpoint = "PRAGMA wal_autocheckpoint=0"
-
-// leavesWAL tells if a commit must leave a long WAL to KeepCheckpointed. It can
-// still get past the commits' limit, when a read was open for long. Once that ends,
-// the next commit would copy all of it, and every writer wait for that.
-func (p *SQLitePool) leavesWAL() bool { return p.brake.long.Load() && p.kept.Load() }
+// autocheckpoint is what a writer has to run on its connection before it commits, if
+// anything. Commits leave a long WAL to KeepCheckpointed. It can still get past their
+// limit, when a read was open for long. Once that ends, the next commit would copy all
+// of it, and every writer wait for that.
+//
+// The connection keeps the setting. So once KeepCheckpointed has stopped, each writer
+// puts the limit back: nobody else copies the WAL then.
+func (p *SQLitePool) autocheckpoint() string {
+	pages := p.commitPages.Load()
+	if p.kept.Load() {
+		if !p.brake.long.Load() {
+			return ""
+		}
+		pages = 0
+	} else if pages == 0 {
+		return ""
+	}
+	return "PRAGMA wal_autocheckpoint=" + strconv.FormatInt(pages, 10)
+}
 
 func (p *SQLitePool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
 	if err := p.take(ctx); err != nil {
@@ -181,8 +197,8 @@ func (p *SQLitePool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.Con
 		p.end()
 		return nil, err
 	}
-	if p.leavesWAL() {
-		if _, err := tx.ExecContext(ctx, noCheckpoint); err != nil {
+	if setting := p.autocheckpoint(); setting != "" {
+		if _, err := tx.ExecContext(ctx, setting); err != nil {
 			_ = tx.Rollback()
 			p.end()
 			return nil, err

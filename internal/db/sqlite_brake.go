@@ -43,7 +43,8 @@ type walBrake struct {
 	gate  chan struct{} // holds one while someone waits for its time
 
 	mu      sync.Mutex
-	total   int // pages in the WAL at the last look
+	off     bool // KeepCheckpointed has stopped, and writers don't wait for it
+	total   int  // pages in the WAL at the last look
 	looked  time.Time
 	newest  pace // the checkpoint before, and what the one that runs now copies:
 	copying int
@@ -61,6 +62,23 @@ type walBrake struct {
 type pace struct {
 	pages int
 	took  time.Duration
+}
+
+// start is for when KeepCheckpointed starts, and stop for when it ends: with an error,
+// as a rule. Then nobody empties the WAL, so waiting for it would only slow down writers.
+func (b *walBrake) start() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.off = false
+}
+
+func (b *walBrake) stop() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.off = true
+	b.long.Store(false)
+	b.on.Store(false)
+	b.watch.Store(false)
 }
 
 // wait returns when the disk is ready for another writer.
@@ -177,7 +195,7 @@ func (b *walBrake) saw(total, limit int) {
 			b.perTurn += (added/float64(turns) - b.perTurn) / 8
 		}
 	}
-	long, left := total >= limit, total
+	long, left := total >= limit && !b.off, total
 	if b.target <= total {
 		left -= b.target // else the WAL started over
 	}

@@ -39,7 +39,8 @@ const brakeReport = time.Minute
 // But they can't finish while writers leave no gap, and they can't copy what is
 // newer than the oldest open read. So writers that are faster than the disk have to
 // wait for it once the WAL is long (see walBrake), and for the checkpoint that
-// copies the rest. From then on commits don't copy anything (see leavesWAL).
+// copies the rest. From then on commits don't copy anything, unless this has stopped
+// (see autocheckpoint).
 func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 	if p.syncFile == nil {
 		sync, err := openForSync(ctx, p.DB)
@@ -59,7 +60,20 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", shortRead.Milliseconds())); err != nil {
 		return err
 	}
+	if p.commitPages.Load() == 0 { // else it has run before, and conn may have a 0 from then
+		var pages int64
+		if err := conn.QueryRowContext(ctx, "PRAGMA wal_autocheckpoint").Scan(&pages); err != nil {
+			return err
+		}
+		p.commitPages.Store(pages)
+	}
+	p.synced = 0 // what others copied since the last time isn't known
+	p.brake.start()
 	p.kept.Store(true)
+	defer func() {
+		p.kept.Store(false)
+		p.brake.stop()
+	}()
 	var reported time.Time
 	stuck := false
 	for {
@@ -192,13 +206,10 @@ func (p *SQLitePool) look(ctx context.Context) (total, copied int, err error) {
 // a slow disk can take minutes to copy the WAL, and from LongWALPages on every
 // writer has to wait for that.
 //
-// It doesn't wait where KeepCheckpointed isn't used: only commits copy the WAL
+// It doesn't wait while KeepCheckpointed doesn't run: only commits copy the WAL
 // then, perhaps only those of the caller.
 func (p *SQLitePool) WaitForCheckpoint(ctx context.Context, pages int) error {
-	if !p.kept.Load() {
-		return nil
-	}
-	for {
+	for p.kept.Load() {
 		total, copied, err := p.checkpoint(ctx, "NOOP")
 		if err != nil || total < pages || copied == total {
 			return err
@@ -210,6 +221,7 @@ func (p *SQLitePool) WaitForCheckpoint(ctx context.Context, pages int) error {
 		case <-time.After(checkpointPause):
 		}
 	}
+	return nil
 }
 
 // checkpoint returns how many pages are in the WAL since it was last started
