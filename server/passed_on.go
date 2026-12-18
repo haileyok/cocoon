@@ -61,7 +61,11 @@ func (s *Server) readPassedOn(ctx context.Context, q *sqliteread.Query, args ...
 // or errSessionEnded.
 func (s *Server) sessionAccountFor(e echo.Context, claims *sessionClaims) (any, error) {
 	ctx := e.Request().Context()
-	if e.Path() != proxyRoute {
+	switch e.Path() {
+	case proxyRoute:
+	case getSessionRoute:
+		return s.readSessionAccount(ctx, authenticatorBySessionQuery, claims)
+	default:
 		return s.sessionAccount(ctx, claims)
 	}
 	acct, _, err := s.readPassedOn(ctx, passedOnBySessionQuery, claims.SessionID, claims.Did)
@@ -77,7 +81,11 @@ func (s *Server) accountFor(e echo.Context, did string) (any, int64, error) {
 	if e.Path() == proxyRoute {
 		return s.readPassedOn(ctx, passedOnByDidQuery, did)
 	}
-	acct, err := s.getRepoActorByDid(ctx, did)
+	q := accountByDidQuery
+	if e.Path() == getSessionRoute {
+		q = authenticatorByDidQuery
+	}
+	acct, err := s.readAccount(ctx, q, did)
 	if err != nil {
 		return nil, 0, err
 	}

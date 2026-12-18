@@ -72,10 +72,27 @@ func accountSetter(t reflect.Type) func(any, *sqliteread.Rows) {
 	panic(fmt.Sprintf("no way to read a column into a %s", t)) // a new field's, when the program starts
 }
 
-// readAccount returns the account of the one row that q returns, a query for
-// accountColumns, or gorm.ErrRecordNotFound.
-func (s *Server) readAccount(ctx context.Context, q *sqliteread.Query, args ...any) (*models.RepoActor, error) {
-	rows, err := s.db.ReadAll(ctx, q, args...)
+// accountQuery is a query for one account.
+type accountQuery struct {
+	query         *sqliteread.Query
+	authenticator bool // for HasAuthenticator too
+}
+
+// accountsFrom returns the query for the account that from finds, as r and a.
+func accountsFrom(from string) accountQuery {
+	return accountQuery{query: sqliteread.NewQuery("SELECT " + accountColumns + " FROM " + from)}
+}
+
+// authenticatorAndAccountsFrom is accountsFrom where hasSecondFactor is asked nearly every time.
+// That needs no query of its own then, and the account's costs hardly more.
+func authenticatorAndAccountsFrom(from string) accountQuery {
+	return accountQuery{sqliteread.NewQuery("SELECT EXISTS (SELECT 1 FROM two_factor_credentials WHERE did = r.did), " + accountColumns + " FROM " + from), true}
+}
+
+// readAccount returns the account of the one row that q returns, or
+// gorm.ErrRecordNotFound.
+func (s *Server) readAccount(ctx context.Context, q accountQuery, args ...any) (*models.RepoActor, error) {
+	rows, err := s.db.ReadAll(ctx, q.query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +101,10 @@ func (s *Server) readAccount(ctx context.Context, q *sqliteread.Query, args ...a
 		return nil, gorm.ErrRecordNotFound
 	}
 	acct := new(models.RepoActor)
+	if q.authenticator {
+		has := rows.Bool()
+		acct.HasAuthenticator = &has
+	}
 	v := reflect.ValueOf(acct).Elem()
 	for _, f := range accountFields {
 		f.set(v.FieldByIndex(f.index).Addr().Interface(), rows)
@@ -103,11 +124,21 @@ func (s *Server) storedAccount(ctx context.Context, did string) (*models.RepoAct
 	return &acct, r.Error
 }
 
-var (
-	accountByDidQuery     = sqliteread.NewQuery("SELECT " + accountColumns + " FROM repos r LEFT JOIN actors a ON a.did = r.did WHERE r.did = ?")
-	accountByEmailQuery   = sqliteread.NewQuery("SELECT " + accountColumns + " FROM repos r LEFT JOIN actors a ON a.did = r.did WHERE r.email = ?")
-	accountBySessionQuery = sqliteread.NewQuery("SELECT " + accountColumns + ` FROM sessions s
+const (
+	accountByDid     = "repos r LEFT JOIN actors a ON a.did = r.did WHERE r.did = ?"
+	accountByEmail   = "repos r LEFT JOIN actors a ON a.did = r.did WHERE r.email = ?"
+	accountBySession = `sessions s
 		JOIN repos r ON r.did = s.did AND r.session_version = s.session_version
 		LEFT JOIN actors a ON a.did = r.did
-		WHERE s.id = ? AND s.did = ?`)
+		WHERE s.id = ? AND s.did = ?`
+)
+
+var (
+	accountByDidQuery     = accountsFrom(accountByDid)
+	accountByEmailQuery   = accountsFrom(accountByEmail)
+	accountBySessionQuery = accountsFrom(accountBySession)
+
+	// For getSession and refreshSession.
+	authenticatorByDidQuery     = authenticatorAndAccountsFrom(accountByDid)
+	authenticatorBySessionQuery = authenticatorAndAccountsFrom(accountBySession)
 )

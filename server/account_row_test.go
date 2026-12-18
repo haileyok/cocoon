@@ -32,7 +32,25 @@ func TestReadAccount(t *testing.T) {
 			if err := errors.Join(err1, err2, err3); err != nil {
 				t.Fatal(err)
 			}
-			for how, got := range map[string]*models.RepoActor{"did": byDid, "email": byEmail, "session": bySession} {
+			// The same with whether there is an authenticator, without and with one.
+			accounts := map[string]*models.RepoActor{"did": byDid, "email": byEmail, "session": bySession}
+			for _, has := range []bool{false, true} {
+				if has {
+					s.addTOTP(t, want.Repo.Did)
+				}
+				byDid, err1 := s.readAccount(t.Context(), authenticatorByDidQuery, want.Repo.Did)
+				bySession, err2 := s.readSessionAccount(t.Context(), authenticatorBySessionQuery, &sessionClaims{Did: want.Repo.Did, SessionID: name})
+				if err := errors.Join(err1, err2); err != nil {
+					t.Fatal(err)
+				}
+				for how, got := range map[string]*models.RepoActor{"did": byDid, "session": bySession} {
+					if got.HasAuthenticator == nil || *got.HasAuthenticator != has {
+						t.Errorf("%s, by %s: HasAuthenticator is %s, want %v", name, how, plainValue(reflect.ValueOf(got.HasAuthenticator)), has)
+					}
+					accounts[fmt.Sprint(how, ", with an authenticator: ", has)] = got
+				}
+			}
+			for how, got := range accounts {
 				g, o := reflect.ValueOf(*got), reflect.ValueOf(old)
 				for _, part := range []string{"Repo", "Actor"} {
 					gp, op := g.FieldByName(part), o.FieldByName(part)

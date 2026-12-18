@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	getSessionRoute     = "/xrpc/com.atproto.server.getSession"
 	refreshSessionRoute = "/xrpc/com.atproto.server.refreshSession"
 	deleteSessionRoute  = "/xrpc/com.atproto.server.deleteSession"
 )
@@ -22,13 +23,18 @@ const (
 // reference PDS's AuthVerifier does: refreshSession and deleteSession take a
 // refresh token, and every other method an access token whose scope allows it.
 func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, token unverifiedToken) error {
-	ctx := e.Request().Context()
 	claims, err := s.checkSessionToken(token)
 	if errors.Is(err, errNotSessionToken) {
 		return xrpc.InvalidToken(e, "Malformed token")
 	} else if err != nil {
 		return errUnverifiedToken(e)
 	}
+	return s.withSession(e, next, claims)
+}
+
+// withSession is authenticateSession for a token whose signature has been checked.
+func (s *Server) withSession(e echo.Context, next echo.HandlerFunc, claims *sessionClaims) error {
+	ctx := e.Request().Context()
 	e.Set("did", claims.Did)
 	e.Set("session", claims)
 
@@ -48,7 +54,7 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 
 	if claims.isRefresh() {
 		// The handler checks the session as it exchanges the token.
-		repo, err := s.getRepoActorByDid(ctx, claims.Did)
+		repo, err := s.readAccount(ctx, authenticatorByDidQuery, claims.Did)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return xrpc.Write(e, errNoAccountInfo(claims.Did))
 		} else if err != nil {

@@ -284,7 +284,12 @@ func deleteLegacyTokens(ctx context.Context, tx *db.DB, did, sessionID string) e
 // sessionAccount returns the account an access token acts for, or
 // errSessionEnded. It is the one query every request with a session pays for.
 func (s *Server) sessionAccount(ctx context.Context, claims *sessionClaims) (*models.RepoActor, error) {
-	repo, err := s.readAccount(ctx, accountBySessionQuery, claims.SessionID, claims.Did)
+	return s.readSessionAccount(ctx, accountBySessionQuery, claims)
+}
+
+// readSessionAccount is sessionAccount with one of the queries for accountBySession.
+func (s *Server) readSessionAccount(ctx context.Context, q accountQuery, claims *sessionClaims) (*models.RepoActor, error) {
+	repo, err := s.readAccount(ctx, q, claims.SessionID, claims.Did)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, errSessionEnded
 	}

@@ -18,6 +18,7 @@ import (
 	"log"
 	"log/slog"
 	"maps"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"slices"
@@ -550,6 +551,160 @@ func TestForgedSessionTokens(t *testing.T) {
 		ask("expired", both(hs256, func(h, c string) (string, string) { return h, replace(c, `"exp":`, past) }, good), "400 ExpiredToken")
 	})
 	ask("in the end", []string{hs256.AccessToken, hs256.RefreshToken}, accepted)
+}
+
+// sessionMAC.read takes the tokens that this server signs. All others it leaves to those who
+// read any token, even if their signature is right, so the two never say different things.
+func TestReadOwnSessionTokens(t *testing.T) {
+	s := newTestServer(t)
+	s.config.SessionHS256 = true
+	theirs := func(token string) *sessionClaims {
+		c, err := s.parseSessionToken(token)
+		if err != nil {
+			return nil
+		}
+		return c
+	}
+	another := newTestServer(t).sessionMAC
+	same := func(a, b *sessionClaims) bool { return a == b || a != nil && b != nil && *a == *b }
+	now := time.Now()
+	for _, scope := range []string{accessScope, appPassScope, appPassPrivilegedScope, takendownScope} {
+		for _, did := range []string{"did:plc:abcdefghijklmnopqrstuvwx", "did:web:a.test%3A1"} {
+			sess, err := s.signSessionTokens(&models.Session{ID: risingID(), Did: did, Scope: scope}, risingID(), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, token := range []string{sess.AccessToken, sess.RefreshToken} {
+				if c := s.sessionMAC.read(token, s.config.Did); c == nil || !same(c, theirs(token)) || c.Did != did {
+					t.Errorf("%s: %+v, and read as any other token %+v", token, c, theirs(token))
+				}
+				for i := range token {
+					changed := []byte(token)
+					changed[i] ^= 1
+					if c := s.sessionMAC.read(string(changed), s.config.Did); c != nil && !same(c, theirs(string(changed))) {
+						t.Errorf("character %d changed: %+v", i, c)
+					}
+				}
+				if c := s.sessionMAC.read(token, "did:web:another.test"); c != nil {
+					t.Errorf("for another server: %+v", c)
+				}
+				if c := another.read(token, s.config.Did); c != nil {
+					t.Errorf("with another key: %+v", c)
+				}
+			}
+		}
+	}
+
+	sign := func(text string) string {
+		return text + "." + base64.RawURLEncoding.EncodeToString(s.sessionMAC([]byte(text)))
+	}
+	write := func(header, claims string) string {
+		return sign(header + "." + base64.RawURLEncoding.EncodeToString([]byte(claims)))
+	}
+	access := `{"scope":"com.atproto.access","aud":"` + testDid + `","sub":"did:plc:a","iat":1700000000,"exp":1700007200,"sid":"s"}`
+	refresh := `{"scope":"com.atproto.refresh","aud":"` + testDid + `","sub":"did:plc:a","jti":"j","iat":1700000000,"exp":1700007200,"sid":"s"}`
+	for header, claims := range map[string]string{hs256AccessHeader: access, hs256RefreshHeader: refresh} {
+		token := write(header, claims)
+		if c := s.sessionMAC.read(token, s.config.Did); c == nil || !same(c, theirs(token)) {
+			t.Fatalf("%s: %+v, and read as any other token %+v", claims, c, theirs(token))
+		}
+	}
+	// Each is an exchange in the claims of an access token. ok says whether they are a session's all the same.
+	for _, tc := range []struct {
+		what, from, to string
+		ok             bool
+	}{
+		{"a claim twice", `"sub":"did:plc:a"`, `"sub":"did:plc:a","sub":"did:plc:b"`, true},
+		{"a claim twice, at the end", `"sid":"s"`, `"sid":"s","sub":"did:plc:b"`, true},
+		{"a name in capitals", `"sid":"s"`, `"sid":"s","SUB":"did:plc:b"`, true},
+		{"a number as text", `1700007200`, `"1700007200"`, false},
+		{"text as a number", `"did:plc:a"`, `1`, false},
+		{"another claim", `"sid"`, `"x":1,"sid"`, true},
+		{"another claim, at the end", `"s"}`, `"s","x":1}`, true},
+		{"bound to a key", `"sid"`, `"cnf":{"jkt":"x"},"sid"`, false},
+		{"a method", `"s"}`, `"s","lxm":"a.b.c"}`, false},
+		{"for several", `"` + testDid + `"`, `["` + testDid + `"]`, false},
+		{"for another", testDid, testDid + "x", false},
+		{"no account", `"did:plc:a"`, `null`, false},
+		{"an empty account", `"did:plc:a"`, `""`, false},
+		{"no session", `"s"`, `null`, false},
+		{"an empty session", `"s"`, `""`, false},
+		{"no end", `1700007200`, `null`, false},
+		{"an end with a fraction", `1700007200`, `1700007200.5`, true},
+		{"an end with an exponent", `1700007200`, `17e8`, true},
+		{"an end below zero", `1700007200`, `-1`, true},
+		{"an end far away", `1700007200`, `9007199254740993`, true},
+		{"an end that isn't a number", `1700007200`, `01700007200`, false},
+		{"an end without digits", `1700007200`, ``, false},
+		{"an issue time as text", `1700000000`, `"x"`, true},
+		{"spaces", `,"sub"`, `, "sub"`, true},
+		{"a space at the end", `"s"}`, `"s"} `, true},
+		{"something at the end", `"s"}`, `"s"}x`, false},
+		{"no end of the text", `"s"}`, `"s`, false},
+		{"no end of the claims", `"s"}`, `"s"`, false},
+		{"an escaped character", `did:plc:a`, `did:plc:\u0061`, true},
+		{"an escaped quotation mark", `did:plc:a`, `did:plc:\"a`, true},
+		{"not ASCII", `did:plc:a`, `did:plc:é`, true},
+		{"not UTF-8", `did:plc:a`, "did:plc:\xff", true},
+		{"a control character", `did:plc:a`, "did:plc:\n", false},
+		{"in another order", `"sub":"did:plc:a","iat":1700000000`, `"iat":1700000000,"sub":"did:plc:a"`, true},
+		{"a refresh token's scope", accessScope, refreshScope, false},
+		{"an array", access, `[]`, false},
+		{"nothing", access, ``, false},
+	} {
+		if !strings.Contains(access, tc.from) {
+			t.Fatalf("%s: no %s", tc.what, tc.from)
+		}
+		token := write(hs256AccessHeader, strings.Replace(access, tc.from, tc.to, 1))
+		if c := s.sessionMAC.read(token, s.config.Did); c != nil {
+			t.Errorf("%s: %+v", tc.what, c)
+		}
+		if c := theirs(token); (c != nil) != tc.ok {
+			t.Errorf("%s, read as any other token: %+v, want one: %v", tc.what, c, tc.ok)
+		}
+	}
+	noID := strings.Replace(refresh, `"jti":"j",`, "", 1)
+	for what, token := range map[string]string{
+		"a refresh token without an ID":     write(hs256RefreshHeader, noID),
+		"a refresh token with an empty one": write(hs256RefreshHeader, strings.Replace(refresh, `"j"`, `""`, 1)),
+		"an access token as refresh+jwt":    write(hs256RefreshHeader, access),
+		"a refresh token as at+jwt":         write(hs256AccessHeader, refresh),
+		"another header":                    write(base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"at+jwt"}`)), access),
+		"four parts":                        sign(hs256AccessHeader + "." + base64.RawURLEncoding.EncodeToString([]byte(access)) + ".x"),
+		"two parts":                         sign(hs256AccessHeader),
+		"one part":                          hs256AccessHeader,
+		"a dot at the end":                  hs256AccessHeader + ".",
+		"no text":                           "",
+	} {
+		if c := s.sessionMAC.read(token, s.config.Did); c != nil {
+			t.Errorf("%s: %+v", what, c)
+		}
+	}
+
+	// And so for whatever else is between.
+	r := rand.New(rand.NewPCG(1, 2))
+	pieces := []string{`"`, `,`, `:`, `{`, `}`, `\`, ` `, `0`, `1`, `-`, `.`, `null`, `"sub":"x"`, `"jti":"j",`, `"exp":1`, `"a"`, `,"sid":"t"`, "\n", "\x7f", "é", refreshScope, `"cnf":1,`}
+	taken := 0
+	for range 100_000 {
+		header, claims := hs256AccessHeader, access
+		if r.IntN(2) == 0 {
+			header, claims = hs256RefreshHeader, refresh
+		}
+		for range 1 + r.IntN(2) {
+			from := r.IntN(len(claims) + 1)
+			to := min(len(claims), from+r.IntN(3)*r.IntN(12))
+			claims = claims[:from] + pieces[r.IntN(len(pieces))] + claims[to:]
+		}
+		token := write(header, claims)
+		if c := s.sessionMAC.read(token, s.config.Did); c != nil {
+			if taken++; !same(c, theirs(token)) {
+				t.Fatalf("%s: %+v, and read as any other token %+v", claims, c, theirs(token))
+			}
+		}
+	}
+	if taken < 1000 {
+		t.Errorf("only %d changed tokens were taken", taken)
+	}
 }
 
 // Wherever a token of one kind is sent, the other gets the same answer.
