@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/models"
 )
 
 // `cocoon create-agent` and a running server store events in one database, each
@@ -284,6 +287,84 @@ func TestTwoProcessesStoreEventsAtOnce(t *testing.T) {
 		w.contiguous(start)
 		if got := len(w.stored(start)); got != w.n-1 {
 			t.Errorf("%d events are stored, want %d", got, w.n-1)
+		}
+	})
+}
+
+// TestReplayWhileAnotherProcessStores: consumers with cursors anywhere in many pages of
+// events get exactly what the table has, while another process stores more and the replays
+// let each other go on in the middle of a page.
+func TestReplayWhileAnotherProcessStores(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		w := newTwoProcesses(t, signupDBs(t, backend)())
+		for range 24 {
+			w.store(w.server, 50+w.n%7) // more than two pages in all
+		}
+		if w.n < 2*playbackRows {
+			t.Fatalf("%d events are too few", w.n)
+		}
+		other := w.process()
+		more := make([][]*firehose.Event, 60)
+		for i := range more {
+			more[i] = w.batch("command", 1+i%20)
+		}
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(2)) // so that replays let others go on
+
+		stop := make(chan struct{})
+		var storing, replays sync.WaitGroup
+		storing.Go(func() {
+			defer close(stop)
+			for _, b := range more {
+				if err := other.persistWith(context.Background(), noWrite, b...); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+		cursors := []int64{0, 1, int64(playbackRows) - 1, int64(playbackRows), int64(playbackRows) + 1, 700, int64(w.n) - 700, 1200}
+		got := make([][]*firehose.Event, len(cursors))
+		for i, since := range cursors {
+			replays.Go(func() {
+				for last, ended := since, false; !ended; {
+					select {
+					case <-stop:
+						ended = true // but read what was stored last
+					default:
+					}
+					if err := w.server.Playback(context.Background(), last, func(e *firehose.Event) error {
+						got[i], last = append(got[i], e), e.Sequence()
+						return nil
+					}); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			})
+		}
+		storing.Wait()
+		replays.Wait()
+
+		// As the replay read them before it had a loop of its own.
+		var records []models.EventRecord
+		if err := w.server.Db.Order("seq asc").Find(&records).Error; err != nil {
+			t.Fatal(err)
+		}
+		if len(records) != w.n {
+			t.Fatalf("%d events are stored, want %d", len(records), w.n)
+		}
+		for i, since := range cursors {
+			var want []*firehose.Event
+			for _, rec := range records {
+				if rec.Seq > since {
+					e, err := firehose.UnmarshalStored(rec.Type, rec.Data)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want = append(want, e)
+				}
+			}
+			if !reflect.DeepEqual(got[i], want) {
+				t.Errorf("after %d: got %d events, and not the %d stored ones in order", since, len(got[i]), len(want))
+			}
 		}
 	})
 }
