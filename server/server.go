@@ -124,7 +124,9 @@ type Server struct {
 	http   *http.Client
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
-	echo   *echo.Echo
+	// preloadFile is db.Preload if nil; tests swap it.
+	preloadFile func(ctx context.Context, sqlDB *sql.DB, rush func() bool) (db.Preloaded, error)
+	echo        *echo.Echo
 	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
 	// requestBodyLimit doesn't. It is written only while routes are registered.
 	limitedAfterAuth map[string]bool
@@ -1160,6 +1162,18 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	s.addRoutes()
 
+	// Nothing waits for this but the check of the repos.
+	preloadCtx, stopPreload := context.WithCancel(ctx)
+	listening, preloaded := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(preloaded)
+		s.preloadAtStart(preloadCtx, logger, listening)
+	}()
+	defer func() {
+		stopPreload()
+		<-preloaded
+	}()
+
 	logger.Info("migrating...")
 
 	err := s.Migrate(ctx)
@@ -1228,6 +1242,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.httpd.Serve(ln) }()
+	close(listening)
 
 	routinesCtx, stopRoutines := context.WithCancel(ctx)
 	var routines sync.WaitGroup
@@ -1238,7 +1253,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
-	routines.Go(func() { s.checkReposRoutine(routinesCtx) })
+	routines.Go(func() {
+		select {
+		case <-preloaded:
+			s.checkReposRoutine(routinesCtx)
+		case <-routinesCtx.Done():
+		}
+	})
 	s.startSpaceWorkers()
 
 	s.notifyRelays(crawlTriggerStartup)
