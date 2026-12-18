@@ -250,6 +250,7 @@ type Args struct {
 	DbName          string
 	DbType          string
 	SqliteSyncFull  bool // synchronous=FULL instead of NORMAL on every SQLite connection
+	SqliteNoMmap    bool // read the database file with system calls alone; see db.SQLitePool.MapReads
 	DatabaseURL     string
 	Version         string
 	Did             string
@@ -608,6 +609,9 @@ func New(args *Args) (*Server, error) {
 		configureSQLitePool(sqlDB)
 
 		logger.Info("connected to SQLite database", "path", args.DbName, "fdatasync", db.Fdatasync)
+		if !args.SqliteNoMmap {
+			mapReads(context.Background(), args.Logger, gdb.ConnPool.(*db.SQLitePool))
+		}
 	}
 	dbw := db.NewDB(gdb)
 
@@ -1549,6 +1553,19 @@ func logWALSync(logger *slog.Logger, beside bool) {
 		return
 	}
 	logger.Info("the system decides when the disk stores new writes, on Linux after about half a minute: a power loss can cost those. On ext4 and XFS it would be about a second. On this file system writes might have to wait for that")
+}
+
+// mapReads has the server read the database from memory that it shares with the system's
+// page cache, where that works.
+func mapReads(ctx context.Context, logger *slog.Logger, pool interface {
+	MapReads(ctx context.Context, failed func()) error
+}) {
+	err := pool.MapReads(ctx, func() {
+		logger.Error("the disk couldn't read a part of the SQLite database file, or the file got shorter. The requests that needed it fail. Check the disk's health, and have a backup ready")
+	})
+	if err != nil {
+		logger.Info("reading the SQLite database file with system calls, as it can't be mapped into memory here: that works too, but takes more of the CPU", "error", err)
+	}
 }
 
 // logHeldUpWrites says why writes are slow.

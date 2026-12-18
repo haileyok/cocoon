@@ -62,6 +62,12 @@ func main() {
 				Usage:   "Run SQLite with synchronous=FULL (an fsync on every commit) instead of the default NORMAL, as the reference PDS's PDS_SQLITE_SYNCHRONOUS_FULL does. With NORMAL a power loss or OS crash can cost the writes of about the last second on ext4 and XFS, or of two to three seconds under constant full load, and of about half a minute on other file systems; the database is not corrupted either way. With FULL, writers wait now and then while the write-ahead log is copied into the database, for up to 2.5 seconds on a slow disk. On one that proves fast enough that happens in the background.",
 				EnvVars: []string{"COCOON_SQLITE_SYNCHRONOUS_FULL"},
 			},
+			&cli.BoolFlag{
+				Name:    "sqlite-mmap",
+				Usage:   "Read the SQLite database file through a memory mapping where the system can do that (64-bit Linux, and not every file system), which takes less of the CPU. The process looks larger then by the part of the file that it has read, though that memory belongs to the system's page cache.",
+				EnvVars: []string{"COCOON_SQLITE_MMAP"},
+				Value:   true,
+			},
 			&cli.StringFlag{
 				Name:    "database-url",
 				Aliases: []string{"db-url"},
@@ -299,6 +305,7 @@ var runServe = &cli.Command{
 			DbName:          cmd.String("db-name"),
 			DbType:          cmd.String("db-type"),
 			SqliteSyncFull:  cmd.Bool("sqlite-synchronous-full"),
+			SqliteNoMmap:    !cmd.Bool("sqlite-mmap"),
 			DatabaseURL:     cmd.String("database-url"),
 			Did:             cmd.String("did"),
 			Hostname:        cmd.String("hostname"),

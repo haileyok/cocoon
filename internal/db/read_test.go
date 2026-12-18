@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/haileyok/cocoon/internal/sqliteread"
@@ -259,4 +261,56 @@ func TestReadAllAfterWrite(t *testing.T) {
 	wg.Wait()
 	close(done)
 	<-checks
+}
+
+// TestMapReads: ReadAll and ReadAhead read from the mapping, whether they had connections
+// before or not, and whoever asked for it hears of a page that can't be read.
+func TestMapReads(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "x.db")
+		d, pool := openDB(t, path+fileOptions, nil)
+		createT(t, d)
+		if before {
+			readAllT(t, d)
+		}
+		var failed atomic.Int64
+		if err := pool.MapReads(t.Context(), func() { failed.Add(1) }); errors.Is(err, syscall.ENOTSUP) {
+			t.Skip(err)
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Exec(t.Context(), "INSERT INTO t SELECT NULL, randomblob(500) FROM pragma_function_list LIMIT 100", nil).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Exec(t.Context(), "PRAGMA wal_checkpoint(TRUNCATE)", nil).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, 8192); err != nil { // the table's root is there, but none of its rows
+			t.Fatal(err)
+		}
+		for i, read := range []func(context.Context, *sqliteread.Query, ...any) (*sqliteread.Rows, error){d.ReadAll, d.ReadAhead} {
+			if i > 0 {
+				if err := pool.MapReads(t.Context(), func() { failed.Add(1) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := read(t.Context(), readT, 1); err == nil {
+				t.Errorf("before %v, query %d: no error", before, i)
+			}
+			if n := failed.Load(); n != int64(i)+1 {
+				t.Errorf("before %v, query %d: %d failures heard of", before, i, n)
+			}
+		}
+	}
+}
+
+func TestMapReadsInMemory(t *testing.T) {
+	d, pool := openDB(t, "file::memory:?cache=shared", nil)
+	createT(t, d)
+	if err := pool.MapReads(t.Context(), nil); err != nil {
+		t.Error(err)
+	}
+	if got := readAllT(t, d); got != wantT {
+		t.Errorf("got %s", got)
+	}
 }

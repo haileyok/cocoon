@@ -131,6 +131,13 @@ COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # the database, for up to 2.5 seconds on a slow disk. On one that proves fast enough
 # that happens in the background.
 COCOON_SQLITE_SYNCHRONOUS_FULL=true
+# Optional: don't read the database through a memory mapping. Cocoon does that by
+# default, which takes less of the CPU, wherever the system can: on 64-bit Linux, and on
+# file systems that allow it. Elsewhere it says so in the log and reads as before. The
+# process looks larger then (RSS), by the parts of the database that it has read. That
+# is the system's page cache, which gives way when others need the memory. On ZFS it is
+# a copy of what ZFS keeps itself, so there false can be the better choice.
+COCOON_SQLITE_MMAP=false
 ```
 
 > **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB, or 600 MB on a very slow disk, and while a backup runs it grows by everything that is written meanwhile. From 225 MB on, writes may have to wait for the disk if it can't keep up. On a slow one they wait longer and longer under constant full load, in the end for half a minute or more. That is what keeps the log from growing. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
