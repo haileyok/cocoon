@@ -947,6 +947,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
+		&models.RecentBlocks{},
 		&models.RepeatedRecord{},
 		&models.Record{},
 		&models.PublicBlobRef{},

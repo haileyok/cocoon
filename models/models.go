@@ -379,6 +379,21 @@ type Block struct {
 	Value []byte
 }
 
+// RecentBlocks holds the blocks that an account's last commits wrote and that are still
+// in its repo, together in one value: see internal/recentblocks. Root is the repo's head
+// when that was written. A row with another head than the repo's counts as none: a version
+// that doesn't know these rows has replaced the repo. A block that is here isn't in blocks,
+// unless it is a tree node, which may be there too: as a record with the same bytes, or
+// because an older version left it behind.
+//
+// This version writes none. It reads those that a later one has left, and moves them to
+// blocks: see server/recent_blocks.go.
+type RecentBlocks struct {
+	Did  string `gorm:"primaryKey"`
+	Root []byte `gorm:"not null"`
+	Data []byte `gorm:"not null"`
+}
+
 // RepeatedRecord is a block that an account's repo links more than once: a record
 // that several keys hold, or one whose bytes are also a tree node's. Links is the
 // number of keys, plus one if it is a node or the commit too. A block without a
