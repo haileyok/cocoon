@@ -47,6 +47,7 @@ type SQLitePool struct {
 
 	readerMu     sync.RWMutex
 	readers      *sqliteread.Pool // for DB.ReadAll; nil unless the database is a file
+	ahead        *sqliteread.Pool // for DB.ReadAhead; nil if readers is
 	readersKnown bool             // readers is what it will be
 	watched      atomic.Bool      // everything goes through gorm: see ReadThroughDriver
 
@@ -65,6 +66,7 @@ type SQLitePool struct {
 	copyWAL     func(ctx context.Context, conn rowQuerier, mode string) (total, copied int, err error)
 	longWAL     int
 	besideUntil time.Duration
+	longestStop time.Duration
 	syncFile    func() error
 }
 
@@ -72,7 +74,7 @@ type SQLitePool struct {
 func NewSQLitePool(db *sql.DB) *SQLitePool {
 	return &SQLitePool{
 		DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait, wrote: make(chan struct{}, 1),
-		brake: walBrake{gate: make(chan struct{}, 1)}, longWAL: LongWALPages, copyWAL: checkpoint, besideUntil: besideUntil,
+		brake: walBrake{gate: make(chan struct{}, 1)}, longWAL: LongWALPages, copyWAL: checkpoint, besideUntil: besideUntil, longestStop: longestStop,
 	}
 }
 

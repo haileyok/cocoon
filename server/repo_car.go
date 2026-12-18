@@ -63,6 +63,12 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 		args = append(args, since)
 	}
 	sqlite := s.db.Client().Dialector.Name() == "sqlite"
+	step := func(next func() bool) bool { return next() }
+	if sqlite {
+		ahead := newExportAhead(ctx, s, did, since)
+		defer ahead.stop()
+		step = ahead.step
+	}
 	rows, err := s.db.Raw(ctx, repoCARQuery(sqlite, since != ""), nil, args...).Rows()
 	if err != nil {
 		return fmt.Errorf("reading repo: %w", err)
@@ -76,7 +82,8 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 		dest = []any{&cid, &value}
 	}
 	sentHead := false
-	for rows.Next() {
+	next := rows.Next
+	for step(next) {
 		if err := rows.Scan(dest...); err != nil {
 			return fmt.Errorf("reading repo: %w", err)
 		}

@@ -97,6 +97,8 @@ type Server struct {
 	// readAheads is what slow clients have yet to take of their downloads. Uploads
 	// in memory count there, too.
 	readAheads readAheads
+	// exportReads is what exports have the disk read before they come to it.
+	exportReads readLimit
 	// passwords hashes every password of a request.
 	passwords password.Queue
 
@@ -125,8 +127,10 @@ type Server struct {
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
 	// preloadFile is db.Preload if nil; tests swap it.
-	preloadFile func(ctx context.Context, sqlDB *sql.DB, rush func() bool) (db.Preloaded, error)
-	echo        *echo.Echo
+	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace func() db.Pace) (db.Preloaded, error)
+	// slowestPreload is the longest that reading the file took so far, without pauses.
+	slowestPreload atomic.Int64
+	echo           *echo.Echo
 	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
 	// requestBodyLimit doesn't. It is written only while routes are registered.
 	limitedAfterAuth map[string]bool
@@ -140,6 +144,7 @@ type Server struct {
 	sessionSigs      *sigmemo.Set // of access tokens
 	credentialSigs   *sigmemo.Set // of space credentials
 	requestSigs      *sigmemo.Set // of requests with a space credential
+	signingKeys      signingKeys  // of accounts
 	repoman          *RepoMan
 	oauthProvider    *provider.Provider
 	evtman           *firehose.EventManager
@@ -156,6 +161,7 @@ type Server struct {
 
 	repoWriteLocks keyedMutexes // by DID; shared by writes and imports
 	repoGates      repoGates
+	oldBlocks      repoGates // shut for repos that still have blocks of the one before an import
 	// handleUpdateLocks, by DID: one handle update per account.
 	handleUpdateLocks keyedMutexes
 	// handleLocks: one signup or update at a time that claims a handle, so
