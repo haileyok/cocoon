@@ -75,6 +75,7 @@ services:
       COCOON_RELAYS: ${COCOON_RELAYS:-https://bsky.network}
       COCOON_ADMIN_PASSWORD: ${COCOON_ADMIN_PASSWORD}
       COCOON_SESSION_SECRET: ${COCOON_SESSION_SECRET}
+      COCOON_SESSION_HS256: ${COCOON_SESSION_HS256:-false}
 
       # Database configuration - PostgreSQL
       COCOON_ADDR: ":8080"

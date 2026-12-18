@@ -135,6 +135,10 @@ func newTestServer(t *testing.T) *Server {
 	if err != nil {
 		t.Fatalf("derive public jwk: %v", err)
 	}
+	mac, err := newSessionMAC(pkey)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	return &Server{
 		evtpersister:   &DbPersister{Db: gdb},
@@ -143,6 +147,7 @@ func newTestServer(t *testing.T) *Server {
 		privateKey:     pkey,
 		publicJwk:      publicJwk,
 		publicKid:      publicKid,
+		sessionMAC:     mac,
 		sessionSigs:    sigmemo.New(1 << 20),
 		refreshSigs:    sigmemo.New(1 << 20),
 		credentialSigs: sigmemo.New(1 << 20),

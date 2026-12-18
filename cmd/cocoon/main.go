@@ -226,6 +226,11 @@ func newApp() *cli.App {
 				EnvVars: []string{"COCOON_SESSION_COOKIE_KEY"},
 				Value:   "session",
 			},
+			&cli.BoolFlag{
+				Name:    "session-hs256",
+				Usage:   "sign new session tokens with HS256, as the reference PDS does, instead of ES256; both are accepted either way",
+				EnvVars: []string{"COCOON_SESSION_HS256"},
+			},
 			&cli.StringFlag{
 				Name:    "blockstore-variant",
 				EnvVars: []string{"COCOON_BLOCKSTORE_VARIANT"},
@@ -346,6 +351,7 @@ var runServe = &cli.Command{
 			},
 			SessionSecret:     cmd.String("session-secret"),
 			SessionCookieKey:  cmd.String("session-cookie-key"),
+			SessionHS256:      cmd.Bool("session-hs256"),
 			BlobUploadLimit:   cmd.Int64("blob-upload-limit"),
 			BlockstoreVariant: server.MustReturnBlockstoreVariant(cmd.String("blockstore-variant")),
 			FallbackProxy:     cmd.String("fallback-proxy"),
