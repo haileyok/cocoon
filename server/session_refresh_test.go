@@ -510,19 +510,36 @@ func TestSessionTokenIssuedInTheFuture(t *testing.T) {
 // The official client calls getSession after a refresh that doesn't say these.
 func TestRefreshSessionReturnsEmail(t *testing.T) {
 	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
-		mustExec(t, s, "UPDATE repos SET email_confirmed_at = ?, two_factor_type = ? WHERE did = ?", time.Now().UTC(), models.TwoFactorTypeEmail, acct.Did)
-		code, next, body := refresh(s, mustCreateSession(t, s, acct.Did).RefreshToken)
-		if code != 200 {
-			t.Fatalf("refresh: %d %v", code, body)
-		}
-		_, want := getSession(s, next.AccessToken)
-		delete(body, "accessJwt")
-		delete(body, "refreshJwt")
-		if fmt.Sprint(body) != fmt.Sprint(want) {
-			t.Fatalf("refreshSession says\n%v, getSession\n%v", body, want)
-		}
-		if want["email"] != acct.Email || want["emailConfirmed"] != true || want["emailAuthFactor"] != true {
-			t.Fatalf("getSession: %v", want)
+		mustExec(t, s, "UPDATE repos SET email_confirmed_at = ? WHERE did = ?", time.Now().UTC(), acct.Did)
+		other := s.createTestAccount(t, "other.test")
+		sess := mustCreateSession(t, s, acct.Did)
+		for _, tc := range []struct {
+			factor string
+			set    func(did, typ string)
+			want   bool
+		}{
+			{"none", func(did, _ string) {}, false},
+			{"another account's", func(string, string) { s.addTOTP(t, other.Did) }, false},
+			{"an authenticator", func(did, _ string) { s.addTOTP(t, did) }, true},
+			{"two", func(did, _ string) { s.addTOTP(t, did) }, true},
+			{"none again", func(did, _ string) { mustExec(t, s, "DELETE FROM two_factor_credentials WHERE did = ?", did) }, false},
+			{"email", func(did, typ string) { mustExec(t, s, "UPDATE repos SET two_factor_type = ? WHERE did = ?", typ, did) }, true},
+		} {
+			tc.set(acct.Did, string(models.TwoFactorTypeEmail))
+			code, next, body := refresh(s, sess.RefreshToken)
+			if code != 200 {
+				t.Fatalf("%s: refresh: %d %v", tc.factor, code, body)
+			}
+			sess = next
+			_, want := getSession(s, next.AccessToken)
+			delete(body, "accessJwt")
+			delete(body, "refreshJwt")
+			if fmt.Sprint(body) != fmt.Sprint(want) {
+				t.Fatalf("%s: refreshSession says\n%v, getSession\n%v", tc.factor, body, want)
+			}
+			if want["email"] != acct.Email || want["emailConfirmed"] != true || want["emailAuthFactor"] != tc.want {
+				t.Fatalf("%s: getSession: %v", tc.factor, want)
+			}
 		}
 	})
 }

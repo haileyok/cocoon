@@ -51,6 +51,66 @@ func mustEndSession(t *testing.T, s *Server, sess *Session) {
 	}
 }
 
+// signSessionToken signs any claims, through maps as the jwt package does it.
+func (s *Server) signSessionToken(claims jwt.MapClaims) (string, error) {
+	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
+	if claims["scope"] != refreshScope {
+		token.Header["kid"] = s.publicKid
+	}
+	return token.SignedString(s.privateKey)
+}
+
+// Session tokens have the text that the jwt package gives them, but for the signature.
+func TestSessionTokenText(t *testing.T) {
+	s := newTestServer(t)
+	now := time.Now()
+	for _, sess := range []models.Session{
+		{ID: uuid.NewString(), Did: "did:plc:abcdefghijklmnopqrstuvwx", Scope: accessScope},
+		{ID: "<&>\u2028\"\\é\xff", Did: "did:web:a%3A1", Scope: appPassPrivilegedScope},
+	} {
+		got, err := s.signSessionTokens(&sess, "next", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, claims := range []jwt.MapClaims{
+			{"scope": sess.Scope, "aud": s.config.Did, "sub": sess.Did, "iat": now.Unix(), "exp": now.Add(accessTokenLifetime).Unix(), "sid": sess.ID},
+			{"scope": refreshScope, "aud": s.config.Did, "sub": sess.Did, "iat": now.Unix(), "exp": now.Add(refreshTokenLifetime).Unix(), "sid": sess.ID, "jti": "next"},
+		} {
+			token := []string{got.AccessToken, got.RefreshToken}[i]
+			want, err := s.signSessionToken(claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := func(token string) string { return token[:strings.LastIndexByte(token, '.')] }
+			if text(token) != text(want) {
+				t.Errorf("token %d is\n%s, want\n%s", i, token, want)
+			}
+			if _, err := jwt.Parse(token, func(*jwt.Token) (any, error) { return s.privateKey.Public(), nil }); err != nil {
+				t.Errorf("token %d: %v", i, err)
+			}
+		}
+	}
+}
+
+// A refresh token's ID is the last one in the index, so that many of them go to one page.
+func TestRefreshTokenIDsRise(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		sess, last := mustCreateSession(t, s, acct.Did), ""
+		for i := range 20 {
+			id, _ := tokenClaims(t, sess.RefreshToken)["jti"].(string)
+			if i > 0 && id <= last {
+				t.Fatalf("token %d is %q, after %q", i, id, last)
+			}
+			last = id
+			code, next, body := refresh(s, sess.RefreshToken)
+			if code != 200 {
+				t.Fatal(code, body)
+			}
+			sess = next
+		}
+	})
+}
+
 // A used refresh token has two hours left, or what it had if that is less, and
 // using it again doesn't give it more.
 func TestRefreshGracePeriod(t *testing.T) {
