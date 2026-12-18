@@ -53,9 +53,12 @@ type SpaceRecord struct {
 
 // SpaceRecordBlob ties a blob to a space record that references it.
 type SpaceRecordBlob struct {
-	Did       string `gorm:"not null;index:idx_space_record_blobs_did_cid,priority:1"`
-	BlobCid   string `gorm:"primaryKey;index:idx_space_record_blobs_did_cid,priority:2"`
+	Did       string `gorm:"not null;index:idx_space_record_blobs_did_cid,priority:1;index:idx_space_record_blobs_space,priority:1"`
+	BlobCid   string `gorm:"primaryKey;index:idx_space_record_blobs_did_cid,priority:2;index:idx_space_record_blobs_space,priority:3"`
 	RecordUri string `gorm:"primaryKey;index"`
+	// Space is the record's. A version that doesn't know this column leaves it
+	// empty; see placeSpaceBlobs.
+	Space string `gorm:"not null;default:'';index:idx_space_record_blobs_space,priority:2"`
 }
 
 // SpaceRepo is this account's repo state in a space: the set hash state and
