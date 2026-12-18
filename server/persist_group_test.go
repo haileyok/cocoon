@@ -125,7 +125,11 @@ func numbered(n int) *firehose.Event { return identityEvent(fmt.Sprintf("did:plc
 
 func (g *groupTest) storeOne(ctx context.Context, n int, write func(context.Context, *db.DB) error) error {
 	if g.shared(n) {
-		return g.p.storeShared(ctx, 100, write)
+		size := 100
+		if n >= 200 {
+			size = 500
+		}
+		return g.p.storeShared(ctx, size, write)
 	}
 	return g.p.persistCommit(ctx, fmt.Sprint(n), 100, g.event(n), write)
 }

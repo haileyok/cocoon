@@ -102,6 +102,21 @@ func TestSharedWritesOfManyBytes(t *testing.T) {
 	g.check(append(slices.Insert(upTo(8), 0, 0), 100, 101, 102, 103, 104, 105)...)
 }
 
+// One with more than their quarter of a group's bytes never joins one, and those behind
+// it wait. It is the first of the next group, although there are commits.
+func TestLargeSharedWriteDoesntBlock(t *testing.T) {
+	g, write, runs := newSharedTest(t)
+	groupBytes = 1600
+	waiting := append(append(upTo(4), 200, 100, 101), 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+	if err := errors.Join(g.store(waiting, write, g.context)()...); err != nil {
+		t.Error(err)
+	}
+	if want := []string{"1 2 3 4 5 6 7 8 9 10 11 12 13 14 15", "200 16 17 18", "100 101"}; !slices.Equal(runs(), want) {
+		t.Errorf("stored %q, want %q", runs(), want)
+	}
+	g.check(append(slices.Insert(upTo(18), 0, 0), 200, 100, 101)...)
+}
+
 // If no transaction can begin, they hear it when the commits do.
 func TestSharedWritesWithoutTransaction(t *testing.T) {
 	g, write, _ := newSharedTest(t)
