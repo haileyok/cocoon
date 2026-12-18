@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -98,6 +100,10 @@ func (c *Client) Do(ctx context.Context, r Req, out any) (int64, error) {
 	if r.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+r.Token)
 	}
+	if r.Token == "" && body != nil {
+		// Signing up and in is limited per address.
+		req.Header.Set("X-Forwarded-For", AnyIP())
+	}
 	for k, v := range r.Headers {
 		req.Header.Set(k, v)
 	}
@@ -123,6 +129,13 @@ func (c *Client) Do(ctx context.Context, r Req, out any) (int64, error) {
 		n, _ := io.Copy(io.Discard, cr)
 		return cr.n + n, err
 	}
+}
+
+// AnyIP is another client's address each time. Both servers take a client's
+// address from X-Forwarded-For when the request comes from this machine, as
+// from a reverse proxy.
+func AnyIP() string {
+	return fmt.Sprintf("%d.%d.%d.%d", 11+rand.IntN(80), rand.IntN(256), rand.IntN(256), 1+rand.IntN(254))
 }
 
 // GetJSON fetches a plain (non-XRPC) path under Base and decodes it.
@@ -162,7 +175,20 @@ type Account struct {
 	// Kind is "normal", or "big" for the very large repos.
 	Kind    string `json:"kind"`
 	Records int    `json:"records"`
-	// Token is filled in by Login; not saved.
+	// Weight is how often the load generator chooses the account, compared
+	// with the others. If no account has one, all are equally likely.
+	Weight float64 `json:"weight,omitempty"`
+	// AccessJwt is a token made in advance. The load generator doesn't sign in
+	// accounts that have one.
+	AccessJwt string `json:"accessJwt,omitempty"`
+	// Refresh is a refresh token of a session that the seeder opened. It spares
+	// Login the password check, which takes longer than a run when there are
+	// many accounts.
+	Refresh string `json:"refresh,omitempty"`
+	// Sample is a few of its records, each as collection, rkey and CID. Those
+	// are read back if given, else what listRecords answers.
+	Sample [][3]string `json:"sample,omitempty"`
+	// Token is AccessJwt or what Login got; not saved.
 	Token string `json:"-"`
 }
 
@@ -210,14 +236,23 @@ func (s *Seed) Save(path string) error {
 
 // Login creates a password session and stores the access token.
 func (c *Client) Login(ctx context.Context, a *Account) error {
-	var out struct {
-		AccessJwt string `json:"accessJwt"`
+	var out struct{ AccessJwt, RefreshJwt string }
+	if a.Refresh != "" {
+		_, err := c.Do(ctx, Req{Method: http.MethodPost, NSID: "com.atproto.server.refreshSession", Token: a.Refresh}, &out)
+		if err == nil {
+			a.Token, a.Refresh = out.AccessJwt, out.RefreshJwt
+			return nil
+		}
+		var refused *Error
+		if !errors.As(err, &refused) {
+			return fmt.Errorf("refreshSession %s: %w", a.Handle, err)
+		}
 	}
 	_, err := c.Do(ctx, Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": a.Password}}, &out)
 	if err != nil {
 		return fmt.Errorf("createSession %s: %w", a.Handle, err)
 	}
-	a.Token = out.AccessJwt
+	a.Token, a.Refresh = out.AccessJwt, out.RefreshJwt
 	return nil
 }
 
