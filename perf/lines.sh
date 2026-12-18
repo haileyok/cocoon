@@ -71,6 +71,11 @@ run() {
 		"$HERE/$server" stop
 		exit 1
 	fi
+	if [[ $name == cocoon ]] && grep -q 'with system calls of its own' "$RUN_DIR/cocoon.log"; then
+		echo "$bin runs without the layer that puts the WAL's pages together: its writes cost more than they should" >&2
+		"$HERE/$server" stop
+		exit 1
+	fi
 	local pid
 	pid=$(cat "$RUN_DIR/$name.pid")
 	echo "[$label #$rep] on CPUs $(for t in /proc/"$pid"/task/*/status; do sed -n 's/^Cpus_allowed_list:\t//p' "$t"; done | sort | uniq -c | tr -s ' \n' ' ')"
