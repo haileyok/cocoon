@@ -116,8 +116,20 @@ func (f *fanout) consume(ctx context.Context, pds string, stalled bool, ready *s
 	}
 	once()
 	if stalled {
-		<-ctx.Done()
-		return nil
+		// Little fits into its buffer, so the server notices soon.
+		if err := conn.(*net.TCPConn).SetReadBuffer(64 << 10); err != nil {
+			return err
+		}
+		if pt.stalledAt == 0 {
+			<-ctx.Done()
+			return nil
+		}
+		for {
+			if _, err := io.CopyN(io.Discard, conn, int64(pt.stalledAt/10)); err != nil {
+				return nil // the end of the run, or the server gave it up
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
 	var mine, all int64
 	replaying := f.fromStart

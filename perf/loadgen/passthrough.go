@@ -35,6 +35,7 @@ var pt struct {
 	probeRate float64
 	sessions  int
 	stalled   int
+	stalledAt int
 	active    int
 	idleConns int
 	within    time.Duration
@@ -57,6 +58,7 @@ func init() {
 	flag.IntVar(&pt.appPws, "app-passwords", 3, "pt:login.app: how many app passwords each account has")
 	flag.BoolVar(&pt.oneClient, "one-address", false, "pt:login*: all from the same address (at most 2,000 an hour)")
 	flag.IntVar(&pt.stalled, "stalled", 0, "pt:fanout, pt:replay: more consumers, that never read")
+	flag.IntVar(&pt.stalledAt, "stalled-read", 0, "pt:fanout: bytes a second that a stalled consumer does read")
 }
 
 // passthroughWorkload returns a pt: workload, or nil.
