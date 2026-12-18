@@ -11,6 +11,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/logging"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/gommon/log"
 	slogecho "github.com/samber/slog-echo"
@@ -49,6 +50,10 @@ func requestLogMessage(c echo.Context, err error) string {
 	}
 	return fmt.Sprintf("HTTP %d", status)
 }
+
+// logText is s for the log, or its beginning. Clients can send texts of many KB, some of
+// them without a login.
+func logText(s string) string { return untrusted.ShortText(s, 300) }
 
 // echoLogger sends echo's own logging (echo internals and e.Logger()) to
 // slog instead of echo's separate JSON format. Calls below the wrapped

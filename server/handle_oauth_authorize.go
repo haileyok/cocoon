@@ -197,7 +197,7 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 
 	client, err := s.oauthProvider.ClientManager.GetClient(ctx, req.ClientId)
 	if err != nil {
-		logger.Warn("getting the client of an authorization request", "client_id", req.ClientId, "error", err)
+		logger.Warn("getting the client of an authorization request", "client_id", logText(req.ClientId), "error", err)
 		return s.renderMessage(e, http.StatusBadRequest, "Can't identify the app", "The app at "+clientHost(req.ClientId)+" didn't describe itself as it should. Go back to it and start again.")
 	}
 

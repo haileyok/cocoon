@@ -54,7 +54,7 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		AllowMissingDpopProof: true,
 	})
 	if err != nil {
-		logger.Error("error authenticating client", "client_id", parRequest.ClientID, "error", err)
+		logger.Error("error authenticating client", "client_id", logText(parRequest.ClientID), "error", err)
 		return oautherr.Respond(e, err)
 	}
 
