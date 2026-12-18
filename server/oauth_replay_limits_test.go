@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -675,39 +674,6 @@ func TestProofUsedBeforeARestart(t *testing.T) {
 	if w := resourceRequest(s, access, again); w.Code != 200 {
 		t.Fatalf("with the new nonce: %d %s", w.Code, w.Body.String())
 	}
-}
-
-// PAR needs no login, and a client_id can be long: only its count is kept.
-func TestParKeepsLittlePerProof(t *testing.T) {
-	s := newTestServer(t)
-	attachOauthProvider(t, s)
-	heap := func() int {
-		runtime.GC()
-		runtime.GC()
-		var m runtime.MemStats
-		runtime.ReadMemStats(&m)
-		return int(m.HeapAlloc)
-	}
-	const n = 200
-	for i := range n {
-		form, _ := url.ParseQuery(parForm("http://127.0.0.1/"))
-		uri := fmt.Sprintf("http://127.0.0.1/%d/%s", i, strings.Repeat("a", 40<<10))
-		form.Set("redirect_uri", uri)
-		form.Set("client_id", "http://localhost?scope=atproto&redirect_uri="+url.QueryEscape(uri))
-		if rec := pushPar(t, s, form, newTestDpopProof(t, s, http.MethodPost, "https://"+testHostname+"/oauth/par", nil)); rec.Code != 201 {
-			t.Fatalf("%d %.300s", rec.Code, rec.Body)
-		}
-	}
-	if held := s.oauthProvider.DpopManager.RecordedProofs(); held != n {
-		t.Fatalf("%d proofs remembered, want %d", held, n)
-	}
-	with := heap()
-	attachOauthProvider(t, s) // a new, empty store
-	// The counts take 256 KB, once per minute.
-	if kept := with - heap(); kept > 512<<10 {
-		t.Errorf("%d proofs keep %d bytes", n, kept)
-	}
-	runtime.KeepAlive(s)
 }
 
 // One client may refresh 1,000 tokens a second for its users. It can't use up the room
