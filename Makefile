@@ -4,6 +4,9 @@ GIT_TAG := $(shell git describe --tags --exact-match 2>/dev/null)
 GIT_COMMIT := $(shell git rev-parse --short=9 HEAD)
 VERSION := $(if $(GIT_TAG),$(GIT_TAG),dev-$(GIT_COMMIT))
 
+# Has SQLite use fdatasync: see db.Fdatasync.
+export CGO_CFLAGS = -g -O2 -DHAVE_FDATASYNC=1
+
 # Build output directory
 BUILD_DIR := dist
 

@@ -4,6 +4,8 @@ FROM golang:1.27.5-bookworm AS build-env
 WORKDIR /dockerbuild
 ADD . .
 
+# See db.Fdatasync.
+ENV CGO_CFLAGS="-g -O2 -DHAVE_FDATASYNC=1"
 RUN GIT_VERSION=$(git describe --tags --long --always || echo "dev-local") && \
     go mod tidy && \
     go build -ldflags "-X main.Version=$GIT_VERSION" -o cocoon ./cmd/cocoon
