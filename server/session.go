@@ -112,19 +112,30 @@ func (s *Server) beginSession(ctx context.Context, database *db.DB, repo *models
 	return tokens, nil
 }
 
+// sessionBytes is roughly what a refresh writes.
+const sessionBytes = 500
+
 // refreshSession exchanges a refresh token. It returns errSessionEnded if the
 // token or its session is gone.
 //
 // Nothing is lost if the answer never reaches the client, or if signing it
 // fails: the same refresh token can be exchanged again.
 func (s *Server) refreshSession(ctx context.Context, claims *sessionClaims) (*Session, error) {
-	now := time.Now().UTC()
 	sess := models.Session{ID: claims.SessionID, Did: claims.Did}
+	var now time.Time
 	var nextID string
-	err := s.db.Transaction(ctx, func(tx *db.DB) (err error) {
+	exchange := func(ctx context.Context, tx *db.DB) (err error) {
+		now = time.Now().UTC() // it may have waited
 		sess.Scope, nextID, err = exchangeRefreshToken(ctx, tx, claims, now)
 		return err
-	})
+	}
+	var err error
+	if claims.legacy {
+		// Reads all tokens that an earlier version stored for the account.
+		err = s.db.Transaction(ctx, func(tx *db.DB) error { return exchange(ctx, tx) })
+	} else {
+		err = s.evtpersister.storeShared(ctx, sessionBytes, exchange)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -375,6 +375,7 @@ func TestRefreshAndSignOutTakeTurnsPostgres(t *testing.T) {
 	if err := s.Migrate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	s.evtman = s.newTestEvtman(t) // refreshes are stored through it
 	acct := s.createTestAccount(t, "alice.pds.test")
 	refresh := func(ctx context.Context, c *sessionClaims) error {
 		_, err := s.refreshSession(ctx, c)
