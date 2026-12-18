@@ -33,6 +33,8 @@ func (lg *loadgen) workload(name string) func(ctx context.Context) {
 		return lg.runColdCreates
 	case "cold-gets":
 		return lg.runColdGets
+	case "cold-exports":
+		return lg.runColdExports
 	case "cold-lists":
 		return lg.runColdLists
 	case "sync-reads":
@@ -123,7 +125,7 @@ func (lg *loadgen) singleOp(name string) opFunc {
 
 // getRepo exports a repo, recording the time to the first body byte apart
 // from the whole download.
-func (lg *loadgen) getRepo(ctx context.Context, a *pclient.Account) {
+func (lg *loadgen) getRepo(ctx context.Context, a *pclient.Account) error {
 	name := "sync.getRepo(" + a.Kind + ")"
 	var first time.Duration
 	start := time.Now()
@@ -154,6 +156,7 @@ func (lg *loadgen) getRepo(ctx context.Context, a *pclient.Account) {
 	if err == nil {
 		lg.stats.recordPart(name+".ttfb", first)
 	}
+	return err
 }
 
 // runProd is shaped like the production server's traffic: mostly space reads and delegation

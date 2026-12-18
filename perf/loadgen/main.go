@@ -70,7 +70,7 @@ func main() {
 	flag.DurationVar(&cfg.warmup, "warmup", 0, "run the workload this long before measuring")
 	flag.BoolVar(&cfg.gzip, "gzip", false, "ask for compressed answers to the read operations, as browsers and most relays do")
 	flag.Float64Var(&cfg.skew, "skew", 1, "raise the accounts' weights in the seed file to this power (0 = all equally likely)")
-	flag.IntVar(&cfg.n, "n", 0, "cold-creates, cold-lists, cold-gets: end after this many accounts or records (0 = all)")
+	flag.IntVar(&cfg.n, "n", 0, "cold-creates, cold-lists, cold-exports, cold-gets: end after this many accounts or records (0 = all)")
 	flag.StringVar(&cfg.keys, "keys", "", "cold-gets: a file with the records to read, one a line: DID, collection, rkey")
 	flag.Float64Var(&cfg.rate, "rate", 0, "start this many operations a second at random (Poisson) times, however slow the server is, instead of keeping -concurrency workers busy")
 	flag.IntVar(&cfg.serverPID, "server-pid", 0, "also report what this process used: CPU, disk writes, allocations, GC and peak RSS")
