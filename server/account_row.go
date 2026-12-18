@@ -91,6 +91,18 @@ func (s *Server) readAccount(ctx context.Context, q *sqliteread.Query, args ...a
 	return acct, nil
 }
 
+// storedAccount is getRepoActorByDid for the offline commands. They may run
+// before a server of this version has added the newest columns, and don't need
+// them.
+func (s *Server) storedAccount(ctx context.Context, did string) (*models.RepoActor, error) {
+	var acct models.RepoActor
+	r := s.db.Raw(ctx, "SELECT r.*, a.* FROM repos r LEFT JOIN actors a ON a.did = r.did WHERE r.did = ?", nil, did).Scan(&acct)
+	if r.Error == nil && r.RowsAffected == 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return &acct, r.Error
+}
+
 var (
 	accountByDidQuery     = sqliteread.NewQuery("SELECT " + accountColumns + " FROM repos r LEFT JOIN actors a ON a.did = r.did WHERE r.did = ?")
 	accountByEmailQuery   = sqliteread.NewQuery("SELECT " + accountColumns + " FROM repos r LEFT JOIN actors a ON a.did = r.did WHERE r.email = ?")
