@@ -26,7 +26,7 @@ var ErrCredentialEnded = errors.New("credential is no longer accepted")
 // generation. TestReplayCacheMemory measures it.
 const (
 	replayEntryBytes = 14
-	holderBytes      = 2 * 4 * holderSlots
+	holderBytes      = 4 * holderRows * holderSlots
 )
 
 // ReplayLimits caps one pool of a ReplayCache: by Bytes and FreeShare, or by Max.
@@ -116,17 +116,21 @@ type replaySet struct {
 	held    []*holderCounts // nil without entries
 }
 
-const holderSlots = 1 << 15
+const (
+	holderRows  = 4
+	holderSlots = 1 << 14
+)
 
 // holderCounts counts the entries of namespaces in a fixed amount of memory. Each
-// namespace has a counter in both rows, and shares them with others. The lower of the
-// two is never too low, and too high only if both are shared with one that has many:
-// when 1,000 take all they can, that is so for one in 1,000 of the others. Nobody can
-// choose with whom, since the key is secret.
-type holderCounts [2][holderSlots]uint32
+// namespace has a counter in every row, and shares it with others. The lowest of its
+// counters is never too low, and too high only if each is shared with one that has
+// many: when 1,000 take all they can, that is so for about one in 70,000 of the others.
+// Nobody can choose with whom, since the key is secret.
+type holderCounts [holderRows][holderSlots]uint32
 
-func (c *holderCounts) at(holder uint64) (a, b *uint32) {
-	return &c[0][holder%holderSlots], &c[1][(holder>>32)%holderSlots]
+// at returns holder's counter in a row.
+func (c *holderCounts) at(row int, holder uint64) *uint32 {
+	return &c[row][holder>>(16*row)%holderSlots]
 }
 
 // holders returns about how many namespaces are counted, from how many counters are
@@ -205,14 +209,15 @@ func (r *ReplayCache) record(pool int, holder, jti uint64, gen int64) (bool, err
 	}
 
 	var set *replaySet
-	var heldA, heldB int
+	var held [holderRows]int
 	for _, s := range r.sets {
 		if s.jtis[jti>>58].has(jti) {
 			return false, nil
 		}
 		if s.held[pool] != nil {
-			a, b := s.held[pool].at(holder)
-			heldA, heldB = heldA+int(*a), heldB+int(*b)
+			for row := range held {
+				held[row] += int(*s.held[pool].at(row, holder))
+			}
 		}
 		if s.gen == gen {
 			set = s
@@ -220,7 +225,7 @@ func (r *ReplayCache) record(pool int, holder, jti uint64, gen int64) (bool, err
 	}
 	first := set == nil || set.held[pool] == nil
 	p := &r.pools[pool]
-	if !p.admits(min(heldA, heldB), first) {
+	if !p.admits(slices.Min(held[:]), first) {
 		return false, ErrReplayCacheFull
 	}
 	if set == nil {
@@ -232,9 +237,9 @@ func (r *ReplayCache) record(pool int, holder, jti uint64, gen int64) (bool, err
 		p.sets++
 	}
 	set.jtis[jti>>58].add(jti)
-	a, b := set.held[pool].at(holder)
-	*a++
-	*b++
+	for row := range held {
+		*set.held[pool].at(row, holder)++
+	}
 	set.entries[pool]++
 	p.entries++
 	return true, nil

@@ -313,6 +313,21 @@ func TestReplayCacheForgetsNothing(t *testing.T) {
 	}
 }
 
+// 1,500 accounts that each have a little over half of what one may hold are all served.
+func TestReplayCacheManyHeavyAccounts(t *testing.T) {
+	const each = constants.TokenProofReplayPerAccount * 6 / 10
+	dm := NewManager(ManagerArgs{ProofMemory: constants.ProofMemoryMax, Logger: slog.New(slog.DiscardHandler)})
+	refused := 0
+	for i := range 1500 * each {
+		if err := dm.ConsumeTokenProof(&Proof{JTI: fmt.Sprint(i)}, fmt.Sprint("did:plc:", i%1500)); err != nil {
+			refused++
+		}
+	}
+	if refused > 0 {
+		t.Errorf("%d of %d refused", refused, 1500*each)
+	}
+}
+
 // An account's share is one for all generations.
 func TestReplayCacheShareOverGenerations(t *testing.T) {
 	dm := NewManager(ManagerArgs{Logger: slog.New(slog.DiscardHandler)})
@@ -330,14 +345,23 @@ func TestReplayCacheShareOverGenerations(t *testing.T) {
 	}
 }
 
-// A counter that an account shares with a greedy one doesn't matter while the other
-// one isn't shared, and an account is never counted too low.
+// A counter that an account shares with a greedy one doesn't matter while another one
+// isn't shared, and an account is never counted too low.
 func TestHolderCounts(t *testing.T) {
 	c, true_ := new(holderCounts), map[uint64]uint32{}
 	rng := rand.New(rand.NewPCG(1, 2))
 	add := func(holder uint64, n uint32) {
-		a, b := c.at(holder)
-		*a, *b, true_[holder] = *a+n, *b+n, true_[holder]+n
+		for row := range c {
+			*c.at(row, holder) += n
+		}
+		true_[holder] += n
+	}
+	count := func(holder uint64) uint32 {
+		n := *c.at(0, holder)
+		for row := range c {
+			n = min(n, *c.at(row, holder))
+		}
+		return n
 	}
 	for range 1000 {
 		add(rng.Uint64(), 25_000)
@@ -349,17 +373,17 @@ func TestHolderCounts(t *testing.T) {
 	for range 100_000 {
 		h := rng.Uint64()
 		add(h, 1)
-		if a, b := c.at(h); min(*a, *b) > 1000 {
+		if count(h) > 1000 {
 			wrong++
 		}
 	}
 	for h, n := range true_ {
-		if a, b := c.at(h); min(*a, *b) < n {
-			t.Fatalf("counted %d, has %d", min(*a, *b), n)
+		if count(h) < n {
+			t.Fatalf("counted %d, has %d", count(h), n)
 		}
 	}
 	t.Logf("%d of 100,000 accounts are taken for one of the 1,000 greedy ones", wrong)
-	if wrong > 200 {
+	if wrong > 10 {
 		t.Errorf("%d of 100,000 accounts are taken for a greedy one", wrong)
 	}
 }
