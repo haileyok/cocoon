@@ -1,0 +1,103 @@
+package server
+
+import (
+	"io"
+	"os"
+)
+
+// uploadMemory is the most of an upload that stays in memory.
+const uploadMemory = 4 * readAheadChunkSize
+
+// uploadSpool holds an upload until all of it has arrived. In memory it takes
+// what that needs, a chunk at a time, and only as long as there is room among
+// the read aheads. A larger one goes to a temporary file, as does one that finds
+// no room. The chunks are used again, so nothing may read them after close.
+type uploadSpool struct {
+	room   *readAheads
+	chunks []*readAheadChunk
+	file   *os.File // or nil
+	size   int64
+}
+
+func (u *uploadSpool) Write(p []byte) (int, error) {
+	n := 0
+	for u.file == nil && n < len(p) {
+		used := u.size % readAheadChunkSize
+		if used == 0 {
+			if u.size == uploadMemory || !u.room.takeMemory(readAheadChunkSize, u.room.usual()) {
+				if err := u.toFile(); err != nil {
+					return n, err
+				}
+				break
+			}
+			u.chunks = append(u.chunks, readAheadChunks.Get().(*readAheadChunk))
+		}
+		k := copy(u.chunks[len(u.chunks)-1][used:], p[n:])
+		n += k
+		u.size += int64(k)
+	}
+	if n == len(p) {
+		return n, nil
+	}
+	k, err := u.file.Write(p[n:])
+	u.size += int64(k)
+	return n + k, err
+}
+
+// toFile moves the upload to a file, where the rest goes as well.
+func (u *uploadSpool) toFile() error {
+	f, err := os.CreateTemp("", "cocoon-upload-*")
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(f, io.NewSectionReader(u, 0, u.size))
+	u.close()
+	u.file = f
+	return err
+}
+
+func (u *uploadSpool) ReadAt(p []byte, at int64) (int, error) {
+	if u.file != nil {
+		return u.file.ReadAt(p, at)
+	}
+	n := 0
+	for n < len(p) && at < u.size {
+		i := at / readAheadChunkSize
+		k := copy(p[n:], u.chunks[i][at%readAheadChunkSize:min(readAheadChunkSize, u.size-i*readAheadChunkSize)])
+		n += k
+		at += int64(k)
+	}
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// parts adds to list the parts of a blob from the first on, as many as the list
+// has room for. Those of a file are read into buf.
+func (u *uploadSpool) parts(list [][]byte, first int, buf []byte) ([][]byte, error) {
+	for at := int64(first) * blockSize; at < u.size && len(list) < cap(list); at += blockSize {
+		n := min(blockSize, u.size-at)
+		if u.file == nil {
+			from := at % readAheadChunkSize
+			list = append(list, u.chunks[at/readAheadChunkSize][from:from+n])
+			continue
+		}
+		part := buf[:n]
+		if _, err := u.file.ReadAt(part, at); err != nil {
+			return nil, err
+		}
+		buf = buf[n:]
+		list = append(list, part)
+	}
+	return list, nil
+}
+
+func (u *uploadSpool) close() {
+	for _, c := range u.chunks {
+		readAheadChunks.Put(c)
+	}
+	u.room.giveMemory(int64(len(u.chunks)) * readAheadChunkSize)
+	u.chunks = nil
+	closeFile(u.file)
+}
