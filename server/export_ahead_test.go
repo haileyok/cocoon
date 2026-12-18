@@ -413,6 +413,21 @@ func TestReadLimit(t *testing.T) {
 			t.Errorf("%d at %s a page, want %d", l.most(), page, want)
 		}
 	}
+	// One slow read doesn't make a slow disk, and a slow one can become fast again.
+	var disk readLimit
+	for _, reads := range []struct {
+		n    int
+		page time.Duration
+		any  bool
+	}{{1, 60 * time.Microsecond, true}, {1, 40 * time.Millisecond, true}, {100, 8 * time.Millisecond, false}, {100, 60 * time.Microsecond, true}} {
+		for range reads.n {
+			disk.saw(1, reads.page)
+		}
+		if disk.any() != reads.any {
+			t.Errorf("after %d reads of %s: %d", reads.n, reads.page, disk.most())
+		}
+	}
+
 	var l readLimit
 	waiting := func(n int) func() bool {
 		return func() bool {
