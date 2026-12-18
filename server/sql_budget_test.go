@@ -155,8 +155,8 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.repo.deleteRecord":                     {stmts: 14, locks: 1, loops: 0}, // reads nodes and the count of the record's links
 	"POST /xrpc/com.atproto.repo.deleteRecord (missing)":           {stmts: 4, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.repo.applyWrites":                      {stmts: 34, locks: 1, loops: 2}, // one of the records has the content of another
-	"POST /xrpc/com.atproto.repo.uploadBlob":                       {stmts: 11, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.repo.uploadBlob (again)":               {stmts: 11, locks: 3, loops: 0},
+	"POST /xrpc/com.atproto.repo.uploadBlob":                       {stmts: 6, locks: 1, loops: 0},
+	"POST /xrpc/com.atproto.repo.uploadBlob (again)":               {stmts: 6, locks: 3, loops: 0},
 	"POST /xrpc/com.atproto.repo.importRepo":                       {stmts: 36, locks: 7, loops: 0}, // in steps: see storeImport
 	"POST /xrpc/app.bsky.actor.putPreferences":                     {stmts: 5, locks: 1, loops: 0},
 	"GET /xrpc/com.atproto.space.listSpaces":                       {stmts: 2, locks: 0, loops: 0},
@@ -228,7 +228,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.admin.updateAccountEmail":              {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateAccountHandle":             {stmts: 8, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateAccountPassword":           {stmts: 9, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.admin.deleteAccount":                   {stmts: 58, locks: 16, loops: 1}, // a transaction for each batch of rows
+	"POST /xrpc/com.atproto.admin.deleteAccount":                   {stmts: 122, locks: 28, loops: 3}, // a transaction for each step, the first of each table for one row
 	"POST /xrpc/com.atproto.server.createAppPassword":              {stmts: 2, locks: 1, loops: 0},
 	"GET /xrpc/com.atproto.server.listAppPasswords":                {stmts: 2, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.server.revokeAppPassword":              {stmts: 6, locks: 1, loops: 0},
@@ -259,9 +259,9 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.admin.getSubjectStatus":                 {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateSubjectStatus":             {stmts: 11, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.requestAccountDelete":           {stmts: 4, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.server.deleteAccount":                  {stmts: 60, locks: 16, loops: 1},
-	"timer: event retention, hourly":                               {stmts: 1, locks: 1, loops: 0},
-	"timer: OAuth tokens, hourly":                                  {stmts: 3, locks: 3, loops: 0},
+	"POST /xrpc/com.atproto.server.deleteAccount":                  {stmts: 160, locks: 40, loops: 3},
+	"timer: event retention, hourly":                               {stmts: 4, locks: 1, loops: 0}, // reads the pages first, then a transaction that measures how long it has the lock
+	"timer: OAuth tokens, hourly":                                  {stmts: 9, locks: 2, loops: 0}, // three queries for each 1000 sessions, a transaction for each step
 	"timer: OAuth authorization requests, hourly":                  {stmts: 1, locks: 1, loops: 0},
 	"timer: space notification retries, every 10s":                 {stmts: 2, locks: 0, loops: 0},
 	"timer: spaces migration, every minute":                        {stmts: 2, locks: 0, loops: 0},

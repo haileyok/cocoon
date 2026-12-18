@@ -14,8 +14,10 @@ func keepCheckpointed(t *testing.T, p *SQLitePool, pages int) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- p.KeepCheckpointed(ctx, pages) }()
-	for !p.kept.Load() {
-		time.Sleep(time.Millisecond)
+	for start := time.Now(); !p.kept.Load(); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("KeepCheckpointed did not start")
+		}
 	}
 	t.Cleanup(func() {
 		cancel()
@@ -200,6 +202,7 @@ func TestCheckpointDuringTransaction(t *testing.T) {
 // until a commit has to checkpoint it.
 func TestKeepCheckpointedWhileWriting(t *testing.T) {
 	p := openWAL(t, "0")
+	p.longWAL = 800
 	keepCheckpointed(t, p, 200)
 	// On a busy machine a checkpoint can be slow enough for the WAL to get long
 	// all the same, so one good second will do.

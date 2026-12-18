@@ -1,0 +1,271 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/mattn/go-sqlite3"
+)
+
+// fullPool is a pool with synchronous=FULL whose commits copy the WAL at limit pages.
+// It notes each checkpoint of KeepCheckpointed, which takes at least as long as delay.
+// Each commit takes at least as long as sync.
+type fullPool struct {
+	*SQLitePool
+	delay atomic.Int64
+	sync  atomic.Int64
+	busy  atomic.Bool // a checkpoint is under way
+
+	mu    sync.Mutex
+	modes []string
+	pages []int // the length of the WAL then
+}
+
+func openFull(t *testing.T, limit int) *fullPool {
+	t.Helper()
+	p := &fullPool{SQLitePool: openWAL(t, strconv.Itoa(limit))}
+	var conns [4]*sql.Conn // all of them, as each has its own setting
+	for i := range conns {
+		var err error
+		if conns[i], err = p.DB.Conn(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conns[i].ExecContext(t.Context(), "PRAGMA synchronous=FULL"); err != nil {
+			t.Fatal(err)
+		}
+		_ = conns[i].Raw(func(c any) error {
+			c.(*sqlite3.SQLiteConn).RegisterCommitHook(func() int { time.Sleep(time.Duration(p.sync.Load())); return 0 })
+			return nil
+		})
+	}
+	for _, c := range conns {
+		c.Close()
+	}
+	p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {
+		p.busy.Store(true)
+		defer p.busy.Store(false)
+		time.Sleep(time.Duration(p.delay.Load()))
+		total, copied, err := checkpoint(ctx, conn, mode)
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.modes, p.pages = append(p.modes, mode), append(p.pages, total)
+		return total, copied, err
+	}
+	writePages(t, p.SQLitePool, 1)
+	return p
+}
+
+// add writes so many pages in one transaction.
+func (p *fullPool) add(t *testing.T, pages int) (total, copied int) {
+	t.Helper()
+	tx := begin(t, p.SQLitePool)
+	if _, err := tx.ExecContext(t.Context(), `INSERT INTO big WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+		SELECT hex(randomblob(2000)) FROM n`, pages); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	total, copied, err := p.checkpoint(t.Context(), "NOOP")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return total, copied
+}
+
+// next writes a little at a time until KeepCheckpointed has made n more checkpoints
+// than next has returned so far.
+func (p *fullPool) next(t *testing.T, n int) (modes []string, pages []int) {
+	t.Helper()
+	for start := time.Now(); ; {
+		p.add(t, 60)
+		for time.Sleep(2 * checkpointPause); p.busy.Load(); {
+			time.Sleep(time.Millisecond)
+		}
+		p.mu.Lock()
+		if modes, pages = p.modes, p.pages; len(modes) >= n {
+			p.modes, p.pages = modes[n:], pages[n:]
+			p.mu.Unlock()
+			return modes[:n], pages[:n]
+		}
+		p.mu.Unlock()
+		if time.Since(start) > 30*time.Second {
+			t.Fatalf("made %d checkpoints, not %d", len(modes), n)
+		}
+	}
+}
+
+// With synchronous=FULL a slow disk copies the WAL while writers wait, as a commit
+// would, and a fast one beside them. Which one it is shows by and by, and may change.
+func TestFullCopiesBesideCommitsOnFastDisk(t *testing.T) {
+	const limit = 200
+	p := openFull(t, limit)
+	p.besideUntil = time.Second
+	keepCheckpointed(t, p.SQLitePool, 50)
+	// expect makes n checkpoints. Or without n as many as it takes until one is as
+	// expected, and returns how many pages the others copied.
+	expect := func(beside bool, n int, when string) (copied int) {
+		t.Helper()
+		for i := 0; i < n || n == 0; i++ {
+			modes, pages := p.next(t, 1)
+			if is := modes[0] == "PASSIVE"; is != (pages[0] < limit) {
+				t.Fatalf("%s: checkpoint %d was %s at %d pages", when, i+1, modes[0], pages[0])
+			} else if is == beside && n == 0 {
+				return copied
+			} else if is != beside && n > 0 {
+				t.Fatalf("%s: checkpoint %d of %d was %s", when, i+1, n, modes[0])
+			}
+			copied += pages[0]
+		}
+		return copied
+	}
+	p.sync.Store(int64(2 * shortSync))
+	expect(false, besideAfter+2, "the disk copies fast and commits take long")
+	p.sync.Store(0)
+	if copied := expect(true, 0, "the disk is fast"); copied < besideAfter*limit {
+		t.Errorf("knew that the disk is fast after %d pages", copied)
+	}
+	expect(true, 4, "the disk is fast")
+	p.delay.Store(int64(600 * time.Millisecond))
+	if copied := expect(false, 0, "commits and checkpoints get in each other's way"); copied < besideAfter*limit {
+		t.Errorf("knew that commits and checkpoints are in each other's way after %d pages", copied)
+	}
+	expect(false, 2*besideAfter, "they were in each other's way")
+}
+
+func TestBesideCommits(t *testing.T) {
+	const pages = 10000
+	fast, slow, clash := besideFrom-1, besideFrom+1, besideUntil+pages // for each of them while writers wait, and beside commits
+	d := func(ds ...time.Duration) []time.Duration { return ds }
+	for _, c := range []struct {
+		name  string
+		takes []time.Duration
+		on    bool
+	}{
+		{"unknown", nil, false},
+		{"fast", d(fast, fast, fast), true},
+		{"not sure yet", d(fast, fast), false},
+		{"fast with a slow moment", d(fast, fast, slow, fast, fast), false},
+		{"slow", d(slow, slow, slow, slow), false},
+		{"fast, then neither", d(fast, fast, fast, slow, besideUntil, besideUntil, besideUntil), true},
+		{"fast, then in the way", d(fast, fast, fast, clash, clash, clash), false},
+		{"fast, then in the way for a moment", d(fast, fast, fast, clash, clash, slow, clash, clash), true},
+		{"in the way, then fast", d(fast, fast, fast, clash, clash, clash, fast, fast, fast, fast), false},
+		{"in the way, then fast for long", append(d(fast, fast, fast, clash, clash, clash), slices.Repeat(d(fast), 4*besideAfter)...), true},
+	} {
+		for _, parts := range []int{1, 50} { // one checkpoint, or many small ones
+			b := newBesideCommits(true, pages, &commitTimes{})
+			for _, takes := range c.takes {
+				b.commits.add(0)
+				b.see(0, time.Hour) // a read kept it from copying
+				for range parts {
+					b.see(pages/parts, takes/time.Duration(parts))
+				}
+			}
+			if b.on != c.on {
+				t.Errorf("%s, in %d parts: copies beside the commits: %v", c.name, parts, b.on)
+			}
+		}
+	}
+
+	for long, on := range map[int]bool{0: true, 2: true, 3: false, 20: false} { // of 20 commits
+		b := newBesideCommits(true, pages, &commitTimes{})
+		for range besideAfter {
+			for i := range 20 {
+				b.commits.add(map[bool]time.Duration{true: shortSync + 1, false: shortSync}[i < long])
+			}
+			b.see(pages, fast)
+		}
+		if b.on != on {
+			t.Errorf("with %d of 20 commits long: copies beside the commits: %v", long, b.on)
+		}
+	}
+
+	b := newBesideCommits(false, pages, &commitTimes{}) // without FULL commits don't wait for the disk
+	for range 5 {
+		b.see(pages, clash)
+	}
+	if !b.on {
+		t.Error("lets writers wait without synchronous=FULL")
+	}
+}
+
+// While a read is open, checkpoints can't get to the end. Writers don't stop for one
+// again and again then.
+func TestFullLongReadDoesNotStopWriters(t *testing.T) {
+	p := openFull(t, 200)
+	rows, err := p.QueryContext(t.Context(), "SELECT v FROM big UNION ALL SELECT v FROM big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal(rows.Err())
+	}
+	keepCheckpointed(t, p.SQLitePool, 50)
+	modes, _ := p.next(t, 12)
+	stops := 0
+	for _, m := range modes {
+		if m != "PASSIVE" {
+			stops++
+		}
+	}
+	if stops > 2 {
+		t.Errorf("writers had to stop for %d of %d checkpoints that couldn't end: %v", stops, len(modes), modes)
+	}
+	rows.Close()
+	writeUntilStartedOver(t, p.SQLitePool)
+}
+
+// Nobody waits for the copying of a WAL that was long at the start.
+func TestFullStartWithLongWAL(t *testing.T) {
+	p := openFull(t, 0)
+	p.add(t, 1000)
+	p.commitPages.Store(200)
+	keepCheckpointed(t, p.SQLitePool, 50)
+	if modes, pages := p.next(t, 2); modes[0] != "PASSIVE" || pages[0] < 1000 {
+		t.Errorf("the first checkpoint was %s at %d pages", modes[0], pages[0])
+	}
+}
+
+// Commits leave the WAL to KeepCheckpointed as long as it runs.
+func TestFullCommitsCopyOnlyWithoutRoutine(t *testing.T) {
+	const limit = 200
+	p := openFull(t, limit)
+	p.DB.SetMaxOpenConns(2) // the routine has one, so all writes use the other
+	broken := errors.New("broken disk")
+	var fails atomic.Bool
+	p.copyWAL = func(ctx context.Context, conn rowQuerier, _ string) (int, int, error) {
+		if fails.Load() {
+			return 0, 0, broken
+		}
+		return checkpoint(ctx, conn, "NOOP")
+	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- p.KeepCheckpointed(t.Context(), 50) }()
+	for !p.kept.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	for range 5 {
+		if total, copied := p.add(t, 100); copied > 0 {
+			t.Fatalf("a commit copied %d of %d pages", copied, total)
+		}
+	}
+	fails.Store(true)
+	p.wake()
+	if err := <-stopped; !errors.Is(err, broken) {
+		t.Fatalf("the routine ended with: %v", err)
+	}
+	for i := range 10 {
+		if total, _ := p.add(t, 50); i > 1 && total > limit+100 {
+			t.Fatalf("the WAL has %d pages, so commits don't copy it", total)
+		}
+	}
+}

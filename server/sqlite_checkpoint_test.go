@@ -17,8 +17,8 @@ import (
 	"gorm.io/gorm"
 )
 
-// A server checkpoints its WAL long before a commit has to, and stops doing
-// that before Serve returns.
+// A server checkpoints its WAL long before a commit has to, and stops doing that before
+// Serve returns. With synchronous=FULL it begins that when it knows that the disk is fast.
 func TestServeCheckpointsBetweenCommits(t *testing.T) {
 	t.Run("synchronous=NORMAL", func(t *testing.T) { testServeCheckpoints(t, false) })
 	t.Run("synchronous=FULL", func(t *testing.T) { testServeCheckpoints(t, true) })
@@ -57,7 +57,7 @@ func testServeCheckpoints(t *testing.T, syncFull bool) {
 		t.Fatal(err)
 	}
 	pages, copied := wal()
-	if syncFull { // commits do it, at their limit
+	if syncFull {
 		time.Sleep(500 * time.Millisecond)
 		if pages, copied = wal(); copied != 0 {
 			t.Errorf("%d of %d pages were copied", copied, pages)

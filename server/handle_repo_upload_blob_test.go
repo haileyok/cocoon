@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"testing/iotest"
@@ -96,6 +98,11 @@ func TestUploadBlobBoundsAndAtomicity(t *testing.T) {
 		{name: "above limit known length", size: limit + 1, knownLength: true, want: 413},
 		{name: "interrupted after chunk", size: blockSize, interrupted: true, want: 400},
 		{name: "second chunk persistence failure", size: limit, failPart: true, want: 500},
+		// Those that say how long they are stay in memory.
+		{name: "one chunk known length", size: blockSize, knownLength: true, want: 200},
+		{name: "at limit known length", size: limit, knownLength: true, want: 200},
+		{name: "interrupted known length", size: blockSize, knownLength: true, interrupted: true, want: 400},
+		{name: "second chunk persistence failure known length", size: limit, knownLength: true, failPart: true, want: 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestServer(t)
@@ -170,6 +177,106 @@ func TestUploadBlobBoundsAndAtomicity(t *testing.T) {
 	}
 }
 
+// An upload takes memory as it arrives, up to a megabyte and as long as there is
+// room among the read aheads. Otherwise it takes a temporary file, whenever that
+// turns out, and stores the same.
+func TestUploadMemory(t *testing.T) {
+	const chunk = readAheadChunkSize
+	missing := filepath.Join(t.TempDir(), "missing")
+	eachDatabase(t, func(t *testing.T, _ string, newServer func(*testing.T) *Server) {
+		s := newServer(t)
+		s.repoman = NewRepoMan(s)
+		repo := mustRepoActor(t, s, s.createTestAccount(t, "upload-memory.pds.test").Did)
+		for i, tc := range []struct {
+			name         string
+			size, room   int64
+			undeclared   bool
+			file         bool
+			memory, most int64 // half way, and at its end
+		}{
+			{name: "small", size: 1000, room: chunk, memory: chunk, most: chunk},
+			{name: "small, of unknown length", size: 1000, room: chunk, undeclared: true, memory: chunk, most: chunk},
+			{name: "one chunk", size: chunk, room: chunk, memory: chunk, most: chunk},
+			{name: "a megabyte", size: uploadMemory, room: 4 * chunk, memory: 2 * chunk, most: 4 * chunk},
+			{name: "larger", size: uploadMemory + 1, room: 100 * chunk, file: true},
+			{name: "larger, of unknown length", size: uploadMemory + 1, room: 100 * chunk, undeclared: true, file: true, memory: 2 * chunk, most: 4 * chunk},
+			{name: "no room", size: 1000, room: chunk - 1, file: true},
+			{name: "room for half", size: 4 * chunk, room: 2 * chunk, file: true, memory: 2 * chunk, most: 2 * chunk},
+			{name: "large", size: 40*blockSize + 5, room: chunk, file: true},
+		} {
+			for _, dir := range []string{t.TempDir(), missing} {
+				t.Setenv("TMPDIR", dir)
+				s.readAheads.memoryUsual = tc.room
+				payload := make([]byte, tc.size)
+				rand.NewChaCha8([32]byte{byte(i), byte(len(dir))}).Read(payload)
+				var half, most int64
+				body := bytes.NewReader(payload)
+				c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.repo.uploadBlob", "", map[string]string{"Content-Type": "application/octet-stream"})
+				c.Set("repo", repo)
+				c.Request().ContentLength = tc.size
+				if tc.undeclared {
+					c.Request().ContentLength = -1
+				}
+				c.Request().Body = io.NopCloser(readerFunc(func(p []byte) (int, error) {
+					now := s.readAheads.memory.Load()
+					most = max(most, now)
+					if int64(body.Len()) >= tc.size/2 {
+						half = now
+					}
+					return body.Read(p[:min(len(p), 500)])
+				}))
+				if err := s.handleRepoUploadBlob(c); err != nil {
+					t.Fatal(err)
+				}
+				if now := s.readAheads.memory.Load(); now != 0 {
+					t.Errorf("%s: %d bytes count as in memory afterwards", tc.name, now)
+				}
+				if half != tc.memory || most != tc.most {
+					t.Errorf("%s: %d bytes in memory half way and %d at most, want %d and %d", tc.name, half, most, tc.memory, tc.most)
+				}
+				if dir == missing && tc.file {
+					if w.Code != 500 {
+						t.Errorf("%s: %d without a place for its file", tc.name, w.Code)
+					}
+					continue
+				}
+				if w.Code != 200 {
+					t.Fatalf("%s: %d %s", tc.name, w.Code, w.Body)
+				}
+				var got ComAtprotoRepoUploadBlobResponse
+				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				want, err := rawCID(payload)
+				if err != nil || got.Blob.Ref.Link != want.String() || got.Blob.Size != len(payload) {
+					t.Errorf("%s: %+v, want %s, %v", tc.name, got, want, err)
+				}
+				var parts []models.BlobPart
+				if err := s.db.Raw(t.Context(), "SELECT p.* FROM blobs b JOIN blob_parts p ON p.blob_id = b.id WHERE b.cid = ? ORDER BY p.idx", nil, want.Bytes()).Scan(&parts).Error; err != nil {
+					t.Fatal(err)
+				}
+				var stored []byte
+				for i, part := range parts {
+					if part.Idx != i || i < len(parts)-1 && len(part.Data) != blockSize {
+						t.Errorf("%s: part %d is number %d and has %d bytes", tc.name, i, part.Idx, len(part.Data))
+					}
+					stored = append(stored, part.Data...)
+				}
+				if !bytes.Equal(stored, payload) {
+					t.Errorf("%s: %d bytes are stored, and other ones", tc.name, len(stored))
+				}
+				if left, err := os.ReadDir(dir); dir != missing && (err != nil || len(left) != 0) {
+					t.Errorf("%s left %v, %v", tc.name, left, err)
+				}
+			}
+		}
+	})
+}
+
+type readerFunc func(p []byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
 func TestUploadBlobS3Publication(t *testing.T) {
 	isolateAWSEnv(t)
 	for _, tc := range []struct {
@@ -240,6 +347,9 @@ func TestUploadBlobS3Publication(t *testing.T) {
 				}
 				switch r.Method {
 				case http.MethodPut:
+					if s.readAheads.memory.Load() != 0 {
+						t.Error("the PUT reads from memory that others will use")
+					}
 					data, err := io.ReadAll(r.Body)
 					if err != nil {
 						t.Error(err)
@@ -266,7 +376,7 @@ func TestUploadBlobS3Publication(t *testing.T) {
 			c.Set("repo", mustRepoActor(t, s, acct.Did))
 			c.SetRequest(c.Request().WithContext(ctx))
 			c.Request().Body = io.NopCloser(bytes.NewReader(payload))
-			c.Request().ContentLength = -1
+			c.Request().ContentLength = int64(len(payload))
 			if tc.uncertainCommit {
 				sqlDB, err := s.db.Client().DB()
 				if err != nil {

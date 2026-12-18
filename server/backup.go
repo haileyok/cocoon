@@ -335,17 +335,28 @@ func (s *Server) backupRoutine(ctx context.Context) {
 		return
 	}
 
-	ticker := time.NewTicker(time.Hour)
-	defer ticker.Stop()
-	if !known || time.Since(last) > time.Hour {
-		s.doBackup(ctx)
+	next := time.Now()
+	if known && time.Since(last) <= backupInterval {
+		next = next.Add(backupInterval)
 	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			s.doBackup(ctx)
+		case <-time.After(time.Until(next)):
+		}
+		start := time.Now()
+		s.doBackup(ctx)
+		took := time.Since(start)
+		next = start.Add(max(backupInterval, 2*took))
+		if 2*took > backupInterval && ctx.Err() == nil {
+			logger.Info("the backup took long, so the next one waits as long", "took", took.Round(time.Second).String(), "next_backup", next.UTC().Format(time.RFC3339))
 		}
 	}
 }
+
+// backupInterval is the time from the start of one backup to that of the next.
+// It gets longer if the backup, failed or not, took more than half of it, so that
+// there is a break as long as that. While SQLite copies the database, the WAL can't
+// start over, and grows by everything that is written.
+const backupInterval = time.Hour

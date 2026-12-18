@@ -234,6 +234,26 @@ func TestUploadBeforeImportIsTethered(t *testing.T) {
 	}
 }
 
+// An upload that has to index the records first counts those that name it.
+func TestUploadWithIncompleteBlobIndex(t *testing.T) {
+	s, account := blobVerifyServer(t)
+	c := cbor.ComputeCID(cbor.CodecRaw, []byte(pngPayload))
+	root, blocks, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/one"}, imageRecord(c, "image/png", int64(len(pngPayload))))
+	if code, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, blocks))); code != 200 {
+		t.Fatalf("import: %d %s", code, msg)
+	}
+	for _, table := range []string{"public_blob_refs", "public_blob_indices"} {
+		if err := s.db.Exec(t.Context(), "DELETE FROM "+table, nil).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	uploadAs(t, s, account, pngPayload, "image/png")
+	var blob models.Blob
+	if err := s.db.Client().Where("did = ?", account.Did).First(&blob).Error; err != nil || blob.RefCount != 1 || blob.Untethered {
+		t.Fatalf("ref_count %d, untethered %t, %v; want 1 and false", blob.RefCount, blob.Untethered, err)
+	}
+}
+
 func carriedOverMissingCount(t *testing.T) float64 {
 	t.Helper()
 	var m dto.Metric
