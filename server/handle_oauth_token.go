@@ -423,29 +423,37 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 
 		sessionLifetime, refreshLifetime := oauth.GetSessionLifetimes(oauthToken)
 		checkedAt := time.Now()
-		notRotated := errors.New("refresh token was not rotated")
-		err = s.db.Transaction(ctx, func(tx *db.DB) error {
-			result := tx.Exec(ctx, `UPDATE oauth_tokens
+		storedAuth, err := provider.StoredJSON(oauthToken.ClientAuth)
+		if err != nil {
+			return rejectRefresh(serverError("Unable to store client authentication", err))
+		}
+		storedParams, err := provider.StoredJSON(oauthToken.Parameters)
+		if err != nil {
+			return rejectRefresh(serverError("Unable to store session parameters", err))
+		}
+		rotated := false
+		err = s.evtpersister.storeShared(ctx, len(storedAuth)+len(storedParams)+len(accessString), func(ctx context.Context, tx *db.DB) error {
+			// A token that was used or revoked meanwhile changes nothing here, and isn't
+			// an error: others are stored in the same transaction.
+			changed, err := tx.Do(ctx, `UPDATE oauth_tokens
 				SET token = ?, refresh_token = ?, expires_at = ?, updated_at = ?, parameters = ?, client_auth = ?, requested_scope = ?
 				WHERE refresh_token = ? AND created_at >= ? AND updated_at >= ?
 				AND EXISTS (SELECT 1 FROM repos WHERE did = ? AND session_version = ?)`,
-				nil, accessString, nextRefreshToken, eat, now, oauthToken.Parameters, oauthToken.ClientAuth, oauthToken.RequestedScope, req.RefreshToken,
+				accessString, nextRefreshToken, eat, now, storedParams, storedAuth, oauthToken.RequestedScope, req.RefreshToken,
 				checkedAt.Add(-sessionLifetime), checkedAt.Add(-refreshLifetime), oauthToken.Sub, oauthToken.SessionVersion)
-			if result.Error != nil {
-				return result.Error
-			}
-			if result.RowsAffected != 1 {
-				return notRotated
+			if rotated = changed == 1; err != nil || !rotated {
+				return err
 			}
 			// Record the superseded token with the rotation, so new
 			// credentials are never issued without replay detection.
-			return tx.Create(ctx, &provider.OauthUsedRefreshToken{TokenHash: refreshHash, OauthTokenID: oauthToken.ID}, nil).Error
+			_, err = tx.Do(ctx, "INSERT INTO oauth_used_refresh_tokens (token_hash, oauth_token_id) VALUES (?, ?)", refreshHash, oauthToken.ID)
+			return err
 		})
-		if errors.Is(err, notRotated) {
-			return rejectRefresh(invalidGrant("Invalid refresh token"))
-		}
 		if err != nil {
 			return rejectRefresh(serverError("Unable to rotate token", err))
+		}
+		if !rotated {
+			return rejectRefresh(invalidGrant("Invalid refresh token"))
 		}
 
 		// prob not needed

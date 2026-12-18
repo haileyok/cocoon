@@ -28,12 +28,12 @@ func (ca *ClientAuth) Scan(value any) error {
 }
 
 func (ca ClientAuth) Value() (driver.Value, error) {
-	return marshalStored(ca)
+	return StoredJSON(ca)
 }
 
-// marshalStored is json.Marshal without its escapes for HTML, which make six
-// bytes of each "&", "<" and ">".
-func marshalStored(v any) ([]byte, error) {
+// StoredJSON is how a ClientAuth or a ParRequest is stored: json.Marshal without
+// its escapes for HTML, which make six bytes of each "&", "<" and ">".
+func StoredJSON(v any) ([]byte, error) {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
@@ -71,7 +71,7 @@ func (opr *ParRequest) Scan(value any) error {
 }
 
 func (opr ParRequest) Value() (driver.Value, error) {
-	return marshalStored(opr)
+	return StoredJSON(opr)
 }
 
 type OauthToken struct {
