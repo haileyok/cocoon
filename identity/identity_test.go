@@ -19,6 +19,7 @@ import (
 
 	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/untrusted"
 )
 
 func TestNormalizePlcURL(t *testing.T) {
@@ -222,7 +223,7 @@ func TestPassportPublicWebFetches(t *testing.T) {
 					http.Redirect(w, r, "https://127.0.0.1/document", http.StatusFound)
 					return
 				case "oversized":
-					fmt.Fprint(w, `{"id":"`+did+`"}`+strings.Repeat(" ", helpers.SafeFetchClientMaxBodyBytes))
+					fmt.Fprint(w, `{"id":"`+did+`"}`+strings.Repeat(" ", untrusted.MaxText))
 					return
 				}
 				json.NewEncoder(w).Encode(DidDoc{Id: did})
@@ -282,7 +283,7 @@ func TestPassportPlcFetchLimits(t *testing.T) {
 				case "redirect":
 					http.Redirect(w, r, target.URL, http.StatusFound)
 				case "oversized":
-					json.NewEncoder(w).Encode(DidDoc{Id: strings.Repeat("x", helpers.SafeFetchClientMaxBodyBytes+1)})
+					json.NewEncoder(w).Encode(DidDoc{Id: strings.Repeat("x", untrusted.MaxText+1)})
 				case "cancel":
 					<-r.Context().Done()
 				}

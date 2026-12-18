@@ -687,7 +687,7 @@ func New(args *Args) (*Server, error) {
 		},
 		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,
-		passport:      identity.NewPassport(nil, identity.NewMemCache(10_000), identity.WithPlcURL(plcURL)),
+		passport:      identity.NewPassport(nil, identity.NewMemCache(10_000, args.FallbackProxy, args.ModProxy, args.ReportProxy), identity.WithPlcURL(plcURL)),
 		scopeResolver: scopes.NewLexiconResolverWithPLCURL(plcURL),
 
 		dbName:   args.DbName,
@@ -703,9 +703,9 @@ func New(args *Args) (*Server, error) {
 				Logger: args.Logger.With("component", "oauth-client-manager"),
 			},
 			DpopManagerArgs: dpop.ManagerArgs{
-				NonceSecret: loadNonceSecret(nonceSecretPath, logger),
 				Logger:      args.Logger.With("component", "dpop-manager"),
 				Hostname:    args.Hostname,
+				ProofMemory: proofMemory(db.MemoryRoom()),
 			},
 		}),
 		spacesMigration:   newSpacesMigrationPublisher(args.SpacesMigration),

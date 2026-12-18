@@ -15,6 +15,7 @@ import (
 
 	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -367,12 +368,12 @@ func FetchDidDoc(ctx context.Context, cli *http.Client, plcURL, did string) (*Di
 		return nil, &FetchStatusError{StatusCode: resp.StatusCode, Did: did, URL: ustr}
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := untrusted.Read(resp.Body)
 	if err != nil {
 		return nil, err
 	}
 	var diddoc DidDoc
-	if err := json.Unmarshal(body, &diddoc); err != nil {
+	if err := untrusted.Decode(ctx, len(body), func() error { return json.Unmarshal(body, &diddoc) }); err != nil {
 		return nil, err
 	}
 	if diddoc.Id != did {

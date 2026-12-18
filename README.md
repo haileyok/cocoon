@@ -177,6 +177,8 @@ An address that sends 30 wrong admin passwords within five minutes, or 300 withi
 
 Each request that the admin password was accepted for is logged as `admin password used`, with its `method`, the `accounts` it named, the client's `ip` and the response's `status`.
 
+Each request of an OAuth app carries a proof that is good for one use. Cocoon remembers used proofs for up to three minutes, in at most a sixteenth of the memory that is free when it starts (never less than 16 MB or more than 96, and only as much as it needs; after a busy time it gives that memory back with the next such request). Of 1 GB that is enough for about 16,000 such requests a second. Beyond that they get a `503`, and a line in the log says so once a minute. Used proofs are only kept in memory, so after a restart no proof from before is accepted: each app is told so once and repeats its request.
+
 > **Upgrading with `unix:` from v0.16.0 or later**: those versions gave every request on the socket the same, empty client IP, so the per-IP limits applied to the whole server whatever the proxy sent. Cocoon now trusts the proxy's `X-Forwarded-For`, so check the proxy configuration before upgrading. A proxy that passes a client's header through unchanged now lets each request choose its own client IP.
 
 > **Note**: The bundled Docker Compose files set `COCOON_ADDR` to `:8080` and proxy and health-check over TCP. To use a socket there, override `COCOON_ADDR`, share a socket directory between the Cocoon and Caddy containers, point Caddy at `unix//path/to/socket`, and change the health check.

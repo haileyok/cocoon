@@ -120,7 +120,9 @@ func (p *Provider) consumeAssertion(pool int, clientID string, auth *ClientAuth)
 	if auth == nil || auth.Method != "private_key_jwt" {
 		return nil
 	}
-	unique, err := p.clientAuthReplay.Unique(pool, clientID, clientAssertionReplayKey(clientID, auth.Jti), clientAssertionReplayTTL(auth.Exp, time.Now()))
+	now := p.now()
+	until := now.Add(max(clientAssertionReplayTTL(auth.Exp, now), time.Second))
+	unique, err := p.clientAuthReplay.Unique(pool, clientID, clientAssertionReplayKey(clientID, auth.Jti), assertionGeneration(until))
 	if err != nil {
 		return fmt.Errorf("client assertion refused: %w", err)
 	}
@@ -142,7 +144,8 @@ func clientAssertionReplayKey(clientID, jti string) string {
 // exp plus the same skew.
 func clientAssertionReplayTTL(exp *float64, now time.Time) time.Duration {
 	ttl := constants.ClientAssertionMaxAge + constants.ClientAssertionClockSkew
-	if exp != nil {
+	// One that is later doesn't count, and may be too large for an int64.
+	if exp != nil && *exp < float64(now.Add(ttl).Unix()) {
 		untilExp := time.Unix(int64(*exp), 0).Add(constants.ClientAssertionClockSkew).Sub(now)
 		if untilExp < ttl {
 			ttl = untilExp
@@ -178,7 +181,7 @@ func (p *Provider) Authenticate(_ context.Context, req AuthenticateClientRequest
 		if err != nil {
 			return nil, err
 		}
-		if err := checkAssertionClaims(claims, metadata.ClientID, p.Issuer(), time.Now()); err != nil {
+		if err := checkAssertionClaims(claims, metadata.ClientID, p.Issuer(), p.now()); err != nil {
 			return nil, err
 		}
 		kid, ok := header["kid"].(string)

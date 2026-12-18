@@ -293,16 +293,22 @@ func schemaError(issues []issue) error {
 	if len(issues) == 0 {
 		return nil
 	}
-	var messages []string
+	var text strings.Builder
 	for _, i := range issues {
 		if i.message == invalidURL {
 			return &documentError{reason: invalidURL}
+		}
+		if text.Len() > maxErrorText {
+			continue // more is never said, see unobtainable
 		}
 		of := ""
 		if i.path != "" {
 			of = ` of "` + i.path + `"`
 		}
-		messages = append(messages, "Validation"+of+" failed with error: "+i.message)
+		if text.Len() > 0 {
+			text.WriteByte(' ')
+		}
+		text.WriteString("Validation" + of + " failed with error: " + i.message)
 	}
-	return &documentError{reason: strings.Join(messages, " ")}
+	return &documentError{reason: text.String()}
 }

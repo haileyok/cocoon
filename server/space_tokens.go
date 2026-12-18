@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
@@ -77,9 +78,13 @@ func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 			// answers BadJwt ("Invalid <type> token: ..."). Returned as is,
 			// verifySpaceToken does the same here. BadJwtIss stays for the
 			// rest.
+			// The same goes for a document that is too large.
 			var mismatch *identity.DidDocIdMismatchError
 			if errors.As(err, &mismatch) {
 				return "", err
+			}
+			if errors.Is(err, gttp.ErrResponseTooLarge) {
+				return "", errors.New("Response too large")
 			}
 			return "", errAuthRequired("BadJwtIss", "could not resolve DID: %s", iss)
 		}
@@ -360,7 +365,9 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 	input := []byte(parts[0] + "." + parts[1])
 	key := func(fresh bool) (atcrypto.PublicKey, error) {
 		doc, err := s.fetchDidDoc(ctx, did, fresh)
-		if err != nil {
+		if errors.Is(err, gttp.ErrResponseTooLarge) {
+			return nil, fmt.Errorf("resolving the issuer of a service token: %w", err) // a 500, as in the reference
+		} else if err != nil {
 			return nil, errAuthRequired("", "could not resolve iss did")
 		}
 		didKey, ok := didDocKey(doc, keyID)

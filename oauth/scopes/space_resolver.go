@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/lexsyntax"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -19,33 +19,9 @@ type SpaceTypeResolver interface {
 
 // ResolveSpaceCollections resolves a space type's declared collections.
 func (r *LexiconResolver) ResolveSpaceCollections(ctx context.Context, nsidStr string) ([]string, error) {
-	key := "space:" + nsidStr
-	r.mu.Lock()
-	if e, ok := r.spaceCache[key]; ok && time.Now().Before(e.expires) {
-		r.mu.Unlock()
-		return e.collections, e.err
-	}
-	r.mu.Unlock()
-
-	cols, err := r.resolveSpace(ctx, nsidStr)
-	ttl := r.posTTL
-	if err != nil {
-		ttl = r.negTTL
-	}
-	r.mu.Lock()
-	if r.spaceCache == nil {
-		r.spaceCache = map[string]spaceCacheEntry{}
-	}
-	r.spaceCache[key] = spaceCacheEntry{collections: cols, err: err, expires: time.Now().Add(ttl)}
-	r.mu.Unlock()
-	return cols, err
-}
-
-type spaceCacheEntry struct {
-	collections []string
-	permissions []*SpacePermission
-	err         error
-	expires     time.Time
+	return lookup(ctx, r.cache, "space:"+nsidStr, r.posTTL, r.negTTL, func() ([]string, error) {
+		return r.resolveSpace(ctx, nsidStr)
+	})
 }
 
 func (r *LexiconResolver) resolveSpace(ctx context.Context, nsidStr string) ([]string, error) {
@@ -57,7 +33,8 @@ func (r *LexiconResolver) resolveSpace(ctx context.Context, nsidStr string) ([]s
 	if err != nil {
 		return nil, fmt.Errorf("could not resolve space type %q: %w", nsidStr, err)
 	}
-	data, err := lexdata.ParseJSON(record)
+	var data map[string]any
+	err = untrusted.Decode(ctx, len(record), func() (err error) { data, err = lexdata.ParseJSON(record); return err })
 	if err != nil {
 		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
 	}
