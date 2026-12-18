@@ -4,22 +4,22 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
-	"time"
 
 	"github.com/haileyok/cocoon/internal/untrusted"
 )
 
 const userAgent = "Cocoon (+https://github.com/haileyok/cocoon)"
 
-// cacheLimits are what is kept of clients' metadata, and as much again of their keys.
+// cacheLimits are what is kept of clients' metadata, and as much again of their keys, and
+// of both for clients in use.
 // Real ones take a few KB. One that isn't kept is fetched each time.
 var cacheLimits = untrusted.Limits{Entries: 500, Bytes: 16 << 20, EntryBytes: 128 << 10}
 
 type Manager struct {
-	cli           *http.Client
-	logger        *slog.Logger
-	jwksCache     *untrusted.Cache[[]Key]
-	metadataCache *untrusted.Cache[*Metadata]
+	cli      *http.Client
+	logger   *slog.Logger
+	keys     *documents[[]Key]
+	metadata *documents[*Metadata]
 }
 
 type ManagerArgs struct {
@@ -37,10 +37,10 @@ func NewManager(args ManagerArgs) *Manager {
 	}
 
 	return &Manager{
-		cli:           withoutRedirects(args.Cli),
-		logger:        args.Logger,
-		jwksCache:     untrusted.NewCache[[]Key](cacheLimits),
-		metadataCache: untrusted.NewCache[*Metadata](cacheLimits),
+		cli:      withoutRedirects(args.Cli),
+		logger:   args.Logger,
+		keys:     newDocuments[[]Key](keysFor),
+		metadata: newDocuments[*Metadata](metadataFor),
 	}
 }
 
@@ -85,23 +85,19 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 
 	// The document is looked up, cached and checked under the URL's normal form,
 	// as in the reference. The client is still known by the id it sent.
-	metadata, ok := cm.metadataCache.Get(u.href())
-	if !ok {
+	metadata, err := cm.metadata.get(ctx, u.href(), func(ctx context.Context) (metadata *Metadata, err error) {
 		b, err := cm.fetchDocument(ctx, u, true)
 		if err != nil {
 			return nil, err
 		}
-
 		err = untrusted.Decode(ctx, len(b), func() (err error) { metadata, err = parseMetadata(u.href(), b); return err })
 		if err != nil {
 			return nil, err
 		}
-		if err := validateForClientID(u, metadata); err != nil {
-			return nil, err
-		}
-
-		kept, n := untrusted.Compact(metadata)
-		cm.metadataCache.Put(u.href(), kept, n, 10*time.Minute)
+		return metadata, validateForClientID(u, metadata)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	if metadata.ClientID != clientId {
@@ -113,23 +109,32 @@ func (cm *Manager) getClientMetadata(ctx context.Context, clientId string) (*Met
 }
 
 func (cm *Manager) getClientKeys(ctx context.Context, jwksURI string) ([]Key, error) {
-	if keys, ok := cm.jwksCache.Get(jwksURI); ok {
-		return keys, nil
+	return cm.keys.get(ctx, jwksURI, func(ctx context.Context) (keys []Key, err error) {
+		u, err := parseWebURL(jwksURI)
+		if err != nil {
+			return nil, &documentError{reason: "Invalid URL"}
+		}
+		b, err := cm.fetchDocument(ctx, u, false)
+		if err != nil {
+			return nil, err
+		}
+		err = untrusted.Decode(ctx, len(b), func() (err error) { keys, err = parseJWKS(b); return err })
+		return keys, err
+	})
+}
+
+// InUse says that a user of this server has a session with the client, or a code for one.
+// Its documents are then not pushed out by those of clients that anyone can name.
+func (cm *Manager) InUse(clientId string) {
+	if _, ok := parseLoopbackClientID(clientId); ok {
+		return
 	}
-	u, err := parseWebURL(jwksURI)
+	u, err := parseClientID(clientId)
 	if err != nil {
-		return nil, &documentError{reason: "Invalid URL"}
+		return
 	}
-	b, err := cm.fetchDocument(ctx, u, false)
-	if err != nil {
-		return nil, err
+	cm.metadata.use(u.href())
+	if metadata, _, _ := cm.metadata.known(u.href()); metadata != nil && metadata.JWKSURI != nil {
+		cm.keys.use(*metadata.JWKSURI)
 	}
-	var keys []Key
-	err = untrusted.Decode(ctx, len(b), func() (err error) { keys, err = parseJWKS(b); return err })
-	if err != nil {
-		return nil, err
-	}
-	kept, n := untrusted.Compact(keys)
-	cm.jwksCache.Put(jwksURI, kept, n, 5*time.Minute)
-	return keys, nil
 }

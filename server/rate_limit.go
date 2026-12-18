@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/xrpc"
+	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/labstack/echo/v4"
 )
 
@@ -193,12 +194,12 @@ var (
 	// parBytesLimit is for the bytes that PARs from one address leave in the
 	// database. An ordinary one leaves about 1 KB, but it can be 100 KB.
 	parBytesLimit = rateLimit{5 * time.Minute, 12 << 20}
+	// clientFetchLimit is for the clients' documents that requests from one
+	// address have this server fetch, at any of the endpoints. Anyone can ask
+	// for any URL. An app that is in use here is fetched every few minutes,
+	// however many requests it makes, so there is no limit for those.
+	clientFetchLimit = rateLimit{time.Minute, 60}
 )
-
-// Limits for each request to the other OAuth endpoints, per client IP per
-// oauthLimitWindow. They bound how fast one address can add entries to the
-// OAuth DPoP and client assertion replay caches.
-const oauthLimitWindow = time.Minute
 
 // oauthLimiterMaxKeys caps the addresses (IPv4) and /64s (IPv6) each OAuth
 // limiter tracks, and separately the /48s, about 200 bytes each. At the cap
@@ -206,19 +207,18 @@ const oauthLimitWindow = time.Minute
 // a single /48 holds 65k /64s, so failing closed would let one host refuse
 // every address it had not seen recently. Cycling through more /64s than the
 // cap resets each one's count, but every /64 is also counted against its
-// /48. The endpoints share the /48 tier, so resetting a /48's count by
-// eviction would take about a third of the cap in other /48s (33.4k), each
-// sending to all of them.
+// /48. The two limits of a pool share its /48 tier, so resetting a /48's
+// count by eviction would take half the cap in other /48s (50k), each
+// counted for both.
 const oauthLimiterMaxKeys = 100_000
 
-var oauthEndpointLimits = map[string]int{
-	"token":  60,
-	"revoke": 30,
-}
+// parLimiterMaxClients caps the apps that are tracked. Whoever has a key for
+// this many can do without having their counts reset.
+const parLimiterMaxClients = 10_000
 
 // oauthLimiter counts for the limits above. The windows of a pool's rules are
-// the same length, and the keys of apps, which anyone can have many of, are
-// kept from pushing out those of addresses.
+// the same length. Apps, which anyone can have many of, have a pool of their
+// own, so that they don't push out addresses.
 type oauthLimiter struct {
 	minute, parAddresses, parClients limitPool
 }
@@ -238,7 +238,7 @@ func (l *oauthLimiter) allowPar(ip string, now time.Time) bool {
 func (l *oauthLimiter) allowStored(clientID string, provedKey bool, size int, ip string, now time.Time) bool {
 	if provedKey {
 		id := sha256.Sum256([]byte(clientID)) // which can be long
-		if !l.parClients.allow(limitRule{limits: []rateLimit{parClientLimit}, maxKeys: oauthLimiterMaxKeys}, string(id[:16]), now) {
+		if !l.parClients.allow(limitRule{limits: []rateLimit{parClientLimit}, maxKeys: parLimiterMaxClients}, string(id[:16]), now) {
 			return false
 		}
 	}
@@ -262,19 +262,16 @@ func (s *Server) parRateLimit(next echo.HandlerFunc) echo.HandlerFunc {
 	}
 }
 
-// oauthRateLimit limits requests to an OAuth endpoint per client IP. The
-// endpoints share one pool, keyed by endpoint and address.
-func (s *Server) oauthRateLimit(endpoint string) echo.MiddlewareFunc {
-	limit, ok := oauthEndpointLimits[endpoint]
-	if !ok {
-		panic("no OAuth rate limit for " + endpoint)
-	}
-	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(e echo.Context) error {
-			if !s.oauthLimits.allow(rateLimit{oauthLimitWindow, limit}, endpoint, e.RealIP(), s.limitNow()) {
-				return oauthLimited(e)
-			}
-			return next(e)
-		}
+// limitClientFetches limits the clients' documents that are fetched for a
+// client IP. What needs none is not limited at the token endpoint or for
+// revocation, as in the reference: an app's server refreshes the sessions of
+// all its users from one address.
+func (s *Server) limitClientFetches(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		ctx := client.WithFetchLimit(e.Request().Context(), func() bool {
+			return s.oauthLimits.allow(clientFetchLimit, "fetch", e.RealIP(), s.limitNow())
+		})
+		e.SetRequest(e.Request().WithContext(ctx))
+		return next(e)
 	}
 }

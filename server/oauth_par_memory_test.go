@@ -14,6 +14,8 @@ import (
 // What a pushed authorization request leaves in the replay caches doesn't grow with its
 // client_id, neither for its DPoP proof nor for a client assertion.
 func TestParLeavesLittleInMemory(t *testing.T) {
+	setLimit(t, &parPublicLimit, 1000)
+	setLimit(t, &parBytesLimit, 100<<20)
 	s := newTestServer(t)
 	attachOauthProvider(t, s)
 	heap := func() int64 {

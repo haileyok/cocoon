@@ -116,5 +116,6 @@ func (s *Server) recordTokenCredentials(e echo.Context, proof *dpop.Proof, sub, 
 	if err := s.oauthProvider.ConsumeTokenAssertion(clientID, auth); err != nil {
 		return true, replayRecordError(e, err)
 	}
+	s.oauthProvider.ClientManager.InUse(clientID)
 	return false, nil
 }
