@@ -1704,6 +1704,21 @@ func TestUnreadableRowOfNobody(t *testing.T) {
 	}
 }
 
+// If an account has come to the DID of a row that was to be given back, the row is its own.
+func TestDontGiveAwayAnothersRow(t *testing.T) {
+	s, did := busyRepo(t, 10)
+	mustPack(t, s, did, 8, false, 1)
+	other := s.createTestAccount(t, "bob.pds.test")
+	s.seedGenesisRepo(t, other.Did, other.SigningKey)
+	if err := s.unpackMisnamed(t.Context(), s.db, did, other.Did); err == nil {
+		t.Error("it says that the row was given back")
+	}
+	if n := countRows(t, s, "SELECT COUNT(*) FROM recent_blocks"); n != 1 {
+		t.Error("the row is gone")
+	}
+	checkWhole(t, s, did)
+}
+
 // The owner of a row with a damaged DID can write while its blocks are given back. That
 // waits, as the write finds no row and makes a new commit out of the blocks that it found.
 func TestGiveRowBackBesideWrite(t *testing.T) {

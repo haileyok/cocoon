@@ -213,9 +213,9 @@ func (s *Server) unpackRowOf(ctx context.Context, tx *db.DB, rowDID, did string)
 	if err := tx.Raw(ctx, "SELECT did, root FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
 		return err
 	}
-	if repo.Did == "" && did == rowDID {
+	if repo.Did == "" || did != rowDID {
 		// An older version has deleted the account, or the row's DID is damaged. The commit
-		// in the row has it too.
+		// in the row has it too. If it isn't did's any more, it stays.
 		owner, err := rowOwner(row)
 		if err != nil {
 			return fmt.Errorf("%w: %w", errNobodysRow, err)
@@ -432,8 +432,8 @@ const (
 	unpackReport = time.Minute
 )
 
-// unpackAll returns how many accounts still have a row that an older version would miss. Unless alone is set, it leaves the
-// disk and the write lock to others for half of the time.
+// unpackAll returns how many accounts still have a row that an older version would miss.
+// Unless alone is set, it leaves the disk and the write lock to others for half of the time.
 func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err error) {
 	// It logs what it does, but not each query that a slow disk takes long for.
 	d := db.NewDB(s.db.Client().Session(&gorm.Session{Logger: gormlogger.Discard}))
