@@ -81,4 +81,5 @@ date -u +"%FT%TZ, server on CPUs $CPUS, load on $LOAD_CPUS, ${DUR} a run"
 hook=(); [[ -z ${HOOK:-} ]] || hook=(HOOK="$HOOK"); [[ -z ${ANSWERS:-} ]] || hook=(HOOK="$PWD/perf/answers.py ask")
 perf/net.sh env BY=lines.sh FROM="$FROM" "${hook[@]}" "${only[@]}" perf/pt.sh "$tag" "$rounds" "$lines" "${args[@]}"
 [[ -z ${ANSWERS:-} ]] || for b in "$@"; do echo "ref and ${b%%=*}:"; python3 -I perf/answers.py compare ref "${b%%=*}"; done
-python3 -I perf/lines.py "$out" | tee "$out.md"
+python3 -I perf/lines.py "$out" >"$out.md"
+cat "$out.md"

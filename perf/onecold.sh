@@ -8,6 +8,9 @@
 #
 # Environment: CORES, NOREF, FROM, LINES_ as in onecore.sh, and
 #   GETS, LISTS, CREATES   how many requests of each (default 15000, 4000, 4000)
+#   WARM=1   creates only, once 9,000 of them have brought in what is needed often: 10,000
+#            with 32 clients, 5,000 with one
+#   SYNCS=1  count the syncs of each run and their time, see syncs.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $# -ge 3 ]] || { sed -n 2,12p "$0"; exit 2; }
@@ -27,6 +30,7 @@ for l in "getRecord-cold|cold-gets|32|-keys=$K/run/keys-100k.txt|-n=${GETS:-1500
 	"createRecord-cold|same-creates|32|-n=${CREATES:-4000}"; do
 	[[ ${l%%|*} =~ ${LINES_:-.} ]] && lines+=" $l"
 done
+[[ -z ${WARM:-} ]] || lines=' first|same-creates|32|-n=9000 createRecord|same-creates|32|-from=9000|-n=10000 createRecord|same-creates|1|-from=19000|-n=5000'
 args=() out=$RUN_DIR/results/$tag
 [[ ${NOREF:-} ]] || args+=(ref=ref@ref-100k)
 for b in "$@"; do
@@ -35,7 +39,13 @@ for b in "$@"; do
 	[[ $b != full* ]] || declare -x "ENV_${b%%=*}=COCOON_SQLITE_SYNCHRONOUS_FULL=true $(v=ENV_${b%%=*}; echo "${!v:-}")"
 done
 perf/net.sh stop
-trap 'perf/net.sh stop' EXIT
+trap 'perf/net.sh stop; [[ -z ${syncs:-} ]] || kill "$syncs"' EXIT
+if [[ ${SYNCS:-} ]]; then
+	perf/syncs.sh & syncs=$!
+	export LOADGEN_FLAGS="-window $RUN_DIR/window"
+fi
 date -u +"%FT%TZ, server on CPUs $CPUS, load on $LOAD_CPUS, $MEM_LIMIT"
 perf/net.sh env BY=lines.sh FROM="$FROM" HOOK="$PWD/perf/evict.sh" perf/pt.sh "$tag" "$rounds" "$lines" "${args[@]}"
-python3 -I perf/lines.py "$out" | tee "$out.md"
+python3 -I perf/lines.py "$out" >"$out.md"
+cat "$out.md"
+[[ -z ${SYNCS:-} ]] || tail -n +1 "$out"/*.syncs
