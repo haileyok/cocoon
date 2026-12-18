@@ -350,18 +350,26 @@ func (s *Server) pruneOauthTokens(ctx context.Context, now time.Time) (int64, er
 			EXCEPT SELECT id FROM oauth_tokens WHERE id >= ? AND id < ?`, nil, first, end, first, end).Scan(&gone).Error; err != nil {
 			return total, err
 		}
-		if len(gone) > 0 {
-			if _, err := deleteInSteps(ctx, s.db, oauthPruneBatchSize, func(tx *db.DB, n int) (int64, error) {
-				res := tx.Exec(ctx, `DELETE FROM oauth_used_refresh_tokens WHERE token_hash IN
-					(SELECT u.token_hash FROM oauth_used_refresh_tokens u WHERE u.oauth_token_id IN ?
-					AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.id = u.oauth_token_id) LIMIT ?)`, nil, gone, n)
-				return res.RowsAffected, res.Error
-			}); err != nil {
-				return total, err
-			}
+		if err := s.deleteUsedRefreshTokens(ctx, gone); err != nil {
+			return total, err
 		}
 	}
 	return total, nil
+}
+
+// deleteUsedRefreshTokens deletes the used refresh tokens of the sessions,
+// except those of a session that exists.
+func (s *Server) deleteUsedRefreshTokens(ctx context.Context, sessions []int64) error {
+	if len(sessions) == 0 {
+		return nil
+	}
+	_, err := deleteInSteps(ctx, s.db, oauthPruneBatchSize, func(tx *db.DB, n int) (int64, error) {
+		res := tx.Exec(ctx, `DELETE FROM oauth_used_refresh_tokens WHERE token_hash IN
+			(SELECT u.token_hash FROM oauth_used_refresh_tokens u WHERE u.oauth_token_id IN ?
+			AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.id = u.oauth_token_id) LIMIT ?)`, nil, sessions, n)
+		return res.RowsAffected, res.Error
+	})
+	return err
 }
 
 // pruneOauthAuthorizationRequests deletes authorization requests that can no
