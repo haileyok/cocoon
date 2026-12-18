@@ -65,11 +65,8 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 			err = gone
 		}
 	}
-	if errors.Is(err, errCutOff) {
-		e.Response().Header().Set("Retry-After", "60")
-	}
 	if err != nil {
-		return xrpc.Write(e, err)
+		return writeReadAheadError(e, err)
 	}
 	if e.Request().Method == http.MethodHead {
 		// The size isn't known without reading it all.

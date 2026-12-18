@@ -12,11 +12,14 @@ import (
 	"html/template"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/smtp"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -148,10 +151,10 @@ type Server struct {
 	// registered by tapping them. Nil when no Yubico API key is configured.
 	yubiCloud *yubicloud.Client
 
-	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
+	repoWriteLocks keyedMutexes // by DID; shared by writes and imports
 	repoGates      repoGates
-	// handleUpdateLocks: DID -> *sync.Mutex; one handle update per account.
-	handleUpdateLocks sync.Map
+	// handleUpdateLocks, by DID: one handle update per account.
+	handleUpdateLocks keyedMutexes
 	// handleLocks: one signup or update at a time that claims a handle, so
 	// that none publishes in PLC a handle another is about to take.
 	handleLocks keyedLocks
@@ -934,6 +937,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
+		&models.RepeatedRecord{},
 		&models.Record{},
 		&models.PublicBlobRef{},
 		&models.PublicBlobIndex{},
@@ -1096,6 +1100,14 @@ func listenUnix(ctx context.Context, path string, probe func(path string) error)
 
 func (s *Server) Serve(ctx context.Context) error {
 	logger := s.logger.With("name", "Serve")
+	// The server keeps so little in memory that the garbage collector would run
+	// after every few MB of requests. These bytes are never touched and so take no
+	// memory, but they count: it lets as much more pile up first. GOMEMLIMIT
+	// counts them too, so not with one.
+	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
+		gcFloor := make([]byte, 16<<20)
+		defer runtime.KeepAlive(gcFloor)
+	}
 
 	s.addRoutes()
 

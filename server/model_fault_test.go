@@ -58,6 +58,17 @@ func faultCases() []faultCase {
 			{Action: "update", Key: 1, Val: 3}, {Action: "create", Key: 3, Val: 1, Blobs: []int{1}}, {Action: "delete", Key: 3},
 			{Action: "create", Coll: 1, Key: 3, Val: 2, Blobs: []int{0}}, {Action: "delete", Coll: 1, Key: 3},
 		}}},
+		{name: "first write", prep: func(w *world, a *mAccount) { active(w, a); uploaded(w, a); present(w, a); w.uncheck(a) }, op: mOp{Kind: "put", Writes: single("put", 1, 2)}},
+		{name: "write of an equal record", prep: func(w *world, a *mAccount) {
+			active(w, a)
+			absent(w, a)
+			w.quiet("put", single("put", 4, 1)...)
+		}, op: mOp{Kind: "create", Writes: single("create", 1, 1)}},
+		{name: "delete of an equal record", prep: func(w *world, a *mAccount) {
+			active(w, a)
+			w.quiet("put", single("put", 4, 1)...)
+			w.quiet("put", single("put", 1, 1)...)
+		}, op: mOp{Kind: "delete", Writes: single("delete", 1, 0)}},
 		{name: "write while deactivated", prep: func(w *world, a *mAccount) { uploaded(w, a); present(w, a); inactive(w, a) }, op: mOp{Kind: "put", Writes: single("put", 1, 2, 1)}},
 		{name: "repair", prep: func(w *world, a *mAccount) { active(w, a); uploaded(w, a); present(w, a); w.quiet("break-tree") }, op: mOp{Kind: "put", Writes: single("put", 1, 2, 1)}},
 		{name: "upload", prep: func(w *world, a *mAccount) {

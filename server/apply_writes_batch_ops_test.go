@@ -236,10 +236,10 @@ func TestApplyWritesSamePathTwiceNetOp(t *testing.T) {
 					t.Fatalf("event carries the superseded record block %s", c)
 				}
 			}
-			// The cached repo, and the stored repo opened afresh (every node
-			// loaded), still take the next write.
+			// The repo still takes the next write, whether that reads a part of the
+			// tree or all of it.
 			mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: coll, Rkey: strPtr("after1"), Record: rmPostRecord("after1")})
-			s.repoman = NewRepoMan(s)
+			uncheck(t, s, acct.Did)
 			mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: coll, Rkey: strPtr("after2"), Record: rmPostRecord("after2")})
 		})
 	}

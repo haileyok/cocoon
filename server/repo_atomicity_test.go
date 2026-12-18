@@ -92,7 +92,7 @@ func TestRepoWriteAtomicity(t *testing.T) {
 				}
 			case "cancel":
 				if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("cancel-atomic-head", func(tx *gorm.DB) {
-					if tx.Statement.SQL.String() == "UPDATE repos SET root = ?, rev = ? WHERE did = ?" {
+					if tx.Statement.SQL.String() == moveHeadSQL {
 						cancel()
 					}
 				}); err != nil {
@@ -141,7 +141,7 @@ func TestRepoWriteAtomicity(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				// Retry with the same head to exercise the cached tree after rollback.
+				// Retry with the same head: nothing may be left of the write that failed.
 				w = request(context.Background(), false)
 			}
 			wantPublished := 1

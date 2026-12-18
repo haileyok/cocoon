@@ -89,7 +89,9 @@ type EventManager struct {
 
 	// The number of events broadcast so far, and ends[n%len(ends)] for the last
 	// of them: how many bytes the first n had. Every queue holds the newest
-	// events, so that tells how large it is.
+	// events, so that tells how large it is. That is only true for a subscriber
+	// whose filter lets every event through, as subscribeRepos' does: one that
+	// takes only some, say the large ones, has more waiting than this says.
 	broadcast int
 	ends      []int64
 
