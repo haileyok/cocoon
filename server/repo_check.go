@@ -1,0 +1,121 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/haileyok/cocoon/models"
+	"github.com/jcalabro/atmos/cbor"
+	"gorm.io/gorm"
+)
+
+// uncheckedRepo is a repo whose next write has to read the whole tree: see
+// models.Repo.CheckedRev. After an update from a version that didn't check them it
+// is every repo. Later it is those that such a version wrote to, that were imported
+// or that are new.
+const uncheckedRepo = "checked_rev IS DISTINCT FROM rev"
+
+// Those written to last come first, as they are likely to be written to next.
+const uncheckedReposQuery = "SELECT did FROM repos WHERE " + uncheckedRepo + " AND rev <> '' ORDER BY rev DESC, did DESC"
+
+// indexUncheckedRepos lets a start without unchecked repos read nothing for the
+// others. PostgreSQL goes through the table instead: an index on a column that each
+// commit changes would keep those updates from being made in place (HOT). The
+// index says IS NOT, which is the same: SQLite before 3.39 can't open a database
+// whose schema says IS DISTINCT FROM.
+func indexUncheckedRepos(gdb *gorm.DB) error {
+	if gdb.Name() != "sqlite" {
+		return nil
+	}
+	return gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_unchecked ON repos (rev, did) WHERE checked_rev IS NOT rev").Error
+}
+
+// checkReposRoutine checks the repos that are unchecked now, once, so that no write
+// has to.
+func (s *Server) checkReposRoutine(ctx context.Context) {
+	if err := s.checkRepos(ctx); err != nil && ctx.Err() == nil {
+		s.logger.Error("checking the repos stopped; their next writes or the next start check the others", "error", err)
+	}
+}
+
+func (s *Server) checkRepos(ctx context.Context) error {
+	var dids []string
+	if err := s.db.Raw(ctx, uncheckedReposQuery, nil).Scan(&dids).Error; err != nil || len(dids) == 0 {
+		return err
+	}
+	s.logger.Info("checking repos in the background, or their next writes would have to", "repos", len(dids))
+	began, left := time.Now(), 0
+	for _, did := range dids {
+		start := time.Now()
+		ok, err := s.checkRepo(ctx, did)
+		if err != nil {
+			return fmt.Errorf("%s: %w", did, err)
+		}
+		if !ok {
+			left++
+		}
+		// As much time for others as this took.
+		select {
+		case <-time.After(time.Since(start)):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	s.logger.Info("checked the repos", "repos", len(dids)-left, "leftToTheirNextWrites", left, "duration", time.Since(began).Round(time.Millisecond).String())
+	return nil
+}
+
+// checkRepo checks a whole repo, unless a write has done so since it was listed. ok
+// is false if that is left to its next write: if the repo is damaged, or if it needs
+// a repair, which relays have to hear about. The error is the database's.
+//
+// It reads without the repo's write lock, so nobody waits for it. Blocks are named
+// by their content, so what it reads is the tree of the head it saw, or nothing.
+// Blocks of the current tree are deleted only in the transaction that moves the
+// head, or by an import, which readRepo waits for. So if one is missing and the head
+// is where it was, it is lost.
+func (s *Server) checkRepo(ctx context.Context, did string) (ok bool, err error) {
+	head := func() (repo models.Repo, err error) {
+		err = s.db.Raw(ctx, "SELECT did, rev, root, checked_rev FROM repos WHERE did = ?", nil, did).Scan(&repo).Error
+		return repo, err
+	}
+	var repo models.Repo
+	w, err := readRepo(ctx, s, did, func() (*repoWrite, error) {
+		var err error
+		if repo, err = head(); err != nil || repo.CheckedRev == repo.Rev { // or deleted: both are ""
+			return nil, err
+		}
+		root, err := cbor.ParseCIDBytes(repo.Root)
+		if err != nil {
+			return nil, err
+		}
+		return s.repoman.openWhole(ctx, repo, root)
+	})
+	switch {
+	case needsRepair(err) || errors.Is(err, errRepoUnsettled):
+		return false, nil
+	case err != nil:
+		now, headErr := head()
+		if headErr != nil {
+			return false, headErr
+		}
+		if moved := now.Rev != repo.Rev || !bytes.Equal(now.Root, repo.Root); moved {
+			return true, nil
+		}
+		s.logger.Error("a repo can't be read, so writes to it will fail", "did", did, "rev", repo.Rev, "error", err)
+		return false, nil
+	case w == nil:
+		return true, nil
+	}
+	// saveCheck does nothing if the head has moved. The lock is for PostgreSQL:
+	// a write locks the same rows in another order.
+	unlock, err := s.waitForRepoWrite(ctx, did)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	return true, s.repoman.saveCheck(ctx, did, w)
+}

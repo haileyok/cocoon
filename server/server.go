@@ -960,6 +960,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := migrateBacklinks(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
+	if err := indexUncheckedRepos(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("listing the repos that are unchecked: %w", err))
+	}
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
 	}
@@ -1184,6 +1187,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
+	routines.Go(func() { s.checkReposRoutine(routinesCtx) })
 	s.startSpaceWorkers()
 
 	s.notifyRelays(crawlTriggerStartup)
