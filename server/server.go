@@ -722,7 +722,9 @@ func New(args *Args) (*Server, error) {
 	s.loadTemplates()
 
 	s.repoman = NewRepoMan(s) // TODO: this is way too lazy, stop it
-	s.scopeResolver.(*scopes.LexiconResolver).SetLocalLexiconReader(s.readLocalLexicon)
+	lexicons := s.scopeResolver.(*scopes.LexiconResolver)
+	lexicons.SetLocalLexiconReader(s.readLocalLexicon)
+	lexicons.SetStore(lexiconStore{s})
 
 	// TODO: should validate these args
 	if args.SmtpUser == "" || args.SmtpPass == "" || args.SmtpHost == "" || args.SmtpPort == "" || args.SmtpEmail == "" || args.SmtpName == "" {
@@ -941,6 +943,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.PendingSignup{},
 		&models.AccountDeletion{},
 		&models.UnfinishedImport{},
+		&models.Lexicon{},
 		&models.InviteCode{},
 		&models.InviteCodeUse{},
 		&models.Takedown{},
