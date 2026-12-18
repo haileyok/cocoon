@@ -15,7 +15,7 @@ import (
 // client_id, neither for its DPoP proof nor for a client assertion.
 func TestParLeavesLittleInMemory(t *testing.T) {
 	setLimit(t, &parPublicLimit, 1000)
-	setLimit(t, &parBytesLimit, 100<<20)
+	setLimit(t, &parBytesLimit, 1<<30)
 	s := newTestServer(t)
 	attachOauthProvider(t, s)
 	heap := func() int64 {
@@ -30,7 +30,9 @@ func TestParLeavesLittleInMemory(t *testing.T) {
 	clientID := func(i int) string {
 		return "http://localhost?scope=atproto&redirect_uri=" + redirect(i)
 	}
-	const n = 200
+	// Up to 10 MB of the tests before can go meanwhile. With the client_id it would be 30 MB
+	// or more.
+	const n, most = 600, 35_000
 	for _, tt := range []struct {
 		name string
 		push func(t *testing.T, i int)
@@ -57,7 +59,7 @@ func TestParLeavesLittleInMemory(t *testing.T) {
 			}
 			held := heap()
 			attachOauthProvider(t, s) // with empty caches
-			if each := (held - heap()) / n; each > 2000 {
+			if each := (held - heap()) / n; each > most {
 				t.Errorf("%d bytes are kept for each", each)
 			}
 		})
