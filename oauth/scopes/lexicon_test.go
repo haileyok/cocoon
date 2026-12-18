@@ -180,6 +180,10 @@ func TestLastGoodLexicon(t *testing.T) {
 	r = restart(func(string) map[string]any { return spaceWith("com.example.record") })
 	want("a space", r, "set", 0, false)
 	want("a space", r, "space", 1, true)
+	r.Keep(t.Context(), "did:b", []string{name})
+	if len(store.kept) != 2 || store.kept[1] != "did:b "+name {
+		t.Errorf("kept %q", store.kept)
+	}
 	r = restart(refuseAll)
 	want("a space, then deleted", r, "set", 0, false)
 	want("a space, then deleted", r, "space", 1, true)
@@ -190,7 +194,7 @@ func TestLastGoodLexicon(t *testing.T) {
 	want("something else", r, "set", 0, false)
 	want("something else", r, "set's spaces", 0, false)
 	r.Keep(t.Context(), "did:a", []string{name}) // it says nothing about scopes
-	if len(store.kept) != 1 {
+	if len(store.kept) != 2 {
 		t.Errorf("kept %q", store.kept)
 	}
 	r = restart(refuseAll)

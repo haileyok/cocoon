@@ -175,15 +175,23 @@ func TestLexiconStore(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		store.Replace(ctx, "a.b.c", "one")
+		// Anybody can have a lexicon looked up, so that doesn't write without a need.
+		withoutWrites := func(do func()) {
+			writes := s.evtpersister
+			s.evtpersister = nil
+			do()
+			s.evtpersister = writes
+		}
+		withoutWrites(func() { store.Replace(ctx, "a.b.c", "one") })
 		expect("nothing to replace", "")
 		store.Keep(ctx, "did:a", "a.b.c", "one")
 		store.Keep(ctx, "did:b", "a.b.d", "other")
+		withoutWrites(func() { store.Replace(ctx, "a.b.c", "one") })
 		expect("kept", "one", "a.b.c did:a 0", "a.b.d did:b 0")
 		store.Replace(ctx, "a.b.c", "two é")
 		age(20)
 		// The document of a token can be from before it was replaced.
-		store.Keep(ctx, "did:b", "a.b.c", "one")
+		withoutWrites(func() { store.Keep(ctx, "did:b", "a.b.c", "one") })
 		expect("used again", "two é", "a.b.c did:a 20", "a.b.d did:b 20")
 		age(5)
 		store.Keep(ctx, "did:b", "a.b.c", "one")

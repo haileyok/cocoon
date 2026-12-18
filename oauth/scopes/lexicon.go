@@ -117,8 +117,7 @@ func (r *LexiconResolver) current(ctx context.Context, nsid string) (*lexicon, e
 		return nil, err
 	}
 	if r.store != nil {
-		// Also if everybody who waited for it has left meanwhile.
-		r.store.Replace(context.WithoutCancel(ctx), nsid, l.Document)
+		r.store.Replace(ctx, nsid, l.Document)
 	}
 	return l, nil
 }
