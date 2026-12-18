@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/logging"
 	"github.com/labstack/echo/v4"
 )
 
@@ -20,7 +21,7 @@ import (
 //
 // It has to run before the router (echo.Pre), where a path has no parameters
 // yet. So "params" is always empty, as it has been.
-func requestLines(logger *slog.Logger, lines io.Writer) echo.MiddlewareFunc {
+func requestLines(logger *slog.Logger, lines *logging.Lines) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
 			req, res := c.Request(), c.Response()
@@ -106,6 +107,9 @@ func requestLines(logger *slog.Logger, lines io.Writer) echo.MiddlewareFunc {
 			}
 			b = append(b, '}', '\n')
 			_, _ = lines.Write(b)
+			if level >= slog.LevelError {
+				lines.Wait() // as the logger does
+			}
 			if cap(b) <= 16<<10 {
 				*buf = b
 				linePool.Put(buf)
