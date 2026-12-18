@@ -762,6 +762,89 @@ func complaints(t *testing.T, s *Server, did string, log *lockedBuffer) int {
 	return strings.Count(log.String(), "can lack blocks") - before
 }
 
+// A row that a later version wrote in another format is an error for whoever needs it, and
+// stays as it is. Nobody takes it for empty, or for damaged.
+func TestRowOfALaterVersion(t *testing.T) {
+	defer fatalFailure(t)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w, a := importWorld(t, mdb)
+	defer func() { w.stopEvts() }()
+	s, did, ctx := w.s, a.did, t.Context()
+	log := &lockedBuffer{}
+	s.logger = slog.New(slog.NewTextHandler(log, nil))
+	w.setActive(a, false) // as an import needs it
+	entries := mustPack(t, s, did, 8, false, 1)
+	w.must(s.db.Exec(ctx, "UPDATE recent_blocks SET data = x'02' || substr(data, 2)", nil).Error, "make it another version")
+	// The sum of version 1 doesn't fit then, as it covers the version.
+	w.must(s.db.Exec(ctx, "UPDATE recent_blocks SET data = substr(data, 1, 1) || x'01020304' || substr(data, 6)", nil).Error, "with its own sum")
+	state := func() string {
+		var out string
+		w.must(s.db.Raw(ctx, "SELECT (SELECT hex(root) || rev FROM repos WHERE did = ?1) || (SELECT hex(data) FROM recent_blocks WHERE did = ?1) || (SELECT COUNT(*) FROM blocks WHERE did = ?1)", nil, did).Scan(&out).Error, "read the state")
+		return out
+	}
+	before, rev := state(), repoRev(t, s, did)
+
+	car, _ := w.importCAR(a, mOp{A: 1, Seed: 11})
+	for name, do := range map[string]func() error{
+		"getRepo":            func() error { return s.writeRepoCAR(ctx, io.Discard, did, "") },
+		"getRepo with since": func() error { return s.writeRepoCAR(ctx, io.Discard, did, rev) },
+		"getBlocks": func() error {
+			key, err := cidutil.CastKey(entries[0].CID.Bytes())
+			w.must(err, "make a key")
+			_, err = s.readBlocks(ctx, did, []cidutil.Key{key})
+			return err
+		},
+		"a proof": func() error {
+			_, err := sqlite_blockstore.NewReadOnly(ctx, did, s.db).GetBlock(entries[0].CID)
+			return err
+		},
+		"recordsSince": func() error { _, err := s.recordsSince(ctx, did, rev); return err },
+		"moving it":    func() error { return s.unpackRecentBlocks(ctx, s.db, did) },
+		"moving all":   func() error { _, err := s.unpackAll(ctx, false); return err },
+		"the command":  func() error { _, err := RunUnpackRecentBlocks(ctx, s.db.Client(), s.logger); return err },
+		"another write": func() error {
+			repo, err := s.getRepoActorByDid(ctx, did)
+			w.must(err, "get the account")
+			_, err = s.repoman.applyWrites(ctx, repo.Repo, []Op{recentPost(OpTypeCreate, "mine", "x")}, nil, nil)
+			return err
+		},
+		"gc-repos": func() error {
+			res, err := RunRepoGcMigration(ctx, s.db.Client(), RepoGcOptions{Dids: []string{did}, Logger: discardLogger()})
+			w.must(err, "gc-repos")
+			return res[0].Err
+		},
+		"a dry run of gc-repos": func() error {
+			res, err := RunRepoGcMigration(ctx, s.db.Client(), RepoGcOptions{Dids: []string{did}, DryRun: true, Logger: discardLogger()})
+			w.must(err, "gc-repos")
+			return res[0].Err
+		},
+		"an import": func() error {
+			if got := w.session(ctx, a, importRequest(car)); got.code != 500 {
+				return fmt.Errorf("import: %s", got)
+			}
+			return recentblocks.ErrVersion // the answer doesn't say so
+		},
+	} {
+		if err := do(); !errors.Is(err, recentblocks.ErrVersion) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if state() != before {
+			t.Fatalf("%s changed the repo", name)
+		}
+	}
+	uncheck(t, s, did)
+	if err := s.checkRepos(ctx); err != nil {
+		t.Errorf("the background check: %v", err)
+	}
+	if state() != before {
+		t.Error("the background check changed the repo")
+	}
+	if !strings.Contains(log.String(), "a later version of cocoon") {
+		t.Errorf("the log doesn't say what is wrong: %s", log.String())
+	}
+}
+
 // recordRows returns the account's records.
 func recordRows(t *testing.T, s *Server, did string) map[string]string {
 	t.Helper()

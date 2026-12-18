@@ -3,6 +3,7 @@ package recentblocks
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -66,6 +67,24 @@ func TestRow(t *testing.T) {
 				t.Fatalf("a damaged row gives %v", err)
 			}
 		}
+	}
+}
+
+// Version 1 of the format, byte for byte. Databases have it, so it can't change any more.
+func TestFormat(t *testing.T) {
+	record, commit := entry(Record, "3kaaaaaaaaa22", []byte{0xa1}), entry(Commit, "3kaaaaaaaaa23", []byte{0xa5, 1})
+	row := Row{After: "3kaaaaaaaaa21", Entries: []Entry{record, commit}}
+	want := "01" + "03953683" + hex.EncodeToString([]byte("3kaaaaaaaaa21")) + "0002" +
+		"72" + hex.EncodeToString([]byte("3kaaaaaaaaa22")) + hex.EncodeToString(record.CID.Bytes()) + "00000001" + "a1" +
+		"63" + hex.EncodeToString([]byte("3kaaaaaaaaa23")) + hex.EncodeToString(commit.CID.Bytes()) + "00000002" + "a501" +
+		"000000"
+	data, err := Encode(row, Size(row.Entries)+3)
+	if err != nil || hex.EncodeToString(data) != want {
+		t.Fatalf("%x, %v\nwant %s", data, err, want)
+	}
+	got, err := Decode(commit.CID.Bytes(), data)
+	if err != nil || !reflect.DeepEqual(got, row) {
+		t.Fatal(got, err)
 	}
 }
 
