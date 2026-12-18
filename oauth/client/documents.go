@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,6 +18,17 @@ const (
 	// brokenFor is how long a document that is no good, or can't be fetched, is not asked
 	// for again. An app that is just being set up should not have to wait for long.
 	brokenFor = 10 * time.Second
+)
+
+// inUseLimits are for the documents of clients in use. Real ones take a few KB. With the
+// most for each there is still room for all.
+var inUseLimits = untrusted.Limits{Entries: 500, Bytes: 16 << 20, EntryBytes: 32 << 10}
+
+const (
+	// clientsPerAccount is how many clients' documents an account can have kept apart.
+	// More than 60 accounts have to work together to push out another's.
+	clientsPerAccount = 8
+	maxURLInUse       = 2000
 )
 
 // brokenLimits are what is kept of what is wrong with documents, which is short.
@@ -43,12 +55,15 @@ type documents[V any] struct {
 
 	mu       sync.Mutex
 	fetching map[string]*fetching[V]
+	// usedBy has the URLs in inUse by the account that brought them there, the last one last.
+	usedBy map[string][]string
 }
 
 type published[V any] struct {
 	value   V
 	bytes   int
 	expires time.Time
+	account string // that uses it, if it is in use
 }
 
 // fetching is a fetch that others wait for too. value and err are set once done is closed.
@@ -64,9 +79,10 @@ func newDocuments[V any](lifetime time.Duration) *documents[V] {
 	return &documents[V]{
 		lifetime: lifetime,
 		asked:    untrusted.NewCache[published[V]](cacheLimits),
-		inUse:    untrusted.NewCache[published[V]](cacheLimits),
+		inUse:    untrusted.NewCache[published[V]](inUseLimits),
 		broken:   untrusted.NewCache[error](brokenLimits),
 		fetching: map[string]*fetching[V]{},
+		usedBy:   map[string][]string{},
 	}
 }
 
@@ -144,7 +160,7 @@ func (d *documents[V]) fetch(ctx context.Context, url string, f *fetching[V], fe
 	switch {
 	case err == nil:
 		kept, n := untrusted.Compact(v)
-		d.asked.Put(url, published[V]{kept, n, time.Now().Add(d.lifetime)}, n, d.lifetime)
+		d.asked.Put(url, published[V]{value: kept, bytes: n, expires: time.Now().Add(d.lifetime)}, n, d.lifetime)
 	case ctx.Err() == nil: // or it says nothing about the document
 		kept := shortError(err)
 		d.broken.Put(url, kept, 2*len(kept.Error()), brokenFor)
@@ -153,13 +169,53 @@ func (d *documents[V]) fetch(ctx context.Context, url string, f *fetching[V], fe
 }
 
 // use keeps the document at url, if it is known, with those of clients in use, for as
-// long as it would have been.
-func (d *documents[V]) use(url string) {
-	if _, ok := d.inUse.Get(url); ok {
+// long as it would have been. An account that uses more than a few takes the place of its
+// own there.
+func (d *documents[V]) use(url, account string) {
+	if _, ok := d.inUse.Get(url); ok || len(url) > maxURLInUse {
 		return
 	}
-	if doc, ok := d.asked.Get(url); ok {
-		d.inUse.Put(url, doc, doc.bytes, time.Until(doc.expires))
-		d.asked.Remove(url)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	doc, ok := d.asked.Get(url)
+	if !ok {
+		return
 	}
+	urls := d.stillUsedBy(account) // before url is there again
+	doc.account = account
+	d.keep(d.inUse, url, doc)
+	if _, ok := d.inUse.Get(url); !ok {
+		return // too large
+	}
+	d.asked.Remove(url)
+
+	urls = append(urls, url)
+	if len(urls) > clientsPerAccount {
+		// Others may use it too. So it isn't forgotten, and theirs when they do.
+		if doc, ok := d.inUse.Get(urls[0]); ok {
+			d.keep(d.asked, urls[0], doc)
+			d.inUse.Remove(urls[0])
+		}
+		urls = urls[1:]
+	}
+	d.usedBy[account] = urls
+	if len(d.usedBy) > 2*inUseLimits.Entries {
+		for account := range d.usedBy {
+			if d.usedBy[account] = d.stillUsedBy(account); len(d.usedBy[account]) == 0 {
+				delete(d.usedBy, account)
+			}
+		}
+	}
+}
+
+func (d *documents[V]) keep(in *untrusted.Cache[published[V]], url string, doc published[V]) {
+	in.Put(url, doc, doc.bytes, time.Until(doc.expires))
+}
+
+// stillUsedBy is what is left of the account's in usedBy.
+func (d *documents[V]) stillUsedBy(account string) []string {
+	return slices.DeleteFunc(d.usedBy[account], func(url string) bool {
+		doc, ok := d.inUse.Get(url)
+		return !ok || doc.account != account
+	})
 }

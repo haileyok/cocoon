@@ -10,8 +10,7 @@ import (
 
 const userAgent = "Cocoon (+https://github.com/haileyok/cocoon)"
 
-// cacheLimits are what is kept of clients' metadata, and as much again of their keys, and
-// of both for clients in use.
+// cacheLimits are what is kept of clients' metadata, and as much again of their keys.
 // Real ones take a few KB. One that isn't kept is fetched each time.
 var cacheLimits = untrusted.Limits{Entries: 500, Bytes: 16 << 20, EntryBytes: 128 << 10}
 
@@ -123,9 +122,9 @@ func (cm *Manager) getClientKeys(ctx context.Context, jwksURI string) ([]Key, er
 	})
 }
 
-// InUse says that a user of this server has a session with the client, or a code for one.
-// Its documents are then not pushed out by those of clients that anyone can name.
-func (cm *Manager) InUse(clientId string) {
+// InUse says that account has a session with the client, or a code for one. The client's
+// documents are then not pushed out by those of clients that anyone can name.
+func (cm *Manager) InUse(clientId, account string) {
 	if _, ok := parseLoopbackClientID(clientId); ok {
 		return
 	}
@@ -133,8 +132,8 @@ func (cm *Manager) InUse(clientId string) {
 	if err != nil {
 		return
 	}
-	cm.metadata.use(u.href())
+	cm.metadata.use(u.href(), account)
 	if metadata, _, _ := cm.metadata.known(u.href()); metadata != nil && metadata.JWKSURI != nil {
-		cm.keys.use(*metadata.JWKSURI)
+		cm.keys.use(*metadata.JWKSURI, account)
 	}
 }

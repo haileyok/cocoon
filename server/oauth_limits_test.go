@@ -171,14 +171,18 @@ func TestParLimitCountsBytes(t *testing.T) {
 	wantPars(t, 50, func() *httptest.ResponseRecorder { return parFrom(t, s, "198.51.100.1", cc, nil) })
 }
 
-// appSession stores a session of account with cc, and returns a function that refreshes it
-// from ip.
+// appSession stores a session of account with cc, which has no key if it has only an id, and
+// returns a function that refreshes it from ip.
 func appSession(t *testing.T, s *Server, account *testAccount, cc *confidentialClient, name string) (refresh func(ip string) *httptest.ResponseRecorder) {
 	t.Helper()
 	auth, _ := authorizationCodeFixture(t, s, account)
 	id, clientAuth := "http://localhost", provider.ClientAuth{Method: "none"}
 	if cc != nil {
-		id, clientAuth = cc.id, provider.ClientAuth{Method: "private_key_jwt", Kid: "client-key", Alg: "ES256", Jkt: cc.jkt}
+		id = cc.id
+	}
+	hasKey := cc != nil && cc.jkt != ""
+	if hasKey {
+		clientAuth = provider.ClientAuth{Method: "private_key_jwt", Kid: "client-key", Alg: "ES256", Jkt: cc.jkt}
 	}
 	token := "refresh-" + name
 	if err := s.db.Create(t.Context(), &provider.OauthToken{
@@ -189,7 +193,7 @@ func appSession(t *testing.T, s *Server, account *testAccount, cc *confidentialC
 	}
 	return func(ip string) *httptest.ResponseRecorder {
 		form := url.Values{"client_id": {id}, "grant_type": {"refresh_token"}, "refresh_token": {token}}
-		if cc != nil {
+		if hasKey {
 			form.Set("client_assertion_type", constants.ClientAssertionTypeJwtBearer)
 			form.Set("client_assertion", cc.assertion(t, nil))
 		}
@@ -302,7 +306,7 @@ func TestAppsInUseStayKnown(t *testing.T) {
 		a.ClientManagerArgs.Cli = &http.Client{Transport: handleUpdateRoundTripper(func(r *http.Request) (*http.Response, error) {
 			fetched[r.URL.Host]++
 			if strings.HasSuffix(r.URL.Host, ".apps.dev") {
-				doc := `{"client_id":"` + r.URL.String() + `","redirect_uris":["https://` + r.URL.Host + `/cb"],"response_types":["code"],"grant_types":["authorization_code"],"scope":"atproto","dpop_bound_access_tokens":true,"application_type":"web","token_endpoint_auth_method":"none"}`
+				doc := `{"client_id":"` + r.URL.String() + `","redirect_uris":["https://` + r.URL.Host + `/cb"],"response_types":["code"],"grant_types":["authorization_code","refresh_token"],"scope":"atproto","dpop_bound_access_tokens":true,"application_type":"web","token_endpoint_auth_method":"none"}`
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(doc))}, nil
 			}
 			return clientDocsHTTP.Transport.RoundTrip(r)
@@ -313,6 +317,15 @@ func TestAppsInUseStayKnown(t *testing.T) {
 	if w := refresh("198.51.100.1"); w.Code != http.StatusOK {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
+	// Neither does another account with apps of its own.
+	bob := s.createTestAccount(t, "bob.pds.test")
+	const own = 20
+	for i := range own {
+		name := fmt.Sprint("bob", i)
+		if w := appSession(t, s, bob, &confidentialClient{id: "https://" + name + ".apps.dev/m.json"}, name)("198.51.100.8"); w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+	}
 	for i := range 1200 { // more than two caches hold
 		if w := postOauth(t, s, "/oauth/token", "198.51.100.9", url.Values{"client_id": {fmt.Sprintf("https://n%d.apps.dev/m.json", i)}, "grant_type": {"refresh_token"}, "refresh_token": {"nope"}}); w.Code != http.StatusBadRequest {
 			t.Fatalf("%d %s", w.Code, w.Body.String())
@@ -322,7 +335,7 @@ func TestAppsInUseStayKnown(t *testing.T) {
 		t.Fatalf("%d %s", w.Code, w.Body.String())
 	}
 	host := strings.Split(cc.id, "/")[2]
-	if fetched[host] != 1 || len(fetched) != 1201 {
+	if fetched[host] != 1 || len(fetched) != 1201+own {
 		t.Errorf("the app's document was fetched %d times, of %d", fetched[host], len(fetched))
 	}
 }
@@ -359,10 +372,7 @@ func TestRevocationOverTheFetchLimit(t *testing.T) {
 		t.Error("the session has ended")
 	}
 	const public = "https://public.apps.dev/m.json"
-	appSession(t, s, account, nil, "public")
-	if err := s.db.Exec(t.Context(), "UPDATE oauth_tokens SET client_id = ? WHERE refresh_token = 'refresh-public'", nil, public).Error; err != nil {
-		t.Fatal(err)
-	}
+	appSession(t, s, account, &confidentialClient{id: public}, "public")
 	if w := revoke(public, "public"); w.Code != http.StatusOK || sessions("public") != 0 {
 		t.Errorf("an app without a key: %d %s, %d sessions left", w.Code, w.Body.String(), sessions("public"))
 	}

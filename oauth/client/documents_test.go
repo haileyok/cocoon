@@ -194,7 +194,7 @@ func TestClientsInUse(t *testing.T) {
 		}
 		time.Sleep(keysFor / 2)
 		for _, id := range []string{anApp, withKeys, withKeys, "https://unknown.apps.dev/m.json", "http://localhost", "nonsense"} {
-			m.InUse(id)
+			m.InUse(id, "did:plc:a")
 		}
 		asks(others...)
 		if n := asks(anApp, withKeys); n != 0 {
@@ -210,6 +210,139 @@ func TestClientsInUse(t *testing.T) {
 		time.Sleep(metadataFor - keysFor)
 		if n := asks(anApp); n != 1 {
 			t.Errorf("%d fetches when the metadata's time is over, want 1", n)
+		}
+	})
+}
+
+// One account can sign in to any number of apps of its own. It only takes the place of its
+// own then, also if it used the others' apps before.
+func TestClientsInUsePerAccount(t *testing.T) {
+	m, asked := clientSites(ownKeys, `{"keys":[`+ecKey("")+`]}`)
+	use := func(account string, i int) {
+		t.Helper()
+		id := fmt.Sprintf("https://%s%d.apps.dev/m.json", account, i)
+		if _, err := m.GetClient(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+		m.InUse(id, account)
+	}
+	for i := range clientsPerAccount {
+		use("a", i)
+		use("b", i)
+	}
+	for i := range 2 * cacheLimits.Entries {
+		use("c", i)
+	}
+	*asked = 0
+	for i := range clientsPerAccount {
+		use("a", i)
+		use("b", i)
+	}
+	if *asked != 0 {
+		t.Errorf("%d documents of the others' apps were fetched again", *asked)
+	}
+	if n, _ := m.metadata.inUse.Size(); n != 3*clientsPerAccount {
+		t.Errorf("%d are kept apart, want %d", n, 3*clientsPerAccount)
+	}
+	// Whoever comes first to an app that many use doesn't take it with them.
+	use("a", 1000)
+	*asked = 0
+	m.InUse("https://a1000.apps.dev/m.json", "d")
+	for i := range 2 * clientsPerAccount {
+		use("a", 2000+i)
+	}
+	m.InUse("https://a1000.apps.dev/m.json", "d")
+	if n := *asked; n != 4*clientsPerAccount {
+		t.Errorf("%d fetches", n)
+	}
+	use("a", 1000)
+	if n := *asked; n != 4*clientsPerAccount {
+		t.Error("an app that another account uses as well was fetched again")
+	}
+}
+
+// A document that is too large to be kept apart is still known.
+func TestLargeClientInUse(t *testing.T) {
+	m, asked := clientSites(asPublic+`,"client_name":"`+strings.Repeat("a", 50_000)+`"`, "")
+	for range 3 {
+		if _, err := m.GetClient(t.Context(), anApp); err != nil {
+			t.Fatal(err)
+		}
+		m.InUse(anApp, "did:plc:a")
+	}
+	if *asked != 1 {
+		t.Errorf("%d fetches, want one", *asked)
+	}
+}
+
+// An app that an account uses for long is one of its own each time it is fetched again, not
+// one more.
+func TestClientInUseForLong(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newDocuments[string](time.Minute)
+		for i := range 3 * clientsPerAccount {
+			if _, err := d.get(t.Context(), anApp, func(context.Context) (string, error) { return "a", nil }); err != nil {
+				t.Fatal(err)
+			}
+			d.use(anApp, "did:plc:a")
+			if _, ok := d.inUse.Get(anApp); !ok || len(d.usedBy["did:plc:a"]) != 1 {
+				t.Fatalf("time %d: kept apart %v, noted %q", i+1, ok, d.usedBy["did:plc:a"])
+			}
+			time.Sleep(time.Minute)
+		}
+	})
+}
+
+// An app that somebody else uses by now isn't one of an account's any more.
+func TestClientInUseByAnother(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newDocuments[string](time.Minute)
+		use := func(url, account string) {
+			if _, err := d.get(t.Context(), url, func(context.Context) (string, error) { return "a", nil }); err != nil {
+				t.Fatal(err)
+			}
+			d.use(url, account)
+		}
+		use(anApp, "did:plc:a")
+		time.Sleep(time.Minute)
+		use(anApp, "did:plc:b")
+		for i := range clientsPerAccount {
+			use(fmt.Sprintf("https://a%d.apps.dev/m.json", i), "did:plc:a")
+		}
+		if _, ok := d.inUse.Get(anApp); !ok {
+			t.Error("it was taken along")
+		}
+	})
+}
+
+// What is noted of accounts goes with the documents.
+func TestAccountsOfClientsInUseGo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newDocuments[string](time.Minute)
+		for i := range 20 * cacheLimits.Entries {
+			url := fmt.Sprintf("https://a%d.apps.dev/m.json", i)
+			if _, err := d.get(t.Context(), url, func(context.Context) (string, error) { return "a", nil }); err != nil {
+				t.Fatal(err)
+			}
+			account := fmt.Sprint("did:plc:", i)
+			d.use(url, account)
+			if n := len(d.usedBy); n > 2*cacheLimits.Entries || len(d.usedBy[account]) != 1 {
+				t.Fatalf("%d accounts are noted after %d, for the last one %q", n, i+1, d.usedBy[account])
+			}
+			if i%cacheLimits.Entries == 0 {
+				time.Sleep(time.Minute)
+			}
+		}
+		long := "https://a.apps.dev/" + strings.Repeat("a", maxURLInUse)
+		if _, err := d.get(t.Context(), long, func(context.Context) (string, error) { return "a", nil }); err != nil {
+			t.Fatal(err)
+		}
+		d.use(long, "did:plc:a")
+		if _, ok := d.inUse.Get(long); ok {
+			t.Error("a long URL is kept apart")
+		}
+		if v, _, ok := d.known(long); v != "a" || !ok {
+			t.Error("and isn't known any more")
 		}
 	})
 }
