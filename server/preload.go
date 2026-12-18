@@ -9,9 +9,7 @@ import (
 )
 
 const (
-	// startRush is how long db.Preload may keep the disk busy at a start.
-	startRush = 30 * time.Second
-	// preloadLatest is when that begins if the server doesn't listen yet.
+	// preloadLatest is when preloadAtStart begins if the server doesn't listen yet.
 	preloadLatest = 5 * time.Second
 	// minPreloadAhead is how long before a backup preloadBefore begins at the latest.
 	// It is enough for 1 GB on a slow disk.
@@ -20,7 +18,8 @@ const (
 
 // preloadAtStart reads SQLite's file once the server listens. A few migrations are done
 // sooner than that would be, and would only wait for it. Those that take longer read
-// much and need it.
+// much and need it. Migrations and requests get half of the disk: with less they wait
+// for seconds, and with more, writes to large accounts wait for minutes.
 func (s *Server) preloadAtStart(ctx context.Context, logger *slog.Logger, listening <-chan struct{}) {
 	select {
 	case <-listening:
@@ -28,13 +27,7 @@ func (s *Server) preloadAtStart(ctx context.Context, logger *slog.Logger, listen
 	case <-ctx.Done():
 		return
 	}
-	start := time.Now()
-	s.preload(ctx, logger, true, func() db.Pace {
-		if time.Since(start) < startRush {
-			return db.Rush
-		}
-		return db.One
-	})
+	s.preload(ctx, logger, true, db.Half)
 }
 
 // preloadBefore reads SQLite's file again ahead of the backup at next, so that nobody
@@ -51,7 +44,7 @@ func (s *Server) preloadBefore(ctx context.Context, logger *slog.Logger, next ti
 	}
 	ctx, cancel := context.WithDeadline(ctx, next)
 	defer cancel()
-	s.preload(ctx, logger, false, func() db.Pace { return db.Tenth })
+	s.preload(ctx, logger, false, db.Tenth)
 	if ctx.Err() != nil {
 		s.slowestPreload.Store(int64(longest)) // the next time as early as possible
 	}
@@ -60,7 +53,7 @@ func (s *Server) preloadBefore(ctx context.Context, logger *slog.Logger, next ti
 // preload reads SQLite's file into the page cache: see db.Preload. The server works
 // without it, so it only logs errors. After the start it has less to say: usually all
 // of the file is still cached.
-func (s *Server) preload(ctx context.Context, logger *slog.Logger, atStart bool, pace func() db.Pace) {
+func (s *Server) preload(ctx context.Context, logger *slog.Logger, atStart bool, pace db.Pace) {
 	if s.db.Client().Name() != "sqlite" {
 		return
 	}
