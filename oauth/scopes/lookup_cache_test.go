@@ -122,29 +122,29 @@ func TestLookupsKeepLittleMemory(t *testing.T) {
 		answer func(nsid string) map[string]any
 		errors bool
 	}{
-		{"long refusals of sets", "set", 60, refuseAll, true},
-		{"long refusals of sets' spaces", "set's spaces", 60, refuseAll, true},
-		{"long refusals of spaces", "space", 60, refuseAll, true},
-		{"errors that quote the lexicon", "space", 60, func(string) map[string]any {
+		{"long refusals of sets", "set", 25, refuseAll, true},
+		{"long refusals of sets' spaces", "set's spaces", 25, refuseAll, true},
+		{"long refusals of spaces", "space", 25, refuseAll, true},
+		{"errors that quote the lexicon", "space", 40, func(string) map[string]any {
 			doc := spaceWith()
 			doc["defs"].(map[string]any)["main"].(map[string]any)["key"] = long
 			return doc
 		}, true},
-		{"sets with long texts", "set", 60, func(string) map[string]any {
+		{"sets with long texts", "set", 40, func(string) map[string]any {
 			doc := setOf()
 			doc["defs"].(map[string]any)["main"].(map[string]any)["title"] = long
 			return doc
 		}, false},
-		{"sets with many small permissions", "set", 30, func(string) map[string]any {
+		{"sets with many small permissions", "set", 10, func(string) map[string]any {
 			return setOf(repeat(20_000, map[string]any{"type": "permission", "resource": "x"})...)
 		}, false},
-		{"sets just below the limit for one", "set", 1000, func(string) map[string]any {
+		{"sets just below the limit for one", "set", 400, func(string) map[string]any {
 			return setOf(map[string]any{"type": "permission", "resource": long[:100_000]})
 		}, false},
-		{"sets with many spaces", "set's spaces", 30, func(string) map[string]any {
+		{"sets with many spaces", "set's spaces", 25, func(string) map[string]any {
 			return setOf(repeat(10_000, map[string]any{"type": "permission", "resource": "space", "spaceType": "com.example.space"})...)
 		}, false},
-		{"spaces with many collections", "space", 60, func(string) map[string]any {
+		{"spaces with many collections", "space", 40, func(string) map[string]any {
 			return spaceWith(repeat(30_000, "com.example.record")...)
 		}, false},
 	} {
@@ -381,6 +381,8 @@ func TestLookupsRunOut(t *testing.T) {
 		expect := func(wantAsked, wantKept int) {
 			t.Helper()
 			synctest.Wait()
+			c.mu.Lock()
+			defer c.mu.Unlock()
 			if asked != wantAsked || c.answers.Len() != wantKept || (c.bytes == 0) != (wantKept == 0) || (c.sweeper == nil) != (wantKept == 0) {
 				t.Errorf("asked %d times, %d kept with %d bytes, sweeper %v; want %d and %d", asked, c.answers.Len(), c.bytes, c.sweeper != nil, wantAsked, wantKept)
 			}
