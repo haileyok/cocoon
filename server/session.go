@@ -361,22 +361,23 @@ func (s *Server) signToken(kid string, claims any) (string, error) {
 	return string(text) + "." + signature, nil
 }
 
-// parseSessionToken checks that this server signed a session token, and reads
-// it. Whether it has expired, and whether its session still exists, is for the
-// caller to ask. When it says it was issued doesn't matter: the clock may have
-// been set back since.
-func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
-	parser := jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}, SkipClaimsValidation: true}
-	signature, claims := s.sessionSignature(tokenstr), jwt.MapClaims{}
-	good := s.sessionSigs.Has(signature) || s.refreshSigs.Has(signature)
-	var err error
-	if good {
-		_, _, err = parser.ParseUnverified(tokenstr, claims)
-	} else {
-		_, err = parser.ParseWithClaims(tokenstr, claims, func(*jwt.Token) (any, error) { return s.privateKey.Public(), nil })
+// checkSessionToken checks that this server signed a session token, and returns what
+// it says. Whether it has expired, and whether its session still exists, is for the
+// caller to ask. When it says it was issued doesn't matter: the clock may have been
+// set back since.
+func (s *Server) checkSessionToken(token unverifiedToken) (*sessionClaims, error) {
+	alg := jwt.SigningMethodES256.Alg()
+	if token.header["alg"] != alg {
+		return nil, errors.New("a token with another kind of signature")
 	}
-	if err != nil {
-		return nil, err
+	signature, claims := s.sessionSignature(token.text), jwt.MapClaims(token.claims)
+	good := s.sessionSigs.Has(signature) || s.refreshSigs.Has(signature)
+	if !good {
+		parser := jwt.Parser{ValidMethods: []string{alg}, SkipClaimsValidation: true}
+		claims = jwt.MapClaims{}
+		if _, err := parser.ParseWithClaims(token.text, claims, func(*jwt.Token) (any, error) { return s.privateKey.Public(), nil }); err != nil {
+			return nil, err
+		}
 	}
 	if claims["aud"] != s.config.Did {
 		return nil, errors.New("a session token for another server")

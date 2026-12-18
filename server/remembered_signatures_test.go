@@ -487,6 +487,101 @@ func TestTokensOfSignupAreRemembered(t *testing.T) {
 	}
 }
 
+// A remembered signature stands for nothing but itself: what a token says is looked at
+// as if it had just been checked. Each of these is remembered by force.
+func TestRememberedSessionTokenIsLookedAt(t *testing.T) {
+	s := newServerFromArgs(t, "test")
+	acct := s.createTestAccount(t, "alice.pds.test")
+	sess := mustCreateSession(t, s, acct.Did)
+	type changes = map[string]any
+	sign := func(token string, header, claims changes) string {
+		t.Helper()
+		h, c := changes{}, changes(tokenClaims(t, token))
+		b, err := jwt.DecodeSegment(strings.Split(token, ".")[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(b, &h); err != nil {
+			t.Fatal(err)
+		}
+		for _, part := range []struct{ of, changes changes }{{h, header}, {c, claims}} {
+			for k, v := range part.changes {
+				if part.of[k] = v; v == nil {
+					delete(part.of, k)
+				}
+			}
+		}
+		text, err := (&jwt.Token{Method: jwt.SigningMethodES256, Header: h, Claims: jwt.MapClaims(c)}).SignedString(s.privateKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return text
+	}
+	now := time.Now().Unix()
+	for _, tc := range []struct {
+		name           string
+		refresh        bool // refreshes the session, or gets it
+		header, claims changes
+		want           string // an error, or none
+	}{
+		{"as it is", false, nil, nil, ""},
+		{"as it is, for refreshing", true, nil, nil, ""},
+		{"issued in the future: the clock may have been set back", false, nil, changes{"iat": now + 3600}, ""},
+		{"expired", false, nil, changes{"exp": now - 1}, "ExpiredToken"},
+		{"expired, for refreshing", true, nil, changes{"exp": now - 1}, "ExpiredToken"},
+		{"no expiry", false, nil, changes{"exp": nil}, "InvalidToken"},
+		{"an expiry in words", false, nil, changes{"exp": "never"}, "InvalidToken"},
+		{"for another server", false, nil, changes{"aud": "did:web:another.test"}, "InvalidToken"},
+		{"for another server, for refreshing", true, nil, changes{"aud": "did:web:another.test"}, "InvalidToken"},
+		{"for nobody", false, nil, changes{"aud": nil}, "InvalidToken"},
+		{"for several", false, nil, changes{"aud": []string{s.config.Did, "did:web:another.test"}}, "InvalidToken"},
+		{"of nobody", false, nil, changes{"sub": nil}, "InvalidToken"},
+		{"of another account", false, nil, changes{"sub": "did:plc:another"}, "InvalidRequest"},
+		{"of another session", false, nil, changes{"sid": "another"}, "ExpiredToken"},
+		{"of no session", false, nil, changes{"sid": nil}, "InvalidToken"},
+		{"with another scope", false, nil, changes{"scope": "com.atproto.another"}, "InvalidToken"},
+		{"without a scope", false, nil, changes{"scope": nil}, "InvalidToken"},
+		{"for refreshing, used for access", false, nil, changes{"scope": refreshScope, "jti": "x"}, "InvalidToken"},
+		{"for access, used for refreshing", true, nil, changes{"scope": accessScope}, "InvalidToken"},
+		{"for refreshing, without its ID", true, nil, changes{"jti": nil}, "InvalidToken"},
+		{"bound to a key", false, nil, changes{"cnf": changes{"jkt": "x"}}, "InvalidToken"},
+		{"for one method", false, nil, changes{"lxm": "com.atproto.server.getSession"}, "InvalidToken"},
+		{"a space token", false, changes{"typ": space.TokenSpecs[space.TokenCredential].Typ}, nil, "InvalidToken"},
+		{"no algorithm", false, changes{"alg": "none"}, nil, "InvalidToken"},
+		{"another algorithm", false, changes{"alg": "HS256"}, nil, "InvalidToken"},
+		{"an algorithm that nobody knows", true, changes{"alg": "X"}, nil, "InvalidToken"},
+		{"its algorithm not said", true, changes{"alg": nil}, nil, "InvalidToken"},
+	} {
+		token, set, call := sess.AccessToken, s.sessionSigs, func(token string) (int, map[string]any) {
+			return bearer(s, http.MethodGet, "com.atproto.server.getSession", token)
+		}
+		if tc.refresh {
+			token, set, call = sess.RefreshToken, s.refreshSigs, func(token string) (int, map[string]any) {
+				code, _, body := refresh(s, token)
+				delete(body, "accessJwt")
+				delete(body, "refreshJwt")
+				return code, body
+			}
+		}
+		token = sign(token, tc.header, tc.claims)
+		if set.Has(s.sessionSignature(token)) {
+			t.Fatalf("%s: known already", tc.name)
+		}
+		set.Add(s.sessionSignature(token))
+		code, body := call(token)
+		if name, _ := body["error"].(string); name != tc.want || (code == 200) != (tc.want == "") {
+			t.Errorf("%s: %d %v, want %q", tc.name, code, body, tc.want)
+		}
+		sessions, refreshes := s.sessionSigs, s.refreshSigs
+		s.sessionSigs, s.refreshSigs = nil, nil
+		wantCode, want := call(token)
+		s.sessionSigs, s.refreshSigs = sessions, refreshes
+		if code != wantCode || fmt.Sprint(body) != fmt.Sprint(want) {
+			t.Errorf("%s: %d %v, and %d %v if it isn't remembered", tc.name, code, body, wantCode, want)
+		}
+	}
+}
+
 // failCommits lets every statement of a transaction that inserts into table succeed,
 // but not its COMMIT, until the function that it returns is called.
 func failCommits(t *testing.T, s *Server, table string) func() {

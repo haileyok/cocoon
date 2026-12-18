@@ -84,17 +84,17 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			return xrpc.InvalidToken(e, "Unexpected authorization type")
 		}
 
-		header, claims, ok := decodeToken(token)
-		typ, _ := header["typ"].(string)
+		read, ok := decodeToken(token)
+		typ, _ := read.header["typ"].(string)
 		// Nor is a space token sent as a bearer token.
 		if !ok || space.IsTokenTyp(typ) {
 			return xrpc.InvalidToken(e, "Token could not be verified")
 		}
 		// A session token has no lxm and a service token always does.
-		if claims["lxm"] != nil {
+		if read.claims["lxm"] != nil {
 			return s.authenticateService(e, next, token)
 		}
-		return s.authenticateSession(e, next, token)
+		return s.authenticateSession(e, next, read)
 	}
 }
 
@@ -138,7 +138,7 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			if strings.Count(accessToken, ".") != 2 {
 				return refuseOauthRequest(e, "invalid_token", "Malformed token")
 			}
-			if _, claims, ok := decodeToken(accessToken); ok && claims["iss"] == nil && claims["cnf"] == nil {
+			if t, ok := decodeToken(accessToken); ok && t.claims["iss"] == nil && t.claims["cnf"] == nil {
 				// A password session's token, sent with the wrong scheme. (Our
 				// OAuth tokens name no issuer either, but are bound to a key.)
 				return refuseOauthRequest(e, "invalid_token", `missing required "iss" claim`)
