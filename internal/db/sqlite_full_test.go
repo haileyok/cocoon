@@ -164,7 +164,7 @@ func TestBesideCommits(t *testing.T) {
 		for _, parts := range []int{1, 50} { // one checkpoint, or many small ones
 			b := newBesideCommits(true, pages, &commitTimes{})
 			for _, takes := range c.takes {
-				b.commits.add(0)
+				b.commits.add(0, 1)
 				b.see(0, time.Hour) // a read kept it from copying
 				for range parts {
 					b.see(pages/parts, takes/time.Duration(parts))
@@ -180,7 +180,7 @@ func TestBesideCommits(t *testing.T) {
 		b := newBesideCommits(true, pages, &commitTimes{})
 		for range besideAfter {
 			for i := range 20 {
-				b.commits.add(map[bool]time.Duration{true: shortSync + 1, false: shortSync}[i < long])
+				b.commits.add(map[bool]time.Duration{true: shortSync + 1, false: shortSync}[i < long], 0)
 			}
 			b.see(pages, fast)
 		}
@@ -189,13 +189,78 @@ func TestBesideCommits(t *testing.T) {
 		}
 	}
 
-	b := newBesideCommits(false, pages, &commitTimes{}) // without FULL commits don't wait for the disk
+	// Many changes stored at once have many pages. What the disk does with few of them
+	// decides, on each of these as with single commits.
+	for _, disk := range []struct {
+		name       string
+		sync, page time.Duration
+		on         bool
+	}{
+		{"SATA SSD", 1100 * time.Microsecond, 17 * time.Microsecond, true},
+		{"cheap SSD", 3300 * time.Microsecond, 20 * time.Microsecond, true},
+		{"spinning disk", 8300 * time.Microsecond, 40 * time.Microsecond, false},
+		{"fast spinning disk", 8300 * time.Microsecond, 15 * time.Microsecond, false},
+	} {
+		for _, each := range []int{5, 60, 200, 450, 600} {
+			b := newBesideCommits(true, pages, &commitTimes{})
+			for range besideAfter {
+				for range pages / each {
+					b.commits.add(disk.sync+time.Duration(each)*disk.page, each)
+				}
+				b.see(pages, fast)
+			}
+			if b.on != disk.on {
+				t.Errorf("%s, %d pages at once: copies beside the commits: %v", disk.name, each, b.on)
+			}
+		}
+	}
+
+	// Commits that are too large to tell change nothing.
+	b := newBesideCommits(true, pages, &commitTimes{})
+	for i := range 2*besideAfter - 1 {
+		b.commits.add(time.Millisecond, 1+maxPages*(i%2))
+		b.see(pages, fast)
+		if i == 2*besideAfter-3 && b.on {
+			t.Error("decided without a commit that tells")
+		}
+	}
+	if !b.on {
+		t.Error("forgot what small commits told")
+	}
+
+	b = newBesideCommits(false, pages, &commitTimes{}) // without FULL commits don't wait for the disk
 	for range 5 {
 		b.see(pages, clash)
 	}
 	if !b.on {
 		t.Error("lets writers wait without synchronous=FULL")
 	}
+}
+
+// The time that a commit may take depends on how many pages it added to the WAL.
+func TestTimedCommitCountsItsPages(t *testing.T) {
+	p := openFull(t, 0)
+	check := func(when string, pages int, long int64) {
+		t.Helper()
+		p.commits.wanted.Store(false)
+		if pages > 0 {
+			p.add(t, pages)
+		}
+		p.commits.wanted.Store(true)
+		p.commits.all.Store(0)
+		p.commits.long.Store(0)
+		p.timed(2 * shortSync)
+		if p.commits.all.Load() != 1 || p.commits.long.Load() != long {
+			t.Errorf("%s: %d commits, %d of them long, want 1 and %d", when, p.commits.all.Load(), p.commits.long.Load(), long)
+		}
+	}
+	check("many pages", 400, 0)
+	check("no page more", 0, 1)
+	check("few pages", 30, 1)
+	if _, _, err := checkpoint(t.Context(), p.DB, "RESTART"); err != nil {
+		t.Fatal(err)
+	}
+	check("many in a WAL that started over", 300, 0)
 }
 
 // While a read is open, checkpoints can't get to the end. Writers don't stop for one

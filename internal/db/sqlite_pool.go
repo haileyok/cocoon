@@ -312,7 +312,9 @@ func (t *sqliteTx) Commit() error {
 	defer t.end()
 	start := time.Now()
 	err := t.Tx.Commit()
-	t.pool.commits.add(time.Since(start))
+	if err == nil {
+		t.pool.timed(time.Since(start))
+	}
 	return err
 }
 
