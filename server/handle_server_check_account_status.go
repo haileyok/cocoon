@@ -3,7 +3,6 @@ package server
 import (
 	"fmt"
 
-	"github.com/haileyok/cocoon/internal/recentblocks"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
@@ -53,12 +52,11 @@ func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 		return xrpc.Write(e, fmt.Errorf("counting what %s has: %w", did, err))
 	}
 	if len(repo.Recent) > 0 {
-		row, err := recentblocks.Decode(repo.Root, repo.Recent)
+		n, err := s.countRecentBlocks(ctx, did, repo.Root, repo.Recent)
 		if err != nil {
 			return xrpc.Write(e, fmt.Errorf("counting the recent blocks of %s: %w", did, err))
 		}
-		// A tree node that is a record too, and so in both places, counts twice.
-		repo.RepoBlocks += int64(len(row.Entries))
+		repo.RepoBlocks += n
 	}
 	root, err := repoRootCID(repo.Root)
 	if err != nil {

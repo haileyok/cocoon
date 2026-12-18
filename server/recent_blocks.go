@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,6 +45,30 @@ func (s *Server) recentBlocks(ctx context.Context, did string) (recentblocks.Row
 		return recentblocks.Row{}, err
 	}
 	return recentblocks.Decode(row.Root, row.Data)
+}
+
+// countRecentBlocks returns how many blocks only did's row had, and blocks hadn't, when
+// root and data were read there.
+func (s *Server) countRecentBlocks(ctx context.Context, did string, root, data []byte) (int64, error) {
+	row, err := recentblocks.Decode(root, data)
+	if err != nil {
+		return 0, err
+	}
+	cids := map[cbor.CID]bool{} // a record can be a tree node too
+	for _, e := range row.Entries {
+		cids[e.CID] = true
+	}
+	held, err := newBlockReader(ctx, s.db, did).stored(slices.Collect(maps.Keys(cids)))
+	if err != nil || len(held) == 0 {
+		return int64(len(cids)), err
+	}
+	// If the row has been moved meanwhile, held says nothing. There is hardly ever a
+	// block in both places.
+	var same bool
+	if err := s.db.Raw(ctx, "SELECT EXISTS (SELECT 1 FROM recent_blocks WHERE did = ? AND root = ?)", nil, did, root).Scan(&same).Error; err != nil || !same {
+		return int64(len(cids)), err
+	}
+	return int64(len(cids) - len(held)), nil
 }
 
 // checkAfter looks whether the rule of recentblocks.Row.After holds for did's row. If it

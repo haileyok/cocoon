@@ -227,6 +227,20 @@ func newestElsewhere(gdb *gorm.DB, did string) (rev string, err error) {
 	return rev, err
 }
 
+// checkBlockCount checks how many blocks checkAccountStatus counts.
+func checkBlockCount(t *testing.T, s *Server, did string) {
+	t.Helper()
+	blocks, err := allBlocks(s.db.Client(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct := &testAccount{Did: did, SigningKey: mustRepoActor(t, s, did).SigningKey}
+	attachStatusDID(t, s, acct, did, "valid")
+	if status := checkAccountStatus(t, s, acct); status.RepoBlocks != int64(len(blocks)) {
+		t.Errorf("checkAccountStatus counts %d blocks of %d", status.RepoBlocks, len(blocks))
+	}
+}
+
 // changeRow lets change have did's row and stores what comes out.
 func changeRow(t *testing.T, s *Server, did string, change func(*recentblocks.Row)) {
 	t.Helper()
@@ -269,6 +283,24 @@ func moveOut(t *testing.T, s *Server, did string, raise bool, which func(recentb
 func (w *world) packed(did string) (is bool) {
 	w.must(w.mdb.gdb.Raw("SELECT COUNT(*) > 0 FROM recent_blocks WHERE did = ?", did).Scan(&is).Error, "look for a row of recent blocks")
 	return is
+}
+
+// addRowLinks adds the links to counts that the account's row has to records which are in
+// blocks too: see models.RecentBlocks.
+func (w *world) addRowLinks(did string, counts map[string]int64) {
+	var data []models.RecentBlocks
+	w.must(w.mdb.gdb.Find(&data, "did = ? AND "+recentblocks.Current, did).Error, "load the recent blocks")
+	for _, d := range data {
+		row, err := recentblocks.Decode(d.Root, d.Data)
+		w.must(err, "decode the recent blocks")
+		for _, e := range row.Entries {
+			var n int64
+			w.must(w.mdb.gdb.Raw("SELECT COUNT(*) FROM blocks WHERE did = ? AND cid = ?", did, e.CID.Bytes()).Scan(&n).Error, "look for a recent block")
+			if n > 0 && e.Kind == recentblocks.Record {
+				counts[e.CID.String()] = max(counts[e.CID.String()], 1) + 1
+			}
+		}
+	}
 }
 
 // pack leaves the account as a later version does.
@@ -1136,6 +1168,7 @@ func TestRecentRecordInBothPlaces(t *testing.T) {
 			if _, err := sqlite_blockstore.NewReadOnly(ctx, did, s.db).GetBlock(c); err != nil {
 				t.Errorf("a proof: %v", err)
 			}
+			checkBlockCount(t, s, did)
 			checkWhole(t, s, did)
 
 			if tc.steps == nil {
@@ -1226,11 +1259,7 @@ func TestRowOfAnotherHead(t *testing.T) {
 		if local, err := s.recordsSince(t.Context(), did, since); err != nil || len(local.posts) != 1 {
 			t.Errorf("read-after-write finds %+v, %v", local, err)
 		}
-		acct := &testAccount{Did: did, SigningKey: mustRepoActor(t, s, did).SigningKey}
-		attachStatusDID(t, s, acct, did, "valid")
-		if status := checkAccountStatus(t, s, acct); status.RepoBlocks != int64(len(blocks)) {
-			t.Errorf("checkAccountStatus counts %d blocks of %d", status.RepoBlocks, len(blocks))
-		}
+		checkBlockCount(t, s, did)
 		if row, err := s.recentBlocks(t.Context(), did); err != nil || len(row.Entries) > 0 {
 			t.Errorf("gc-repos looks at %d blocks of the other head, %v", len(row.Entries), err)
 		}
@@ -1270,6 +1299,12 @@ func TestDamagedRow(t *testing.T) {
 		"other CID":      flip(recentblocks.OldestRev + recentblocks.RevSize + 20),
 		"a block's byte": flip(recentblocks.OldestRev + recentblocks.RevSize + 60),
 		"the last byte":  flip(-1),
+		"wrong when it was written": func(b []byte) []byte { // so its sum is right
+			b[recentblocks.OldestRev+recentblocks.RevSize+60] ^= 1
+			sum := crc32.Checksum(append([]byte{b[0]}, b[5:]...), crc32.MakeTable(crc32.Castagnoli))
+			binary.BigEndian.PutUint32(b[1:], sum)
+			return b
+		},
 	}
 	names := slices.Sorted(maps.Keys(damages))
 	for i, name := range names {
