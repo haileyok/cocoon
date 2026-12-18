@@ -339,8 +339,8 @@ func TestImportWaitsForCheckpoints(t *testing.T) {
 	for _, when := range []string{"adding", "deleting", "stuck"} {
 		t.Run(when, func(t *testing.T) {
 			defer fatalFailure(t)
-			oldPages, oldWait := importWALPages, importCheckpointWait
-			defer func() { importWALPages, importCheckpointWait = oldPages, oldWait }()
+			oldPages, oldWait := patientWALPages, importCheckpointWait
+			defer func() { patientWALPages, importCheckpointWait = oldPages, oldWait }()
 			if when == "stuck" {
 				importCheckpointWait = 200 * time.Millisecond
 			}
@@ -377,16 +377,16 @@ func TestImportWaitsForCheckpoints(t *testing.T) {
 			}()
 			car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
 			answer := make(chan *reply, 1)
-			importWALPages = int(walPages()) + 20 // the import writes about 80
+			patientWALPages = int(walPages()) + 20 // the import writes about 80
 			var deleted atomic.Int64
 			if when == "deleting" {
-				importWALPages = db.LongWALPages
+				patientWALPages = db.LongWALPages
 				raw := w.s.db.Client().Callback().Raw()
 				of := func(tx *gorm.DB) bool { return strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") }
 				w.must(raw.Before("gorm:raw").Register("test:long", func(tx *gorm.DB) {
-					// For the second look alone: after it the WAL is too short to be copied.
-					if importWALPages = db.LongWALPages; of(tx) && deleted.Load() < int64(importBatchRows) {
-						importWALPages = 1
+					// For the first look alone: after it the WAL is too short to be copied.
+					if patientWALPages = db.LongWALPages; of(tx) && deleted.Load() == 0 {
+						patientWALPages = 1
 					}
 				}), "make the WAL too long")
 				w.must(raw.After("gorm:raw").Register("test:deleted", func(tx *gorm.DB) {
@@ -403,18 +403,18 @@ func TestImportWaitsForCheckpoints(t *testing.T) {
 				if when == "deleting" {
 					eventually(t, "blocks are deleted", func() bool { return deleted.Load() > 0 })
 				} else {
-					eventually(t, "the WAL is as long as an import may make it", func() bool { return walPages() >= int64(importWALPages) })
+					eventually(t, "the WAL is as long as an import may make it", func() bool { return walPages() >= int64(patientWALPages) })
 				}
 				select {
 				case got = <-answer:
 					t.Errorf("did not wait: %s", got)
 				case <-time.After(500 * time.Millisecond):
 				}
-				if n := deleted.Load(); n > int64(importBatchRows) {
-					t.Errorf("%d blocks were deleted without a look at the WAL, want at most %d", n, importBatchRows)
+				if n := deleted.Load(); n > 1 {
+					t.Errorf("%d blocks were deleted without a look at the WAL, want at most the first step's 1", n)
 				}
-				if n := walPages(); when == "adding" && n > int64(importWALPages)+30 {
-					t.Errorf("the WAL has %d pages, want %d and one transaction's", n, importWALPages)
+				if n := walPages(); when == "adding" && n > int64(patientWALPages)+30 {
+					t.Errorf("the WAL has %d pages, want %d and one transaction's", n, patientWALPages)
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()

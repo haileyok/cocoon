@@ -33,6 +33,7 @@ type SQLitePool struct {
 	maxWait time.Duration
 	wrote   chan struct{} // holds one: there may be something for KeepCheckpointed to do
 	kept    atomic.Bool   // KeepCheckpointed runs
+	least   atomic.Int64  // and leaves a WAL with fewer pages alone
 	full    atomic.Bool   // with synchronous=FULL
 	commits commitTimes   // of transactions
 
@@ -66,6 +67,7 @@ type SQLitePool struct {
 	copyWAL     func(ctx context.Context, conn rowQuerier, mode string) (total, copied int, err error)
 	longWAL     int
 	besideUntil time.Duration
+	longestStop time.Duration
 	syncFile    func() error
 }
 
@@ -73,7 +75,7 @@ type SQLitePool struct {
 func NewSQLitePool(db *sql.DB) *SQLitePool {
 	return &SQLitePool{
 		DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait, wrote: make(chan struct{}, 1),
-		brake: walBrake{gate: make(chan struct{}, 1)}, longWAL: LongWALPages, copyWAL: checkpoint, besideUntil: besideUntil,
+		brake: walBrake{gate: make(chan struct{}, 1)}, longWAL: LongWALPages, copyWAL: checkpoint, besideUntil: besideUntil, longestStop: longestStop,
 	}
 }
 

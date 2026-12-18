@@ -167,6 +167,10 @@ type Server struct {
 	// handleLocks: one signup or update at a time that claims a handle, so
 	// that none publishes in PLC a handle another is about to take.
 	handleLocks keyedLocks
+
+	// accountDeletions has one lock, "": for one account after the other what is left
+	// of it is removed.
+	accountDeletions keyedLocks
 	// imports lets one importRepo at a time be parsed and stored.
 	imports      importQueue
 	relayStreams relayStreams
@@ -1262,6 +1266,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
 	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
 	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.accountDeletionRoutine(routinesCtx) })
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })

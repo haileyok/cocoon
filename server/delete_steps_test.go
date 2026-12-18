@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"gorm.io/gorm"
 )
@@ -358,6 +361,149 @@ func TestReadPruneBatch(t *testing.T) {
 	for _, want := range []string{"idx_event_records_did (did=? AND rowid=?)", "idx_event_records_created_at (created_at<?)"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the plan doesn't use %s: %s", want, text)
+		}
+	}
+}
+
+// longWAL makes the WAL so long that who deletes much waits for it to be copied, and
+// keeps it from being copied until end is called.
+func longWAL(t *testing.T, s *Server) (end func()) {
+	t.Helper()
+	pool := s.db.Client().ConnPool.(*db.SQLitePool)
+	old := patientWALPages
+	patientWALPages = 100
+	read, err := pool.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"BEGIN DEFERRED", "SELECT COUNT(*) FROM repos"} {
+		if _, err := read.ExecContext(t.Context(), q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end = sync.OnceFunc(func() {
+		if _, err := read.ExecContext(context.Background(), "ROLLBACK"); err != nil {
+			t.Error(err)
+		}
+		_ = read.Close()
+	})
+	ctx, stop := context.WithCancel(context.Background())
+	kept := make(chan error, 1)
+	go func() { kept <- pool.KeepCheckpointed(ctx, 50) }()
+	t.Cleanup(func() {
+		end()
+		stop()
+		if err := <-kept; err != nil {
+			t.Error(err)
+		}
+		patientWALPages = old
+	})
+	for _, q := range []string{"CREATE TABLE filler (v BLOB)", "INSERT INTO filler VALUES (randomblob(500000))"} {
+		if err := s.db.Exec(t.Context(), q, nil).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "the WAL is long and is being kept", func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		return pool.WaitForCheckpoint(ctx, patientWALPages) != nil
+	})
+	return end
+}
+
+// TestDeletionWaitsForCheckpoints: a deletion writes faster than a slow disk takes it.
+// It stops for the disk before writers have to, so they never wait for it. Whoever asked
+// for it gets an answer all the same, as the account is gone.
+func TestDeletionWaitsForCheckpoints(t *testing.T) {
+	oldAnswer := deletionAnswerWait
+	deletionAnswerWait = 100 * time.Millisecond
+	t.Cleanup(func() { deletionAnswerWait = oldAnswer })
+	s := newTestServer(t)
+	a, other := s.createTestAccount(t, "alice.pds.test"), s.createTestAccount(t, "bob.pds.test")
+	const n = 500
+	for i := range n {
+		if err := s.db.Create(t.Context(), &models.Block{Did: a.Did, Cid: fmt.Appendf(nil, "block %d", i), Rev: "1", Value: []byte("x")}, nil).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	end := longWAL(t, s)
+	answered := make(chan struct{})
+	go func() {
+		defer close(answered)
+		deleteTestAccount(t, s, a, http.StatusOK)
+	}()
+	select {
+	case <-answered:
+	case <-time.After(5 * time.Second):
+		t.Error("no answer while the deletion waits for the disk")
+	}
+	if exists, err := s.accountExists(t.Context(), a.Did); err != nil || exists {
+		t.Errorf("the account exists: %v, %v", exists, err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if left := countWhere(t, s, "blocks", "did = ?", a.Did); left < n-10 {
+		t.Errorf("%d of %d blocks are left while the WAL is long, want nearly all", left, n)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := s.db.Exec(ctx, "UPDATE repos SET email = email WHERE did = ?", nil, other.Did).Error; err != nil {
+		t.Errorf("another account's write meanwhile: %v", err)
+	}
+	end()
+	eventually(t, "the deletion ends", func() bool {
+		return countWhere(t, s, "blocks", "did = ?", a.Did) == 0 && countWhere(t, s, "account_deletions", "did = ?", a.Did) == 0
+	})
+	s.lockRepoWrite(a.Did)() // it is done with the database
+}
+
+// TestRevokeAppPasswordDoesNotWaitForCheckpoints: the password works until its sessions
+// are gone.
+func TestRevokeAppPasswordDoesNotWaitForCheckpoints(t *testing.T) {
+	s := newTestServer(t)
+	acct := s.createTestAccount(t, "alice.pds.test")
+	addAppPassword(t, s, acct.Did, "bot", false)
+	addAppSessions(t, s, acct.Did, "bot", 2*sessionPruneBatchSize+7)
+	longWAL(t, s)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := s.revokeAppPassword(ctx, acct.Did, "bot"); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, s, "SELECT COUNT(*) FROM app_passwords WHERE did = ?", acct.Did); n != 0 {
+		t.Error("the app password is still there")
+	}
+}
+
+// TestWaitsForADeletionEnd: an unfinished deletion keeps the account's lock, for as long
+// as the disk needs. Neither a stop of the server nor a client that has left waits for that.
+func TestWaitsForADeletionEnd(t *testing.T) {
+	w := newSignupWorld(t, signupDBs(t, "sqlite")(), "brought")
+	defer w.stopRelay()
+	unlock := w.s.lockRepoWrite(broughtDid)
+	defer unlock()
+	if err := w.s.db.Create(t.Context(), &models.AccountDeletion{Did: broughtDid}, nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	for name, wait := range map[string]func(ctx context.Context){
+		"the routine":                  w.s.accountDeletionRoutine,
+		"a signup that brings the DID": func(ctx context.Context) { _, _ = w.signUp(ctx, nil) },
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			wait(ctx)
+		}()
+		select {
+		case <-ended:
+			t.Errorf("%s did not wait", name)
+		case <-time.After(200 * time.Millisecond):
+		}
+		cancel()
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s still waits", name)
 		}
 	}
 }

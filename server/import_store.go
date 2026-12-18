@@ -53,15 +53,10 @@ var (
 	importBatchBytes = 1 << 20
 )
 
-// An import writes faster than a slow disk can take it. While SQLite's WAL has
-// importWALPages pages or more, it waits for checkpointRoutine to copy them. A longer
-// WAL (db.LongWALPages) slows down the other writers too, so there is room left for
-// what they write during that, which can take more than a minute.
-// After importCheckpointWait the import goes on anyway, so that it ends.
-var (
-	importWALPages       = db.LongWALPages * 2 / 3
-	importCheckpointWait = 10 * time.Minute
-)
+// importCheckpointWait is how long an import waits for a checkpoint (see patientWALPages).
+// Then it goes on anyway, so that it ends: until then the account can't be written to. A
+// variable, so that tests can make it short.
+var importCheckpointWait = 10 * time.Minute
 
 // importPageRows is how many rows are read at a time where reading all of them
 // would take too much memory.
@@ -404,15 +399,14 @@ func (r *repoRows) readAhead(blocks []models.Block) error {
 	return nil
 }
 
-// waitForCheckpoint waits as importWALPages says.
+// waitForCheckpoint waits as patientWALPages says.
 func (r *repoRows) waitForCheckpoint() error {
-	pool, ok := r.s.db.Client().ConnPool.(*db.SQLitePool)
-	if !ok || r.hurried {
+	if r.hurried {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, importCheckpointWait)
 	defer cancel()
-	err := pool.WaitForCheckpoint(ctx, importWALPages)
+	err := waitForCheckpoint(ctx, r.s.db)
 	if ctx.Err() != nil && r.ctx.Err() == nil {
 		r.hurried = true
 		r.s.logger.Warn("an import goes on although SQLite's write-ahead log (WAL) has not been copied into the database file: either something has been reading the database for long, or the disk is too slow or failing. Writes may have to wait for the copying", "did", r.did, "waited", importCheckpointWait.String())
@@ -507,25 +501,20 @@ func (r *repoRows) removeBlocks(keep func(cbor.CID) bool) error {
 	}); err != nil {
 		return err
 	}
-	// An old account's blocks lie far apart, so each writes about two pages, and nearly
-	// four if a slow disk lets only one go at a time. What is deleted without a look at
-	// the WAL has to stay well below what importWALPages leaves until db.LongWALPages.
-	for cids := range slices.Chunk(unwanted, importBatchRows) {
-		if err := r.waitForCheckpoint(); err != nil {
-			return err
+	if len(unwanted) == 0 {
+		return nil
+	}
+	if _, err := deleteInStepsWith(r.ctx, r.s.db, importBatchRows, r.waitForCheckpoint, func(tx *db.DB, n int) (int64, error) {
+		n = min(n, len(unwanted))
+		if err := sqlite_blockstore.New(r.ctx, r.did, tx).DeleteRaw(r.ctx, unwanted[:n]); err != nil {
+			return 0, err
 		}
-		if _, err := deleteInSteps(r.ctx, r.s.db, importBatchRows, func(tx *db.DB, n int) (int64, error) {
-			n = min(n, len(cids))
-			if err := sqlite_blockstore.New(r.ctx, r.did, tx).DeleteRaw(r.ctx, cids[:n]); err != nil {
-				return 0, err
-			}
-			if cids = cids[n:]; len(cids) == 0 {
-				return 0, nil // the last step
-			}
-			return int64(n), nil
-		}); err != nil {
-			return fmt.Errorf("removing blocks: %w", err)
+		if unwanted = unwanted[n:]; len(unwanted) == 0 {
+			return 0, nil // the last step
 		}
+		return int64(n), nil
+	}); err != nil {
+		return fmt.Errorf("removing blocks: %w", err)
 	}
 	return nil
 }
