@@ -565,6 +565,12 @@ docker-compose pull
 docker-compose up -d
 ```
 
+The old server has to stop before the new one starts, as it does with these commands. If
+both use the database for a while, a version from before this one can overwrite what the
+new one has just written to a repository, a sign-out at the old one may not count at the
+new one, and a blob that one of them is deleting from S3 is lost if it is uploaded to the
+other again in these seconds.
+
 ## Implemented Endpoints
 
 > [!NOTE]

@@ -134,7 +134,7 @@ func (s *Server) importRepo(ctx context.Context, urepo *models.RepoActor, b []by
 		return fmt.Errorf("signing an imported repository: %w", err)
 	}
 
-	err = s.storeImport(ctx, did, urepo.Rev, im, root, commit, rev)
+	err = s.storeImport(ctx, did, urepo.Repo.Root, im, root, commit, rev)
 	var known *xrpc.Error
 	if err != nil && !errors.As(err, &known) {
 		return fmt.Errorf("storing an imported repository: %w", err)

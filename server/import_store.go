@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -42,6 +43,12 @@ import (
 // readers away. If it stops before the fourth step, settleImport goes back to
 // the old repo. It needs only the head for that: its blocks are all still there,
 // and the rest follows from them.
+//
+// The lock and the gates are in the memory of each process, and at an update two servers
+// can have the database for a while. A server that starts can't tell whether the one that
+// noted an import still works on it, and doesn't wait to find out: it takes the note over
+// and goes back. Each transaction of an import, or of going back, begins with a look
+// whether the note is still its own (see repoRows.mine), so the other one stops then.
 
 // importBatchRows and importBatchBytes are how much an import changes in one
 // transaction. The bytes are those that reach the database, roughly: a key
@@ -62,22 +69,32 @@ var importCheckpointWait = 10 * time.Minute
 // would take too much memory.
 var importPageRows = 500
 
+// errImportTaken means that another process has begun to import this repo or to undo an
+// import, so the rows are its business now.
+var errImportTaken = errors.New("another process has taken over the import of the repository")
+
 // storeImport makes im the repo of did, whose write lock the caller holds and
-// whose rev is oldRev. root is the new head, the commit of im's tree, which has
+// whose head is oldRoot. root is the new head, the commit of im's tree, which has
 // the rev rev.
-func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repocore.Import, root cbor.CID, commit []byte, rev string) error {
+func (s *Server) storeImport(ctx context.Context, did string, oldRoot []byte, im *repocore.Import, root cbor.CID, commit []byte, rev string) error {
 	// Half an import has to be undone, so from here on it doesn't stop when the
 	// client leaves.
 	ctx, release := s.imports.detach(ctx)
 	defer release()
 	s.repoGates.shut(did)
-	r := &repoRows{s: s, ctx: ctx, did: did}
+	r := &repoRows{s: s, ctx: ctx, did: did, owner: rand.Text()}
 	err := func() error {
 		if err := s.db.Transaction(ctx, func(tx *db.DB) error {
 			// There can be a note of an import that could not be undone. This one
 			// is how the owner gets out of that.
-			if err := tx.Save(ctx, &models.UnfinishedImport{Did: did, CreatedAt: time.Now()}, nil).Error; err != nil {
+			if err := tx.Save(ctx, &models.UnfinishedImport{Did: did, CreatedAt: time.Now(), Owner: r.owner}, nil).Error; err != nil {
 				return err
+			}
+			if err := tx.Raw(ctx, "SELECT root FROM repos WHERE did = ?", nil, did).Row().Scan(&r.root); err != nil {
+				return err
+			}
+			if !bytes.Equal(r.root, oldRoot) {
+				return errHeadMoved
 			}
 			return tx.Exec(ctx, "DELETE FROM public_blob_indices WHERE did = ?", nil, did).Error
 		}); err != nil {
@@ -90,14 +107,17 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 			return err
 		}
 		return s.db.Transaction(ctx, func(tx *db.DB) error {
+			if err := r.mine(tx); err != nil {
+				return err
+			}
 			// Blocks that both repos have keep the rev they were written with, so
 			// since can't tell what is new to a client with an older rev than this.
-			res := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ?, written_rev = ?, since_floor = ? WHERE did = ? AND rev = ?", nil, root.Bytes(), rev, rev, rev, did, oldRev)
+			res := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ?, written_rev = ?, since_floor = ? WHERE did = ? AND root IS NOT DISTINCT FROM ?", nil, root.Bytes(), rev, rev, rev, did, r.root)
 			if res.Error != nil {
 				return res.Error
 			}
 			if res.RowsAffected != 1 {
-				return errImportConflict
+				return errHeadMoved
 			}
 			// If there is a row still, it is a damaged one of the old repo.
 			if err := tx.Exec(ctx, "DELETE FROM recent_blocks WHERE did = ?", nil, did).Error; err != nil {
@@ -115,6 +135,18 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 			s.repoGates.settle(did, errRepoUnsettled)
 			return errImportStopped
 		}
+		// Whatever went wrong may come from another process: it changes what this reads.
+		if now := s.db.Transaction(ctx, r.mine); errors.Is(now, errImportTaken) || errors.Is(now, errHeadMoved) {
+			err = now
+		}
+		if errors.Is(err, errImportTaken) {
+			s.logger.Warn("another process has taken over the import of a repo, and undoes it", "did", did)
+			s.repoGates.settle(did, errRepoUnsettled) // see openSettled
+			return errImportConflict
+		}
+		if errors.Is(err, errHeadMoved) {
+			err = errImportConflict
+		}
 		// A COMMIT can take effect and still report an error.
 		switched, undoErr := s.settleImport(ctx, did)
 		if switched {
@@ -127,11 +159,17 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 		return errors.Join(err, undoErr)
 	}
 
+	r.root = root.Bytes()
 	err = r.removeBlocks(func(c cbor.CID) bool { return c == root || im.Has(c) })
 	if err == nil {
 		err = r.finish()
 	}
+	if errors.Is(err, errHeadMoved) {
+		_, err = s.settleImport(ctx, did)
+	}
 	switch {
+	case errors.Is(err, errImportTaken):
+		s.logger.Info("another process removes the blocks of an imported repo's predecessor", "did", did)
 	case err != nil && ctx.Err() != nil:
 		s.logger.Info("the server stops before the blocks of an imported repo's predecessor are removed; the next start does it", "did", did)
 	case err != nil:
@@ -144,9 +182,16 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 // settleImport finishes or undoes an import of did that stopped halfway, if there
 // is one. The caller holds the repo's write lock. switched tells that the head
 // is the imported repo's; what may be left then does no harm.
+//
+// It takes the import over, whoever was at it. On PostgreSQL that waits for a transaction
+// that the other one is in, as mine locks the note. So all that the other one ever stores is
+// there by then, and followHead finds it.
 func (s *Server) settleImport(ctx context.Context, did string) (switched bool, err error) {
 	var note models.UnfinishedImport
-	if err := s.db.Raw(ctx, "SELECT * FROM unfinished_imports WHERE did = ?", nil, did).Scan(&note).Error; err != nil {
+	r := &repoRows{s: s, ctx: ctx, did: did, owner: rand.Text()}
+	if err := s.db.Transaction(ctx, func(tx *db.DB) error {
+		return tx.Raw(ctx, "UPDATE unfinished_imports SET owner = ? WHERE did = ? RETURNING did, switched", nil, r.owner, did).Scan(&note).Error
+	}); err != nil {
 		s.repoGates.settle(did, errRepoUnsettled)
 		return false, fmt.Errorf("looking for an unfinished import: %w", err)
 	}
@@ -157,7 +202,20 @@ func (s *Server) settleImport(ctx context.Context, did string) (switched bool, e
 	if !note.Switched {
 		s.repoGates.shut(did)
 	}
-	err = s.followHead(ctx, did, note.Switched)
+	for try := 1; ; try++ {
+		err = r.followHead(note.Switched)
+		if err == nil || try == writeTries {
+			break
+		}
+		// The same here: the blocks of the head that this followed can be gone.
+		now := s.db.Transaction(ctx, r.mine)
+		if errors.Is(now, errImportTaken) {
+			err = errImportTaken
+		}
+		if !errors.Is(now, errHeadMoved) {
+			break
+		}
+	}
 	if err != nil && !note.Switched {
 		s.repoGates.settle(did, errRepoUnsettled)
 		return false, fmt.Errorf("undoing an import of %s: %w", did, err)
@@ -169,16 +227,35 @@ func (s *Server) settleImport(ctx context.Context, did string) (switched bool, e
 	return note.Switched, nil
 }
 
-// followHead makes the rows of did's repo those of its head. If blocksOnly is
+// openSettled lets readers in to the repos whose import another process has settled.
+func (s *Server) openSettled(ctx context.Context) {
+	for _, did := range s.repoGates.allBroken() {
+		var notes int64
+		if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM unfinished_imports WHERE did = ?", nil, did).Scan(&notes).Error; err != nil || notes > 0 {
+			continue
+		}
+		unlock, err := s.waitForRepoWrite(ctx, did)
+		if err != nil {
+			return
+		}
+		if _, err := s.settleImport(ctx, did); err != nil && ctx.Err() == nil {
+			s.logger.Error("an unfinished import could not be settled; will try again", "did", did, "error", err)
+		}
+		unlock()
+	}
+}
+
+// followHead makes the rows of the repo those of its head. If blocksOnly is
 // set, the records are known to be.
-func (s *Server) followHead(ctx context.Context, did string, blocksOnly bool) error {
+func (r *repoRows) followHead(blocksOnly bool) error {
+	s, ctx, did := r.s, r.ctx, r.did
 	var repo models.Repo
 	if err := s.db.Raw(ctx, "SELECT did, root, rev FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
 		return fmt.Errorf("reading the head: %w", err)
 	}
-	r := &repoRows{s: s, ctx: ctx, did: did}
 	if repo.Did == "" {
-		return r.finish() // the account is gone, and its deletion removes the rows
+		// The account is gone, and its deletion removes the rows.
+		return s.db.Exec(ctx, "DELETE FROM unfinished_imports WHERE did = ? AND owner = ?", nil, did, r.owner).Error
 	}
 	// A later version may have gone on with this repo since the import, or before it.
 	if err := s.unpackRecentBlocks(ctx, s.db, did); err != nil {
@@ -187,6 +264,7 @@ func (s *Server) followHead(ctx context.Context, did string, blocksOnly bool) er
 	if err := s.db.Raw(ctx, "SELECT did, root, rev FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
 		return fmt.Errorf("reading the head: %w", err)
 	}
+	r.root = repo.Root
 	head := &headTree{repoRows: r, store: sqlite_blockstore.NewReadOnly(ctx, did, s.db)}
 	rev := ""
 	live := map[cbor.CID]bool{} // every stored block; true once the head is known to need it
@@ -226,17 +304,29 @@ func (s *Server) followHead(ctx context.Context, did string, blocksOnly bool) er
 	if err := r.removeBlocks(func(c cbor.CID) bool { return live[c] }); err != nil {
 		return err
 	}
+	// A record that another process wrote while such a block of it was here counts as
+	// linked twice. The next write counts anew, as after gc-repos.
+	if err := r.transact(func(tx *db.DB) error {
+		return tx.Exec(ctx, "UPDATE repos SET checked_rev = '' WHERE did = ?", nil, did).Error
+	}); err != nil {
+		return err
+	}
 	if blocksOnly {
 		return r.finish()
 	}
 	live = nil
-	if err := s.db.Exec(ctx, "DELETE FROM public_blob_indices WHERE did = ?", nil, did).Error; err != nil {
+	if err := r.transact(func(tx *db.DB) error {
+		return tx.Exec(ctx, "DELETE FROM public_blob_indices WHERE did = ?", nil, did).Error
+	}); err != nil {
 		return err
 	}
 	if err := r.replaceRecords(head, rev); err != nil {
 		return err
 	}
 	return s.db.Transaction(ctx, func(tx *db.DB) error {
+		if err := r.mine(tx); err != nil {
+			return err
+		}
 		if err := tx.Save(ctx, &models.PublicBlobIndex{Did: did, Complete: true, Rev: repo.Rev}, nil).Error; err != nil {
 			return err
 		}
@@ -335,7 +425,9 @@ func (s *Server) settleImports(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err != nil {
+		if errors.Is(err, errImportTaken) {
+			s.logger.Info("another process has taken over an unfinished import", "did", did)
+		} else if err != nil {
 			s.logger.Error("an unfinished import could not be settled; will try again", "did", did, "error", err)
 		}
 	}
@@ -362,7 +454,32 @@ type repoRows struct {
 	s       *Server
 	ctx     context.Context
 	did     string
-	hurried bool // no longer waits for checkpoints
+	owner   string // in the account's row in unfinished_imports
+	root    []byte // the repo's head, as far as this knows
+	hurried bool   // no longer waits for checkpoints
+}
+
+// mine fails unless this is still who changes the rows, for the head that it knows. It
+// returns errImportTaken or errHeadMoved then. It comes first in each transaction that
+// changes them. On PostgreSQL it locks both rows, so whoever takes over, and a commit of
+// another process, wait until the transaction ends. On SQLite the transaction has the
+// lock for all writes already.
+func (r *repoRows) mine(tx *db.DB) error {
+	lock := ""
+	if tx.Client().Name() == "postgres" {
+		lock = " FOR UPDATE" // the note first, as a deletion of the account does
+	}
+	var did, owner string
+	if err := tx.Raw(r.ctx, "SELECT n.did FROM unfinished_imports n JOIN repos r ON r.did = n.did WHERE n.did = ? AND n.owner = ? AND r.root IS NOT DISTINCT FROM ?"+lock, nil, r.did, r.owner, r.root).Scan(&did).Error; err != nil || did != "" {
+		return err
+	}
+	if err := tx.Raw(r.ctx, "SELECT owner FROM unfinished_imports WHERE did = ? AND owner = ?", nil, r.did, r.owner).Scan(&owner).Error; err != nil {
+		return err
+	}
+	if owner == "" {
+		return errImportTaken
+	}
+	return errHeadMoved
 }
 
 // transact changes some rows, and then leaves the database to others for as long
@@ -372,7 +489,12 @@ func (r *repoRows) transact(change func(tx *db.DB) error) error {
 		return err
 	}
 	start := time.Now()
-	if err := r.s.db.Transaction(r.ctx, change); err != nil {
+	if err := r.s.db.Transaction(r.ctx, func(tx *db.DB) error {
+		if err := r.mine(tx); err != nil {
+			return err
+		}
+		return change(tx)
+	}); err != nil {
 		return err
 	}
 	if r.s.db.Client().Name() == "sqlite" {
@@ -465,7 +587,8 @@ func keyBytes(parts ...string) int {
 }
 
 // addBlocks stores the commit and im's blocks with the rev rev. Those that are
-// there already stay as they are, unless their bytes are wrong.
+// there already stay as they are, unless their bytes are wrong or an import of another
+// process stored them with a later rev, before this one took over.
 func (r *repoRows) addBlocks(im *repocore.Import, commit carutil.Block, rev string) error {
 	batch := rowBatch[models.Block]{store: func(rows []models.Block) error {
 		if err := r.readAhead(rows); err != nil {
@@ -475,7 +598,7 @@ func (r *repoRows) addBlocks(im *repocore.Import, commit carutil.Block, rev stri
 			return tx.Client().WithContext(r.ctx).Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "did"}, {Name: "cid"}},
 				DoUpdates: clause.AssignmentColumns([]string{"rev", "value"}),
-				Where:     clause.Where{Exprs: []clause.Expression{gorm.Expr("blocks.value <> excluded.value")}},
+				Where:     clause.Where{Exprs: []clause.Expression{gorm.Expr("blocks.value <> excluded.value OR blocks.rev > excluded.rev")}},
 			}).CreateInBatches(rows, 100).Error
 		})
 	}}
@@ -516,6 +639,9 @@ func (r *repoRows) removeBlocks(keep func(cbor.CID) bool) error {
 		return nil
 	}
 	if _, err := deleteInStepsWith(r.ctx, r.s.db, importBatchRows, r.waitForCheckpoint, func(tx *db.DB, n int) (int64, error) {
+		if err := r.mine(tx); err != nil {
+			return 0, err
+		}
 		n = min(n, len(unwanted))
 		if err := sqlite_blockstore.New(r.ctx, r.did, tx).DeleteRaw(r.ctx, unwanted[:n]); err != nil {
 			return 0, err
@@ -817,5 +943,5 @@ func (r *repoRows) finish() error {
 			break
 		}
 	}
-	return r.s.db.Exec(r.ctx, "DELETE FROM unfinished_imports WHERE did = ?", nil, r.did).Error
+	return r.s.db.Exec(r.ctx, "DELETE FROM unfinished_imports WHERE did = ? AND owner = ?", nil, r.did, r.owner).Error
 }
