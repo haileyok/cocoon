@@ -63,7 +63,7 @@ func (q *importQueue) detach(ctx context.Context) (context.Context, func()) {
 		cancel()
 	}
 	q.cancel = cancel
-	return ctx, cancel
+	return untilStop(ctx), cancel
 }
 
 // stop ends the import that is being stored, and lets no other begin.

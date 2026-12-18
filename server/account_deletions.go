@@ -32,7 +32,7 @@ func (d *accountDeletions) begin() (ctx context.Context, end func(), ok bool) {
 
 func (d *accountDeletions) init() {
 	if d.ctx == nil {
-		d.ctx, d.cancel = context.WithCancel(context.Background())
+		d.ctx, d.cancel = backgroundUntilStop()
 	}
 }
 

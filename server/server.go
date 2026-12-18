@@ -448,10 +448,13 @@ func init() {
 // left to callers, which treat it as an ordinary result. SQL is logged with
 // placeholders, never bound values: those can be DIDs, emails, tokens or codes.
 //
+// A query that a stop of the server cut off is no failure: see stopLogHandler.
+//
 // Scan logs through a recorder of gorm's own, which ignores the logger's
 // ParameterizedQueries. See init.
 func NewGormLogger(logger *slog.Logger) gormlogger.Interface {
-	return gormlogger.NewSlogLogger(logger.With("component", "gorm"), gormlogger.Config{
+	logger = slog.New(stopLogHandler{logger.With("component", "gorm").Handler()})
+	return gormlogger.NewSlogLogger(logger, gormlogger.Config{
 		SlowThreshold:             db.SlowQuery,
 		LogLevel:                  gormlogger.Warn,
 		IgnoreRecordNotFoundError: true,
@@ -1195,6 +1198,7 @@ func listenUnix(ctx context.Context, path string, probe func(path string) error)
 
 func (s *Server) Serve(ctx context.Context) error {
 	logger := s.logger.With("name", "Serve")
+	ctx = untilStop(ctx)
 	// The server keeps so little in memory that the garbage collector would run
 	// after every few MB of requests. These bytes are never touched and so take no
 	// memory, but they count: it lets as much more pile up first. GOMEMLIMIT
