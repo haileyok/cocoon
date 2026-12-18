@@ -84,6 +84,9 @@ func (s *Server) handleLegacySessionMiddleware(next echo.HandlerFunc) echo.Handl
 			return xrpc.InvalidToken(e, "Unexpected authorization type")
 		}
 
+		if claims := s.sessionMAC.read(token, s.config.Did); claims != nil {
+			return s.withSession(e, next, claims)
+		}
 		read, ok := decodeToken(token)
 		typ, _ := read.header["typ"].(string)
 		// Nor is a space token sent as a bearer token.
