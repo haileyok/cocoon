@@ -85,12 +85,9 @@ func (p *SQLitePool) reader(ctx context.Context) *sqliteread.Pool {
 	if p.readersKnown {
 		return p.readers
 	}
-	var file string
-	// SQLite knows best what it opened, whatever the name in the DSN was.
-	if err := p.DB.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&file); err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			return nil // ask again next time
-		}
+	file, err := databaseFile(ctx, p.DB)
+	if err != nil {
+		return nil // ask again next time
 	}
 	if file != "" {
 		p.readers = sqliteread.NewPool(file)
@@ -99,10 +96,23 @@ func (p *SQLitePool) reader(ctx context.Context) *sqliteread.Pool {
 	return p.readers
 }
 
+// databaseFile returns the path of the database file, or "" if there is none. SQLite
+// knows best what it opened, whatever the name in the DSN was.
+func databaseFile(ctx context.Context, conn *sql.DB) (file string, err error) {
+	err = conn.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&file)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return file, err
+}
+
 // ReadThroughDriver makes ReadAll ask the driver from now on, as it does for a
-// database in memory. It is for tests that watch queries with gorm's callbacks,
-// which ReadAll goes past otherwise.
-func (p *SQLitePool) ReadThroughDriver() { p.closeReaders() }
+// database in memory, and Do and Strings go through gorm. It is for tests that
+// watch statements with gorm's callbacks, which all three go past otherwise.
+func (p *SQLitePool) ReadThroughDriver() {
+	p.watched.Store(true)
+	p.closeReaders()
+}
 
 // HasReader tells whether ReadAll has used connections of its own.
 func (p *SQLitePool) HasReader() bool {

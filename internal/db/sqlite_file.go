@@ -35,7 +35,7 @@ func openForever(ctx context.Context, db *sql.DB) (*os.File, error) {
 			return f, nil
 		}
 	}
-	f, err := os.Open(name)
+	f, err := openToSync(name)
 	if err != nil {
 		return nil, err
 	}

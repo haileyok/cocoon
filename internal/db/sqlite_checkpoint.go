@@ -39,13 +39,20 @@ const shortRead = 20 * time.Millisecond
 // pages of the WAL are few different ones of the database, and a simulated one copied
 // them in 350 ms. Beside the commits it went back and forth between the two files, needed
 // 12 s, and stored a third as much. But there each commit waits until the platter has
-// turned, for 8 ms. A cheap SSD needs 3. So all but one in ten commits have to be shorter
-// than shortSync too. That SSD needs up to 2 s beside the commits.
+// turned, for 8 ms. A cheap SSD needs 3. So three in four commits have to be shorter than
+// shortSync too: more than on a disk that is mostly idle, where the platter needs half a
+// turn on average. That SSD needs up to 2 s beside the commits.
+//
+// That is without the time for a commit's data, as many changes stored at once can have
+// hundreds of pages: pageTime for each. The SSDs need about that, a spinning disk twice
+// as long. A fast one may need less, so commits of more than maxPages don't count.
 const (
 	besideFrom  = 700 * time.Millisecond
 	besideUntil = 4 * time.Second
 	besideAfter = 3
 	shortSync   = 5 * time.Millisecond
+	pageTime    = 20 * time.Microsecond
+	maxPages    = 600
 )
 
 // brakeReport is how long KeepCheckpointed waits before it reports again that
@@ -264,6 +271,7 @@ type besideCommits struct {
 // WAL at pages where KeepCheckpointed doesn't run, or never if that is 0.
 func newBesideCommits(full bool, pages int, commits *commitTimes) *besideCommits {
 	always := !full || pages == 0
+	commits.wanted.Store(!always)
 	return &besideCommits{on: always, fixed: always, pages: pages, until: besideUntil, commits: commits, after: besideAfter}
 }
 
@@ -280,10 +288,11 @@ func (b *besideCommits) see(copied int, took time.Duration) {
 	}
 	takes := b.took * time.Duration(b.pages) / time.Duration(b.copied)
 	b.copied, b.took = 0, 0
-	short := b.commits.short()
-	if b.on && takes > b.until || !b.on && takes < besideFrom && short {
+	short, known := b.commits.short()
+	switch {
+	case b.on && takes > b.until, !b.on && takes < besideFrom && short:
 		b.against++
-	} else {
+	case b.on, known, takes >= besideFrom:
 		b.against = 0
 	}
 	switch {
@@ -293,22 +302,49 @@ func (b *besideCommits) see(copied int, took time.Duration) {
 	case !b.on && b.against == b.after:
 		b.on, b.against = true, 0
 	}
+	b.commits.wanted.Store(!b.on)
 }
 
-// commitTimes counts commits, and those that took longer than shortSync.
-type commitTimes struct{ all, long atomic.Int64 }
+// commitTimes counts commits, and those that took longer than shortSync and pageTime
+// allow.
+type commitTimes struct {
+	wanted    atomic.Bool // besideCommits needs them
+	all, long atomic.Int64
+	total     int // the length of the WAL after the last one, for whoever has the turn
+}
 
-func (c *commitTimes) add(took time.Duration) {
+func (c *commitTimes) add(took time.Duration, pages int) {
+	if pages > maxPages {
+		return
+	}
 	c.all.Add(1)
-	if took > shortSync {
+	if took > shortSync+time.Duration(pages)*pageTime {
 		c.long.Add(1)
 	}
 }
 
-// short tells if nearly all commits since the last call were short.
-func (c *commitTimes) short() bool {
+// short tells if three in four commits since the last call were short, if there were any.
+func (c *commitTimes) short() (short, known bool) {
 	all, long := c.all.Swap(0), c.long.Swap(0)
-	return all > 0 && long*10 <= all
+	return all > 0 && long*4 <= all, all > 0
+}
+
+// timed adds a commit to p.commits. The caller made it and still has the turn.
+func (p *SQLitePool) timed(took time.Duration) {
+	if !p.commits.wanted.Load() {
+		return
+	}
+	ctx := context.Background() // it's stored, whatever became of the request
+	total, _, err := checkpoint(ctx, p.writeDB(ctx), "NOOP")
+	if err != nil {
+		return
+	}
+	pages := total - p.commits.total
+	if pages < 0 { // the WAL started over
+		pages = total
+	}
+	p.commits.total = total
+	p.commits.add(took, pages)
 }
 
 // look is checkpoint with NOOP, and tells the brake.
