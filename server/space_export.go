@@ -3,33 +3,21 @@ package server
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
-	"strconv"
 
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
-	"github.com/labstack/echo/v4"
 )
 
-// spoolMemory is how much of a spool stays in memory. Nearly every space repo
-// is smaller.
-const spoolMemory = 4 << 20
-
-// spool holds a response until it is complete, in memory, or in a temporary
-// file once it is longer than spoolMemory.
-//
-// A response streamed straight from the database would keep a read open for as
-// long as the client takes, and SQLite can't reuse its write-ahead log past an
-// open read.
+// spool holds the body of a request, in memory, or in a temporary file once it is
+// longer than keep.
 type spool struct {
-	keep int // instead of spoolMemory, if not 0
+	keep int
 	mem  bytes.Buffer
 	file *os.File
 	w    *bufio.Writer // to file
@@ -37,7 +25,7 @@ type spool struct {
 }
 
 func (s *spool) Write(p []byte) (int, error) {
-	if s.file == nil && s.mem.Len()+len(p) > cmp.Or(s.keep, spoolMemory) {
+	if s.file == nil && s.mem.Len()+len(p) > s.keep {
 		f, err := os.CreateTemp("", "cocoon-spool-*")
 		if err != nil {
 			return 0, fmt.Errorf("creating a temporary file: %w", err)
@@ -55,22 +43,6 @@ func (s *spool) Write(p []byte) (int, error) {
 		return s.w.Write(p)
 	}
 	return s.mem.Write(p)
-}
-
-// send writes the spool as a 200 response.
-func (s *spool) send(e echo.Context, contentType string) error {
-	var body io.Reader = &s.mem
-	if s.file != nil {
-		if err := s.w.Flush(); err != nil {
-			return err
-		}
-		if _, err := s.file.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-		body = s.file
-	}
-	e.Response().Header().Set(echo.HeaderContentLength, strconv.FormatInt(s.size, 10))
-	return e.Stream(http.StatusOK, contentType, body)
 }
 
 // bytes returns all that was written.
@@ -98,11 +70,15 @@ func (s *spool) Close() {
 // off the account's writes.
 const exportRepoTries = 3
 
-// exportSpaceRepo spools the archive of a repo at its latest commit. The commit
-// is nil if there is no repo.
-func (s *Server) exportSpaceRepo(ctx context.Context, ref space.Ref, repo string) (*spool, *space.Commit, error) {
+// exportSpaceRepo reads the archive of a repo at its latest commit. The caller has
+// to stop it. The commit is nil if there is no repo.
+//
+// It is complete before any of it is sent, as a write to the repo meanwhile would
+// spoil it. What is in it is private, and may go to a temporary file. Where the
+// system allows it, that has no name, so nobody else can open it.
+func (s *Server) exportSpaceRepo(ctx context.Context, ref space.Ref, repo string) (*readAhead, *space.Commit, error) {
 	for try := 1; try <= exportRepoTries; try++ {
-		out, commit, err := func() (*spool, *space.Commit, error) {
+		out, commit, err := func() (*readAhead, *space.Commit, error) {
 			if try == exportRepoTries {
 				defer s.lockRepoWrite(repo)()
 			}
@@ -118,7 +94,7 @@ func (s *Server) exportSpaceRepo(ctx context.Context, ref space.Ref, repo string
 // errRepoMoved reports a write to a repo while it was exported.
 var errRepoMoved = errors.New("the space repo changed during its export")
 
-func (s *Server) tryExportSpaceRepo(ctx context.Context, ref space.Ref, repo string) (*spool, *space.Commit, error) {
+func (s *Server) tryExportSpaceRepo(ctx context.Context, ref space.Ref, repo string) (*readAhead, *space.Commit, error) {
 	st := s.spaceStore(s.db.Client().WithContext(ctx), repo)
 	state, err := st.getRepoState(ref.String())
 	if err != nil {
@@ -128,18 +104,21 @@ func (s *Server) tryExportSpaceRepo(ctx context.Context, ref space.Ref, repo str
 	if err != nil || commit == nil {
 		return nil, nil, err
 	}
-	out := &spool{}
-	err = space.SerializeRepo(out, *commit, st.records(ref.String()))
-	if err == nil {
+	out := s.readAheads.start(ctx, func(ctx context.Context, w io.Writer) error {
+		st := s.spaceStore(s.db.Client().WithContext(ctx), repo)
+		if err := space.SerializeRepo(w, *commit, st.records(ref.String())); err != nil {
+			return err
+		}
 		// Every write changes the rev with the records. If the rev is still the
 		// commit's, the records read since are too.
-		var now *models.SpaceRepo
-		if now, err = st.getRepoState(ref.String()); err == nil && (now == nil || now.Rev == nil || *now.Rev != commit.Rev) {
+		now, err := st.getRepoState(ref.String())
+		if err == nil && (now == nil || now.Rev == nil || *now.Rev != commit.Rev) {
 			err = errRepoMoved
 		}
-	}
-	if err != nil {
-		out.Close()
+		return err
+	})
+	if err := out.waitForAll(); err != nil {
+		out.stop()
 		return nil, nil, err
 	}
 	return out, commit, nil

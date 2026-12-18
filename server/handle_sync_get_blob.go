@@ -50,18 +50,19 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 		}
 	}
 
-	h := e.Response().Header()
-	head := e.Request().Method == http.MethodHead
-	if blob.Storage == "s3" && !head {
-		if s.s3Config == nil || !s.s3Config.BlobstoreEnabled {
-			return xrpc.InternalError(e, errors.New("the blob is on S3, which is not configured"))
-		}
-		if s.s3Config.CDNUrl != "" && blob.HiddenKey == "" {
-			h.Set(echo.HeaderCacheControl, "no-store")
-			return e.Redirect(http.StatusTemporaryRedirect, s.s3Config.CDNUrl+"/"+s3BlobKey(repo.Did, c))
-		}
+	if blob.Storage == "s3" && e.Request().Method != http.MethodHead && s.s3Config != nil && s.s3Config.BlobstoreEnabled &&
+		s.s3Config.CDNUrl != "" && blob.HiddenKey == "" {
+		e.Response().Header().Set(echo.HeaderCacheControl, "no-store")
+		return e.Redirect(http.StatusTemporaryRedirect, s.s3Config.CDNUrl+"/"+s3BlobKey(repo.Did, c))
 	}
+	return s.sendBlob(e, repo.Did, c, blob)
+}
 
+// sendBlob answers with a blob of the account did. What a client that reads
+// slowly holds of it in memory doesn't depend on its size.
+func (s *Server) sendBlob(e echo.Context, did string, c cidutil.Key, blob *blobInfo) error {
+	ctx := e.Request().Context()
+	head := e.Request().Method == http.MethodHead
 	var send func() error
 	switch {
 	case head:
@@ -77,9 +78,12 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 		defer body.close()
 		send = func() error { return body.send(e) }
 	case blob.Storage == "s3":
+		if s.s3Config == nil || !s.s3Config.BlobstoreEnabled {
+			return xrpc.InternalError(e, errors.New("the blob is on S3, which is not configured"))
+		}
 		key := blob.HiddenKey
 		if key == "" {
-			key = s3BlobKey(repo.Did, c)
+			key = s3BlobKey(did, c)
 		}
 		body, err := s.getS3Object(ctx, key)
 		if isS3NoSuchKey(err) {
@@ -105,6 +109,7 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	// origin: the browser must not guess another type, it downloads the file
 	// instead of showing it, and if it did show it, it would be in a sandbox
 	// that allows nothing.
+	h := e.Response().Header()
 	h.Set(echo.HeaderXContentTypeOptions, "nosniff")
 	h.Set(echo.HeaderContentDisposition, fmt.Sprintf("attachment; filename=%q", c.String()))
 	h.Set(echo.HeaderContentSecurityPolicy, "default-src 'none'; sandbox")
@@ -115,8 +120,8 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	return send()
 }
 
-// publicBlob is an uploaded blob that a public record refers to.
-type publicBlob struct {
+// blobInfo is what is known of an uploaded blob without its bytes.
+type blobInfo struct {
 	ID       uint
 	Storage  string
 	MimeType *string // nil if it was uploaded before types were kept
@@ -129,7 +134,7 @@ type publicBlob struct {
 // contentType is the type to send the blob as. The reference's server takes text
 // to be UTF-8 where the type doesn't say (Express and its mime package, which
 // tell text by these prefixes).
-func (b *publicBlob) contentType() string {
+func (b *blobInfo) contentType() string {
 	if b.MimeType == nil || *b.MimeType == "" {
 		return genericBlobMime
 	}
@@ -146,41 +151,49 @@ func (b *publicBlob) contentType() string {
 }
 
 // A size of -1 isn't known. On PostgreSQL a sum of lengths would be a numeric.
-var publicBlobQuery = sqliteread.NewQuery(`SELECT id, storage, mime_type,
+const selectBlob = `SELECT id, storage, mime_type,
 		COALESCE(size, CAST((SELECT SUM(LENGTH(data)) FROM blob_parts WHERE blob_id = blobs.id) AS BIGINT), -1),
 		t.did IS NOT NULL, COALESCE(t.s3_key, '')
 	FROM blobs LEFT JOIN takedowns t ON t.did = blobs.did AND t.subject = ?
-	WHERE blobs.did = ? AND cid = ? AND EXISTS (
+	WHERE blobs.did = ? AND cid = ? `
+
+var (
+	blobQuery       = sqliteread.NewQuery(selectBlob + `ORDER BY id LIMIT 1`)
+	publicBlobQuery = sqliteread.NewQuery(selectBlob + `AND EXISTS (
 		SELECT 1 FROM public_blob_refs WHERE did = blobs.did AND blob_cid = ?
 	) ORDER BY id LIMIT 1`)
+)
+
+// getBlob returns the account's blob, or errBlobNotFound. Whether the client may
+// have it is for the caller to find out, also if it is TakenDown.
+func (s *Server) getBlob(ctx context.Context, did string, c cidutil.Key) (*blobInfo, error) {
+	return s.queryBlob(ctx, blobQuery, c.String(), did, c.Bytes())
+}
+
+func (s *Server) queryBlob(ctx context.Context, query *sqliteread.Query, args ...any) (*blobInfo, error) {
+	rows, err := s.db.ReadAll(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("looking up blob: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, errBlobNotFound
+	}
+	blob := &blobInfo{ID: uint(rows.Int()), Storage: rows.String(), MimeType: rows.StringPtr()}
+	if size := rows.Int(); size >= 0 {
+		blob.Size = &size
+	}
+	blob.TakenDown, blob.HiddenKey = rows.Bool(), rows.String()
+	return blob, nil
+}
 
 // getPublicBlob returns the account's blob, or errBlobNotFound if there is none
 // that anyone may read. It goes by the same references as listBlobs: an upload
 // alone isn't public. The caller has to look at TakenDown.
-func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key) (*publicBlob, error) {
-	blob, err := readRepo(ctx, s, did, func() (blob publicBlob, err error) {
-		rows, err := s.db.ReadAll(ctx, publicBlobQuery, c.String(), did, c.Bytes(), c.String())
-		if err != nil {
-			return blob, err
-		}
-		defer rows.Close()
-		if !rows.Next() {
-			return blob, nil
-		}
-		blob.ID, blob.Storage, blob.MimeType = uint(rows.Int()), rows.String(), rows.StringPtr()
-		if size := rows.Int(); size >= 0 {
-			blob.Size = &size
-		}
-		blob.TakenDown, blob.HiddenKey = rows.Bool(), rows.String()
-		return blob, nil
+func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key) (*blobInfo, error) {
+	return readRepo(ctx, s, did, func() (*blobInfo, error) {
+		return s.queryBlob(ctx, publicBlobQuery, c.String(), did, c.Bytes(), c.String())
 	})
-	if err != nil {
-		return nil, fmt.Errorf("looking up blob: %w", err)
-	}
-	if blob.ID == 0 {
-		return nil, errBlobNotFound
-	}
-	return &blob, nil
 }
 
 // blobPageParts is how many parts of a blob are read at a time. They just fit

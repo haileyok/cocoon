@@ -24,14 +24,15 @@ import (
 
 // stalledClient asks for target and reads only the headers of the answer. What
 // it returns goes on reading.
-func stalledClient(t *testing.T, srv *httptest.Server, target string) *http.Response {
+func stalledClient(t *testing.T, srv *httptest.Server, target string, headers ...string) *http.Response {
 	t.Helper()
 	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: pds.test\r\n\r\n", target); err != nil {
+	headers = append(headers, "Host: pds.test", "", "")
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\n%s", target, strings.Join(headers, "\r\n")); err != nil {
 		t.Fatal(err)
 	}
 	res, err := http.ReadResponse(bufio.NewReaderSize(conn, 4<<10), nil)
@@ -337,13 +338,17 @@ func TestSlowDownloadsMakeRoom(t *testing.T) {
 }
 
 // A client that is cut off before it got anything gets an answer that says so.
+// fillReadAheads makes a download that is about to be done hold all the room.
+func fillReadAheads(t *testing.T, s *Server) {
+	other := &readAhead{room: &s.readAheads, taken: 1 << 40, began: time.Now()}
+	s.readAheads.create = tempIn(t.TempDir())
+	s.readAheads.memoryEach, s.readAheads.memoryMax, s.readAheads.filesMax = 1, 1, 1<<20
+	s.readAheads.files, s.readAheads.large = 1<<20, map[*readAhead]int64{other: 1 << 20}
+}
+
 func TestGetRepoWithoutRoom(t *testing.T) {
 	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
-		// Another download holds all the room and is about to be done.
-		other := &readAhead{room: &s.readAheads, taken: 1 << 40, began: time.Now()}
-		s.readAheads.create = tempIn(t.TempDir())
-		s.readAheads.memoryEach, s.readAheads.memoryMax, s.readAheads.filesMax = 1, 1, 1<<20
-		s.readAheads.files, s.readAheads.large = 1<<20, map[*readAhead]int64{other: 1 << 20}
+		fillReadAheads(t, s)
 		w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did, "", nil)
 		if w.Code != http.StatusServiceUnavailable || errorName(w) != "NotEnoughResources" || w.Header().Get("Retry-After") == "" {
 			t.Errorf("%d %s %v", w.Code, w.Body, w.Header())
