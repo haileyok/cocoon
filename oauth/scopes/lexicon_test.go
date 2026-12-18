@@ -72,7 +72,7 @@ func TestLookupsThatPanic(t *testing.T) {
 	c := newLookupCache()
 	for range 2 {
 		got, err := lookup(t.Context(), c, "a", time.Hour, time.Hour, func(context.Context) (int, error) { panic("no") })
-		if got != 0 || err == nil || !strings.HasPrefix(err.Error(), "panic: no\n") || len(err.Error()) > maxErrorText+3 {
+		if got != 0 || err == nil || err.Error() != "the lookup failed" {
 			t.Errorf("got %d, %v", got, err)
 		}
 	}

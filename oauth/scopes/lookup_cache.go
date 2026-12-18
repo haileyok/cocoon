@@ -3,7 +3,7 @@ package scopes
 import (
 	"context"
 	"errors"
-	"fmt"
+	"log/slog"
 	"runtime/debug"
 	"sync"
 	"time"
@@ -75,7 +75,7 @@ func (c *lookupCache) get(ctx context.Context, name string, hitTTL, missTTL time
 		c.running[name] = l
 		go func() {
 			defer stop()
-			v, kept, n, err := withoutPanic(finding, find)
+			v, kept, n, err := withoutPanic(finding, name, find)
 			if err != nil {
 				if text := err.Error(); len(text) > maxErrorText {
 					err = errors.New(untrusted.ShortText(text, maxErrorText))
@@ -114,12 +114,16 @@ func (c *lookupCache) get(ctx context.Context, name string, hitTTL, missTTL time
 	return lookupAnswer{err: ctx.Err()}
 }
 
+// errLookupPanic can get into an answer, so it says no more.
+var errLookupPanic = errors.New("the lookup failed")
+
 // withoutPanic is find, which runs outside of any request: nothing else would recover
 // a panic there.
-func withoutPanic(ctx context.Context, find func(context.Context) (v, kept any, n int, err error)) (v, kept any, n int, err error) {
+func withoutPanic(ctx context.Context, name string, find func(context.Context) (v, kept any, n int, err error)) (v, kept any, n int, err error) {
 	defer func() {
 		if p := recover(); p != nil {
-			v, kept, err = nil, nil, fmt.Errorf("panic: %v\n%s", p, debug.Stack())
+			slog.Default().Error("panic in a lookup", "name", name, "panic", p, "stack", string(debug.Stack()))
+			v, kept, err = nil, nil, errLookupPanic
 		}
 	}()
 	return find(ctx)

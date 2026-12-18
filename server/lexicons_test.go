@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
+	"maps"
 	"net"
 	"path/filepath"
 	"reflect"
@@ -18,6 +20,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
+	"github.com/jcalabro/atmos"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -136,6 +139,37 @@ func TestDeletedPermissionSets(t *testing.T) {
 	}
 	par(s, 201)
 	token(s)
+}
+
+// A mistake here that lets a lookup panic is for the log, not for the client.
+func TestLookupPanic(t *testing.T) {
+	var logged lockedBuffer
+	before, output, flags := slog.Default(), log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		slog.SetDefault(before)
+		log.SetOutput(output) // SetDefault changes it too
+		log.SetFlags(flags)
+	})
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	s, account := endpointTestServer(t)
+	r := scopes.NewLexiconResolver()
+	r.SetLocalLexiconReader(func(context.Context, atmos.DID, atmos.NSID) ([]byte, bool, error) { panic("some detail") })
+	lexiconDNS(t, r, account.Did)
+	s.scopeResolver = r
+	const scope = "atproto include:com.example.basic space:com.example.board"
+	want := map[string]string{"error": "invalid_scope", "error_description": "Unable to resolve Lexicon schema com.example.basic"}
+	for range 2 {
+		if code, body := postPar(t, s, scope); code != 400 || !maps.Equal(body, want) {
+			t.Errorf("%d %q", code, body)
+		}
+	}
+	if got := logged.String(); strings.Count(got, "some detail") != 1 || !strings.Contains(got, "com.example.basic") || !strings.Contains(got, "lookup_cache.go") {
+		t.Errorf("logged %s", got)
+	}
+	// The error behind the answer says no more either.
+	if _, err := s.issueScope(t.Context(), scope, account.Did); err == nil || err.Error() != "lexicon com.example.basic: the lookup failed" {
+		t.Errorf("got %v", err)
+	}
 }
 
 // lexiconRows are the names in the database, each with its account and its age in hours.
