@@ -83,6 +83,7 @@ func (s *Server) storeImport(ctx context.Context, did string, oldRoot []byte, im
 	defer release()
 	s.repoGates.shut(did)
 	r := &repoRows{s: s, ctx: ctx, did: did, owner: rand.Text()}
+	noted := false
 	err := func() error {
 		if err := s.db.Transaction(ctx, func(tx *db.DB) error {
 			// There can be a note of an import that could not be undone. This one
@@ -100,6 +101,7 @@ func (s *Server) storeImport(ctx context.Context, did string, oldRoot []byte, im
 		}); err != nil {
 			return err
 		}
+		noted = true
 		if err := r.addBlocks(im, carutil.Block{CID: root, Data: commit}, rev); err != nil {
 			return fmt.Errorf("adding blocks: %w", err)
 		}
@@ -136,8 +138,11 @@ func (s *Server) storeImport(ctx context.Context, did string, oldRoot []byte, im
 			return errImportStopped
 		}
 		// Whatever went wrong may come from another process: it changes what this reads.
-		if now := s.db.Transaction(ctx, r.mine); errors.Is(now, errImportTaken) || errors.Is(now, errHeadMoved) {
-			err = now
+		// Without a note of its own this has changed nothing, and nobody took it over.
+		if noted {
+			if now := s.db.Transaction(ctx, r.mine); errors.Is(now, errImportTaken) || errors.Is(now, errHeadMoved) {
+				err = now
+			}
 		}
 		if errors.Is(err, errImportTaken) {
 			s.logger.Warn("another process has taken over the import of a repo, and undoes it", "did", did)
@@ -301,14 +306,15 @@ func (r *repoRows) followHead(blocksOnly bool) error {
 			return fmt.Errorf("%d records have no block", missing)
 		}
 	}
-	if err := r.removeBlocks(func(c cbor.CID) bool { return live[c] }); err != nil {
+	// A record that another process wrote while such a block of it was here counts as
+	// linked twice. The next write counts anew, as after gc-repos. That is settled before
+	// the blocks go: a write that comes in between moves the head, so this starts over.
+	if err := r.transact(func(tx *db.DB) error {
+		return tx.Exec(ctx, "UPDATE repos SET checked_rev = '' WHERE did = ? AND checked_rev <> ''", nil, did).Error
+	}); err != nil {
 		return err
 	}
-	// A record that another process wrote while such a block of it was here counts as
-	// linked twice. The next write counts anew, as after gc-repos.
-	if err := r.transact(func(tx *db.DB) error {
-		return tx.Exec(ctx, "UPDATE repos SET checked_rev = '' WHERE did = ?", nil, did).Error
-	}); err != nil {
+	if err := r.removeBlocks(func(c cbor.CID) bool { return live[c] }); err != nil {
 		return err
 	}
 	if blocksOnly {

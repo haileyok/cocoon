@@ -281,6 +281,71 @@ func testImportBeside(t *testing.T, runner *seqRunner, undoing bool, act string)
 	}
 }
 
+// One statement of an import fails, whichever it is, and there is no other server. The old
+// repo is back when the client has its answer, and can be read at once.
+func TestFailedImportIsOverAtOnce(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, backend).open()
+		defer done()
+		w, a := importWorld(t, mdb)
+		defer func() { w.stopEvts() }()
+		failed := 0
+		for n := 0; ; n++ {
+			car, recs := w.importCAR(a, mOp{A: 1, Seed: uint64(n) + 11})
+			mdb.faults.arm(n, faultError, nil)
+			got := w.session(t.Context(), a, importRequest(car))
+			_, failing := mdb.faults.disarm()
+			if got.code == 200 {
+				w.imported(a, recs)
+			} else if failed++; got.code == 409 {
+				t.Errorf("%.90q failed: %s", failing, got)
+			}
+			if gates := len(w.s.repoGates.gates); gates != 0 {
+				t.Errorf("%.90q failed: %d gates are kept", failing, gates)
+			}
+			if got.code == 200 && failing != "" { // the old repo's blocks can be left for later
+				w.must(w.s.settleImports(t.Context()), "settle imports")
+			}
+			w.checkAll()
+			if t.Failed() || failing == "" {
+				break
+			}
+		}
+		if failed < 20 {
+			t.Errorf("%d imports failed", failed)
+		}
+	})
+}
+
+// An import that finds another head before it has begun leaves nothing to wait for.
+func TestImportOvertakenAtItsBegin(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, backend).open()
+		defer done()
+		w, a := importWorld(t, mdb)
+		defer func() { w.stopEvts() }()
+		other := beside(t, w)
+		car, _ := w.importCAR(a, mOp{A: 1, Seed: 11})
+		write, _ := w.writeRequest(a, mOp{Kind: "put", Writes: []mWrite{{Action: "put", Coll: 1, Key: 5}}})
+		var theirs *reply
+		wait := during(mdb, moment{query: "BEGIN"}, func() {
+			theirs = other.session(t.Context(), a, write)
+		})
+		got := w.session(t.Context(), a, importRequest(car))
+		if _, hit := wait(); !hit || theirs.code != 200 || got.code != 409 {
+			t.Fatalf("the import: %s, the other's write: %s", got, theirs)
+		}
+		if gates := len(w.s.repoGates.gates); gates != 0 {
+			t.Errorf("%d gates are kept", gates)
+		}
+		if n := countWhere(t, w.s, "unfinished_imports", "1 = 1"); n != 0 {
+			t.Errorf("%d imports are noted", n)
+		}
+	})
+}
+
 // Another server has stored blocks of an import when this one takes the repo over, with an
 // earlier rev and the same blocks. None may be newer than the head then, or every export
 // with since sends it.
