@@ -323,8 +323,11 @@ func TestIssuedTokensAreRemembered(t *testing.T) {
 				continue
 			}
 			changed := []byte(second)
-			if changed[i]++; s.refreshSigs.Has(s.sessionSignature(string(changed))) || s.sessionSigs.Has(s.sessionSignature(string(changed))) {
-				t.Fatalf("knows it with another byte %d", i)
+			for _, bit := range []byte{1, 0x20} { // the second is a letter's case
+				changed[i] = second[i] ^ bit
+				if s.refreshSigs.Has(s.sessionSignature(string(changed))) || s.sessionSigs.Has(s.sessionSignature(string(changed))) {
+					t.Fatalf("knows it with byte %d as %q", i, changed[i])
+				}
 			}
 		}
 		_, other := check(t, s, signIn(s, acct, false))
@@ -371,6 +374,32 @@ func TestIssuedTokensAreRemembered(t *testing.T) {
 	t.Run("a refresh token is no access token", func(t *testing.T) {
 		if code, body := bearer(s, http.MethodGet, "com.atproto.server.getSession", second); code != 400 || body["error"] != "InvalidToken" {
 			t.Error(code, body)
+		}
+	})
+
+	// The client signs in again at ExpiredToken, and only then.
+	t.Run("expired", func(t *testing.T) {
+		claims := jwt.MapClaims(tokenClaims(t, second))
+		claims["exp"] = time.Now().Add(-time.Second).Unix()
+		token, err := s.signSessionToken(claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.rememberTokens(&Session{RefreshToken: token})
+		if w := refresh(s, token); w.Code != 400 || !strings.Contains(w.Body.String(), "ExpiredToken") {
+			t.Errorf("%d %s", w.Code, w.Body)
+		}
+	})
+
+	// Or refresh tokens would push out the access tokens after a restart.
+	t.Run("one that was checked is not remembered", func(t *testing.T) {
+		_, token := check(t, s, signIn(s, acct, false))
+		sessions, refreshes := s.sessionSigs, s.refreshSigs
+		defer func() { s.sessionSigs, s.refreshSigs = sessions, refreshes }()
+		s.sessionSigs, s.refreshSigs = sigmemo.New(1<<20), sigmemo.New(1<<20)
+		check(t, s, refresh(s, token))
+		if a, r := known(t, s, token, token); a || r {
+			t.Error("remembers it for access:", a, "for refreshing:", r)
 		}
 	})
 
@@ -424,8 +453,12 @@ func TestIssuedTokensAreRemembered(t *testing.T) {
 	})
 
 	t.Run("a taken-down account's", func(t *testing.T) {
+		_, token := check(t, s, signIn(s, acct, false))
 		setTakedown(t, s, acct.Did, true, "")
 		before := size(s)
+		if w := refresh(s, token); w.Code == 200 || !strings.Contains(w.Body.String(), "AccountTakedown") {
+			t.Errorf("refreshes with a token from before: %d %s", w.Code, w.Body)
+		}
 		if w := signIn(s, acct, true); w.Code != 200 {
 			t.Fatal(w.Code, w.Body)
 		}
