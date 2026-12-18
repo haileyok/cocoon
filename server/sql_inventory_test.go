@@ -1406,9 +1406,6 @@ var readsWhole = map[string]string{
 	"FROM two_factor_credentials WHERE did":                                 "authenticators",
 	"FROM two_factor_backup_codes WHERE did":                                "at most a set of codes",
 	"FROM oauth_tokens WHERE sub = ? AND":                                   "the account page lists the apps",
-	"DELETE FROM sessions WHERE did = ? AND app_password = ?":               "revokeAppPassword",
-	"DELETE FROM session_refresh_tokens WHERE did = ? AND session_id NOT":   "the same",
-	"DELETE FROM session_refresh_tokens WHERE did = ? AND session_id = ?":   "deleteSession; those of 90 days",
 	"FROM `reserved_keys` WHERE did = ? ORDER BY created_at, key_did LIMIT": "keys reserved for a new account",
 	"FROM `reserved_kem_keys` WHERE did = ? ORDER BY":                       "the same",
 	"DELETE FROM invite_code_uses WHERE code IN (":                          "a deletion of the account",
@@ -1422,8 +1419,6 @@ var readsWhole = map[string]string{
 	"WHERE 1 = 0":            "takes the write lock and reads nothing",
 	"FROM reserved_keys":     "there is a limit for all of them",
 	"FROM reserved_kem_keys": "the same",
-	"DELETE FROM oauth_authorization_requests WHERE sub = ?":             "sign-ins of the last hours; a change of the password, a takedown or a deletion",
-	"DELETE FROM `space_syncer_notification_retries` WHERE substr(space": "notices to try again; a deletion of the account",
 }
 
 // wholeColumns are the columns that many rows have in common, and wholeResult is
