@@ -94,7 +94,8 @@ type Server struct {
 	// jtiSweptAt is when useSpaceTokenOnce last deleted expired jtis (unix s).
 	jtiSweptAt atomic.Int64
 
-	// readAheads is what slow clients have yet to take of their downloads.
+	// readAheads is what slow clients have yet to take of their downloads. Uploads
+	// in memory count there, too.
 	readAheads readAheads
 	// passwords hashes every password of a request.
 	passwords password.Queue
