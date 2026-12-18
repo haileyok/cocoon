@@ -629,6 +629,9 @@ func New(args *Args) (*Server, error) {
 
 		logger.Info("connected to SQLite database", "path", args.DbName, "fdatasync", db.Fdatasync)
 		logWALWriter(args.Logger, sqliteread.WALWriter())
+		if !sqliteread.CacheSet() {
+			args.Logger.Debug("SQLite searches all pages that it holds in memory at each commit, as it doesn't take the cache that avoids it: that works too, but takes more of the CPU while the database file is smaller than 1 GB")
+		}
 	}
 	dbw := db.NewDB(gdb)
 
