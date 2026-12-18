@@ -160,6 +160,9 @@ func (s *Server) refreshSession(ctx context.Context, claims *sessionClaims) (*Se
 // server has just signed. Only that: whether they still count is asked each time. Even
 // so, it is for tokens of a session that is stored by now.
 func (s *Server) rememberTokens(tokens *Session) {
+	if s.config.SessionHS256 {
+		return // looking these up would save a microsecond at most
+	}
 	s.sessionSigs.Add(s.sessionSignature(tokens.AccessToken))
 	s.refreshSigs.Add(s.sessionSignature(tokens.RefreshToken))
 }
@@ -310,14 +313,14 @@ func (s *Server) signSessionTokens(sess *models.Session, refreshID string, now t
 		SessionID: sess.ID,
 		Subject:   sess.Did,
 	}
-	access, err := s.signToken(s.publicKid, claims)
+	access, err := s.signToken(claims)
 	if err != nil {
 		return nil, err
 	}
 	claims.ExpiresAt = now.Add(refreshTokenLifetime).Unix()
 	claims.Scope = refreshScope
 	claims.TokenID = refreshID
-	refresh, err := s.signToken("", claims)
+	refresh, err := s.signToken(claims)
 	if err != nil {
 		return nil, err
 	}
@@ -335,24 +338,22 @@ type issuedClaims struct {
 	Subject   string `json:"sub"`
 }
 
-// signToken signs a JWT, naming the key unless kid is empty. jwt.Token wants
-// maps for this, which take three times as long to write as structs.
-func (s *Server) signToken(kid string, claims any) (string, error) {
+// signToken returns a session token that says c, of the kind that new ones are.
+func (s *Server) signToken(c issuedClaims) (string, error) {
+	if s.config.SessionHS256 {
+		return s.sessionMAC.sign(c)
+	}
 	header := struct {
 		Algorithm string `json:"alg"`
 		KeyID     string `json:"kid,omitempty"`
 		Type      string `json:"typ"`
-	}{jwt.SigningMethodES256.Alg(), kid, "JWT"}
-	var text []byte
-	for i, part := range []any{header, claims} {
-		b, err := json.Marshal(part)
-		if err != nil {
-			return "", err
-		}
-		if i > 0 {
-			text = append(text, '.')
-		}
-		text = base64.RawURLEncoding.AppendEncode(text, b)
+	}{Algorithm: jwt.SigningMethodES256.Alg(), Type: "JWT"}
+	if c.Scope != refreshScope {
+		header.KeyID = s.publicKid
+	}
+	text, err := jwtText(header, c)
+	if err != nil {
+		return "", err
 	}
 	signature, err := jwt.SigningMethodES256.Sign(string(text), s.privateKey)
 	if err != nil {
@@ -361,35 +362,78 @@ func (s *Server) signToken(kid string, claims any) (string, error) {
 	return string(text) + "." + signature, nil
 }
 
+// jwtText returns what is signed of a JWT. jwt.Token wants maps for this, which take
+// three times as long to write as structs.
+func jwtText(header, claims any) ([]byte, error) {
+	var text []byte
+	for i, part := range []any{header, claims} {
+		b, err := json.Marshal(part)
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 {
+			text = append(text, '.')
+		}
+		text = base64.RawURLEncoding.AppendEncode(text, b)
+	}
+	return text, nil
+}
+
 // checkSessionToken checks that this server signed a session token, and returns what
 // it says. Whether it has expired, and whether its session still exists, is for the
 // caller to ask. When it says it was issued doesn't matter: the clock may have been
 // set back since.
+//
+// The header says which kind of signature to check, but each kind has a key of its own:
+// the public key, which anybody can have, never counts as HS256's secret.
 func (s *Server) checkSessionToken(token unverifiedToken) (*sessionClaims, error) {
-	alg := jwt.SigningMethodES256.Alg()
-	if token.header["alg"] != alg {
-		return nil, errors.New("a token with another kind of signature")
-	}
-	signature, claims := s.sessionSignature(token.text), jwt.MapClaims(token.claims)
-	good := s.sessionSigs.Has(signature) || s.refreshSigs.Has(signature)
-	if !good {
-		parser := jwt.Parser{ValidMethods: []string{alg}, SkipClaimsValidation: true}
-		claims = jwt.MapClaims{}
-		if _, err := parser.ParseWithClaims(token.text, claims, func(*jwt.Token) (any, error) { return s.privateKey.Public(), nil }); err != nil {
-			return nil, err
+	es256, hs256 := jwt.SigningMethodES256.Alg(), jwt.SigningMethodHS256.Alg()
+	claims, alg := jwt.MapClaims(token.claims), token.header["alg"]
+	var signature sigmemo.Key
+	var isNew bool
+	switch alg {
+	case hs256:
+		if !s.sessionMAC.signed(token.text) {
+			return nil, jwt.ErrSignatureInvalid
 		}
+	case es256:
+		signature = s.sessionSignature(token.text)
+		if isNew = !s.sessionSigs.Has(signature) && !s.refreshSigs.Has(signature); isNew {
+			parser := jwt.Parser{ValidMethods: []string{es256}, SkipClaimsValidation: true}
+			claims = jwt.MapClaims{}
+			if _, err := parser.ParseWithClaims(token.text, claims, func(*jwt.Token) (any, error) { return s.privateKey.Public(), nil }); err != nil {
+				return nil, err
+			}
+		}
+	default:
+		return nil, errors.New("a token with another kind of signature")
 	}
 	if claims["aud"] != s.config.Did {
 		return nil, errors.New("a session token for another server")
 	}
 	c, err := sessionClaimsFrom(claims)
-	if err == nil && !good && !c.isRefresh() { // a refresh token hardly comes twice
+	if err != nil {
+		return nil, err
+	}
+	if alg == hs256 && token.header["typ"] != sessionTyp(c.Scope) {
+		return nil, errors.New("a session token whose type doesn't fit its scope")
+	}
+	if isNew && !c.isRefresh() { // a refresh token hardly comes twice
 		s.sessionSigs.Add(signature)
 	}
-	return c, err
+	return c, nil
 }
 
-// sessionSignature stands for the signature of a session token by this server.
+// sessionTyp is the type that the reference gives a session token with this scope. Here
+// only those signed with HS256 have it in their header.
+func sessionTyp(scope any) string {
+	if scope == refreshScope {
+		return "refresh+jwt"
+	}
+	return "at+jwt"
+}
+
+// sessionSignature stands for the ES256 signature of a session token by this server.
 func (s *Server) sessionSignature(tokenstr string) sigmemo.Key {
 	return sigmemo.KeyOf("session token", s.publicKid, tokenstr)
 }

@@ -152,8 +152,9 @@ type Server struct {
 	privateKey       *ecdsa.PrivateKey
 	publicJwk        jwk.Key
 	publicKid        string
-	sessionSigs      *sigmemo.Set // of access tokens
-	refreshSigs      *sigmemo.Set // of refresh tokens
+	sessionMAC       sessionMAC   // signs session tokens with HS256
+	sessionSigs      *sigmemo.Set // of access tokens signed with ES256
+	refreshSigs      *sigmemo.Set // of refresh tokens signed with ES256
 	credentialSigs   *sigmemo.Set // of space credentials
 	requestSigs      *sigmemo.Set // of requests with a space credential
 	signingKeys      signingKeys  // of accounts
@@ -285,6 +286,9 @@ type Args struct {
 
 	SessionSecret    string
 	SessionCookieKey string
+	// SessionHS256 signs new session tokens with HS256 instead of ES256. Both are accepted
+	// either way.
+	SessionHS256 bool
 
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
@@ -332,6 +336,7 @@ type config struct {
 	SmtpEmail         string
 	SmtpName          string
 	SessionCookieKey  string
+	SessionHS256      bool
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
 	ModProxy          string
@@ -665,6 +670,10 @@ func New(args *Args) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	mac, err := newSessionMAC(&pkey)
+	if err != nil {
+		return nil, err
+	}
 
 	// OAuth client IDs are URLs chosen by the client, so no host is trusted.
 	oauthCli := outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceOAuthClientMetadata)
@@ -684,6 +693,7 @@ func New(args *Args) (*Server, error) {
 		privateKey:     &pkey,
 		publicJwk:      publicJwk,
 		publicKid:      publicKid,
+		sessionMAC:     mac,
 		sessionSigs:    sigmemo.New(sessionSignatureMemory),
 		refreshSigs:    sigmemo.New(refreshSignatureMemory),
 		credentialSigs: sigmemo.New(credentialSignatureMemory),
@@ -705,6 +715,7 @@ func New(args *Args) (*Server, error) {
 			SmtpName:          args.SmtpName,
 			SmtpEmail:         args.SmtpEmail,
 			SessionCookieKey:  args.SessionCookieKey,
+			SessionHS256:      args.SessionHS256,
 			BlockstoreVariant: args.BlockstoreVariant,
 			FallbackProxy:     args.FallbackProxy,
 			ModProxy:          args.ModProxy,

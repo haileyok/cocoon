@@ -203,6 +203,18 @@ COCOON_HANDLE_DOMAINS=".example.social"
 
 > **Note**: Handles are verified over HTTPS at `https://<handle>/.well-known/atproto-did`, so each handle domain needs a wildcard DNS record pointing at the server, including the default `*.<hostname>`. The bundled Docker Compose files don't pass `COCOON_HANDLE_DOMAINS` through; add it to the `cocoon` service's `environment` when you set it.
 
+#### Session Tokens
+
+An app that signs in with a password, or an app password, gets tokens signed with ES256. Cocoon can sign them with HS256 instead, as the reference PDS does, which takes much less work each time an app renews them:
+
+```bash
+COCOON_SESSION_HS256=true
+```
+
+Cocoon accepts both kinds either way. So you can turn this on and off again, and nobody has to sign in anew. The key for HS256 is made from `jwk.key`, so that file is still all that a backup needs besides the database. If you lose or replace it, everybody has to sign in again, as before. Tokens of OAuth apps stay as they are.
+
+> **Going back**: Versions that don't have this setting don't accept tokens signed with HS256. Before you go back to one, turn the setting off and let Cocoon run for some days. An app gets tokens that the older version accepts when it is used and its last ones are more than two hours old. Whoever hasn't used theirs by then has to sign in again, and so does nearly everybody if you go back without turning it off first. Their apps may show errors until then. No data is lost. If several servers share a database, turn this on only when none of them runs such a version.
+
 #### SMTP Email Settings
 ```bash
 COCOON_SMTP_USER="your-smtp-username"

@@ -225,16 +225,13 @@ func validateServiceAuthTyp(header, claims map[string]any) error {
 
 // sessionTokenType is the type the reference gives session tokens, for a token
 // with the claims of one, and "" for any other. Cocoon's own have no such type
-// in the header. They name an account in sub and, unlike a service token, no
-// issuer.
+// in the header if they are signed with ES256. They name an account in sub and,
+// unlike a service token, no issuer.
 func sessionTokenType(claims map[string]any) string {
-	switch {
-	case claims["iss"] != nil || claims["sub"] == nil:
+	if claims["iss"] != nil || claims["sub"] == nil {
 		return ""
-	case claims["scope"] == refreshScope:
-		return "refresh+jwt"
 	}
-	return "at+jwt"
+	return sessionTyp(claims["scope"])
 }
 
 // verifyServiceAuthSignature resolves the issuer and verifies the token's
