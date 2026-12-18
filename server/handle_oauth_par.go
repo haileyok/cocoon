@@ -58,6 +58,11 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		return oautherr.Respond(e, err)
 	}
 
+	hasKey := clientAuth.Method != "none"
+	if !hasKey && !s.oauthLimits.allow(parPublicLimit, "par", e.RealIP(), s.limitNow()) {
+		return oauthLimited(e)
+	}
+
 	if requested.DpopJkt == nil {
 		if client.Metadata.DpopBoundAccessTokens {
 			if dpopProof == nil {
@@ -80,7 +85,7 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		}
 	}
 
-	authParams, err := checkAuthorizationRequest(client, clientAuth.Method != "none", requested)
+	authParams, err := checkAuthorizationRequest(client, hasKey, requested)
 	if err != nil {
 		return oauthError(e, logger, "par request refused", err)
 	}
@@ -106,6 +111,11 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 	storedParams, err := provider.StoredJSON(authParams)
 	if err != nil {
 		return oauthError(e, logger, "error storing authorization parameters", err)
+	}
+	// Not before the assertion is known to be new, or anyone who saw one could use up
+	// the app's share.
+	if !s.oauthLimits.allowStored(client.Metadata.ClientID, hasKey, len(client.Metadata.ClientID)+len(storedAuth)+len(storedParams), e.RealIP(), s.limitNow()) {
+		return oauthLimited(e)
 	}
 	now := time.Now()
 	if err := s.evtpersister.storeStatement(ctx, addAuthorizationRequestSQL, now, now, client.Metadata.ClientID, storedAuth, storedParams, eat, id); err != nil {

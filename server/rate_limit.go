@@ -173,30 +173,93 @@ func rateLimitExceeded(e echo.Context) error {
 	return xrpc.Fail(e, http.StatusTooManyRequests, "RateLimitExceeded", "Rate Limit Exceeded")
 }
 
-// OAuth endpoint limits, per client IP per oauthLimitWindow. A sign-in takes
-// one or two pushed requests and token calls (a use_dpop_nonce retry doubles
-// each), and a session refreshes about once per access-token lifetime, so
-// real clients use a small fraction of these even several to an address.
-// They bound how fast one address can add entries to the OAuth DPoP and
-// client assertion replay caches. An IPv6 /48 is allowed siteLimitFactor
-// times each.
+// What the OAuth endpoints allow. The reference PDS limits only pushed
+// authorization requests (PAR), and only with PDS_RATE_LIMITS_ENABLED. These
+// always apply, since anyone can have a PAR stored. An IPv6 /48 is allowed
+// siteLimitFactor times what an address is.
+var (
+	// parAddressLimit is for all PARs from one address, counted before
+	// anything else. A sign-in takes one or two, so it is enough for the
+	// server of the largest app, whose users all sign in from its address.
+	parAddressLimit = rateLimit{5 * time.Minute, 3000}
+	// parClientLimit is for one app that proved its key, from anywhere, as in
+	// the reference. It is no use alone: a domain gives anyone as many apps
+	// as they like.
+	parClientLimit = rateLimit{5 * time.Minute, 3000}
+	// parPublicLimit is for the PARs from one address of apps without a key,
+	// which are on their users' devices. Anyone can claim to be one, so they
+	// are counted together.
+	parPublicLimit = rateLimit{time.Minute, 30}
+	// parBytesLimit is for the bytes that PARs from one address leave in the
+	// database. An ordinary one leaves about 1 KB, but it can be 100 KB.
+	parBytesLimit = rateLimit{5 * time.Minute, 12 << 20}
+)
+
+// Limits for each request to the other OAuth endpoints, per client IP per
+// oauthLimitWindow. They bound how fast one address can add entries to the
+// OAuth DPoP and client assertion replay caches.
 const oauthLimitWindow = time.Minute
 
-// oauthLimiterMaxKeys caps the addresses (IPv4) and /64s (IPv6) the OAuth
+// oauthLimiterMaxKeys caps the addresses (IPv4) and /64s (IPv6) each OAuth
 // limiter tracks, and separately the /48s, about 200 bytes each. At the cap
 // the least recently used key is evicted rather than a new address refused:
 // a single /48 holds 65k /64s, so failing closed would let one host refuse
 // every address it had not seen recently. Cycling through more /64s than the
 // cap resets each one's count, but every /64 is also counted against its
-// /48. The three endpoints share the /48 tier, so resetting a /48's count by
+// /48. The endpoints share the /48 tier, so resetting a /48's count by
 // eviction would take about a third of the cap in other /48s (33.4k), each
-// sending to all three.
+// sending to all of them.
 const oauthLimiterMaxKeys = 100_000
 
 var oauthEndpointLimits = map[string]int{
-	"par":    30,
 	"token":  60,
 	"revoke": 30,
+}
+
+// oauthLimiter counts for the limits above. The windows of a pool's rules are
+// the same length, and the keys of apps, which anyone can have many of, are
+// kept from pushing out those of addresses.
+type oauthLimiter struct {
+	minute, parAddresses, parClients limitPool
+}
+
+// allow counts one event for what from the client at ip, for a limit per
+// minute.
+func (l *oauthLimiter) allow(limit rateLimit, what, ip string, now time.Time) bool {
+	return l.minute.allowClient(limitRule{limits: []rateLimit{limit}, maxKeys: oauthLimiterMaxKeys}, what+"-", ip, now)
+}
+
+func (l *oauthLimiter) allowPar(ip string, now time.Time) bool {
+	return l.parAddresses.allowClient(limitRule{limits: []rateLimit{parAddressLimit}, maxKeys: oauthLimiterMaxKeys}, "par-", ip, now)
+}
+
+// allowStored counts a PAR that is about to be stored as size bytes, for the
+// app with clientID if it proved its key.
+func (l *oauthLimiter) allowStored(clientID string, provedKey bool, size int, ip string, now time.Time) bool {
+	if provedKey {
+		id := sha256.Sum256([]byte(clientID)) // which can be long
+		if !l.parClients.allow(limitRule{limits: []rateLimit{parClientLimit}, maxKeys: oauthLimiterMaxKeys}, string(id[:16]), now) {
+			return false
+		}
+	}
+	return l.parAddresses.allowClient(limitRule{limits: []rateLimit{parBytesLimit}, maxKeys: oauthLimiterMaxKeys, cost: size}, "bytes-", ip, now)
+}
+
+// oauthLimited is the answer to a request over an OAuth limit.
+func oauthLimited(e echo.Context) error {
+	e.Response().Header().Set("Retry-After", "60")
+	return rateLimitExceeded(e)
+}
+
+// parRateLimit limits PARs per client IP, before anything is done for them.
+// handleOauthPar has the limits that depend on what is asked.
+func (s *Server) parRateLimit(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		if !s.oauthLimits.allowPar(e.RealIP(), s.limitNow()) {
+			return oauthLimited(e)
+		}
+		return next(e)
+	}
 }
 
 // oauthRateLimit limits requests to an OAuth endpoint per client IP. The
@@ -206,13 +269,10 @@ func (s *Server) oauthRateLimit(endpoint string) echo.MiddlewareFunc {
 	if !ok {
 		panic("no OAuth rate limit for " + endpoint)
 	}
-	rule := limitRule{limits: []rateLimit{{oauthLimitWindow, limit}}, maxKeys: oauthLimiterMaxKeys}
-	prefix := endpoint + "-"
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(e echo.Context) error {
-			if !s.oauthLimits.allowClient(rule, prefix, e.RealIP(), s.limitNow()) {
-				e.Response().Header().Set("Retry-After", "60")
-				return rateLimitExceeded(e)
+			if !s.oauthLimits.allow(rateLimit{oauthLimitWindow, limit}, endpoint, e.RealIP(), s.limitNow()) {
+				return oauthLimited(e)
 			}
 			return next(e)
 		}

@@ -120,8 +120,7 @@ type Server struct {
 	notifyRevokedLimits    spaceNotifyLimiter
 	// spaceWriteLimiter counts each account's space writes, if it is enabled.
 	spaceWriteLimiter spaceWriteLimiter
-	// oauthLimits counts requests to the OAuth endpoints per endpoint and IP.
-	oauthLimits limitPool
+	oauthLimits       oauthLimiter
 	// lastRequestExpiry is when the last OAuth authorization request expires,
 	// in Unix nanoseconds. See authorizationRequestExpires.
 	lastRequestExpiry atomic.Int64
@@ -841,7 +840,7 @@ func (s *Server) addRoutes() {
 	s.echo.POST("/oauth/authorize", s.handleOauthAuthorizePost)
 
 	// oauth authorization
-	s.echo.POST("/oauth/par", s.handleOauthPar, s.oauthRateLimit("par"), s.oauthProvider.BaseMiddleware)
+	s.echo.POST("/oauth/par", s.handleOauthPar, s.parRateLimit, s.oauthProvider.BaseMiddleware)
 	s.echo.POST("/oauth/token", s.handleOauthToken, s.oauthRateLimit("token"), s.oauthProvider.BaseMiddleware)
 	s.echo.POST("/oauth/revoke", s.handleOauthRevoke, s.oauthRateLimit("revoke"), s.oauthProvider.BaseMiddleware)
 

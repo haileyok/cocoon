@@ -83,7 +83,7 @@ func TestOauthRateLimitResistsIPv6Rotation(t *testing.T) {
 		}
 		return w.Code == http.StatusOK
 	}, func(ip string) bool {
-		_, ok := s.oauthLimits.keys.entries["revoke-"+clientAddressKey(ip)]
+		_, ok := s.oauthLimits.minute.keys.entries["revoke-"+clientAddressKey(ip)]
 		return ok
 	})
 }
