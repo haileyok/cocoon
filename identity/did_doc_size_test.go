@@ -232,4 +232,10 @@ func TestDocumentsRunOut(t *testing.T) {
 	if n := large.memory() - small.memory(); n < 10_000 {
 		t.Errorf("10,000 bytes of text count as %d", n)
 	}
+	// And so does what was decoded from it, which is a copy.
+	named := small
+	named.Id += strings.Repeat("a", 10_000)
+	if n := named.memory() - small.memory(); n < 10_000 {
+		t.Errorf("10,000 bytes in a member count as %d", n)
+	}
 }
