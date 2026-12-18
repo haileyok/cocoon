@@ -25,6 +25,8 @@
 #   REF_RATE_LIMITS=true turns the reference's rate limits on (default false)
 #   COCOON_ENV  extra NAME=value words for cocoon's environment
 #   REF_ENV     extra NAME=value words for the reference's environment
+#   S3STUB      a program that acts as S3 on the address after -addr: both servers
+#               keep their blobs there then, each in a bucket of its own
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 CONF_NAME=${CONF_NAME:-$(id -un)}
@@ -36,6 +38,7 @@ A=${A:-ref}
 B=${B:-cocoon}
 REF_RATE_LIMITS=${REF_RATE_LIMITS:-false}
 C=cocoon-conf-$CONF_NAME
+S3=127.0.0.1:3191 # in the container
 STATE=$CONF_HOME/state/$CONF_NAME
 CONF_ZONE=${CONF_ZONE:-zz}
 REF=$CONF_HOME/atproto
@@ -67,7 +70,7 @@ build_cocoon() {
 	mv "$STATE/bin/cocoon.new" "$STATE/bin/cocoon"
 }
 build_net() { mkdir -p "$STATE/bin" && (cd "$here" && CGO_ENABLED=0 taskset -c "$CPUS" go build -o "$STATE/bin/confnet" ./cmd/confnet); }
-build() { build_ref; build_cocoon; build_net; }
+build() { build_ref; build_cocoon; build_net; [[ -z ${S3STUB:-} ]] || cp "$S3STUB" "$STATE/bin/s3stub"; }
 
 spawn() { # name, dir, command...: run in the container with a log file
 	local name=$1 dir=$2
@@ -84,7 +87,8 @@ wait_for() { # url
 }
 
 start_ref() { # slot, hostname, port
-	local d=$STATE/$1
+	local d=$STATE/$1 s3=
+	[[ -z ${S3STUB:-} ]] || s3="PDS_BLOBSTORE_DISK_LOCATION= PDS_BLOBSTORE_S3_BUCKET=$1 PDS_BLOBSTORE_S3_REGION=us-east-1 PDS_BLOBSTORE_S3_ENDPOINT=http://$S3 PDS_BLOBSTORE_S3_FORCE_PATH_STYLE=true PDS_BLOBSTORE_S3_ACCESS_KEY_ID=x PDS_BLOBSTORE_S3_SECRET_ACCESS_KEY=y"
 	mkdir -p "$d/data" "$d/blobs"
 	[[ -f $d/rotation.hex ]] || od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$d/rotation.hex"
 	# shellcheck disable=SC2086
@@ -98,12 +102,13 @@ start_ref() { # slot, hostname, port
 		PDS_BSKY_APP_VIEW_URL=https://appview.$CONF_ZONE PDS_BSKY_APP_VIEW_DID=did:web:appview.$CONF_ZONE \
 		PDS_MOD_SERVICE_URL=https://mod.$CONF_ZONE PDS_MOD_SERVICE_DID=did:web:mod.$CONF_ZONE \
 		PDS_EMAIL_SMTP_URL=smtp://127.0.0.1:1025 PDS_EMAIL_FROM_ADDRESS=noreply@conf.$CONF_ZONE \
-		PDS_RATE_LIMITS_ENABLED="$REF_RATE_LIMITS" ${REF_ENV:-} \
+		PDS_RATE_LIMITS_ENABLED="$REF_RATE_LIMITS" $s3 ${REF_ENV:-} \
 		node --enable-source-maps index.ts
 }
 
 start_cocoon() { # slot, hostname, port
-	local d=$STATE/$1
+	local d=$STATE/$1 s3=
+	[[ -z ${S3STUB:-} ]] || s3="COCOON_S3_BLOBSTORE_ENABLED=true COCOON_S3_BUCKET=$1 COCOON_S3_REGION=us-east-1 COCOON_S3_ENDPOINT=http://$S3 COCOON_S3_ACCESS_KEY=x COCOON_S3_SECRET_KEY=y"
 	mkdir -p "$d/data"
 	[[ -f $d/rotation.key ]] || "$STATE/bin/cocoon" create-rotation-key --out "$d/rotation.key" >/dev/null
 	[[ -f $d/jwk.key ]] || "$STATE/bin/cocoon" create-private-jwk --out "$d/jwk.key" >/dev/null
@@ -118,7 +123,7 @@ start_cocoon() { # slot, hostname, port
 		COCOON_MOD_PROXY=did:web:mod.$CONF_ZONE#atproto_labeler \
 		COCOON_SMTP_HOST=127.0.0.1 COCOON_SMTP_PORT=1025 COCOON_SMTP_USER=conf COCOON_SMTP_PASS=conf \
 		COCOON_SMTP_EMAIL=noreply@conf.$CONF_ZONE COCOON_SMTP_NAME=conf \
-		COCOON_LOG_LEVEL=info ${COCOON_ENV:-} \
+		COCOON_LOG_LEVEL=info $s3 ${COCOON_ENV:-} \
 		/state/bin/cocoon run
 }
 
@@ -156,6 +161,7 @@ start() {
 	wait_for "http://127.0.0.1:$PCTL/health"
 	spawn plc /ref/packages/dev-env env -i PATH="$NODE_DIR" NODE_ENV=production PLC_PORT=2582 node conformance-plc.mjs
 	wait_for "http://127.0.0.1:$PPLC/_health"
+	[[ -z ${S3STUB:-} ]] || spawn s3 /state /state/bin/s3stub -addr "$S3"
 	echo "$A" >"$STATE/kind-a"
 	echo "$B" >"$STATE/kind-b"
 	start_slot a "$A"
