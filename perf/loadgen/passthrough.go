@@ -26,19 +26,24 @@ import (
 // run against cocoon and against the reference PDS. See perf/README.md.
 
 var pt struct {
-	stub      string
-	stubDelay time.Duration
-	limit     int
-	behind    int
-	blobBytes int
-	blobs     int
-	probeRate float64
-	sessions  int
-	stalled   int
-	active    int
-	idleConns int
-	within    time.Duration
-	appPws    int
+	stub       string
+	stubDelay  time.Duration
+	limit      int
+	behind     int
+	blobBytes  int
+	blobs      int
+	probeRate  float64
+	sessions   int
+	codes      int
+	oneApp     bool
+	stalled    int
+	prefsBytes int
+	stalledAt  int
+	active     int
+	idleConns  int
+	within     time.Duration
+	appPws     int
+	oneClient  bool
 }
 
 func init() {
@@ -48,13 +53,18 @@ func init() {
 	flag.IntVar(&pt.behind, "behind", 1, "pt:timeline.merge: posts of every account that the AppView hasn't seen yet")
 	flag.IntVar(&pt.blobBytes, "blob-bytes", 500_000, "pt:upload, pt:getblob: size of a blob")
 	flag.IntVar(&pt.blobs, "blobs", 64, "pt:getblob: how many different blobs")
-	flag.Float64Var(&pt.probeRate, "probe-rate", 0, "pt: also send this many getSession and, at a tenth of the rate, createRecord a second, to see what other clients notice")
+	flag.Float64Var(&pt.probeRate, "probe-rate", 0, "pt: also send this many getSession, getRecord, listRecords and getTimeline a second each and, at a tenth of the rate, createRecord and, for pt:login*, some createSession, to see what other clients notice")
 	flag.IntVar(&pt.sessions, "sessions", 64, "pt:oauth: OAuth sessions to open (at least -concurrency for pt:oauth.refresh)")
+	flag.IntVar(&pt.codes, "codes", 5000, "pt:oauth.code: how many codes to have ready, for the warm-up and the run")
+	flag.BoolVar(&pt.oneApp, "one-app", false, "pt:oauth: all sessions are those of one app with a key of its own, and its requests come from one address, as from its server (needs perf/appviewstub). Otherwise they are a public app's, each request from another address, which no real app can do")
 	flag.IntVar(&pt.active, "active", 0, "pt: how many accounts, picked at random, the load comes from (0 = all normal ones)")
 	flag.IntVar(&pt.idleConns, "idle-conns", 0, "pt: client connections that stay open beside the load, each after one request")
 	flag.DurationVar(&pt.within, "within", time.Minute, "pt:comeback: the time in which all clients come back")
 	flag.IntVar(&pt.appPws, "app-passwords", 3, "pt:login.app: how many app passwords each account has")
-	flag.IntVar(&pt.stalled, "stalled", 0, "pt:fanout: more consumers, that never read")
+	flag.BoolVar(&pt.oneClient, "one-address", false, "pt:login*: all from the same address (at most 2,000 an hour)")
+	flag.IntVar(&pt.prefsBytes, "prefs-bytes", 0, "pt: give each account about this many bytes of preferences first (0: leave them as they are); also what pt:prefs.put writes")
+	flag.IntVar(&pt.stalled, "stalled", 0, "pt:fanout, pt:replay: more consumers, that never read")
+	flag.IntVar(&pt.stalledAt, "stalled-read", 0, "pt:fanout: bytes a second that a stalled consumer does read")
 }
 
 // passthroughWorkload returns a pt: workload, or nil.
@@ -77,16 +87,50 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 		return workers(lg.loginOp)
 	case "pt:login.app":
 		return workers(lg.appLoginOp)
+	case "pt:login.wrong":
+		return workers(lg.wrongLoginOp("server.createSession(wrong)", func(*rand.Rand) string { return "not the password" }))
+	case "pt:login.wrongapp": // what could be an app password
+		return workers(lg.wrongLoginOp("server.createSession(wrong app)", func(r *rand.Rand) string {
+			b := []byte("xxxx-xxxx-xxxx-xxxx")
+			for i := range b {
+				if b[i] == 'x' {
+					b[i] = byte('a' + r.IntN(26))
+				}
+			}
+			return string(b)
+		}))
 	case "pt:refresh":
 		return workers(lg.refreshOp)
 	case "pt:oauth.par":
 		return workers(lg.parOp)
 	case "pt:oauth.refresh":
 		return workers(lg.oauthRefreshOp)
+	case "pt:oauth.signin":
+		return workers(lg.oauthSignInOp)
+	case "pt:oauth.code":
+		return workers(lg.oauthCodeOp)
 	case "pt:oauth.getSession":
 		return workers(lg.oauthGet("com.atproto.server.getSession", ""))
 	case "pt:oauth.timeline":
 		return workers(lg.oauthGet("app.bsky.feed.getTimeline", fmt.Sprintf("limit=%d", pt.limit)))
+	case "pt:prefs.get":
+		return workers(func(ctx context.Context, r *rand.Rand) {
+			lg.timed(ctx, "actor.getPreferences", func() (int64, error) {
+				return lg.c.Do(ctx, pclient.Req{NSID: "app.bsky.actor.getPreferences", Token: lg.anyone(r).Token}, nil)
+			})
+		})
+	case "pt:prefs.put":
+		return workers(func(ctx context.Context, r *rand.Rand) {
+			a := lg.anyone(r)
+			lg.timed(ctx, "actor.putPreferences", func() (int64, error) { return lg.putPreferences(ctx, a, r.IntN(1e6)) })
+		})
+	case "pt:serviceauth":
+		return workers(func(ctx context.Context, r *rand.Rand) {
+			lg.timed(ctx, "server.getServiceAuth", func() (int64, error) {
+				return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.getServiceAuth", Token: lg.anyone(r).Token,
+					Params: url.Values{"aud": {"did:web:video.bsky.app"}, "lxm": {"app.bsky.video.getUploadLimits"}}}, nil)
+			})
+		})
 	case "pt:comeback":
 		return func(ctx context.Context) { lg.withProbe(ctx, func() { lg.runComeback(ctx) }) }
 	case "pt:upload":
@@ -96,7 +140,9 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 	case "pt:getblob":
 		return workers(lg.getBlobOp)
 	case "pt:fanout":
-		return lg.runFanout
+		return func(ctx context.Context) { lg.runFanout(ctx, false) }
+	case "pt:replay":
+		return func(ctx context.Context) { lg.runFanout(ctx, true) }
 	}
 	return nil
 }
@@ -105,6 +151,19 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 	if err := lg.openIdle(ctx); err != nil {
 		return err
+	}
+	if pt.probeRate > 0 {
+		if err := lg.setupReads(ctx); err != nil {
+			return err
+		}
+	}
+	if pt.prefsBytes > 0 {
+		if err := forEach(ctx, lg.normal, 8, func(a *pclient.Account) error {
+			_, err := lg.putPreferences(ctx, a, 0)
+			return err
+		}); err != nil {
+			return err
+		}
 	}
 	switch name {
 	case "pt:comeback":
@@ -117,6 +176,9 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 	case "pt:timeline.merge":
 		return lg.fallBehind(ctx)
 	case "pt:login.app":
+		if err := lg.plainStub(ctx); err != nil { // for the probe
+			return err
+		}
 		return lg.makeAppPasswords(ctx)
 	case "pt:refresh":
 		return lg.openSessions()
@@ -127,10 +189,45 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 		return lg.openOauth(ctx)
 	case "pt:oauth.par", "pt:oauth.refresh", "pt:oauth.getSession":
 		return lg.openOauth(ctx)
+	case "pt:oauth.signin":
+		return lg.findIssuer(ctx)
+	case "pt:oauth.code":
+		return lg.prepareCodes(ctx)
 	case "pt:getblob":
 		return lg.storeBlobs(ctx)
 	}
+	if pt.probeRate > 0 { // its timelines
+		return lg.plainStub(ctx)
+	}
 	return nil
+}
+
+// putPreferences replaces a's preferences by about -prefs-bytes of them: what
+// the app keeps for everybody, saved feeds and labels, and muted words.
+func (lg *loadgen) putPreferences(ctx context.Context, a *pclient.Account, n int) (int64, error) {
+	type m = map[string]any
+	const defs = "app.bsky.actor.defs#"
+	prefs := []any{
+		m{"$type": defs + "adultContentPref", "enabled": false},
+		m{"$type": defs + "personalDetailsPref", "birthDate": "1990-01-01T00:00:00.000Z"},
+		m{"$type": defs + "threadViewPref", "sort": "hotness"},
+		m{"$type": defs + "feedViewPref", "feed": "home", "hideReplies": n%2 == 0},
+		m{"$type": defs + "savedFeedsPrefV2", "items": []any{
+			m{"type": "timeline", "value": "following", "pinned": true, "id": "3kzzzzzzzzz2a"},
+			m{"type": "feed", "value": "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.generator/whats-hot", "pinned": true, "id": "3kzzzzzzzzz2b"}}},
+	}
+	for _, l := range []string{"porn", "sexual", "nudity", "graphic-media"} {
+		prefs = append(prefs, m{"$type": defs + "contentLabelPref", "label": l, "visibility": "warn"})
+	}
+	const word = 100 // bytes of one below, about
+	var words []any
+	for i := 0; i < (pt.prefsBytes-1100)/word; i++ {
+		words = append(words, m{"id": fmt.Sprintf("3k%011d", i), "value": fmt.Sprintf("word %06d", n+i), "targets": []any{"content", "tag"}, "actorTarget": "all"})
+	}
+	if words != nil {
+		prefs = append(prefs, m{"$type": defs + "mutedWordsPref", "items": words})
+	}
+	return lg.c.Do(ctx, pclient.Req{Method: http.MethodPost, NSID: "app.bsky.actor.putPreferences", Token: a.Token, Body: m{"preferences": prefs}}, nil)
 }
 
 func (lg *loadgen) anyone(r *rand.Rand) *pclient.Account { return lg.any.pick(r) }
@@ -168,10 +265,35 @@ func (lg *loadgen) withProbe(ctx context.Context, fn func()) {
 	every(pt.probeRate, func(r *rand.Rand) {
 		probe("getSession", pclient.Req{NSID: "com.atproto.server.getSession", Token: lg.anyone(r).Token})
 	})
+	every(pt.probeRate, func(r *rand.Rand) {
+		k := lg.pickKnown(r)
+		probe("getRecord", pclient.Req{NSID: "com.atproto.repo.getRecord", Params: url.Values{"repo": {k.did}, "collection": {k.collection}, "rkey": {k.rkey}}})
+	})
+	every(pt.probeRate, func(r *rand.Rand) {
+		probe("listRecords", pclient.Req{NSID: "com.atproto.repo.listRecords",
+			Params: url.Values{"repo": {lg.anyone(r).DID}, "collection": {"app.bsky.feed.post"}, "limit": {"50"}}})
+	})
+	every(pt.probeRate, func(r *rand.Rand) {
+		probe("getTimeline", pclient.Req{NSID: "app.bsky.feed.getTimeline", Params: url.Values{"limit": {"50"}}, Token: lg.anyone(r).Token})
+	})
 	every(pt.probeRate/10, func(r *rand.Rand) {
 		a := lg.anyone(r)
 		probe("createRecord", pclient.Req{NSID: "com.atproto.repo.createRecord", Token: a.Token, Body: post(a.DID, "probe", nil)})
 	})
+	if strings.HasPrefix(lg.cfg.workload, "pt:login") { // others sign in: each from an address of their own, or all from the same
+		signIn := func(name, address string) func(*rand.Rand) {
+			return func(r *rand.Rand) {
+				req := login(lg.anyone(r), "")
+				req.Headers = map[string]string{"X-Forwarded-For": address}
+				if address == "" {
+					req.Headers["X-Forwarded-For"] = pclient.AnyIP()
+				}
+				probe(name, req)
+			}
+		}
+		every(pt.probeRate/20, signIn("createSession", ""))
+		every(pt.probeRate/50, signIn("createSession(shared address)", "203.0.113.7"))
+	}
 	fn()
 	wg.Wait()
 }
@@ -279,9 +401,36 @@ func (lg *loadgen) appOp(ctx context.Context, r *rand.Rand) {
 
 func (lg *loadgen) loginOp(ctx context.Context, r *rand.Rand) {
 	a := lg.anyone(r)
-	lg.timed(ctx, "server.createSession", func() (int64, error) {
-		return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": a.Password}}, nil)
-	})
+	lg.timed(ctx, "server.createSession", func() (int64, error) { return lg.c.Do(ctx, login(a, ""), nil) })
+}
+
+// login signs in with the account's own password, or another if given.
+func login(a *pclient.Account, password string) pclient.Req {
+	if password == "" {
+		password = a.Password
+	}
+	req := pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": password}}
+	if pt.oneClient {
+		req.Headers = map[string]string{"X-Forwarded-For": "198.51.100.7"}
+	}
+	return req
+}
+
+// wrongLoginOp counts as a success if the server refuses the password.
+func (lg *loadgen) wrongLoginOp(name string, password func(*rand.Rand) string) opFunc {
+	return func(ctx context.Context, r *rand.Rand) {
+		a := lg.anyone(r)
+		lg.timed(ctx, name, func() (int64, error) {
+			n, err := lg.c.Do(ctx, login(a, password(r)), nil)
+			if err == nil {
+				return n, errors.New("a wrong password was accepted")
+			}
+			if refused := (*pclient.Error)(nil); errors.As(err, &refused) && refused.Status == http.StatusUnauthorized {
+				return n, nil
+			}
+			return n, err
+		})
+	}
 }
 
 // appPasswords are by DID.
@@ -311,7 +460,7 @@ func (lg *loadgen) appLoginOp(ctx context.Context, r *rand.Rand) {
 	a := lg.anyone(r)
 	pws := appPasswords[a.DID]
 	lg.timed(ctx, "server.createSession(app)", func() (int64, error) {
-		return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.createSession", Body: map[string]string{"identifier": a.DID, "password": pws[r.IntN(len(pws))]}}, nil)
+		return lg.c.Do(ctx, login(a, pws[r.IntN(len(pws))]), nil)
 	})
 }
 

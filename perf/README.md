@@ -121,7 +121,9 @@ S3=1 LOADGEN_FLAGS="-blob-bytes 50000000" perf/net.sh perf/pt.sh video 3 pt:post
 | `pt:oauth.par`, `.refresh`, `.getSession`, `.timeline` | OAuth with DPoP proofs, on `-sessions` sessions opened through the sign-in page. |
 | `pt:comeback` | All clients reconnect, refresh and load an app's first screen `-within` a minute, as after a restart. A client that waits longer than a minute for an answer gives up. |
 | `pt:upload`, `pt:post-image`, `pt:getblob` | Blobs of `-blob-bytes`; `post-image` also makes the post. More than 900 KB is a video. |
-| `pt:fanout` | `-consumers` firehose consumers that only count, while `-writers` write (at `-write-rate`, or as fast as they can). `-stalled` more never read. |
+| `pt:prefs.get`, `pt:prefs.put`, `pt:serviceauth` | getPreferences, putPreferences and getServiceAuth. `-prefs-bytes` gives each account that many bytes of preferences first, for any `pt:` workload; without it `pt:prefs.put` writes the shortest list. |
+| `pt:fanout` | `-consumers` firehose consumers that only count, while `-writers` write (at `-write-rate`, or as fast as they can). `-stalled` more never read, or no more than `-stalled-read` bytes a second. |
+| `pt:replay` | The same from the first event on. Use `-warmup 0s`. `replay.s` is how long it took until a consumer had an event newer than its connection, so something has to be written (`-write-rate 20`). |
 | `pt:probe` | Only the probe below. |
 
 Each can also take `-active N` (that many accounts send the load),

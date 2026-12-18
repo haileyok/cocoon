@@ -23,6 +23,7 @@ import (
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
@@ -30,6 +31,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,7 +40,7 @@ import (
 
 func main() {
 	addr := flag.String("addr", "1.2.3.4:443", "where to listen for https")
-	control := flag.String("control", "127.0.0.1:2590", "where to listen for /set, /stats and /health, over http")
+	control := flag.String("control", "127.0.0.1:2590", "where to listen for /set, /document, /stats and /health, over http")
 	names := flag.String("names", "appview.zz", "comma-separated host names to have a certificate for")
 	caPath := flag.String("ca", "", "file to write the certificate authority to, in PEM")
 	streams := flag.Int("max-streams", 100, "HTTP/2 requests at once on a connection")
@@ -93,6 +95,8 @@ type stub struct {
 	delay atomic.Int64           // time.Duration
 	rev   atomic.Pointer[string] // Atproto-Repo-Rev of every answer, if set
 
+	documents sync.Map // path -> []byte, JSON that /document put there
+
 	requests, http2   atomic.Int64
 	inFlight, highest atomic.Int64
 	connections       atomic.Int64 // accepted since it started
@@ -125,6 +129,11 @@ func newStub() *stub {
 func (s *stub) serve(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/.well-known/did.json" {
 		writeJSON(w, didDoc(r.Host))
+		return
+	}
+	if doc, ok := s.documents.Load(r.URL.Path); ok {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(doc.([]byte))
 		return
 	}
 	s.requests.Add(1)
@@ -184,8 +193,8 @@ func limitOf(r *http.Request, otherwise, most int) int {
 	return min(n, most)
 }
 
-// control sets the delay and the revision that answers name, and says what has
-// been asked for.
+// control sets the delay and the revision that answers name, or a document of an
+// OAuth client, and says what has been asked for.
 func (s *stub) control(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/health":
@@ -209,6 +218,13 @@ func (s *stub) control(w http.ResponseWriter, r *http.Request) {
 		s.highest.Store(0)
 		s.requests.Store(0)
 		s.http2.Store(0)
+	case "/document": // the body, from now on at ?path=
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.documents.Store(r.URL.Query().Get("path"), body)
 	case "/stats":
 	default:
 		http.NotFound(w, r)

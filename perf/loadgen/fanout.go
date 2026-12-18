@@ -32,6 +32,12 @@ type fanout struct {
 	lag       []time.Duration
 	perConn   []int64
 	lost      map[string]int
+
+	// For pt:replay: each consumer starts at the first event, and is done when
+	// it gets one that is newer than its connection.
+	fromStart bool
+	replays   []time.Duration
+	replayed  []int64
 }
 
 // lagEvery is how many events go by for each whose delay is measured.
@@ -39,8 +45,8 @@ const lagEvery = 16
 
 // runFanout connects -consumers consumers and writes records, -writers at once
 // or at -write-rate.
-func (lg *loadgen) runFanout(ctx context.Context) {
-	f := &fanout{lost: map[string]int{}}
+func (lg *loadgen) runFanout(ctx context.Context, fromStart bool) {
+	f := &fanout{lost: map[string]int{}, fromStart: fromStart}
 	lg.fan = f
 	var ready, all sync.WaitGroup
 	for i := range lg.cfg.consumers + pt.stalled {
@@ -93,8 +99,13 @@ func (f *fanout) consume(ctx context.Context, pds string, stalled bool, ready *s
 	}
 	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	defer conn.Close()
-	fmt.Fprintf(conn, "GET /xrpc/com.atproto.sync.subscribeRepos HTTP/1.1\r\nHost: %s\r\nUser-Agent: perf\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
-		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", host)
+	query := ""
+	if f.fromStart {
+		query = "?cursor=0"
+	}
+	began := time.Now()
+	fmt.Fprintf(conn, "GET /xrpc/com.atproto.sync.subscribeRepos%s HTTP/1.1\r\nHost: %s\r\nUser-Agent: perf\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
+		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", query, host)
 	r := bufio.NewReaderSize(countReads{conn, f}, 256<<10)
 	resp, err := http.ReadResponse(r, nil)
 	if err != nil {
@@ -105,10 +116,23 @@ func (f *fanout) consume(ctx context.Context, pds string, stalled bool, ready *s
 	}
 	once()
 	if stalled {
-		<-ctx.Done()
-		return nil
+		// Little fits into its buffer, so the server notices soon.
+		if err := conn.(*net.TCPConn).SetReadBuffer(64 << 10); err != nil {
+			return err
+		}
+		if pt.stalledAt == 0 {
+			<-ctx.Done()
+			return nil
+		}
+		for {
+			if _, err := io.CopyN(io.Discard, conn, int64(pt.stalledAt/10)); err != nil {
+				return nil // the end of the run, or the server gave it up
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
-	var mine int64
+	var mine, all int64
+	replaying := f.fromStart
 	var lag []time.Duration
 	measuring := false
 	defer func() {
@@ -157,16 +181,23 @@ func (f *fanout) consume(ctx context.Context, pds string, stalled bool, ready *s
 			f.bytes.Add(int64(size))
 			if head0&0x80 != 0 { // the last fragment of a message
 				mine++
+				all++
 				f.events.Add(1)
 			} else {
 				f.fragments.Add(1)
 			}
-			if opcode != 0 && mine%lagEvery == 0 && size <= r.Size() {
+			if opcode != 0 && (replaying || mine%lagEvery == 0) && size <= r.Size() {
 				frame, err := r.Peek(size)
 				if err != nil {
 					return err
 				}
-				if at, ok := eventTime(frame); ok {
+				if at, ok := eventTime(frame); ok && replaying && at.After(began) {
+					replaying = false
+					f.mu.Lock()
+					f.replays = append(f.replays, time.Since(began))
+					f.replayed = append(f.replayed, all)
+					f.mu.Unlock()
+				} else if ok && !replaying {
 					lag = append(lag, time.Since(at))
 				}
 			}
@@ -220,6 +251,16 @@ func (f *fanout) report(sum *summary, cfg config) {
 	slices.Sort(f.perConn)
 	if k := len(f.perConn); k > 0 {
 		sum.Extra["fanout.eventsPerConsumer.min"], sum.Extra["fanout.eventsPerConsumer.max"] = f.perConn[0], f.perConn[k-1]
+	}
+	if f.fromStart {
+		slices.Sort(f.replays)
+		slices.Sort(f.replayed)
+		sum.Extra["replay.done"] = len(f.replays)
+		if k := len(f.replays); k > 0 {
+			sum.Extra["replay.s.min"], sum.Extra["replay.s.max"] = f.replays[0].Seconds(), f.replays[k-1].Seconds()
+			sum.Extra["replay.events"] = f.replayed[0]
+			sum.Extra["replay.eventsPerSec"] = float64(f.replayed[0]) * float64(k) / f.replays[k-1].Seconds()
+		}
 	}
 	if len(f.lost) > 0 {
 		sum.Extra["fanout.lostConsumers"] = f.lost
