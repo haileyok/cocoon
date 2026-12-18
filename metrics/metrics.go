@@ -58,6 +58,23 @@ var (
 	}, []string{"reason"})
 )
 
+// Backups to S3. Without labels, but vectors all the same: a server that isn't
+// supposed to make backups has no such series, so an alert on an old backup
+// doesn't go off there.
+var (
+	BackupLastSuccess = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: NAMESPACE,
+		Name:      "backup_last_success_timestamp_seconds",
+		Help:      "when the last backup to S3 was completed, 0 if there is none",
+	}, nil)
+
+	BackupFailures = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: NAMESPACE,
+		Name:      "backup_failures_total",
+		Help:      "backups to S3 that failed, not counting those that a shutdown cancelled",
+	}, nil)
+)
+
 // Outbound HTTP requests, made by cocoon to other services. Every attempt is
 // counted, including each retry and each redirect hop. See internal/outbound
 // for the label values.
