@@ -1224,6 +1224,8 @@ func (s *Server) Serve(ctx context.Context) error {
 		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
 	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
 		err = fmt.Errorf("public blob indexing failed: %w", err)
+	} else if err = s.hidePastEvents(ctx); err != nil { // a consumer could come at once
+		err = fmt.Errorf("hiding the events of accounts that an older version deleted failed: %w", err)
 	}
 	if err != nil {
 		// Cancellation may roll back a transaction before Commit sees it,
