@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -32,16 +33,17 @@ const lookupTestDID = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
 
 // lookupTestResolver finds the authority of every name, and gets every lexicon from
 // answer. If answer returns nil, the authority's server refuses with refusal instead.
-// The count is of the lexicons it asked for.
-func lookupTestResolver(t *testing.T, answer func(nsid string) map[string]any, refusal string) (*LexiconResolver, *int) {
+// The count is of the lexicons it asked for. A lookup whose caller has left can still ask
+// for a moment, beside the next one.
+func lookupTestResolver(t *testing.T, answer func(nsid string) map[string]any, refusal string) (*LexiconResolver, *atomic.Int32) {
 	t.Helper()
-	asked := new(int)
+	asked := new(atomic.Int32)
 	r := NewLexiconResolverWithDirectory(mockDirectory{lookupTestDID: &identity.AtprotoIdentity{DID: lookupTestDID,
 		Services: map[string]identity.ServiceEndpoint{"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: "https://pds.example.com"}}}})
 	dns := lexiconTestDNS(t, lookupTestDID)
 	r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
 	r.SetLocalLexiconReader(func(ctx context.Context, _ atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
-		*asked++
+		asked.Add(1)
 		doc := answer(nsid.String())
 		if doc == nil {
 			return nil, false, ctx.Err()
@@ -199,8 +201,8 @@ func TestLookupErrorsAreShort(t *testing.T) {
 			}
 		}
 	}
-	if *asked != len(lookups) {
-		t.Errorf("asked %d times, want once for each of %d", *asked, len(lookups))
+	if asked.Load() != 1 {
+		t.Errorf("asked %d times, want once for all %d", asked.Load(), len(lookups))
 	}
 	// Nor more of an error that quotes the lexicon.
 	r, asked = lookupTestResolver(t, func(string) map[string]any {
@@ -213,14 +215,14 @@ func TestLookupErrorsAreShort(t *testing.T) {
 			t.Errorf("got %.2000v", err)
 		}
 	}
-	if *asked != 1 {
-		t.Errorf("asked %d times", *asked)
+	if asked.Load() != 1 {
+		t.Errorf("asked %d times", asked.Load())
 	}
 	// What else is in an error doesn't stay.
 	c := newLookupCache()
 	before := heapInUse()
 	for i := range 10 {
-		lookup(t.Context(), c, fmt.Sprint(i), time.Hour, time.Hour, func() (int, error) { return 0, &errorWithMore{more: make([]byte, 1<<20)} })
+		lookup(t.Context(), c, fmt.Sprint(i), time.Hour, time.Hour, func(context.Context) (int, error) { return 0, &errorWithMore{more: make([]byte, 1<<20)} })
 	}
 	if kept := heapInUse() - before; kept > 1<<20 {
 		t.Errorf("%d MB are kept with errors", kept>>20)
@@ -244,9 +246,11 @@ func TestLookupsForgetCallersThatLeft(t *testing.T) {
 	for name, look := range lookups {
 		t.Run(name, func(t *testing.T) {
 			var leave context.CancelFunc
+			gone := make(chan bool)
 			r, asked := lookupTestResolver(t, func(nsid string) map[string]any {
 				if leave != nil {
 					leave()
+					<-gone
 					return nil
 				}
 				if name == "space" {
@@ -260,11 +264,12 @@ func TestLookupsForgetCallersThatLeft(t *testing.T) {
 				t.Fatalf("got %v, want a cancellation", err)
 			}
 			leave = nil
+			close(gone)
 			if n, err := look(r, t.Context(), "com.example.name"); n != 1 || err != nil {
 				t.Errorf("the next caller gets %d, %v", n, err)
 			}
-			if *asked != 2 {
-				t.Errorf("asked %d times", *asked)
+			if asked.Load() != 2 {
+				t.Errorf("asked %d times", asked.Load())
 			}
 		})
 	}
@@ -296,9 +301,10 @@ type leavingDirectory struct {
 
 func (d *leavingDirectory) LookupDID(ctx context.Context, did atmos.DID) (*identity.AtprotoIdentity, error) {
 	d.asked++
-	if d.leave != nil {
-		d.leave()
+	if leave := d.leave; leave != nil {
 		d.leave = nil
+		leave()
+		<-ctx.Done()
 		return nil, ctx.Err()
 	}
 	return &identity.AtprotoIdentity{DID: did.String()}, nil
@@ -362,8 +368,8 @@ func TestOnlyLargeSetsAreNotKept(t *testing.T) {
 				t.Fatalf("%d names: %.300v", tt.names, err)
 			}
 		}
-		if *asked != tt.asked {
-			t.Errorf("%d names: asked %d times, want %d", tt.names, *asked, tt.asked)
+		if int(asked.Load()) != tt.asked {
+			t.Errorf("%d names: asked %d times, want %d", tt.names, asked.Load(), tt.asked)
 		}
 	}
 }
@@ -375,7 +381,7 @@ func TestLookupsRunOut(t *testing.T) {
 		asked := 0
 		find := func(name string, err error, wantAsked int) {
 			t.Helper()
-			_, got := lookup(t.Context(), c, name, time.Hour, time.Minute, func() (string, error) { asked++; return name, err })
+			_, got := lookup(t.Context(), c, name, time.Hour, time.Minute, func(context.Context) (string, error) { asked++; return name, err })
 			if (got == nil) != (err == nil) || asked != wantAsked {
 				t.Errorf("%s: %v, asked %d times, want %d", name, got, asked, wantAsked)
 			}
@@ -514,29 +520,29 @@ func TestLargeAnswersWaitForAPlace(t *testing.T) {
 		return err
 	})
 	for name, look := range lookups {
-		title := ""
-		r, _ := lookupTestResolver(t, func(string) map[string]any {
+		r, _ := lookupTestResolver(t, func(nsid string) map[string]any {
 			doc := setOf()
 			if name == "space" {
 				doc = spaceWith()
 			}
 			main := doc["defs"].(map[string]any)["main"].(map[string]any)
-			if title != "" {
-				main["x"] = title
+			switch nsid {
+			case "com.example.large":
+				main["x"] = strings.Repeat("a", n)
+			case "com.example.control": // small as CBOR, but not as JSON
+				main["x"] = strings.Repeat("\x01", 20_000)
 			}
 			return doc
 		}, "")
 		if _, err := look(r, t.Context(), "com.example.ordinary"); err != nil {
 			t.Errorf("an ordinary %s: %v", name, err)
 		}
-		title = strings.Repeat("a", n)
 		untrustedtest.NeedsPlace(t, "a lexicon with a "+name, func(ctx context.Context) error {
 			_, err := look(r, ctx, "com.example.large")
 			return err
 		})
-		title = strings.Repeat("\x01", 20_000) // small as CBOR, but not as JSON
 		untrustedtest.NeedsPlace(t, "a lexicon with a "+name+" that is large as JSON", func(ctx context.Context) error {
-			_, err := look(r, ctx, "com.example.large2")
+			_, err := look(r, ctx, "com.example.control")
 			return err
 		})
 	}

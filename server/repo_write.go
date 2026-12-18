@@ -14,6 +14,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/internal/sqliteread"
+	"github.com/haileyok/cocoon/internal/yield"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/jcalabro/atmos/cbor"
@@ -31,6 +32,7 @@ type blockReader struct {
 	blocks map[cbor.CID][]byte
 	put    map[cbor.CID]bool // not read from the database
 	used   map[cbor.CID]bool // read from there and asked for
+	work   *yield.Work       // while it reads a whole tree: lets others go on after each block
 }
 
 func newBlockReader(ctx context.Context, d *db.DB, did string) *blockReader {
@@ -38,6 +40,9 @@ func newBlockReader(ctx context.Context, d *db.DB, did string) *blockReader {
 }
 
 func (r *blockReader) GetBlock(c cbor.CID) ([]byte, error) {
+	if r.work != nil {
+		r.work.Often()
+	}
 	if _, ok := r.blocks[c]; !ok {
 		if err := r.lookUp(blockQueries, []cbor.CID{c}, r.keep); err != nil {
 			return nil, err
@@ -63,6 +68,9 @@ func (r *blockReader) PutBlock(c cbor.CID, data []byte) error {
 
 // keep takes the CID and value of a block from a row.
 func (r *blockReader) keep(rows *sqliteread.Rows) error {
+	if r.work != nil {
+		r.work.Often()
+	}
 	raw, data := rows.Bytes(), rows.Bytes()
 	// A CID that atmos can't parse is an older version's and in no tree.
 	if c, err := cbor.ParseCIDBytes(raw); err == nil {
@@ -286,6 +294,12 @@ func (rm *RepoMan) openWhole(ctx context.Context, repo models.Repo, root cbor.CI
 	if err != nil {
 		return nil, err
 	}
+	work := yield.Begin()
+	w.reader.work = &work
+	defer func() {
+		w.reader.work = nil
+		work.End()
+	}()
 	nodes, err := w.reader.readTree(commit.Data, nil)
 	if err != nil {
 		return nil, err
@@ -293,7 +307,7 @@ func (rm *RepoMan) openWhole(ctx context.Context, repo models.Repo, root cbor.CI
 	if w.repo, err = openRepo(w.base, root, repo.Did); err != nil {
 		return nil, err
 	}
-	if err := w.countTree(nodes); err != nil {
+	if err := w.countTree(nodes, &work); err != nil {
 		return nil, err
 	}
 	return w, nil
@@ -305,20 +319,22 @@ func (rm *RepoMan) openRepaired(ctx context.Context, repo models.Repo) (*repoWri
 	if err != nil {
 		return nil, fmt.Errorf("repairing repository: %w", err)
 	}
+	work := yield.Begin()
+	defer work.End()
 	w := &repoWrite{base: repair.dbs, repo: repair.repo, root: repair.head, rev: repair.rev, repair: repair, old: map[cbor.CID]bool{}}
 	var nodes []cbor.CID
 	if err := repocore.WalkNodes(w.base, w.repo.data, func(c cbor.CID) { nodes, w.old[c] = append(nodes, c), true }, nil); err != nil {
 		return nil, err
 	}
-	if err := w.countTree(nodes); err != nil {
+	if err := w.countTree(nodes, &work); err != nil {
 		return nil, err
 	}
 	return w, nil
 }
 
 // countTree sets links. nodes are all of the tree's.
-func (w *repoWrite) countTree(nodes []cbor.CID) error {
-	links, err := repocore.BuildLeafRefs(w.repo.tree)
+func (w *repoWrite) countTree(nodes []cbor.CID, work *yield.Work) error {
+	links, err := repocore.BuildLeafRefs(w.repo.tree, work)
 	if err != nil {
 		return err
 	}

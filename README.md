@@ -169,7 +169,7 @@ Some requests have no client IP:
 - requests that reach the socket without `X-Forwarded-For`;
 - requests where, reading from the right, the first entry that isn't a proxy address isn't an IP address at all. Unusable entries further left don't matter: `junk, 203.0.113.7` gives `203.0.113.7`, but `203.0.113.7, junk` gives no client IP.
 
-All such requests share one key in every per-IP rate limit. For them, those limits (password sign-in attempts per account, wrong admin passwords, OAuth requests, password resets, account deletion, key reservations) apply to the whole server rather than to each client, and an OAuth sign-in made that way shows its IP address as unknown.
+All such requests share one key in every per-IP rate limit. For them, those limits (password sign-in attempts per account, wrong admin passwords, OAuth requests, password resets, account deletion, key reservations, documents fetched for requests that need no login) apply to the whole server rather than to each client, and an OAuth sign-in made that way shows its IP address as unknown.
 
 Cocoon counts these requests in `cocoon_unix_socket_no_client_ip_total`, by `reason`:
 
@@ -179,6 +179,8 @@ Cocoon counts these requests in `cocoon_unix_socket_no_client_ip_total`, by `rea
 It also logs a warning for each reason at most every ten minutes, with the number of such requests since the last warning.
 
 An address that sends 30 wrong admin passwords within five minutes, or 300 within a day, gets a `429` until that time is over, even for the right password. Requests with the right password are never counted. The addresses are kept in memory, so a restart forgets them. If your proxy doesn't pass on client addresses, anyone can lock you out this way.
+
+For one address Cocoon accepts at most 3,000 starts of an OAuth sign-in in five minutes, with 12 MB of data in all, and 30 a minute by apps without a key of their own, and it fetches the documents of at most 60 unknown apps a minute. A sign-in that takes longer than ten minutes stays valid while its page is opened again, which works 3,000 times in five minutes for all such sign-ins from one address. The reference PDS only limits the starts, and only with `PDS_RATE_LIMITS_ENABLED`. Here these limits always apply, because anyone can make the server store and fetch things this way.
 
 Each request that the admin password was accepted for is logged as `admin password used`, with its `method`, the `accounts` it named, the client's `ip` and the response's `status`.
 
@@ -307,8 +309,15 @@ Do not import repositories on an older build after upgrading: those imports can
 move revisions backwards and invalidate incremental listing boundaries. Plan
 rollback with matching database and blob backups before accepting new writes;
 account for later writes before restoring backups. Older builds may recreate two
-redundant blob indexes that this version removes on startup, so allow extra
-startup time when moving between versions on a large database.
+redundant blob indexes that this version removes on startup, and an index of the
+events by DID that it removes while it serves, so allow extra startup time when
+moving between versions on a large database.
+
+After an account is deleted, its data is removed in the background (see "Deleting an
+account"), and then its past events. Before you start an older version, wait until the
+log says "removed the past events of deleted accounts". Otherwise, if an account with
+the same DID has been created again meanwhile, the older version replays the old
+account's events.
 
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress
@@ -321,6 +330,17 @@ if one runs after this version and changes an account's records, the next startu
 of this version finds the revision mismatch and rebuilds that account's index
 before serving. Normal listings do not take a repository write lock, and uploads
 no longer rescan all public records.
+
+#### Deleting an account
+
+A deleted account is gone at once: nobody can read or sign in to it, and its past events
+are no longer replayed. Its rows are removed after that, in small steps that let other
+requests through. The request is answered after 10 seconds at the latest, and the rest
+goes on in the background. A restart continues it. For a small account that takes a
+moment, but for a very large one on a slow, busy disk it can take hours. Until then, an account
+with the same DID can't be created on this server again, for example to move it back:
+`createAccount` answers 503. The log says "removed what a deleted account left" once that
+works.
 
 #### S3 Storage
 
@@ -463,7 +483,9 @@ These requests connect directly, ignoring `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PR
 
 #### Lexicon lookups
 
-OAuth permission-set and Spaces type lookups fetch identity documents and lexicon records directly, without environment proxies. Public fetches require HTTPS, a DNS hostname and port 443; private addresses are blocked even when returned by DNS or reached through a redirect. Identity-document redirects are not followed. Each HTTP request has a ten-second timeout and a 2 MiB response limit, with a thirty-second limit for the full lookup.
+OAuth permission-set and Spaces type lookups fetch identity documents and lexicon records directly, without environment proxies. Public fetches require HTTPS, a DNS hostname and port 443; private addresses are blocked even when returned by DNS or reached through a redirect. Identity-document redirects are not followed. Each HTTP request has a ten-second timeout, and a document of more than 512 KiB is refused, as in the reference PDS. One lookup has thirty seconds, and all of one sign-in request a minute.
+
+Cocoon keeps the permission sets and space types that tokens were issued with (`lexicons` table, at most 1,000 and 16 MB). As in the reference PDS, it uses the last good one while a lookup fails, also if the lexicon was deleted, and looks it up again after five minutes. To withdraw a permission set, publish one without permissions under the same name.
 
 Lexicon records must be returned by `com.atproto.sync.getRecord` with a signed repository commit and an inclusion proof for the requested record. Cocoon checks the signature against the authority's DID signing key, verifies the record's content and NSID, and bounds proof decoding. Unsigned `com.atproto.repo.getRecord` responses are no longer accepted. A valid proof authenticates a published record; it does not establish that the record is the latest version.
 

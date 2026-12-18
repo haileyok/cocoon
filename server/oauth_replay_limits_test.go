@@ -175,36 +175,6 @@ func TestResourceFullReplayCacheIs503(t *testing.T) {
 	}
 }
 
-// The OAuth endpoints are limited per client IP; another address is not
-// affected.
-func TestOauthEndpointRateLimits(t *testing.T) {
-	for endpoint, limit := range oauthEndpointLimits {
-		t.Run(endpoint, func(t *testing.T) {
-			s, _ := endpointTestServer(t)
-			post := func(ip string) *httptest.ResponseRecorder {
-				r := httptest.NewRequest(http.MethodPost, "/oauth/"+endpoint, strings.NewReader("client_id=http%3A%2F%2Flocalhost"))
-				r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-				r.RemoteAddr = ip + ":1234"
-				w := httptest.NewRecorder()
-				s.echo.ServeHTTP(w, r)
-				return w
-			}
-			for i := 0; i < limit; i++ {
-				if w := post("198.51.100.1"); w.Code == http.StatusTooManyRequests {
-					t.Fatalf("request %d of %d limited", i+1, limit)
-				}
-			}
-			w := post("198.51.100.1")
-			if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
-				t.Fatalf("request over the limit: %d %q, want 429 with Retry-After", w.Code, w.Header().Get("Retry-After"))
-			}
-			if w := post("198.51.100.2"); w.Code == http.StatusTooManyRequests {
-				t.Fatal("another address was limited")
-			}
-		})
-	}
-}
-
 // One account can only fill its own share of the resource proof cache.
 func TestResourceProofQuotaPerAccount(t *testing.T) {
 	s, alice := endpointTestServer(t)
@@ -384,17 +354,17 @@ func TestParFloodDoesNotBlockRefresh(t *testing.T) {
 
 // IPv6 clients are limited by /64, which one host or site usually holds.
 func TestOauthRateLimitGroupsIPv6By64(t *testing.T) {
+	setLimit(t, &parAddressLimit, 30)
 	s, _ := endpointTestServer(t)
 	post := func(ip string) int {
-		r := httptest.NewRequest(http.MethodPost, "/oauth/revoke", strings.NewReader("client_id=http%3A%2F%2Flocalhost"))
+		r := httptest.NewRequest(http.MethodPost, "/oauth/par", strings.NewReader("client_id=http%3A%2F%2Flocalhost"))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		r.RemoteAddr = "[" + ip + "]:1234"
 		w := httptest.NewRecorder()
 		s.echo.ServeHTTP(w, r)
 		return w.Code
 	}
-	limit := oauthEndpointLimits["revoke"]
-	for i := 0; i < limit; i++ {
+	for i := range parAddressLimit.limit {
 		// A different address in the same /64 each time.
 		if code := post(fmt.Sprintf("2001:db8:1:2::%x", i+1)); code == http.StatusTooManyRequests {
 			t.Fatalf("request %d limited early", i)

@@ -70,11 +70,12 @@ func parseRecordURI(raw string) (did, path string, err error) {
 	return did, strings.TrimPrefix(strings.TrimPrefix(raw, "at://"+did), "/"), nil
 }
 
-// recordCid returns the CID of a public record, or "" if it isn't here.
+// recordCid returns the CID of a public record, or "" if it isn't here. The records of a
+// deleted account can still be stored for hours.
 func (s *Server) recordCid(ctx context.Context, did, path string) (string, error) {
 	collection, rkey, _ := strings.Cut(path, "/")
 	cid, err := readRepo(ctx, s, did, func() (cid string, err error) {
-		err = s.db.Raw(ctx, "SELECT cid FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, collection, rkey).Scan(&cid).Error
+		err = s.db.Raw(ctx, "SELECT cid FROM records WHERE did = ? AND nsid = ? AND rkey = ? AND EXISTS (SELECT 1 FROM repos WHERE did = ?)", nil, did, collection, rkey, did).Scan(&cid).Error
 		return cid, err
 	})
 	if err != nil {
@@ -83,9 +84,10 @@ func (s *Server) recordCid(ctx context.Context, did, path string) (string, error
 	return cid, nil
 }
 
+// hasBlob returns whether an account that is here has a blob.
 func (s *Server) hasBlob(ctx context.Context, did string, c cidutil.Key) (bool, error) {
 	var n int64
-	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM blobs WHERE did = ? AND cid = ?", nil, did, c.Bytes()).Scan(&n).Error; err != nil {
+	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM blobs WHERE did = ? AND cid = ? AND EXISTS (SELECT 1 FROM repos WHERE did = ?)", nil, did, c.Bytes(), did).Scan(&n).Error; err != nil {
 		return false, fmt.Errorf("looking up a blob: %w", err)
 	}
 	return n > 0, nil

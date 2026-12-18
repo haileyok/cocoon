@@ -165,6 +165,9 @@ func TestWaitForCheckpoint(t *testing.T) {
 	if waits(1000) {
 		t.Error("waits although the WAL is short enough")
 	}
+	if total, _, err := p.checkpoint(t.Context(), "NOOP"); err != nil || total < 100 {
+		t.Fatalf("setup: %d pages, %v", total, err)
+	}
 	rows.Close()
 	if waits(50) {
 		t.Error("still waits although nothing is in the way")
@@ -172,6 +175,9 @@ func TestWaitForCheckpoint(t *testing.T) {
 	writePages(t, p, 1)
 	if total, _, err := p.checkpoint(t.Context(), "NOOP"); err != nil || total > 20 {
 		t.Errorf("the WAL has %d pages after the next write, so it did not start over: %v", total, err)
+	}
+	if waits(1) {
+		t.Error("waits for a WAL that KeepCheckpointed leaves alone because it is so short")
 	}
 }
 

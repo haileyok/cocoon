@@ -184,7 +184,9 @@ func (s *Server) revokeAppPassword(ctx context.Context, did, name string) error 
 		if !errors.Is(err, errManySessions) {
 			return err
 		}
-		if _, err := deleteInSteps(ctx, s.db, sessionPruneBatchSize, func(tx *db.DB, n int) (int64, error) {
+		// Not deleteInSteps: a wait for the disk would leave the app password good for
+		// longer.
+		if _, err := deleteInStepsWith(ctx, s.db, sessionPruneBatchSize, func() error { return nil }, func(tx *db.DB, n int) (int64, error) {
 			return endAppPasswordSessions(ctx, tx, did, name, "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE did = ? AND app_password = ? LIMIT ?) RETURNING id", n)
 		}); err != nil {
 			return err

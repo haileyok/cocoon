@@ -34,6 +34,7 @@ type SQLitePool struct {
 	wrote   chan struct{} // holds one: there may be something for KeepCheckpointed to do
 	fresh   chan struct{} // and for KeepSynced
 	kept    atomic.Bool   // KeepCheckpointed runs
+	least   atomic.Int64  // and leaves a WAL with fewer pages alone
 	full    atomic.Bool   // with synchronous=FULL
 	commits commitTimes   // of transactions
 

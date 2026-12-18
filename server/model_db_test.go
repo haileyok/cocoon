@@ -271,7 +271,7 @@ func eachBackend(t *testing.T, fn func(t *testing.T, backend string)) {
 // modelTables are the tables production migrates, in no special order.
 func modelTables() []any {
 	return []any{
-		&models.Actor{}, &models.Repo{}, &models.PendingSignup{}, &models.AccountDeletion{}, &models.UnfinishedImport{}, &models.InviteCode{}, &models.InviteCodeUse{}, &models.Takedown{}, &models.Token{}, &models.RefreshToken{},
+		&models.Actor{}, &models.Repo{}, &models.PendingSignup{}, &models.AccountDeletion{}, &models.UnfinishedImport{}, &models.Lexicon{}, &models.InviteCode{}, &models.InviteCodeUse{}, &models.Takedown{}, &models.Token{}, &models.RefreshToken{},
 		&models.Session{}, &models.SessionRefreshToken{}, &models.AppPassword{},
 		&models.Block{}, &models.RepeatedRecord{}, &models.Record{}, &models.PublicBlobRef{}, &models.PublicBlobIndex{}, &models.Blob{},
 		&models.BlobPart{}, &models.ReservedKey{}, &models.TwoFactorCredential{}, &models.TwoFactorBackupCode{},
