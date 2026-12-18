@@ -3,12 +3,14 @@ package inspect
 import (
 	"bytes"
 	"database/sql"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	imst "github.com/bluesky-social/indigo/atproto/repo/mst"
+	"github.com/haileyok/cocoon/internal/recentblocks"
 	"github.com/haileyok/cocoon/internal/repocore"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
@@ -98,6 +100,29 @@ func (in *inspector) repoHeads() error {
 	return nil
 }
 
+// recent adds to store the blocks that are only in the repo's row of recent_blocks.
+func (in *inspector) recent(h repoHead, store map[string][]byte) error {
+	if ok, err := in.hasTable("recent_blocks"); err != nil || !ok {
+		return err
+	}
+	var root, data []byte
+	err := in.tx.QueryRowContext(in.ctx, "SELECT root, data FROM recent_blocks WHERE did = "+in.placeholder(), h.did).Scan(&root, &data)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !bytes.Equal(root, h.root) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("querying recent_blocks: %w", err)
+	}
+	entries, err := recentblocks.Decode(root, data)
+	if err != nil {
+		return nil // blocks says so, and the head can't be loaded without them
+	}
+	for _, e := range entries {
+		store[string(e.CID.Bytes())] = e.Data
+	}
+	return nil
+}
+
 func (in *inspector) repoHead(h repoHead) error {
 	if len(h.root) == 0 {
 		// An account whose repo was never initialized has no head.
@@ -126,6 +151,9 @@ func (in *inspector) repoHead(h repoHead) error {
 		return err
 	}
 	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := in.recent(h, store); err != nil {
 		return err
 	}
 

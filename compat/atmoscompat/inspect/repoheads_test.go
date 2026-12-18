@@ -3,6 +3,7 @@ package inspect
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	gormlogger "gorm.io/gorm/logger"
 
 	"github.com/haileyok/cocoon/compat/atmoscompat/legacyrepo"
+	"github.com/haileyok/cocoon/internal/recentblocks"
 	"github.com/haileyok/cocoon/models"
 )
 
@@ -32,6 +34,9 @@ type headRepo struct {
 	blocks  map[acbor.CID][]byte
 	records map[string]acbor.CID // collection/rkey -> record CID
 	tree    *amst.Tree
+
+	recent int // so many blocks and the commit are in a row of recent_blocks
+	cutOff int // bytes that this row has lost
 }
 
 func buildHeadRepo(t *testing.T, did string, n int) *headRepo {
@@ -80,8 +85,24 @@ func writeHeadFixture(t *testing.T, repos ...*headRepo) string {
 		if err := gdb.Create(&models.Repo{Did: r.did, Email: fmt.Sprintf("%d@x", i), Root: cc.Bytes()}).Error; err != nil {
 			t.Fatal(err)
 		}
+		var recent []recentblocks.Entry
 		for c, b := range r.blocks {
+			if c != cc && len(recent) < r.recent {
+				recent = append(recent, recentblocks.Entry{Kind: recentblocks.Node, Rev: r.commit.Rev, CID: c, Data: b})
+				continue
+			} else if c == cc && r.recent > 0 {
+				continue
+			}
 			if err := gdb.Create(&models.Block{Did: r.did, Cid: c.Bytes(), Rev: "r", Value: b}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r.recent > 0 {
+			data, err := recentblocks.Encode(append(recent, recentblocks.Entry{Kind: recentblocks.Commit, Rev: r.commit.Rev, CID: cc, Data: cb}), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(gdb.AutoMigrate(&models.RecentBlocks{}), gdb.Create(&models.RecentBlocks{Did: r.did, Root: cc.Bytes(), Data: data[:len(data)-r.cutOff]}).Error); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -101,6 +122,33 @@ func writeHeadFixture(t *testing.T, repos ...*headRepo) string {
 	sqlDB, _ := gdb.DB()
 	_ = sqlDB.Close()
 	return path
+}
+
+// Blocks in recent_blocks count as the repo's, and are checked as those in blocks are.
+func TestRepoHeadsWithRecentBlocks(t *testing.T) {
+	good := buildHeadRepo(t, "did:plc:good", 300)
+	good.recent = 20
+	damaged := buildHeadRepo(t, "did:plc:damaged", 300)
+	damaged.recent, damaged.cutOff = 20, 1
+	path := writeHeadFixture(t, good, damaged)
+	db, err := Open(SQLite, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	r, err := Run(context.Background(), db, SQLite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, flagged := range map[string]int{KeyHeadMSTAtmosLoad: 0, KeyHeadCommitDiffers: 1, KeyHeadMSTDiffers: 0, KeyHeadRecordsDiffer: 0, KeyBlockHashMismatch: 1} {
+		c := r.Categories[key]
+		if c.Flagged != flagged {
+			t.Errorf("%s: %+v, want %d flagged", key, c, flagged)
+		}
+		if key == KeyBlockHashMismatch && c.Scanned != len(good.blocks)+len(damaged.blocks)-damaged.recent-1 {
+			t.Errorf("checked %d blocks", c.Scanned)
+		}
+	}
 }
 
 func TestRepoHeads(t *testing.T) {
