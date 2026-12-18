@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"runtime/debug"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
@@ -31,11 +33,12 @@ func (s *Server) setOauthResponseHeaders(e echo.Context) {
 // and logs it. Only an *oautherr.Error says anything about itself to the client.
 func oauthError(e echo.Context, logger *slog.Logger, msg string, err error) error {
 	var oe *oautherr.Error
+	cause := untrusted.ShortText(fmt.Sprint(err), 1000) // it can repeat what the client sent
 	if errors.As(err, &oe) {
-		logger.Warn(msg, "error", err)
+		logger.Warn(msg, "error", cause)
 		return oautherr.Respond(e, err)
 	}
-	logger.Error(msg, "error", err)
+	logger.Error(msg, "error", cause)
 	if errors.Is(e.Request().Context().Err(), context.Canceled) {
 		// The client left: not our failure. ServerError answers 499.
 		return helpers.ServerError(e, nil)
@@ -83,12 +86,11 @@ func replayRecordError(e echo.Context, err error) error {
 // be reused elsewhere (htu pins the path), and replaying a pushed request
 // grants nothing without the DPoP key and the user's consent. So when a pool
 // or quota is full the request proceeds unrecorded, as with the reference,
-// which has no cap; it is logged and counted.
+// which has no cap; it is counted.
 func (s *Server) recordParCredentials(e echo.Context, proof *dpop.Proof, clientID string, auth *provider.ClientAuth) (handled bool, err error) {
 	failOpen := func(kind string, err error) error {
 		if errors.Is(err, dpop.ErrReplayCacheFull) {
 			metrics.OauthReplayUnrecorded.WithLabelValues(kind).Inc()
-			s.logger.Warn("replay pool full, accepting PAR credential unrecorded", "kind", kind, "client_id", clientID)
 			return nil
 		}
 		return err

@@ -63,7 +63,7 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 	}
 
 	if err := verifyAttestationJWT(attestation, keys, parsed, expectedAud, time.Now()); err != nil {
-		s.logger.Warn("client attestation refused", "client", clientID, "error", err)
+		s.logger.Warn("client attestation refused", "client", logText(clientID), "error", err)
 		return "", invalid("Invalid client attestation for %q", clientID)
 	}
 	// The signature is verified before the jti is consumed.

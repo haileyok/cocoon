@@ -23,7 +23,7 @@ func eachReadServer(t *testing.T, fn func(t *testing.T, s *Server, acct *testAcc
 				if err := s.db.AutoMigrate(
 					&models.Actor{}, &models.Repo{}, &models.AccountDeletion{}, &models.InviteCode{}, &models.Token{}, &models.RefreshToken{},
 					&models.Session{}, &models.SessionRefreshToken{}, &models.AppPassword{},
-					&models.Block{}, &models.RepeatedRecord{}, &models.Record{}, &models.PublicBlobRef{}, &models.PublicBlobIndex{},
+					&models.Block{}, &models.RecentBlocks{}, &models.RepeatedRecord{}, &models.Record{}, &models.PublicBlobRef{}, &models.PublicBlobIndex{},
 					&models.Blob{}, &models.BlobPart{}, &models.Takedown{}, &models.ReservedKey{},
 					&models.TwoFactorCredential{}, &models.TwoFactorBackupCode{},
 					&provider.OauthToken{}, &provider.OauthUsedRefreshToken{}, &provider.OauthAuthorizationRequest{},

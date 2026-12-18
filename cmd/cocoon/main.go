@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -270,6 +271,7 @@ func main() {
 			runResetPassword,
 			runRecommitRepos,
 			runGcRepos,
+			runUnpackRecentBlocks,
 			runCreateAgent,
 		},
 		ErrWriter: os.Stdout,
@@ -699,6 +701,58 @@ var runGcRepos = &cli.Command{
 			fmt.Println("Done. For SQLite, run VACUUM to return freed space to the OS.")
 		}
 		return nil
+	},
+}
+
+var runUnpackRecentBlocks = &cli.Command{
+	Name:  "unpack-recent-blocks",
+	Usage: "Move accounts' last blocks to where older versions look for them",
+	Description: "A later version keeps the blocks of each account's last commits together in the table recent_blocks. " +
+		"Versions that don't know it don't find those: writes, exports and proofs of these accounts would fail. " +
+		"This moves them to the table blocks, so that any version can be started afterwards.\n\n" +
+		"It is only needed to go straight back to such a version. This version does the same by itself while it runs, " +
+		"and its log says when it is done.\n\n" +
+		"Dry-run by default, which says how many accounts are left; pass --confirm to apply. The PDS MUST be stopped " +
+		"while this runs. It can be interrupted at any time and run again. On a spinning disk it can take hours.",
+	Flags: []cli.Flag{
+		&cli.BoolFlag{
+			Name:  "confirm",
+			Usage: "actually move them (otherwise dry-run)",
+		},
+	},
+	Action: func(cmd *cli.Context) error {
+		gdb, err := newDb(cmd)
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		left, err := server.CountRecentBlocks(ctx, gdb)
+		if err != nil {
+			return err
+		}
+		if !cmd.Bool("confirm") {
+			fmt.Fprintf(cmd.App.Writer, "DRY RUN: %d accounts are left. Re-run with --confirm to move their last blocks.\n", left)
+			return nil
+		}
+		fmt.Fprintf(cmd.App.Writer, "%d accounts to move. Ensure the PDS is STOPPED.\n", left)
+		logger := slog.New(slog.NewTextHandler(cmd.App.Writer, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		_, err = server.RunUnpackRecentBlocks(ctx, gdb, logger)
+		stopped := ctx.Err() != nil
+		if left, countErr := server.CountRecentBlocks(context.Background(), gdb); countErr != nil {
+			return errors.Join(err, countErr)
+		} else if left > 0 {
+			fmt.Fprintf(cmd.App.Writer, "%d accounts are left. Run this again before you start an older version.\n", left)
+			if stopped {
+				return nil
+			}
+			return errors.Join(err, fmt.Errorf("%d accounts are left", left))
+		}
+		if err == nil || stopped {
+			fmt.Fprintln(cmd.App.Writer, "Done. 0 accounts are left, and any version can be started.")
+			return nil
+		}
+		return err
 	},
 }
 
