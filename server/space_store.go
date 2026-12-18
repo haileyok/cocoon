@@ -256,13 +256,22 @@ func readPage(limit int, read func(limit int) (*sqliteread.Rows, error)) (*sqlit
 // listRecords pages a repo's records, newest rkey first: the uri, collection,
 // rkey, CID and value of each. With excludeValues the values are NULL, and not
 // read.
+//
+// The records of a collection are a range of URIs, as in the reference. With a
+// condition on the column it would go through those of the others as well: the
+// index is for the space.
 func (st *spaceStore) listRecords(uri string, limit int, cursor string, collection string, excludeValues bool) (*sqliteread.Rows, error) {
 	which := spaceRecordsQuery{postgres: st.isPostgres(), noValues: excludeValues, collection: collection != "", after: cursor != ""}
 	args := []any{st.did, uri}
 	if which.collection {
-		args = append(args, collection)
-	}
-	if which.after {
+		// '0' comes after '/'.
+		in := uri + "/" + st.did + "/" + collection
+		end := in + "0"
+		if which.after && cursor < end {
+			end = cursor
+		}
+		args, which.after = append(args, in+"/", end), false
+	} else if which.after {
 		args = append(args, cursor)
 	}
 	return st.readAll(spaceRecordsQueries[which], append(args, limit)...)
@@ -275,13 +284,16 @@ var spaceRecordsQueries = func() map[spaceRecordsQuery]*sqliteread.Query {
 	m := map[spaceRecordsQuery]*sqliteread.Query{}
 	for i := range 16 {
 		which := spaceRecordsQuery{i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0}
+		if which.collection && which.after {
+			continue // the cursor is the end of the range
+		}
 		uri, value := byBytes("uri", which.postgres), "value"
 		if which.noValues {
 			value = "NULL"
 		}
 		q := "SELECT uri, collection, rkey, cid, " + value + " FROM space_records WHERE did = ? AND space = ?"
 		if which.collection {
-			q += " AND collection = ?"
+			q += " AND " + uri + " > ? AND " + uri + " < ?"
 		}
 		if which.after {
 			q += " AND " + uri + " < ?"

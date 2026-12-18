@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
@@ -304,6 +305,7 @@ func execAll(tx *gorm.DB, did string, stmts ...string) error {
 // too and stay.
 func (s *Server) deleteAccountSpaces(tx *gorm.DB, did string) error {
 	prefix := space.SpaceURIPrefix + did + "/"
+	column := byBytes("space", tx.Dialector.Name() == "postgres")
 	for _, d := range []struct {
 		model any
 		query string
@@ -322,10 +324,10 @@ func (s *Server) deleteAccountSpaces(tx *gorm.DB, did string) error {
 		// workers would drop them once the account is gone, but would send
 		// them again if the DID were recreated first.
 		{&models.SpaceNotificationRetry{}, "repo = ?", []any{did}},
-		// An exact, case-sensitive prefix comparison. LIKE would need
-		// escaping (a DID may contain % and _) and is case-insensitive on
-		// SQLite.
-		{&models.SpaceSyncerNotificationRetry{}, "substr(space, 1, length(?)) = ?", []any{prefix, prefix}},
+		// What starts with prefix, byte for byte: '0' comes after '/'. LIKE
+		// would need escaping (a DID may contain % and _) and is
+		// case-insensitive on SQLite.
+		{&models.SpaceSyncerNotificationRetry{}, column + " >= ? AND " + column + " < ?", []any{prefix, strings.TrimSuffix(prefix, "/") + "0"}},
 	} {
 		if exists, err := s.spaceTableExists(tx, d.model, did); err != nil {
 			return err
