@@ -1,12 +1,10 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
@@ -111,10 +109,7 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 		return oauthError(e, logger, "error storing authorization parameters", err)
 	}
 	now := time.Now()
-	if err := s.evtpersister.storeShared(ctx, len(storedAuth)+len(storedParams), func(ctx context.Context, tx *db.DB) error {
-		_, err := tx.Do(ctx, addAuthorizationRequestSQL, now, now, client.Metadata.ClientID, storedAuth, storedParams, eat, id)
-		return err
-	}); err != nil {
+	if err := s.evtpersister.storeStatement(ctx, addAuthorizationRequestSQL, now, now, client.Metadata.ClientID, storedAuth, storedParams, eat, id); err != nil {
 		return oauthError(e, logger, "error creating auth request in db", err)
 	}
 
