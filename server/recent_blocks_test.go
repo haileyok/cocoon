@@ -12,6 +12,8 @@ import (
 	"log/slog"
 	"maps"
 	mrand "math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strings"
@@ -1503,6 +1505,161 @@ func TestRowThatNamesAnotherHead(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Whatever bit of a row changes, also where it says whose it is, every reader gives what is
+// right or an error, a write loses nothing, and nobody hears that an older version can be
+// started while that one wouldn't find the repo.
+func TestEachByteOfRow(t *testing.T) {
+	s, did := busyRepo(t, 5)
+	mustPack(t, s, did, 7, false, 1)
+	attachStatusDID(t, s, &testAccount{Did: did, SigningKey: mustRepoActor(t, s, did).SigningKey}, did, "valid")
+	client := s.db.Client()
+	var was models.RecentBlocks
+	if err := client.Take(&was, "did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+	stored, err := allBlocks(client, did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []cidutil.Key
+	for _, b := range stored {
+		key, err := cidutil.CastKey(b.Cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, key)
+	}
+	records := recordRows(t, s, did)
+	answer := func(c echo.Context, w *httptest.ResponseRecorder, h echo.HandlerFunc) (string, error) {
+		c.Logger().SetOutput(io.Discard)
+		if err := h(c); err != nil {
+			return "", err
+		}
+		if w.Code != http.StatusOK {
+			return "", errors.New(w.Body.String())
+		}
+		return w.Body.String(), nil
+	}
+	readers := map[string]func() (string, error){
+		"getRepo": func() (string, error) {
+			var b bytes.Buffer
+			err := s.writeRepoCAR(t.Context(), &b, did, "")
+			return b.String(), err
+		},
+		"getBlocks": func() (string, error) {
+			blocks, err := s.readBlocks(t.Context(), did, keys)
+			return fmt.Sprint(blocks), err // in the order of the keys
+		},
+		"checkAccountStatus": func() (string, error) {
+			c, w := newRequestContext("GET", "/xrpc/com.atproto.server.checkAccountStatus", "", nil)
+			c.Set("repo", mustRepoActor(t, s, did))
+			return answer(c, w, s.handleServerCheckAccountStatus)
+		},
+	}
+	for path := range records {
+		collection, rkey, _ := strings.Cut(path, "/")
+		readers["getRecord "+rkey] = func() (string, error) {
+			c, w := newRequestContext("GET", "/xrpc/com.atproto.sync.getRecord?did="+did+"&collection="+collection+"&rkey="+rkey, "", nil)
+			return answer(c, w, s.handleSyncGetRecord)
+		}
+	}
+	want, refused := map[string]string{}, map[string]int{}
+	for name, read := range readers {
+		if want[name], err = read(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+
+	var tables []string
+	if err := client.Raw("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%'").Scan(&tables).Error; err != nil {
+		t.Fatal(err)
+	}
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if err := client.Exec(sql, args...).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, table := range tables {
+		exec("CREATE TABLE saved_" + table + " AS SELECT * FROM " + table)
+	}
+	// damage stores everything as it was, but for the row.
+	damage := func(row models.RecentBlocks) {
+		t.Helper()
+		if err := client.Transaction(func(tx *gorm.DB) error {
+			for _, table := range tables {
+				if err := tx.Exec("DELETE FROM " + table).Error; err != nil {
+					return err
+				}
+				if err := tx.Exec("INSERT INTO " + table + " SELECT * FROM saved_" + table).Error; err != nil {
+					return err
+				}
+			}
+			return tx.Exec("UPDATE recent_blocks SET did = ?, root = ?, data = ?", row.Did, row.Root, row.Data).Error
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(row models.RecentBlocks) {
+		t.Helper()
+		damage(row)
+		for name, read := range readers {
+			if got, err := read(); err != nil {
+				refused[name]++
+			} else if got != want[name] {
+				t.Errorf("%s gives something else", name)
+			}
+		}
+		mustUnpackAll(t, s)
+		if got := recordRows(t, s, did); !maps.Equal(got, records) {
+			t.Errorf("without the row there are %d records of %d, or others", len(got), len(records))
+		}
+		checkWhole(t, s, did)
+		damage(row)
+		mustApply(t, s, did, recentPost(OpTypeCreate, "after", "new"))
+		mustUnpackAll(t, s)
+		after := recordRows(t, s, did)
+		if after["app.bsky.feed.post/after"] == "" {
+			t.Error("the write is lost")
+		}
+		delete(after, "app.bsky.feed.post/after")
+		if !maps.Equal(after, records) {
+			t.Errorf("a write leaves %d records of %d, or others", len(after), len(records))
+		}
+		checkWhole(t, s, did)
+	}
+
+	check(was)
+	if len(refused) > 0 {
+		t.Fatalf("the row as it was is refused: %v", refused)
+	}
+	changes := 0
+	for column, value := range map[string][]byte{"did": []byte(was.Did), "root": was.Root, "data": was.Data} {
+		for i := range value {
+			for bit := range 8 {
+				if bit != i%8 && (column != "data" || i > 0) {
+					continue // all 8 of the version, and one of any other byte
+				}
+				row, changed := was, bytes.Clone(value)
+				changed[i] ^= 1 << bit
+				switch column {
+				case "did":
+					row.Did = string(changed)
+				case "root":
+					row.Root = changed
+				case "data":
+					row.Data = changed
+				}
+				check(row)
+				if changes++; t.Failed() {
+					t.Fatalf("that was bit %d of byte %d of %s", bit, i, column)
+				}
+			}
+		}
+	}
+	t.Logf("%d changes of a row of %d bytes, and the errors: %v", changes, len(was.Data), refused)
 }
 
 // If the records can't make up for the row, everything stays as it is, for somebody to look
