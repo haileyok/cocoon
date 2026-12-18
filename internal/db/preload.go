@@ -69,8 +69,12 @@ func Preload(ctx context.Context, db *sql.DB, pace func() Pace) (Preloaded, erro
 	return p, err
 }
 
+// MemoryRoom returns how many bytes this process and the page cache can still take
+// without swapping, or an error where that can't be told.
+func MemoryRoom() (int64, error) { return memoryRoom("/") }
+
 // A variable for tests.
-var availableMemory = func() (int64, error) { return memoryRoom("/") }
+var availableMemory = MemoryRoom
 
 // Preloaded is what Preload did. Without Done and an error, there was nothing to do
 // or not enough room.

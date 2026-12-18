@@ -703,9 +703,9 @@ func New(args *Args) (*Server, error) {
 				Logger: args.Logger.With("component", "oauth-client-manager"),
 			},
 			DpopManagerArgs: dpop.ManagerArgs{
-				NonceSecret: loadNonceSecret(nonceSecretPath, logger),
 				Logger:      args.Logger.With("component", "dpop-manager"),
 				Hostname:    args.Hostname,
+				ProofMemory: proofMemory(db.MemoryRoom()),
 			},
 		}),
 		spacesMigration:   newSpacesMigrationPublisher(args.SpacesMigration),

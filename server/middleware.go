@@ -175,6 +175,9 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			if errors.Is(err, dpop.ErrReplayCacheFull) {
 				return replayCacheFull(e)
 			}
+			if errors.Is(err, dpop.ErrUseDpopNonce) {
+				return refuseProof(e, err)
+			}
 			return refuseOauthRequest(e, "invalid_dpop_proof", "DPoP proof replayed")
 		}
 

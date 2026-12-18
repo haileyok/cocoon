@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"log/slog"
 	"sync"
+	"time"
 
 	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/haileyok/cocoon/oauth/client"
@@ -20,6 +22,8 @@ type Provider struct {
 	// jti is single-use across PAR and token, but each has its own pool, so
 	// a flood of assertions at PAR cannot refuse refreshes.
 	clientAuthReplay *dpop.ReplayCache
+
+	now func() time.Time // of client assertions
 
 	codeChallengesMu sync.Mutex
 	codeChallenges   cache.Cache[string, struct{}]
@@ -41,22 +45,36 @@ const (
 	tokenAssertionPool
 )
 
+// assertionGeneration is the generation of an assertion that is accepted until t: the
+// half minute in which that ends. It goes by the system's clock, as the assertion's
+// times do. So when that is set back, a used assertion may be accepted again that is
+// forgotten already.
+func assertionGeneration(t time.Time) int64 { return t.Unix() / 30 }
+
 func NewProvider(args Args) *Provider {
-	def := dpop.ReplayLimits{Max: constants.ClientAssertionReplayMax, MaxPerNamespace: constants.ClientAssertionReplayPerClient}
+	logger := args.DpopManagerArgs.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	if args.ParAssertionLimits == (dpop.ReplayLimits{}) {
-		args.ParAssertionLimits = def
+		args.ParAssertionLimits = dpop.ReplayLimits{Bytes: constants.ParAssertionMemory, FreeShare: constants.ReplayClientShare}
 	}
 	if args.TokenAssertionLimits == (dpop.ReplayLimits{}) {
-		args.TokenAssertionLimits = def
+		args.TokenAssertionLimits = dpop.ReplayLimits{Bytes: constants.TokenAssertionMemory, FreeShare: constants.ReplayClientShare}
 	}
-	return &Provider{
+	p := &Provider{
 		ClientManager: client.NewManager(args.ClientManagerArgs),
 		DpopManager:   dpop.NewManager(args.DpopManagerArgs),
 		hostname:      args.Hostname,
+		now:           time.Now,
 
-		clientAuthReplay: dpop.NewReplayCache(args.ParAssertionLimits, args.TokenAssertionLimits),
-		codeChallenges:   cache.NewCache[string, struct{}]().WithLRU().WithMaxKeys(constants.CodeChallengeReplayMax).WithTTL(constants.CodeChallengeReplayTTL),
+		codeChallenges: cache.NewCache[string, struct{}]().WithLRU().WithMaxKeys(constants.CodeChallengeReplayMax).WithTTL(constants.CodeChallengeReplayTTL),
 	}
+	p.clientAuthReplay = dpop.NewReplayCache(func() int64 { return assertionGeneration(p.now()) }, logger,
+		dpop.ReplayPool{Name: "client assertions at PAR", ReplayLimits: args.ParAssertionLimits},
+		dpop.ReplayPool{Name: "client assertions of token requests", ReplayLimits: args.TokenAssertionLimits},
+	)
+	return p
 }
 
 // UseCodeChallenge records the PKCE challenge of a code being exchanged, and

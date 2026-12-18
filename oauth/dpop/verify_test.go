@@ -147,7 +147,7 @@ func checkDescription(t *testing.T, err error, want string) {
 // whether its signature is good or not. With that fault alone, the answer is the
 // reference's.
 func TestProofSignatureIsCheckedLast(t *testing.T) {
-	dm := NewManager(ManagerArgs{NonceSecret: make([]byte, 32), Hostname: "pds.example.com"})
+	dm := NewManager(ManagerArgs{Hostname: "pds.example.com"})
 	signer := newTestProofSigner(t)
 	now := time.Now().Unix()
 	token := "access-token"
