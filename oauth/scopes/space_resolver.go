@@ -7,6 +7,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/lexsyntax"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -32,7 +33,8 @@ func (r *LexiconResolver) resolveSpace(ctx context.Context, nsidStr string) ([]s
 	if err != nil {
 		return nil, fmt.Errorf("could not resolve space type %q: %w", nsidStr, err)
 	}
-	data, err := lexdata.ParseJSON(record)
+	var data map[string]any
+	err = untrusted.Decode(ctx, len(record), func() (err error) { data, err = lexdata.ParseJSON(record); return err })
 	if err != nil {
 		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
 	}

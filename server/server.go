@@ -681,7 +681,7 @@ func New(args *Args) (*Server, error) {
 		},
 		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,
-		passport:      identity.NewPassport(nil, identity.NewMemCache(10_000), identity.WithPlcURL(plcURL)),
+		passport:      identity.NewPassport(nil, identity.NewMemCache(10_000, args.FallbackProxy, args.ModProxy, args.ReportProxy), identity.WithPlcURL(plcURL)),
 		scopeResolver: scopes.NewLexiconResolverWithPLCURL(plcURL),
 
 		dbName:   args.DbName,

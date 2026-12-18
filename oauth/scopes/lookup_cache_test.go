@@ -19,6 +19,7 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/lexschema"
 	"github.com/haileyok/cocoon/internal/untrusted"
+	"github.com/haileyok/cocoon/internal/untrusted/untrustedtest"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
 )
@@ -492,5 +493,61 @@ func TestCompactCopies(t *testing.T) {
 		}
 		t.Logf("%s: %d bytes are counted, %d used", tt.name, counted, used)
 		runtime.KeepAlive(kept)
+	}
+}
+
+// Large documents, lexicons and refusals are decoded a few at a time. Ordinary ones
+// don't wait for those.
+func TestLargeAnswersWaitForAPlace(t *testing.T) {
+	untrustedtest.TakePlaces(t)
+	const n = 100_000
+	directory := func(doc string) *baseDirectory {
+		return &baseDirectory{HTTPClient: http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(doc))}, nil
+		})}}
+	}
+	if _, err := directory(`{"id":"`+lookupTestDID+`"}`).LookupDID(t.Context(), lookupTestDID); err != nil {
+		t.Errorf("an ordinary document: %v", err)
+	}
+	untrustedtest.NeedsPlace(t, "a document", func(ctx context.Context) error {
+		_, err := directory(`{"id":"`+lookupTestDID+`","x":"`+strings.Repeat("a", n)+`"}`).LookupDID(ctx, lookupTestDID)
+		return err
+	})
+	for name, look := range lookups {
+		title := ""
+		r, _ := lookupTestResolver(t, func(string) map[string]any {
+			doc := setOf()
+			if name == "space" {
+				doc = spaceWith()
+			}
+			main := doc["defs"].(map[string]any)["main"].(map[string]any)
+			if title != "" {
+				main["x"] = title
+			}
+			return doc
+		}, "")
+		if _, err := look(r, t.Context(), "com.example.ordinary"); err != nil {
+			t.Errorf("an ordinary %s: %v", name, err)
+		}
+		title = strings.Repeat("a", n)
+		untrustedtest.NeedsPlace(t, "a lexicon with a "+name, func(ctx context.Context) error {
+			_, err := look(r, ctx, "com.example.large")
+			return err
+		})
+		title = strings.Repeat("\x01", 20_000) // small as CBOR, but not as JSON
+		untrustedtest.NeedsPlace(t, "a lexicon with a "+name+" that is large as JSON", func(ctx context.Context) error {
+			_, err := look(r, ctx, "com.example.large2")
+			return err
+		})
+	}
+	for _, status := range []int{200, 400} {
+		r, _ := lookupTestResolver(t, refuseAll, "")
+		r.httpClient = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(strings.Repeat("a", n)))}, nil
+		})}
+		untrustedtest.NeedsPlace(t, fmt.Sprintf("an answer with status %d", status), func(ctx context.Context) error {
+			_, err := r.ResolvePermissionSet(ctx, "com.example.large")
+			return err
+		})
 	}
 }

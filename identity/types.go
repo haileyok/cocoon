@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"slices"
+	"unsafe"
 )
 
 type DidDoc struct {
@@ -90,6 +91,27 @@ func (d DidDoc) MarshalJSON() ([]byte, error) {
 	}
 	type plainDidDoc DidDoc
 	return json.Marshal(plainDidDoc(d))
+}
+
+// memory is about how many bytes d takes.
+func (d *DidDoc) memory() int {
+	size := func(texts ...string) (n int) {
+		for _, s := range texts {
+			n += (len(s) + 7) &^ 7
+		}
+		return n
+	}
+	n := int(unsafe.Sizeof(*d)) + cap(d.raw) + size(d.Id) + size(d.Context...) + size(d.AlsoKnownAs...) +
+		(cap(d.Context)+cap(d.AlsoKnownAs))*int(unsafe.Sizeof("")) +
+		cap(d.VerificationMethods)*int(unsafe.Sizeof(DidDocVerificationMethod{})) +
+		cap(d.Service)*int(unsafe.Sizeof(DidDocService{}))
+	for _, m := range d.VerificationMethods {
+		n += size(m.Id, m.Type, m.Controller, m.PublicKeyMultibase)
+	}
+	for _, s := range d.Service {
+		n += size(s.Id, s.Type, s.ServiceEndpoint)
+	}
+	return n
 }
 
 type DidDocVerificationMethod struct {

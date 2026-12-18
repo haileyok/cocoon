@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -34,7 +35,8 @@ func (r *LexiconResolver) resolveSpacePermissions(ctx context.Context, nsidStr s
 	if err != nil {
 		return nil, fmt.Errorf("could not resolve permission set %q: %w", nsidStr, err)
 	}
-	data, err := lexdata.ParseJSON(record)
+	var data map[string]any
+	err = untrusted.Decode(ctx, len(record), func() (err error) { data, err = lexdata.ParseJSON(record); return err })
 	if err != nil {
 		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -15,6 +14,7 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexschema"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -152,7 +152,7 @@ func (r *LexiconResolver) resolve(ctx context.Context, nsidStr string) (*lexsche
 		return nil, fmt.Errorf("could not resolve permission set %q: %w", nsidStr, err)
 	}
 	var sf lexschema.SchemaFile
-	if err := json.Unmarshal(record, &sf); err != nil {
+	if err := untrusted.Decode(ctx, len(record), func() error { return json.Unmarshal(record, &sf) }); err != nil {
 		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
 	}
 
@@ -184,7 +184,9 @@ func (r *LexiconResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (js
 			return nil, err
 		}
 		if hosted {
-			return parseLexiconRecord(record, nsid)
+			var doc json.RawMessage
+			err := untrusted.Decode(ctx, len(record), func() (err error) { doc, err = parseLexiconRecord(record, nsid); return err })
+			return doc, err
 		}
 	}
 	ident, err := r.dir.LookupDID(ctx, did)
@@ -207,9 +209,9 @@ func (r *LexiconResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (js
 		return nil, err
 	}
 	defer resp.Body.Close()
-	// Read the guarded body before decoding: json.Decoder can accept a complete
-	// value while ignoring a size-limit error returned with its final bytes.
-	body, err := io.ReadAll(resp.Body)
+	// All of it before decoding: json.Decoder can accept a complete value while
+	// ignoring a size-limit error returned with its final bytes.
+	body, err := untrusted.Read(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading lexicon response: %w", err)
 	}
@@ -218,12 +220,16 @@ func (r *LexiconResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (js
 			Name    string `json:"error"`
 			Message string `json:"message,omitempty"`
 		}
-		if err := json.Unmarshal(body, &failure); err != nil {
+		if err := untrusted.Decode(ctx, len(body), func() error { return json.Unmarshal(body, &failure) }); err != nil {
 			return nil, &APIError{StatusCode: resp.StatusCode}
 		}
 		return nil, &APIError{StatusCode: resp.StatusCode, Name: shortText(failure.Name, 100), Message: shortText(failure.Message, 300)}
 	}
-	record, err := verifyLexiconProof(ctx, body, ident, nsid)
+	var record json.RawMessage
+	err = untrusted.Decode(ctx, len(body), func() (err error) {
+		record, err = verifyLexiconProof(ctx, body, ident, nsid)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("invalid lexicon proof: %w", err)
 	}

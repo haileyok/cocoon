@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -107,6 +108,12 @@ func (d *baseDirectory) LookupDID(ctx context.Context, did atmos.DID) (*identity
 	if err != nil {
 		return nil, err
 	}
+	var ident *identity.AtprotoIdentity
+	err = untrusted.Decode(ctx, len(b), func() error { ident, err = parseDocument(did, b); return err })
+	return ident, err
+}
+
+func parseDocument(did atmos.DID, b []byte) (*identity.AtprotoIdentity, error) {
 	var doc didDocument
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return nil, fmt.Errorf("%w: JSON DID document parse: %w", ErrDIDResolutionFailed, err)
@@ -193,7 +200,11 @@ func (d *baseDirectory) resolveDIDBytes(ctx context.Context, did atmos.DID) ([]b
 		_, _ = io.Copy(io.Discard, resp.Body)
 		return nil, fmt.Errorf("%w: HTTP status %d", ErrDIDResolutionFailed, resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	b, err := untrusted.Read(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("%w: DID document fetch: %w", ErrDIDResolutionFailed, err)
+	}
+	return b, nil
 }
 
 // cacheDirectory caches lookups: successes for hitTTL, failures for errTTL.
