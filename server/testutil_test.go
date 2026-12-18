@@ -143,6 +143,7 @@ func newTestServer(t *testing.T) *Server {
 		publicKid:      publicKid,
 		sessionSigs:    sigmemo.New(1 << 20),
 		credentialSigs: sigmemo.New(1 << 20),
+		requestSigs:    sigmemo.New(1 << 20),
 		config: &config{
 			Version:          "test",
 			Did:              testDid,

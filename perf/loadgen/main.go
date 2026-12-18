@@ -35,6 +35,7 @@ type config struct {
 	hotFrac     float64
 	bigFrac     float64
 	verify      bool
+	signOnce    bool
 }
 
 func main() {
@@ -53,6 +54,7 @@ func main() {
 	flag.Float64Var(&cfg.hotFrac, "hot-frac", 0.1, "writes: fraction of writes aimed at a few hot repos (concurrent same-repo writes)")
 	flag.Float64Var(&cfg.bigFrac, "big-frac", 0.02, "writes/sync-reads: fraction of operations on the very large repos")
 	flag.BoolVar(&cfg.verify, "verify", false, "firehose: consumers verify commits (signatures via the stub PLC, MST inversion), as a relay would")
+	flag.BoolVar(&cfg.signOnce, "sign-once", false, "spaces/mixed: sign once per credential and repo and send that with each request, as the reference's client does, instead of signing each request")
 	flag.Parse()
 
 	seed, err := pclient.LoadSeed(cfg.seedPath)

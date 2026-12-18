@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/ecdh"
 	"errors"
 	"fmt"
 
@@ -55,12 +56,12 @@ func (s *Server) spaceMacRequest(e echo.Context, p *spaceReadParams, profile str
 	}
 	h.Add("Access-Control-Expose-Headers", covered+", Signature-Input, Signature")
 
-	kem, err := accountKemKey(p.owner.kemKey)
+	if len(p.owner.kemKey) == 0 {
+		return nil, fmt.Errorf("account has no KEM key: %s", p.repo)
+	}
+	kem, err := ecdh.P256().NewPrivateKey(p.owner.kemKey)
 	if err != nil {
 		return nil, err
-	}
-	if kem == nil {
-		return nil, fmt.Errorf("account has no KEM key: %s", p.repo)
 	}
 	secret, err := space.Decapsulate(kem, req.KeyShare)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"net/url"
 	"sync"
@@ -19,6 +20,8 @@ type spaceCred struct {
 	token string
 	key   *atcrypto.P256PrivateKey
 	at    time.Time
+	// headers are the signed ones by repo, with -sign-once.
+	headers map[string]map[string]string
 }
 
 type spaceState struct {
@@ -114,11 +117,31 @@ func (lg *loadgen) credential(ctx context.Context, sp *pclient.Space, reader *pc
 	}); err != nil {
 		return nil, fmt.Errorf("authorizeSpaceSync %s: %w", reader.Handle, err)
 	}
-	c = &spaceCred{token: ac.Credential, key: key, at: time.Now()}
+	c = &spaceCred{token: ac.Credential, key: key, at: time.Now(), headers: map[string]map[string]string{}}
 	st.mu.Lock()
 	st.creds[k] = c
 	st.mu.Unlock()
 	return c, nil
+}
+
+// signedHeaders returns the headers of a request with c to repo. The caller may
+// change them.
+func (lg *loadgen) signedHeaders(c *spaceCred, repo string) (map[string]string, error) {
+	if lg.cfg.signOnce {
+		lg.spaceState.mu.Lock()
+		h := c.headers[repo]
+		lg.spaceState.mu.Unlock()
+		if h != nil {
+			return maps.Clone(h), nil
+		}
+	}
+	h, err := space.CreateSpaceSigHeaders(c.key, "Atproto-Space-Credential "+c.token, repo)
+	if err == nil && lg.cfg.signOnce {
+		lg.spaceState.mu.Lock()
+		c.headers[repo] = maps.Clone(h)
+		lg.spaceState.mu.Unlock()
+	}
+	return h, err
 }
 
 // credGet reads repo in sp as reader, with a space credential. macProfile,
@@ -128,7 +151,7 @@ func (lg *loadgen) credGet(ctx context.Context, r *rand.Rand, name, nsid string,
 	if err != nil {
 		return
 	}
-	h, err := space.CreateSpaceSigHeaders(c.key, "Atproto-Space-Credential "+c.token, repo)
+	h, err := lg.signedHeaders(c, repo)
 	if err != nil {
 		lg.stats.record(name, 0, 0, err)
 		return
