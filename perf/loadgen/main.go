@@ -495,6 +495,7 @@ type opSummary struct {
 	P90ms     float64         `json:"p90ms"`
 	P99ms     float64         `json:"p99ms"`
 	MaxMs     float64         `json:"maxMs"`
+	MeanMs    float64         `json:"meanMs"`
 	MBPerSec  float64         `json:"mbPerSec"`
 	Errors    int             `json:"errors"`
 	ErrorMsgs map[string]int  `json:"errorMsgs,omitempty"`
@@ -543,11 +544,15 @@ func (s *stats) summary(cfg config, elapsed time.Duration) *summary {
 	for name, o := range s.ops {
 		minutes := s.byMinute(name, o)
 		sort.Slice(o.lat, func(i, j int) bool { return o.lat[i] < o.lat[j] })
+		var total time.Duration
+		for _, d := range o.lat {
+			total += d
+		}
 		os := opSummary{
 			Minutes: minutes,
 			Op:      name, Count: len(o.lat), PerSec: float64(len(o.lat)) / elapsed.Seconds(),
 			P50ms: pct(o.lat, 0.5), P90ms: pct(o.lat, 0.9), P99ms: pct(o.lat, 0.99), MaxMs: pct(o.lat, 1),
-			MBPerSec: float64(o.bytes) / elapsed.Seconds() / 1e6, Errors: o.errs,
+			MeanMs: float64(total.Microseconds()) / 1000 / float64(max(1, len(o.lat))), MBPerSec: float64(o.bytes) / elapsed.Seconds() / 1e6, Errors: o.errs,
 		}
 		if o.errs > 0 {
 			os.ErrorMsgs = o.errMsg

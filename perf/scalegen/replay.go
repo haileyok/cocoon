@@ -239,7 +239,11 @@ func (r *replay) commit(t int64, changes []change, imported bool) (*commit, erro
 	}
 	r.refs.Apply(ops)
 	if r.root.Defined() {
-		if c.removed, err = repocore.RemovedBlocks(bs, r.tree, r.refs, r.data, data, r.root, root, ops); err != nil {
+		diff, err := repocore.DiffTrees(bs, r.data, data, bs.Wrote)
+		if err != nil {
+			return nil, err
+		}
+		if c.removed, err = repocore.Superseded(bs, diff, r.refs, r.root, root, ops); err != nil {
 			return nil, err
 		}
 	}
