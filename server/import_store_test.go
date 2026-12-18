@@ -347,15 +347,6 @@ func TestImportWaitsForCheckpoints(t *testing.T) {
 			mdb.gdb.ConnPool, mdb.gdb.Statement.ConnPool = pool, pool
 			w, a := importWorld(t, mdb)
 			defer func() { w.stopEvts() }()
-			ctx, stop := context.WithCancel(t.Context())
-			kept := make(chan error, 1)
-			go func() { kept <- pool.KeepCheckpointed(ctx, 100) }()
-			defer func() {
-				stop()
-				if err := <-kept; err != nil {
-					t.Error(err)
-				}
-			}()
 			walPages := func() int64 {
 				size, _, err := pool.WALSize(t.Context())
 				w.must(err, "size of the WAL")
@@ -370,6 +361,17 @@ func TestImportWaitsForCheckpoints(t *testing.T) {
 				_, err := read.ExecContext(t.Context(), q)
 				w.must(err, q)
 			}
+			// Not before the read, or a checkpoint of everything lets the WAL start over,
+			// and it never gets as long as this expects.
+			ctx, stop := context.WithCancel(t.Context())
+			kept := make(chan error, 1)
+			go func() { kept <- pool.KeepCheckpointed(ctx, 100) }()
+			defer func() {
+				stop()
+				if err := <-kept; err != nil {
+					t.Error(err)
+				}
+			}()
 			car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
 			answer := make(chan *reply, 1)
 			importWALPages = int(walPages()) + 20 // the import writes about 80
