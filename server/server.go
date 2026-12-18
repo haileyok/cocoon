@@ -1266,6 +1266,11 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
 	routines.Go(func() {
+		if err := s.evtpersister.dropDidIndex(routinesCtx); err != nil && routinesCtx.Err() == nil {
+			logger.Error("dropping the index of events by DID; will try again at the next start", "error", err)
+		}
+	})
+	routines.Go(func() {
 		select {
 		case <-preloaded:
 			s.checkReposRoutine(routinesCtx)

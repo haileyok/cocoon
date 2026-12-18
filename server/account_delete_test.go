@@ -662,3 +662,31 @@ func TestRemoveDeletedEvents(t *testing.T) {
 		check("the replayed events", replayedTypesFor, map[string]string{gone: "a", stays: "iiiiiiii"})
 	})
 }
+
+// TestDropDidIndex: the index that older versions have on the events goes, and
+// without it a start has nothing to do.
+func TestDropDidIndex(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		w, _, _ := signedUp(t, signupDBs(t, backend)())
+		defer w.stopRelay()
+		conn := w.s.db.Client()
+		has := func() bool { return conn.Migrator().HasIndex(&models.EventRecord{}, "idx_event_records_did") }
+		if has() {
+			t.Fatal("a new database has the index")
+		}
+		if err := conn.Exec("CREATE INDEX idx_event_records_did ON event_records (did)").Error; err != nil {
+			t.Fatal(err)
+		}
+		if !has() {
+			t.Fatal("setup: no index")
+		}
+		for range 2 {
+			if err := w.s.evtpersister.dropDidIndex(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if has() {
+				t.Error("the index is still there")
+			}
+		}
+	})
+}

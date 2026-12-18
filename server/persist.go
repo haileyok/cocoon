@@ -386,6 +386,32 @@ func (p *DbPersister) holdsFirstEvent(ctx context.Context, oldest int64) (bool, 
 	return len(first) > 0 && oldest <= first[0], err
 }
 
+// dropDidIndex drops the index by DID that older versions have on the events. It
+// takes no time that others would notice: the pages of the index, which SQLite goes
+// through with the write lock, are read before. An older version that runs again
+// makes a new one.
+func (p *DbPersister) dropDidIndex(ctx context.Context) error {
+	const name = "idx_event_records_did"
+	conn := p.Db.WithContext(ctx)
+	if !conn.Migrator().HasIndex(&models.EventRecord{}, name) {
+		return nil
+	}
+	if conn.Name() == "postgres" {
+		return conn.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + name).Error
+	}
+	start := time.Now()
+	var events int64
+	if err := conn.Raw("SELECT COUNT(*) FROM event_records INDEXED BY " + name).Scan(&events).Error; err != nil {
+		return err
+	}
+	read := time.Now()
+	if err := conn.Exec("DROP INDEX IF EXISTS " + name).Error; err != nil {
+		return err
+	}
+	slog.Default().Info("dropped the index of events by DID", "events", events, "reading", read.Sub(start).Round(time.Millisecond).String(), "dropping", time.Since(read).Round(time.Millisecond).String())
+	return nil
+}
+
 func (p *DbPersister) cleanupRoutine() {
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
@@ -444,11 +470,8 @@ const expiredEventsSQL = "SELECT seq FROM event_records WHERE created_at < ? AND
 const pruneBatchSQL = "DELETE FROM event_records WHERE seq IN (" + expiredEventsSQL + ")"
 
 // readPruneBatchSQL makes SQLite read the pages that pruneBatchSQL needs: the
-// rows to the end of their data, and their entries in the index of DIDs. What
-// it returns means nothing.
-const readPruneBatchSQL = "SELECT MAX(SUBSTR(e.data, -1)) AS data FROM event_records e " +
-	"CROSS JOIN event_records i INDEXED BY idx_event_records_did ON i.did = e.did AND i.seq = e.seq " +
-	"WHERE e.seq IN (" + expiredEventsSQL + ")"
+// rows to the end of their data. What it returns means nothing.
+const readPruneBatchSQL = "SELECT MAX(SUBSTR(data, -1)) AS data FROM event_records WHERE seq IN (" + expiredEventsSQL + ")"
 
 // pruneBatchSize is how many events one retention delete removes at most.
 // A variable so tests can make it small.
