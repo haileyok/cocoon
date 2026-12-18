@@ -55,7 +55,7 @@ func (p *picker) pick(r *rand.Rand) *pclient.Account {
 // shuffled returns all accounts in random order. Weights count here, too: an
 // account that is picked twice as often tends to come earlier (Efraimidis and
 // Spirakis: sort by an exponential time divided by the weight).
-func (p *picker) shuffled() []*pclient.Account {
+func (p *picker) shuffled(r *rand.Rand) []*pclient.Account {
 	at := make(map[*pclient.Account]float64, len(p.accounts))
 	prev := 0.0
 	for i, a := range p.accounts {
@@ -63,7 +63,7 @@ func (p *picker) shuffled() []*pclient.Account {
 		if p.upTo != nil {
 			w, prev = p.upTo[i]-prev, p.upTo[i]
 		}
-		at[a] = rand.ExpFloat64() / w // +Inf, last, without weight
+		at[a] = r.ExpFloat64() / w // +Inf, last, without weight
 	}
 	out := slices.Clone(p.accounts)
 	slices.SortFunc(out, func(a, b *pclient.Account) int { return cmp.Compare(at[a], at[b]) })
@@ -82,11 +82,12 @@ func sizeClass(records int) string {
 }
 
 // runColdCreates sends one createRecord to each of cfg.n accounts (0: all), in
-// random order, and then ends the run. After a fresh start it is the first
-// write of each, so it costs what a server needs to open a repo.
+// an order that is random but always the same, and then ends the run. After a
+// fresh start it is the first write of each, so it costs what a server needs to
+// open a repo.
 func (lg *loadgen) runColdCreates(ctx context.Context) {
 	<-lg.measuring
-	order := lg.any.shuffled()
+	order := lg.any.shuffled(rand.New(rand.NewPCG(1, 3)))
 	if lg.cfg.n > 0 && lg.cfg.n < len(order) {
 		order = order[:lg.cfg.n]
 	}
@@ -95,6 +96,17 @@ func (lg *loadgen) runColdCreates(ctx context.Context) {
 		if lg.createRecord(ctx, r, order[i]) == nil {
 			lg.stats.recordPart("cold."+sizeClass(order[i].Records), time.Since(start))
 		}
+	})
+}
+
+// runSameCreates sends the creates number cfg.from to cfg.from+cfg.n of a list
+// that is always the same, and then ends the run. With a fixed time instead, a
+// slower server gets the harder creates: more of them are the first for their
+// account, which costs more than the later ones.
+func (lg *loadgen) runSameCreates(ctx context.Context) {
+	<-lg.measuring
+	lg.runEach(ctx, lg.cfg.n, func(ctx context.Context, r *rand.Rand, i int) {
+		_ = lg.createRecord(ctx, r, lg.any.pick(rand.New(rand.NewPCG(1, uint64(lg.cfg.from+i)))))
 	})
 }
 

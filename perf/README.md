@@ -59,6 +59,7 @@ All of them use `-duration` (default 90s, so a 45s recording fits) and
 | `mixed` | 30% writes, 40% sync reads and 30% spaces, with 2 live firehose consumers. |
 | `creates` | `createRecord` only, spread evenly over the normal repos. |
 | `cold-creates` | One `createRecord` for each of `-n` accounts, those with more weight earlier. After a fresh start with `-warmup 0` it is the first write to each. |
+| `same-creates` | The creates number `-from` to `-from` + `-n` of a list of accounts, drawn by weight, that is always the same. Use it for data that isn't in memory: in a fixed time a slower server gets more accounts' first writes, which cost more. |
 | `cold-gets`, `cold-lists`, `cold-exports` | One `getRecord` for each line of `-keys FILE` (DID, collection, rkey), the last 50 posts of `-n` accounts, or the repos of `-n` accounts, every tenth of them a very large one. The accounts are evenly drawn and always the same. The run ends when all are answered, so two servers do the same work. |
 | `prod` | Production's shape: 80% spaces, 17% sync reads, 3% creates, with 20 live firehose consumers. Use it with a low `-rate`. |
 | `op:NAME` | One operation only, such as `op:createRecord` or `op:getRepo.big` (the names are in `loadgen/ops.go`). With `-concurrency 1` it gives a request's own latency. |

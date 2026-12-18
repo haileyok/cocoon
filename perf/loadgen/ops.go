@@ -31,6 +31,8 @@ func (lg *loadgen) workload(name string) func(ctx context.Context) {
 		})
 	case "cold-creates":
 		return lg.runColdCreates
+	case "same-creates":
+		return lg.runSameCreates
 	case "cold-gets":
 		return lg.runColdGets
 	case "cold-exports":

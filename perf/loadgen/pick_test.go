@@ -50,8 +50,9 @@ func TestShuffledFollowsWeights(t *testing.T) {
 	p := newPicker([]*pclient.Account{light, none, heavy}, 1)
 	first := map[*pclient.Account]int{}
 	const n = 20_000
+	r := rand.New(rand.NewPCG(1, 2))
 	for range n {
-		got := p.shuffled()
+		got := p.shuffled(r)
 		if len(got) != 3 || got[2] != none {
 			t.Fatalf("%d accounts, want 3 with the one without weight last", len(got))
 		}
