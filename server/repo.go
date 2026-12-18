@@ -415,7 +415,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	stage := func(w *repoWrite) error {
 		r := w.repo
 		bs := recording_blockstore.New(w.base)
-		results, ops, change.records = make([]ApplyWriteResult, 0, len(writes)), nil, make([]models.Record, 0, len(writes))
+		results, ops, change.records, change.created = make([]ApplyWriteResult, 0, len(writes)), nil, make([]models.Record, 0, len(writes)), nil
 		// Use the signed commit for both previous-state fields, as the reference PDS
 		// does. Legacy database revisions can be malformed or stale.
 		var err error
@@ -502,6 +502,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 				}
 				ops = append(ops, atpOp)
 
+				change.created = append(change.created, atpOp.IsCreate())
 				change.records = append(change.records, models.Record{
 					Did:       urepo.Did,
 					CreatedAt: rm.clock.Next().String(),
@@ -519,6 +520,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 				})
 			case OpTypeDelete:
 				// No Cid: indexRecords deletes the record.
+				change.created = append(change.created, false)
 				change.records = append(change.records, models.Record{
 					Did:  urepo.Did,
 					Nsid: op.Collection,
@@ -687,7 +689,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			return err
 		}
 		var err error
-		s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, change.rev, change.records, drops)
+		s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, change.rev, change.records, drops, change.created)
 		if err != nil {
 			return err
 		}
@@ -1059,6 +1061,24 @@ func storeRecord(ctx context.Context, tx *db.DB, r models.Record) error {
 	return err
 }
 
+const newRecordSQL = "INSERT INTO records (did, created_at, nsid, rkey, cid, backlink, value) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (did, nsid, rkey) DO NOTHING"
+
+// storeNewRecord stores a record that names no blobs at a key without a record, and tells
+// whether it did: any other it leaves alone. Such a key has nothing in the index of
+// blobs, as who deletes a record there deletes its blobs' rows too, and one that an older
+// version has left behind is made anew.
+func storeNewRecord(ctx context.Context, tx *db.DB, r models.Record) (bool, error) {
+	blobs, err := storedBlobCids(r)
+	if err != nil || len(blobs) > 0 {
+		return false, err
+	}
+	if err := r.BeforeCreate(nil); err != nil {
+		return false, err
+	}
+	n, err := tx.Do(ctx, newRecordSQL, r.Did, r.CreatedAt, r.Nsid, r.Rkey, r.Cid, r.Backlink, r.Value)
+	return n == 1, err
+}
+
 // addPublicBlobRefs indexes a record that is not in the index, and returns the
 // blobs it names.
 func addPublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record, rev string) ([]cidutil.Key, error) {
@@ -1091,14 +1111,16 @@ const maxCountedRefs = 1000
 // so a blob a write reuses keeps its reference when a drop releases it. It
 // returns the blobs whose S3 objects to delete once the transaction commits,
 // and the writes' carried-over references to blobs the account does not store.
-// rev is the commit's: the index is marked as up to date with it.
+// rev is the commit's: the index is marked as up to date with it. created tells for each
+// of entries whether the tree had no record at its key. Most of those need no look into
+// the index, which is a page from the disk for an account that isn't in memory.
 //
 // Call it in the transaction that stores the commit, and fail that transaction
 // if it fails: it may have done half of its work. On SQLite the transaction has
 // to hold the write lock already, as one begun with sqliteDSN's settings does.
 // indexRecords reads before it writes, and SQLite fails the first write of a
 // transaction if another connection has committed since it began to read.
-func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drops []models.Record) ([]cidutil.Key, []carriedOverMissing, error) {
+func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drops []models.Record, created []bool) ([]cidutil.Key, []carriedOverMissing, error) {
 	var s3Deletes []cidutil.Key
 	var missing []carriedOverMissing
 	// The index gets the commit's rev. This finds out on the way whether it is
@@ -1123,13 +1145,21 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 	// path the batch ends by deleting.
 	var paths []string
 	pathMissing := make(map[string][]carriedOverMissing)
-	for _, entry := range slices.Concat(entries, drops) {
+	for i, entry := range slices.Concat(entries, drops) {
 		if entry.Did != did {
 			return nil, nil, fmt.Errorf("record DID does not match repository")
 		}
-		previous, err := deletePublicBlobRefs(ctx, tx, did, entry.Nsid, entry.Rkey)
-		if err != nil {
-			return nil, nil, err
+		var stored bool
+		var previous []cidutil.Key
+		if i < len(created) && created[i] {
+			if stored, err = storeNewRecord(ctx, tx, entry); err != nil {
+				return nil, nil, err
+			}
+		}
+		if !stored {
+			if previous, err = deletePublicBlobRefs(ctx, tx, did, entry.Nsid, entry.Rkey); err != nil {
+				return nil, nil, err
+			}
 		}
 		if !complete {
 			// The index may not have come to this record yet.
@@ -1151,6 +1181,9 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 			paths = append(paths, path)
 		}
 		pathMissing[path] = nil
+		if stored {
+			continue
+		}
 		if entry.Cid == "" {
 			if _, err := tx.Do(ctx, "DELETE FROM records WHERE did = ? AND nsid = ? AND rkey = ?", entry.Did, entry.Nsid, entry.Rkey); err != nil {
 				return nil, nil, err

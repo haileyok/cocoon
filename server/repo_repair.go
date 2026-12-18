@@ -204,7 +204,7 @@ func (s *Server) repairRepoHead(ctx context.Context, repo models.Repo, opts repa
 		}
 		if len(repair.drop) > 0 {
 			var err error
-			if s3Deletes, _, err = indexRecords(ctx, tx, repo.Did, repair.rev, nil, repair.deletes()); err != nil {
+			if s3Deletes, _, err = indexRecords(ctx, tx, repo.Did, repair.rev, nil, repair.deletes(), nil); err != nil {
 				return err
 			}
 		}

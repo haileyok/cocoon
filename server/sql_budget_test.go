@@ -146,8 +146,8 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.label.queryLabels":                {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/app.bsky.notification.registerPush":          {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/app.bsky.notification.unregisterPush":        {stmts: 1, locks: 0, loops: 0},
-	"POST /xrpc/com.atproto.repo.createRecord":               {stmts: 14, locks: 1, loops: 0}, // 12, reading nodes, keeping nodes
-	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":       {stmts: 16, locks: 1, loops: 0}, // and the record has the content of another: see storeBlocks
+	"POST /xrpc/com.atproto.repo.createRecord":               {stmts: 13, locks: 1, loops: 0}, // 11, reading nodes, keeping nodes
+	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":       {stmts: 15, locks: 1, loops: 0}, // and the record has the content of another: see storeBlocks
 	"POST /xrpc/com.atproto.repo.createRecord (with a blob)": {stmts: 19, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.repo.putRecord (create)":         {stmts: 16, locks: 1, loops: 0}, // also with the content of another
 	"POST /xrpc/com.atproto.repo.putRecord (update)":         {stmts: 15, locks: 1, loops: 0}, // reads and drops the count of the old record's links
