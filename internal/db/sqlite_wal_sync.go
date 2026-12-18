@@ -10,23 +10,17 @@ import (
 // the WAL. What others write meanwhile shares that.
 const walSyncDelay = time.Second
 
-// KeepSynced has the disk write the WAL about a second after something was written, until
-// ctx ends or an error stops it. With synchronous=NORMAL SQLite only does that when a
-// checkpoint begins. Until then the system decides when, and a power loss takes with it
-// what it still had: Linux writes a file about half a minute after it was changed.
+// WALToSync names the WAL if only checkpoints have the disk write it, as with
+// synchronous=NORMAL. Until then the system decides when, and a power loss takes with it
+// what it still had: Linux writes a file about half a minute after it was changed. The
+// name is empty with synchronous=FULL, where every commit has the disk write the WAL,
+// and for a database without one, like one in memory.
 //
-// No writer waits for this. They add to the file meanwhile, which SQLite allows: after a
-// power loss it uses the WAL up to the last whole commit. While nothing is written, this
-// leaves the disk alone. If the disk doesn't answer, only this waits for it, and not even
-// this once ctx ends.
-//
-// It returns at once where it has nothing to do: with synchronous=FULL every commit has
-// the disk write the WAL, and a database in memory has none. And where writers would have
-// to wait for it (see syncHoldsUpWriters).
-func (p *SQLitePool) KeepSynced(ctx context.Context) error {
+// beside tells if writers go on meanwhile (see writersGoOn), so that KeepSynced is of use.
+func (p *SQLitePool) WALToSync(ctx context.Context) (wal string, beside bool, err error) {
 	conn, err := p.DB.Conn(ctx)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	defer conn.Close()
 	var name, mode string
@@ -40,12 +34,28 @@ func (p *SQLitePool) KeepSynced(ctx context.Context) error {
 		{"PRAGMA synchronous", &synchronous},
 	} {
 		if err := conn.QueryRowContext(ctx, q.query).Scan(q.value); err != nil {
-			return err
+			return "", false, err
 		}
 	}
-	if name == "" || mode != "wal" || synchronous != 1 || syncHoldsUpWriters(name) {
-		return nil
+	if name == "" || mode != "wal" || synchronous != 1 {
+		return "", false, nil
 	}
+	return name + "-wal", writersGoOn(name), nil
+}
+
+// KeepSynced has the disk write the WAL about a second after something was written, until
+// ctx ends or an error stops it.
+//
+// No writer waits for this where WALToSync says so. They add to the file meanwhile, which
+// SQLite allows: after a power loss it uses the WAL up to the last whole commit. While
+// nothing is written, this leaves the disk alone. If the disk doesn't answer, only this
+// waits for it, and not even this once ctx ends.
+func (p *SQLitePool) KeepSynced(ctx context.Context, wal string) error {
+	conn, err := p.DB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
 	// The first time this doesn't wait. The WAL may have commits from before a crash of
 	// the server, or from before this failed.
 	for synced := int64(-1); ; {
@@ -62,7 +72,7 @@ func (p *SQLitePool) KeepSynced(ctx context.Context) error {
 		}
 		if version != synced {
 			done := make(chan error, 1)
-			go func() { done <- p.syncWAL(name + "-wal") }()
+			go func() { done <- p.syncWAL(wal) }()
 			select {
 			case <-ctx.Done():
 				return nil

@@ -5,13 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/db"
@@ -112,38 +111,47 @@ func TestLogCheckpointFailure(t *testing.T) {
 	}
 }
 
-// So does a WAL that can't be synced.
-func TestLogWALSyncFailure(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "a.db")
-	conn, err := gorm.Open(SQLiteDialector(path, false), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, q := range []string{"PRAGMA journal_mode = WAL", "CREATE TABLE big (v TEXT)"} {
-		if err := conn.Exec(q).Error; err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.Remove(path + "-wal"); err != nil {
-		t.Fatal(err)
-	}
-	logged, out := io.Pipe()
-	s := &Server{db: db.NewDB(conn), logger: slog.New(slog.NewJSONHandler(out, nil))}
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	go func() {
-		s.walSyncRoutine(ctx)
-		out.Close()
-	}()
-	var got struct{ Level, Msg, Error, RetryIn string }
-	if err := json.NewDecoder(logged).Decode(&got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Level != "ERROR" || got.Error == "" || got.RetryIn != "1m0s" || !strings.Contains(got.Msg, "power loss") {
-		t.Errorf("logged %+v", got)
-	}
-	cancel()
-	if n, err := logged.Read(make([]byte, 1)); n != 0 || err != io.EOF {
-		t.Error("the routine did not stop")
+type fakeWALSyncer struct {
+	wal    string
+	beside bool
+	err    error
+}
+
+func (f fakeWALSyncer) WALToSync(context.Context) (string, bool, error) { return f.wal, f.beside, nil }
+func (f fakeWALSyncer) KeepSynced(context.Context, string) error        { return f.err }
+
+// The log says once who has the disk write the WAL, and it has an error if that fails.
+func TestKeepWALSyncedLogs(t *testing.T) {
+	broken := errors.New("input/output error")
+	for name, c := range map[string]struct {
+		pool fakeWALSyncer
+		want []string
+	}{
+		"every commit does": {fakeWALSyncer{"", false, broken}, nil},
+		"the system does":   {fakeWALSyncer{"a.db-wal", false, broken}, []string{"INFO the system decides"}},
+		"cocoon does":       {fakeWALSyncer{"a.db-wal", true, nil}, []string{"INFO the disk stores"}},
+		"cocoon can't":      {fakeWALSyncer{"a.db-wal", true, broken}, []string{"INFO the disk stores", "ERROR could not have the disk write", "ERROR could not have the disk write"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), checkpointRetry+time.Second)
+				defer cancel()
+				var out bytes.Buffer
+				keepWALSynced(ctx, slog.New(slog.NewJSONHandler(&out, nil)), c.pool)
+				lines := json.NewDecoder(&out)
+				for _, want := range c.want {
+					var got struct{ Level, Msg, Error, RetryIn string }
+					if err := lines.Decode(&got); err != nil {
+						t.Fatalf("no %q: %v", want, err)
+					}
+					if !strings.HasPrefix(got.Level+" "+got.Msg, want) || got.Level == "ERROR" && (got.Error != broken.Error() || got.RetryIn != "1m0s") {
+						t.Errorf("logged %+v, want %q", got, want)
+					}
+				}
+				if lines.More() {
+					t.Error("logged more")
+				}
+			})
+		})
 	}
 }

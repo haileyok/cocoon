@@ -22,7 +22,8 @@ func keepSynced(t *testing.T, p *SQLitePool, sync func(name string) error) <-cha
 		syncs <- name
 		return sync(name)
 	}
-	go func() { done <- p.KeepSynced(ctx) }()
+	wal := walOf(t, p)
+	go func() { done <- p.KeepSynced(ctx, wal) }()
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -35,6 +36,15 @@ func keepSynced(t *testing.T, p *SQLitePool, sync func(name string) error) <-cha
 		}
 	})
 	return syncs
+}
+
+func walOf(t *testing.T, p *SQLitePool) string {
+	t.Helper()
+	wal, _, err := p.WALToSync(t.Context())
+	if err != nil || wal == "" {
+		t.Fatalf("WALToSync: %q, %v", wal, err)
+	}
+	return wal
 }
 
 func waitForSync(t *testing.T, syncs <-chan string) {
@@ -112,7 +122,8 @@ func TestWritersDoNotWaitForWALSync(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- p.KeepSynced(ctx) }()
+	wal := walOf(t, p)
+	go func() { done <- p.KeepSynced(ctx, wal) }()
 	<-began
 	var longest time.Duration
 	for start := time.Now(); time.Since(start) < 2*walSyncDelay; time.Sleep(10 * time.Millisecond) {
@@ -150,7 +161,7 @@ func TestKeepSyncedFails(t *testing.T) {
 	writePages(t, p, 1)
 	broken := errors.New("the disk is broken")
 	p.syncWAL = func(string) error { return broken }
-	if err := p.KeepSynced(t.Context()); err != broken {
+	if err := p.KeepSynced(t.Context(), walOf(t, p)); err != broken {
 		t.Errorf("KeepSynced returned %v, want %v", err, broken)
 	}
 	waitForSync(t, keepSynced(t, p, syncWAL))
@@ -159,7 +170,7 @@ func TestKeepSyncedFails(t *testing.T) {
 	}
 }
 
-func TestKeepSyncedNotNeeded(t *testing.T) {
+func TestWALToSyncNotNeeded(t *testing.T) {
 	for name, dsn := range map[string]string{
 		"synchronous=FULL": filepath.Join(t.TempDir(), "a.db") + "?_synchronous=FULL&_journal_mode=WAL",
 		"in memory":        ":memory:?_synchronous=NORMAL",
@@ -172,9 +183,8 @@ func TestKeepSyncedNotNeeded(t *testing.T) {
 			}
 			defer conn.Close()
 			p := NewSQLitePool(conn)
-			p.syncWAL = func(string) error { return errors.New("synced") }
-			if err := p.KeepSynced(t.Context()); err != nil {
-				t.Error(err)
+			if wal, beside, err := p.WALToSync(t.Context()); wal != "" || beside || err != nil {
+				t.Errorf("%q, %v, %v", wal, beside, err)
 			}
 		})
 	}

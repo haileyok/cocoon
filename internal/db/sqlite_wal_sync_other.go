@@ -2,4 +2,5 @@
 
 package db
 
-func syncHoldsUpWriters(string) bool { return false }
+// writersGoOn is only known for Linux.
+func writersGoOn(string) bool { return false }
