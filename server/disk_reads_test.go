@@ -7,6 +7,8 @@ import (
 	"syscall"
 	"testing"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // What the page cache doesn't have counts as read from the disk, the rest doesn't.
@@ -46,9 +48,8 @@ func TestReadsDisk(t *testing.T) {
 	if read() {
 		t.Error("a read from memory counted as one from the disk")
 	}
-	const dontNeed = 4
-	if _, _, e := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, dontNeed, 0, 0); e != 0 {
-		t.Fatal(e)
+	if err := unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED); err != nil {
+		t.Fatal(err)
 	}
 	if cached() {
 		t.Skip("the page cache doesn't let go of the file")
