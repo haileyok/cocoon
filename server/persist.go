@@ -355,32 +355,51 @@ func (p *DbPersister) cleanupRoutine() {
 // would fall back to a timestamp seed that can be below seqs already handed
 // to relays, which then see the stream go backwards.
 //
-// It deletes in batches of pruneBatchSize, each its own statement, so a large
-// backlog does not hold the database write lock for the whole sweep and event
-// writers can interleave between batches.
+// It deletes in steps, so that event writers can go in between. On SQLite it
+// first reads what a step needs, without the write lock: events that old are
+// rarely in memory.
 func (p *DbPersister) pruneExpired(ctx context.Context, now time.Time) error {
 	cutoff := now.Add(-p.Retention)
+	d := db.NewDB(p.Db)
 	for {
-		if err := ctx.Err(); err != nil {
+		if p.Db.Name() == "sqlite" {
+			var read struct{ Data []byte }
+			if err := d.Raw(ctx, readPruneBatchSQL, nil, cutoff, pruneBatchSize).Scan(&read).Error; err != nil {
+				return err
+			}
+		}
+		left := pruneBatchSize
+		n, err := deleteInSteps(ctx, d, pruneBatchSize, func(tx *db.DB, n int) (int64, error) {
+			n = min(n, left)
+			if n == 0 {
+				return 0, nil
+			}
+			res := tx.Exec(ctx, pruneBatchSQL, nil, cutoff, n)
+			left -= n
+			return res.RowsAffected, res.Error
+		})
+		if err != nil || n < int64(pruneBatchSize) {
 			return err
-		}
-		res := p.Db.WithContext(ctx).Exec(pruneBatchSQL, cutoff, pruneBatchSize)
-		if res.Error != nil {
-			return res.Error
-		}
-		if res.RowsAffected < int64(pruneBatchSize) {
-			return nil
 		}
 	}
 }
 
-// pruneBatchSQL deletes one batch of expired events, never the newest. The
-// batch is chosen in created_at order so the planner walks the created_at
-// index and stops at the cutoff; ordering by seq made it walk the primary key
-// and filter every retained row, under the write lock, on every sweep.
-const pruneBatchSQL = "DELETE FROM event_records WHERE seq IN (" +
-	"SELECT seq FROM event_records WHERE created_at < ? AND seq < (SELECT MAX(seq) FROM event_records) " +
-	"ORDER BY created_at LIMIT ?)"
+// expiredEventsSQL lists the oldest expired events, never the newest event of
+// all. The created_at order makes the planner walk the created_at index and
+// stop at the cutoff; ordering by seq made it walk the primary key and filter
+// every retained row, under the write lock, on every sweep.
+const expiredEventsSQL = "SELECT seq FROM event_records WHERE created_at < ? AND seq < (SELECT MAX(seq) FROM event_records) " +
+	"ORDER BY created_at LIMIT ?"
+
+// pruneBatchSQL deletes one batch of expired events.
+const pruneBatchSQL = "DELETE FROM event_records WHERE seq IN (" + expiredEventsSQL + ")"
+
+// readPruneBatchSQL makes SQLite read the pages that pruneBatchSQL needs: the
+// rows to the end of their data, and their entries in the index of DIDs. What
+// it returns means nothing.
+const readPruneBatchSQL = "SELECT MAX(SUBSTR(e.data, -1)) AS data FROM event_records e " +
+	"CROSS JOIN event_records i INDEXED BY idx_event_records_did ON i.did = e.did AND i.seq = e.seq " +
+	"WHERE e.seq IN (" + expiredEventsSQL + ")"
 
 // pruneBatchSize is how many events one retention delete removes at most.
 // A variable so tests can make it small.

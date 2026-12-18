@@ -87,7 +87,7 @@ type OauthToken struct {
 // whose session no longer exists are pruned with expired OAuth tokens.
 type OauthUsedRefreshToken struct {
 	TokenHash    string `gorm:"primaryKey"`
-	OauthTokenID uint   `gorm:"not null"`
+	OauthTokenID uint   `gorm:"not null;index"`
 }
 
 type OauthAuthorizationRequest struct {

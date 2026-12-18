@@ -442,8 +442,35 @@ type spacesMigrationSummary struct {
 	SweepFailing   int64  `json:"sweepFailing"`
 }
 
+// healthCountsAge is how old the numbers in _health can be. Counting goes
+// through all accounts, and anybody can ask.
+const healthCountsAge = 5 * time.Second
+
+// healthCounts keeps the last numbers for _health.
+type healthCounts struct {
+	mu  sync.Mutex // held while they are counted, so that is done once however many ask
+	at  time.Time
+	sum spacesMigrationSummary
+}
+
 func (s *Server) spacesMigrationSummary(ctx context.Context) (*spacesMigrationSummary, error) {
-	sum := spacesMigrationSummary{Publisher: s.spacesMigration.State()}
+	c := &s.healthCounts
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if time.Since(c.at) >= healthCountsAge {
+		sum, err := s.countSpacesMigration(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.sum, c.at = *sum, time.Now()
+	}
+	sum := c.sum
+	sum.Publisher = s.spacesMigration.State()
+	return &sum, nil
+}
+
+func (s *Server) countSpacesMigration(ctx context.Context) (*spacesMigrationSummary, error) {
+	var sum spacesMigrationSummary
 	db := s.db.Client().WithContext(ctx)
 	var pending int64
 	counts := []struct {

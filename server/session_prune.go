@@ -3,14 +3,14 @@ package server
 import (
 	"context"
 	"time"
+
+	"github.com/haileyok/cocoon/internal/db"
 )
 
 const (
 	sessionPruneInterval = time.Hour
-	// Each batch is a statement of its own, so a backlog never holds the
-	// SQLite write lock for long, and other writes get in between them.
+	// sessionPruneBatchSize is the most rows one statement deletes.
 	sessionPruneBatchSize = 500
-	sessionPrunePause     = 50 * time.Millisecond
 )
 
 // sessionPruneRoutine deletes expired sessions. Most end that way: people
@@ -51,20 +51,13 @@ func (s *Server) pruneSessions(ctx context.Context, now time.Time) (int64, error
 	} {
 		query := "DELETE FROM " + t.table + " WHERE expires_at < ? AND " + t.key +
 			" IN (SELECT " + t.key + " FROM " + t.table + " WHERE expires_at < ? LIMIT ?)"
-		for {
-			res := s.db.Exec(ctx, query, nil, t.cutoff, t.cutoff, sessionPruneBatchSize)
-			if res.Error != nil {
-				return total, res.Error
-			}
-			total += res.RowsAffected
-			if res.RowsAffected < sessionPruneBatchSize {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return total, ctx.Err()
-			case <-time.After(sessionPrunePause):
-			}
+		n, err := deleteInSteps(ctx, s.db, sessionPruneBatchSize, func(tx *db.DB, n int) (int64, error) {
+			res := tx.Exec(ctx, query, nil, t.cutoff, t.cutoff, n)
+			return res.RowsAffected, res.Error
+		})
+		total += n
+		if err != nil {
+			return total, err
 		}
 	}
 	return total, nil

@@ -260,8 +260,8 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.admin.updateSubjectStatus":             {stmts: 11, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.requestAccountDelete":           {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.deleteAccount":                  {stmts: 60, locks: 16, loops: 1},
-	"timer: event retention, hourly":                               {stmts: 1, locks: 1, loops: 0},
-	"timer: OAuth tokens, hourly":                                  {stmts: 3, locks: 3, loops: 0},
+	"timer: event retention, hourly":                               {stmts: 4, locks: 1, loops: 0}, // reads the pages first, then a transaction that measures how long it has the lock
+	"timer: OAuth tokens, hourly":                                  {stmts: 9, locks: 2, loops: 0}, // three queries for each 1000 sessions, a transaction for each step
 	"timer: OAuth authorization requests, hourly":                  {stmts: 1, locks: 1, loops: 0},
 	"timer: space notification retries, every 10s":                 {stmts: 2, locks: 0, loops: 0},
 	"timer: spaces migration, every minute":                        {stmts: 2, locks: 0, loops: 0},
