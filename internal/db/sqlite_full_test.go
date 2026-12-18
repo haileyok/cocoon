@@ -16,7 +16,8 @@ import (
 )
 
 // fullPool is a pool with synchronous=FULL whose commits copy the WAL at limit pages.
-// It notes each checkpoint of KeepCheckpointed, which takes at least as long as delay.
+// It notes each checkpoint of KeepCheckpointed, which takes at least as long as delay:
+// one for which writers wait as RESTART.
 // Each commit takes at least as long as sync.
 type fullPool struct {
 	*SQLitePool
@@ -50,13 +51,21 @@ func openFull(t *testing.T, limit int) *fullPool {
 		c.Close()
 	}
 	p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {
+		if mode == "RESTART" { // copies nothing, but is for after the last one
+			return checkpoint(ctx, conn, mode)
+		}
+		if conn != rowQuerier(p.DB) {
+			mode = "RESTART"
+		}
 		p.busy.Store(true)
 		defer p.busy.Store(false)
 		time.Sleep(time.Duration(p.delay.Load()))
-		total, copied, err := checkpoint(ctx, conn, mode)
+		total, copied, err := checkpoint(ctx, conn, "PASSIVE")
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		p.modes, p.pages = append(p.modes, mode), append(p.pages, total)
+		if n := len(p.modes) - 1; mode == "PASSIVE" || n < 0 || p.modes[n] != mode || p.pages[n] != total { // else it tries again
+			p.modes, p.pages = append(p.modes, mode), append(p.pages, total)
+		}
 		return total, copied, err
 	}
 	writePages(t, p.SQLitePool, 1)
@@ -128,6 +137,9 @@ func TestFullCopiesBesideCommitsOnFastDisk(t *testing.T) {
 		return copied
 	}
 	p.sync.Store(int64(2 * shortSync))
+	if modes, pages := p.next(t, 1); modes[0] != "PASSIVE" || pages[0] < limit {
+		t.Errorf("without knowing the disk, the first checkpoint was %s at %d pages", modes[0], pages[0])
+	}
 	expect(false, besideAfter+2, "the disk copies fast and commits take long")
 	p.sync.Store(0)
 	if copied := expect(true, 0, "the disk is fast"); copied < besideAfter*limit {
@@ -263,6 +275,62 @@ func TestTimedCommitCountsItsPages(t *testing.T) {
 	check("many in a WAL that started over", 300, 0)
 }
 
+// Where copying takes longer than writers may wait, they go on beside it. Then they only
+// wait for the rest, until it is time to see if that has changed.
+func TestFullSlowDiskDoesNotStopWriters(t *testing.T) {
+	const limit = 100
+	const perPage = 3 * time.Millisecond
+	p := openFull(t, limit)
+	p.longestStop = 60 * time.Millisecond
+	p.maxWait = limit * perPage // who waits for all of it fails
+	copyWAL := p.copyWAL
+	var full, stops atomic.Int64 // checkpoints of a WAL that had started over
+	p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {
+		if mode == "PASSIVE" {
+			total, copied, err := p.checkpoint(ctx, "NOOP")
+			if err != nil {
+				return 0, 0, err
+			}
+			if total-copied >= limit {
+				full.Add(1)
+				if conn != rowQuerier(p.DB) {
+					stops.Add(1)
+				}
+			}
+			time.Sleep(time.Duration(total-copied) * perPage)
+		}
+		return copyWAL(ctx, conn, mode)
+	}
+	keepCheckpointed(t, p.SQLitePool, 50)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	var writes, longest atomic.Int64
+	for range 4 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				start := time.Now()
+				if _, err := p.ExecContext(t.Context(), "INSERT INTO n (v) VALUES (1)"); err != nil {
+					t.Error(err)
+					return
+				}
+				writes.Add(1)
+				if took := int64(time.Since(start)); took > longest.Load() {
+					longest.Store(took)
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		})
+	}
+	wg.Wait()
+
+	t.Logf("%d writes, the longest %v; %d of %d checkpoints stopped writers", writes.Load(), time.Duration(longest.Load()), stops.Load(), full.Load())
+	if full.Load() < 5 || stops.Load() > 1+full.Load()/slowFor {
+		t.Errorf("%d of %d checkpoints stopped writers", stops.Load(), full.Load())
+	}
+}
+
 // While a read is open, checkpoints can't get to the end. Writers don't stop for one
 // again and again then.
 func TestFullLongReadDoesNotStopWriters(t *testing.T) {
@@ -382,6 +450,7 @@ func TestFullCheckpointAfterWALStartedOver(t *testing.T) {
 			}
 			p.sync.Store(int64(2 * shortSync)) // a disk for which writers wait
 			keepCheckpointed(t, p.SQLitePool, 50)
+			p.next(t, 1) // the first one is beside the commits
 			modes, pages := p.next(t, 3)
 			for i, mode := range modes {
 				if mode != "RESTART" || pages[i] < limit {
