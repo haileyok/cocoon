@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
-	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/jcalabro/atmos"
 )
 
@@ -200,29 +199,17 @@ func (d *baseDirectory) resolveDIDBytes(ctx context.Context, did atmos.DID) ([]b
 // cacheDirectory caches lookups: successes for hitTTL, failures for errTTL.
 type cacheDirectory struct {
 	Inner  directory
+	hitTTL time.Duration
 	errTTL time.Duration
-	cache  *expirable.LRU[atmos.DID, cachedIdentity]
+	cache  *lookupCache
 }
 
-type cachedIdentity struct {
-	updated time.Time
-	ident   *identity.AtprotoIdentity
-	err     error
-}
-
-func newCacheDirectory(inner directory, capacity int, hitTTL, errTTL time.Duration) *cacheDirectory {
-	return &cacheDirectory{
-		Inner:  inner,
-		errTTL: errTTL,
-		cache:  expirable.NewLRU[atmos.DID, cachedIdentity](capacity, nil, hitTTL),
-	}
+func newCacheDirectory(inner directory, hitTTL, errTTL time.Duration) *cacheDirectory {
+	return &cacheDirectory{Inner: inner, hitTTL: hitTTL, errTTL: errTTL, cache: newLookupCache()}
 }
 
 func (d *cacheDirectory) LookupDID(ctx context.Context, did atmos.DID) (*identity.AtprotoIdentity, error) {
-	if e, ok := d.cache.Get(did); ok && (e.err == nil || time.Since(e.updated) <= d.errTTL) {
-		return e.ident, e.err
-	}
-	ident, err := d.Inner.LookupDID(ctx, did)
-	d.cache.Add(did, cachedIdentity{updated: time.Now(), ident: ident, err: err})
-	return ident, err
+	return lookup(ctx, d.cache, did.String(), d.hitTTL, d.errTTL, func() (*identity.AtprotoIdentity, error) {
+		return d.Inner.LookupDID(ctx, did)
+	})
 }
