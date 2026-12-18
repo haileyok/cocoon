@@ -17,6 +17,7 @@ import (
 	"net/smtp"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1073,6 +1074,11 @@ func listenUnix(ctx context.Context, path string, probe func(path string) error)
 
 func (s *Server) Serve(ctx context.Context) error {
 	logger := s.logger.With("name", "Serve")
+	// The server keeps so little in memory that the garbage collector would run
+	// after every 4 MB of requests. These bytes are never touched and so take no
+	// memory, but they count: it lets 32 MB more pile up first.
+	gcFloor := make([]byte, 32<<20)
+	defer runtime.KeepAlive(gcFloor)
 
 	s.addRoutes()
 
