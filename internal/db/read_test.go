@@ -3,6 +3,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -117,6 +118,7 @@ func TestReadAllWithoutReader(t *testing.T) {
 	file := filepath.Join(dir, "a.db")
 	d, pool := openDB(t, file+fileOptions, nil)
 	createT(t, d)
+	pool.reader(t.Context()) // the driver has a connection from now on, and this one none yet
 	if err := os.Rename(file, file+".away"); err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +144,36 @@ func TestReadAllCloses(t *testing.T) {
 	// The last connection to close takes the WAL away.
 	if _, err := os.Stat(file + "-wal"); !os.IsNotExist(err) {
 		t.Errorf("a connection is left: %v", err)
+	}
+}
+
+// ReadAhead reads with connections of its own, only where that can help, and they are
+// closed with the database's.
+func TestReadAhead(t *testing.T) {
+	d, pool := openDB(t, "file:"+filepath.Join(t.TempDir(), "t.db")+fileOptions, nil)
+	createT(t, d)
+	rows, err := d.ReadAhead(t.Context(), readT, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows.Len() != 4 {
+		t.Errorf("%d rows, want 4", rows.Len())
+	}
+	rows.Close()
+	ahead := pool.ahead
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ahead.Query(t.Context(), readT, 3); !errors.Is(err, sqliteread.ErrOpen) {
+		t.Errorf("after the database was closed: %v", err)
+	}
+	if rows, err := d.ReadAhead(t.Context(), readT, 3); rows != nil || err != nil {
+		t.Errorf("after the database was closed: %v, %v", rows, err)
+	}
+
+	inMemory, _ := openDB(t, "file::memory:?cache=shared", nil)
+	if rows, err := inMemory.ReadAhead(t.Context(), readT, 3); rows != nil || err != nil {
+		t.Errorf("a database in memory: %v, %v", rows, err)
 	}
 }
 
@@ -174,6 +206,11 @@ func TestReadAllLogs(t *testing.T) {
 func TestReadAllAfterWrite(t *testing.T) {
 	d, pool := openDB(t, filepath.Join(t.TempDir(), "a.db")+fileOptions+"&_synchronous=NORMAL", nil)
 	createT(t, d)
+	// A connection that opened the database when it was empty has to read before it
+	// checkpoints with TRUNCATE. Else SQLite waits for a read lock of its own there.
+	if _, err := pool.DB.ExecContext(t.Context(), "SELECT v FROM t"); err != nil {
+		t.Fatal(err)
+	}
 	one := sqliteread.NewQuery("SELECT v FROM t WHERE k = ?")
 	var wg sync.WaitGroup
 	done := make(chan struct{})

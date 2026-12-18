@@ -15,6 +15,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/yield"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/atmos/mst"
@@ -65,7 +66,9 @@ func ReadImport(ctx context.Context, body []byte, did string) (*Import, error) {
 		return nil, ErrRootCount
 	}
 	im := &Import{root: cs.Roots[0]}
-	if im.blocks, err = readCARBlocks(ctx, body, header, sections); err != nil {
+	work := yield.Begin()
+	defer work.End()
+	if im.blocks, err = readCARBlocks(ctx, body, header, sections, &work); err != nil {
 		return nil, err
 	}
 	im.Commit, err = ReadCommit(im.blocks, im.root)
@@ -84,6 +87,7 @@ func ReadImport(ctx context.Context, body []byte, did string) (*Import, error) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		work.Often()
 		nsid, rkey, ok := strings.Cut(key, "/")
 		if !ok {
 			return fmt.Errorf("invalid record path")
@@ -170,8 +174,8 @@ type carBlocks struct {
 // reaches.
 const blockRead = 1 << 31
 
-func readCARBlocks(ctx context.Context, body []byte, header, sections int) (*carBlocks, error) {
-	if len(body) >= blockRead {
+func readCARBlocks(ctx context.Context, body []byte, header, sections int, work *yield.Work) (*carBlocks, error) {
+	if uint64(len(body)) >= blockRead { // an int may have 32 bits
 		return nil, fmt.Errorf("a CAR of %d bytes is too large", len(body))
 	}
 	b := &carBlocks{body: body, header: header, seed: maphash.MakeSeed(),
@@ -180,6 +184,7 @@ func readCARBlocks(ctx context.Context, body []byte, header, sections int) (*car
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		work.Often()
 		block, size, err := carutil.ParseBlock(body[at:])
 		if err != nil {
 			return nil, err

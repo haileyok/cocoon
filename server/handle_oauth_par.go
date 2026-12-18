@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -16,6 +17,12 @@ type OauthParResponse struct {
 	ExpiresIn  int64  `json:"expires_in"`
 	RequestURI string `json:"request_uri"`
 }
+
+// addAuthorizationRequestSQL adds the request that PAR accepted. gorm's Create would
+// build the statement while other writes wait.
+const addAuthorizationRequestSQL = "INSERT INTO oauth_authorization_requests " +
+	"(created_at, updated_at, client_id, client_auth, parameters, expires_at, session_version, ip, request_id) " +
+	"VALUES (?, ?, ?, ?, ?, ?, 0, '', ?)"
 
 func (s *Server) handleOauthPar(e echo.Context) error {
 	ctx := e.Request().Context()
@@ -92,15 +99,17 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 	eat := time.Now().Add(constants.ParExpiresIn)
 	id := oauth.GenerateRequestId()
 
-	authRequest := &provider.OauthAuthorizationRequest{
-		RequestId:  id,
-		ClientId:   client.Metadata.ClientID,
-		ClientAuth: *clientAuth,
-		Parameters: *authParams,
-		ExpiresAt:  eat,
+	// As JSON now, and not while other writes wait.
+	storedAuth, err := json.Marshal(clientAuth)
+	if err != nil {
+		return oauthError(e, logger, "error storing client authentication", err)
 	}
-
-	if err := s.db.Create(ctx, authRequest, nil).Error; err != nil {
+	storedParams, err := json.Marshal(authParams)
+	if err != nil {
+		return oauthError(e, logger, "error storing authorization parameters", err)
+	}
+	now := time.Now()
+	if err := s.evtpersister.storeStatement(ctx, addAuthorizationRequestSQL, now, now, client.Metadata.ClientID, storedAuth, storedParams, eat, id); err != nil {
 		return oauthError(e, logger, "error creating auth request in db", err)
 	}
 

@@ -97,6 +97,8 @@ type Server struct {
 	// readAheads is what slow clients have yet to take of their downloads. Uploads
 	// in memory count there, too.
 	readAheads readAheads
+	// exportReads is what exports have the disk read before they come to it.
+	exportReads readLimit
 	// passwords hashes every password of a request.
 	passwords password.Queue
 
@@ -128,8 +130,10 @@ type Server struct {
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
 	// preloadFile is db.Preload if nil; tests swap it.
-	preloadFile func(ctx context.Context, sqlDB *sql.DB, rush func() bool) (db.Preloaded, error)
-	echo        *echo.Echo
+	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace func() db.Pace) (db.Preloaded, error)
+	// slowestPreload is the longest that reading the file took so far, without pauses.
+	slowestPreload atomic.Int64
+	echo           *echo.Echo
 	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
 	// requestBodyLimit doesn't. It is written only while routes are registered.
 	limitedAfterAuth map[string]bool
@@ -143,6 +147,7 @@ type Server struct {
 	sessionSigs      *sigmemo.Set // of access tokens
 	credentialSigs   *sigmemo.Set // of space credentials
 	requestSigs      *sigmemo.Set // of requests with a space credential
+	signingKeys      signingKeys  // of accounts
 	repoman          *RepoMan
 	oauthProvider    *provider.Provider
 	evtman           *firehose.EventManager
@@ -159,6 +164,7 @@ type Server struct {
 
 	repoWriteLocks keyedMutexes // by DID; shared by writes and imports
 	repoGates      repoGates
+	oldBlocks      repoGates // shut for repos that still have blocks of the one before an import
 	// handleUpdateLocks, by DID: one handle update per account.
 	handleUpdateLocks keyedMutexes
 	// handleLocks: one signup or update at a time that claims a handle, so
@@ -700,9 +706,9 @@ func New(args *Args) (*Server, error) {
 				Logger: args.Logger.With("component", "oauth-client-manager"),
 			},
 			DpopManagerArgs: dpop.ManagerArgs{
-				NonceSecret: loadNonceSecret(nonceSecretPath, logger),
 				Logger:      args.Logger.With("component", "dpop-manager"),
 				Hostname:    args.Hostname,
+				ProofMemory: proofMemory(db.MemoryRoom()),
 			},
 		}),
 		spacesMigration:   newSpacesMigrationPublisher(args.SpacesMigration),
@@ -964,8 +970,8 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return errors.Join(append(errs, ctx.Err())...)
 	}
-	if err := dropUnusedRecordIndexes(gdb); err != nil {
-		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
+	if err := dropUnusedIndexes(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("dropping unused indexes failed: %w", err))
 	}
 	if err := dropReplacedIndexes(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("dropping replaced indexes failed: %w", err))
@@ -1009,25 +1015,30 @@ const (
 	markAgentsQuery        = "UPDATE repos SET agent = true WHERE " + outdatedAccount + " AND " + unmarkedAgent
 )
 
-// unusedRecordIndexes are indexes older versions created on records. No query
-// filters or sorts records by created_at, and the primary key (did, nsid,
-// rkey) already serves lookups by (did, nsid), so each one only made every
-// record write update one more B-tree.
-var unusedRecordIndexes = []string{
-	"idx_records_created_at",
-	"idx_record_did_created_at",
-	"idx_record_did_nsid",
+// unusedIndexes are indexes older versions created, and create again when they
+// are started in between. Each one only made every write update one more B-tree.
+var unusedIndexes = []struct {
+	model any
+	names []string
+}{
+	// No query filters or sorts records by created_at, and the primary key (did,
+	// nsid, rkey) already serves lookups by (did, nsid).
+	{&models.Record{}, []string{"idx_records_created_at", "idx_record_did_created_at", "idx_record_did_nsid"}},
+	// No query looks for the requests of a client, or for deleted ones.
+	{&provider.OauthAuthorizationRequest{}, []string{"idx_oauth_authorization_requests_client_id", "idx_oauth_authorization_requests_deleted_at"}},
 }
 
-// dropUnusedRecordIndexes drops unusedRecordIndexes where they exist.
-func dropUnusedRecordIndexes(gdb *gorm.DB) error {
+// dropUnusedIndexes drops unusedIndexes where they exist.
+func dropUnusedIndexes(gdb *gorm.DB) error {
 	m := gdb.Migrator()
-	for _, name := range unusedRecordIndexes {
-		if !m.HasIndex(&models.Record{}, name) {
-			continue
-		}
-		if err := m.DropIndex(&models.Record{}, name); err != nil {
-			return fmt.Errorf("dropping %s: %w", name, err)
+	for _, i := range unusedIndexes {
+		for _, name := range i.names {
+			if !m.HasIndex(i.model, name) {
+				continue
+			}
+			if err := m.DropIndex(i.model, name); err != nil {
+				return fmt.Errorf("dropping %s: %w", name, err)
+			}
 		}
 	}
 	return nil
@@ -1041,6 +1052,7 @@ var replacedIndexes = []struct {
 }{
 	{&models.Session{}, "idx_sessions_did", "idx_sessions_did_app_password"},
 	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_did", "idx_session_refresh_tokens_did_session"},
+	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_expires_at", "idx_session_refresh_tokens_used"},
 }
 
 // dropReplacedIndexes drops replacedIndexes where the new one exists.

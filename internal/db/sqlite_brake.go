@@ -24,8 +24,14 @@ const LongWALPages = 55000
 // turn. Measured and calculated for spinning disks.
 const diskShare = 0.35
 
-// longestBrake is how long a writer waits at most for what the one before it wrote.
-const longestBrake = time.Second
+// longestBrake is how long a writer waits at most for what the one before it wrote. On a
+// very slow disk that isn't enough, as what is stored at once can need several seconds.
+// So it doubles each time writers have had to wait for as long as longerBrake. In the end
+// the pauses are long enough for a checkpoint, and the WAL can start over.
+const (
+	longestBrake = time.Second
+	longerBrake  = 10 * time.Second
+)
 
 // walBrake keeps writers from filling the WAL faster than the disk can empty it.
 // KeepCheckpointed says how fast that is. A writer whose turn would come too
@@ -54,8 +60,9 @@ type walBrake struct {
 	// The last writer let through, and what is to be copied before the next.
 	last    time.Time
 	owed    float64
-	guessed float64 // the part of it that is not known yet
-	perTurn float64 // pages a writer adds, roughly
+	guessed float64   // the part of it that is not known yet
+	perTurn float64   // pages a writer adds, roughly
+	since   time.Time // writers may have to wait
 }
 
 // pace is how long copying so many pages took.
@@ -115,7 +122,8 @@ func (b *walBrake) next(now time.Time) time.Duration {
 	}
 	due := now
 	if speed := b.speed(now) * diskShare; !math.IsInf(speed, 1) && b.owed > 0 {
-		due = b.last.Add(min(time.Duration(min(b.owed/speed, 3600)*float64(time.Second)), longestBrake))
+		longest := longestBrake << min(now.Sub(b.since)/longerBrake, 5)
+		due = b.last.Add(min(time.Duration(min(b.owed/speed, 3600)*float64(time.Second)), longest))
 	}
 	if d := due.Sub(now); d > time.Millisecond { // a shorter one counts for the next
 		return d
@@ -204,6 +212,7 @@ func (b *walBrake) saw(total, limit int) {
 	on := long && (was || ahead || total >= limit+limit/2)
 	if b.guessed = 0; !on || !was {
 		b.owed = 0 // nothing has to wait for what was added before
+		b.since = now
 	}
 	b.total, b.looked = total, now
 	b.long.Store(long)

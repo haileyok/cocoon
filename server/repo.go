@@ -29,7 +29,6 @@ import (
 	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // openedRepo is a repo opened at one commit: its tree and the clock its next
@@ -45,6 +44,8 @@ type RepoMan struct {
 	db    *db.DB
 	s     *Server
 	clock *atmos.TIDClock
+
+	prefetching chan struct{} // holds the one write that prefetches
 }
 
 func NewRepoMan(s *Server) *RepoMan {
@@ -54,6 +55,8 @@ func NewRepoMan(s *Server) *RepoMan {
 		s:     s,
 		db:    s.db,
 		clock: clock,
+
+		prefetching: make(chan struct{}, 1),
 	}
 }
 
@@ -169,12 +172,16 @@ func readRepoCommit(bs mst.BlockStore, root cbor.CID) (*arepo.Commit, error) {
 // commitRepo writes the tree's changed nodes and a new signed commit to bs,
 // and returns the commit's CID and rev.
 func commitRepo(bs mst.BlockStore, r *openedRepo, signingKey []byte) (cbor.CID, string, error) {
-	privkey, err := atcrypto.ParsePrivateK256(signingKey)
+	key, err := atcrypto.ParsePrivateK256(signingKey)
 	if err != nil {
 		return cbor.CID{}, "", fmt.Errorf("parsing signing key: %w", err)
 	}
+	return commitRepoWith(bs, r, key)
+}
+
+func commitRepoWith(bs mst.BlockStore, r *openedRepo, key atcrypto.PrivateKey) (cbor.CID, string, error) {
 	rev := r.clock.Next().String()
-	commitCid, data, err := repocore.CommitTree(bs, r.tree, r.did, rev, privkey)
+	commitCid, data, err := repocore.CommitTree(bs, r.tree, r.did, rev, key)
 	if err != nil {
 		return cbor.CID{}, "", err
 	}
@@ -540,7 +547,11 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		// value in this one.
 		ops = repocore.NetOps(ops)
 
-		newroot, rev, err := commitRepo(bs, r, urepo.SigningKey)
+		key, err := rm.s.signingKeys.of(urepo.Did, urepo.SigningKey)
+		if err != nil {
+			return fmt.Errorf("parsing signing key: %w", err)
+		}
+		newroot, rev, err := commitRepoWith(bs, r, key)
 		if err != nil {
 			return err
 		}
@@ -578,16 +589,18 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			rm.s.logger.Warn("could not store that a repo was checked", "did", urepo.Did, "error", err)
 		}
 	}()
-	for whole := urepo.CheckedRev == "" || urepo.CheckedRev != urepo.Rev; ; whole = true {
-		w, err = rm.openForWrite(ctx, urepo, rootcid, whole, keys)
-		if err == nil {
-			err = stage(w)
+	cold, err := readsDisk(func() (err error) {
+		for whole := urepo.CheckedRev == "" || urepo.CheckedRev != urepo.Rev; ; whole = true {
+			w, err = rm.openForWrite(ctx, urepo, rootcid, whole, keys)
+			if err == nil {
+				err = stage(w)
+			}
+			if err == nil || whole || !treeUnlike(err) {
+				return err
+			}
+			rm.s.logger.Warn("a write found a part of its repo damaged and reads all of it", "did", urepo.Did, "rev", urepo.Rev, "error", err)
 		}
-		if err == nil || whole || !treeUnlike(err) {
-			break
-		}
-		rm.s.logger.Warn("a write found a part of its repo damaged and reads all of it", "did", urepo.Did, "rev", urepo.Rev, "error", err)
-	}
+	})
 	if err != nil {
 		if errors.Is(err, mst.ErrBlockNotFound) {
 			rm.s.logger.Error("a write failed, as its repo lacks a block", "did", urepo.Did, "rev", urepo.Rev, "error", err)
@@ -658,7 +671,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	change.events = []*firehose.Event{event}
 	var s3Deletes []cidutil.Key
 	var carriedMissing []carriedOverMissing
-	write := func(tx *db.DB) error {
+	write := func(ctx context.Context, tx *db.DB) error {
 		var drops []models.Record
 		if repair != nil {
 			if err := repair.store(ctx, tx); err != nil {
@@ -674,23 +687,26 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec(ctx, moveHeadSQL, nil, change.newRoot.Bytes(), change.rev, change.rev, change.rev, urepo.Did).Error; err != nil {
+		if _, err := tx.Do(ctx, moveHeadSQL, change.newRoot.Bytes(), change.rev, change.rev, change.rev, urepo.Did); err != nil {
 			return err
 		}
 		return change.deleteBlocks(execIn(ctx, tx), tx.Client().Dialector.Name() != "sqlite")
 	}
+	if cold {
+		rm.prefetch(ctx, &change, w)
+	}
 	switch {
 	case !urepo.Active():
-		err = rm.db.Transaction(ctx, write)
+		err = rm.db.Transaction(ctx, func(tx *db.DB) error { return write(ctx, tx) })
 	case repair != nil:
 		// Relays take the repaired head from #sync, then this #commit
 		// against it. Both are stored with the write or not at all.
 		var syncEvt *firehose.Event
 		if syncEvt, err = repair.syncEvent(); err == nil {
-			err = rm.s.evtpersister.persistWith(ctx, write, syncEvt, event)
+			err = rm.s.evtpersister.persistWith(ctx, func(tx *db.DB) error { return write(ctx, tx) }, syncEvt, event)
 		}
 	default:
-		err = rm.s.evtpersister.persistWith(ctx, write, event)
+		err = rm.s.evtpersister.persistCommit(ctx, urepo.Did, change.size()+len(buf), event, write)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -1008,8 +1024,8 @@ func (s *Server) catchUpPublicBlobIndex(ctx context.Context, a olderWrite) error
 // deletePublicBlobRefs takes a record out of the index and returns the blobs
 // the index had for it. In a complete index they are those in its value.
 func deletePublicBlobRefs(ctx context.Context, tx *db.DB, did, nsid, rkey string) ([]cidutil.Key, error) {
-	var texts []string
-	if err := tx.Raw(ctx, "DELETE FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ? RETURNING blob_cid", nil, did, nsid, rkey).Scan(&texts).Error; err != nil {
+	texts, err := tx.Strings(ctx, "DELETE FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ? RETURNING blob_cid", did, nsid, rkey)
+	if err != nil {
 		return nil, err
 	}
 	var cids []cidutil.Key
@@ -1021,6 +1037,18 @@ func deletePublicBlobRefs(ctx context.Context, tx *db.DB, did, nsid, rkey string
 		cids = append(cids, c)
 	}
 	return cids, nil
+}
+
+const storeRecordSQL = "INSERT INTO records (did, created_at, nsid, rkey, cid, backlink, value) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+	"ON CONFLICT (did, nsid, rkey) DO UPDATE SET created_at = excluded.created_at, cid = excluded.cid, backlink = excluded.backlink, value = excluded.value"
+
+// storeRecord does what gorm's Create does for a Record that may exist already.
+func storeRecord(ctx context.Context, tx *db.DB, r models.Record) error {
+	if err := r.BeforeCreate(nil); err != nil {
+		return err
+	}
+	_, err := tx.Do(ctx, storeRecordSQL, r.Did, r.CreatedAt, r.Nsid, r.Rkey, r.Cid, r.Backlink, r.Value)
+	return err
 }
 
 // addPublicBlobRefs indexes a record that is not in the index, and returns the
@@ -1067,13 +1095,12 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 	var missing []carriedOverMissing
 	// The index gets the commit's rev. This finds out on the way whether it is
 	// complete, as it is unless an older version left the account without one.
-	marked := tx.Exec(ctx, "UPDATE public_blob_indices SET rev = ? WHERE did = ? AND complete", nil, rev, did)
-	if marked.Error != nil {
-		return nil, nil, marked.Error
+	marked, err := tx.Do(ctx, "UPDATE public_blob_indices SET rev = ? WHERE did = ? AND complete", rev, did)
+	if err != nil {
+		return nil, nil, err
 	}
-	complete := marked.RowsAffected == 1
+	complete := marked == 1
 	if !complete {
-		var err error
 		if complete, err = advancePublicBlobIndex(ctx, tx, did, rev); err != nil {
 			return nil, nil, err
 		}
@@ -1117,7 +1144,7 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 		}
 		pathMissing[path] = nil
 		if entry.Cid == "" {
-			if err := tx.Delete(ctx, &entry, nil).Error; err != nil {
+			if _, err := tx.Do(ctx, "DELETE FROM records WHERE did = ? AND nsid = ? AND rkey = ?", entry.Did, entry.Nsid, entry.Rkey); err != nil {
 				return nil, nil, err
 			}
 			continue
@@ -1129,9 +1156,7 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := tx.Create(ctx, &entry, []clause.Expression{clause.OnConflict{
-			Columns: []clause.Column{{Name: "did"}, {Name: "nsid"}, {Name: "rkey"}}, UpdateAll: true,
-		}}).Error; err != nil {
+		if err := storeRecord(ctx, tx, entry); err != nil {
 			return nil, nil, err
 		}
 		for _, c := range current {

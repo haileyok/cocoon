@@ -158,7 +158,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.repo.applyWrites":                {stmts: 34, locks: 1, loops: 2}, // one of the records has the content of another
 	"POST /xrpc/com.atproto.repo.uploadBlob":                 {stmts: 6, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.repo.uploadBlob (again)":         {stmts: 6, locks: 3, loops: 0},
-	"POST /xrpc/com.atproto.repo.importRepo":                 {stmts: 36, locks: 7, loops: 0}, // in steps: see storeImport
+	"POST /xrpc/com.atproto.repo.importRepo":                 {stmts: 37, locks: 7, loops: 0}, // in steps: see storeImport
 	"POST /xrpc/app.bsky.actor.putPreferences":               {stmts: 5, locks: 1, loops: 0},
 	"GET /xrpc/com.atproto.space.listSpaces":                 {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.space.getSpace":                   {stmts: 3, locks: 0, loops: 0},
@@ -194,7 +194,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.space.importRepo":                {stmts: 59, locks: 1, loops: 2},
 	"POST /xrpc/com.atproto.space.clearRecords":              {stmts: 37, locks: 2, loops: 0},
 	"POST /xrpc/com.atproto.space.deleteSpace":               {stmts: 17, locks: 1, loops: 0},
-	"POST /oauth/par":                                              {stmts: 3, locks: 1, loops: 0},
+	"POST /oauth/par":                                              {stmts: 3, locks: 1, loops: 0}, // with the BEGIN and COMMIT of its group
 	"GET /oauth/authorize":                                         {stmts: 3, locks: 1, loops: 0},
 	"POST /oauth/authorize":                                        {stmts: 3, locks: 1, loops: 0},
 	"POST /oauth/authorize (reject)":                               {stmts: 2, locks: 1, loops: 0},
@@ -236,7 +236,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.server.getAccountInviteCodes":           {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.temp.checkSignupQueue":                  {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.server.createSession":                  {stmts: 7, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.server.refreshSession":                 {stmts: 8, locks: 1, loops: 0},
+	"POST /xrpc/com.atproto.server.refreshSession":                 {stmts: 6, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.deleteSession":                  {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.createAccount":                  {stmts: 19, locks: 2, loops: 0},
 	"POST /xrpc/com.atproto.server.createAccount (invite)":         {stmts: 22, locks: 2, loops: 0},

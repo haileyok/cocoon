@@ -2,6 +2,7 @@ package db
 
 /*
 #define _GNU_SOURCE
+#define _FILE_OFFSET_BITS 64 // or offsets have 32 on a 32-bit system
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>

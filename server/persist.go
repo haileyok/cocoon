@@ -12,6 +12,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/yield"
 	"github.com/haileyok/cocoon/models"
 )
 
@@ -26,6 +27,8 @@ type DbPersister struct {
 	// effect and report an error. The next insert finds out, because events
 	// are numbered without gaps: its number is taken.
 	Seq, sentSeq int64
+
+	queue groupQueue // of commits
 
 	Broadcast func(*firehose.Event)
 	// AfterPersist, when set, runs once after each stored batch of events
@@ -93,46 +96,68 @@ func (p *DbPersister) persistWith(ctx context.Context, write func(*db.DB) error,
 func (p *DbPersister) persistEvents(ctx context.Context, write func(*db.DB) ([]*firehose.Event, error)) error {
 	p.Lk.Lock()
 	defer p.Lk.Unlock()
-
-	before := p.Seq
-	var events []*firehose.Event
-	committing := false
-	if err := db.NewDB(p.Db).Transaction(ctx, func(tx *db.DB) error {
-		var err error
-		if events, err = write(tx); err != nil {
-			return err
+	_, err := p.persistLocked(ctx, func(tx *db.DB) ([]*firehose.Event, error) {
+		events, err := write(tx)
+		if err != nil {
+			return nil, err
 		}
 		for _, e := range events {
 			if err := p.insertEvent(ctx, tx, e); err != nil {
-				return err
+				return nil, err
 			}
+		}
+		return events, nil
+	})
+	return err
+}
+
+// persistLocked runs store in a transaction and broadcasts the events that it returns
+// once they are committed. store has inserted them, in this order. The caller holds the
+// sequence lock. If persistLocked fails, committing tells that the COMMIT did, which may
+// have taken effect.
+func (p *DbPersister) persistLocked(ctx context.Context, store func(*db.DB) ([]*firehose.Event, error)) (committing bool, err error) {
+	before := p.Seq
+	settled := false
+	defer func() {
+		// A number that is skipped would let an event of another process
+		// that is not committed yet go unnoticed.
+		if !settled {
+			p.Seq = before
+		}
+	}()
+	var events []*firehose.Event
+	if err := db.NewDB(p.Db).Transaction(ctx, func(tx *db.DB) error {
+		var err error
+		if events, err = store(tx); err != nil {
+			return err
 		}
 		committing = true
 		return nil
 	}); err != nil {
-		// A number that is skipped would let an event of another process
-		// that is not committed yet go unnoticed.
-		p.Seq = before
+		p.Seq, settled = before, true // broadcastStored may raise it
 		if committing && len(events) > 0 {
 			p.broadcastStored(ctx)
 		}
-		return err
+		return committing, err
 	}
+	settled = true
 	if p.sentSeq != before || p.Seq != before+int64(len(events)) {
 		// Events that were not sent come before these.
 		p.broadcastStored(ctx)
-		return nil
+		return committing, nil
 	}
-	p.sentSeq = p.Seq
-	if p.Broadcast != nil {
-		for _, e := range events {
+	for _, e := range events {
+		// First, so that a panic costs the consumers this event and not those after
+		// it, which the next call sends. It must not meet the same event again.
+		p.sentSeq = e.Sequence()
+		if p.Broadcast != nil {
 			p.Broadcast(e)
 		}
 	}
-	if p.AfterPersist != nil {
+	if p.AfterPersist != nil && len(events) > 0 {
 		p.AfterPersist()
 	}
-	return nil
+	return committing, nil
 }
 
 // broadcastStored broadcasts the stored events after sentSeq. A failure leaves
@@ -142,10 +167,10 @@ func (p *DbPersister) broadcastStored(ctx context.Context) {
 	defer cancel()
 	before := p.sentSeq
 	if err := p.Playback(ctx, before, func(e *firehose.Event) error {
+		p.sentSeq = e.Sequence() // first, as in persistLocked
 		if p.Broadcast != nil {
 			p.Broadcast(e)
 		}
-		p.sentSeq = e.Sequence()
 		return nil
 	}); err != nil {
 		slog.Default().Error("reading back the events to broadcast", "after", p.sentSeq, "err", err)
@@ -216,11 +241,11 @@ func (p *DbPersister) insertEvent(ctx context.Context, tx *db.DB, e *firehose.Ev
 		if err != nil {
 			return fmt.Errorf("failed to serialize event: %w", err)
 		}
-		res := tx.Exec(ctx, insertEventSQL, nil, p.Seq, time.Now(), did, evtType, data, p.Seq)
-		if res.Error != nil {
-			return fmt.Errorf("failed to persist event: %w", res.Error)
+		stored, err := tx.Do(ctx, insertEventSQL, p.Seq, time.Now(), did, evtType, data, p.Seq)
+		if err != nil {
+			return fmt.Errorf("failed to persist event: %w", err)
 		}
-		if res.RowsAffected > 0 {
+		if stored > 0 {
 			return nil
 		}
 		// Continue after what another process has stored.
@@ -243,6 +268,8 @@ var playbackRows, playbackBytes = 500, 1 << 20
 // Playback calls cb with the stored events after since, in order. No read is
 // open while cb runs, so it can take as long as it likes.
 func (p *DbPersister) Playback(ctx context.Context, since int64, cb func(*firehose.Event) error) error {
+	work := yield.Begin()
+	defer work.End()
 	for more := true; more; {
 		var last int64
 		var err error
@@ -252,14 +279,12 @@ func (p *DbPersister) Playback(ctx context.Context, since int64, cb func(*fireho
 		if last == since {
 			return nil
 		}
-		var records []models.EventRecord
-		if err := p.Db.WithContext(ctx).
-			Where("seq > ? AND seq <= ?", since, last).
-			Order("seq asc").
-			Find(&records).Error; err != nil {
+		records, err := p.events(ctx, since, last, &work)
+		if err != nil {
 			return fmt.Errorf("failed to query events: %w", err)
 		}
 		for i := range records {
+			work.Often()
 			rec := &records[i]
 			evt, err := firehose.UnmarshalStored(rec.Type, rec.Data)
 			if err != nil {
@@ -300,6 +325,24 @@ func (p *DbPersister) playbackPage(ctx context.Context, since int64) (last int64
 		last = seq
 	}
 	return last, false, rows.Err()
+}
+
+// events reads the type and data of the events after since up to last.
+func (p *DbPersister) events(ctx context.Context, since, last int64, work *yield.Work) (records []models.EventRecord, err error) {
+	rows, err := p.Db.WithContext(ctx).Raw("SELECT seq, type, data FROM event_records WHERE seq > ? AND seq <= ? ORDER BY seq", since, last).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rec models.EventRecord
+		if err := rows.Scan(&rec.Seq, &rec.Type, &rec.Data); err != nil {
+			return nil, err
+		}
+		records = append(records, rec)
+		work.Often()
+	}
+	return records, rows.Err()
 }
 
 // EventSeqRange reports the oldest and newest seq this host still retains.

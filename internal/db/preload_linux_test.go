@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // cachedShare returns how much of the file the page cache holds, from 0 to 1.
@@ -65,10 +67,9 @@ func TestPreloadReadsTheWholeFile(t *testing.T) {
 	if err := wal.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	const dontNeed = 4 // POSIX_FADV_DONTNEED
 	for _, f := range []*os.File{f, wal} {
-		if _, _, errno := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, dontNeed, 0, 0); errno != 0 {
-			t.Fatal(errno)
+		if err := unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED); err != nil {
+			t.Fatal(err)
 		}
 		if share := cachedShare(t, f.Name()); share > 0.1 {
 			t.Skipf("%.0f%% of %s stay cached here: is it in memory?", 100*share, f.Name())
@@ -114,8 +115,8 @@ func TestPreloadKeepsLocks(t *testing.T) {
 			return c.room, nil
 		}
 		writeFor(t, p, 4, 100*time.Millisecond)
-		got, err := Preload(c.ctx, p.DB, nil)
-		if !errors.Is(err, c.err) || got.Done != c.done {
+		got, err := Preload(c.ctx, p.DB, func() Pace { return Tenth })
+		if !errors.Is(err, c.err) || got.Done != c.done || c.done && (got.Paused < got.Took/2 || got.Paused >= got.Took) {
 			t.Errorf("%s: %+v, %v", name, got, err)
 		}
 		out, err := walChild(t, path, "lock")

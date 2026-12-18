@@ -3,7 +3,8 @@
 // stop_wanted is called every so many steps of SQLite's virtual machine.
 static int stop_wanted(void *p) { return __atomic_load_n(&((cocoon_reader *)p)->stop, __ATOMIC_RELAXED); }
 
-int cocoon_read_open(const char *path, int busy_ms, cocoon_reader **out) {
+// cache_pages is the size of SQLite's page cache, or 0 for the usual one.
+int cocoon_read_open(const char *path, int busy_ms, int cache_pages, cocoon_reader **out) {
 	cocoon_reader *r = calloc(1, sizeof *r);
 	*out = r;
 	if (!r) return SQLITE_NOMEM;
@@ -12,7 +13,11 @@ int cocoon_read_open(const char *path, int busy_ms, cocoon_reader **out) {
 	sqlite3_extended_result_codes(r->db, 1);
 	sqlite3_busy_timeout(r->db, busy_ms);
 	sqlite3_progress_handler(r->db, 1000, stop_wanted, r);
-	return sqlite3_exec(r->db, "PRAGMA query_only = 1", 0, 0, 0);
+	rc = sqlite3_exec(r->db, "PRAGMA query_only = 1", 0, 0, 0);
+	if (rc || !cache_pages) return rc;
+	char sql[64];
+	snprintf(sql, sizeof sql, "PRAGMA cache_size = %d", cache_pages);
+	return sqlite3_exec(r->db, sql, 0, 0, 0);
 }
 
 // The statements must be finalized.

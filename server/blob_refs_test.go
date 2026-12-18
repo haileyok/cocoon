@@ -513,8 +513,8 @@ func TestIndexRecordsConcurrentSQLiteWriter(t *testing.T) {
 	paused, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	if err := watched(s.db.Client()).Callback().Create().Before("gorm:create").Register("pause-index-insert", func(tx *gorm.DB) {
-		if tx.Statement.Table == "records" {
+	if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("pause-index-insert", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "INSERT INTO records") {
 			close(paused)
 			select {
 			case <-resume:

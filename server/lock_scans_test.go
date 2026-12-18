@@ -8,6 +8,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/oauth/provider"
 	"gorm.io/gorm"
 )
 
@@ -165,6 +166,8 @@ func TestSessionIndexesReplaced(t *testing.T) {
 			for _, setup := range []string{
 				"CREATE INDEX idx_sessions_did ON sessions (did)",
 				"CREATE INDEX idx_session_refresh_tokens_did ON session_refresh_tokens (did)",
+				"CREATE INDEX idx_session_refresh_tokens_expires_at ON session_refresh_tokens (expires_at)",
+				"DROP INDEX idx_session_refresh_tokens_used",
 				"DROP INDEX idx_sessions_did_app_password",
 			} {
 				if err := gdb.Exec(setup).Error; err != nil {
@@ -177,6 +180,40 @@ func TestSessionIndexesReplaced(t *testing.T) {
 			for _, i := range replacedIndexes {
 				if m := gdb.Migrator(); m.HasIndex(i.model, i.name) || !m.HasIndex(i.model, i.by) {
 					t.Errorf("%s: %t, %s: %t", i.name, m.HasIndex(i.model, i.name), i.by, m.HasIndex(i.model, i.by))
+				}
+			}
+		}
+	})
+}
+
+// An older version creates the indexes on requests that no query uses. They go at each
+// start after it, and this version doesn't create them itself.
+func TestUnusedRequestIndexesDropped(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, _ string, newServer func(*testing.T) *Server) {
+		s := newServer(t)
+		gdb := s.db.Client()
+		unused := map[string]string{
+			"idx_oauth_authorization_requests_client_id":  "client_id",
+			"idx_oauth_authorization_requests_deleted_at": "deleted_at",
+		}
+		for _, older := range []bool{false, true, false, true} {
+			if older {
+				for name, column := range unused {
+					if err := gdb.Exec("CREATE INDEX " + name + " ON oauth_authorization_requests (" + column + ")").Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else if err := gdb.AutoMigrate(&provider.OauthAuthorizationRequest{}); err != nil {
+				t.Fatal(err)
+			}
+			if older {
+				if err := s.Migrate(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name := range unused {
+				if gdb.Migrator().HasIndex(&provider.OauthAuthorizationRequest{}, name) {
+					t.Errorf("after an older version: %t: %s is there", older, name)
 				}
 			}
 		}
