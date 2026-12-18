@@ -37,6 +37,7 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexicon"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/internal/sigmemo"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
@@ -95,6 +96,8 @@ type Server struct {
 
 	// readAheads is what slow clients have yet to take of their downloads.
 	readAheads readAheads
+	// passwords hashes every password of a request.
+	passwords password.Queue
 
 	// agentLimits counts agents each principal created in the last hour.
 	agentLimits agentLimiter

@@ -87,20 +87,30 @@ func (s *Server) handleCreateSession(e echo.Context) error {
 	if repo.Repo.Did == "" {
 		repo.Password = unknownAccountHash
 	}
-	wrong := !password.Matches(repo.Password, req.Password)
-	if repo.Repo.Did == "" {
-		return wrongCredentials(e)
-	}
-	// As in the reference PDS, an app password doesn't open a taken-down
-	// account, not even for a restricted session.
+	// What looks like an app password nearly always is one, so it is compared
+	// with those first, which saves the other comparison. If somebody's own
+	// password is one of their app passwords, too, the session is the app's,
+	// which may do less.
+	client := clientAddressKey(e.RealIP())
 	var app *models.AppPassword
-	if wrong && !repo.Repo.TakenDown() {
-		if app, err = s.findAppPassword(ctx, repo.Repo.Did, req.Password); err != nil {
+	if isAppPasswordShaped(req.Password) {
+		if app, err = s.findAppPassword(ctx, client, repo.Repo.Did, req.Password); err != nil {
 			return xrpc.InternalError(e, fmt.Errorf("looking up app password: %w", err))
 		}
+		// As in the reference PDS, it doesn't open a taken-down account, not
+		// even for a restricted session.
+		if repo.Repo.TakenDown() {
+			app = nil
+		}
 	}
-	if wrong && app == nil {
-		return wrongCredentials(e)
+	if app == nil {
+		right, err := s.passwords.Matches(ctx, client, repo.Password, req.Password)
+		if err != nil {
+			return xrpc.InternalError(e, fmt.Errorf("comparing the password: %w", err))
+		}
+		if !right || repo.Repo.Did == "" {
+			return wrongCredentials(e)
+		}
 	}
 
 	hasSecondFactor, err := s.hasSecondFactor(ctx, &repo.Repo)
