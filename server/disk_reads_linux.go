@@ -11,4 +11,9 @@ func init() {
 		}
 		return int64(u.Inblock)
 	}
+	processDiskIO = func() (int64, bool) {
+		var u syscall.Rusage
+		err := syscall.Getrusage(syscall.RUSAGE_SELF, &u)
+		return int64(u.Inblock) + int64(u.Oublock), err == nil
+	}
 }

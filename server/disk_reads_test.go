@@ -59,3 +59,49 @@ func TestReadsDisk(t *testing.T) {
 		t.Error("a read from the disk didn't count")
 	}
 }
+
+// What another goroutine reads and writes counts for the process. A write counts
+// when a page of a file gets something new, not when the disk has it.
+func TestProcessDiskIO(t *testing.T) {
+	uses := func(what string, do func()) {
+		t.Helper()
+		before, known := processDiskIO()
+		if !known {
+			t.Fatal("not known")
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); do() }()
+		<-done
+		if after, _ := processDiskIO(); after <= before {
+			t.Errorf("%s didn't count: %d, then %d", what, before, after)
+		}
+	}
+	f, err := os.CreateTemp(".", "disk-io-*.tmp") // not in /tmp, which may be in memory
+	if err != nil {
+		t.Skip(err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	var fs syscall.Statfs_t
+	const tmpfs = 0x01021994
+	if err := syscall.Fstatfs(int(f.Fd()), &fs); err != nil || fs.Type == tmpfs {
+		t.Skip("not on a disk", err)
+	}
+	page := make([]byte, 1<<16)
+	uses("a write", func() {
+		if _, err := f.Write(page); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, e := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, 4, 0, 0); e != 0 {
+		t.Fatal(e)
+	}
+	uses("a read", func() {
+		if _, err := f.ReadAt(page, 0); err != nil {
+			t.Error(err)
+		}
+	})
+}

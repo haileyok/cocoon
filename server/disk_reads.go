@@ -19,3 +19,8 @@ func readsDisk(f func() error) (bool, error) {
 	err := f()
 	return threadDiskReads() > before, err
 }
+
+// processDiskIO is how much the whole process has read from the disk and written to
+// files so far, and whether that is known. Only the difference between two calls says
+// something. A variable for tests.
+var processDiskIO = func() (n int64, known bool) { return 0, false }
