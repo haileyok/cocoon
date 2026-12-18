@@ -900,7 +900,7 @@ func TestOauthCodeExchangeAccountLookup(t *testing.T) {
 			case "lookup error", "client disconnect":
 				// Fail the first account lookup only.
 				if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("fail-account-lookup", func(tx *gorm.DB) {
-					if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos") || !failed.CompareAndSwap(false, true) {
+					if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT "+accountColumns+" FROM repos r") || !failed.CompareAndSwap(false, true) {
 						return
 					}
 					if outcome == "lookup error" {
@@ -969,7 +969,7 @@ func TestOauthCodeExchangeDisconnectBeforeConsumeKeepsCode(t *testing.T) {
 	// The client goes away once the last check that reads the database, the
 	// account lookup, has run.
 	if err := watched(s.db.Client()).Callback().Row().After("gorm:row").Register("gone-after-account-lookup", func(tx *gorm.DB) {
-		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos") && tx.Statement.Context == context.Context(reqCtx) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT "+accountColumns+" FROM repos r") && tx.Statement.Context == context.Context(reqCtx) {
 			reqCtx.gone.Store(true)
 		}
 	}); err != nil {

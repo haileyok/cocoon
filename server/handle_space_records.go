@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +10,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/lexicon"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
@@ -396,35 +399,55 @@ func assertAccountWrites(account *models.Repo, deactivatedOK bool) error {
 	return nil
 }
 
+// spaceOwner is what a space read needs to know about the account whose repo it
+// reads.
+type spaceOwner struct {
+	deactivated, takenDown bool
+	kemKey                 []byte
+}
+
+var spaceOwnerQuery = sqliteread.NewQuery("SELECT deactivated, takedown_ref, kem_key FROM repos WHERE did = ?")
+
+// readSpaceOwner returns the account with the DID. The one that is signed in has
+// been read already, when its session was checked.
+func (s *Server) readSpaceOwner(ctx context.Context, a *spaceAuth, did string) (*spaceOwner, error) {
+	if a.repo != nil && a.repo.Repo.Did == did {
+		r := &a.repo.Repo
+		return &spaceOwner{deactivated: r.Deactivated, takenDown: r.TakenDown(), kemKey: r.KemKey}, nil
+	}
+	rows, err := s.db.ReadAll(ctx, spaceOwnerQuery, did)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return nil, errInvalid("RepoNotFound", "Could not find repo for DID: %s", did)
+	}
+	return &spaceOwner{deactivated: rows.Bool(), takenDown: rows.StringPtr() != nil, kemKey: bytes.Clone(rows.Bytes())}, nil
+}
+
 // assertRepoAvailability checks the repo being read exists and is available.
 // The admin may read any repo, and the owner their own deactivated one.
-func (s *Server) assertRepoAvailability(e echo.Context, a *spaceAuth, did string) (*models.RepoActor, error) {
-	repo, err := s.getRepoActorByDid(e.Request().Context(), did)
-	if err != nil {
-		if notFound(err) {
-			return nil, errInvalid("RepoNotFound", "Could not find repo for DID: %s", did)
-		}
-		return nil, err
-	}
-	if a.admin {
-		return repo, nil
+func (s *Server) assertRepoAvailability(e echo.Context, a *spaceAuth, did string) (*spaceOwner, error) {
+	owner, err := s.readSpaceOwner(e.Request().Context(), a, did)
+	if err != nil || a.admin {
+		return owner, err
 	}
 	isSelf := isSpaceSelfRead(a, did)
-	if takenDown, err := s.isTakenDown(did); err != nil {
-		return nil, err
-	} else if takenDown && !(isSelf && exportSelf(e)) {
+	if owner.takenDown && !(isSelf && exportSelf(e)) {
 		return nil, errInvalid("RepoTakendown", "Repo has been takendown: %s", did)
 	}
-	if repo.Repo.Deactivated && !isSelf {
+	if owner.deactivated && !isSelf {
 		return nil, errInvalid("RepoDeactivated", "Repo has been deactivated: %s", did)
 	}
-	return repo, nil
+	return owner, nil
 }
 
 type spaceReadParams struct {
 	auth  *spaceAuth
 	ref   space.Ref
 	repo  string
+	owner *spaceOwner // of repo
 	query *lexicon.Params
 }
 
@@ -462,18 +485,15 @@ func (s *Server) spaceReadAuth(e echo.Context, nsid string) (*spaceReadParams, e
 	if err := assertSpaceRead(a, ref, repo); err != nil {
 		return nil, err
 	}
-	if _, err := s.assertRepoAvailability(e, a, repo); err != nil {
+	owner, err := s.assertRepoAvailability(e, a, repo)
+	if err != nil {
 		return nil, err
 	}
-	return &spaceReadParams{auth: a, ref: ref, repo: repo, query: q}, nil
-}
-
-func decodeSpaceValue(b []byte) (map[string]any, error) {
-	return lexdata.DecodeCBOR(b)
+	return &spaceReadParams{auth: a, ref: ref, repo: repo, owner: owner, query: q}, nil
 }
 
 func (s *Server) handleSpaceGetRecord(e echo.Context) error {
-	body, err := func() (any, error) {
+	return writeSpaceJSON(e, func(b []byte) ([]byte, error) {
 		p, err := s.spaceReadAuth(e, "com.atproto.space.getRecord")
 		if err != nil {
 			return nil, err
@@ -483,29 +503,34 @@ func (s *Server) handleSpaceGetRecord(e echo.Context) error {
 			return nil, err
 		}
 		uri := p.ref.RecordURI(p.repo, p.query.String("collection"), p.query.String("rkey"))
-		rec, err := s.spaceStore(nil, p.repo).getRecord(uri)
+		rows, err := s.db.ReadAll(e.Request().Context(), spaceRecordQuery, p.repo, uri)
 		if err != nil {
 			return nil, err
 		}
-		if rec == nil {
+		defer rows.Close()
+		if !rows.Next() {
 			return nil, errInvalid("RecordNotFound", "Could not locate record: %s", uri)
 		}
-		val, err := decodeSpaceValue(rec.Value)
-		if err != nil {
+		cid, value := rows.Bytes(), rows.Bytes()
+		b = append(b, `{"cid":`...)
+		b = lexdata.AppendJSONString(b, cid)
+		b = append(b, `,"uri":`...)
+		b = lexdata.AppendJSONString(b, uri)
+		b = append(b, `,"value":`...)
+		if b, err = lexdata.AppendRecordJSON(b, value); err != nil {
 			return nil, err
 		}
-		c, err := cbor.ParseCIDString(rec.Cid)
+		c, err := cbor.ParseCIDString(string(cid))
 		if err != nil {
 			return nil, err
 		}
 		setRecordMac(e, mac, uri, c)
-		return map[string]any{"uri": uri, "cid": rec.Cid, "value": val}, nil
-	}()
-	return writeSpaceResult(e, body, err)
+		return append(b, '}'), nil
+	})
 }
 
 func (s *Server) handleSpaceListRecords(e echo.Context) error {
-	body, err := func() (any, error) {
+	return writeSpaceJSON(e, func(b []byte) ([]byte, error) {
 		p, err := s.spaceReadAuth(e, "com.atproto.space.listRecords")
 		if err != nil {
 			return nil, err
@@ -514,36 +539,58 @@ func (s *Server) handleSpaceListRecords(e echo.Context) error {
 		if cursor != "" && !validAtURI(cursor) {
 			return nil, errInvalid("InvalidCursor", "Malformed cursor")
 		}
-		rows, err := s.spaceStore(nil, p.repo).listRecords(p.ref.String(), limit, cursor, p.query.String("collection"), excludeValues)
+		st := s.spaceReads(e.Request().Context(), p.repo)
+		rows, limit, err := readPage(limit, func(limit int) (*sqliteread.Rows, error) {
+			return st.listRecords(p.ref.String(), limit, cursor, p.query.String("collection"), excludeValues)
+		})
 		if err != nil {
 			return nil, err
 		}
-		recs := make([]map[string]any, 0, len(rows))
-		for _, r := range rows {
-			out := map[string]any{"collection": r.Collection, "rkey": r.Rkey, "cid": r.Cid}
+		defer rows.Close()
+		b = append(b, '{')
+		if n := rows.Len(); n >= limit && n > 0 {
+			var last []byte
+			for rows.Next() {
+				last = rows.Bytes()
+				rows.Skip(4)
+			}
+			rows.Rewind()
+			b = append(b, `"cursor":`...)
+			b = lexdata.AppendJSONString(b, last)
+			b = append(b, ',')
+		}
+		b = append(b, `"records":[`...)
+		for first := true; rows.Next(); {
+			uri, collection, rkey, cid, value := rows.Bytes(), rows.Bytes(), rows.Bytes(), rows.Bytes(), rows.Bytes()
+			before := b
+			if !first {
+				b = append(b, ',')
+			}
+			b = append(b, `{"cid":`...)
+			b = lexdata.AppendJSONString(b, cid)
+			b = append(b, `,"collection":`...)
+			b = lexdata.AppendJSONString(b, collection)
+			b = append(b, `,"rkey":`...)
+			b = lexdata.AppendJSONString(b, rkey)
 			if !excludeValues {
-				v, err := decodeSpaceValue(r.Value)
-				if err != nil {
+				b = append(b, `,"value":`...)
+				if b, err = lexdata.AppendRecordJSON(b, value); err != nil {
 					// Stored by an older version and refused by the current
 					// reader: leave the record out instead of failing the page.
-					s.logger.Warn("skipping unreadable space record", "uri", r.Uri, "error", err)
+					s.logger.Warn("skipping unreadable space record", "uri", string(uri), "error", err)
+					b = before
 					continue
 				}
-				out["value"] = v
 			}
-			recs = append(recs, out)
+			b = append(b, '}')
+			first = false
 		}
-		res := map[string]any{"records": recs}
-		if len(rows) >= limit && len(rows) > 0 {
-			res["cursor"] = rows[len(rows)-1].Uri
-		}
-		return res, nil
-	}()
-	return writeSpaceResult(e, body, err)
+		return append(b, ']', '}'), nil
+	})
 }
 
 func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
-	body, err := func() (any, error) {
+	return writeSpaceJSON(e, func(b []byte) ([]byte, error) {
 		p, err := s.spaceReadAuth(e, "com.atproto.space.listRepoOps")
 		if err != nil {
 			return nil, err
@@ -563,11 +610,14 @@ func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 			}
 			cursorRev, hasCursor = rev, true
 		}
-		st := s.spaceStore(nil, p.repo)
-		ops, err := st.listRepoOps(p.ref.String(), limit, p.query.String("since"), cursorRev, cursorIdx, hasCursor, excludeValues)
+		st := s.spaceReads(e.Request().Context(), p.repo)
+		ops, limit, err := readPage(limit, func(limit int) (*sqliteread.Rows, error) {
+			return st.listRepoOps(p.ref.String(), limit, p.query.String("since"), cursorRev, cursorIdx, hasCursor, excludeValues)
+		})
 		if err != nil {
 			return nil, err
 		}
+		defer ops.Close()
 		state, err := st.getRepoState(p.ref.String())
 		if err != nil {
 			return nil, err
@@ -579,33 +629,61 @@ func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 		if commit == nil {
 			return nil, errInvalid("RepoNotFound", "Could not find repo for space: %s", p.ref)
 		}
-		out := make([]map[string]any, 0, len(ops))
-		for _, op := range ops {
-			m := map[string]any{"rev": op.Rev, "collection": op.Collection, "rkey": op.Rkey, "cid": op.Cid, "prev": op.Prev}
-			if op.Value != nil {
-				v, err := decodeSpaceValue(op.Value)
-				if err != nil {
-					// Keep the op so the rev sequence stays whole; only its
-					// unreadable value (from an older version) is left out.
-					s.logger.Warn("omitting unreadable space oplog value", "space", p.ref.String(), "rev", op.Rev, "error", err)
-				} else {
-					m["value"] = v
-				}
-			}
-			out = append(out, m)
-		}
 		// Every page carries the repo's current commit, with a MAC. A full
 		// page may not be the last. In the rare event that it happens to end
 		// on the last op, it's fine, just an extra request by the client.
-		res := map[string]any{"ops": out, "commit": commit}
-		if len(ops) == limit {
-			last := ops[len(ops)-1]
-			res["cursor"] = fmt.Sprintf("%s/%d", last.Rev, last.Idx)
+		b = append(b, `{"commit":`...)
+		if b, err = lexdata.AppendJSON(b, commit); err != nil {
+			return nil, err
+		}
+		if ops.Len() == limit {
+			var rev []byte
+			var idx int64
+			for ops.Next() {
+				rev, idx = ops.Bytes(), ops.Int()
+				ops.Skip(5)
+			}
+			ops.Rewind()
+			b = append(b, `,"cursor":`...)
+			b = lexdata.AppendJSONString(b, fmt.Sprintf("%s/%d", rev, idx))
+		}
+		b = append(b, `,"ops":[`...)
+		orNull := func(b, cid []byte) []byte {
+			if cid == nil {
+				return append(b, "null"...)
+			}
+			return lexdata.AppendJSONString(b, cid)
+		}
+		for first := true; ops.Next(); first = false {
+			rev, _, collection, rkey, cid, prev, value := ops.Bytes(), ops.Int(), ops.Bytes(), ops.Bytes(), ops.Bytes(), ops.Bytes(), ops.Bytes()
+			if !first {
+				b = append(b, ',')
+			}
+			b = append(b, `{"cid":`...)
+			b = orNull(b, cid)
+			b = append(b, `,"collection":`...)
+			b = lexdata.AppendJSONString(b, collection)
+			b = append(b, `,"prev":`...)
+			b = orNull(b, prev)
+			b = append(b, `,"rev":`...)
+			b = lexdata.AppendJSONString(b, rev)
+			b = append(b, `,"rkey":`...)
+			b = lexdata.AppendJSONString(b, rkey)
+			if value != nil {
+				before := b
+				b = append(b, `,"value":`...)
+				if b, err = lexdata.AppendRecordJSON(b, value); err != nil {
+					// Keep the op so the rev sequence stays whole; only its
+					// unreadable value (from an older version) is left out.
+					s.logger.Warn("omitting unreadable space oplog value", "space", p.ref.String(), "rev", string(rev), "error", err)
+					b = before
+				}
+			}
+			b = append(b, '}')
 		}
 		setCommitMac(e, mac, *commit)
-		return res, nil
-	}()
-	return writeSpaceResult(e, body, err)
+		return append(b, ']', '}'), nil
+	})
 }
 
 func (s *Server) handleSpaceGetLatestCommit(e echo.Context) error {
@@ -618,7 +696,7 @@ func (s *Server) handleSpaceGetLatestCommit(e echo.Context) error {
 		if err != nil {
 			return nil, err
 		}
-		state, err := s.spaceStore(nil, p.repo).getRepoState(p.ref.String())
+		state, err := s.spaceReads(e.Request().Context(), p.repo).getRepoState(p.ref.String())
 		if err != nil {
 			return nil, err
 		}

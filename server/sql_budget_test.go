@@ -29,7 +29,7 @@ const maxSQLRepeats = 4
 // Postgres). How many that is depends on the hashes of the keys, so a run of
 // them counts as one.
 var blockStmts = []string{
-	"SELECT * FROM blocks WHERE did = ? AND cid = ?",
+	"SELECT value FROM blocks WHERE did = ? AND cid = ?",
 	"DELETE FROM blocks WHERE did = ? AND cid = ?",
 }
 

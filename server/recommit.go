@@ -104,7 +104,7 @@ func RunRecommitMigration(ctx context.Context, gdb *gorm.DB, opts RecommitOption
 func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) RecommitResult {
 	res := RecommitResult{Did: did}
 
-	urepo, err := s.getRepoActorByDid(ctx, did)
+	urepo, err := s.storedAccount(ctx, did)
 	if err != nil {
 		res.Err = err
 		return res

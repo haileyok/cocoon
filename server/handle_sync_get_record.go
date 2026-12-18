@@ -80,9 +80,28 @@ func (s *Server) recordProofAtHead(ctx context.Context, repo *servedRepo, key st
 	if err != nil {
 		return cbor.CID{}, nil, err
 	}
-	blocks, _, err := repocore.RecordProof(s.getBlockstore(ctx, repo.Did), root, key)
+	store := &readBlocks{BlockStore: s.getBlockstore(ctx, repo.Did), got: map[cbor.CID][]byte{}}
+	blocks, _, err := repocore.RecordProof(store, root, key)
 	if err != nil {
 		return cbor.CID{}, nil, fmt.Errorf("building record proof: %w", err)
 	}
 	return root, blocks, nil
+}
+
+// readBlocks reads each block once. RecordProof asks for the nodes on the way to
+// a key to find it, and again to return them.
+type readBlocks struct {
+	mst.BlockStore
+	got map[cbor.CID][]byte
+}
+
+func (r *readBlocks) GetBlock(c cbor.CID) ([]byte, error) {
+	if b, ok := r.got[c]; ok {
+		return b, nil
+	}
+	b, err := r.BlockStore.GetBlock(c)
+	if err == nil {
+		r.got[c] = b
+	}
+	return b, err
 }

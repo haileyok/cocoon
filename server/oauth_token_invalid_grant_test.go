@@ -603,7 +603,7 @@ func TestOauthRefreshAccountLookupDisconnectKeepsSession(t *testing.T) {
 	defer disconnect()
 	var reached atomic.Bool
 	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("disconnect-at-account-lookup", func(tx *gorm.DB) {
-		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos") && reached.CompareAndSwap(false, true) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT "+accountColumns+" FROM repos r") && reached.CompareAndSwap(false, true) {
 			disconnect()
 		}
 	}); err != nil {
