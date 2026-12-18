@@ -53,7 +53,7 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 		if from < repo.SinceFloor {
 			from = "" // what is newer than that isn't known: send it all
 		}
-		car = newReadAhead(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, repo.Did, from) })
+		car = s.readAheads.start(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, repo.Did, from) })
 		return none, car.wait()
 	})
 	if errors.Is(err, errNoRepoRoot) {
@@ -64,6 +64,9 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 		if _, gone := s.repoForRead(e, did); gone != nil {
 			err = gone
 		}
+	}
+	if errors.Is(err, errCutOff) {
+		e.Response().Header().Set("Retry-After", "60")
 	}
 	if err != nil {
 		return xrpc.Write(e, err)
