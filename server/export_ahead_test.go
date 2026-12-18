@@ -204,6 +204,45 @@ func TestColdExportReadsAheadSince(t *testing.T) {
 	}
 }
 
+// When the client leaves, the export ends at once, and nothing goes on reading for it.
+func TestExportStopsReadingAhead(t *testing.T) {
+	s, did, _ := exportServer(t, 6000)
+	var reads atomic.Int64
+	s.exportReads.reading = func([]int64) {
+		reads.Add(1)
+		time.Sleep(20 * time.Millisecond)
+	}
+	pretendDisk(t, 1)
+	gone := errors.New("the client has gone")
+	left := make(chan error, 1)
+	go func() {
+		left <- s.writeRepoCAR(t.Context(), &eachBlock{w: io.Discard, row: func(i int) error {
+			if i > exportFirstLook && reads.Load() > 0 {
+				return gone
+			}
+			return nil
+		}}, did, "")
+	}()
+	select {
+	case err := <-left:
+		if !errors.Is(err, gone) {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the export doesn't end")
+	}
+	s.exportReads.mu.Lock()
+	busy, waiting, before := s.exportReads.busy, len(s.exportReads.waiting), reads.Load()
+	s.exportReads.mu.Unlock()
+	if busy != 0 || waiting != 0 {
+		t.Errorf("%d still read after the export, %d wait", busy, waiting)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if after := reads.Load(); after != before {
+		t.Errorf("%d reads began after the export", after-before)
+	}
+}
+
 // Once the blocks ahead are in memory nothing more is read ahead, and when the export
 // meets the disk again it goes on from there.
 func TestExportReadsAheadOnlyWhatIsCold(t *testing.T) {
