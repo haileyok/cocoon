@@ -14,8 +14,8 @@ import (
 var (
 	prefetchAccountQuery = sqliteread.NewQuery("SELECT (SELECT rev FROM public_blob_indices WHERE did = ?)" +
 		", (SELECT seq FROM event_records WHERE did = ? ORDER BY seq DESC LIMIT 1)")
-	prefetchRecordQuery = sqliteread.NewQuery("SELECT 1, 1 FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ?" +
-		" UNION ALL SELECT value = x'', (SELECT 1 FROM records same INDEXED BY idx_records_backlink WHERE same.backlink = records.backlink AND same.rowid = records.rowid)" +
+	prefetchBlobsQuery  = sqliteread.NewQuery("SELECT 1 FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ?")
+	prefetchRecordQuery = sqliteread.NewQuery("SELECT value = x'', (SELECT 1 FROM records same INDEXED BY idx_records_backlink WHERE same.backlink = records.backlink AND same.rowid = records.rowid)" +
 		" FROM records WHERE did = ? AND nsid = ? AND rkey = ?")
 	prefetchBlockQueries = lookups("SELECT value = x''" +
 		", (SELECT 1 FROM blocks same INDEXED BY idx_blocks_by_rev WHERE same.did = blocks.did AND same.rev = blocks.rev AND same.rowid = blocks.rowid)" +
@@ -47,8 +47,12 @@ func (rm *RepoMan) prefetch(ctx context.Context, c *repoChange, w *repoWrite) {
 		}
 	}
 	read(prefetchAccountQuery, c.did, c.did)
-	for _, r := range c.records {
-		read(prefetchRecordQuery, c.did, r.Nsid, r.Rkey, c.did, r.Nsid, r.Rkey)
+	for i, r := range c.records {
+		// Not for those that storeNewRecord stores.
+		if blobs, err := storedBlobCids(r); !c.created[i] || err != nil || len(blobs) > 0 {
+			read(prefetchBlobsQuery, c.did, r.Nsid, r.Rkey)
+		}
+		read(prefetchRecordQuery, c.did, r.Nsid, r.Rkey)
 	}
 	written := make([]cbor.CID, len(c.blocks))
 	for i, b := range c.blocks {
