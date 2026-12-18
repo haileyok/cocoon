@@ -566,7 +566,7 @@ func New(args *Args) (*Server, error) {
 		}
 		configureSQLitePool(sqlDB)
 
-		logger.Info("connected to SQLite database", "path", args.DbName)
+		logger.Info("connected to SQLite database", "path", args.DbName, "fdatasync", db.Fdatasync)
 	}
 	dbw := db.NewDB(gdb)
 
