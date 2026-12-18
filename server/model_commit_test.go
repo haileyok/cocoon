@@ -72,7 +72,7 @@ func (w *world) wholeCommit(a *mAccount, before map[cbor.CID]storedBlock, ws []r
 	if made.DID != a.did || made.Rev != rev || made.Data != data {
 		w.failf("%s: the commit is for %s at %s with the tree %s, want rev %s and %s", a.did, made.DID, made.Rev, made.Data, rev, data)
 	}
-	removed, err := repocore.RemovedBlocks(bs, tree, nil, prev.Data, data, root, commit, ops)
+	removed, err := repocore.RemovedBlocks(bs, tree, prev.Data, data, root, commit, ops)
 	w.must(err, "find removed blocks")
 	car, err := repocore.CommitCAR(bs, commit, data, ops, removed)
 	w.must(err, "write the commit's CAR")

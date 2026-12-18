@@ -144,7 +144,7 @@ func (r *newRepo) apply(writes []legacyrepo.Write, rev string, signer acrypto.Pr
 	if err != nil {
 		return nil, err
 	}
-	removed, err := repocore.RemovedBlocks(rbs, r.tree, nil, r.data, data, r.commit, commit, ops)
+	removed, err := repocore.RemovedBlocks(rbs, r.tree, r.data, data, r.commit, commit, ops)
 	if err != nil {
 		return nil, err
 	}

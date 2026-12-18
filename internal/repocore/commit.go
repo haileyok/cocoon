@@ -54,13 +54,11 @@ func CommitTree(store mst.BlockStore, tree *mst.Tree, did, rev string, key crypt
 //     and then deleted in the same batch.
 //
 // bs is the store the commit was written through, tree its tree after the
-// ops. refs, when not nil, must count the leaves of that tree (the caller
-// keeps it current with LeafRefs.Apply); it answers "is this CID still a
-// record of the repo" without walking the tree. With refs nil the whole
-// tree is walked on the first CID the touched keys do not account for.
+// ops. It walks the whole tree on the first CID that the touched keys don't
+// account for, so the server uses Superseded, and tests compare that with this.
 // The new commit block is always kept. This mirrors the reference PDS
 // DataDiff removedCids, including its cancel-out for same-batch churn.
-func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree, refs LeafRefs, prevData, newData, prevCommit, newCommit cbor.CID, ops []*Op) ([]cbor.CID, error) {
+func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree, prevData, newData, prevCommit, newCommit cbor.CID, ops []*Op) ([]cbor.CID, error) {
 	diff, err := DiffTrees(bs, prevData, newData, bs.Wrote)
 	if err != nil {
 		return nil, err
@@ -83,9 +81,6 @@ func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree,
 	linked := func(c cbor.CID) (bool, error) {
 		if c == newCommit || diff.NewNodes[c] || near[c] {
 			return true, nil
-		}
-		if refs != nil {
-			return refs[c] > 0, nil
 		}
 		if all == nil {
 			all = map[cbor.CID]bool{}

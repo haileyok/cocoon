@@ -526,3 +526,71 @@ func TestWriteToRepoWithMissingNode(t *testing.T) {
 	}
 	t.Logf("%d writes went through, %d failed", written, failed)
 }
+
+// SQLite looks blocks and counts up by CID, also when its statistics say that an
+// account has so few blocks that the index on (did, rev) would do.
+func TestRepoWritePlans(t *testing.T) {
+	s, did := newApplyWritesServer(t)
+	gdb := s.db.Client()
+	var small []models.Block
+	var counts []models.RepeatedRecord
+	for i := range 1000 {
+		b := []byte(fmt.Sprint(i))
+		c := cbor.ComputeCID(cbor.CodecDagCBOR, b).Bytes()
+		small = append(small, models.Block{Did: fmt.Sprintf("did:plc:small%d", i/2), Cid: c, Rev: fmt.Sprint(i), Value: b})
+		counts = append(counts, models.RepeatedRecord{Did: fmt.Sprintf("did:plc:small%d", i/2), Cid: c, Links: 2})
+	}
+	if err := errors.Join(gdb.CreateInBatches(small, 100).Error, gdb.CreateInBatches(counts, 100).Error, gdb.Exec("ANALYZE").Error); err != nil {
+		t.Fatal(err)
+	}
+	type stmt struct {
+		sql  string
+		args []any
+	}
+	seen := map[string]stmt{}
+	countStatements(t, s, func(sql string, args int) int {
+		if !strings.HasPrefix(sql, "INSERT") && (strings.Contains(sql, "blocks") || strings.Contains(sql, "repeated_records")) {
+			seen[sql] = stmt{sql, make([]any, args)}
+		}
+		return 0
+	})
+	op := func(typ OpType, i int, text string) Op {
+		key := fmt.Sprintf("%04d", i)
+		o := Op{Type: typ, Collection: "app.bsky.feed.post", Rkey: &key}
+		if typ != OpTypeDelete {
+			o.Record = rmPostRecord(text)
+		}
+		return o
+	}
+	for batch := range 10 {
+		var ops []Op
+		for i := range 100 {
+			ops = append(ops, op(OpTypeCreate, batch*100+i, fmt.Sprint(i/2)))
+		}
+		mustApply(t, s, did, ops...)
+	}
+	mustApply(t, s, did, op(OpTypeCreate, 2000, "new"))
+	mustApply(t, s, did, op(OpTypeCreate, 2001, "new"), op(OpTypeCreate, 2002, "new too"), op(OpTypeCreate, 2003, "new too"))
+	mustApply(t, s, did, op(OpTypeUpdate, 2000, "newer"))
+	mustApply(t, s, did, op(OpTypeDelete, 2001, ""))
+	mustApply(t, s, did, op(OpTypeDelete, 500, ""))
+	checkLinks(t, s, did)
+	kinds := map[string]bool{}
+	for _, q := range maps.Clone(seen) { // EXPLAIN is seen too
+		verb, _, _ := strings.Cut(q.sql, " ")
+		kinds[verb] = true
+		var plan []struct{ Detail string }
+		if err := gdb.Raw("EXPLAIN QUERY PLAN "+q.sql, q.args...).Scan(&plan).Error; err != nil {
+			t.Fatalf("%s: %v", q.sql, err)
+		}
+		for _, step := range plan {
+			scans := strings.HasPrefix(step.Detail, "SCAN ") || strings.HasSuffix(step.Detail, "(did=?)")
+			if scans && q.sql != "DELETE FROM repeated_records WHERE did = ?" {
+				t.Errorf("%.150s: %s", q.sql, step.Detail)
+			}
+		}
+	}
+	if !kinds["SELECT"] || !kinds["UPDATE"] || !kinds["DELETE"] || len(seen) < 8 {
+		t.Errorf("only %d statements of the kinds %v", len(seen), kinds)
+	}
+}

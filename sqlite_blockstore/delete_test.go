@@ -23,9 +23,9 @@ func testBlocks(prefix string, n int) []carutil.Block {
 	return out
 }
 
-// DeleteMany deletes the blocks named, of this account only, in as few
+// DeleteRaw deletes the blocks named, of this account only, in as few
 // statements as it takes and in few different ones.
-func TestDeleteMany(t *testing.T) {
+func TestDeleteRaw(t *testing.T) {
 	d := openTestDB(t)
 	var statements []string
 	if err := d.Client().Callback().Raw().After("gorm:raw").Register("test:statements", func(tx *gorm.DB) {
@@ -43,11 +43,11 @@ func TestDeleteMany(t *testing.T) {
 			}
 		}
 		statements = nil
-		var cids []cbor.CID
+		var cids [][]byte
 		for _, b := range mine {
-			cids = append(cids, b.CID)
+			cids = append(cids, b.CID.Bytes())
 		}
-		if err := a.DeleteMany(t.Context(), cids); err != nil {
+		if err := a.DeleteRaw(t.Context(), cids); err != nil {
 			t.Fatal(err)
 		}
 		if want := (n + maxDeletes - 1) / maxDeletes; len(statements) != want {
@@ -79,7 +79,7 @@ func TestDeleteMany(t *testing.T) {
 
 // SQLite looks each block up by did and cid, also when its statistics say that
 // an account has so few blocks that the index on (did, rev) would do.
-func TestDeleteManyPlan(t *testing.T) {
+func TestDeleteRawPlan(t *testing.T) {
 	d := openTestDB(t)
 	for i := range 500 {
 		if err := New(t.Context(), fmt.Sprintf("did:plc:small%d", i), d).PutMany(testBlocks("small", 2)); err != nil {
