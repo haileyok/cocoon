@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -390,8 +391,14 @@ func TestDeleteAccountEventsAreWhole(t *testing.T) {
 
 			deleteTestAccount(t, s, &testAccount{Did: did, Password: "correct-horse-battery-staple"}, code)
 
-			if got := fmt.Sprint(eventTypesFor(t, s, did)); got != want {
+			if got := fmt.Sprint(replayedTypesFor(t, s, did)); got != want {
 				t.Errorf("replay for the deleted account = %s, want %s", got, want)
+			}
+			if err := s.removeDeletedEvents(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprint(eventTypesFor(t, s, did)); got != want {
+				t.Errorf("stored for the deleted account is %s, want %s", got, want)
 			}
 			if n := countWhere(t, s, "records", "did = ?", did); (n == 1) != persistFails {
 				t.Errorf("%d records are left", n)
@@ -526,7 +533,14 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 
 				// An account that comes back has no more events until it is
 				// activated.
-				if got, want := eventTypesFor(t, w.s, did), []string{firehose.TypeAccount, firehose.TypeIdentity}; !slices.Equal(got, want) {
+				want := []string{firehose.TypeAccount, firehose.TypeIdentity}
+				if got := replayedTypesFor(t, w.s, did); !slices.Equal(got, want) {
+					t.Errorf("a replay has the account's events %v, want the deletion and what came after it", got)
+				}
+				if err := w.s.removeDeletedEvents(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if got := eventTypesFor(t, w.s, did); !slices.Equal(got, want) {
 					t.Errorf("the account's events are %v, want the deletion and what came after it", got)
 				}
 				if n := countWhere(t, w.s, "event_records", "did = ?", other); n != 1 {
@@ -550,5 +564,101 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+// TestRemoveDeletedEvents: the events of deleted accounts from before their deletion
+// aren't replayed from then on, and go in the background, wherever they are among the
+// others. That can stop at any time, and leaves the events of an account that has come
+// back since.
+func TestRemoveDeletedEvents(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		w, _, _ := signedUp(t, signupDBs(t, backend)())
+		defer w.stopRelay()
+		s, ctx := w.s, t.Context()
+		page, batch := deletedEventsPage, accountDeletionBatch
+		deletedEventsPage, accountDeletionBatch = 7, 3
+		t.Cleanup(func() { deletedEventsPage, accountDeletionBatch = page, batch })
+
+		const gone, older, stays = "did:plc:goneaccountgoneaccount22", "did:plc:olderversionolderversion", "did:plc:staysaccountstaysaccount"
+		store := func(did string, n int) {
+			t.Helper()
+			for range n {
+				if err := s.evtpersister.Persist(ctx, &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		check := func(what string, types func(*testing.T, *Server, string) []string, want map[string]string) {
+			t.Helper()
+			for did, want := range want {
+				var got string
+				for _, typ := range types(t, s, did) {
+					got += typ[:1]
+				}
+				if got != want {
+					t.Errorf("%s of %s are %s, want %s", what, did, got, want)
+				}
+			}
+		}
+		for range 4 {
+			store(gone, 3)
+			store(stays, 2)
+			store(older, 1)
+		}
+		unlink := func(did string) {
+			t.Helper()
+			if err := s.unlinkAccount(ctx, did, &models.Repo{}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		unlink(gone)
+		unlink(older)
+		// An older version doesn't say from where on the events count.
+		if err := s.db.Exec(ctx, "UPDATE account_deletions SET events_before = NULL WHERE did = ?", nil, older).Error; err != nil {
+			t.Fatal(err)
+		}
+		check("the replayed events", replayedTypesFor, map[string]string{gone: "a", stays: "iiiiiiii", older: "iiiia"})
+		if err := s.removeDeletedEvents(ctx); err != nil {
+			t.Fatal(err)
+		}
+		check("before the rest is gone, the stored events", eventTypesFor, map[string]string{gone: "iiiiiiiiiiiia", older: "iiiia"})
+		if err := s.finishAccountDeletions(ctx); err != nil {
+			t.Fatal(err)
+		}
+		store(gone, 2)
+		want := map[string]string{gone: "aii", stays: "iiiiiiii", older: "a"}
+		check("the replayed events", replayedTypesFor, want)
+
+		// It stops after its first page, and goes on the next time.
+		stopped, stop := context.WithCancel(ctx)
+		if err := s.db.Client().Callback().Raw().After("gorm:raw").Register("test:stop", func(tx *gorm.DB) {
+			if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM event_records") {
+				stop()
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.removeDeletedEvents(stopped); !errors.Is(err, context.Canceled) {
+			t.Fatalf("stopped, it returned %v", err)
+		}
+		if err := s.db.Client().Callback().Raw().Remove("test:stop"); err != nil {
+			t.Fatal(err)
+		}
+		if n := countWhere(t, s, "account_deletions", "events_only"); n != 2 {
+			t.Fatalf("%d deletions are open after a stop, want 2", n)
+		}
+		check("after a stop, the replayed events", replayedTypesFor, want)
+		if err := s.removeDeletedEvents(ctx); err != nil {
+			t.Fatal(err)
+		}
+		check("the stored events", eventTypesFor, want)
+		if n := countWhere(t, s, "account_deletions", "true"); n != 0 {
+			t.Errorf("%d deletions are left", n)
+		}
+
+		// Deleted once more, after it came back.
+		unlink(gone)
+		check("the replayed events", replayedTypesFor, map[string]string{gone: "a", stays: "iiiiiiii"})
 	})
 }

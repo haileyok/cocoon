@@ -327,9 +327,15 @@ func (p *DbPersister) playbackPage(ctx context.Context, since int64) (last int64
 	return last, false, rows.Err()
 }
 
-// events reads the type and data of the events after since up to last.
+// ofDeletedAccount says whether an event of e is one from before its account was
+// deleted. The deletion's transaction hides them all at once, and they are removed
+// later.
+const ofDeletedAccount = "EXISTS (SELECT 1 FROM account_deletions d WHERE d.did = e.did AND e.seq < d.events_before)"
+
+// events reads the type and data of the events after since up to last, without
+// those of deleted accounts.
 func (p *DbPersister) events(ctx context.Context, since, last int64, work *yield.Work) (records []models.EventRecord, err error) {
-	rows, err := p.Db.WithContext(ctx).Raw("SELECT seq, type, data FROM event_records WHERE seq > ? AND seq <= ? ORDER BY seq", since, last).Rows()
+	rows, err := p.Db.WithContext(ctx).Raw("SELECT seq, type, data FROM event_records e WHERE seq > ? AND seq <= ? AND NOT "+ofDeletedAccount+" ORDER BY seq", since, last).Rows()
 	if err != nil {
 		return nil, err
 	}
