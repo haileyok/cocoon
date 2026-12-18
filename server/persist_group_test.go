@@ -4,24 +4,32 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"maps"
 	"math/rand/v2"
+	"net"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/logging"
 	"github.com/haileyok/cocoon/models"
 )
 
@@ -1088,4 +1096,184 @@ func testCommitGroupsWithEveryNthFailing(t *testing.T, nth int) {
 		}
 		checkLinks(t, s, did)
 	}
+}
+
+// Requests for the same account never share a transaction: the next one looks at the
+// repository when the one before is stored, or has failed. So of those that name the same
+// commit or record as the current one, the first that doesn't fail is stored, and the
+// others hear what is there now.
+func TestSwapsInCommitGroups(t *testing.T) {
+	const accounts, clients, rounds = 6, 5, 8
+	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
+	s.repoman = NewRepoMan(s)
+	commits, transactions := 0, 0
+	broadcast := s.evtpersister.Broadcast
+	s.evtpersister.Broadcast = func(e *firehose.Event) { commits++; broadcast(e) }
+	var dids []string
+	for i := range accounts {
+		acct := s.createTestAccount(t, fmt.Sprintf("a%d.pds.test", i))
+		s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+		mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: rmPostRecord("first")})
+		dids = append(dids, acct.Did)
+	}
+	s.evtpersister.AfterPersist = func() { transactions++ }
+	commits = 0
+	_, missing := blobRecord(t, "not uploaded")
+
+	current := func(did string) (root, record cbor.CID) {
+		var rec models.Record
+		if err := s.db.Client().Where("did = ? AND rkey = 'one'", did).First(&rec).Error; err != nil {
+			t.Error(err)
+		}
+		root, err := cbor.ParseCIDBytes(getRepo(t, s, did).Root)
+		if err != nil {
+			t.Error(err)
+		}
+		if record, err = cbor.ParseCIDString(rec.Cid); err != nil {
+			t.Error(err)
+		}
+		return root, record
+	}
+	var wg sync.WaitGroup
+	for a, did := range dids {
+		wg.Go(func() {
+			for round := range rounds {
+				root, record := current(did)
+				repo := mustRepoActor(t, s, did).Repo
+				byCommit := (a+round)%2 == 0
+				errs := make([]error, clients)
+				var all sync.WaitGroup
+				for c := range clients {
+					all.Go(func() {
+						op := Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: rmPostRecord(fmt.Sprint(round, " by ", c))}
+						if c == 0 {
+							op.Record = &missing
+						}
+						var swap *repoSwap
+						if byCommit {
+							swap = &repoSwap{key: cidutil.KeyOf(root)}
+						} else {
+							op.SwapRecord = &repoSwap{key: cidutil.KeyOf(record)}
+						}
+						_, errs[c] = s.repoman.applyWrites(t.Context(), repo, []Op{op}, swap, nil)
+					})
+				}
+				all.Wait()
+				root, record = current(did)
+				lost := "Commit was at " + root.String()
+				if !byCommit {
+					lost = "Record was at " + record.String()
+				}
+				stored := 0
+				for c, err := range errs {
+					switch {
+					case err == nil && c > 0:
+						stored++
+					case err != nil && c == 0 && strings.Contains(err.Error(), "Could not find blob"):
+					case err != nil && errors.Is(err, errInvalidSwap) && err.Error() == lost:
+					default:
+						t.Errorf("client %d: %v, want nil or %q", c, err, lost)
+					}
+				}
+				if stored != 1 {
+					t.Errorf("%d of the requests with the same swap were stored", stored)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if commits != accounts*rounds || transactions >= commits {
+		t.Errorf("%d commits in %d transactions, want %d in fewer", commits, transactions, accounts*rounds)
+	}
+	for _, did := range dids {
+		checkLinks(t, s, did)
+	}
+}
+
+// At shutdown the requests that wait for each other are stored and answered.
+func TestCommitGroupsAtShutdown(t *testing.T) {
+	const clients = 24
+	s := newServerFromArgsWithLogger(t, "test", logging.New(io.Discard, slog.LevelInfo))
+	type client struct {
+		did    string
+		header string
+	}
+	var all []client
+	for i := range clients {
+		acct := s.createTestAccount(t, fmt.Sprintf("a%d.pds.test", i))
+		s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+		all = append(all, client{acct.Did, sessionHeader(t, s, acct.Did)["Authorization"]})
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.listen = func(context.Context, string) (net.Listener, error) { return ln, nil }
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx) }()
+
+	answered := make([][]string, clients)
+	web := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: clients}}
+	defer web.CloseIdleConnections()
+	var wg sync.WaitGroup
+	var posts atomic.Int64
+	for i, c := range all {
+		wg.Go(func() {
+			for n := 0; ; n++ {
+				body := fmt.Sprintf(`{"repo":%q,"collection":"app.bsky.feed.post","record":{"$type":"app.bsky.feed.post","text":"%d","createdAt":"2026-01-01T00:00:00Z"}}`, c.did, n)
+				r, err := http.NewRequest("POST", "http://"+ln.Addr().String()+"/xrpc/com.atproto.repo.createRecord", strings.NewReader(body))
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				r.Header.Set("Authorization", c.header)
+				r.Header.Set("Content-Type", "application/json")
+				resp, err := web.Do(r)
+				if err != nil {
+					if ctx.Err() == nil {
+						t.Error(err)
+					}
+					return
+				}
+				var out struct{ URI string }
+				err = json.NewDecoder(resp.Body).Decode(&out)
+				resp.Body.Close()
+				if resp.StatusCode != 200 || err != nil {
+					t.Errorf("a post got %d, %v", resp.StatusCode, err)
+					return
+				}
+				answered[i] = append(answered[i], out.URI)
+				posts.Add(1)
+			}
+		})
+	}
+	for start := time.Now(); posts.Load() < 300 && time.Since(start) < 30*time.Second; {
+		time.Sleep(time.Millisecond)
+	}
+	stop()
+	wg.Wait()
+	if err := <-done; err != nil {
+		t.Error(err)
+	}
+	for i, c := range all {
+		var stored []string
+		if err := s.db.Client().Raw("SELECT 'at://' || did || '/' || nsid || '/' || rkey FROM records WHERE did = ?", c.did).Scan(&stored).Error; err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(stored)
+		slices.Sort(answered[i])
+		if !slices.Equal(stored, answered[i]) {
+			t.Errorf("%s has %d records, and was told of %d", c.did, len(stored), len(answered[i]))
+		}
+	}
+	q := &s.evtpersister.queue
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.led || len(q.waiting) > 0 {
+		t.Errorf("%d commits still wait", len(q.waiting))
+	}
+	t.Logf("%d posts", posts.Load())
 }
