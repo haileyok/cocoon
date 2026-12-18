@@ -166,6 +166,8 @@ type actor struct {
 	access string
 	// oauth, when set, makes the actor's requests over a DPoP OAuth session.
 	oauth *dpopSession
+
+	password string
 }
 
 func (a *actor) auth() map[string]string {
@@ -220,7 +222,7 @@ func (p *spacePDS) createActor(name string) *actor {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &actor{name: name, did: acct.Did, pds: p, key: key, kem: kem, access: sess.AccessToken}
+	return &actor{name: name, did: acct.Did, pds: p, key: key, kem: kem, access: sess.AccessToken, password: acct.Password}
 }
 
 // xres is an XRPC response.
