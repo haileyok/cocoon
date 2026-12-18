@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
@@ -51,8 +52,11 @@ func TestSigninFailuresLookAlike(t *testing.T) {
 		{"unknown email", "nobody@pds.test", "wrong"},
 	}
 	took := make([]time.Duration, len(tries))
+	differs := func(d time.Duration) bool { return d < took[0]*2/3 || d > took[0]*3/2 }
 	var location, page string
-	for round := range 2 {
+	// The fastest try counts, since other programs only ever add time. They can
+	// hold up all of them, so in doubt there are more.
+	for round := 0; round < 2 || round < 20 && slices.ContainsFunc(took, differs); round++ {
 		for i, try := range tries {
 			s.loginLimits = loginLimiter{}
 			start := time.Now()
@@ -70,7 +74,7 @@ func TestSigninFailuresLookAlike(t *testing.T) {
 		}
 	}
 	for i, try := range tries {
-		if took[i] < took[0]/2 {
+		if differs(took[i]) {
 			t.Errorf("%s was refused in %v, a wrong password in %v", try.name, took[i], took[0])
 		}
 	}
