@@ -96,31 +96,26 @@ func ask(t *testing.T, addr string) {
 // Work that leaves half of the processors to others doesn't stop.
 func TestFewDontYield(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
-	yields := func(n int) bool {
-		all := make([]Work, n)
-		for i := range all {
-			all[i] = Begin()
-			defer all[i].End()
+	var all []Work
+	for n := 1; n <= 4; n++ {
+		all = append(all, Begin())
+		defer all[n-1].End()
+		w := &all[0]
+		w.turn = time.Now().Add(time.Minute)
+		if w.due() {
+			t.Errorf("%d of four yield before their turn is over", n)
 		}
-		for bells.Get() != nil {
+		w.turn = time.Now().Add(-time.Hour)
+		if due := w.due(); due != (n > 2) {
+			t.Errorf("%d of four yield: %t", n, due)
+		} else if !due && time.Since(w.turn) > time.Minute {
+			t.Errorf("%d of four have no new turn", n)
 		}
-		time.Sleep(2 * Interval)
-		all[0].Often()
-		b := bells.Get()
-		if b != nil {
-			bells.Put(b)
-		}
-		return b != nil
-	}
-	if yields(2) {
-		t.Error("two of four yielded")
-	}
-	for range 20 { // a pool may forget what it gets
-		if yields(3) {
-			return
+		w.turn = time.Now().Add(-time.Hour)
+		if w.Often(); time.Since(w.turn) > time.Minute {
+			t.Errorf("%d of four have no new turn after others went on", n)
 		}
 	}
-	t.Error("three of four didn't yield")
 }
 
 func TestNow(t *testing.T) {

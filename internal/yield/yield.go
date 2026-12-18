@@ -36,13 +36,21 @@ func (w *Work) End() { working.Add(-1) }
 // first, unless at least half of the processors are left for them anyway. If not, it takes
 // about 20 ns.
 func (w *Work) Often() {
+	if w.due() {
+		Now()
+		w.turn = time.Now()
+	}
+}
+
+func (w *Work) due() bool {
 	if time.Since(w.turn) < Interval {
-		return
+		return false
 	}
 	if 2*working.Load() > int64(runtime.GOMAXPROCS(0)) {
-		Now()
+		return true
 	}
 	w.turn = time.Now()
+	return false
 }
 
 // Now lets all goroutines go on that can, and all whose requests or answers have arrived.
