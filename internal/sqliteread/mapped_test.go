@@ -300,6 +300,29 @@ func diskFaults(t testing.TB) int64 {
 	return int64(r.Majflt)
 }
 
+// TestMappingCountsAsUse: the system mustn't be told how the mapping is read (MADV_RANDOM,
+// MADV_SEQUENTIAL). It then ignores that a page was used through it, and when memory is
+// short, it drops the pages that every query needs before any others.
+func TestMappingCountsAsUse(t *testing.T) {
+	_, _, p := newDB(t)
+	m, _ := mapDB(t, p)
+	b, err := os.ReadFile("/proc/self/smaps")
+	if err != nil {
+		t.Skip(err)
+	}
+	_, ours, found := strings.Cut(string(b), fmt.Sprintf("\n%x-", uintptr(unsafe.Pointer(m.m.base))))
+	_, flags, listed := strings.Cut(ours, "VmFlags:")
+	if !found || !listed {
+		t.Skip("smaps doesn't have the mapping's flags")
+	}
+	flags, _, _ = strings.Cut(flags, "\n")
+	for _, f := range strings.Fields(flags) {
+		if f == "rr" || f == "sr" {
+			t.Errorf("the mapping's flags are%s", flags)
+		}
+	}
+}
+
 // TestMappingGivesWay: when the system has dropped much of the file, so that faults read
 // from the disk, the mapping is over. Queries that are at work then go on, with the right
 // rows, and later ones read with system calls. Faults alone change nothing, and neither do

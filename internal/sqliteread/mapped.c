@@ -165,9 +165,9 @@ int cocoon_map(int fd, cocoon_mapping **out) {
 		free(m);
 		return err;
 	}
-	// A fault that does read from the disk shall read its own page only. The system would
-	// read 128 KB or more otherwise, and drop as much when memory is short.
-	madvise(p, len, MADV_RANDOM);
+	// No madvise. With MADV_RANDOM or MADV_SEQUENTIAL Linux ignores that a page was used
+	// through the mapping (vma_has_recency), takes the whole file for unused since it was
+	// read at the start, and drops it first when memory is short.
 	struct rusage r;
 	getrusage(RUSAGE_SELF, &r);
 	struct timespec t;
