@@ -49,6 +49,7 @@ type config struct {
 	wal         string
 	window      string
 	keep        string
+	exports     int
 	signOnce    bool
 }
 
@@ -81,6 +82,7 @@ func main() {
 	flag.StringVar(&cfg.window, "window", "", "when the measured time starts, write \"SERVER-PID SECONDS OUT\" to this file, for instructions.sh")
 	flag.BoolVar(&cfg.signOnce, "sign-once", false, "spaces/mixed: sign once per credential and repo and send that with each request, as the reference's client does, instead of signing each request")
 	flag.StringVar(&cfg.keep, "keep", "", "pt:refresh, pt:oauth: take the sessions that the run before left in this file, and leave them there again, for several runs on one server")
+	flag.IntVar(&cfg.exports, "beside-exports", 0, "this many more clients export the largest repos over and over; they count as beside.getRepo, not among the requests")
 	flag.Parse()
 
 	seed, err := pclient.LoadSeed(cfg.seedPath)
@@ -110,8 +112,13 @@ func main() {
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
+		var beside sync.WaitGroup
+		for i := range cfg.exports {
+			beside.Go(func() { lg.keepExporting(runCtx, i) })
+		}
 		run(runCtx)
 		cancel() // a run that ends by itself
+		beside.Wait()
 		close(done)
 	}()
 	// The measured window starts after the warmup, on the same workers and

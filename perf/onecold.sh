@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# onecore.sh's table for 100,000 accounts whose data isn't in memory: getRecord, full pages
+# of listRecords and createRecord, 32 clients, each server with 12 GB for itself and the page cache.
+# Every server gets the same requests in the same order from the same state, so that none
+# has more in memory only because it was faster.
+#
+#   perf/onecold.sh TAG ROUNDS LABEL=BINARY...        inside bench.sh; labels full* run with SYNCHRONOUS_FULL
+#
+# Environment: CORES, NOREF, FROM, LINES_ as in onecore.sh, and
+#   GETS, LISTS, CREATES   how many requests of each (default 15000, 4000, 4000)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $# -ge 3 ]] || { sed -n 2,12p "$0"; exit 2; }
+[[ -n ${COCOON_BENCH:-} ]] || { echo "only inside bench.sh" >&2; exit 1; }
+tag=$1 rounds=$2; shift 2
+cores=${CORES:-1} S=$HOME/cocoon-perf/scale K=$HOME/cocoon-perf/perf-profile
+export PERF_DIR=${ONE_DIR:-$HOME/cocoon-perf/passthrough/one} NET_NAME=onecore LIVE_DIR=$S/live MEM_LIMIT=12G WRITE_MB=200
+export CPUS=12-$((11 + cores)) LOAD_CPUS=$((12 + (cores > 2 ? cores : 2)))-23,$((36 + (cores > 2 ? cores : 2)))-47
+export RUN_DIR=$PERF_DIR/run DUR=400s WARMUP=0s FROM=${FROM:-1}
+mkdir -p "$PERF_DIR/bin" "$PERF_DIR/snapshots"
+for x in abstat appviewstub loadgen plcstub s3stub snapsync; do go build -o "$PERF_DIR/bin/$x" "./perf/$x"; done
+coc=cocoon-100k-checked
+for s in $coc ref-100k; do ln -sfn "$(readlink -f "$S/snapshots/$s")" "$PERF_DIR/snapshots/$s"; done
+lines=''
+for l in "getRecord-cold|cold-gets|32|-keys=$K/run/keys-100k.txt|-n=${GETS:-15000}" \
+	"listRecords50-cold|cold-lists|32|-keys=$K/run/lists-50.txt|-n=${LISTS:-4000}" \
+	"createRecord-cold|same-creates|32|-n=${CREATES:-4000}"; do
+	[[ ${l%%|*} =~ ${LINES_:-.} ]] && lines+=" $l"
+done
+args=() out=$RUN_DIR/results/$tag
+[[ ${NOREF:-} ]] || args+=(ref=ref@ref-100k)
+for b in "$@"; do
+	[[ -x ${b#*=} ]] || { echo "no build ${b#*=}" >&2; exit 1; }
+	args+=("$b@$coc")
+	[[ $b != full* ]] || declare -x "ENV_${b%%=*}=COCOON_SQLITE_SYNCHRONOUS_FULL=true"
+done
+perf/net.sh stop
+trap 'perf/net.sh stop' EXIT
+date -u +"%FT%TZ, server on CPUs $CPUS, load on $LOAD_CPUS, $MEM_LIMIT"
+perf/net.sh env BY=lines.sh FROM="$FROM" HOOK="$PWD/perf/evict.sh" perf/pt.sh "$tag" "$rounds" "$lines" "${args[@]}"
+python3 -I perf/lines.py "$out" | tee "$out.md"

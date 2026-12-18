@@ -5,7 +5,7 @@
 #
 #   perf/net.sh env BY=lines.sh perf/pt.sh TAG ROUNDS "LINE..." LABEL=BINARY[@SNAPSHOT]...
 #
-# LINE is NAME/WORKLOAD/CLIENTS[/FLAG...], e.g. getBlob/pt:getblob/32/-blob-bytes=500000.
+# LINE is NAME|WORKLOAD|CLIENTS[|FLAG...], e.g. getBlob|pt:getblob|32|-blob-bytes=500000.
 # The lines run in the order given, so put those that write last. The order of the
 # builds flips every round.
 #
@@ -31,6 +31,7 @@ run() {
 	if [[ $bin == ref ]]; then
 		server=run-ref.sh name=ref wal=$PERF_DIR/state/data/sequencer.sqlite-wal metrics=
 		export REF_ENV=${!envvar-$DEFAULT_REF_ENV}
+		[[ $REF_ENV != *GC_FILE=* ]] || metrics=file:$(sed 's/.*GC_FILE=\([^ ]*\).*/\1/' <<<"$REF_ENV")
 	else
 		export COCOON_BIN=$bin COCOON_ENV=${!envvar-$DEFAULT_ENV}
 	fi
@@ -46,7 +47,7 @@ run() {
 	local line
 	for line in $LINES_; do
 		local part
-		IFS=/ read -ra part <<<"$line"
+		IFS="|" read -ra part <<<"$line"
 		[[ -z ${!onlyvar:-} || ${part[0]} =~ ${!onlyvar} ]] || continue
 		"${pin[@]}" "$PERF_DIR/bin/loadgen" -workload "${part[1]}" -concurrency "${part[2]}" -warmup "${WARMUP:-1s}" -duration "${DUR:-5s}" \
 			-pds "http://127.0.0.1:$PORT" -plc "http://127.0.0.1:$PLC_PORT" -metrics "$metrics" -keep "$KEEP" \

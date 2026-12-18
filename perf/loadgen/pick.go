@@ -181,6 +181,17 @@ func (lg *loadgen) runColdExports(ctx context.Context) {
 	})
 }
 
+// keepExporting downloads one large repo after another until ctx is done.
+func (lg *loadgen) keepExporting(ctx context.Context, i int) {
+	for ; ctx.Err() == nil; i++ {
+		a := lg.big[i%len(lg.big)]
+		start := time.Now()
+		if _, err := lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.sync.getRepo", Params: url.Values{"did": {a.DID}}}, nil); err == nil {
+			lg.stats.recordPart("beside.getRepo", time.Since(start))
+		}
+	}
+}
+
 // runEach has the workers do fn once for each of 0 to n-1, and then returns.
 func (lg *loadgen) runEach(ctx context.Context, n int, fn func(ctx context.Context, r *rand.Rand, i int)) {
 	var next atomic.Int64

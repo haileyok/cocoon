@@ -30,6 +30,7 @@ type serverSample struct {
 	uptimeS      float64
 	gomaxprocs   float64
 	hasRuntimeMs bool
+	hasGC        bool // only the collector's time and cycles
 }
 
 // serverWatch measures the server process between start and stop.
@@ -108,6 +109,10 @@ func (w *serverWatch) stop(ok int64) map[string]float64 {
 			out["gcCPUShare"] = (last.gcCPUS - w.first.gcCPUS) / cpu
 		}
 	}
+	if last.hasGC && w.first.hasGC && cpu > 0 {
+		out["gcCyclesPerSec"] = (last.gcCycles - w.first.gcCycles) / wall
+		out["gcCPUShare"] = (last.gcCPUS - w.first.gcCPUS) / cpu
+	}
 	return out
 }
 
@@ -133,7 +138,11 @@ func (w *serverWatch) sample() serverSample {
 		}
 	}
 	s.deviceWrites = deviceWrites(filepath.Dir(w.walPath))
-	if w.metrics != "" {
+	if file, ok := strings.CutPrefix(w.metrics, "file:"); ok { // perf/refgc.cjs
+		b, _ := os.ReadFile(file)
+		_, err := fmt.Sscan(string(b), &s.gcCPUS, &s.gcCycles)
+		s.hasGC = err == nil
+	} else if w.metrics != "" {
 		w.memStats(&s)
 	}
 	return s

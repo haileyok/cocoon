@@ -11,12 +11,13 @@
 #   LINES_   which lines of the list below, by a regular expression on NAME (default all)
 #   CLIENTS  default "1 32"
 #   NOREF    1 to leave the reference out
+#   REFGC    1 to run the reference a second time, as refgc, and count its collector's time
 #   DUR, WARMUP, FROM   as in lines.sh
 #   ANSWERS  1 to ask each server the same things first and compare the answers (answers.py)
 #   TRIAL    1 for a try outside the queue, in memory on the shared cores: its figures mean nothing
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ $# -ge 3 ]] || { sed -n 2,19p "$0"; exit 2; }
+[[ $# -ge 3 ]] || { sed -n 2,20p "$0"; exit 2; }
 tag=$1 rounds=$2; shift 2
 cores=${CORES:-1}
 export PERF_DIR=${ONE_DIR:-$HOME/cocoon-perf/passthrough/one}
@@ -32,31 +33,41 @@ mkdir -p "$PERF_DIR/bin" "$PERF_DIR/snapshots"
 for x in abstat appviewstub loadgen plcstub s3stub snapsync; do go build -o "$PERF_DIR/bin/$x" "./perf/$x"; done
 for s in cocoon-2kc ref-2kc; do ln -sfn "$HOME/cocoon-perf/scale/snapshots/$s" "$PERF_DIR/snapshots/$s"; done
 
-# NAME WORKLOAD FLAGS; * marks what writes, which the FULL builds run too.
-list='getRecord        op:repo.getRecord
-listRecords50    op:repo.listRecords
-OAuth-getSession pt:oauth.getSession /-sessions=32
-timeline         pt:timeline
-unreadCount      pt:unread
-getBlob500       pt:getblob /-blob-bytes=500000
-getRepo          op:getRepo
-*createRecord    creates
-*refreshSession  pt:refresh
-*OAuth-refresh   pt:oauth.refresh /-sessions=32
-*upload100       pt:upload /-blob-bytes=100000
-*upload500       pt:upload /-blob-bytes=500000
-*day             pt:day
-*mixed           mixed /-sign-once'
+# NAME WORKLOAD CLIENTS FLAGS; * marks what writes, which the FULL builds run too; - for $CLIENTS.
+list='getRecord        op:repo.getRecord   -
+listRecords50    op:repo.listRecords -
+OAuth-getSession pt:oauth.getSession - |-sessions=32
+timeline         pt:timeline         -
+unreadCount      pt:unread           -
+getBlob500       pt:getblob          - |-blob-bytes=500000
+getRepo          op:getRepo          -
+getRecord-beside-export op:repo.getRecord 1 |-beside-exports=1
+*createRecord    creates             -
+*createRecord-beside-export creates  1 |-beside-exports=1
+*refreshSession  pt:refresh          -
+*OAuth-refresh   pt:oauth.refresh    - |-sessions=32
+*upload100       pt:upload           - |-blob-bytes=100000
+*upload500       pt:upload           - |-blob-bytes=500000
+*day             pt:day              -
+*mixed           mixed               - |-sign-once
+*firehose100     pt:fanout           8 |-writers=8|-consumers=100
+*firehose1000    pt:fanout           8 |-writers=8|-consumers=1000
+*firehose1000-20-a-second pt:fanout  8 |-writers=8|-consumers=1000|-write-rate=20'
 lines='' writes=''
-while read -r name workload flags; do
+while read -r name workload clients flags; do
 	[[ $name != \** ]] || writes+="|${name#\*}"
 	name=${name#\*}
 	[[ $name =~ ${LINES_:-.} ]] || continue
-	for c in ${CLIENTS:-1 32}; do lines+=" $name/$workload/$c$flags"; done
+	[[ $clients != - ]] || clients=${CLIENTS:-1 32}
+	for c in $clients; do lines+=" $name|$workload|$c$flags"; done
 done <<<"$list"
 
 args=() out=$RUN_DIR/results/$tag
 [[ ${NOREF:-} ]] || args+=(ref=ref@ref-2kc)
+if [[ ${REFGC:-} ]]; then
+	args+=(refgc=ref@ref-2kc)
+	export ENV_refgc="NODE_OPTIONS=--require=$PWD/perf/refgc.cjs GC_FILE=$RUN_DIR/gc"
+fi
 for b in "$@"; do
 	[[ -x ${b#*=} ]] || { echo "no build ${b#*=}" >&2; exit 1; }
 	args+=("$b@cocoon-2kc")

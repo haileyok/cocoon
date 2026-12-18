@@ -36,7 +36,10 @@ num = lambda x: f"{x:,.0f}" if x >= 100 else f"{x:.1f}" if x >= 10 else f"{x:.2f
 print("| request | clients | build | per s | times ref | CPU ms | CPU ratio | p50 ms | p99 ms | max ms | core busy | KB an answer | GC % | spread % | runs |")
 print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 errors = []
+fans = [k for k in order if any("fanout.deliveriesPerSec" in (j.get("extra") or {}) for l in labels for j in runs.get((*k, l), []))]
 for name, clients in order:
+    if (name, clients) in fans:
+        continue
     base = runs.get((name, clients, ref))
     base = base and figures(base)
     for l in labels:
@@ -53,5 +56,21 @@ for name, clients in order:
               f"| {num(f['p50'])} | {num(f['p99'])} | {num(f['max'])} | {f['cores']:.2f} | {num(f['kb'])} | {f['gc']:.1f} | {f['spread']:.0f} | {f['n']} |")
         if f["errors"]:
             errors.append(f"{name} {clients} {l}: {f['errors']} errors, " + str([m for j in js for o in j["ops"] for m in (o.get("errorMsgs") or {}).items()][:2]))
+if fans:
+    print("\n| consumers | build | writes per s | times ref | events per s | times ref | CPU us an event | CPU ratio | delay p50 ms | p99 ms | max ms | core busy | lost | runs |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+for name, clients in fans:
+    base = None
+    for l in labels:
+        js = runs.get((name, clients, l))
+        if not js:
+            continue
+        x = lambda k: statistics.median([j["extra"].get("fanout." + k, 0) for j in js])
+        f = [statistics.median([j["okPerSec"] for j in js]), x("deliveriesPerSec"), x("cpuUsPerDelivery")]
+        base = f if l == ref else base
+        by = [f"**{v:.1f}**" if base and l != ref else "" for v in ((f[0] / base[0], f[1] / base[1], base[2] / f[2]) if base and min(*base, *f) else (0, 0, 0))]
+        print(f"| {name} | {l} | {num(f[0])} | {by[0]} | {num(f[1])} | {by[1]} | {num(f[2])} | {by[2]} | {num(x('lagMs.p50'))} | {num(x('lagMs.p99'))} | {num(x('lagMs.max'))} "
+              f"| {statistics.median([j['server']['cpuCores'] for j in js]):.2f} | {sum(sum((j['extra'].get('fanout.lostConsumers') or {}).values()) for j in js)} | {len(js)} |")
+        errors += [f"{name} {l}: {j['totalErrors']} errors" for j in js if j["totalErrors"]]
 print()
 print("\n".join(errors) or "0 errors")
