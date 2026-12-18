@@ -90,6 +90,7 @@ func newTestServer(t *testing.T) *Server {
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
+		&models.RecentBlocks{},
 		&models.RepeatedRecord{},
 		&models.Record{},
 		&models.PublicBlobRef{},

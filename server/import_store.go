@@ -99,6 +99,10 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 			if res.RowsAffected != 1 {
 				return errImportConflict
 			}
+			// If there is a row still, it is a damaged one of the old repo.
+			if err := tx.Exec(ctx, "DELETE FROM recent_blocks WHERE did = ?", nil, did).Error; err != nil {
+				return err
+			}
 			if err := tx.Save(ctx, &models.PublicBlobIndex{Did: did, Complete: true, Rev: rev}, nil).Error; err != nil {
 				return err
 			}
@@ -175,6 +179,13 @@ func (s *Server) followHead(ctx context.Context, did string, blocksOnly bool) er
 	r := &repoRows{s: s, ctx: ctx, did: did}
 	if repo.Did == "" {
 		return r.finish() // the account is gone, and its deletion removes the rows
+	}
+	// A later version may have gone on with this repo since the import, or before it.
+	if err := s.unpackRecentBlocks(ctx, s.db, did); err != nil {
+		return fmt.Errorf("moving the recent blocks: %w", err)
+	}
+	if err := s.db.Raw(ctx, "SELECT did, root, rev FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
+		return fmt.Errorf("reading the head: %w", err)
 	}
 	head := &headTree{repoRows: r, store: sqlite_blockstore.NewReadOnly(ctx, did, s.db)}
 	rev := ""

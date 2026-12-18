@@ -9,6 +9,7 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/recentblocks"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
@@ -108,6 +109,12 @@ func (s *Server) importRepo(ctx context.Context, urepo *models.RepoActor, b []by
 		return err
 	}
 	defer unlock()
+	if err := s.unpackRecentBlocks(ctx, s.db, did); errors.Is(err, recentblocks.ErrDamaged) {
+		// Nobody can read the old repo any more, and this replaces it.
+		logger.Error("the last blocks of a repo are damaged; importing another one all the same", "did", did, "error", err)
+	} else if err != nil {
+		return fmt.Errorf("moving the recent blocks: %w", err)
+	}
 	// Anything may have changed while this waited.
 	if urepo, err = s.sameImportTarget(ctx, urepo); err != nil {
 		return err

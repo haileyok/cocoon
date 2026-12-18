@@ -58,6 +58,7 @@ func testJWK(t *testing.T, key any, private bool, members map[string]any) map[st
 }
 
 func TestSpaceAttestationKeySelection(t *testing.T) {
+	all := t
 	a := newAttestNet(t)
 	newEC := func() *ecdsa.PrivateKey {
 		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -127,7 +128,9 @@ func TestSpaceAttestationKeySelection(t *testing.T) {
 			meta: map[string]any{"scope": nil, "dpop_bound_access_tokens": nil, "token_endpoint_auth_method": "none"}, ok: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			clientID, _ := attestRoutesApp(t, func(base string) map[string]any {
+			// Its server runs until the last case is done. The next one could get its
+			// port otherwise, and with it the keys that are kept for this address.
+			clientID, _ := attestRoutesApp(all, func(base string) map[string]any {
 				md := attestClientMetadata(base+"/client-metadata.json", map[string]any{"jwks": map[string]any{"keys": tc.keys}})
 				for k, v := range tc.meta {
 					if v == nil {

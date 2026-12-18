@@ -293,6 +293,9 @@ var spaceURIColumns = []struct {
 // where the column has no index (space_record_oplogs.uri), which on a real
 // PDS takes hours.
 func migrateSpaceURIs(db *gorm.DB, logger *slog.Logger) error {
+	if err := indexAlphaSpaceURIs(db, logger); err != nil {
+		return err
+	}
 	return db.Transaction(func(tx *gorm.DB) error {
 		for _, c := range spaceURIColumns {
 			if !tx.Migrator().HasTable(c.model) {
@@ -316,6 +319,54 @@ func migrateSpaceURIs(db *gorm.DB, logger *slog.Logger) error {
 	})
 }
 
+// indexAlphaSpaceURIs makes the partial indexes that tell rewriteSpaceURIColumn at once
+// that there is nothing to do, as there is as a rule. Without them each start would read
+// the whole tables to find that out. An older version keeps them up to date, too.
+//
+// Making them reads the tables once. Each is there to stay as soon as it is made, so a
+// start that is killed goes on with the next one.
+func indexAlphaSpaceURIs(db *gorm.DB, logger *slog.Logger) error {
+	told := false
+	for _, c := range spaceURIColumns {
+		if c.json || !db.Migrator().HasTable(c.model) {
+			continue
+		}
+		table, name, err := alphaIndex(db, c.model, c.column)
+		if err != nil {
+			return err
+		}
+		if db.Migrator().HasIndex(c.model, name) {
+			continue
+		}
+		if !told {
+			var spaces []string
+			if err := db.Model(&models.Space{}).Limit(1).Pluck("uri", &spaces).Error; err != nil {
+				return err
+			}
+			if told = true; len(spaces) > 0 {
+				logger.Info("looking for space uris in the old format; this happens once and can take minutes on a slow disk")
+			}
+		}
+		if err := db.Exec(fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s) WHERE %s",
+			quoteCol(db, name), quoteCol(db, table), quoteCol(db, c.column), isAlphaURI(quoteCol(db, c.column)))).Error; err != nil {
+			return fmt.Errorf("%T.%s: %w", c.model, c.column, err)
+		}
+	}
+	return nil
+}
+
+func alphaIndex(db *gorm.DB, model any, column string) (table, name string, err error) {
+	stmt := &gorm.Statement{DB: db}
+	if err := stmt.Parse(model); err != nil {
+		return "", "", err
+	}
+	return stmt.Schema.Table, "idx_" + stmt.Schema.Table + "_alpha_" + column, nil
+}
+
+// isAlphaURI has to be the same in the index and in the query, or the query doesn't use
+// the index.
+func isAlphaURI(col string) string { return col + " LIKE 'at://did:%'" }
+
 // rewriteSpaceURIColumn rewrites a column whose values are space URIs or
 // space record URIs: at://{authority}/space/{rest} becomes
 // at:space/{authority}/{rest}. With s the column and i the position of the
@@ -323,8 +374,8 @@ func migrateSpaceURIs(db *gorm.DB, logger *slog.Logger) error {
 // substr(s, 6, i-1), "space/" is substr(s, 6+i, 6) and the rest starts at
 // 12+i.
 func rewriteSpaceURIColumn(tx *gorm.DB, model any, column string) (int64, error) {
-	stmt := &gorm.Statement{DB: tx}
-	if err := stmt.Parse(model); err != nil {
+	table, _, err := alphaIndex(tx, model, column)
+	if err != nil {
 		return 0, err
 	}
 	instr := "instr"
@@ -333,11 +384,10 @@ func rewriteSpaceURIColumn(tx *gorm.DB, model any, column string) (int64, error)
 	}
 	col := quoteCol(tx, column)
 	slash := fmt.Sprintf("%s(substr(%s, 6), '/')", instr, col)
-	sql := fmt.Sprintf(
+	res := tx.Exec(fmt.Sprintf(
 		"UPDATE %s SET %s = 'at:space/' || substr(%s, 6, %s - 1) || '/' || substr(%s, 12 + %s) "+
-			"WHERE %s LIKE 'at://did:%%' AND %s > 0 AND substr(%s, 6 + %s, 6) = 'space/'",
-		quoteCol(tx, stmt.Schema.Table), col, col, slash, col, slash, col, slash, col, slash)
-	res := tx.Exec(sql)
+			"WHERE %s AND %s > 0 AND substr(%s, 6 + %s, 6) = 'space/'",
+		quoteCol(tx, table), col, col, slash, col, slash, isAlphaURI(col), slash, col, slash))
 	return res.RowsAffected, res.Error
 }
 

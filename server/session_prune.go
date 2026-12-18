@@ -12,7 +12,8 @@ const (
 	sessionPruneInterval = time.Hour
 	// sessionPruneBatchSize is the most rows one statement deletes.
 	sessionPruneBatchSize = 500
-	// lostTokensPage is how many refresh tokens pruneLostRefreshTokens reads at once.
+	// lostTokensPage is how many refresh tokens pruneLostRefreshTokens reads at once,
+	// and how many app passwords pruneLostAppPasswords.
 	lostTokensPage = 1000
 )
 
@@ -25,6 +26,11 @@ func (s *Server) sessionPruneRoutine(ctx context.Context) {
 		s.logger.Error("pruning refresh tokens without a session", "error", err)
 	} else if n > 0 {
 		s.logger.Info("pruned refresh tokens without a session", "count", n)
+	}
+	if n, err := s.pruneLostAppPasswords(ctx); err != nil && ctx.Err() == nil {
+		s.logger.Error("pruning app passwords without an account", "error", err)
+	} else if n > 0 {
+		s.logger.Info("pruned app passwords without an account", "count", n)
 	}
 	for {
 		n, err := s.pruneSessions(ctx, time.Now())
@@ -127,6 +133,40 @@ func (s *Server) pruneLostRefreshTokens(ctx context.Context) (int64, error) {
 		})
 		if total += n; err != nil {
 			return total, err
+		}
+	}
+}
+
+// pruneLostAppPasswords deletes the app passwords whose account is gone, and returns how
+// many that was. Only a version that didn't know of them leaves some, when it deletes an
+// account, so it is enough to look once after a start. They are of no use to anyone
+// until then: signing in begins with the account, and one that is made again with that
+// DID starts without them.
+func (s *Server) pruneLostAppPasswords(ctx context.Context) (int64, error) {
+	var total int64
+	var last models.AppPassword
+	for {
+		var page []struct {
+			Did, Name string
+			Lost      bool
+		}
+		if err := s.db.Raw(ctx, "SELECT did, name, NOT EXISTS (SELECT 1 FROM repos r WHERE r.did = p.did) AS lost "+
+			"FROM app_passwords p WHERE (did, name) > (?, ?) ORDER BY did, name LIMIT ?", nil,
+			last.Did, last.Name, lostTokensPage).Scan(&page).Error; err != nil {
+			return total, err
+		}
+		if len(page) == 0 {
+			return total, nil
+		}
+		last.Did, last.Name = page[len(page)-1].Did, page[len(page)-1].Name
+		for _, p := range page {
+			if !p.Lost {
+				continue
+			}
+			n, err := s.db.Do(ctx, "DELETE FROM app_passwords WHERE did = ? AND name = ? AND NOT EXISTS (SELECT 1 FROM repos WHERE did = ?)", p.Did, p.Name, p.Did)
+			if total += n; err != nil {
+				return total, err
+			}
 		}
 	}
 }
