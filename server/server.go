@@ -1043,6 +1043,7 @@ var replacedIndexes = []struct {
 }{
 	{&models.Session{}, "idx_sessions_did", "idx_sessions_did_app_password"},
 	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_did", "idx_session_refresh_tokens_did_session"},
+	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_expires_at", "idx_session_refresh_tokens_used"},
 }
 
 // dropReplacedIndexes drops replacedIndexes where the new one exists.

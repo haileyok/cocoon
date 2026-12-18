@@ -265,7 +265,8 @@ type Session struct {
 	// refresh ends that.
 	Legacy    bool      `gorm:"not null;default:false"`
 	CreatedAt time.Time `gorm:"not null"`
-	// ExpiresAt is when the last token issued for the session expires.
+	// ExpiresAt is when the session can be deleted: when the last token issued for
+	// it expires or up to a day later, see sessionExpiryMargin. Nothing else goes by it.
 	ExpiresAt time.Time `gorm:"index;not null"`
 }
 
@@ -280,7 +281,9 @@ type SessionRefreshToken struct {
 	// answer, stay in one session.
 	NextID    *string
 	CreatedAt time.Time `gorm:"not null"`
-	ExpiresAt time.Time `gorm:"index;not null"`
+	// ExpiresAt has an index for deleting the used ones. The unused one goes with its
+	// session, so issuing it needn't write to that index.
+	ExpiresAt time.Time `gorm:"not null;index:idx_session_refresh_tokens_used,where:next_id IS NOT NULL"`
 }
 
 // AppPassword is a password made for one app, which lets it do less than the
