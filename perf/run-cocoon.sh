@@ -38,7 +38,7 @@ mkdir -p "$BIN" "$STATE" "$SNAPS" "$RUN_DIR"
 build() {
 	cd "$REPO"
 	# Keep symbols and DWARF so microscope can name frames.
-	CGO_ENABLED=1 go build -o "$BIN/cocoon" ./cmd/cocoon
+	CGO_ENABLED=1 CGO_CFLAGS="-g -O2 -DHAVE_FDATASYNC=1" go build -o "$BIN/cocoon" ./cmd/cocoon
 	go build -o "$BIN/plcstub" ./perf/plcstub
 	go build -o "$BIN/seed" ./perf/seed
 	go build -o "$BIN/loadgen" ./perf/loadgen

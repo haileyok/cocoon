@@ -10,6 +10,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/sigmemo"
 	"github.com/jcalabro/atmos"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -352,6 +353,9 @@ type VerifyTokenOpts struct {
 	Sub string
 	// Now overrides the clock.
 	Now time.Time
+	// Good remembers good signatures. Tokens that are used once have no use for
+	// it.
+	Good *sigmemo.Set
 }
 
 // VerifySpaceToken parses a token, checks its timing, audience and subject,
@@ -384,7 +388,7 @@ func VerifySpaceToken(typ TokenType, jwt string, opts VerifyTokenOpts) (*Token, 
 		// Resolver errors propagate as they are, as in the reference.
 		return nil, err
 	}
-	ok, err := matchesSignature(didKey, t)
+	ok, err := matchesSignature(didKey, t, opts.Good)
 	if err != nil {
 		return nil, err
 	}
@@ -397,7 +401,7 @@ func VerifySpaceToken(typ TokenType, jwt string, opts VerifyTokenOpts) (*Token, 
 		return nil, err
 	}
 	if fresh != didKey {
-		ok, err := matchesSignature(fresh, t)
+		ok, err := matchesSignature(fresh, t, opts.Good)
 		if err != nil {
 			return nil, err
 		}
@@ -408,12 +412,27 @@ func VerifySpaceToken(typ TokenType, jwt string, opts VerifyTokenOpts) (*Token, 
 	return nil, tokErr("BadJwtSignature", "invalid token signature")
 }
 
-func matchesSignature(didKey string, t *ParsedToken) (bool, error) {
+// Signature stands for the token's signature by this key.
+func (t *ParsedToken) Signature(didKey string) sigmemo.Key {
+	return sigmemo.KeyOf("space token", didKey, t.Header.Alg, string(t.SigningInput), string(t.Sig))
+}
+
+func matchesSignature(didKey string, t *ParsedToken, good *sigmemo.Set) (bool, error) {
+	var k sigmemo.Key
+	if good != nil {
+		if k = t.Signature(didKey); good.Has(k) {
+			return true, nil
+		}
+	}
 	pub, err := ParseDIDKey(didKey)
 	if err != nil {
 		return false, tokErr("BadJwtSignature", "could not verify token signature: %v", err)
 	}
-	return VerifyJWTSignature(pub, t.Header.Alg, t.SigningInput, t.Sig)
+	ok, err := VerifyJWTSignature(pub, t.Header.Alg, t.SigningInput, t.Sig)
+	if ok && err == nil {
+		good.Add(k)
+	}
+	return ok, err
 }
 
 // VerifyJWTSignature checks a compact, low-S JWT signature, refusing an alg

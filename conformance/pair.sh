@@ -62,7 +62,7 @@ build_cocoon() {
 	else
 		# An unmodified production build, except for the version string: "dev"
 		# would turn off Secure cookies.
-		(cd "$COCOON_SRC" && CGO_ENABLED=1 taskset -c "$CPUS" go build -ldflags "-X main.Version=conformance" -o "$STATE/bin/cocoon.new" ./cmd/cocoon)
+		(cd "$COCOON_SRC" && CGO_ENABLED=1 CGO_CFLAGS="-g -O2 -DHAVE_FDATASYNC=1" taskset -c "$CPUS" go build -ldflags "-X main.Version=conformance" -o "$STATE/bin/cocoon.new" ./cmd/cocoon)
 	fi
 	mv "$STATE/bin/cocoon.new" "$STATE/bin/cocoon"
 }
