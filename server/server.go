@@ -97,6 +97,8 @@ type Server struct {
 	// readAheads is what slow clients have yet to take of their downloads. Uploads
 	// in memory count there, too.
 	readAheads readAheads
+	// exportReads is what exports have the disk read before they come to it.
+	exportReads readLimit
 	// passwords hashes every password of a request.
 	passwords password.Queue
 
@@ -125,8 +127,10 @@ type Server struct {
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
 	// preloadFile is db.Preload if nil; tests swap it.
-	preloadFile func(ctx context.Context, sqlDB *sql.DB, rush func() bool) (db.Preloaded, error)
-	echo        *echo.Echo
+	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace func() db.Pace) (db.Preloaded, error)
+	// slowestPreload is the longest that reading the file took so far, without pauses.
+	slowestPreload atomic.Int64
+	echo           *echo.Echo
 	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
 	// requestBodyLimit doesn't. It is written only while routes are registered.
 	limitedAfterAuth map[string]bool
@@ -1044,6 +1048,7 @@ var replacedIndexes = []struct {
 }{
 	{&models.Session{}, "idx_sessions_did", "idx_sessions_did_app_password"},
 	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_did", "idx_session_refresh_tokens_did_session"},
+	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_expires_at", "idx_session_refresh_tokens_used"},
 }
 
 // dropReplacedIndexes drops replacedIndexes where the new one exists.
