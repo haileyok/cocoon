@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"gorm.io/gorm"
 )
@@ -24,10 +27,15 @@ func inOrder(t *testing.T, s *Server, fns ...func()) {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
-	q := &s.evtpersister.queue
+	q, late := &s.evtpersister.queue, time.Now().Add(30*time.Second)
 	for i, fn := range fns {
 		wg.Go(fn)
 		for waiting := -1; waiting < i; time.Sleep(100 * time.Microsecond) {
+			if time.Now().After(late) {
+				_ = tx.(gorm.TxCommitter).Rollback()
+				wg.Wait()
+				t.Fatalf("function %d doesn't wait to be stored in a group", i)
+			}
 			q.mu.Lock()
 			if waiting = len(q.waiting) + len(q.shared) - 1; q.led {
 				waiting++
@@ -200,12 +208,43 @@ func TestOauthRefreshInCommitGroups(t *testing.T) {
 	}
 	want := run(t, 1, false)
 	t.Log(want)
-	if !strings.Contains(want, "0: 200") || !strings.Contains(want, "1: 400") || !strings.Contains(want, "2: 200") || !strings.Contains(want, "again: 200. 1 sessions") {
+	if !strings.Contains(want, "0: 200") || !strings.Contains(want, "1: 400") || !strings.Contains(want, "2: 200") || !strings.Contains(want, "again: 200. 1 sessions, 3 used") {
 		t.Errorf("one by one:\n%s", want)
 	}
 	for _, failing := range []bool{false, true} {
 		if got := run(t, 64, failing); got != want {
 			t.Errorf("together, with a commit that fails: %t:\n%s\none by one:\n%s", failing, got, want)
 		}
+	}
+}
+
+// A session can end between two attempts to store a group. Then a refresh that was in
+// both isn't answered with the token of the first one.
+func TestOauthRefreshOfSessionEndedBetweenAttempts(t *testing.T) {
+	s, account := endpointTestServer(t)
+	exchange := seedExchangeCodes(t, s, account, nil, "code")
+	var got OauthTokenResponse
+	if rec := tokenRequest(t, s, exchange("code", ""), ""); rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &got) != nil {
+		t.Fatalf("exchange: %d %s", rec.Code, rec.Body)
+	}
+	form := url.Values{"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {got.RefreshToken}}
+	attempts := 0
+	var ended, failed error
+	var rec *httptest.ResponseRecorder
+	inOrder(t, s, func() {
+		ended = s.evtpersister.storeShared(t.Context(), 1, func(ctx context.Context, tx *db.DB) error {
+			if attempts++; attempts == 1 {
+				return nil
+			}
+			return tx.Exec(ctx, "DELETE FROM oauth_tokens", nil).Error
+		})
+	}, func() { rec = tokenRequest(t, s, form, "") }, func() {
+		failed = s.evtpersister.storeShared(t.Context(), 1, func(context.Context, *db.DB) error { return errors.New("no room") })
+	})
+	if ended != nil || failed == nil || attempts != 2 {
+		t.Fatalf("%d attempts, %v, %v", attempts, ended, failed)
+	}
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "invalid_grant") {
+		t.Errorf("refresh of a session that has ended: %d %s", rec.Code, rec.Body)
 	}
 }
