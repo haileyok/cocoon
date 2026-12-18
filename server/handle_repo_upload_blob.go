@@ -173,7 +173,7 @@ type uploadState struct {
 }
 
 // uploadStateQuery counts nothing: an account can have many blobs, and a blob many
-// records. Without || ” SQLite would go through all of the account's in spaces.
+// records. The || keeps SQLite from going through all of the account's in spaces.
 var uploadStateQuery = sqliteread.NewQuery(`SELECT r.takedown_ref,
 	EXISTS (SELECT 1 FROM takedowns WHERE did = r.did AND subject = ?),
 	EXISTS (SELECT 1 FROM public_blob_indices WHERE did = r.did AND complete),
