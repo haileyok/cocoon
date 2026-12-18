@@ -539,7 +539,10 @@ func (s *Server) handleSpaceListRecords(e echo.Context) error {
 		if cursor != "" && !validAtURI(cursor) {
 			return nil, errInvalid("InvalidCursor", "Malformed cursor")
 		}
-		rows, err := s.spaceReads(e.Request().Context(), p.repo).listRecords(p.ref.String(), limit, cursor, p.query.String("collection"), excludeValues)
+		st := s.spaceReads(e.Request().Context(), p.repo)
+		rows, limit, err := readPage(limit, func(limit int) (*sqliteread.Rows, error) {
+			return st.listRecords(p.ref.String(), limit, cursor, p.query.String("collection"), excludeValues)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -608,7 +611,9 @@ func (s *Server) handleSpaceListRepoOps(e echo.Context) error {
 			cursorRev, hasCursor = rev, true
 		}
 		st := s.spaceReads(e.Request().Context(), p.repo)
-		ops, err := st.listRepoOps(p.ref.String(), limit, p.query.String("since"), cursorRev, cursorIdx, hasCursor, excludeValues)
+		ops, limit, err := readPage(limit, func(limit int) (*sqliteread.Rows, error) {
+			return st.listRepoOps(p.ref.String(), limit, p.query.String("since"), cursorRev, cursorIdx, hasCursor, excludeValues)
+		})
 		if err != nil {
 			return nil, err
 		}
