@@ -252,6 +252,33 @@ func TestExportOnSlowDiskReadsNothingAhead(t *testing.T) {
 	seen.are(t, nil)
 }
 
+// How long an export takes says how fast the disk is, but not while it waits for pages that
+// are being read ahead.
+func TestExportTellsHowFastTheDiskIs(t *testing.T) {
+	s, did, _ := exportServer(t, 300)
+	seen := watchReads(s)
+	pretendDisk(t, 1)
+	a := newExportAhead(t.Context(), s, did, "")
+	defer a.stop()
+	look := func() {
+		a.looked = time.Now().Add(-time.Second)
+		for range exportLook {
+			a.next()
+		}
+	}
+	a.running.Store(true)
+	look()
+	if s.exportReads.page != 0 {
+		t.Errorf("%.3f s a page while something read ahead", s.exportReads.page)
+	}
+	a.running.Store(false)
+	look()
+	if s.exportReads.page < 1 || s.exportReads.any() || a.running.Load() {
+		t.Errorf("%.3f s a page, want a second and nothing read ahead", s.exportReads.page)
+	}
+	seen.are(t, nil)
+}
+
 // All exports together read no more than readLimitMost parts ahead at once, and those of
 // clients that have gone end.
 func TestExportsShareTheirReads(t *testing.T) {

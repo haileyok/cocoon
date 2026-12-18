@@ -88,9 +88,12 @@ func (a *exportAhead) next() {
 	default:
 	}
 	read, now := threadDiskReads(), time.Now()
-	if pages := diskPages(a.read, read); pages > 0 {
+	// While something reads ahead, the export mostly waits for pages that it doesn't
+	// read itself, so its time says nothing about the disk.
+	if pages := diskPages(a.read, read); pages > 0 && !a.running.Load() {
 		a.s.exportReads.saw(pages, now.Sub(a.looked))
-		if a.s.exportReads.any() && a.running.CompareAndSwap(false, true) {
+		if a.s.exportReads.any() {
+			a.running.Store(true)
 			a.ended.Go(a.run)
 		}
 	}
