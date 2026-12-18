@@ -287,6 +287,8 @@ func importState(t *testing.T, s *Server, did string) storedRepo {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A refused write or a no-op can store that it read the whole tree.
+	state.Repo.CheckedRev = ""
 	if err := s.db.Client().Where("did = ?", did).Order("cid").Find(&state.Blocks).Error; err != nil {
 		t.Fatal(err)
 	}

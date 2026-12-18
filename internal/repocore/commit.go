@@ -54,13 +54,11 @@ func CommitTree(store mst.BlockStore, tree *mst.Tree, did, rev string, key crypt
 //     and then deleted in the same batch.
 //
 // bs is the store the commit was written through, tree its tree after the
-// ops. refs, when not nil, must count the leaves of that tree (the caller
-// keeps it current with LeafRefs.Apply); it answers "is this CID still a
-// record of the repo" without walking the tree. With refs nil the whole
-// tree is walked on the first CID the touched keys do not account for.
+// ops. It walks the whole tree on the first CID that the touched keys don't
+// account for, so the server uses Superseded, and tests compare that with this.
 // The new commit block is always kept. This mirrors the reference PDS
 // DataDiff removedCids, including its cancel-out for same-batch churn.
-func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree, refs LeafRefs, prevData, newData, prevCommit, newCommit cbor.CID, ops []*Op) ([]cbor.CID, error) {
+func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree, prevData, newData, prevCommit, newCommit cbor.CID, ops []*Op) ([]cbor.CID, error) {
 	diff, err := DiffTrees(bs, prevData, newData, bs.Wrote)
 	if err != nil {
 		return nil, err
@@ -84,9 +82,6 @@ func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree,
 		if c == newCommit || diff.NewNodes[c] || near[c] {
 			return true, nil
 		}
-		if refs != nil {
-			return refs[c] > 0, nil
-		}
 		if all == nil {
 			all = map[cbor.CID]bool{}
 			if err := tree.Walk(func(_ string, v cbor.CID) error {
@@ -98,7 +93,28 @@ func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree,
 		}
 		return all[c], nil
 	}
+	return removedBlocks(bs, diff.RemovedNodes, diff.RemovedLeaves, prevCommit, linked)
+}
 
+// Superseded is RemovedBlocks for a tree of which only a part may have been read.
+// links counts what links a block in the new commit. It must hold every record
+// that ops replaced or that the batch wrote, if one of the new tree's keys holds
+// it: without a count such a block counts as superseded.
+func Superseded(bs *recording_blockstore.RecordingBlockstore, diff *Diff, links LeafRefs, prevCommit, newCommit cbor.CID, ops []*Op) ([]cbor.CID, error) {
+	var replaced []cbor.CID
+	for _, op := range ops {
+		if op.Prev != nil {
+			replaced = append(replaced, *op.Prev)
+		}
+	}
+	return removedBlocks(bs, diff.RemovedNodes, replaced, prevCommit, func(c cbor.CID) (bool, error) {
+		return c == newCommit || diff.NewNodes[c] || links[c] > 0, nil
+	})
+}
+
+// removedBlocks returns those of nodes, leaves, prevCommit and what bs wrote that
+// are no longer linked.
+func removedBlocks(bs *recording_blockstore.RecordingBlockstore, nodes, leaves []cbor.CID, prevCommit cbor.CID, linked func(cbor.CID) (bool, error)) ([]cbor.CID, error) {
 	removed := map[cbor.CID]bool{}
 	var out []cbor.CID
 	consider := func(c cbor.CID) error {
@@ -115,12 +131,12 @@ func RemovedBlocks(bs *recording_blockstore.RecordingBlockstore, tree *mst.Tree,
 		}
 		return nil
 	}
-	for _, c := range diff.RemovedNodes {
+	for _, c := range nodes {
 		if err := consider(c); err != nil {
 			return nil, err
 		}
 	}
-	for _, c := range diff.RemovedLeaves {
+	for _, c := range leaves {
 		if err := consider(c); err != nil {
 			return nil, err
 		}

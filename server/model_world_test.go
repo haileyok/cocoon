@@ -37,11 +37,13 @@ import (
 
 // world is one server under test together with its model.
 type world struct {
-	log serverLog
-	t   *testing.T
-	mdb *modelDB
-	plc *fakePLC
-	s   *Server
+	compareCommits bool                         // with wholeCommit's; needs that nothing runs beside a write
+	garbage        map[string]map[cbor.CID]bool // blocks without a link that a repair left, by account
+	log            serverLog
+	t              *testing.T
+	mdb            *modelDB
+	plc            *fakePLC
+	s              *Server
 
 	accts   []*mAccount
 	deleted map[string]bool
@@ -316,15 +318,31 @@ const adminAuth = "Basic YWRtaW46YWRtaW4tdGVzdC1wYXNzd29yZA==" // admin:admin-te
 // collect takes every event broadcast so far off the stream. Events are
 // broadcast before the request that made them returns.
 func (w *world) collect() {
+	evts, err := eventsSoFar(w.s, w.evts)
+	w.must(err, "read the event stream")
+	w.pending = append(w.pending, evts...)
+}
+
+// eventsSoFar takes every event broadcast so far off a live stream of s. They are
+// all before one that is broadcast now. That is an #identity, which filters in
+// tests let through.
+func eventsSoFar(s *Server, stream <-chan *firehose.Event) (evts []*firehose.Event, err error) {
+	const marker = "did:plc:marker"
+	s.evtpersister.Broadcast(&firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: marker}})
 	for {
 		select {
-		case evt, ok := <-w.evts:
-			if !ok {
-				w.failf("the event stream closed")
+		case evt, ok := <-stream:
+			switch {
+			case !ok:
+				return evts, errors.New("it ended")
+			case evt.Error != nil:
+				return evts, errors.New(evt.Error.Error)
+			case evt.RepoIdentity != nil && evt.RepoIdentity.DID == marker:
+				return evts, nil
 			}
-			w.pending = append(w.pending, evt)
-		default:
-			return
+			evts = append(evts, evt)
+		case <-time.After(10 * time.Second):
+			return evts, errors.New("it hangs")
 		}
 	}
 }
@@ -531,7 +549,7 @@ func (w *world) checkAll() {
 func (w *world) checkAccount(a *mAccount) {
 	w.checkRepo(a)
 	w.checkBlobs(a)
-	w.checkCache(a)
+	w.checkRepeats(a)
 
 	r := w.live.Repos[a.did]
 	if r == nil {
@@ -736,53 +754,35 @@ func (w *world) checkBlobs(a *mAccount) {
 	}
 }
 
-// checkCache checks that a cached repo the server would use for the next
-// write is the stored one.
-func (w *world) checkCache(a *mAccount) {
-	rm := w.s.repoman
-	rm.cacheMu.Lock()
-	cr := rm.cache[a.did]
-	rm.cacheMu.Unlock()
-	if cr == nil {
-		return
+// checkRepeats checks that repeated_records has exactly the records that several
+// keys hold, if the repo's next write will go by it.
+func (w *world) checkRepeats(a *mAccount) {
+	var repo models.Repo
+	w.must(w.mdb.gdb.First(&repo, "did = ?", a.did).Error, "load the account")
+	if repo.CheckedRev != repo.Rev {
+		return // the next write reads the whole tree
 	}
-	cr.mu.Lock()
-	defer cr.mu.Unlock()
-	if cr.repo == nil || string(cr.root.Bytes()) != string(a.root) {
-		return // the next write reloads it
+	if a.broken {
+		w.failf("%s: a tree that needs repair counts as checked", a.did)
 	}
-	recs := map[string]repomodel.CID{}
-	w.must(cr.repo.tree.Walk(func(key string, val cbor.CID) error {
-		recs[key] = repomodel.CID(val.Bytes())
-		return nil
-	}), "walk cached tree")
-	if !maps.Equal(recs, a.cids()) {
-		w.failf("%s: the cached tree differs: %v", a.did, netOps(a.cids(), recs))
+	want := map[string]int64{}
+	for _, r := range a.recs {
+		want[r.cid.String()]++
 	}
-	root, _ := repomodel.BuildTree(recs)
-	if repomodel.CID(cr.repo.data.Bytes()) != root {
-		w.failf("%s: cached data is %s, want %s", a.did, repomodel.CID(cr.repo.data.Bytes()), root)
+	maps.DeleteFunc(want, func(_ string, n int64) bool { return n < 2 })
+	if got := w.repeats(a.did); !maps.Equal(got, want) && !a.leftovers {
+		w.failf("%s: repeated_records has %v, want %v", a.did, got, want)
 	}
-	if cr.repo.refs != nil {
-		want := map[repomodel.CID]int{}
-		for _, c := range recs {
-			want[c]++
-		}
-		got := map[repomodel.CID]int{}
-		for c, n := range cr.repo.refs {
-			if n != 0 {
-				got[repomodel.CID(c.Bytes())] = int(n)
-			}
-		}
-		if !maps.Equal(got, want) {
-			w.failf("%s: the cached leaf counts differ", a.did)
-		}
+}
+
+func (w *world) repeats(did string) map[string]int64 {
+	var rows []models.RepeatedRecord
+	w.must(w.mdb.gdb.Find(&rows, "did = ?", did).Error, "load repeated_records")
+	counts := map[string]int64{}
+	for _, r := range rows {
+		counts[repomodel.CID(r.Cid).String()] = r.Links
 	}
-	for c, data := range cr.repo.lastWrote {
-		if !repomodel.CID(c.Bytes()).Matches(data) {
-			w.failf("%s: a cached block does not match its CID %s", a.did, c.String())
-		}
-	}
+	return counts
 }
 
 // snapshot keeps a consumer that stops reading here.

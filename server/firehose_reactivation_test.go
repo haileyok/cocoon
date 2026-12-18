@@ -14,6 +14,7 @@ import (
 // verifying every event.
 type relayView struct {
 	t        *testing.T
+	s        *Server
 	evts     <-chan *firehose.Event
 	consumer *repomodel.Consumer
 }
@@ -29,32 +30,32 @@ func newRelayView(t *testing.T, s *Server, acct *testAccount) *relayView {
 		t.Fatal(err)
 	}
 	t.Cleanup(cancel)
-	return &relayView{t, evts, repomodel.NewConsumer(func(string) *secec.PublicKey { return key.PublicKey() })}
+	return &relayView{t, s, evts, repomodel.NewConsumer(func(string) *secec.PublicKey { return key.PublicKey() })}
 }
 
 // follow verifies every event sent so far and returns their types.
 func (v *relayView) follow() []string {
 	v.t.Helper()
-	var types []string
-	for {
-		select {
-		case evt := <-v.evts:
-			frame, err := evt.AppendFrame(nil)
-			if err != nil {
-				v.t.Fatal(err)
-			}
-			e, err := repomodel.ParseFrame(frame)
-			if err != nil {
-				v.t.Fatal(err)
-			}
-			if err := v.consumer.Apply(e); err != nil {
-				v.t.Fatalf("a relay refuses the stream: %v", err)
-			}
-			types = append(types, e.Type)
-		default:
-			return types
-		}
+	evts, err := eventsSoFar(v.s, v.evts)
+	if err != nil {
+		v.t.Fatal(err)
 	}
+	var types []string
+	for _, evt := range evts {
+		frame, err := evt.AppendFrame(nil)
+		if err != nil {
+			v.t.Fatal(err)
+		}
+		e, err := repomodel.ParseFrame(frame)
+		if err != nil {
+			v.t.Fatal(err)
+		}
+		if err := v.consumer.Apply(e); err != nil {
+			v.t.Fatalf("a relay refuses the stream: %v", err)
+		}
+		types = append(types, e.Type)
+	}
+	return types
 }
 
 func writeRecord(t *testing.T, s *Server, did, rkey, text string) {

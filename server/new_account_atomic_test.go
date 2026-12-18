@@ -51,7 +51,7 @@ func TestNewAccountIsWholeAndAnnounced(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer stop()
-				relay := &relayView{t, evts, repomodel.NewConsumer(func(did string) *secec.PublicKey {
+				relay := &relayView{t, s, evts, repomodel.NewConsumer(func(did string) *secec.PublicKey {
 					key, err := secec.NewPrivateKey(mustRepoActor(t, s, did).SigningKey)
 					if err != nil {
 						t.Fatal(err)

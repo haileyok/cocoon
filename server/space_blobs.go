@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/http"
 	"slices"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
@@ -238,21 +237,14 @@ func (s *Server) handleSpaceGetBlob(e echo.Context) error {
 	if !in {
 		return writeSpaceResult(e, nil, errInvalid("BlobNotFound", "Blob not found"))
 	}
-	data, mimeType, found, err := s.readBlob(e.Request().Context(), p.repo, c)
+	blob, err := s.getBlob(e.Request().Context(), p.repo, c)
+	if err == nil && blob.TakenDown {
+		err = errBlobNotFound
+	}
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
-	if !found {
-		return writeSpaceResult(e, nil, errInvalid("BlobNotFound", "Blob not found"))
-	}
-	h := e.Response().Header()
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", c.String()))
-	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-	return e.Blob(http.StatusOK, mimeType, data)
+	return s.sendBlob(e, p.repo, c, blob)
 }
 
 func (s *Server) handleSpaceListBlobs(e echo.Context) error {

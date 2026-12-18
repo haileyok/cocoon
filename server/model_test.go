@@ -250,7 +250,7 @@ func (op mOp) String() string {
 // dominated by a few kinds.
 var opWeights = map[string]int{
 	"create": 18, "put": 22, "delete": 12, "batch": 18, "upload": 8,
-	"read": 10, "evict": 4, "restart": 2, "deactivate": 2, "activate": 4,
+	"older-write": 5, "read": 10, "restart": 2, "deactivate": 2, "activate": 4,
 	"takedown": 1, "untakedown": 2, "admin-deactivate": 1, "admin-activate": 1,
 	"import": 3, "bad-import": 1, "break-tree": 2, "gc": 2, "recommit": 1,
 	"new-account": 1, "delete-account": 1, "prune": 1,
@@ -302,6 +302,10 @@ func genOp(r *mrand.Rand, kind string) mOp {
 			w.Val = r.IntN(6)
 			op.Writes = append(op.Writes, w)
 		}
+	}
+	if kind == "older-write" {
+		kind = op.olderKind()
+		op.Writes = genOp(r, kind).Writes
 	}
 	if kind == "batch" {
 		for i := range op.Writes {

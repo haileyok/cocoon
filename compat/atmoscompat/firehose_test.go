@@ -714,8 +714,9 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 	})
 
 	// A subscriber that stops reading is sent ConsumerTooSlow once its 16384
-	// buffer fills, then its channel is closed. A deliberate difference: the
-	// frame has the reference PDS's message, where indigo's has none.
+	// buffer fills, then its channel is closed. Two deliberate differences: the
+	// frame has the reference PDS's message, where indigo's has none, and comes
+	// at once, as there, where indigo sends the buffer first.
 	t.Run("slow-consumer", func(t *testing.T) {
 		if testing.Short() {
 			t.Skip("emits 16k events")
@@ -725,17 +726,23 @@ func TestFirehoseBroadcasterParity(t *testing.T) {
 			b := newSides()[i]
 			recv, cancel := b.subscribe(nil)
 			defer cancel()
-			for range buffer + 5 {
+			// A few are on their way to the consumer, not in the buffer.
+			onTheWay := firehose.DefaultCrossoverBufferSize + 1
+			for range buffer + onTheWay + 1 {
 				b.emit("did:plc:a", "identity")
 			}
 			out := drain(recv, buffer+10, 6*time.Second)
-			// Keep only the tail: the head is the full buffer in order.
-			for i, v := range out[:buffer] {
+			// Keep only the tail: the head are events in order.
+			head := max(0, len(out)-2)
+			if i == 0 && head != buffer || i == 1 && head > onTheWay {
+				t.Fatalf("%d events before the end", head)
+			}
+			for i, v := range out[:head] {
 				if want := fmt.Sprint(i + 1); seqsOf([]string{v})[0] != want {
 					t.Fatalf("buffered event %d has seq %s", i, v)
 				}
 			}
-			got := out[buffer:]
+			got := out[head:]
 			wantFrame, _ := (&firehose.Event{Error: &firehose.ErrorFrame{Error: "ConsumerTooSlow", Message: message}}).AppendFrame(nil)
 			if len(got) != 2 || got[0] != fmt.Sprintf("-1:%x", wantFrame) || got[1] != "closed" {
 				t.Fatalf("after the buffer: %v, want ConsumerTooSlow then close", seqsOf(got))

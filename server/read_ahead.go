@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,15 +58,15 @@ var errCutOff = xrpc.NewError(http.StatusServiceUnavailable, "NotEnoughResources
 // readAhead sends a response while it is being read from the database, by a
 // goroutine of its own, and keeps what the client hasn't taken yet. The read has
 // to end as soon as it can, not when a slow client is done: an open read keeps
-// SQLite from reusing its WAL, which grows with every write until then. (spool is
-// for a response that must be complete before any of it is sent.)
+// SQLite from reusing its WAL, which grows with every write until then.
 type readAhead struct {
 	room   *readAheads
 	cancel context.CancelFunc
 	done   chan struct{}
 	began  time.Time
 
-	// Only the goroutine uses these.
+	// Only the goroutine uses these until done is closed.
+	size    int64  // of what was written
 	filling []byte // the chunk being written
 	isLarge bool   // it is in room.large
 	noFile  bool   // the file can't take more
@@ -121,6 +122,7 @@ func (r *readAheads) start(ctx context.Context, read func(ctx context.Context, w
 // Write adds to the body. It never waits for the client.
 func (sp *readAhead) Write(p []byte) (int, error) {
 	n := len(p)
+	sp.size += int64(n)
 	for len(p) > 0 {
 		if len(sp.filling) == cap(sp.filling) {
 			if err := sp.push(); err != nil {
@@ -429,6 +431,15 @@ func (sp *readAhead) wait() error {
 	return sp.waitLocked()
 }
 
+// waitForAll waits until the read is done. The body has size bytes then.
+func (sp *readAhead) waitForAll() error {
+	<-sp.done
+	if err := sp.failed(); err != io.EOF {
+		return err
+	}
+	return nil
+}
+
 func (sp *readAhead) waitLocked() error {
 	for len(sp.queue) == 0 && sp.err == nil {
 		sp.more.Wait()
@@ -518,6 +529,14 @@ func (sp *readAhead) sent() {
 	if n == readAheadChunkSize {
 		readAheadChunks.Put((*readAheadChunk)(chunk[:readAheadChunkSize]))
 	}
+}
+
+// writeReadAheadError answers instead of a body of which nothing was sent yet.
+func writeReadAheadError(e echo.Context, err error) error {
+	if errors.Is(err, errCutOff) {
+		e.Response().Header().Set("Retry-After", "60")
+	}
+	return xrpc.Write(e, err)
 }
 
 // sendReadAhead answers with what is read into sp. The caller has waited for the

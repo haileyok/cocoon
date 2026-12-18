@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strconv"
 	"sync"
 	"time"
 
@@ -537,14 +538,15 @@ func (s *Server) handleSpaceGetRepo(e echo.Context) error {
 	}
 	out, commit, err := s.exportSpaceRepo(e.Request().Context(), p.ref, p.repo)
 	if err != nil {
-		return writeSpaceResult(e, nil, err)
+		return writeReadAheadError(e, err)
 	}
 	if commit == nil {
 		return writeSpaceResult(e, nil, errInvalid("RepoNotFound", "Could not find repo for space: %s", p.ref))
 	}
-	defer out.Close()
+	defer out.stop()
 	setCommitMac(e, mac, *commit)
-	return out.send(e, starContentType)
+	e.Response().Header().Set(echo.HeaderContentLength, strconv.FormatInt(out.size, 10))
+	return s.sendReadAhead(e, starContentType, out)
 }
 
 // The retry worker -------------------------------------------------------

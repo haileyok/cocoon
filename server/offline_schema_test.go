@@ -13,7 +13,7 @@ func TestOfflineCommandsOnAnOlderSchema(t *testing.T) {
 	s.repoman = NewRepoMan(s)
 	did := gcCreateChurnedRepo(t, s)
 	gcInsertGarbageBlocks(t, s, did, 3)
-	for _, column := range []string{"since_floor", "kem_key", "deactivated_at", "agent", "agent_principal"} {
+	for _, column := range []string{"since_floor", "kem_key", "deactivated_at", "agent", "agent_principal", "checked_rev"} {
 		if err := s.db.Client().Exec("ALTER TABLE repos DROP COLUMN " + column).Error; err != nil {
 			t.Fatal(err)
 		}
