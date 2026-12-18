@@ -168,7 +168,7 @@ func TestAccountReturnsDuringItsDeletion(t *testing.T) {
 // keys reserved for it, and its handle.
 func TestAccountReturnsTooSoon(t *testing.T) {
 	old := returnWait
-	returnWait = 200 * time.Millisecond
+	returnWait = 400 * time.Millisecond
 	t.Cleanup(func() { returnWait = old })
 	for _, how := range []string{"while it goes on", "before its turn", "after a restart"} {
 		t.Run(how, func(t *testing.T) {
@@ -201,6 +201,19 @@ func TestAccountReturnsTooSoon(t *testing.T) {
 					t.Errorf("answered after %v, want %v", took, returnWait)
 				}
 			}
+			// Nor does it wait for a client that has left.
+			gone, leave := context.WithTimeout(ctx, returnWait/4)
+			start := time.Now()
+			if did, failure := w.signUp(gone, nil); did != "" || strings.HasPrefix(failure, "503") {
+				t.Errorf("a client that left: %s, %s", did, failure)
+			}
+			leave()
+			if took := time.Since(start); took >= returnWait {
+				t.Errorf("waited %v for a client that left after %v", took, returnWait/4)
+			}
+			if err := gone.Err(); err != context.DeadlineExceeded {
+				t.Errorf("the client left with %v", err)
+			}
 			if n := w.s.inviteRemaining(t, signupInvite); n != 3 {
 				t.Errorf("%d uses of the invite code are left, want all 3", n)
 			}
@@ -213,7 +226,7 @@ func TestAccountReturnsTooSoon(t *testing.T) {
 			release()
 			end()
 			returnWait = 30 * time.Second
-			defer func() { returnWait = 200 * time.Millisecond }()
+			defer func() { returnWait = 400 * time.Millisecond }()
 			if _, failure := w.signUp(ctx, nil); failure != "" {
 				t.Errorf("coming back later: %s", failure)
 			}
