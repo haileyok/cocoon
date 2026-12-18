@@ -200,7 +200,7 @@ func TestPruneOauthTokensModel(t *testing.T) {
 						updated = now.Add(-maxOauthRefreshLifetime + time.Duration(rand.IntN(3)-1)*time.Second)
 					}
 					insertOauthToken(t, s, provider.OauthToken{
-						Model: gorm.Model{ID: uint(id), CreatedAt: created, UpdatedAt: updated}, ClientId: "c",
+						ID: uint(id), CreatedAt: created, UpdatedAt: updated, ClientId: "c",
 						Sub: fmt.Sprintf("did:plc:%d", rand.IntN(accounts+2)), SessionVersion: rand.Int64N(3),
 					})
 				}
@@ -266,14 +266,14 @@ func TestPruneOauthTokensChecksAgain(t *testing.T) {
 		mdb := signupDBs(t, backend)()
 		s := &Server{db: db.NewDB(mdb.gdb), logger: discardLogger()}
 		now := time.Now().UTC().Truncate(time.Millisecond)
-		old := gorm.Model{CreatedAt: now.Add(-maxOauthRefreshLifetime - time.Hour), UpdatedAt: now.Add(-maxOauthRefreshLifetime - time.Second)}
+		old := provider.OauthToken{Sub: "did:plc:a", ClientId: "c", CreatedAt: now.Add(-maxOauthRefreshLifetime - time.Hour), UpdatedAt: now.Add(-maxOauthRefreshLifetime - time.Second)}
 		used := func(hash string, id uint) {
 			if err := s.db.Create(t.Context(), &provider.OauthUsedRefreshToken{TokenHash: hash, OauthTokenID: id}, nil).Error; err != nil {
 				t.Error(err)
 			}
 		}
-		dead := insertOauthToken(t, s, provider.OauthToken{Model: old, Sub: "did:plc:a", ClientId: "c"})
-		refreshed := insertOauthToken(t, s, provider.OauthToken{Model: old, Sub: "did:plc:a", ClientId: "c"})
+		dead := insertOauthToken(t, s, old)
+		refreshed := insertOauthToken(t, s, old)
 		returns := refreshed.ID + 1
 		used("dead", dead.ID)
 		used("refreshed", refreshed.ID)
@@ -290,7 +290,7 @@ func TestPruneOauthTokensChecksAgain(t *testing.T) {
 				}
 			case strings.Contains(sql, "EXCEPT SELECT id FROM oauth_tokens"):
 				looks = append(looks, "used tokens")
-				insertOauthToken(t, s, provider.OauthToken{Model: gorm.Model{ID: returns, CreatedAt: now, UpdatedAt: now}, Sub: "did:plc:a", ClientId: "c"})
+				insertOauthToken(t, s, provider.OauthToken{ID: returns, CreatedAt: now, UpdatedAt: now, Sub: "did:plc:a", ClientId: "c"})
 			}
 		}
 		if err := watched(mdb.gdb).Callback().Row().After("gorm:row").Register("test:between", between); err != nil {

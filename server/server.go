@@ -1025,6 +1025,8 @@ var unusedIndexes = []struct {
 	{&models.Record{}, []string{"idx_records_created_at", "idx_record_did_created_at", "idx_record_did_nsid"}},
 	// No query looks for the requests of a client, or for deleted ones.
 	{&provider.OauthAuthorizationRequest{}, []string{"idx_oauth_authorization_requests_client_id", "idx_oauth_authorization_requests_deleted_at"}},
+	// The same goes for sessions, and the cleanup looks at when they were made and refreshed.
+	{&provider.OauthToken{}, []string{"idx_oauth_tokens_client_id", "idx_oauth_tokens_deleted_at", "idx_oauth_tokens_expires_at"}},
 }
 
 // dropUnusedIndexes drops unusedIndexes where they exist.
