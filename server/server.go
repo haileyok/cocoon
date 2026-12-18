@@ -177,6 +177,7 @@ type Server struct {
 	spaceHTTPOnce sync.Once
 
 	spacesMigration *spacesMigrationPublisher
+	healthCounts    healthCounts
 
 	// Responses from other services are forwarded with this client. It is never
 	// nil in production: the proxy paths must not fall back to
