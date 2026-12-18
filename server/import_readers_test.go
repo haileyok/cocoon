@@ -28,6 +28,7 @@ var readsMix = map[string][]string{
 	// They go from the head by CIDs, and an import removes no block that the
 	// head needs.
 	"(*Server).handleSyncGetRecord": {"blocks"},
+	"headStored":                    {"blocks"},
 	"(*Server).setAccountStatus":    {"blocks"},
 	// There is no row during an import, and without one it frees no blob.
 	"(*spaceStore).gcBlobs": {"public_blob_indices"},

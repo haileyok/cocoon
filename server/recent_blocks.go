@@ -97,10 +97,14 @@ func (s *Server) unpackRecentBlocks(ctx context.Context, d *db.DB, did string) e
 		return nil
 	}
 	found, err := readAheadOfUnpacking(ctx, d, did)
-	if err != nil || !found {
+	if err != nil {
 		return err
 	}
-	err = d.Transaction(ctx, func(tx *db.DB) error { return s.unpackRow(ctx, tx, did) })
+	if found {
+		err = d.Transaction(ctx, func(tx *db.DB) error { return s.unpackRow(ctx, tx, did) })
+	} else {
+		err = headStored(ctx, d, did)
+	}
 	if errors.Is(err, recentblocks.ErrDamaged) {
 		if rebuildErr := s.rebuildRepo(ctx, did, err); rebuildErr != nil {
 			return fmt.Errorf("%w; making a new commit of the records: %w", err, rebuildErr)
@@ -136,6 +140,20 @@ func readAheadOfUnpacking(ctx context.Context, d *db.DB, did string) (found bool
 	return true, nil
 }
 
+// headStored returns recentblocks.ErrDamaged if neither did's row nor blocks has the commit
+// at the repo's head. Then the row is damaged where it says whose it is or of which head,
+// so everybody takes it for an old one, or it has been removed as such. Nobody has lost a
+// record by that: see rebuildRepo. Whoever finds no row and misses a block asks this.
+func headStored(ctx context.Context, d *db.DB, did string) error {
+	var lost bool
+	if err := d.Raw(ctx, "SELECT EXISTS (SELECT 1 FROM repos WHERE did = ? AND length(root) > 0"+
+		" AND NOT EXISTS (SELECT 1 FROM blocks WHERE blocks.did = repos.did AND blocks.cid = repos.root)"+
+		" AND NOT EXISTS (SELECT 1 FROM recent_blocks WHERE "+recentblocks.Current+" AND recent_blocks.did = repos.did))", nil, did).Scan(&lost).Error; err != nil || !lost {
+		return err
+	}
+	return fmt.Errorf("%w: it isn't known as the one of the repo's head, which isn't stored elsewhere", recentblocks.ErrDamaged)
+}
+
 // unpackRow moves the blocks of did's row to blocks and removes the row, in tx. A row that
 // isn't of the repo's head only goes: what is right is in blocks. The error is
 // recentblocks.ErrDamaged if the row can't be read, or recentblocks.ErrVersion.
@@ -148,10 +166,18 @@ func (s *Server) unpackRow(ctx context.Context, tx *db.DB, did string) error {
 	if err := tx.Raw(ctx, "SELECT did, root FROM repos WHERE did = ?", nil, did).Scan(&repo).Error; err != nil {
 		return err
 	}
-	if repo.Did == "" || string(repo.Root) != string(row.Root) {
+	if repo.Did == "" {
 		return nil
 	}
-	content, err := recentblocks.Decode(row.Root, row.Data)
+	if string(repo.Root) != string(row.Root) {
+		err := headStored(ctx, tx, did)
+		if !errors.Is(err, recentblocks.ErrDamaged) {
+			return err
+		}
+		s.logger.Warn("the row of an account's last blocks names another commit than the repo's last one, which isn't stored elsewhere", "did", did)
+	}
+	// The blocks themselves say of which commit they are, too.
+	content, err := recentblocks.Decode(repo.Root, row.Data)
 	entries := content.Entries
 	if err == nil {
 		err = recentblocks.Check(entries)
