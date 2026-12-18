@@ -1,15 +1,46 @@
 #!/usr/bin/env python3
-"""lines.py DIR [REFERENCE]: a table of what lines.sh measured, each build beside the reference (label ref)."""
-import collections, glob, json, os, statistics, sys
+"""lines.py DIR [REFERENCE]: a table of what lines.sh measured, each build beside the reference (label ref).
+
+If a build ran twice, the second time as same or LABELagain, the table has only the rounds in
+which the two agree: over all lines their rates differ by at most 5%, and by at most 10% in
+the line in the middle. If they never do, it has every round and says so."""
+import collections, glob, json, math, os, statistics, sys
 
 d, ref = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "ref"
-runs, order = collections.defaultdict(list), []
+runs, order, rounds, builds = collections.defaultdict(list), [], collections.defaultdict(dict), []
 for f in sorted(glob.glob(d + "/*.json"), key=os.path.getmtime):
-    label, name, clients, _ = os.path.basename(f)[:-5].split(",")
-    runs[name, int(clients), label].append(json.load(open(f)))
+    label, name, clients, rep = os.path.basename(f)[:-5].split(",")
+    rounds[int(rep)][name, int(clients), label] = json.load(open(f))
+    if label not in builds:
+        builds.append(label)
     if (name, int(clients)) not in order:
         order.append((name, int(clients)))
-labels = sorted({k[2] for k in runs}, key=lambda l: (l != ref, l))
+labels = sorted(builds, key=lambda l: (l != ref, l))
+
+# Which rounds were steady?
+first = next((l for l in builds if l not in (ref, "refgc", "same") and not l.endswith("again")), None)
+pairs = [(first if l == "same" else l[:-5], l) for l in builds if l == "same" or l.endswith("again")]
+machine = collections.defaultdict(list)
+if os.path.exists(d + "/machine.tsv"):
+    for line in open(d + "/machine.tsv"):
+        what, *rest = line.rstrip("\n").split("\t")
+        machine[int(what.rsplit(",", 1)[1])].append([float(x or 0) for x in rest])
+rate = lambda j: (j.get("extra") or {}).get("fanout.deliveriesPerSec") or j["okPerSec"]
+steady, about = [], []
+for rep, js in sorted(rounds.items()):
+    off = [math.log(rate(js[n, c, b]) / rate(js[n, c, a])) for a, b in pairs for n, c in order if rate(js.get((n, c, a)) or {"okPerSec": 0}) and rate(js.get((n, c, b)) or {"okPerSec": 0})]
+    mean, middle = (statistics.mean(off), statistics.median(map(abs, off))) if off else (0, 0)
+    good = bool(off) and abs(mean) <= math.log(1.05) and middle <= math.log(1.1)
+    if good:
+        steady.append(rep)
+    of = lambda i: [m[i] for m in machine.get(rep, [])]
+    shown = [f"{statistics.median(of(i)):.{n}f} ({max(of(i)):.{n}f})" if of(i) else "" for i, n in ((1, 0), (3, 0), (5, 2))]
+    clock = f"{statistics.median(of(2)):.0f} ({min(of(2)):.0f})" if of(2) else ""
+    about.append(f"| {rep} | {shown[0]} | {clock} | {shown[1]} | {shown[2]} | " + (f"{math.exp(mean):.2f} | {math.expm1(middle) * 100:.0f} | {'yes' if good else 'no'} |" if off else "| | |"))
+counted = steady or sorted(rounds)
+for rep in counted:
+    for k, j in rounds[rep].items():
+        runs[k].append(j)
 
 
 def figures(js):
@@ -74,3 +105,11 @@ for name, clients in fans:
         errors += [f"{name} {l}: {j['totalErrors']} errors" for j in js if j["totalErrors"]]
 print()
 print("\n".join(errors) or "0 errors")
+print("\nThe machine in each round: the median of all lines, and the worst.\n")
+print("| round | load | clock MHz | all disks write MB/s | ms a flush | same build, rate | differs by % in the line in the middle | counts |")
+print("|---|---|---|---|---|---|---|---|")
+print("\n".join(about))
+if pairs and not steady:
+    print("\nNO ROUND WAS STEADY. The table has them all, and shows only large differences.")
+if not pairs:
+    print("\nNo build ran twice, so nothing says which rounds to trust.")

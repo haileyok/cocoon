@@ -2,7 +2,8 @@
 # onecore.sh's table for 100,000 accounts whose data isn't in memory: getRecord, full pages
 # of listRecords and createRecord, 32 clients, each server with 12 GB for itself and the page cache.
 # Every server gets the same requests in the same order from the same state, so that none
-# has more in memory only because it was faster.
+# has more in memory only because it was faster. The first build runs twice in every round, so
+# that lines.py can tell which rounds were steady enough to count.
 #
 #   perf/onecold.sh TAG ROUNDS LABEL=BINARY...        inside bench.sh; labels full* run with SYNCHRONOUS_FULL
 #
@@ -13,7 +14,7 @@
 #   SYNCS=1  count the syncs of each run and their time, see syncs.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ $# -ge 3 ]] || { sed -n 2,12p "$0"; exit 2; }
+[[ $# -ge 3 ]] || { sed -n 2,14p "$0"; exit 2; }
 [[ -n ${COCOON_BENCH:-} ]] || { echo "only inside bench.sh" >&2; exit 1; }
 tag=$1 rounds=$2; shift 2
 cores=${CORES:-1} S=$HOME/cocoon-perf/scale K=$HOME/cocoon-perf/perf-profile
@@ -33,6 +34,9 @@ done
 [[ -z ${WARM:-} ]] || lines=' first|same-creates|32|-n=9000 createRecord|same-creates|32|-from=9000|-n=10000 createRecord|same-creates|1|-from=19000|-n=5000'
 args=() out=$RUN_DIR/results/$tag
 [[ ${NOREF:-} ]] || args+=(ref=ref@ref-100k)
+first=ENV_${1%%=*}
+[[ -z ${!first:-} ]] || declare -x "${first}again=${!first}"
+set -- "$@" "${1%%=*}again=${1#*=}"
 for b in "$@"; do
 	[[ -x ${b#*=} ]] || { echo "no build ${b#*=}" >&2; exit 1; }
 	args+=("$b@$coc")

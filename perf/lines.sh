@@ -12,6 +12,10 @@
 # Environment: everything ab.sh takes, and
 #   ONLY_<LABEL>  extended regular expression: that build runs only the lines whose name matches
 #   HOOK          command to run on each server when it has started, with LABEL as its argument
+#
+# RUN_DIR/results/TAG/machine.tsv says for each line what the whole machine did meanwhile.
+# A build that is there twice, the second time as same or LABELagain, tells lines.py which
+# rounds were steady enough to count.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 [[ $# -ge 4 ]] || { sed -n '2,17p' "$0"; exit 2; }
@@ -24,6 +28,14 @@ DEFAULT_ENV=${COCOON_ENV:-} DEFAULT_REF_ENV=${REF_ENV:-}
 mkdir -p "$OUT"
 pin=()
 [[ -n ${LOAD_CPUS:-} ]] && pin=(taskset -c "$LOAD_CPUS")
+
+# machine prints the time, the load, and the disks' sectors read and written, flushes and
+# milliseconds spent in them, all since the machine started.
+machine() {
+	awk '{ load = $1 } END { printf "%s ", load }' /proc/loadavg
+	awk '$3 ~ /^nvme[0-9]+n[0-9]+$/ { r += $6; w += $10; f += $19; ms += $20 } END { printf "%d %d %d %d ", r, w, f, ms }' /proc/diskstats
+	date +%s.%N
+}
 
 run() {
 	local label=$1 bin=$2 snap=$3 rep=$4 envvar="ENV_$1" onlyvar="ONLY_$1"
@@ -54,11 +66,18 @@ run() {
 		local part
 		IFS="|" read -ra part <<<"$line"
 		[[ -z ${!onlyvar:-} || ${part[0]} =~ ${!onlyvar} ]] || continue
+		local before clock
+		before=$(machine)
+		{ sleep 2; awk -F: -v cpu="${CPUS%%[-,]*}" '/^processor/ { p = $2 + 0 } /^cpu MHz/ && p == cpu { printf "%d", $2 }' /proc/cpuinfo >"$RUN_DIR/clock"; } & clock=$!
 		"${pin[@]}" "$PERF_DIR/bin/loadgen" -workload "${part[1]}" -concurrency "${part[2]}" -warmup "${WARMUP:-1s}" -duration "${DUR:-5s}" \
 			-pds "http://127.0.0.1:$PORT" -plc "http://127.0.0.1:$PLC_PORT" -metrics "$metrics" -keep "$KEEP" \
 			-seed "$PERF_DIR/state/seed.json" -server-pid "$pid" -wal "$wal" \
 			-out "$OUT/$label,${part[0]},${part[2]},$rep.json" ${LOADGEN_FLAGS:-} "${part[@]:3}" >"$RUN_DIR/line.log" 2>&1 ||
 			{ echo "[$label #$rep] ${part[0]} ${part[2]}: NOT MEASURED"; tail -2 "$RUN_DIR/line.log" | cut -c1-300; continue; }
+		wait "$clock"
+		awk -v OFS='\t' -v line="$label,${part[0]},${part[2]},$rep" -v clock="$(cat "$RUN_DIR/clock")" \
+			'{ s = $12 - $6; f = $10 - $4; print line, s, $7, clock, ($9 - $3) / 2048 / s, f / s, f ? ($11 - $5) / f : 0 }' \
+			<<<"$before $(machine)" >>"$OUT/machine.tsv"
 		grep '^==' "$RUN_DIR/line.log" | sed "s/^/[$label #$rep] ${part[0]} /" | cut -c1-200
 	done
 }
