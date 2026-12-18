@@ -73,7 +73,7 @@ func main() {
 	flag.Float64Var(&cfg.skew, "skew", 1, "raise the accounts' weights in the seed file to this power (0 = all equally likely)")
 	flag.IntVar(&cfg.n, "n", 0, "cold-creates, cold-lists, cold-exports, cold-gets: end after this many accounts or records (0 = all); same-creates: after this many creates")
 	flag.IntVar(&cfg.from, "from", 0, "same-creates: leave out this many creates at the start of the list, those that another run has sent")
-	flag.StringVar(&cfg.keys, "keys", "", "cold-gets: a file with the records to read, one a line: DID, collection, rkey")
+	flag.StringVar(&cfg.keys, "keys", "", "cold-gets, cold-lists: a file with the records to read, or the collections to list, one a line: DID, collection, rkey")
 	flag.Float64Var(&cfg.rate, "rate", 0, "start this many operations a second at random (Poisson) times, however slow the server is, instead of keeping -concurrency workers busy")
 	flag.IntVar(&cfg.serverPID, "server-pid", 0, "also report what this process used: CPU, disk writes, allocations, GC and peak RSS")
 	flag.StringVar(&cfg.metrics, "metrics", "http://127.0.0.1:2584", "server metrics listener, for -server-pid")
@@ -233,7 +233,7 @@ func (lg *loadgen) setup(ctx context.Context) error {
 		}
 		log.Printf("logged in %d accounts in %s", len(signIn), time.Since(t).Round(time.Millisecond))
 	}
-	if w == "cold-gets" {
+	if w == "cold-gets" || w == "cold-lists" && lg.cfg.keys != "" {
 		var err error
 		if lg.keys, err = loadKeys(lg.cfg.keys, lg.cfg.n); err != nil {
 			return err

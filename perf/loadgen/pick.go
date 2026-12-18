@@ -121,17 +121,22 @@ func (lg *loadgen) runColdGets(ctx context.Context) {
 	})
 }
 
-// runColdLists asks each of cfg.n accounts (0: all) once for its last posts, and
-// then ends the run. Accounts are drawn without weights, and the same ones each
-// time.
+// runColdLists asks for the first page of each collection in cfg.keys once, or
+// each of cfg.n accounts (0: all) for its last posts, and then ends the run.
+// Those accounts are drawn without weights, and the same ones each time.
 func (lg *loadgen) runColdLists(ctx context.Context) {
 	<-lg.measuring
-	order := rand.New(rand.NewPCG(1, 1)).Perm(len(lg.seed.Accounts))
-	if lg.cfg.n > 0 && lg.cfg.n < len(order) {
-		order = order[:lg.cfg.n]
+	lists := lg.keys
+	if lg.cfg.keys == "" {
+		for _, i := range rand.New(rand.NewPCG(1, 1)).Perm(len(lg.seed.Accounts)) {
+			lists = append(lists, knownRecord{did: lg.seed.Accounts[i].DID, collection: "app.bsky.feed.post"})
+		}
+		if lg.cfg.n > 0 && lg.cfg.n < len(lists) {
+			lists = lists[:lg.cfg.n]
+		}
 	}
-	lg.runEach(ctx, len(order), func(ctx context.Context, _ *rand.Rand, i int) {
-		lg.get(ctx, "repo.listRecords", "com.atproto.repo.listRecords", url.Values{"repo": {lg.seed.Accounts[order[i]].DID}, "collection": {"app.bsky.feed.post"}, "limit": {"50"}})
+	lg.runEach(ctx, len(lists), func(ctx context.Context, _ *rand.Rand, i int) {
+		lg.get(ctx, "repo.listRecords", "com.atproto.repo.listRecords", url.Values{"repo": {lists[i].did}, "collection": {lists[i].collection}, "limit": {"50"}})
 	})
 }
 
