@@ -240,6 +240,19 @@ func (st *spaceStore) getRecordCid(uri string) (*cbor.CID, error) {
 	return &c, nil
 }
 
+// readPage reads a page of at most limit rows. 1,000 large records are too much
+// for one answer, so then it reads half as many until they aren't. It returns
+// the limit it got to. A page with as many rows may not be the last.
+func readPage(limit int, read func(limit int) (*sqliteread.Rows, error)) (*sqliteread.Rows, int, error) {
+	for {
+		rows, err := read(limit)
+		if limit <= 1 || !errors.Is(err, sqliteread.ErrTooLarge) {
+			return rows, limit, err
+		}
+		limit /= 2
+	}
+}
+
 // listRecords pages a repo's records, newest rkey first: the uri, collection,
 // rkey, CID and value of each. With excludeValues the values are NULL, and not
 // read.
