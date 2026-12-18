@@ -38,9 +38,9 @@ func TestServeStopsDuringMigration(t *testing.T) {
 					afterStop++
 				}
 			}
-			s.db.Client().Callback().Raw().Before("gorm:raw").Register("test:count_raw", count)
-			s.db.Client().Callback().Row().Before("gorm:row").Register("test:count_row", count)
-			err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("test:stop", func(tx *gorm.DB) {
+			watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("test:count_raw", count)
+			watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("test:count_row", count)
+			err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("test:stop", func(tx *gorm.DB) {
 				if !strings.HasPrefix(tx.Statement.SQL.String(), "CREATE TABLE `"+table+"`") {
 					return
 				}

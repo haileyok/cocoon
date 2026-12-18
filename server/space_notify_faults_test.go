@@ -25,7 +25,7 @@ func failStatements(t *testing.T, s *Server, match func(*gorm.DB) bool) func() {
 			_ = db.AddError(errors.New("database or disk is full"))
 		}
 	}
-	cb := s.db.Client().Callback()
+	cb := watched(s.db.Client()).Callback()
 	const name = "test:fail"
 	if err := errors.Join(
 		cb.Row().Before("gorm:row").Register(name, fail),

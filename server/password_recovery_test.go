@@ -307,7 +307,7 @@ func TestPasswordRecoveryConcurrentRedemption(t *testing.T) {
 	pool.SetMaxOpenConns(1)
 	var reads atomic.Int32
 	ready := make(chan struct{})
-	if err := s.db.Client().Callback().Query().After("gorm:query").Register("reset-barrier", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Query().After("gorm:query").Register("reset-barrier", func(tx *gorm.DB) {
 		if tx.Statement.Table == "repos" {
 			if reads.Add(1) == 2 {
 				close(ready)
@@ -322,7 +322,7 @@ func TestPasswordRecoveryConcurrentRedemption(t *testing.T) {
 		go func() { results <- resetWithCode(s, code).Code }()
 	}
 	one, two := <-results, <-results
-	if err := s.db.Client().Callback().Query().Remove("reset-barrier"); err != nil {
+	if err := watched(s.db.Client()).Callback().Query().Remove("reset-barrier"); err != nil {
 		t.Fatal(err)
 	}
 	if !((one == 200 && two/100 == 4) || (two == 200 && one/100 == 4)) {

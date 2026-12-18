@@ -71,7 +71,7 @@ func (r *statementRecorder) record(tx *gorm.DB) {
 func (r *statementRecorder) register(t *testing.T, gdb *gorm.DB) {
 	t.Helper()
 	const name = "test:authorization_request_statements"
-	cb := gdb.Callback()
+	cb := watched(gdb).Callback()
 	for _, err := range []error{
 		cb.Create().After("gorm:create").Register(name, r.record),
 		cb.Query().After("gorm:query").Register(name, r.record),

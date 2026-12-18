@@ -64,7 +64,7 @@ func TestSpaceGetRepoIsOneCommit(t *testing.T) {
 					t.Cleanup(func() { <-written })
 				}
 			}
-			callbacks := p.s.db.Client().Callback()
+			callbacks := watched(p.s.db.Client()).Callback()
 			if err := errors.Join(callbacks.Row().Before("gorm:row").Register("test:write", hook),
 				callbacks.Query().Before("gorm:query").Register("test:write", hook)); err != nil {
 				t.Fatal(err)

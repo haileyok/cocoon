@@ -108,7 +108,7 @@ func TestSpaceListsInByteOrderOnPostgres(t *testing.T) {
 		}
 		var sqlText string
 		var vars []any
-		if err := pg.Callback().Query().After("gorm:query").Register("test:capture", func(db *gorm.DB) {
+		if err := watched(pg).Callback().Query().After("gorm:query").Register("test:capture", func(db *gorm.DB) {
 			sqlText, vars = db.Statement.SQL.String(), db.Statement.Vars
 		}); err != nil {
 			t.Fatal(err)

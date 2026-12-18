@@ -480,7 +480,7 @@ func TestEventsAreSentAfterAFailedReading(t *testing.T) {
 		w.store(w.server, 1)
 		live := w.subscribe("a live consumer", w.server.Seq, false)
 		failures, fail := 0, true
-		if err := w.server.Db.Callback().Query().Before("gorm:query").Register("test:fail", func(tx *gorm.DB) {
+		if err := watched(w.server.Db).Callback().Query().Before("gorm:query").Register("test:fail", func(tx *gorm.DB) {
 			if fail {
 				failures++
 				_ = tx.AddError(errInjected)

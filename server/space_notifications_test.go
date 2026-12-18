@@ -1315,7 +1315,7 @@ func TestSpaceNotificationsAtShutdown(t *testing.T) {
 		// Take the only connection as the job reads its registrations, so
 		// the read waits until its context is cancelled.
 		held := make(chan *sql.Conn, 1)
-		cb := pds.s.db.Client().Callback().Query()
+		cb := watched(pds.s.db.Client()).Callback().Query()
 		if err := cb.Before("gorm:query").Register("test:hold_connection", func(db *gorm.DB) {
 			if db.Statement.Table == "space_notify_registrations" {
 				conn, err := pool.Conn(context.Background())
@@ -1359,7 +1359,7 @@ func TestSpaceNotificationsAtShutdown(t *testing.T) {
 
 	t.Run("releases the job when the deletion rolls back", func(t *testing.T) {
 		pds, writer, syncer, sp := setup(t, time.Now().Add(time.Hour))
-		cb := pds.s.db.Client().Callback().Delete()
+		cb := watched(pds.s.db.Client()).Callback().Delete()
 		if err := cb.Before("gorm:delete").Register("test:fail_policy_delete", func(db *gorm.DB) {
 			if db.Statement.Table == "space_policies" {
 				db.AddError(errors.New("injected failure"))

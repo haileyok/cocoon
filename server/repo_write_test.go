@@ -29,7 +29,7 @@ import (
 func countTreeReads(t *testing.T, s *Server) *atomic.Int64 {
 	t.Helper()
 	n := new(atomic.Int64)
-	if err := s.db.Client().Callback().Row().After("gorm:row").Register("test:tree-reads", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Row().After("gorm:row").Register("test:tree-reads", func(tx *gorm.DB) {
 		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT cid, value FROM blocks WHERE did = ? AND cid IN") {
 			n.Add(1)
 		}
