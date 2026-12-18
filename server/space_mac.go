@@ -21,13 +21,13 @@ import (
 // starContentType is the content type of STAR archives.
 const starContentType = "application/vnd.dasl.star"
 
-// accountKemKey is the account's #atproto_kem private key, nil for an account
-// that has none yet.
-func accountKemKey(repo models.Repo) (*atcrypto.P256PrivateKey, error) {
-	if len(repo.KemKey) == 0 {
+// accountKemKey parses an account's #atproto_kem private key. It is nil for an
+// account that has none yet.
+func accountKemKey(stored []byte) (*atcrypto.P256PrivateKey, error) {
+	if len(stored) == 0 {
 		return nil, nil
 	}
-	return atcrypto.ParsePrivateP256(repo.KemKey)
+	return atcrypto.ParsePrivateP256(stored)
 }
 
 // spaceMacRequest reads the MAC a syncer requested with Accept-Signature, and
@@ -55,11 +55,7 @@ func (s *Server) spaceMacRequest(e echo.Context, p *spaceReadParams, profile str
 	}
 	h.Add("Access-Control-Expose-Headers", covered+", Signature-Input, Signature")
 
-	repo, err := s.getRepoActorByDid(e.Request().Context(), p.repo)
-	if err != nil {
-		return nil, err
-	}
-	kem, err := accountKemKey(repo.Repo)
+	kem, err := accountKemKey(p.owner.kemKey)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +119,7 @@ func newKemKey() (*atcrypto.P256PrivateKey, string, error) {
 // accountKemDIDKey is the did:key of the account's #atproto_kem key, empty
 // when it has none.
 func accountKemDIDKey(repo models.Repo) (string, error) {
-	k, err := accountKemKey(repo)
+	k, err := accountKemKey(repo.KemKey)
 	if err != nil || k == nil {
 		return "", err
 	}

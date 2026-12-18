@@ -236,7 +236,7 @@ func onReloadUnderLock(t *testing.T, s *Server, change func()) {
 	t.Helper()
 	loads := 0
 	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("change-before-reload", func(tx *gorm.DB) {
-		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos r") {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT "+accountColumns+" FROM repos r") {
 			if loads++; loads == 2 {
 				change()
 			}
@@ -364,7 +364,7 @@ func TestActivateAccountRechecksTakedownUnderLock(t *testing.T) {
 	s, account, _, c, w := activationTestServer(t)
 	loads := 0
 	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("takedown-before-reload", func(tx *gorm.DB) {
-		if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos r") {
+		if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT "+accountColumns+" FROM repos r") {
 			return
 		}
 		// The second load is the reload under the lock.

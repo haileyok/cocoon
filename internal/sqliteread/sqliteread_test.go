@@ -102,6 +102,40 @@ func TestValues(t *testing.T) {
 	}
 }
 
+// TestTimes compares with what the driver makes of a column declared as a time.
+func TestTimes(t *testing.T) {
+	_, w, p := newDB(t)
+	mustExec(t, w, "CREATE TABLE times (k INTEGER PRIMARY KEY, v DATETIME)")
+	q := NewQuery("SELECT v, v, k FROM times WHERE k = ?")
+	for i, v := range []any{
+		nil, time.Date(2026, 12, 17, 1, 2, 3, 456789000, time.UTC), time.Date(2026, 12, 17, 1, 2, 3, 0, time.FixedZone("", 3600)), time.Time{},
+		"2026-12-17 01:02:03", "2026-12-17T01:02:03.5Z", "2026-12-17T01:02", "2026-12-17", "no time", "", int64(0), int64(1797500000), int64(1797500000123), int64(-5),
+	} {
+		mustExec(t, w, "INSERT INTO times VALUES (?, ?)", i, v)
+		var want sql.NullTime
+		if err := w.QueryRow("SELECT v FROM times WHERE k = ?", i).Scan(&want); err != nil {
+			t.Fatal(err)
+		}
+		r := mustQuery(t, p, q, i)
+		r.Next()
+		got, ptr, k := r.Time(), r.TimePtr(), r.Int()
+		if got.Format(time.RFC3339Nano) != want.Time.Format(time.RFC3339Nano) || (ptr != nil) != want.Valid || ptr != nil && !ptr.Equal(got) || k != int64(i) {
+			t.Errorf("%v: got %v and %v, want %v", v, got, ptr, want)
+		}
+		r.Close()
+	}
+	b := NewBuilder()
+	now := time.Now()
+	if err := b.Add([]any{now, now.UTC(), nil}); err != nil {
+		t.Fatal(err)
+	}
+	r := b.Rows()
+	r.Next()
+	if x, y, z := r.Time(), r.Time(), r.TimePtr(); !x.Equal(now) || !y.Equal(now) || y.Location() != time.UTC || z != nil {
+		t.Errorf("by way of a Builder: %v %v %v, want %v", x, y, z, now)
+	}
+}
+
 func TestNumbers(t *testing.T) {
 	_, _, p := newDB(t)
 	r := mustQuery(t, p, NewQuery("SELECT NULL, 0, 7, 2.0, '12', 'x', NULL, 'p'"))
@@ -392,13 +426,13 @@ func TestReadsWhatWasCommitted(t *testing.T) {
 
 func TestBuilder(t *testing.T) {
 	b := NewBuilder()
-	for _, row := range [][]any{{nil, true, false}, {"a", []byte("b"), 1.5}, {[]byte(nil), []byte{}, int64(3)}} {
+	for _, row := range [][]any{{nil, true, false}, {"a", []byte("b"), 1.5}, {[]byte(nil), []byte{}, time.Date(2026, 1, 2, 3, 4, 5, 6000, time.UTC)}} {
 		if err := b.Add(row); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := b.Add([]any{time.Now()}); err == nil {
-		t.Error("took a time")
+	if err := b.Add([]any{struct{}{}}); err == nil {
+		t.Error("took a struct")
 	}
 	r := b.Rows()
 	var got []string
@@ -408,7 +442,7 @@ func TestBuilder(t *testing.T) {
 			got = append(got, fmt.Sprintf("%q %v", v, v == nil))
 		}
 	}
-	want := `"" true|"1" false|"0" false|"a" false|"b" false|"1.5" false|"" true|"" false|"3" false`
+	want := `"" true|"1" false|"0" false|"a" false|"b" false|"1.5" false|"" true|"" false|"2026-01-02 03:04:05.000006+00:00" false`
 	if s := strings.Join(got, "|"); s != want {
 		t.Errorf("got  %s\nwant %s", s, want)
 	}

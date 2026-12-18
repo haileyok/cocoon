@@ -77,7 +77,7 @@ func RunRepoGcMigration(ctx context.Context, gdb *gorm.DB, opts RepoGcOptions) (
 func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcResult {
 	res := RepoGcResult{Did: did}
 
-	urepo, err := s.getRepoActorByDid(ctx, did)
+	urepo, err := s.storedAccount(ctx, did)
 	if err != nil {
 		res.Err = err
 		return res

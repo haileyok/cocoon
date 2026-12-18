@@ -4,6 +4,7 @@
 package sqlite_blockstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"github.com/haileyok/cocoon/internal/carutil"
 
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
@@ -64,16 +66,18 @@ func (bs *SqliteBlockstore) GetBlock(c cbor.CID) ([]byte, error) {
 // It serves CIDs atmos cannot represent (CIDv0, other hashes), which a
 // stored row may still carry. A missing row wraps mst.ErrBlockNotFound.
 func (bs *SqliteBlockstore) GetRaw(raw []byte) ([]byte, error) {
-	var block models.Block
-	result := bs.db.Raw(bs.ctx, "SELECT * FROM blocks WHERE did = ? AND cid = ?", nil, bs.did, raw).Scan(&block)
-	if result.Error != nil {
-		return nil, result.Error
+	rows, err := bs.db.ReadAll(bs.ctx, blockQuery, bs.did, raw)
+	if err != nil {
+		return nil, err
 	}
-	if result.RowsAffected == 0 {
+	defer rows.Close()
+	if !rows.Next() {
 		return nil, mst.ErrBlockNotFound
 	}
-	return block.Value, nil
+	return bytes.Clone(rows.Bytes()), nil
 }
+
+var blockQuery = sqliteread.NewQuery("SELECT value FROM blocks WHERE did = ? AND cid = ?")
 
 // PutBlock stores a block, and writes it to the database unless the store
 // is read-only.

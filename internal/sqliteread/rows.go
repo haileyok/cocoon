@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
+	"time"
+
+	"github.com/mattn/go-sqlite3"
 )
 
 // The tags of a value; see sqliteread.h.
@@ -135,6 +139,39 @@ func (r *Rows) Int() int64 {
 	return n
 }
 
+// Time is the next column as the driver reads a column declared as a time: text,
+// or a Unix time in seconds or, if it is that large, milliseconds. NULL, and what
+// isn't a time, is the zero time.
+func (r *Rows) Time() time.Time {
+	tag, b := r.value()
+	switch tag {
+	case tagInt:
+		n := int64(binary.LittleEndian.Uint64(b))
+		if n > 1e12 || n < -1e12 {
+			return time.Unix(0, n*int64(time.Millisecond)).UTC()
+		}
+		return time.Unix(n, 0).UTC()
+	case tagText:
+		s := strings.TrimSuffix(string(b), "Z")
+		for _, format := range sqlite3.SQLiteTimestampFormats {
+			if t, err := time.ParseInLocation(format, s, time.UTC); err == nil {
+				return t
+			}
+		}
+	}
+	return time.Time{}
+}
+
+// TimePtr is Time, but nil for NULL.
+func (r *Rows) TimePtr() *time.Time {
+	if r.buf[r.pos] == tagNull {
+		r.pos++
+		return nil
+	}
+	t := r.Time()
+	return &t
+}
+
 // Bool tells if the next column is a number other than 0.
 func (r *Rows) Bool() bool { return r.Int() != 0 }
 
@@ -147,11 +184,14 @@ func NewBuilder() *Builder { return &Builder{r: newRows()} }
 // Add appends a row.
 func (b *Builder) Add(row []any) error {
 	for _, v := range row {
-		if t, ok := v.(bool); ok {
+		switch t := v.(type) {
+		case bool:
 			v = int64(0)
 			if t {
 				v = int64(1)
 			}
+		case time.Time:
+			v = t.Format(sqlite3.SQLiteTimestampFormats[0])
 		}
 		var err error
 		if b.r.buf, err = appendValue(b.r.buf, v); err != nil {
