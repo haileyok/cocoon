@@ -49,7 +49,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 	if !s.loginLimits.allow(e, req.Did, s.limitNow()) {
 		return rateLimitExceeded(e)
 	}
-	if err := s.deleteOwnAccount(e.Request().Context(), &req); err != nil {
+	if err := s.deleteOwnAccount(e.Request().Context(), clientAddressKey(e.RealIP()), &req); err != nil {
 		return xrpc.Write(e, err)
 	}
 	return e.NoContent(http.StatusOK)
@@ -57,7 +57,7 @@ func (s *Server) handleServerDeleteAccount(e echo.Context) error {
 
 // deleteOwnAccount deletes an account for someone with its password and the
 // code mailed to it.
-func (s *Server) deleteOwnAccount(ctx context.Context, req *ComAtprotoServerDeleteAccountRequest) error {
+func (s *Server) deleteOwnAccount(ctx context.Context, client string, req *ComAtprotoServerDeleteAccountRequest) error {
 	// Verify the password and token before taking the repository lock, so a
 	// guess (and its bcrypt) never holds up the account's own writes.
 	acct, err := s.getRepoActorByDid(ctx, req.Did)
@@ -67,7 +67,9 @@ func (s *Server) deleteOwnAccount(ctx context.Context, req *ComAtprotoServerDele
 	if err != nil {
 		return fmt.Errorf("looking up the account: %w", err)
 	}
-	if !password.Matches(acct.Repo.Password, req.Password) {
+	if right, err := s.passwords.Matches(ctx, client, acct.Repo.Password, req.Password); err != nil {
+		return fmt.Errorf("comparing the password: %w", err)
+	} else if !right {
 		return errBadDidOrPassword
 	}
 	// Any of this may have changed by the time the account is deleted. It is

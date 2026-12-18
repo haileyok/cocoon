@@ -31,14 +31,14 @@ func (s *Server) handleServerResetPassword(e echo.Context) error {
 	if err := xrpc.Bind(e, "com.atproto.server.resetPassword", &req); err != nil {
 		return xrpc.Write(e, err)
 	}
-	if err := s.resetPassword(e.Request().Context(), &req); err != nil {
+	if err := s.resetPassword(e.Request().Context(), clientAddressKey(e.RealIP()), &req); err != nil {
 		return xrpc.Write(e, err)
 	}
 	return e.NoContent(http.StatusOK)
 }
 
 // resetPassword sets a new password for the account that a code was mailed to.
-func (s *Server) resetPassword(ctx context.Context, req *ComAtprotoServerResetPasswordRequest) error {
+func (s *Server) resetPassword(ctx context.Context, client string, req *ComAtprotoServerResetPasswordRequest) error {
 	if password.Length(req.Password) > password.MaxNewLength {
 		return errPasswordLength
 	}
@@ -59,7 +59,7 @@ func (s *Server) resetPassword(ctx context.Context, req *ComAtprotoServerResetPa
 	if req.Password == "" {
 		return errPasswordLength
 	}
-	hash, err := password.Hash(req.Password)
+	hash, err := s.passwords.Hash(ctx, client, req.Password)
 	if err != nil {
 		return fmt.Errorf("hashing the password: %w", err)
 	}
