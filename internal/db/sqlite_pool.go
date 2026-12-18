@@ -33,6 +33,8 @@ type SQLitePool struct {
 	maxWait time.Duration
 	wrote   chan struct{} // holds one: there may be something for KeepCheckpointed to do
 	kept    atomic.Bool   // KeepCheckpointed runs
+	full    atomic.Bool   // with synchronous=FULL
+	commits commitTimes   // of transactions
 
 	commitPages atomic.Int64 // from which length of the WAL on commits copy it without KeepCheckpointed; 0 if they never do, or it never ran
 
@@ -42,7 +44,8 @@ type SQLitePool struct {
 
 	brake walBrake
 
-	synced int // pages of the WAL that the disk has in the database file, as far as KeepCheckpointed knows
+	synced int            // pages of the WAL that the disk has in the database file, as far as KeepCheckpointed knows
+	beside *besideCommits // how it copies
 
 	// HeldUp is called, at most once a minute, when writers had to wait for the
 	// disk to copy the WAL: for how long together since the last call, and how many
@@ -51,16 +54,17 @@ type SQLitePool struct {
 	HeldUp func(held time.Duration, total, copied int)
 
 	// Variables, so that tests can pretend to have little room and a slow disk.
-	copyWAL  func(ctx context.Context, conn rowQuerier, mode string) (total, copied int, err error)
-	longWAL  int
-	syncFile func() error
+	copyWAL     func(ctx context.Context, conn rowQuerier, mode string) (total, copied int, err error)
+	longWAL     int
+	besideUntil time.Duration
+	syncFile    func() error
 }
 
 // NewSQLitePool returns a pool of db's connections.
 func NewSQLitePool(db *sql.DB) *SQLitePool {
 	return &SQLitePool{
 		DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait, wrote: make(chan struct{}, 1),
-		brake: walBrake{gate: make(chan struct{}, 1)}, longWAL: LongWALPages, copyWAL: checkpoint,
+		brake: walBrake{gate: make(chan struct{}, 1)}, longWAL: LongWALPages, copyWAL: checkpoint, besideUntil: besideUntil,
 	}
 }
 
@@ -173,12 +177,14 @@ func (p *SQLitePool) ExecContext(ctx context.Context, query string, args ...any)
 // limit, when a read was open for long. Once that ends, the next commit would copy all
 // of it, and every writer wait for that.
 //
+// With synchronous=FULL their limit is low, and they always leave the WAL to it.
+//
 // The connection keeps the setting. So once KeepCheckpointed has stopped, each writer
 // puts the limit back: nobody else copies the WAL then.
 func (p *SQLitePool) autocheckpoint() string {
 	pages := p.commitPages.Load()
 	if p.kept.Load() {
-		if !p.brake.long.Load() {
+		if !p.brake.long.Load() && !p.full.Load() {
 			return ""
 		}
 		pages = 0
@@ -223,7 +229,10 @@ func (t *sqliteTx) end() {
 
 func (t *sqliteTx) Commit() error {
 	defer t.end()
-	return t.Tx.Commit()
+	start := time.Now()
+	err := t.Tx.Commit()
+	t.pool.commits.add(time.Since(start))
+	return err
 }
 
 func (t *sqliteTx) Rollback() error {
