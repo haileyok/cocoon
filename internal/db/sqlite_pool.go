@@ -33,6 +33,7 @@ type SQLitePool struct {
 	maxWait time.Duration
 	wrote   chan struct{} // holds one: there may be something for KeepCheckpointed to do
 	kept    atomic.Bool   // KeepCheckpointed runs
+	least   atomic.Int64  // and leaves a WAL with fewer pages alone
 	full    atomic.Bool   // with synchronous=FULL
 	commits commitTimes   // of transactions
 
