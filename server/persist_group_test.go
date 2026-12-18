@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -42,6 +43,7 @@ type groupTest struct {
 
 	mu    sync.Mutex
 	begun int
+	found []int // how many waited at each BEGIN
 	sent  []*firehose.Event
 	calls int // of AfterPersist
 
@@ -61,6 +63,9 @@ type groupTestPool struct {
 func (p groupTestPool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
 	p.g.mu.Lock()
 	p.g.begun++
+	p.g.p.queue.mu.Lock()
+	p.g.found = append(p.g.found, len(p.g.p.queue.waiting)+len(p.g.p.queue.shared))
+	p.g.p.queue.mu.Unlock()
 	failure, beginning := p.g.begin, p.g.beginning
 	p.g.mu.Unlock()
 	if failure != nil {
@@ -258,6 +263,78 @@ func TestCommitsWaitingAreStoredTogether(t *testing.T) {
 		t.Error(err)
 	}
 	g.check(slices.Insert(upTo(21), 0, 0)...)
+}
+
+// If giving way brings nobody, or takes long, only every 128th group still tries it: a
+// commit beside many reads would wait for them each time. Once it brings some, each group
+// does it again.
+func TestGivingWayOnlyWhileItIsWorthIt(t *testing.T) {
+	defer func(limit time.Duration) { worthWaiting = limit }(worthWaiting)
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	q := &groupQueue{led: true}
+	gaveWay := func(groups, joining int, wait time.Duration) (n int) {
+		worthWaiting = wait
+		for range groups {
+			var others atomic.Bool
+			var wg sync.WaitGroup
+			for range joining {
+				wg.Go(func() { q.join(&groupCommit{}) })
+			}
+			wg.Go(func() { others.Store(true) })
+			q.giveWay()
+			if others.Load() {
+				n++
+			}
+			wg.Wait()
+		}
+		return n
+	}
+	for _, c := range []struct {
+		name     string
+		joining  int
+		wait     time.Duration
+		min, max int
+	}{
+		{"nobody comes", 0, time.Hour, 7, 20}, // 0, 2, 6, 14, 30, 62, 126, 254, 382 ...
+		{"hardly anybody comes", worthGivingWay - 1, time.Hour, 5, 15},
+		{"they come slowly", worthGivingWay, 0, 5, 15},
+		{"some come", worthGivingWay, time.Hour, 700, 1000}, // the first after 127 at most
+	} {
+		if n := gaveWay(1000, c.joining, c.wait); n < c.min || n > c.max {
+			t.Errorf("%s: gave way before %d of 1000 groups, want %d to %d", c.name, n, c.min, c.max)
+		}
+	}
+}
+
+// With one processor whoever stores first gives way to the others that are ready, so that
+// they are stored with it.
+func TestCommitsReadyAtOnceAreStoredTogether(t *testing.T) {
+	const clients, rounds = 8, 20
+	g := newGroupTest(t)
+	defer func(limit time.Duration) { worthWaiting = limit }(worthWaiting)
+	worthWaiting = time.Hour
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	together := 0
+	for round := range rounds {
+		g.found = nil
+		var wg sync.WaitGroup
+		for i := range clients {
+			n := 1 + round*clients + i
+			wg.Go(func() {
+				if err := g.storeOne(t.Context(), n, g.insert(n)); err != nil {
+					t.Errorf("%d: %v", n, err)
+				}
+			})
+		}
+		wg.Wait()
+		if g.found[0] == clients-1 {
+			together++
+		}
+	}
+	// Go's scheduler now and then takes who gave way before the others.
+	if together < rounds/2 {
+		t.Errorf("all %d waited in %d of %d rounds", clients, together, rounds)
+	}
 }
 
 // One that fails, fails alone, whatever it had written before.
