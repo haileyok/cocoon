@@ -172,12 +172,16 @@ func readRepoCommit(bs mst.BlockStore, root cbor.CID) (*arepo.Commit, error) {
 // commitRepo writes the tree's changed nodes and a new signed commit to bs,
 // and returns the commit's CID and rev.
 func commitRepo(bs mst.BlockStore, r *openedRepo, signingKey []byte) (cbor.CID, string, error) {
-	privkey, err := atcrypto.ParsePrivateK256(signingKey)
+	key, err := atcrypto.ParsePrivateK256(signingKey)
 	if err != nil {
 		return cbor.CID{}, "", fmt.Errorf("parsing signing key: %w", err)
 	}
+	return commitRepoWith(bs, r, key)
+}
+
+func commitRepoWith(bs mst.BlockStore, r *openedRepo, key atcrypto.PrivateKey) (cbor.CID, string, error) {
 	rev := r.clock.Next().String()
-	commitCid, data, err := repocore.CommitTree(bs, r.tree, r.did, rev, privkey)
+	commitCid, data, err := repocore.CommitTree(bs, r.tree, r.did, rev, key)
 	if err != nil {
 		return cbor.CID{}, "", err
 	}
@@ -543,7 +547,11 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		// value in this one.
 		ops = repocore.NetOps(ops)
 
-		newroot, rev, err := commitRepo(bs, r, urepo.SigningKey)
+		key, err := rm.s.signingKeys.of(urepo.Did, urepo.SigningKey)
+		if err != nil {
+			return fmt.Errorf("parsing signing key: %w", err)
+		}
+		newroot, rev, err := commitRepoWith(bs, r, key)
 		if err != nil {
 			return err
 		}

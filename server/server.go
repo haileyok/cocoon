@@ -140,6 +140,7 @@ type Server struct {
 	sessionSigs      *sigmemo.Set // of access tokens
 	credentialSigs   *sigmemo.Set // of space credentials
 	requestSigs      *sigmemo.Set // of requests with a space credential
+	signingKeys      signingKeys  // of accounts
 	repoman          *RepoMan
 	oauthProvider    *provider.Provider
 	evtman           *firehose.EventManager
