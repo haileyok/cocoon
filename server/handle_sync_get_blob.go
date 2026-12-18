@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
@@ -67,12 +67,13 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 		// The answer is in the metadata; the bytes are not read.
 		send = func() error { return e.NoContent(http.StatusOK) }
 	case blob.Storage == "sqlite":
-		body := newReadAhead(ctx, func(ctx context.Context, w io.Writer) error { return s.writeStoredBlob(ctx, w, blob.ID) })
-		defer body.stop()
-		if err := body.wait(); err != nil {
+		// The first page comes before the headers, so that an error can still
+		// be answered.
+		page, err := s.blobPage(ctx, blob.ID, -1)
+		if err != nil {
 			return xrpc.Write(e, err)
 		}
-		send = func() error { return s.sendReadAhead(e, blob.contentType(), body) }
+		send = func() error { return s.sendStoredBlob(e, blob, page) }
 	case blob.Storage == "s3":
 		key := blob.HiddenKey
 		if key == "" {
@@ -165,32 +166,60 @@ func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key) (
 	return &blob, nil
 }
 
-// writeStoredBlob writes a database-backed blob to w. The parts are read in the
-// statement that finds the blob, so one that was freed since it was looked up
-// is errBlobNotFound and not an empty file.
-func (s *Server) writeStoredBlob(ctx context.Context, w io.Writer, id uint) error {
-	rows, err := s.db.Raw(ctx, `SELECT p.data FROM blobs b LEFT JOIN blob_parts p ON p.blob_id = b.id
-		WHERE b.id = ? ORDER BY p.idx`, nil, id).Rows()
+// blobPageParts is how many parts of a blob are read at a time. They just fit
+// into a read buffer of 1 MB, the largest that is used again.
+const blobPageParts = 15
+
+var blobPageQuery = sqliteread.NewQuery(fmt.Sprintf(`SELECT p.idx, p.data FROM blobs b LEFT JOIN blob_parts p ON p.blob_id = b.id AND p.idx > ?
+	WHERE b.id = ? ORDER BY p.idx LIMIT %d`, blobPageParts))
+
+// blobPage reads the next parts of a database-backed blob, those after the given
+// one. They are read in the statement that finds the blob, so one that was freed
+// since it was looked up is errBlobNotFound and not the end of the file.
+func (s *Server) blobPage(ctx context.Context, id uint, after int64) (*sqliteread.Rows, error) {
+	page, err := s.db.ReadAll(ctx, blobPageQuery, after, int64(id))
 	if err != nil {
-		return fmt.Errorf("reading blob: %w", err)
+		return nil, fmt.Errorf("reading blob: %w", err)
 	}
-	defer rows.Close()
-	found := false
-	for rows.Next() {
-		found = true
-		var data sql.RawBytes
-		if err := rows.Scan(&data); err != nil {
-			return fmt.Errorf("reading blob: %w", err)
+	if page.Len() == 0 {
+		page.Close()
+		return nil, errBlobNotFound
+	}
+	return page, nil
+}
+
+// sendStoredBlob answers with a database-backed blob, of which page is the
+// first. The others are read as the client takes them: nothing is open in the
+// database meanwhile, which would keep SQLite from reusing its WAL, and a slow
+// client holds one page. The blob can be freed while it is sent. That breaks the
+// response off.
+func (s *Server) sendStoredBlob(e echo.Context, blob *publicBlob, page *sqliteread.Rows) error {
+	res := e.Response()
+	res.WriteHeader(http.StatusOK)
+	var sent int64
+	for {
+		read, last := page.Len(), int64(0)
+		for page.Next() {
+			last = page.Int()
+			data := page.Bytes() // nil in the row that says there are no more
+			if _, err := res.Write(data); err != nil {
+				page.Close()
+				return nil // the client went away
+			}
+			sent += int64(len(data))
 		}
-		if _, err := w.Write(data); err != nil {
-			return err
+		page.Close()
+		if read < blobPageParts {
+			break
+		}
+		var err error
+		if page, err = s.blobPage(e.Request().Context(), blob.ID, last); err != nil {
+			s.abortResponse(e, err)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("reading blob: %w", err)
-	}
-	if !found {
-		return errBlobNotFound
+	// An account's deletion takes its parts away a few at a time.
+	if blob.Size != nil && sent != *blob.Size {
+		s.abortResponse(e, fmt.Errorf("only %d of the blob's %d bytes are left", sent, *blob.Size))
 	}
 	return nil
 }

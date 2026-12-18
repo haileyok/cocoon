@@ -117,7 +117,7 @@ func TestGetBlobFreedBeforeItIsRead(t *testing.T) {
 		if err := s.db.Exec(t.Context(), "DELETE FROM blobs", nil).Error; err != nil {
 			t.Fatal(err)
 		}
-		if err := s.writeStoredBlob(t.Context(), io.Discard, blob.ID); !errors.Is(err, errBlobNotFound) {
+		if _, err := s.blobPage(t.Context(), blob.ID, -1); !errors.Is(err, errBlobNotFound) {
 			t.Fatalf("reading it: %v", err)
 		}
 		w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getBlob?did="+acct.Did+"&cid="+c.String(), "", nil)
