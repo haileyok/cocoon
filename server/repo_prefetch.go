@@ -2,15 +2,10 @@ package server
 
 import (
 	"context"
-	"time"
 
 	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/jcalabro/atmos/cbor"
 )
-
-// coldRead is how long it takes at most to read an account's last commit if the
-// database's pages are in memory. A variable for tests.
-var coldRead = 100 * time.Microsecond
 
 // Each reads the pages that a statement of the commit needs, and says nothing else
 // of interest. The rows of an index with the same values are in the order of the
@@ -28,11 +23,12 @@ var (
 		" FROM blocks")
 )
 
-// prefetch reads what storing the commit will need from the disk, if the account
-// isn't in memory. While a commit is stored all other writers wait, and here only
-// this one does. Nothing that is read here is used, so it may fail or be out of date.
+// prefetch reads what storing the commit will need, for an account that isn't in
+// memory. While a commit is stored all other writers wait for the disk too, and here
+// only this one does. Nothing that is read here is used, so it may fail or be out of
+// date.
 func (c *repoChange) prefetch(ctx context.Context, w *repoWrite) {
-	if !w.cold || w.reader == nil || !w.reader.sqlite() {
+	if w.reader == nil || !w.reader.sqlite() {
 		return
 	}
 	read := func(q *sqliteread.Query, args ...any) {

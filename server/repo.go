@@ -578,16 +578,18 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			rm.s.logger.Warn("could not store that a repo was checked", "did", urepo.Did, "error", err)
 		}
 	}()
-	for whole := urepo.CheckedRev == "" || urepo.CheckedRev != urepo.Rev; ; whole = true {
-		w, err = rm.openForWrite(ctx, urepo, rootcid, whole, keys)
-		if err == nil {
-			err = stage(w)
+	cold, err := readsDisk(func() (err error) {
+		for whole := urepo.CheckedRev == "" || urepo.CheckedRev != urepo.Rev; ; whole = true {
+			w, err = rm.openForWrite(ctx, urepo, rootcid, whole, keys)
+			if err == nil {
+				err = stage(w)
+			}
+			if err == nil || whole || !treeUnlike(err) {
+				return err
+			}
+			rm.s.logger.Warn("a write found a part of its repo damaged and reads all of it", "did", urepo.Did, "rev", urepo.Rev, "error", err)
 		}
-		if err == nil || whole || !treeUnlike(err) {
-			break
-		}
-		rm.s.logger.Warn("a write found a part of its repo damaged and reads all of it", "did", urepo.Did, "rev", urepo.Rev, "error", err)
-	}
+	})
 	if err != nil {
 		if errors.Is(err, mst.ErrBlockNotFound) {
 			rm.s.logger.Error("a write failed, as its repo lacks a block", "did", urepo.Did, "rev", urepo.Rev, "error", err)
@@ -679,7 +681,9 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		}
 		return change.deleteBlocks(execIn(ctx, tx), tx.Client().Dialector.Name() != "sqlite")
 	}
-	change.prefetch(ctx, w)
+	if cold {
+		change.prefetch(ctx, w)
+	}
 	switch {
 	case !urepo.Active():
 		err = rm.db.Transaction(ctx, write)

@@ -237,7 +237,6 @@ type repoWrite struct {
 	reader *blockReader
 	repair *repoRepair
 	old    map[cbor.CID]bool // the tree nodes that were read
-	cold   bool              // the account isn't in memory: see prefetch
 
 	// links counts the links to every block before the write: see
 	// models.RepeatedRecord. It is nil if the tree is only read where the write
@@ -273,13 +272,11 @@ func (rm *RepoMan) openForWrite(ctx context.Context, repo models.Repo, root cbor
 // openHead reads the repo's last commit.
 func (rm *RepoMan) openHead(ctx context.Context, repo models.Repo, root cbor.CID) (*repoWrite, *arepo.Commit, error) {
 	r := newBlockReader(ctx, rm.db, repo.Did)
-	start := time.Now()
 	if err := r.readCommit(repo.Rev); err != nil {
 		return nil, nil, err
 	}
-	cold := time.Since(start) > coldRead
 	commit, err := readRepoCommit(r, root)
-	return &repoWrite{base: r, reader: r, old: r.used, cold: cold, root: root, rev: repo.Rev}, commit, err
+	return &repoWrite{base: r, reader: r, old: r.used, root: root, rev: repo.Rev}, commit, err
 }
 
 // openWhole reads the whole tree, checks that atmos accepts it and counts its

@@ -5,17 +5,22 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/haileyok/cocoon/internal/sqliteread"
 	"gorm.io/gorm"
 )
 
-// setColdRead says from when on an account counts as not in memory.
-func setColdRead(t *testing.T, d time.Duration) {
-	was := coldRead
-	coldRead = d
-	t.Cleanup(func() { coldRead = was })
+// setCold makes every write one of an account that isn't in memory, or none.
+func setCold(t *testing.T, cold bool) {
+	was := threadDiskReads
+	n := int64(0)
+	threadDiskReads = func() int64 {
+		if cold {
+			n++
+		}
+		return n
+	}
+	t.Cleanup(func() { threadDiskReads = was })
 }
 
 // countPrefetches returns how many statements prefetch has run since the last call.
@@ -56,26 +61,26 @@ func countPrefetches(t *testing.T, s *Server) func() int {
 	}
 }
 
-// Only a write to an account that isn't in memory prefetches.
+// Only a write that had to read from the disk before the locks prefetches.
 func TestPrefetchOnlyIfCold(t *testing.T) {
 	s, _ := newCheckServer(t, newTestServer)
 	did := newUncheckedRepo(t, s, "a", 300)
 	count := countPrefetches(t, s)
 	for _, tc := range []struct {
-		from time.Duration
+		cold bool
 		ops  []Op
 		want int
 	}{
-		{time.Hour, []Op{newPost("new1", "x")}, 0},
-		{0, []Op{newPost("new2", "x")}, 3}, // the account, the record and the blocks to delete
-		{0, []Op{dropPost("0001")}, 3},
-		{0, []Op{dropPost("0002"), newPost("new3", "x")}, 4},
-		{time.Hour, []Op{dropPost("0003")}, 0},
+		{false, []Op{newPost("new1", "x")}, 0},
+		{true, []Op{newPost("new2", "x")}, 3}, // the account, the record and the blocks to delete
+		{true, []Op{dropPost("0001")}, 3},
+		{true, []Op{dropPost("0002"), newPost("new3", "x")}, 4},
+		{false, []Op{dropPost("0003")}, 0},
 	} {
-		setColdRead(t, tc.from)
+		setCold(t, tc.cold)
 		mustApply(t, s, did, tc.ops...)
 		if got := count(); got != tc.want {
-			t.Errorf("a write of %d records to an account that is cold from %s on prefetched %d times, want %d", len(tc.ops), tc.from, got, tc.want)
+			t.Errorf("a write of %d records prefetched %d times, want %d (cold: %v)", len(tc.ops), got, tc.want, tc.cold)
 		}
 		checkLinks(t, s, did)
 	}
@@ -83,7 +88,7 @@ func TestPrefetchOnlyIfCold(t *testing.T) {
 
 // A write doesn't need what it prefetches.
 func TestPrefetchMayFail(t *testing.T) {
-	setColdRead(t, 0)
+	setCold(t, true)
 	s, log := newCheckServer(t, newTestServer)
 	did := newUncheckedRepo(t, s, "a", 300)
 	if err := s.db.Client().Exec("DROP INDEX idx_blocks_by_rev").Error; err != nil {
