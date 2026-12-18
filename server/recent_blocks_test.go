@@ -1030,7 +1030,7 @@ func TestUnpackAllButLaterRows(t *testing.T) {
 					t.Fatalf("%d rows are left, or others than the two", len(got))
 				}
 				said = strings.TrimPrefix(log.String(), said)
-				if n := strings.Count(said, "only a later version of cocoon can read"); n != 1 || !strings.Contains(said, "accounts=2 first="+later[0]) || strings.Contains(said, "Any version can be started") {
+				if n := strings.Count(said, "only a later version of cocoon can read"); n != 1 || !strings.Contains(said, "accounts=2 first="+later[0]) || strings.Contains(said, "moved the last blocks of all accounts") {
 					t.Errorf("it says %d times what it has passed over: %s", n, said)
 				}
 			}
