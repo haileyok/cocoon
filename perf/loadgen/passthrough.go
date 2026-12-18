@@ -34,6 +34,8 @@ var pt struct {
 	blobs      int
 	probeRate  float64
 	sessions   int
+	codes      int
+	oneApp     bool
 	stalled    int
 	prefsBytes int
 	stalledAt  int
@@ -53,6 +55,8 @@ func init() {
 	flag.IntVar(&pt.blobs, "blobs", 64, "pt:getblob: how many different blobs")
 	flag.Float64Var(&pt.probeRate, "probe-rate", 0, "pt: also send this many getSession, getRecord, listRecords and getTimeline a second each and, at a tenth of the rate, createRecord and, for pt:login*, some createSession, to see what other clients notice")
 	flag.IntVar(&pt.sessions, "sessions", 64, "pt:oauth: OAuth sessions to open (at least -concurrency for pt:oauth.refresh)")
+	flag.IntVar(&pt.codes, "codes", 5000, "pt:oauth.code: how many codes to have ready, for the warm-up and the run")
+	flag.BoolVar(&pt.oneApp, "one-app", false, "pt:oauth: all sessions are those of one app with a key of its own, and its requests come from one address, as from its server (needs perf/appviewstub). Otherwise they are a public app's, each request from another address, which no real app can do")
 	flag.IntVar(&pt.active, "active", 0, "pt: how many accounts, picked at random, the load comes from (0 = all normal ones)")
 	flag.IntVar(&pt.idleConns, "idle-conns", 0, "pt: client connections that stay open beside the load, each after one request")
 	flag.DurationVar(&pt.within, "within", time.Minute, "pt:comeback: the time in which all clients come back")
@@ -101,6 +105,10 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 		return workers(lg.parOp)
 	case "pt:oauth.refresh":
 		return workers(lg.oauthRefreshOp)
+	case "pt:oauth.signin":
+		return workers(lg.oauthSignInOp)
+	case "pt:oauth.code":
+		return workers(lg.oauthCodeOp)
 	case "pt:oauth.getSession":
 		return workers(lg.oauthGet("com.atproto.server.getSession", ""))
 	case "pt:oauth.timeline":
@@ -181,6 +189,10 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 		return lg.openOauth(ctx)
 	case "pt:oauth.par", "pt:oauth.refresh", "pt:oauth.getSession":
 		return lg.openOauth(ctx)
+	case "pt:oauth.signin":
+		return lg.findIssuer(ctx)
+	case "pt:oauth.code":
+		return lg.prepareCodes(ctx)
 	case "pt:getblob":
 		return lg.storeBlobs(ctx)
 	}
