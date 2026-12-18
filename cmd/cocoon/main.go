@@ -726,7 +726,8 @@ var runUnpackRecentBlocks = &cli.Command{
 		"Versions that don't know it don't find those: writes, exports and proofs of these accounts would fail. " +
 		"This moves them to the table blocks, so that any version can be started afterwards.\n\n" +
 		"It is only needed to go straight back to such a version. This version does the same by itself while it runs, " +
-		"and its log says when it is done.\n\n" +
+		"and its log says when it is done. An import that was cut off, or a deletion, needs this version to run once more: " +
+		"the command says so at its end.\n\n" +
 		"Dry-run by default, which says how many accounts are left; pass --confirm to apply. The PDS MUST be stopped " +
 		"while this runs. It can be interrupted at any time and run again. On a spinning disk it can take hours.",
 	Flags: []cli.Flag{
@@ -767,11 +768,19 @@ var runUnpackRecentBlocks = &cli.Command{
 			}
 			return errors.Join(err, fmt.Errorf("%d accounts are left", left))
 		}
-		if err == nil || stopped {
-			fmt.Fprintln(cmd.App.Writer, "Done. 0 accounts are left, and any version can be started.")
+		if err != nil && !stopped {
+			return err
+		}
+		rest, err := server.ReadUnfinished(context.Background(), gdb)
+		if err != nil {
+			return err
+		}
+		if n := len(rest.Imports) + len(rest.Deletions); n > 0 {
+			fmt.Fprintf(cmd.App.Writer, "Done. 0 accounts are left. But don't start an older version yet: the server stopped before it had finished something that older versions don't know of (imports: %d, deletions of accounts: %d). Start this version again first, and wait until its log says when any version can be started.\n", len(rest.Imports), len(rest.Deletions))
 			return nil
 		}
-		return err
+		fmt.Fprintln(cmd.App.Writer, "Done. 0 accounts are left, and any version can be started.")
+		return nil
 	},
 }
 

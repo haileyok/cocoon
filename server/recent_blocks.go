@@ -414,12 +414,13 @@ func (s *Server) rebuildRepo(ctx context.Context, did string, why error) error {
 	return nil
 }
 
-// unpackRoutine moves the blocks of all rows, once. Afterwards any older version can be
-// started, and the log says so.
+// unpackRoutine moves the blocks of all rows, once. Older versions don't find them there: see
+// Unfinished.
 func (s *Server) unpackRoutine(ctx context.Context) {
 	left, err := s.unpackAll(ctx, false)
 	if err == nil && left == 0 {
 		s.noRecentBlocks.Store(true) // this version writes none
+		s.sayWhenDone(ctx)
 	} else if err != nil && ctx.Err() == nil {
 		s.logger.Error("moving the accounts' last blocks to where older versions look for them stopped; don't start an older version now. The next start goes on", "error", err)
 	}
@@ -510,7 +511,7 @@ func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err err
 		s.logger.Error("the last blocks of some accounts could not be moved. An older version won't find them", "left", left)
 		return left, nil
 	}
-	s.logger.Info("moved the last blocks of all accounts to where older versions look for them. Any version can be started now", "accounts", all, "duration", time.Since(began).Round(time.Millisecond).String())
+	s.logger.Info("moved the last blocks of all accounts to where older versions look for them", "accounts", all, "duration", time.Since(began).Round(time.Millisecond).String())
 	return 0, nil
 }
 

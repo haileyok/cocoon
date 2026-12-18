@@ -69,7 +69,16 @@ func TestUnpackRecentBlocksCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	run("No repo needs them", "--confirm")
-	run("Done. 0 accounts are left", "--confirm")
+	run("Done. 0 accounts are left, and any version can be started", "--confirm")
+	// The command moves blocks only. The rest is for the server to finish.
+	if err := database.AutoMigrate(&models.UnfinishedImport{}, &models.AccountDeletion{}); err != nil {
+		t.Fatal(err)
+	}
+	run("Done. 0 accounts are left, and any version can be started", "--confirm")
+	if err := database.Create(&models.UnfinishedImport{Did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	run("(imports: 1, deletions of accounts: 0)", "--confirm")
 	var blocks []models.Block
 	if err := database.Find(&blocks).Error; err != nil {
 		t.Fatal(err)

@@ -323,24 +323,7 @@ redundant blob indexes that this version removes on startup, and an index of the
 events by DID that it removes while it serves, so allow extra startup time when
 moving between versions on a large database.
 
-After an account is deleted, its data is removed in the background (see "Deleting an
-account"), and then its past events. Before you start an older version, wait until the
-log says "removed the past events of deleted accounts". Otherwise, if an account with
-the same DID has been created again meanwhile, the older version replays the old
-account's events.
-
-Later versions may keep the blocks of an account's last commits together in the
-table `recent_blocks`, where versions that don't know it don't find them: writes,
-exports and proofs of these accounts would fail there. This version reads that table,
-doesn't add to it, and moves what it has to `blocks` while it serves. To go back from
-such a version to one before this, start this one first and wait until its log says
-"Any version can be started now". Until then it logs every minute how many accounts
-are left. On a spinning disk it can take hours. Or, with the server stopped, run
-`cocoon unpack-recent-blocks --confirm`; without `--confirm` it only says how many
-accounts are left. A row that is damaged and belongs to no account stays there, as
-nobody can tell whose it was. If the log says that no repo needs it, it doesn't keep
-you from going back. It can still have records of an account that is deleted; remove
-it by hand if that matters.
+Before you start an older version on this database, see "Going back to an older version".
 
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress
@@ -364,6 +347,46 @@ moment, but for a very large one on a slow, busy disk it can take hours. Until t
 with the same DID can't be created on this server again, for example to move it back:
 `createAccount` answers 503. The log says "removed what a deleted account left" once that
 works.
+
+#### Going back to an older version
+
+Some work that this version has left unfinished isn't known to older ones. So go back in
+these steps:
+
+1. Start this version, or let it run on, and wait until its log says "Any version can be
+   started now". It does so once after each start, mostly within seconds, but later if it
+   has a deleted account or many accounts' last blocks to finish.
+2. Stop it. If the log then says "don't start an older version now", something new was
+   unfinished at that moment, for example an import. Go back to step 1. Do that too if the
+   server was killed rather than stopped.
+3. Start the older version. What "Public Blob Listings and Index Upgrade" says about older
+   builds holds for it too.
+
+This is what the log waits for, and what an older version does otherwise:
+
+- **An import that was cut off** when the server stopped. This version goes back to the
+  repository as it was before the import. Until then the account's records can be a mix
+  of both, and an older version serves them like that: some are missing in `listRecords`
+  and `getRecord`, though the repository itself is whole. If that has happened, start this
+  version again, which puts the records right. On the older version it helps to import
+  the repository once more; what an import there does to incremental listings is the
+  lesser harm.
+- **The past events of deleted accounts.** They are removed after the account's data (see
+  "Deleting an account"), and the log says "removed the past events of deleted accounts".
+  If the data wasn't all gone when the server stopped, that comes up to about 10 minutes
+  after the start. If an account with the same DID has been created again meanwhile, an
+  older version replays the old account's events.
+- **The last blocks of accounts, after a later version.** Later versions may keep them
+  together in the table `recent_blocks`, where versions that don't know it don't find
+  them: writes, exports and proofs of these accounts would fail there. This version reads
+  that table, doesn't add to it, and moves what it has to `blocks` while it serves. So to
+  go back from such a version to one before this, start this one in between. Until it is
+  done, it logs every minute how many accounts are left. On a spinning disk it can take
+  hours. Or, with the server stopped, run `cocoon unpack-recent-blocks --confirm`;
+  without `--confirm` it only says how many accounts are left. A row that is damaged and
+  belongs to no account stays there, as nobody can tell whose it was. If the log says
+  that no repo needs it, it doesn't keep you from going back. It can still have records
+  of an account that is deleted; remove it by hand if that matters.
 
 #### S3 Storage
 

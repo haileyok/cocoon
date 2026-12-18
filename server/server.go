@@ -235,6 +235,7 @@ type Server struct {
 	// noRecentBlocks is set once recent_blocks has no row, as this version adds
 	// none.
 	noRecentBlocks atomic.Bool
+	olderVersions  olderVersions
 
 	// resetMail sends password reset mail for requests made without a
 	// session, one at a time, from a bounded queue.
@@ -1260,6 +1261,8 @@ func (s *Server) Serve(ctx context.Context) error {
 		err = fmt.Errorf("listing the accounts that an older version wrote to failed: %w", err)
 	} else if err = s.closeUnfinishedImports(ctx); err != nil {
 		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
+	} else if err = s.noteUnfinished(ctx); err != nil {
+		err = fmt.Errorf("looking for what older versions don't know of failed: %w", err)
 	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
 		err = fmt.Errorf("public blob indexing failed: %w", err)
 	} else if err = s.hidePastEvents(ctx); err != nil { // a consumer could come at once
@@ -1371,6 +1374,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	// snapshot and journal before the process exits, even after HTTP drains.
 	routines.Wait()
 	s.accountDeletions.wait()
+	s.sayAtStop()
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}
