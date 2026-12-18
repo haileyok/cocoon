@@ -180,6 +180,9 @@ func (s *Server) endSession(ctx context.Context, claims *sessionClaims) error {
 		if err := tx.Exec(ctx, "DELETE FROM session_refresh_tokens WHERE did = ? AND session_id = ?", nil, claims.Did, claims.SessionID).Error; err != nil {
 			return err
 		}
+		if !claims.legacy {
+			return nil // the refresh that issued it has deleted them
+		}
 		return deleteLegacyTokens(ctx, tx, claims.Did, claims.SessionID)
 	})
 }

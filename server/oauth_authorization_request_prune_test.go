@@ -560,6 +560,7 @@ var authorizationRequestIndexes = []string{
 	"idx_oauth_authorization_requests_deleted_at",
 	"idx_oauth_authorization_requests_client_id",
 	"idx_oauth_authorization_requests_expires_at",
+	"idx_oauth_authorization_requests_sub",
 	authorizationCodeIndex,
 	authorizationRequestIdIndex,
 }
