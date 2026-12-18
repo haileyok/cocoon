@@ -106,12 +106,12 @@ func (bs *SqliteBlockstore) firstLook(raw []byte) ([]byte, error) {
 			block = value
 			continue
 		}
-		entries, err := recentblocks.Decode(root, value)
+		row, err := recentblocks.Decode(root, value)
 		if err != nil {
 			return nil, err
 		}
-		recent = make(map[cbor.CID][]byte, len(entries))
-		for _, e := range entries {
+		recent = make(map[cbor.CID][]byte, len(row.Entries))
+		for _, e := range row.Entries {
 			recent[e.CID] = e.Data
 		}
 	}

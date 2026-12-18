@@ -2,8 +2,10 @@ package recentblocks
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"math/rand/v2"
 	"reflect"
 	"testing"
@@ -29,8 +31,9 @@ func TestRow(t *testing.T) {
 		commit := entry(Commit, "3kaaaaaaaa999", []byte{0xa5, byte(n)})
 		entries = append(entries, commit)
 		root := commit.CID.Bytes()
+		want := Row{After: []string{"", "2222222222222", "3kaaaaaaaa999", "zzzzzzzzzzzzz"}[r.IntN(4)], Entries: entries}
 		size := r.IntN(2 * Size(entries))
-		row, err := Encode(entries, size)
+		row, err := Encode(want, size)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -41,7 +44,7 @@ func TestRow(t *testing.T) {
 			t.Fatalf("the oldest rev is %q, want %q", got, entries[0].Rev)
 		}
 		got, err := Decode(root, row)
-		if err != nil || Check(got) != nil || !reflect.DeepEqual(got, entries) {
+		if err != nil || Check(got.Entries) != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%d blocks: other ones, %v", n, err)
 		}
 		if _, err := Decode(entry(Commit, "", []byte("another")).CID.Bytes(), row); !errors.Is(err, ErrDamaged) {
@@ -50,7 +53,11 @@ func TestRow(t *testing.T) {
 		used := Size(entries)
 		for range 200 {
 			bad := bytes.Clone(row)
-			if at := r.IntN(used); r.IntN(2) == 0 {
+			at := r.IntN(used)
+			if at == 0 {
+				continue // see TestVersions
+			}
+			if r.IntN(2) == 0 {
 				bad[at] ^= 1 << r.IntN(8)
 			} else {
 				bad = bad[:at]
@@ -72,8 +79,68 @@ func TestEncodeRefuses(t *testing.T) {
 		"the wrong way": {entry(Node, "3kaaaaaaaaa23", []byte("n")), commit},
 		"no CID":        {{Kind: Node, Rev: "3kaaaaaaaaa22"}, commit},
 	} {
-		if row, err := Encode(entries, 0); err == nil {
+		if row, err := Encode(Row{Entries: entries}, 0); err == nil {
 			t.Errorf("%s: a row of %d bytes", name, len(row))
 		}
+	}
+	for _, after := range []string{"3k", "3kaaaaaaaaa22x", string(make([]byte, RevSize))} {
+		if row, err := Encode(Row{After: after, Entries: []Entry{commit}}, 0); err == nil {
+			t.Errorf("after %q: a row of %d bytes", after, len(row))
+		}
+	}
+}
+
+func TestHasSince(t *testing.T) {
+	const rev = "3kaaaaaaaaa22"
+	for _, c := range []struct {
+		after, since string
+		want         bool
+	}{
+		{rev, "", false}, {rev, "3kaaaaaaaaa2z", true}, {rev, rev, true}, {rev, "3kaaaaaaaaa21", false}, {rev, "3kaaaaaaaaa2", false},
+		{"", "", false}, {"", rev, false}, {"", "zzzzzzzzzzzzz", false},
+	} {
+		if got := (Row{After: c.after}).HasSince(c.since); got != c.want {
+			t.Errorf("after %q, since %q: %v", c.after, c.since, got)
+		}
+	}
+}
+
+// A row of a later version is neither read nor taken for a damaged one, whose repo gets a
+// new commit without it.
+func TestVersions(t *testing.T) {
+	commit := entry(Commit, "3kaaaaaaaaa22", []byte{0xa5, 1})
+	root := commit.CID.Bytes()
+	row, err := Encode(Row{After: "3kaaaaaaaaa21", Entries: []Entry{commit}}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsRow(row) || IsRow(commit.Data) || IsRow(nil) {
+		t.Fatal("a row isn't told from a commit")
+	}
+	for v := range 256 {
+		if v == Version {
+			continue
+		}
+		// Only the byte.
+		row[0] = byte(v)
+		if _, err := Decode(root, row); !errors.Is(err, ErrDamaged) || errors.Is(err, ErrVersion) {
+			t.Fatalf("a row with %d for its version: %v", v, err)
+		}
+		// The same bytes as a later version would write them.
+		later := bytes.Clone(row)
+		sum := crc32.Update(crc32.Checksum(later[:1], castagnoli), castagnoli, later[5:])
+		binary.BigEndian.PutUint32(later[1:], sum)
+		for _, later := range [][]byte{later, later[:1], append(later[:20:20], "something else"...)} {
+			want, other := ErrVersion, ErrDamaged
+			if v == 0 || v >= maxVersion { // no version ever has that
+				want, other = other, want
+			}
+			if _, err := Decode(root, later); !errors.Is(err, want) || errors.Is(err, other) {
+				t.Fatalf("a row of version %d: %v", v, err)
+			}
+		}
+	}
+	if _, err := Decode(root, nil); !errors.Is(err, ErrDamaged) {
+		t.Fatal(err)
 	}
 }

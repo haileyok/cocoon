@@ -298,12 +298,12 @@ func (in *inspector) blocks() error {
 		if err := rows.Scan(&did, &root, &data); err != nil {
 			return err
 		}
-		entries, err := recentblocks.Decode(root, data)
+		row, err := recentblocks.Decode(root, data)
 		if err != nil {
 			hash.flag(err.Error(), "recent_blocks "+did)
 			return nil
 		}
-		for _, e := range entries {
+		for _, e := range row.Entries {
 			check("recent_blocks "+did, e.CID.Bytes(), e.Data)
 		}
 		return nil

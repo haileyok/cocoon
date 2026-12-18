@@ -150,11 +150,11 @@ func (s *Server) blocksSince(ctx context.Context, did, rev string) ([]models.Blo
 			blocks = append(blocks, models.Block{Cid: row.Cid, Value: row.Value})
 			continue
 		}
-		entries, err := recentblocks.Decode(row.Root, row.Value)
+		recent, err := recentblocks.Decode(row.Root, row.Value)
 		if err != nil {
 			return nil, err
 		}
-		for _, e := range entries {
+		for _, e := range recent.Entries {
 			if e.Rev > rev {
 				blocks = append(blocks, models.Block{Cid: e.CID.Bytes(), Value: e.Data})
 			}

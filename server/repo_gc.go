@@ -144,6 +144,9 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 	if dryRun {
 		// Those that aren't in blocks yet are all live.
 		recent, err := s.recentBlocks(ctx, did)
+		if err == nil {
+			err = s.checkAfter(ctx, s.db, did, recent)
+		}
 		if err != nil {
 			res.Err = fmt.Errorf("load the recent blocks: %w", err)
 			return res
@@ -152,7 +155,7 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 		for _, row := range rows {
 			held[string(row.Cid)] = true
 		}
-		for _, e := range recent {
+		for _, e := range recent.Entries {
 			if raw := string(e.CID.Bytes()); !held[raw] {
 				held[raw] = true
 				res.TotalBlocks++

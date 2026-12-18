@@ -30,7 +30,9 @@ var errNoRepoBlocks = errors.New("no blocks were read for the repo")
 // On SQLite the first row is the head and its commit, or the row of recent_blocks
 // that has the commit and other blocks. In that case the second row lists the revs
 // of the blocks newer than the oldest of those, so that these can be put in between.
-// The rest are blocks, the commit among them if it is in no such row. SQLite runs the arms of a UNION ALL in order. Neither
+// The rest are blocks, the commit among them if it is in no such row. SQLite runs the
+// arms of a UNION ALL in order, and only as far as someone reads. If the row of
+// recent_blocks has all there is since the rev, nobody reads on. Neither
 // has rows once the account is deleted, though its blocks go later (see
 // account_delete.go): the first of those would be taken for the head.
 // Postgres doesn't promise to, so there every row carries the head. It is an
@@ -96,7 +98,7 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 	}
 	next := rows.Next
 	out := carOrder{w: w, since: since}
-	for step(next) {
+	for !out.whole && step(next) {
 		if err := rows.Scan(dest...); err != nil {
 			return fmt.Errorf("reading repo: %w", err)
 		}
@@ -134,6 +136,7 @@ type carOrder struct {
 
 	head     []byte
 	sentHead bool
+	whole    bool                 // the row has all that is to be sent
 	recent   []recentblocks.Entry // of the row, still to send, the newest last
 	sent     map[string]bool      // each block that the row has
 	revs     []string             // of the next ones from blocks, as far as recent has older ones
@@ -161,11 +164,13 @@ func (o *carOrder) begin(root []byte) error {
 // recent_blocks.
 func (o *carOrder) first(root, value []byte) error {
 	commit := value
-	if len(value) > 0 && value[0] == recentblocks.Version {
-		entries, err := recentblocks.Decode(root, bytes.Clone(value))
+	if recentblocks.IsRow(value) {
+		row, err := recentblocks.Decode(root, bytes.Clone(value))
 		if err != nil {
 			return err
 		}
+		o.whole = o.since != "" && row.HasSince(o.since)
+		entries := row.Entries
 		o.sent = make(map[string]bool, len(entries))
 		for _, e := range entries {
 			o.sent[string(e.CID.Bytes())] = false

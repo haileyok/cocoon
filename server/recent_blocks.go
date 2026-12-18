@@ -36,13 +36,31 @@ var (
 	recentPlaceQuery = sqliteread.NewQuery("SELECT 1 FROM blocks WHERE did = ? AND rev > ? LIMIT 1")
 )
 
-// recentBlocks returns the blocks of did's row.
-func (s *Server) recentBlocks(ctx context.Context, did string) ([]recentblocks.Entry, error) {
+// recentBlocks returns what did's row has.
+func (s *Server) recentBlocks(ctx context.Context, did string) (recentblocks.Row, error) {
 	var row models.RecentBlocks
 	if err := s.db.Raw(ctx, "SELECT root, data FROM recent_blocks WHERE did = ? AND "+recentblocks.Current, nil, did).Scan(&row).Error; err != nil || row.Data == nil {
-		return nil, err
+		return recentblocks.Row{}, err
 	}
 	return recentblocks.Decode(row.Root, row.Data)
+}
+
+// checkAfter looks whether the rule of recentblocks.Row.After holds for did's row. If it
+// doesn't, the log says so: the repo is whole, but getRepo with since may have left blocks
+// out. The error is the database's.
+func (s *Server) checkAfter(ctx context.Context, d *db.DB, did string, row recentblocks.Row) error {
+	if row.After == "" {
+		return nil
+	}
+	var newer []string
+	if err := d.Raw(ctx, "SELECT rev FROM blocks WHERE did = ? AND rev > ? ORDER BY rev DESC LIMIT 1", nil, did, row.After).Scan(&newer).Error; err != nil {
+		return err
+	}
+	if len(newer) > 0 {
+		s.logger.Error("the row of an account's last blocks said that it had all of them since a rev, and it hadn't. Whoever asked for its repo since that rev or a later one can lack blocks",
+			"did", did, "since", row.After, "newest_elsewhere", newer[0])
+	}
+	return nil
 }
 
 // unpackRecentBlocks moves the blocks of did's row to blocks, if it has one. If the row is
@@ -56,7 +74,7 @@ func (s *Server) unpackRecentBlocks(ctx context.Context, d *db.DB, did string) e
 	if err != nil || !found {
 		return err
 	}
-	err = d.Transaction(ctx, func(tx *db.DB) error { return unpackRow(ctx, tx, did) })
+	err = d.Transaction(ctx, func(tx *db.DB) error { return s.unpackRow(ctx, tx, did) })
 	if errors.Is(err, recentblocks.ErrDamaged) {
 		if rebuildErr := s.rebuildRepo(ctx, did, err); rebuildErr != nil {
 			return fmt.Errorf("%w; making a new commit of the records: %w", err, rebuildErr)
@@ -74,8 +92,8 @@ func readAheadOfUnpacking(ctx context.Context, d *db.DB, did string) (found bool
 	var oldest string
 	if err := r.query(recentRowQuery, func(rows *sqliteread.Rows) error {
 		found = true
-		entries, _ := recentblocks.Decode(rows.Bytes(), rows.Bytes())
-		for i, e := range entries {
+		row, _ := recentblocks.Decode(rows.Bytes(), rows.Bytes())
+		for i, e := range row.Entries {
 			if i == 0 {
 				oldest = strings.Clone(e.Rev)
 			}
@@ -94,8 +112,8 @@ func readAheadOfUnpacking(ctx context.Context, d *db.DB, did string) (found bool
 
 // unpackRow moves the blocks of did's row to blocks and removes the row, in tx. A row that
 // isn't of the repo's head only goes: what is right is in blocks. The error is
-// recentblocks.ErrDamaged if the row can't be read.
-func unpackRow(ctx context.Context, tx *db.DB, did string) error {
+// recentblocks.ErrDamaged if the row can't be read, or recentblocks.ErrVersion.
+func (s *Server) unpackRow(ctx context.Context, tx *db.DB, did string) error {
 	var row models.RecentBlocks
 	if err := tx.Raw(ctx, "DELETE FROM recent_blocks WHERE did = ? RETURNING did, root, data", nil, did).Scan(&row).Error; err != nil || row.Did == "" {
 		return err
@@ -107,9 +125,13 @@ func unpackRow(ctx context.Context, tx *db.DB, did string) error {
 	if repo.Did == "" || string(repo.Root) != string(row.Root) {
 		return nil
 	}
-	entries, err := recentblocks.Decode(row.Root, row.Data)
+	content, err := recentblocks.Decode(row.Root, row.Data)
+	entries := content.Entries
 	if err == nil {
 		err = recentblocks.Check(entries)
+	}
+	if err == nil {
+		err = s.checkAfter(ctx, tx, did, content)
 	}
 	if err != nil {
 		return err
@@ -359,7 +381,7 @@ func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string, alone 
 		n = min(n, len(dids))
 		for _, did := range dids[:n] {
 			// In a savepoint, as a damaged row has to stay.
-			err := tx.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error { return unpackRow(ctx, db.NewDB(tx), did) })
+			err := tx.Client().WithContext(ctx).Transaction(func(tx *gorm.DB) error { return s.unpackRow(ctx, db.NewDB(tx), did) })
 			if errors.Is(err, recentblocks.ErrDamaged) {
 				damaged = append(damaged, did)
 			} else if err != nil {

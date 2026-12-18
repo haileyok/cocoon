@@ -145,7 +145,7 @@ func check(args []string) {
 }
 
 // readRow returns the blocks of the account's row in recent_blocks.
-func readRow(gdb *gorm.DB, did string, root []byte) ([]recentblocks.Entry, error) {
+func readRow(gdb *gorm.DB, did string, root []byte) (entries []recentblocks.Entry, err error) {
 	if !gdb.Migrator().HasTable(&models.RecentBlocks{}) {
 		return nil, nil
 	}
@@ -156,11 +156,20 @@ func readRow(gdb *gorm.DB, did string, root []byte) ([]recentblocks.Entry, error
 	if !bytes.Equal(row.Root, root) {
 		return nil, errors.New("its row in recent_blocks is of another head")
 	}
-	entries, err := recentblocks.Decode(row.Root, row.Data)
+	content, err := recentblocks.Decode(row.Root, row.Data)
 	if err != nil {
 		return nil, err
 	}
-	return entries, recentblocks.Check(entries)
+	if content.After != "" {
+		var newer int64
+		if err := gdb.Raw("SELECT COUNT(*) FROM blocks WHERE did = ? AND rev > ?", did, content.After).Scan(&newer).Error; err != nil {
+			return nil, err
+		}
+		if newer > 0 {
+			return nil, fmt.Errorf("its row in recent_blocks says that it has all since %s, but %d newer blocks are elsewhere", content.After, newer)
+		}
+	}
+	return content.Entries, recentblocks.Check(content.Entries)
 }
 
 // blockStore reads blocks, and those of the row first.

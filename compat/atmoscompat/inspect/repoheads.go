@@ -113,11 +113,11 @@ func (in *inspector) recent(h repoHead, store map[string][]byte) error {
 	if err != nil {
 		return fmt.Errorf("querying recent_blocks: %w", err)
 	}
-	entries, err := recentblocks.Decode(root, data)
+	row, err := recentblocks.Decode(root, data)
 	if err != nil {
 		return nil // blocks says so, and the head can't be loaded without them
 	}
-	for _, e := range entries {
+	for _, e := range row.Entries {
 		store[string(e.CID.Bytes())] = e.Data
 	}
 	return nil

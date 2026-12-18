@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
@@ -45,10 +46,10 @@ func allBlocks(gdb *gorm.DB, did string) ([]models.Block, error) {
 	}); err != nil {
 		return nil, err
 	}
-	var entries []recentblocks.Entry
+	var recent recentblocks.Row
 	if row.Data != nil {
 		var err error
-		if entries, err = recentblocks.Decode(row.Root, row.Data); err != nil {
+		if recent, err = recentblocks.Decode(row.Root, row.Data); err != nil {
 			return nil, err
 		}
 	}
@@ -57,7 +58,7 @@ func allBlocks(gdb *gorm.DB, did string) ([]models.Block, error) {
 		at[string(b.Cid)] = i
 	}
 	kinds := map[string]bool{}
-	for _, e := range entries {
+	for _, e := range recent.Entries {
 		raw := string(e.CID.Bytes())
 		if kinds[string(e.Kind)+raw] {
 			return nil, fmt.Errorf("the row has the block %s twice", e.CID)
@@ -84,7 +85,9 @@ func allBlocks(gdb *gorm.DB, did string) ([]models.Block, error) {
 // version leaves them that writes such rows. It returns how many. A tree node goes there
 // alone, and isn't counted in repeated_records then: a record with the same bytes stays, or
 // goes too if r says so. With leave the other nodes stay in blocks too, as if an older
-// version had left them behind before. Either of the two can have an older rev then.
+// version had left them behind before. Either of the two can have an older rev then. The
+// row says that it has all since the oldest rev of which this is true, or a newer one, or
+// nothing.
 func packRecent(ctx context.Context, gdb *gorm.DB, did string, n int, leave bool, r *mrand.Rand) (packed int, err error) {
 	err = gdb.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var had int64
@@ -171,7 +174,17 @@ func packRecent(ctx context.Context, gdb *gorm.DB, did string, n int, leave bool
 			return e.Rev
 		}
 		slices.SortStableFunc(entries, func(a, b recentblocks.Entry) int { return strings.Compare(last(a), last(b)) })
-		data, err := recentblocks.Encode(entries, r.IntN(2)*12000)
+		after, err := newestElsewhere(tx, did)
+		if err != nil {
+			return err
+		}
+		switch r.IntN(4) {
+		case 0:
+			after = ""
+		case 1:
+			after = max(after, entries[r.IntN(len(entries))].Rev)
+		}
+		data, err := recentblocks.Encode(recentblocks.Row{After: after, Entries: entries}, r.IntN(2)*12000)
 		if err != nil {
 			return err
 		}
@@ -179,6 +192,51 @@ func packRecent(ctx context.Context, gdb *gorm.DB, did string, n int, leave bool
 		return tx.Create(&models.RecentBlocks{Did: did, Root: repo.Root, Data: data}).Error
 	})
 	return packed, err
+}
+
+// newestElsewhere returns the newest rev in blocks.
+func newestElsewhere(gdb *gorm.DB, did string) (rev string, err error) {
+	err = gdb.Raw("SELECT COALESCE(MAX(rev), '') FROM blocks WHERE did = ?", did).Scan(&rev).Error
+	return rev, err
+}
+
+// changeRow lets change have did's row and stores what comes out.
+func changeRow(t *testing.T, s *Server, did string, change func(*recentblocks.Row)) {
+	t.Helper()
+	row, err := s.recentBlocks(t.Context(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(&row)
+	data, err := recentblocks.Encode(row, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.Client().Exec("UPDATE recent_blocks SET data = ? WHERE did = ?", data, did).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// moveOut moves single blocks from did's row to blocks, as the later version does if a
+// block is too large for the row or if others need its room.
+func moveOut(t *testing.T, s *Server, did string, raise bool, which func(recentblocks.Entry) bool) (moved int) {
+	t.Helper()
+	changeRow(t, s, did, func(row *recentblocks.Row) {
+		row.Entries = slices.DeleteFunc(row.Entries, func(e recentblocks.Entry) bool {
+			if e.Kind == recentblocks.Commit || !which(e) {
+				return false
+			}
+			if err := s.db.Client().Exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?) ON CONFLICT (did, cid) DO UPDATE SET rev = max(COALESCE(rev, ''), excluded.rev)",
+				did, e.CID.Bytes(), e.Rev, e.Data).Error; err != nil {
+				t.Fatal(err)
+			}
+			if moved++; raise && row.After != "" {
+				row.After = max(row.After, e.Rev)
+			}
+			return true
+		})
+	})
+	return moved
 }
 
 func (w *world) packed(did string) (is bool) {
@@ -220,7 +278,7 @@ func mustPack(t *testing.T, s *Server, did string, n int, leave bool, seed uint6
 	if err != nil {
 		t.Fatal(err)
 	}
-	return entries
+	return entries.Entries
 }
 
 func mustUnpackAll(t *testing.T, s *Server) {
@@ -422,6 +480,288 @@ func TestReadsOfRecentBlocks(t *testing.T) {
 	}
 }
 
+// exportsSince returns what getRepo sends since each of the revs, and the blocks in the
+// order of their CIDs. It checks that the commit is first and that no block comes before a
+// newer one, or twice.
+func exportsSince(t *testing.T, s *Server, did string, sinces []string, revs map[string]string) map[string][]string {
+	t.Helper()
+	out := map[string][]string{}
+	head := toAtmos(t, currentRoot(t, s, did)).String()
+	for _, since := range sinces {
+		var b bytes.Buffer
+		if err := s.writeRepoCAR(t.Context(), &b, did, since); err != nil {
+			t.Fatalf("getRepo since %q: %v", since, err)
+		}
+		car, err := carutil.NewReader(&b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var blocks []string
+		last := "~"
+		for {
+			block, err := car.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			rev, ok := revs[block.CID.String()]
+			if len(blocks) == 0 && (block.CID.String() != head || car.Roots[0].String() != head) {
+				t.Fatalf("getRepo since %q begins with %s, and the head is %s", since, block.CID, head)
+			} else if !ok || rev > last {
+				t.Fatalf("getRepo since %q sends block %d, of %q, after one of %s", since, len(blocks), rev, last)
+			}
+			last = rev
+			blocks = append(blocks, fmt.Sprintf("%s %x", block.CID, block.Data))
+		}
+		slices.Sort(blocks)
+		if len(slices.Compact(slices.Clone(blocks))) != len(blocks) {
+			t.Fatalf("getRepo since %q sends a block twice", since)
+		}
+		out[since] = blocks
+	}
+	return out
+}
+
+// sincesOf returns every rev of the repo's blocks, some that never were, before, after and
+// in between, and "". The other result is the rev of each block.
+func sincesOf(t *testing.T, s *Server, did string) (sinces []string, revs map[string]string) {
+	t.Helper()
+	blocks, err := allBlocks(s.db.Client(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen, revs := map[string]bool{"": true, "2222222222222": true, "zzzzzzzzzzzzz": true}, map[string]string{}
+	for _, b := range blocks {
+		c, err := cbor.ParseCIDBytes(b.Cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revs[c.String()] = b.Rev
+		if seen[b.Rev] = true; len(b.Rev) == 13 {
+			seen[b.Rev[:12]+"2"], seen[b.Rev[:12]+"z"], seen[b.Rev[:12]] = true, true, true
+		}
+	}
+	return slices.Sorted(maps.Keys(seen)), revs
+}
+
+// Whatever happened to a repo before: with a row of its last blocks, getRepo sends the same
+// blocks since each rev as if all were in blocks, and nothing finds fault with what the row
+// says about itself.
+func TestExportsSinceWithRow(t *testing.T) {
+	seen := map[string]int{}
+	for seed := range uint64(60) {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			defer fatalFailure(t)
+			mdb, done := newSeqRunner(t, "sqlite").open()
+			defer done()
+			w, a := importWorld(t, mdb)
+			defer func() { w.stopEvts() }()
+			s, did, r := w.s, a.did, mrand.New(mrand.NewPCG(seed, 7))
+			log := &lockedBuffer{}
+			s.logger = slog.New(slog.NewTextHandler(log, &slog.HandlerOptions{Level: slog.LevelError}))
+			w.setActive(a, false) // as imports need it
+			keys, next := []string{}, 0
+			for round := range 6 {
+				if r.IntN(4) == 0 {
+					car, _ := w.importCAR(a, mOp{A: r.IntN(12), B: r.IntN(5) - 2, Seed: seed*100 + uint64(round)})
+					if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+						t.Fatalf("import: %s", got)
+					}
+					keys = nil
+					seen["import"]++
+				}
+				for range r.IntN(9) {
+					text := fmt.Sprint(r.IntN(5))
+					if r.IntN(3) == 0 {
+						text = strings.Repeat("long ", 600)
+					}
+					switch k := r.IntN(max(1, len(keys))); {
+					case len(keys) < 3 || r.IntN(3) == 0:
+						next++
+						keys = append(keys, fmt.Sprint("mine", next))
+						mustApply(t, s, did, recentPost(OpTypeCreate, keys[len(keys)-1], text))
+						seen["create"]++
+					case r.IntN(2) == 0:
+						mustApply(t, s, did, recentPost(OpTypeUpdate, keys[k], text+" again"))
+						seen["update"]++
+					default:
+						mustApply(t, s, did, recentPost(OpTypeDelete, keys[k], ""))
+						keys = slices.Delete(keys, k, k+1)
+						seen["delete"]++
+					}
+				}
+
+				sinces, revs := sincesOf(t, s, did)
+				want := exportsSince(t, s, did, sinces, revs)
+				if n, err := packRecent(t.Context(), s.db.Client(), did, r.IntN(50), r.IntN(3) == 0, r); err != nil {
+					t.Fatal(err)
+				} else if n == 0 {
+					continue
+				}
+				switch r.IntN(4) {
+				case 0:
+					seen["too large"] += moveOut(t, s, did, true, func(e recentblocks.Entry) bool { return len(e.Data) > 1000 })
+				case 1:
+					n := r.IntN(12)
+					seen["moved early"] += moveOut(t, s, did, true, func(recentblocks.Entry) bool { n--; return n >= 0 })
+				case 2:
+					seen["any moved"] += moveOut(t, s, did, true, func(recentblocks.Entry) bool { return r.IntN(3) == 0 })
+				}
+				row, err := s.recentBlocks(t.Context(), did)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := exportsSince(t, s, did, sinces, revs)
+				for _, since := range sinces {
+					if !slices.Equal(got[since], want[since]) {
+						t.Errorf("getRepo since %q sends %d blocks, not the %d as without the row, which is from %q on", since, len(got[since]), len(want[since]), row.After)
+					}
+					switch {
+					case row.HasSince(since) && len(want[since]) > 1:
+						seen["the row alone"]++
+					case row.HasSince(since):
+						seen["the commit alone"]++
+					case row.After == "":
+						seen["the row doesn't say"]++
+					default:
+						seen["older than the row"]++
+					}
+				}
+				if err := s.checkAfter(t.Context(), s.db, did, row); err != nil {
+					t.Fatal(err)
+				}
+				if r.IntN(2) == 0 { // or the next write does it
+					mustUnpackAll(t, s)
+				}
+			}
+			mustUnpackAll(t, s)
+			if said := log.String(); said != "" {
+				t.Error(said)
+			}
+		})
+	}
+	for _, want := range []string{"import", "create", "update", "delete", "too large", "moved early", "any moved", "the row alone", "the commit alone", "the row doesn't say", "older than the row"} {
+		if seen[want] < 10 {
+			t.Errorf("%q only %d times", want, seen[want])
+		}
+	}
+	t.Log(seen)
+}
+
+// If a row says that it has all since a rev, and it hasn't, then getRepo leaves blocks out.
+// The exports differ from those without the row, and whatever checks a row says so. Each
+// case is a mistake that the later version could make when it writes rows. With the right
+// rev nothing complains.
+func TestRowThatLacksBlocks(t *testing.T) {
+	// Each leaves a row, and changes nothing about the repo.
+	for name, pack := range map[string]func(t *testing.T, w *world, did string, right bool){
+		"a block is too large for the row": func(t *testing.T, w *world, did string, right bool) {
+			if moveOut(t, w.s, did, right, func(e recentblocks.Entry) bool { return len(e.Data) > 1000 }) == 0 {
+				t.Fatal("none is large")
+			}
+		},
+		"blocks were moved out early": func(t *testing.T, w *world, did string, right bool) {
+			n := 6
+			moveOut(t, w.s, did, right, func(recentblocks.Entry) bool { n--; return n >= 0 })
+		},
+		"an import came before": func(t *testing.T, w *world, did string, right bool) {
+			first := "" // of the import, or later
+			moveOut(t, w.s, did, right, func(e recentblocks.Entry) bool {
+				if first == "" {
+					first = e.Rev
+				}
+				return e.Rev == first
+			})
+		},
+		"a record is a node of the row": func(t *testing.T, w *world, did string, right bool) {
+			// An older version left the block behind, or a record has the same bytes.
+			changeRow(t, w.s, did, func(row *recentblocks.Row) {
+				e := &row.Entries[len(row.Entries)-2]
+				if err := w.s.db.Client().Exec("INSERT INTO blocks (did, cid, rev, value) VALUES (?, ?, ?, ?)", did, e.CID.Bytes(), e.Rev, e.Data).Error; err != nil {
+					t.Fatal(err)
+				}
+				if right {
+					row.After = max(row.After, e.Rev)
+				}
+				moved := *e
+				moved.Kind, moved.Rev = recentblocks.Node, row.Entries[0].Rev
+				row.Entries = slices.Insert(slices.Delete(row.Entries, len(row.Entries)-2, len(row.Entries)-1), 1, moved)
+			})
+		},
+	} {
+		for _, right := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, the right rev %v", name, right), func(t *testing.T) {
+				defer fatalFailure(t)
+				mdb, done := newSeqRunner(t, "sqlite").open()
+				defer done()
+				w, a := importWorld(t, mdb)
+				defer func() { w.stopEvts() }()
+				s, did := w.s, a.did
+				log := &lockedBuffer{}
+				s.logger = slog.New(slog.NewTextHandler(log, nil))
+				old := repoRev(t, s, did)
+				w.importRepo(a, mOp{A: 1, Seed: 3}, map[string]int{})
+				for i := range 6 {
+					mustApply(t, s, did, recentPost(OpTypeCreate, fmt.Sprint("mine", i), strings.Repeat("long", i%2*300)))
+				}
+				sinces, revs := sincesOf(t, s, did)
+				want := exportsSince(t, s, did, sinces, revs)
+				mustPack(t, s, did, 1000, false, 1)
+				// All blocks are in the row now, those of the import too.
+				changeRow(t, s, did, func(row *recentblocks.Row) { row.After = old })
+				if said := complaints(t, s, did, log); said != 0 {
+					t.Fatalf("%d complaints about a row that has everything", said)
+				}
+				pack(t, w, did, right)
+
+				lost := 0
+				got := map[string][]string{}
+				for _, since := range sinces {
+					got[since] = exported(t, s, did, since)
+					if len(got[since]) != len(want[since]) {
+						lost++
+					}
+				}
+				said := complaints(t, s, did, log)
+				before := strings.Count(log.String(), "can lack blocks")
+				mustUnpackAll(t, s)
+				unpacked := strings.Count(log.String(), "can lack blocks") > before
+				if right && (lost != 0 || said != 0 || unpacked) {
+					t.Errorf("%d exports lack blocks, %d complaints, unpacking complains: %v", lost, said, unpacked)
+				}
+				if !right && (lost == 0 || said != 2 || !unpacked) {
+					t.Errorf("%d exports lack blocks, %d of 2 complaints, unpacking complains: %v", lost, said, unpacked)
+				}
+				for since, blocks := range exportsSince(t, s, did, sinces, revs) {
+					if !slices.Equal(blocks, want[since]) {
+						t.Errorf("since %q there are other blocks afterwards", since)
+					}
+				}
+			})
+		}
+	}
+}
+
+// complaints returns how many of checkAfter and gc-repos say that the row lacks blocks.
+func complaints(t *testing.T, s *Server, did string, log *lockedBuffer) int {
+	t.Helper()
+	before := strings.Count(log.String(), "can lack blocks")
+	row, err := s.recentBlocks(t.Context(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkAfter(t.Context(), s.db, did, row); err != nil {
+		t.Fatal(err)
+	}
+	res, err := RunRepoGcMigration(t.Context(), s.db.Client(), RepoGcOptions{Dids: []string{did}, DryRun: true, Logger: s.logger})
+	if err != nil || res[0].Err != nil {
+		t.Fatal(err, res)
+	}
+	return strings.Count(log.String(), "can lack blocks") - before
+}
+
 // recordRows returns the account's records.
 func recordRows(t *testing.T, s *Server, did string) map[string]string {
 	t.Helper()
@@ -617,7 +957,11 @@ func TestDamagedRow(t *testing.T) {
 				if err := s.db.Client().Take(&row, "did = ?", did).Error; err != nil {
 					t.Fatal(err)
 				}
-				size := recentblocks.Size(func() []recentblocks.Entry { es, _ := recentblocks.Decode(row.Root, row.Data); return es }())
+				content, err := recentblocks.Decode(row.Root, row.Data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				size := recentblocks.Size(content.Entries)
 				if err := s.db.Client().Exec("UPDATE recent_blocks SET data = ? WHERE did = ?", damages[name](row.Data[:size]), did).Error; err != nil {
 					t.Fatal(err)
 				}

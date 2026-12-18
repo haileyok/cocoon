@@ -122,11 +122,11 @@ func (s *Server) readBlocks(ctx context.Context, did string, cids []cidutil.Key)
 			blocks[string(row.Cid)] = row.Value
 			continue
 		}
-		entries, err := recentblocks.Decode(row.Root, row.Value)
+		recent, err := recentblocks.Decode(row.Root, row.Value)
 		if err != nil {
 			return nil, err
 		}
-		for _, e := range entries {
+		for _, e := range recent.Entries {
 			if raw := e.CID.Bytes(); slices.ContainsFunc(list, func(c []byte) bool { return bytes.Equal(c, raw) }) {
 				blocks[string(raw)] = e.Data
 			}

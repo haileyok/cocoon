@@ -98,7 +98,7 @@ func writeHeadFixture(t *testing.T, repos ...*headRepo) string {
 			}
 		}
 		if r.recent > 0 {
-			data, err := recentblocks.Encode(append(recent, recentblocks.Entry{Kind: recentblocks.Commit, Rev: r.commit.Rev, CID: cc, Data: cb}), 0)
+			data, err := recentblocks.Encode(recentblocks.Row{Entries: append(recent, recentblocks.Entry{Kind: recentblocks.Commit, Rev: r.commit.Rev, CID: cc, Data: cb})}, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

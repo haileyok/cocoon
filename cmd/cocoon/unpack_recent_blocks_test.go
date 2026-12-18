@@ -51,7 +51,7 @@ func TestUnpackRecentBlocksCommand(t *testing.T) {
 	for _, did := range []string{"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"} {
 		commit := []byte("the commit of " + did)
 		root := cbor.ComputeCID(cbor.CodecDagCBOR, commit)
-		data, err := recentblocks.Encode([]recentblocks.Entry{{Kind: recentblocks.Commit, Rev: "3kaaaaaaaaa22", CID: root, Data: commit}}, 500)
+		data, err := recentblocks.Encode(recentblocks.Row{Entries: []recentblocks.Entry{{Kind: recentblocks.Commit, Rev: "3kaaaaaaaaa22", CID: root, Data: commit}}}, 500)
 		if err != nil {
 			t.Fatal(err)
 		}
