@@ -237,7 +237,7 @@ func TestKeepCheckpointedWhileWriting(t *testing.T) {
 func TestKeepCheckpointedAfterShortRead(t *testing.T) {
 	p := openWAL(t, "0")
 	keepCheckpointed(t, p, 200)
-	writePages(t, p, 80)
+	writePages(t, p, 50) // some 150 pages: with 200 the WAL could start over before the read
 	read, err := p.DB.Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
