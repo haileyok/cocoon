@@ -2,23 +2,29 @@ package repocore
 
 import (
 	"bytes"
-	"context"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
 	"slices"
-	"strings"
 
 	"github.com/haileyok/cocoon/internal/carutil"
-	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/recording_blockstore"
-	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/atmos/crypto"
 	"github.com/jcalabro/atmos/mst"
 	"github.com/jcalabro/atmos/repo"
 )
+
+// SignCommit makes the version 3 commit of the tree at data.
+func SignCommit(did, rev string, data cbor.CID, key crypto.PrivateKey) (cbor.CID, []byte, error) {
+	commit := &repo.Commit{DID: did, Version: Version, Data: data, Rev: rev}
+	if err := commit.Sign(key); err != nil {
+		return cbor.CID{}, nil, fmt.Errorf("signing commit: %w", err)
+	}
+	c, b, err := EncodeCommit(commit)
+	if err != nil {
+		return cbor.CID{}, nil, fmt.Errorf("marshaling commit: %w", err)
+	}
+	return c, b, nil
+}
 
 // CommitTree writes the tree's changed nodes to store, then signs and
 // stores a version 3 commit of it. It returns the commit's CID and the
@@ -28,13 +34,9 @@ func CommitTree(store mst.BlockStore, tree *mst.Tree, did, rev string, key crypt
 	if err != nil {
 		return cbor.CID{}, cbor.CID{}, fmt.Errorf("writing MST blocks: %w", err)
 	}
-	commit := &repo.Commit{DID: did, Version: Version, Data: data, Rev: rev}
-	if err := commit.Sign(key); err != nil {
-		return cbor.CID{}, cbor.CID{}, fmt.Errorf("signing commit: %w", err)
-	}
-	c, b, err := EncodeCommit(commit)
+	c, b, err := SignCommit(did, rev, data, key)
 	if err != nil {
-		return cbor.CID{}, cbor.CID{}, fmt.Errorf("marshaling commit: %w", err)
+		return cbor.CID{}, cbor.CID{}, err
 	}
 	if err := store.PutBlock(c, b); err != nil {
 		return cbor.CID{}, cbor.CID{}, fmt.Errorf("writing commit block: %w", err)
@@ -318,119 +320,4 @@ func Reachable(store mst.BlockStore, head cbor.CID) (map[cbor.CID]bool, error) {
 		return nil, err
 	}
 	return live, nil
-}
-
-// Import is a repository CAR checked for import.
-type Import struct {
-	Root    cbor.CID
-	Commit  *repo.Commit
-	Store   *mst.MemBlockStore
-	Tree    *mst.Tree
-	Blocks  []carutil.Block
-	Records []ImportRecord
-}
-
-// ImportRecord is one record of an imported repository, in key order.
-type ImportRecord struct {
-	NSID, RKey string
-	CID        cbor.CID
-	Data       []byte
-}
-
-// ErrRootCount means that a CAR names no root, or several.
-var ErrRootCount = errors.New("expected one root")
-
-// ReadImport checks a repository CAR for import into did's account, using
-// the CAR alone: well-framed sections, one root, a version 3 commit for
-// did, a complete and canonical tree, and record keys and records cocoon
-// can store.
-func ReadImport(ctx context.Context, body []byte, did string) (*Import, error) {
-	// Frame-check every section up front, so a truncated or empty section is
-	// an error and never mistaken for a clean end of the CAR.
-	for remaining := body; len(remaining) > 0; {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		size, n := binary.Uvarint(remaining)
-		if n <= 0 || size == 0 || size > uint64(len(remaining)-n) {
-			return nil, fmt.Errorf("invalid CAR section length")
-		}
-		remaining = remaining[n+int(size):]
-	}
-	if rootless, _ := carutil.Header(); bytes.HasPrefix(body, rootless) { // which atmos doesn't read
-		return nil, ErrRootCount
-	}
-	cs, err := carutil.NewReader(bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	if len(cs.Roots) != 1 {
-		return nil, ErrRootCount
-	}
-	im := &Import{Root: cs.Roots[0], Store: mst.NewMemBlockStore()}
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		block, err := cs.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		if err := im.Store.PutBlock(block.CID, block.Data); err != nil {
-			return nil, err
-		}
-		im.Blocks = append(im.Blocks, block)
-	}
-	im.Commit, err = ReadCommit(im.Store, im.Root)
-	if err != nil {
-		return nil, err
-	}
-	if err := VerifyStructure(im.Commit); err != nil {
-		return nil, err
-	}
-	if im.Commit.DID != did {
-		return nil, fmt.Errorf("commit DID does not match account")
-	}
-	// Loading every node rejects a missing node (an incomplete tree) and a
-	// non-canonical one.
-	im.Tree = mst.LoadTree(im.Store, im.Commit.Data)
-	if err := im.Tree.LoadAll(); err != nil {
-		return nil, fmt.Errorf("loading MST: %w", err)
-	}
-	var previous string
-	err = im.Tree.Walk(func(key string, c cbor.CID) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if key <= previous {
-			return fmt.Errorf("repository keys are not strictly ordered")
-		}
-		previous = key
-		nsid, rkey, ok := strings.Cut(key, "/")
-		if !ok {
-			return fmt.Errorf("invalid record path")
-		}
-		if _, err := atmos.ParseNSID(nsid); err != nil {
-			return err
-		}
-		if _, err := atmos.ParseRecordKey(rkey); err != nil {
-			return err
-		}
-		block, err := im.Store.GetBlock(c)
-		if err != nil {
-			return err
-		}
-		if _, err := lexdata.DecodeStoredRecord(block); err != nil {
-			return err
-		}
-		im.Records = append(im.Records, ImportRecord{NSID: nsid, RKey: rkey, CID: c, Data: block})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return im, nil
 }

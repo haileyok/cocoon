@@ -99,6 +99,40 @@ perf/net.sh perf/ab.sh ratio 3 "creates sync-reads" ref=ref@ref new=$PERF_DIR/bi
 `-metrics` questions (allocations, GC) are missing; CPU, disk and memory come
 from /proc for both.
 
+## As many accounts as a large server
+
+`perf/scale.sh` writes the same accounts straight into both servers' stores: same
+DIDs, keys, records, commits and password (`perf-password-1`), as two snapshots.
+
+    export PERF_DIR=/a/disk/with/room
+    perf/scale.sh make 2k -accounts 2000      # 1.5 minutes, 2.3 GB
+    perf/scale.sh spaces 2k                   # needs perf/net.sh, as all below
+    perf/scale.sh finish 2k                   # index for the quick restore, read-only
+    perf/scale.sh check 2k                    # both servers have to serve the same repos
+    perf/net.sh perf/ab.sh TAG 3 "creates" ref=ref@ref-2k new=/path/cocoon@cocoon-2k
+
+Assumptions about the population are flags of `scalegen make`, and are stored in
+each snapshot's `scale.json`. By default the records of an account are lognormal,
+with a median of 10 and a mean of about 280: 1% of the accounts have more than half
+of all records, the largest 200,000. They signed up over 900 days, half of those
+with fewer than 100 records have stopped writing, and 10% of those with 5 records
+or more moved here with their records. The mix of likes, follows, posts and reposts
+depends on the size. These are guesses, not numbers from a real server.
+
+The stores are as a server leaves them after all of this history, not packed. Each
+commit is replayed, with the tree nodes that it adds and removes, in the order of
+time across all accounts. `scalegen replay` sends a small set's history through the
+API instead, to compare: page counts and fill came within 2%.
+
+Access and refresh tokens in `seed.json` last 90 days, and both servers send the
+events of the last 72 hours. A set has 48 hours of them when it is made.
+`perf/scale.sh retime NAME` brings an old set to the present.
+
+`restore` of a set with an index writes only the pages that the last run changed, in
+a directory of its own under `$PERF_DIR/live`, and leaves nothing in the page cache:
+every run starts cold. Those who take turns can share a `LIVE_DIR`. `MEM_LIMIT=12G` limits the server together with its page
+cache. Use it with large sets, or everything is in memory.
+
 ## Settings that matter
 
 - **CPU share:** `CPUS=0-3 perf/run-cocoon.sh start` pins cocoon with

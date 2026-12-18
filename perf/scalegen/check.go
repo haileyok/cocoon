@@ -2,8 +2,10 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/perf/internal/pclient"
 	"github.com/jcalabro/atmos/cbor"
@@ -150,18 +153,42 @@ func (c *checker) repo(ctx context.Context, a *pclient.Account) (*repoLine, erro
 	if err := im.Commit.VerifySignature(key); err != nil {
 		return nil, fmt.Errorf("signature: %w", err)
 	}
-	if len(im.Records) != a.Records {
-		return nil, fmt.Errorf("%d records, want %d", len(im.Records), a.Records)
+	head, err := carutil.NewReader(bytes.NewReader(car))
+	if err != nil {
+		return nil, err
 	}
-	h := sha256.New()
-	for _, r := range im.Records {
-		fmt.Fprintf(h, "%s/%s %s %d\n", r.NSID, r.RKey, r.CID.String(), len(r.Data))
-		if cbor.ComputeCID(cbor.CodecDagCBOR, r.Data) != r.CID {
-			return nil, fmt.Errorf("%s/%s does not match its CID", r.NSID, r.RKey)
+	h, records := sha256.New(), 0
+	err = im.Leaves(func(key string, c cbor.CID) error {
+		data, err := im.GetBlock(c)
+		if err != nil {
+			return err
 		}
-		h.Write(r.Data)
+		if cbor.ComputeCID(cbor.CodecDagCBOR, data) != c {
+			return fmt.Errorf("%s does not match its CID", key)
+		}
+		fmt.Fprintf(h, "%s %s %d\n", key, c.String(), len(data))
+		h.Write(data)
+		records++
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return &repoLine{fmt.Sprintf("%s %s %s %s %d %d %x", a.DID, im.Commit.Rev, im.Root.String(), im.Commit.Data.String(), len(im.Records), len(im.Blocks), h.Sum(nil)), len(im.Records), len(car)}, nil
+	if records != a.Records {
+		return nil, fmt.Errorf("%d records, want %d", records, a.Records)
+	}
+	used, sent := 1, -1 // the commit; the CAR's header
+	for range im.Blocks() {
+		used++
+	}
+	for rest := car; len(rest) > 0; sent++ {
+		size, n := binary.Uvarint(rest)
+		rest = rest[n+int(size):] // ReadImport has checked them
+	}
+	if used != sent {
+		return nil, fmt.Errorf("%d blocks, but the repo has %d", sent, used)
+	}
+	return &repoLine{fmt.Sprintf("%s %s %s %s %d %d %x", a.DID, im.Commit.Rev, head.Roots[0].String(), im.Commit.Data.String(), records, sent, h.Sum(nil)), records, len(car)}, nil
 }
 
 func signingKeys(path string) (map[string]string, error) {

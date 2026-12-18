@@ -39,7 +39,7 @@ func TestAccountDeletedDuringAuthentication(t *testing.T) {
 			}
 
 			gdb, deleted := pds.s.db.Client(), false
-			if err := gdb.Callback().Row().Before("gorm:row").Register("test:delete", func(tx *gorm.DB) {
+			if err := watched(gdb).Callback().Row().Before("gorm:row").Register("test:delete", func(tx *gorm.DB) {
 				if deleted || !strings.Contains(tx.Statement.SQL.String(), "FROM repos r LEFT JOIN actors") {
 					return
 				}

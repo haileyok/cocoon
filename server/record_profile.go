@@ -35,8 +35,11 @@ func (s *Server) upgradeProfileBlobs(ctx context.Context, did string, in *record
 		if err != nil || c.Codec() != cbor.CodecRaw {
 			continue
 		}
-		var n int64
-		if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, in.collection, *in.rkey).Scan(&n).Error; err != nil {
+		n, err := readRepo(ctx, s, did, func() (n int64, err error) {
+			err = s.db.Raw(ctx, "SELECT COUNT(*) FROM records WHERE did = ? AND nsid = ? AND rkey = ?", nil, did, in.collection, *in.rkey).Scan(&n).Error
+			return n, err
+		})
+		if err != nil {
 			return err
 		}
 		if n == 0 {

@@ -151,7 +151,8 @@ check() {
 case ${1:-} in
 base | make | spaces | retime | finish | check)
 	echo "$(date -u +%FT%TZ) start $*" >>"$PERF_DIR/run-log.txt"
-	trap 'echo "$(date -u +%FT%TZ) end   $1 ${2:-} (exit $?)" >>"$PERF_DIR/run-log.txt"' EXIT
+	what="$1 ${2:-}"
+	trap 'code=$?; echo "$(date -u +%FT%TZ) end   $what (exit $code)" >>"$PERF_DIR/run-log.txt"' EXIT
 	"$@"
 	;;
 *)

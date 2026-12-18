@@ -1395,13 +1395,26 @@ func TestStep5ImportMatchesLegacy(t *testing.T) {
 				if nerr != nil {
 					continue
 				}
-				if lcommit.Rev != im.Commit.Rev || toA(lcommit.Data) != im.Commit.Data || len(lrecs) != len(im.Records) {
+				type record struct {
+					path string
+					cid  acbor.CID
+					data []byte
+				}
+				var nrecs []record
+				if err := im.Leaves(func(path string, c acbor.CID) error {
+					data, err := im.GetBlock(c)
+					nrecs = append(nrecs, record{path, c, data})
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if lcommit.Rev != im.Commit.Rev || toA(lcommit.Data) != im.Commit.Data || len(lrecs) != len(nrecs) {
 					t.Fatal("accepted imports differ")
 				}
 				for i, lr := range lrecs {
-					nr := im.Records[i]
-					if lr.Path != nr.NSID+"/"+nr.RKey || toA(lr.CID) != nr.CID || !bytes.Equal(lr.Data, nr.Data) {
-						t.Fatalf("record %d differs: %s vs %s/%s", i, lr.Path, nr.NSID, nr.RKey)
+					nr := nrecs[i]
+					if lr.Path != nr.path || toA(lr.CID) != nr.cid || !bytes.Equal(lr.Data, nr.data) {
+						t.Fatalf("record %d differs: %s vs %s", i, lr.Path, nr.path)
 					}
 				}
 			}

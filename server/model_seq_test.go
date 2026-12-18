@@ -553,10 +553,20 @@ func (w *world) importRepo(a *mAccount, op mOp, counts map[string]int) {
 		w.setActive(a, false)
 	}
 	car, recs := w.importCAR(a, op)
-	got := w.session(context.Background(), a, request{method: "POST", nsid: "com.atproto.repo.importRepo", body: car, mime: "application/vnd.ipld.car"})
+	got := w.session(context.Background(), a, importRequest(car))
 	if got.code != 200 {
 		w.failf("import: %s", got)
 	}
+	w.imported(a, recs)
+	counts["import"]++
+}
+
+func importRequest(car []byte) request {
+	return request{method: "POST", nsid: "com.atproto.repo.importRepo", body: car, mime: "application/vnd.ipld.car"}
+}
+
+// imported is what a successful import of recs does to a.
+func (w *world) imported(a *mAccount, recs map[string]*mRecord) {
 	a.recs = recs
 	for c, b := range a.blobs {
 		if a.refCount(c) > 0 {
@@ -567,7 +577,6 @@ func (w *world) importRepo(a *mAccount, op mOp, counts map[string]int) {
 	a.leftovers = false
 	w.syncHead(a)
 	w.expectEvents(nil)
-	counts["import"]++
 }
 
 func (w *world) badImport(a *mAccount, op mOp) {

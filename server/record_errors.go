@@ -6,6 +6,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
 
@@ -24,6 +25,8 @@ func recordWriteError(e echo.Context, logger *slog.Logger, err error) error {
 		return helpers.InsufficientScopeError(e, scopeErr.Error())
 	case errors.As(err, &downErr):
 		return e.JSON(401, map[string]string{"error": "AccountTakedown", "message": "Account has been taken down"})
+	case errors.Is(err, errRepoUnsettled):
+		return xrpc.Write(e, err)
 	case errors.Is(err, errRepoGone):
 		return repoGoneError(e)
 	case errors.As(err, &repoErr):

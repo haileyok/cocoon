@@ -24,6 +24,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/totp"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth"
@@ -1291,9 +1292,11 @@ func TestSQLInventory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	importBatches(t, usualBatchRows, importBatchBytes, usualPageRows)
 	iv := newInventory(t, scale)
 	var results []inventoryResult
 	covered := map[string]bool{}
+	recorded := map[string]bool{}
 	for _, c := range append(inventoryCases(), inventoryTimers()...) {
 		r := iv.measure(c)
 		results = append(results, r)
@@ -1302,6 +1305,16 @@ func TestSQLInventory(t *testing.T) {
 		}
 		route, _, _ := strings.Cut(c.name, " (")
 		covered[route] = true
+		for _, s := range r.Stmts {
+			recorded[s.SQL] = true
+		}
+	}
+	// A budget is a limit, so it wouldn't show if db.ReadAll went past the
+	// recorder.
+	for _, q := range []*sqliteread.Query{servedRepoQuery, didByHandleQuery, recordQueries[recordQuery{notTakenDown: true}], recordsQueries[recordsQuery{}]} {
+		if !recorded[q.SQL()] {
+			t.Errorf("the recorder hasn't seen %s", q.SQL())
+		}
 	}
 	for _, r := range iv.s.echo.Routes() {
 		// A HEAD request runs the GET route's handler.

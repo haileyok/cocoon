@@ -9,6 +9,8 @@ PLC_PORT=${PLC_PORT:-2582}
 BIN=$PERF_DIR/bin
 STATE=$PERF_DIR/state
 SNAPS=$PERF_DIR/snapshots
+LIVE_DIR=$(realpath -m "${LIVE_DIR:-$PERF_DIR/live}")
+[[ -L $STATE && ! -e $STATE ]] && rm "$STATE" # it was in memory, or removed
 mkdir -p "$BIN" "$STATE" "$SNAPS" "$RUN_DIR"
 
 alive() { [[ -f $1 ]] && kill -0 "$(cat "$1")" 2>/dev/null; }
@@ -65,16 +67,17 @@ save() {
 }
 
 # A snapshot with an index (snapsync index SNAPSHOT) is large. It has a state
-# directory of its own in $PERF_DIR/live, which is put right after each run
-# instead of copied, and $STATE is a link to that.
+# directory of its own in $LIVE_DIR (default $PERF_DIR/live), which is put right
+# after each run instead of copied, and $STATE is a link to that. Who takes turns
+# can share one LIVE_DIR. WRITE_MB limits how fast it is written.
 restore() {
 	[[ -n ${1:-} && -d $SNAPS/$1 ]] || { echo "no snapshot ${1:-} in $SNAPS" >&2; exit 2; }
 	stop
 	rm -rf "$STATE"
 	if [[ -f $SNAPS/$1/.snapsync ]]; then
-		mkdir -p "$PERF_DIR/live"
-		"$BIN/snapsync" restore "$SNAPS/$1" "$PERF_DIR/live/$1"
-		ln -s "live/$1" "$STATE"
+		mkdir -p "$LIVE_DIR"
+		"$BIN/snapsync" restore "$SNAPS/$1" "$LIVE_DIR/$1"
+		ln -s "$LIVE_DIR/$1" "$STATE"
 	else
 		# "/.": a snapshot that is a link has to be copied, not linked and changed.
 		cp -a "$SNAPS/$1/." "$STATE"

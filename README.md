@@ -211,6 +211,27 @@ acknowledgment could otherwise cause a successful upload to be deleted.
 Failed S3 publication can therefore leave an unreferenced object. This is not
 crash-safe cleanup, a total storage quota, or a rate limit.
 
+#### Repository Imports
+
+`com.atproto.repo.importRepo` accepts CARs of up to 100 MB and stores one at a
+time; other imports wait for their turn. Several for one account replace one
+another in the order they came. If a record is written after an import has begun to
+arrive, the import gets HTTP 409 `InvalidSwap` and changes nothing.
+
+An import is written in many short transactions, so that other accounts can write
+meanwhile. The importing account's own reads and writes wait until it ends. That
+takes seconds for most repositories, and minutes for one that is full of references
+to blobs. On a spinning disk a large repository takes minutes too, because the
+import waits for the disk, so that the others don't have to.
+
+An import that has begun to change the repository goes on if its client leaves. If
+it fails or the server stops, the old repository is put back, after a stop when
+the server starts again. Until then requests for that repository get HTTP 503
+`RepoUnavailable`. Importing again also ends this state, and is the only way out of
+it if the old repository had lost blocks before. The table `unfinished_imports`
+lists these accounts. It should be empty before an older build is started, which
+would serve a mix of both repositories.
+
 #### Signing Key Reservations
 
 `com.atproto.server.reserveSigningKey` accepts JSON bodies up to 150 KiB, matching

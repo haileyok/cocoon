@@ -26,6 +26,15 @@ import (
 // or trust an orphan index entry.
 // The resolver applies bounded CBOR and document validation to the result.
 func (s *Server) readLocalLexicon(ctx context.Context, did atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
+	hosted := false
+	record, err := readRepo(ctx, s, did.String(), func() (record []byte, err error) {
+		record, hosted, err = s.readLocalLexiconNow(ctx, did, nsid)
+		return record, err
+	})
+	return record, hosted, err
+}
+
+func (s *Server) readLocalLexiconNow(ctx context.Context, did atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
 	var record []byte
 	var hosted bool
 	err := s.db.Client().WithContext(ctx).Transaction(func(cli *gorm.DB) error {
