@@ -29,6 +29,11 @@ func TestRow(t *testing.T) {
 			}
 			entries = append(entries, entry([]byte{Record, Node}[r.IntN(2)], fmt.Sprintf("3kaaaaaaaa%03d", i/3), data))
 		}
+		if n > 3 { // a tree node and a record
+			twice := entries[r.IntN(n)]
+			twice.Kind, twice.Rev = Node, entries[n-1].Rev
+			entries = append(entries, twice)
+		}
 		commit := entry(Commit, "3kaaaaaaaa999", []byte{0xa5, byte(n)})
 		entries = append(entries, commit)
 		root := commit.CID.Bytes()
@@ -51,6 +56,25 @@ func TestRow(t *testing.T) {
 		if _, err := Decode(entry(Commit, "", []byte("another")).CID.Bytes(), row); !errors.Is(err, ErrDamaged) {
 			t.Fatalf("a row of another head: %v", err)
 		}
+		for i := range entries {
+			for _, since := range []string{entries[i].Rev, entries[i].Rev[:12], "", "zzzzzzzzzzzzz"} {
+				sent, err := Since(root, row, since)
+				if err != nil || got.HasSince(since) != (len(sent) > 0) {
+					t.Fatalf("since %q in a row after %q: %d blocks, %v", since, want.After, len(sent), err)
+				}
+				var newer []Sent
+				seen := map[cbor.CID]bool{}
+				for j := len(entries) - 1; j >= 0 && got.HasSince(since); j-- {
+					if e := entries[j]; (e.Rev > since || e.Kind == Commit) && !seen[e.CID] {
+						seen[e.CID] = true
+						newer = append(newer, Sent{e.CID.Bytes(), e.Data})
+					}
+				}
+				if !reflect.DeepEqual(sent, newer) {
+					t.Fatalf("since %q in a row after %q: %d blocks, want %d, or others", since, want.After, len(sent), len(newer))
+				}
+			}
+		}
 		used := Size(entries)
 		for range 200 {
 			bad := bytes.Clone(row)
@@ -65,6 +89,9 @@ func TestRow(t *testing.T) {
 			}
 			if _, err := Decode(root, bad); !errors.Is(err, ErrDamaged) {
 				t.Fatalf("a damaged row gives %v", err)
+			}
+			if _, err := Since(root, bad, "zzzzzzzzzzzzz"); !errors.Is(err, ErrDamaged) {
+				t.Fatalf("a damaged row gives %v for since", err)
 			}
 		}
 	}

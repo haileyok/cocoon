@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"slices"
 
 	"github.com/jcalabro/atmos/cbor"
 )
@@ -98,57 +99,111 @@ func checksum(data []byte) uint32 {
 	return crc32.Update(crc32.Checksum([]byte{Version}, castagnoli), castagnoli, data)
 }
 
+// block is one of a row's, not looked into yet.
+type block struct {
+	kind           byte
+	rev, cid, data []byte
+}
+
+// parse checks a row: its version, its sum, and that its last block is the commit root. It
+// returns After and the n blocks, for next to take them off one by one. The error is
+// ErrDamaged or ErrVersion.
+func parse(root, data []byte) (after string, n int, blocks []byte, err error) {
+	whole := len(data) >= headSize
+	if whole {
+		n, blocks = int(binary.BigEndian.Uint16(data[headSize-2:])), data[headSize:]
+		var last block
+		rest := blocks
+		for range n {
+			if last, rest, whole = next(rest); !whole {
+				break
+			}
+		}
+		blocks = blocks[:len(blocks)-len(rest)]
+		whole = whole && last.kind == Commit && string(last.cid) == string(root) &&
+			checksum(data[5:headSize+len(blocks)]) == binary.BigEndian.Uint32(data[1:])
+	}
+	switch {
+	case !whole && len(data) > 0 && data[0] > Version && data[0] < maxVersion:
+		// If it were one of this version but for its first byte, that byte would be damaged.
+		return "", 0, nil, fmt.Errorf("%w: it is of version %d", ErrVersion, data[0])
+	case !whole:
+		return "", 0, nil, ErrDamaged
+	case data[0] != Version:
+		return "", 0, nil, fmt.Errorf("%w: its version can't be %d", ErrDamaged, data[0])
+	}
+	if data[5] != 0 {
+		after = string(data[5 : 5+revSize])
+	}
+	return after, n, blocks, nil
+}
+
+// next takes a block off the front of data.
+func next(data []byte) (b block, rest []byte, ok bool) {
+	if len(data) < entrySize {
+		return b, data, false
+	}
+	size := binary.BigEndian.Uint32(data[entrySize-4:])
+	b = block{kind: data[0], rev: data[1 : 1+revSize], cid: data[1+revSize : 1+revSize+cidSize]}
+	data = data[entrySize:]
+	if uint64(size) > uint64(len(data)) {
+		return b, data, false
+	}
+	b.data = data[:size:size]
+	return b, data[size:], true
+}
+
 // Decode returns what is in a row whose commit is root. The blocks point into data. The
 // error is ErrDamaged or ErrVersion.
 func Decode(root, data []byte) (Row, error) {
-	row, err := decode(root, data)
-	if err != nil && len(data) > 0 && data[0] > Version && data[0] < maxVersion {
-		// If it were one of this version but for its first byte, that byte would be damaged.
-		return Row{}, fmt.Errorf("%w: it is of version %d", ErrVersion, data[0])
-	} else if err != nil {
+	after, n, rest, err := parse(root, data)
+	if err != nil {
 		return Row{}, err
-	} else if data[0] != Version {
-		return Row{}, fmt.Errorf("%w: its version can't be %d", ErrDamaged, data[0])
+	}
+	row := Row{After: after, Entries: make([]Entry, 0, n)}
+	for range n {
+		var b block
+		b, rest, _ = next(rest)
+		c, err := cbor.ParseCIDBytes(b.cid)
+		if err != nil {
+			return Row{}, fmt.Errorf("%w: %w", ErrDamaged, err)
+		}
+		row.Entries = append(row.Entries, Entry{Kind: b.kind, Rev: string(b.rev), CID: c, Data: b.data})
 	}
 	return row, nil
 }
 
-func decode(root, data []byte) (row Row, err error) {
-	if len(data) < headSize {
-		return row, ErrDamaged
+// Sent is a block as getRepo sends it. It points into the row.
+type Sent struct{ CID, Data []byte }
+
+// Since returns what getRepo sends for the repo since a rev, each block once: the commit,
+// and then those with a newer rev, the newest first. If the rule of After doesn't tell that
+// the row has them all, it returns none, and the error is ErrDamaged or ErrVersion or nil.
+//
+// Most exports need no more than this, and few of the row's blocks. So it is worth not to
+// take the others apart.
+func Since(root, data []byte, since string) ([]Sent, error) {
+	after, n, rest, err := parse(root, data)
+	if err != nil || !(Row{After: after}).HasSince(since) {
+		return nil, err
 	}
-	sum, n := binary.BigEndian.Uint32(data[1:]), int(binary.BigEndian.Uint16(data[headSize-2:]))
-	if after := data[5 : 5+revSize]; after[0] != 0 {
-		row.After = string(after)
-	}
-	summed := data[5:]
-	data = data[headSize:]
-	entries := make([]Entry, 0, n)
-	for range n {
-		if len(data) < entrySize {
-			return row, ErrDamaged
+	sent := make([]Sent, 0, 16)
+	for i := range n {
+		var b block
+		if b, rest, _ = next(rest); string(b.rev) > since || i == n-1 {
+			sent = append(sent, Sent{CID: b.cid, Data: b.data})
 		}
-		e := Entry{Kind: data[0], Rev: string(data[1 : 1+revSize])}
-		c, err := cbor.ParseCIDBytes(data[1+revSize : 1+revSize+cidSize])
-		if err != nil {
-			return row, fmt.Errorf("%w: %w", ErrDamaged, err)
+	}
+	slices.Reverse(sent)
+	// The same bytes can be a record and a tree node.
+	all := sent
+	sent = sent[:0]
+	for _, b := range all {
+		if !slices.ContainsFunc(sent, func(other Sent) bool { return string(other.CID) == string(b.CID) }) {
+			sent = append(sent, b)
 		}
-		size := binary.BigEndian.Uint32(data[entrySize-4:])
-		data = data[entrySize:]
-		if uint64(size) > uint64(len(data)) {
-			return row, ErrDamaged
-		}
-		e.CID, e.Data, data = c, data[:size:size], data[size:]
-		entries = append(entries, e)
 	}
-	if checksum(summed[:len(summed)-len(data)]) != sum {
-		return row, ErrDamaged
-	}
-	if n == 0 || entries[n-1].Kind != Commit || string(entries[n-1].CID.Bytes()) != string(root) {
-		return row, ErrDamaged
-	}
-	row.Entries = entries
-	return row, nil
+	return sent, nil
 }
 
 // Check compares each block with its CID.

@@ -13,14 +13,15 @@ import (
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/recentblocks"
 	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 )
 
 // errNoRepoBlocks is a repo that turned out to have no blocks, or no head.
 var errNoRepoBlocks = errors.New("no blocks were read for the repo")
 
 // repoCARQuery is the one statement that reads a repo for its CAR. If recent isn't
-// set, recent_blocks is known to be empty. Looking there anyway made the shortest
-// answers with since 12% dearer.
+// set, did is known to have no row in recent_blocks. Looking there anyway made the
+// shortest answers with since 12% dearer.
 //
 // The head and the blocks come from one statement, so from one snapshot. A
 // write commits its new head and deletes the blocks the old head no longer
@@ -31,9 +32,7 @@ var errNoRepoBlocks = errors.New("no blocks were read for the repo")
 // that has the commit and other blocks. In that case the second row lists the revs
 // of the blocks newer than the oldest of those, so that these can be put in between.
 // The rest are blocks, the commit among them if it is in no such row. SQLite runs the
-// arms of a UNION ALL in order, and only as far as someone reads. If the row of
-// recent_blocks has all there is since the rev, nobody reads on. Neither
-// has rows once the account is deleted, though its blocks go later (see
+// arms of a UNION ALL in order. Neither has rows once the account is deleted, though its blocks go later (see
 // account_delete.go): the first of those would be taken for the head.
 // Postgres doesn't promise to, so there every row carries the head. It is an
 // uncorrelated scalar subquery, evaluated once, but on SQLite copying it into
@@ -76,15 +75,27 @@ func repoCARQuery(sqlite, recent bool, did, since string) (query string, args []
 // It reads rows directly rather than through gorm structs: for a large repo,
 // decoding hundreds of thousands of rows into models.Block dominated
 // getRepo's time.
+//
+// If an account has a row of recent blocks, that is looked at first, by itself: it mostly
+// has all there is since the rev. If it hasn't, everything is read anew, from one snapshot.
+// An account without a row gets none later, as this version writes none.
 func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since string) error {
 	sqlite := s.db.Client().Dialector.Name() == "sqlite"
+	recent := sqlite && !s.noRecentBlocks.Load()
+	if recent {
+		var done bool
+		var err error
+		if recent, done, err = s.writeRecentCAR(ctx, w, did, since); err != nil || done {
+			return err
+		}
+	}
 	step := func(next func() bool) bool { return next() }
 	if sqlite {
 		ahead := newExportAhead(ctx, s, did, since)
 		defer ahead.stop()
 		step = ahead.step
 	}
-	query, args := repoCARQuery(sqlite, !s.noRecentBlocks.Load(), did, since)
+	query, args := repoCARQuery(sqlite, recent, did, since)
 	rows, err := s.db.Raw(ctx, query, nil, args...).Rows()
 	if err != nil {
 		return fmt.Errorf("reading repo: %w", err)
@@ -98,7 +109,7 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 	}
 	next := rows.Next
 	out := carOrder{w: w, since: since}
-	for !out.whole && step(next) {
+	for step(next) {
 		if err := rows.Scan(dest...); err != nil {
 			return fmt.Errorf("reading repo: %w", err)
 		}
@@ -128,6 +139,36 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 	return out.end()
 }
 
+var recentCARQuery = sqliteread.NewQuery("SELECT root, data FROM recent_blocks WHERE did = ? AND " + recentblocks.Current)
+
+// writeRecentCAR does what writeRepoCAR does if did's row of recent blocks has all blocks
+// with a rev after since. found tells whether there is a row, done whether it did it.
+func (s *Server) writeRecentCAR(ctx context.Context, w io.Writer, did, since string) (found, done bool, err error) {
+	rows, err := s.db.ReadAll(ctx, recentCARQuery, did)
+	if err != nil {
+		return false, false, fmt.Errorf("reading repo: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return false, false, nil
+	}
+	root, data := rows.Bytes(), rows.Bytes()
+	blocks, err := recentblocks.Since(root, data, since)
+	if err != nil || len(blocks) == 0 {
+		return true, false, err
+	}
+	out := carOrder{w: w}
+	if err := out.begin(root); err != nil {
+		return true, false, err
+	}
+	for _, b := range blocks {
+		if err := carutil.WriteBlock(w, b.CID, b.Data); err != nil {
+			return true, false, err
+		}
+	}
+	return true, true, nil
+}
+
 // carOrder writes a repo's CAR. It puts the blocks of the row in recent_blocks, if there
 // is one, among those from blocks.
 type carOrder struct {
@@ -136,7 +177,6 @@ type carOrder struct {
 
 	head     []byte
 	sentHead bool
-	whole    bool                 // the row has all that is to be sent
 	recent   []recentblocks.Entry // of the row, still to send, the newest last
 	sent     map[string]bool      // each block that the row has
 	revs     []string             // of the next ones from blocks, as far as recent has older ones
@@ -169,7 +209,6 @@ func (o *carOrder) first(root, value []byte) error {
 		if err != nil {
 			return err
 		}
-		o.whole = o.since != "" && row.HasSince(o.since)
 		entries := row.Entries
 		o.sent = make(map[string]bool, len(entries))
 		for _, e := range entries {
