@@ -331,10 +331,8 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	if _, ok := cache.GetDoc(alice.Did); ok {
 		t.Fatalf("expected DID doc cache to be busted after PLC succeeded and SQL failed")
 	}
-	select {
-	case evt := <-evts:
-		t.Fatalf("unexpected RepoIdentity event emitted on SQL failure: %+v", evt.RepoIdentity)
-	default:
+	if sent, err := eventsSoFar(s, evts); err != nil || len(sent) > 0 {
+		t.Fatalf("unexpected RepoIdentity event emitted on SQL failure: %+v, %v", sent, err)
 	}
 
 	// Drop trigger, advance PLC log to reflect the accepted op, and retry: 0 PLC POSTs.
@@ -397,10 +395,8 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	if _, ok := cache.GetDid(retryHandle); !ok {
 		t.Fatalf("handle cache should not be evicted on PLC rejection")
 	}
-	select {
-	case evt := <-evts:
-		t.Fatalf("unexpected RepoIdentity event emitted on PLC rejection: %+v", evt.RepoIdentity)
-	default:
+	if sent, err := eventsSoFar(s, evts); err != nil || len(sent) > 0 {
+		t.Fatalf("unexpected RepoIdentity event emitted on PLC rejection: %+v, %v", sent, err)
 	}
 }
 
@@ -847,10 +843,8 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			if err != nil || actor.Did != webDid {
 				t.Fatalf("old handle should remain in DB: %v %v", actor, err)
 			}
-			select {
-			case evt := <-evts:
-				t.Fatalf("unexpected identity event emitted on rejection: %+v", evt.RepoIdentity)
-			default:
+			if sent, err := eventsSoFar(s, evts); err != nil || len(sent) > 0 {
+				t.Fatalf("unexpected identity event emitted on rejection: %+v, %v", sent, err)
 			}
 		})
 	}

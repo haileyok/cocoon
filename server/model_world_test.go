@@ -314,15 +314,31 @@ const adminAuth = "Basic YWRtaW46YWRtaW4tdGVzdC1wYXNzd29yZA==" // admin:admin-te
 // collect takes every event broadcast so far off the stream. Events are
 // broadcast before the request that made them returns.
 func (w *world) collect() {
+	evts, err := eventsSoFar(w.s, w.evts)
+	w.must(err, "read the event stream")
+	w.pending = append(w.pending, evts...)
+}
+
+// eventsSoFar takes every event broadcast so far off a live stream of s. They are
+// all before one that is broadcast now. That is an #identity, which filters in
+// tests let through.
+func eventsSoFar(s *Server, stream <-chan *firehose.Event) (evts []*firehose.Event, err error) {
+	const marker = "did:plc:marker"
+	s.evtpersister.Broadcast(&firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: marker}})
 	for {
 		select {
-		case evt, ok := <-w.evts:
-			if !ok {
-				w.failf("the event stream closed")
+		case evt, ok := <-stream:
+			switch {
+			case !ok:
+				return evts, errors.New("it ended")
+			case evt.Error != nil:
+				return evts, errors.New(evt.Error.Error)
+			case evt.RepoIdentity != nil && evt.RepoIdentity.DID == marker:
+				return evts, nil
 			}
-			w.pending = append(w.pending, evt)
-		default:
-			return
+			evts = append(evts, evt)
+		case <-time.After(10 * time.Second):
+			return evts, errors.New("it hangs")
 		}
 	}
 }
