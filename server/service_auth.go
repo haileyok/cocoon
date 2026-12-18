@@ -158,10 +158,11 @@ type serviceToken struct {
 // to trust the issuer, which comes before checkSignatureForm.
 func parseServiceToken(raw, lxm string) (*serviceToken, error) {
 	malformed := errServiceAuth("BadJwt", "poorly formatted jwt")
-	header, claims, ok := decodeToken(raw)
+	read, ok := decodeToken(raw)
 	if !ok {
 		return nil, malformed
 	}
+	header, claims := read.header, read.claims
 	alg, ok := header["alg"].(string)
 	if !ok {
 		return nil, malformed

@@ -40,6 +40,15 @@ func countRows(t *testing.T, s *Server, query string, args ...any) int {
 	return n
 }
 
+// parseSessionToken is checkSessionToken of a token that nobody has read yet.
+func (s *Server) parseSessionToken(token string) (*sessionClaims, error) {
+	t, ok := decodeToken(token)
+	if !ok {
+		return nil, fmt.Errorf("no JWT: %s", token)
+	}
+	return s.checkSessionToken(t)
+}
+
 func mustEndSession(t *testing.T, s *Server, sess *Session) {
 	t.Helper()
 	claims, err := s.parseSessionToken(sess.AccessToken)
