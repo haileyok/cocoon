@@ -7,7 +7,6 @@ import (
 
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/xrpc"
-	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
 )
@@ -58,14 +57,14 @@ func (s *Server) authorizeEndpoint(e echo.Context, next echo.HandlerFunc) error 
 	// An agent's account can't change its own identity, however it signed
 	// in: its operator holds that (https://ident.link/#protecting-from-alterations).
 	if strings.HasPrefix(nsid, "com.atproto.identity.") {
-		if ra, ok := e.Get("repo").(*models.RepoActor); ok && isAgentRepo(&ra.Repo) {
+		if isAgentRequest(e) {
 			return e.JSON(403, map[string]string{"error": "Forbidden", "message": "agent accounts can't change their identity"})
 		}
 	}
 	// Nor its email: an agent has a placeholder address and signs in with
 	// OAuth, and a real mailbox would open password reset to it.
 	if nsid == "com.atproto.server.requestEmailUpdate" || nsid == "com.atproto.server.updateEmail" {
-		if ra, ok := e.Get("repo").(*models.RepoActor); ok && isAgentRepo(&ra.Repo) {
+		if isAgentRequest(e) {
 			return e.JSON(403, map[string]string{"error": "Forbidden", "message": "agent accounts can't change their email"})
 		}
 	}
