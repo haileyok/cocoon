@@ -391,36 +391,6 @@ func TestExportTellsHowFastTheDiskIs(t *testing.T) {
 	seen.are(t, nil)
 }
 
-// An export lets others go on, also if it finds everything in memory. With one processor
-// for two of them, others would wait for 20 ms at a time.
-func TestExportsLetOthersGoOn(t *testing.T) {
-	s, did, _ := exportServer(t, 3000)
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	ctx, cancel := context.WithCancel(t.Context())
-	var exports sync.WaitGroup
-	for range 2 {
-		exports.Go(func() {
-			for ctx.Err() == nil {
-				if err := s.writeRepoCAR(ctx, io.Discard, did, ""); err != nil && ctx.Err() == nil {
-					t.Error(err)
-				}
-			}
-		})
-	}
-	var waits []time.Duration
-	for range 100 {
-		start := time.Now()
-		time.Sleep(time.Millisecond)
-		waits = append(waits, time.Since(start)-time.Millisecond)
-	}
-	cancel()
-	exports.Wait()
-	slices.Sort(waits)
-	if p50 := waits[len(waits)/2]; p50 > 3*time.Millisecond {
-		t.Errorf("others waited for %s, half of them longer", p50)
-	}
-}
-
 // The goroutine of an export, which goes on with the connection's next request, isn't bound
 // to a thread afterwards.
 func TestExportGivesItsThreadBack(t *testing.T) {

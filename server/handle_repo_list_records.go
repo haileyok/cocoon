@@ -6,6 +6,7 @@ import (
 	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
+	"github.com/haileyok/cocoon/internal/yield"
 	"github.com/labstack/echo/v4"
 )
 
@@ -62,7 +63,14 @@ func (s *Server) handleListRecords(e echo.Context) error {
 		}
 		b = append(b, `"records":[`...)
 		uris := newRecordURIs(repo.Did, collection)
+		// A page of small records is done before it's time to let others go on.
+		work, looked := yield.Begin(), len(b)
+		defer work.End()
 		for first := true; rows.Next(); {
+			if len(b)-looked > 32<<10 {
+				work.Often()
+				looked = len(b)
+			}
 			rkey, cid, value := rows.Bytes(), rows.Bytes(), rows.Bytes()
 			before := b
 			if !first {
