@@ -224,4 +224,18 @@ func TestRememberedSpaceCredential(t *testing.T) {
 			}
 		})
 	}
+
+	// A token that is used once has no use for a place in the table.
+	t.Run("a delegation token", func(t *testing.T) {
+		sp := createSpace(t, r.alice, spaceOpts{members: []*actor{r.bob}})
+		token := delegationTokenFor(t, r.bob, sp)
+		mustOK(t, exchange(t, r.pds1, sp, token, newP256Key(t), ""))
+		tok, err := space.ParseSpaceToken(space.TokenDelegation, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.pds1.s.credentialSigs.Has(tok.Signature(r.bob.key.PublicKey().DIDKey())) {
+			t.Error("remembered")
+		}
+	})
 }

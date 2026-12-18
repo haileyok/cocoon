@@ -48,6 +48,14 @@ func TestSet(t *testing.T) {
 		}
 	}
 
+	for i := range len(Key{}) {
+		almost := key(100)
+		almost[i] ^= 1
+		if s.Has(almost) {
+			t.Errorf("has a key that differs in byte %d", i)
+		}
+	}
+
 	var none *Set
 	none.Add(key(1))
 	if none.Has(key(1)) {
