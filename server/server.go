@@ -124,7 +124,9 @@ type Server struct {
 	http   *http.Client
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
-	echo   *echo.Echo
+	// preloadFile is db.Preload if nil; tests swap it.
+	preloadFile func(ctx context.Context, sqlDB *sql.DB, rush func() bool) (db.Preloaded, error)
+	echo        *echo.Echo
 	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
 	// requestBodyLimit doesn't. It is written only while routes are registered.
 	limitedAfterAuth map[string]bool
@@ -959,8 +961,8 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return errors.Join(append(errs, ctx.Err())...)
 	}
-	if err := dropUnusedRecordIndexes(gdb); err != nil {
-		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
+	if err := dropUnusedIndexes(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("dropping unused indexes failed: %w", err))
 	}
 	if err := dropReplacedIndexes(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("dropping replaced indexes failed: %w", err))
@@ -1004,25 +1006,30 @@ const (
 	markAgentsQuery        = "UPDATE repos SET agent = true WHERE " + outdatedAccount + " AND " + unmarkedAgent
 )
 
-// unusedRecordIndexes are indexes older versions created on records. No query
-// filters or sorts records by created_at, and the primary key (did, nsid,
-// rkey) already serves lookups by (did, nsid), so each one only made every
-// record write update one more B-tree.
-var unusedRecordIndexes = []string{
-	"idx_records_created_at",
-	"idx_record_did_created_at",
-	"idx_record_did_nsid",
+// unusedIndexes are indexes older versions created, and create again when they
+// are started in between. Each one only made every write update one more B-tree.
+var unusedIndexes = []struct {
+	model any
+	names []string
+}{
+	// No query filters or sorts records by created_at, and the primary key (did,
+	// nsid, rkey) already serves lookups by (did, nsid).
+	{&models.Record{}, []string{"idx_records_created_at", "idx_record_did_created_at", "idx_record_did_nsid"}},
+	// No query looks for the requests of a client, or for deleted ones.
+	{&provider.OauthAuthorizationRequest{}, []string{"idx_oauth_authorization_requests_client_id", "idx_oauth_authorization_requests_deleted_at"}},
 }
 
-// dropUnusedRecordIndexes drops unusedRecordIndexes where they exist.
-func dropUnusedRecordIndexes(gdb *gorm.DB) error {
+// dropUnusedIndexes drops unusedIndexes where they exist.
+func dropUnusedIndexes(gdb *gorm.DB) error {
 	m := gdb.Migrator()
-	for _, name := range unusedRecordIndexes {
-		if !m.HasIndex(&models.Record{}, name) {
-			continue
-		}
-		if err := m.DropIndex(&models.Record{}, name); err != nil {
-			return fmt.Errorf("dropping %s: %w", name, err)
+	for _, i := range unusedIndexes {
+		for _, name := range i.names {
+			if !m.HasIndex(i.model, name) {
+				continue
+			}
+			if err := m.DropIndex(i.model, name); err != nil {
+				return fmt.Errorf("dropping %s: %w", name, err)
+			}
 		}
 	}
 	return nil
@@ -1161,6 +1168,18 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	s.addRoutes()
 
+	// Nothing waits for this but the check of the repos.
+	preloadCtx, stopPreload := context.WithCancel(ctx)
+	listening, preloaded := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(preloaded)
+		s.preloadAtStart(preloadCtx, logger, listening)
+	}()
+	defer func() {
+		stopPreload()
+		<-preloaded
+	}()
+
 	logger.Info("migrating...")
 
 	err := s.Migrate(ctx)
@@ -1229,6 +1248,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.httpd.Serve(ln) }()
+	close(listening)
 
 	routinesCtx, stopRoutines := context.WithCancel(ctx)
 	var routines sync.WaitGroup
@@ -1239,7 +1259,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
-	routines.Go(func() { s.checkReposRoutine(routinesCtx) })
+	routines.Go(func() {
+		select {
+		case <-preloaded:
+			s.checkReposRoutine(routinesCtx)
+		case <-routinesCtx.Done():
+		}
+	})
 	s.startSpaceWorkers()
 
 	s.notifyRelays(crawlTriggerStartup)

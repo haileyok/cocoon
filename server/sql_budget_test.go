@@ -194,7 +194,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.space.importRepo":                {stmts: 59, locks: 1, loops: 2},
 	"POST /xrpc/com.atproto.space.clearRecords":              {stmts: 37, locks: 2, loops: 0},
 	"POST /xrpc/com.atproto.space.deleteSpace":               {stmts: 17, locks: 1, loops: 0},
-	"POST /oauth/par":                                              {stmts: 3, locks: 1, loops: 0},
+	"POST /oauth/par":                                              {stmts: 1, locks: 1, loops: 0},
 	"GET /oauth/authorize":                                         {stmts: 3, locks: 1, loops: 0},
 	"POST /oauth/authorize":                                        {stmts: 3, locks: 1, loops: 0},
 	"POST /oauth/authorize (reject)":                               {stmts: 2, locks: 1, loops: 0},

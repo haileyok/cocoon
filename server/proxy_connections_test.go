@@ -75,9 +75,10 @@ func TestProxyOpensFewConnections(t *testing.T) {
 	time.Sleep(500 * time.Millisecond) // until they all wait for a connection
 	close(asked)
 	wg.Wait()
-	// Those that were being opened suffice, and a few more are opened while the
-	// first are full.
-	if n := opened.Load(); n > requests/2 {
+	// Those that were being opened would do. But net/http gives the first one to all that
+	// wait, and those that don't fit open more while the others get ready: 400 to 1,300
+	// altogether, and 2,300 to 4,300 without proxyMaxConnsPerHost.
+	if n := opened.Load(); n >= requests {
 		t.Errorf("%d requests opened %d connections", requests, n)
 	}
 }
