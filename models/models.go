@@ -199,6 +199,22 @@ type PendingSignup struct {
 type AccountDeletion struct {
 	Did       string    `gorm:"primaryKey"`
 	CreatedAt time.Time `gorm:"index"`
+	// EventsBefore is the first number that the event announcing the deletion can
+	// have. Those of the account before it are not replayed any more, and go in the
+	// background. It is nil if an older version deleted the account.
+	EventsBefore *int64
+	// EventsOnly is set once nothing else is left. Then the DID may have an
+	// account again.
+	EventsOnly bool `gorm:"not null;default:false"`
+}
+
+// Lexicon is the last good lexicon under a name that a token was issued with, see
+// scopes.LexiconStore. Did is the account of the first such token.
+type Lexicon struct {
+	Nsid     string `gorm:"primaryKey"`
+	Did      string `gorm:"not null;index"`
+	UsedAt   int64  `gorm:"not null"` // up to a day old while it is in use
+	Document []byte `gorm:"not null"`
 }
 
 // UnfinishedImport is an import that has begun to change the rows of an
@@ -461,7 +477,9 @@ type EventRecord struct {
 	Seq int64 `gorm:"primaryKey;autoIncrement:false"`
 	// CreatedAt is indexed for the retention sweep, which selects by it.
 	CreatedAt time.Time `gorm:"index"`
-	Did       string    `gorm:"index"`
-	Type      string
-	Data      []byte
+	// Did has no index: every write would pay for it, and only the deletion of an
+	// account looks for its events. See removeDeletedEvents.
+	Did  string
+	Type string
+	Data []byte
 }

@@ -350,6 +350,34 @@ func TestOpenFails(t *testing.T) {
 	}
 }
 
+// A query is compiled once, whatever its arguments are.
+func TestCompiledOnce(t *testing.T) {
+	_, w, p := newDB(t)
+	mustExec(t, w, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, NULL)")
+	mustExec(t, w, "CREATE INDEX t_v ON t (v COLLATE NOCASE)")
+	mustExec(t, w, "CREATE INDEX t_part ON t (k) WHERE v = 'a'")
+	for sql, args := range map[string][][]any{
+		"SELECT k FROM t ORDER BY k LIMIT ?":                      {{1}, {2}, {1}},
+		"SELECT k FROM t WHERE k > ? ORDER BY k LIMIT ? OFFSET ?": {{0, 1, 0}, {1, 1, 1}, {0, 5, 2}},
+		"SELECT * FROM (SELECT k FROM t ORDER BY k DESC LIMIT ?)": {{1}, {2}, {3}},
+		"SELECT k FROM t WHERE v LIKE ?":                          {{"a%"}, {"%b"}, {"a%"}},
+		"SELECT k FROM t WHERE v = ? AND k > ?":                   {{"a", 0}, {"b", 0}, {"a", 1}},
+	} {
+		q := NewQuery(sql)
+		for _, a := range args {
+			mustQuery(t, p, q, a...).Close()
+		}
+		c, err := p.get(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := c.recompiled(q); n != 0 {
+			t.Errorf("%s: compiled again %d times", sql, n)
+		}
+		p.put(c, false)
+	}
+}
+
 func TestSchemaChange(t *testing.T) {
 	_, w, p := newDB(t)
 	mustExec(t, w, "INSERT INTO t VALUES (1, 'a')")

@@ -31,6 +31,8 @@ type Error struct {
 	Status int
 	// WWWAuthenticate is sent as that header when set.
 	WWWAuthenticate string
+	// RetryAfter is sent as that header when set.
+	RetryAfter string
 	// Cause is never sent to the client.
 	Cause error
 }
@@ -62,6 +64,9 @@ func Respond(c echo.Context, err error) error {
 	if oe.WWWAuthenticate != "" {
 		c.Response().Header().Set("WWW-Authenticate", oe.WWWAuthenticate)
 		c.Response().Header().Add("Access-Control-Expose-Headers", "WWW-Authenticate")
+	}
+	if oe.RetryAfter != "" {
+		c.Response().Header().Set("Retry-After", oe.RetryAfter)
 	}
 	status := oe.Status
 	if status == 0 {

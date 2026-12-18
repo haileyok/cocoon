@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -257,6 +256,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		if err != nil {
 			return oauthError(e, logger, "error creating token in db", err)
 		}
+		s.keepLexicons(ctx, repo.Repo.Did, requestedScope, expandedScope)
 
 		tokenType := "Bearer"
 		if authReq.Parameters.DpopJkt != nil {
@@ -374,12 +374,11 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		}
 		expandedScope, err := s.issueScope(ctx, oauthToken.RequestedScope, oauthToken.Sub)
 		if err != nil {
-			// A set or space type that can't be resolved (an outage, or a set
-			// that was deleted or moved) must neither mint a narrower token
-			// nor end the session. The reference can answer a 500 here because
-			// its lexicon store falls back to the last good copy; cocoon only
-			// caches resolutions briefly, so a set that stays gone would fail
-			// every refresh forever. Instead re-issue the scope this session
+			// A set or space type that can't be resolved (one that was turned
+			// into something else, or an outage while the last good one isn't
+			// kept) must neither mint a narrower token nor end the session. The
+			// reference answers a 500 here, forever if the set stays like
+			// that. Instead re-issue the scope this session
 			// was last issued: for a session with a stored consented scope it
 			// was built under the namespace rules. A legacy session's previous
 			// scope may predate those rules, so it gets a retryable
@@ -424,11 +423,11 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 
 		sessionLifetime, refreshLifetime := oauth.GetSessionLifetimes(oauthToken)
 		checkedAt := time.Now()
-		storedAuth, err := json.Marshal(oauthToken.ClientAuth)
+		storedAuth, err := provider.StoredJSON(oauthToken.ClientAuth)
 		if err != nil {
 			return rejectRefresh(serverError("Unable to store client authentication", err))
 		}
-		storedParams, err := json.Marshal(oauthToken.Parameters)
+		storedParams, err := provider.StoredJSON(oauthToken.Parameters)
 		if err != nil {
 			return rejectRefresh(serverError("Unable to store session parameters", err))
 		}
@@ -456,6 +455,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		if !rotated {
 			return rejectRefresh(invalidGrant("Invalid refresh token"))
 		}
+		s.keepLexicons(ctx, oauthToken.Sub, oauthToken.RequestedScope, expandedScope)
 
 		// prob not needed
 		tokenType := "Bearer"

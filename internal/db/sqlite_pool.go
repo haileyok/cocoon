@@ -32,7 +32,9 @@ type SQLitePool struct {
 	turn    chan struct{} // holds one while someone has the turn
 	maxWait time.Duration
 	wrote   chan struct{} // holds one: there may be something for KeepCheckpointed to do
+	fresh   chan struct{} // and for KeepSynced
 	kept    atomic.Bool   // KeepCheckpointed runs
+	least   atomic.Int64  // and leaves a WAL with fewer pages alone
 	full    atomic.Bool   // with synchronous=FULL
 	commits commitTimes   // of transactions
 
@@ -68,13 +70,14 @@ type SQLitePool struct {
 	besideUntil time.Duration
 	longestStop time.Duration
 	syncFile    func() error
+	syncWAL     func(name string) error
 }
 
 // NewSQLitePool returns a pool of db's connections.
 func NewSQLitePool(db *sql.DB) *SQLitePool {
 	return &SQLitePool{
-		DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait, wrote: make(chan struct{}, 1),
-		brake: walBrake{gate: make(chan struct{}, 1)}, longWAL: LongWALPages, copyWAL: checkpoint, besideUntil: besideUntil, longestStop: longestStop,
+		DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait, wrote: make(chan struct{}, 1), fresh: make(chan struct{}, 1),
+		brake: walBrake{gate: make(chan struct{}, 1)}, longWAL: LongWALPages, copyWAL: checkpoint, besideUntil: besideUntil, longestStop: longestStop, syncWAL: syncWAL,
 	}
 }
 
@@ -206,6 +209,10 @@ func (p *SQLitePool) end() {
 	}
 	p.brake.turns.Add(1)
 	p.wake()
+	select {
+	case p.fresh <- struct{}{}:
+	default:
+	}
 	if p.brake.stale() {
 		_, _, _ = p.look(context.Background()) // KeepCheckpointed reports what is wrong
 	}

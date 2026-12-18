@@ -363,7 +363,7 @@ func (s *Server) unpackAll(ctx context.Context, alone bool) (left int64, err err
 		}
 		last = dids[len(dids)-1]
 		if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok {
-			if err := pool.WaitForCheckpoint(ctx, importWALPages); err != nil {
+			if err := pool.WaitForCheckpoint(ctx, patientWALPages); err != nil {
 				return left, err
 			}
 		}

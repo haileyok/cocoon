@@ -12,9 +12,8 @@ import (
 // rowid, so that leads to the one leaf that has a row's entry. A comparison reads all
 // of a value; without one SQLite leaves out what doesn't fit on the row's own page.
 var (
-	prefetchAccountQuery = sqliteread.NewQuery("SELECT (SELECT rev FROM public_blob_indices WHERE did = ?)" +
-		", (SELECT seq FROM event_records WHERE did = ? ORDER BY seq DESC LIMIT 1)")
-	prefetchRecordQuery = sqliteread.NewQuery("SELECT 1, 1 FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ?" +
+	prefetchAccountQuery = sqliteread.NewQuery("SELECT rev FROM public_blob_indices WHERE did = ?")
+	prefetchRecordQuery  = sqliteread.NewQuery("SELECT 1, 1 FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ?" +
 		" UNION ALL SELECT value = x'', (SELECT 1 FROM records same INDEXED BY idx_records_backlink WHERE same.backlink = records.backlink AND same.rowid = records.rowid)" +
 		" FROM records WHERE did = ? AND nsid = ? AND rkey = ?")
 	prefetchBlockQueries = lookups("SELECT value = x''" +
@@ -46,7 +45,7 @@ func (rm *RepoMan) prefetch(ctx context.Context, c *repoChange, w *repoWrite) {
 			rows.Close()
 		}
 	}
-	read(prefetchAccountQuery, c.did, c.did)
+	read(prefetchAccountQuery, c.did)
 	for _, r := range c.records {
 		read(prefetchRecordQuery, c.did, r.Nsid, r.Rkey, c.did, r.Nsid, r.Rkey)
 	}

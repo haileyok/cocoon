@@ -753,6 +753,19 @@ func (w *world) deleteAccount(a *mAccount, counts map[string]int) {
 	w.expectEvents([]mEvent{{typ: "#account", did: a.did, status: "deleted"}})
 	w.checkAll()
 	counts["account-deleted"]++
+	// They are only hidden until the clean-up comes round, which may be never.
+	if len(w.deleted)%2 == 0 {
+		w.must(w.s.removeDeletedEvents(ctx), "remove the events of deleted accounts")
+		for _, query := range []string{"SELECT did FROM account_deletions", "SELECT did FROM event_records WHERE did NOT IN (SELECT did FROM repos) GROUP BY did HAVING COUNT(*) > 1"} {
+			w.rows(query, nil, func(scan func(...any) error) error {
+				var did string
+				err := scan(&did)
+				w.failf("the clean-up left something of the deleted %s: %s", did, query)
+				return err
+			})
+		}
+		w.checkAll()
+	}
 }
 
 func (w *world) forgetFrames(drop func(*repomodel.Event) bool) {

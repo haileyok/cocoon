@@ -17,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/metrics"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
@@ -119,7 +120,7 @@ func (s *Server) backup(ctx context.Context, logger *slog.Logger) (key string, s
 	// The snapshot reads the tables in the order of their keys, so nearly each page
 	// is somewhere else on the disk. Most of the file is cached here: see
 	// preloadBefore. No rush for the rest: requests come first.
-	s.preload(ctx, logger, false, nil)
+	s.preload(ctx, logger, false, db.One)
 
 	// Report snapshot errors here so GORM doesn't log shutdown as a SQL error.
 	snapshot := s.db.Client().Session(&gorm.Session{Context: ctx, Logger: gormlogger.Discard})
