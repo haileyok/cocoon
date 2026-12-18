@@ -33,6 +33,8 @@ func indexUncheckedRepos(gdb *gorm.DB) error {
 	return gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_unchecked ON repos (rev, did) WHERE checked_rev IS NOT rev").Error
 }
 
+const maxCheckPause = 5 * time.Second
+
 // checkReposRoutine checks the repos that are unchecked now, once, so that no write
 // has to.
 func (s *Server) checkReposRoutine(ctx context.Context) {
@@ -57,9 +59,10 @@ func (s *Server) checkRepos(ctx context.Context) error {
 		if !ok {
 			left++
 		}
-		// As much time for others as this took.
+		// As much time for others as this took, up to a limit: a large repo on a slow
+		// disk can take minutes.
 		select {
-		case <-time.After(time.Since(start)):
+		case <-time.After(min(time.Since(start), maxCheckPause)):
 		case <-ctx.Done():
 			return ctx.Err()
 		}
