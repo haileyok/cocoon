@@ -80,8 +80,9 @@ func TestDeletedAccountCantBeRead(t *testing.T) {
 	var requests []request
 	for _, r := range p.s.echo.Routes() {
 		nsid, xrpc := strings.CutPrefix(r.Path, "/xrpc/")
-		// The pages for signing in need a cookie, whose session went with the account.
-		if r.Method != http.MethodGet || !xrpc || nsid == "com.atproto.sync.subscribeRepos" || strings.Contains(nsid, ":") {
+		// The pages for signing in need a cookie, whose session went with the account. The
+		// health check has counts, and keeps them for a while.
+		if r.Method != http.MethodGet || !xrpc || nsid == "com.atproto.sync.subscribeRepos" || nsid == "_health" || strings.Contains(nsid, ":") {
 			continue
 		}
 		sets := []url.Values{{
@@ -181,7 +182,7 @@ func TestDeletedAccountCantBeRead(t *testing.T) {
 	before := look("before")
 
 	// The deletion waits for its turn, while this takes the steps one by one.
-	release, err := p.s.accountDeletions.lock(ctx, "")
+	release, err := p.s.accountDeletions.turn.lock(ctx, "")
 	if err != nil {
 		t.Fatal(err)
 	}

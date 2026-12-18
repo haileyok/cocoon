@@ -96,20 +96,34 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 	// Not with the account's lock: the DID may come back while this waits for its turn.
 	unlock()
 	cleaned := make(chan struct{})
-	release, next := s.accountDeletions.tryLock("")
+	release, next := s.accountDeletions.turn.tryLock("")
+	ctx, end, ok := s.accountDeletions.begin()
+	if !ok { // the server stops, and the next start does the rest
+		if next {
+			release()
+		}
+		return nil
+	}
 	go func() {
+		defer end()
 		defer close(cleaned)
 		if !next {
-			release, _ = s.accountDeletions.lock(ctx, "") // ctx doesn't end
+			var err error
+			if release, err = s.accountDeletions.turn.lock(ctx, ""); err != nil {
+				return
+			}
 		}
 		defer release()
-		unlock := s.lockRepoWrite(did)
+		unlock, err := s.waitForRepoWrite(ctx, did)
+		if err != nil {
+			return
+		}
 		defer unlock()
-		if err := s.finishAccountDeletion(ctx, did); err != nil {
+		if err := s.finishAccountDeletion(ctx, did); err != nil && ctx.Err() == nil {
 			s.logger.Error("removing what a deleted account left; will try again", "did", did, "error", err)
 		}
 		// There can be thousands. If this stops halfway, the hourly cleanup does it.
-		if err := s.deleteUsedRefreshTokens(ctx, sessions); err != nil {
+		if err := s.deleteUsedRefreshTokens(ctx, sessions); err != nil && ctx.Err() == nil {
 			s.logger.Error("removing the used refresh tokens of a deleted account; will try again", "did", did, "error", err)
 		}
 	}()
@@ -403,16 +417,13 @@ func (s *Server) removeDeletedEvents(ctx context.Context) error {
 
 // finishAccountDeletions finishes the deletions that were interrupted.
 func (s *Server) finishAccountDeletions(ctx context.Context) error {
-	if err := s.hidePastEvents(ctx); err != nil {
-		return err
-	}
 	var dids []string
 	if err := s.db.Client().WithContext(ctx).Model(&models.AccountDeletion{}).Where("NOT events_only").Order("created_at, did").Pluck("did", &dids).Error; err != nil {
 		return err
 	}
 	var errs []error
 	for _, did := range dids {
-		release, err := s.accountDeletions.lock(ctx, "")
+		release, err := s.accountDeletions.turn.lock(ctx, "")
 		if err != nil {
 			return err
 		}

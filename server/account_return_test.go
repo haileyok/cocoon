@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
+	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
 
@@ -56,7 +58,7 @@ func newDeletionWorld(t *testing.T) *signupWorld {
 // deletionsDone returns once no deletion is going on.
 func deletionsDone(t *testing.T, s *Server) {
 	t.Helper()
-	release, err := s.accountDeletions.lock(t.Context(), "")
+	release, err := s.accountDeletions.turn.lock(t.Context(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +184,7 @@ func TestAccountReturnsTooSoon(t *testing.T) {
 			release := func() {}
 			switch how {
 			case "before its turn":
-				release, _ = w.s.accountDeletions.lock(ctx, "")
+				release, _ = w.s.accountDeletions.turn.lock(ctx, "")
 				fallthrough
 			case "while it goes on":
 				if err := w.s.deleteAccount(ctx, broughtDid, nil); err != nil {
@@ -354,5 +356,85 @@ func TestAccountDeletionRoutineStops(t *testing.T) {
 	s.accountDeletionRoutine(ctx)
 	if queries != 0 {
 		t.Errorf("%d queries after the stop", queries)
+	}
+}
+
+// TestServeStopsDuringADeletion: a stop doesn't wait for the rest of a large deletion, but
+// for the step that is going on, and is no failure. The next start does the rest.
+func TestServeStopsDuringADeletion(t *testing.T) {
+	for _, begun := range []string{"it is going on", "it waits for its turn"} {
+		t.Run(begun, func(t *testing.T) {
+			old := deletionAnswerWait
+			deletionAnswerWait = 100 * time.Millisecond
+			t.Cleanup(func() { deletionAnswerWait = old })
+			s := newTestServer(t)
+			s.evtman = s.newTestEvtman(t)
+			var log lockedBuffer
+			s.logger = slog.New(slog.NewTextHandler(&log, nil))
+			a := s.createTestAccount(t, "alice.pds.test")
+			leaveMuch(t, s, a.Did)
+			// The deletion never gets to its end.
+			raw := s.db.Client().Callback().Raw()
+			if err := raw.Before("gorm:raw").Register("test:slow", func(tx *gorm.DB) {
+				if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") {
+					time.Sleep(50 * time.Millisecond)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			batch := accountDeletionBatch
+			accountDeletionBatch = 1
+			defer func() { accountDeletionBatch = batch }()
+
+			s.echo = echo.New()
+			s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			served := make(chan error, 1)
+			go func() { served <- s.Serve(ctx) }()
+			waitForStatus(t, "http://"+s.httpd.Addr+"/xrpc/_health", nil)
+
+			release := func() {}
+			if begun == "it waits for its turn" {
+				var err error
+				if release, err = s.accountDeletions.turn.lock(ctx, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.deleteAccount(ctx, a.Did, nil); err != nil {
+				t.Fatal(err)
+			}
+			stop()
+			select {
+			case err := <-served:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(shutdownGracePeriod + 5*time.Second):
+				t.Fatal("the server doesn't stop")
+			}
+			left := countWhere(t, s, "blocks", "did = ?", a.Did)
+			if left < oldBlockCount/2 {
+				t.Errorf("%d blocks are left: the stop waited for the deletion", left)
+			}
+			time.Sleep(300 * time.Millisecond)
+			if n := countWhere(t, s, "blocks", "did = ?", a.Did); n != left {
+				t.Errorf("%d blocks were removed after the server had stopped", left-n)
+			}
+			if got := log.String(); strings.Contains(got, "level=ERROR") {
+				t.Errorf("logged an error: %s", got)
+			}
+			if err := raw.Remove("test:slow"); err != nil {
+				t.Fatal(err)
+			}
+			accountDeletionBatch = batch
+			release()
+			if err := s.finishAccountDeletions(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if n := countWhere(t, s, "blocks", "did = ?", a.Did); n != 0 {
+				t.Errorf("%d blocks are left after the next start", n)
+			}
+		})
 	}
 }

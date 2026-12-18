@@ -168,9 +168,7 @@ type Server struct {
 	// that none publishes in PLC a handle another is about to take.
 	handleLocks keyedLocks
 
-	// accountDeletions has one lock, "": for one account after the other what is left
-	// of it is removed.
-	accountDeletions keyedLocks
+	accountDeletions accountDeletions
 	// imports lets one importRepo at a time be parsed and stored.
 	imports      importQueue
 	relayStreams relayStreams
@@ -1299,6 +1297,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	// live.
 	stopRoutines()
 	s.imports.stop()
+	s.accountDeletions.stop()
 	// Drain HTTP and hijacked relay streams within the same budget. Leave the
 	// database open for handlers that outlive the deadline.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)
@@ -1324,6 +1323,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	// SQLite can finish a disk sync after cancellation. Let it release the
 	// snapshot and journal before the process exits, even after HTTP drains.
 	routines.Wait()
+	s.accountDeletions.wait()
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}
