@@ -108,13 +108,13 @@ func TestDeletedPermissionSets(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	set := func(permissions ...any) map[string]any {
-		return map[string]any{"type": "permission-set", "permissions": permissions}
-	}
+	basic := map[string]any{"type": "permission-set", "permissions": []any{
+		map[string]any{"type": "permission", "resource": "repo", "collection": []any{"com.example.thing"}},
+	}}
 
 	s := start()
 	par(s, 400)
-	put(s, OpTypeCreate, set(map[string]any{"type": "permission", "resource": "repo", "collection": []any{"com.example.thing"}}))
+	put(s, OpTypeCreate, basic)
 	s = start()
 	par(s, 201)
 	token(s)
@@ -127,6 +127,15 @@ func TestDeletedPermissionSets(t *testing.T) {
 	par(s, 400)
 	put(s, OpTypeDelete, nil)
 	par(start(), 400)
+
+	// It is only for when a lookup fails: without it, all others work.
+	s = start()
+	put(s, OpTypeCreate, basic)
+	if err := s.db.Exec(t.Context(), "DROP TABLE lexicons", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	par(s, 201)
+	token(s)
 }
 
 // lexiconRows are the names in the database, each with its account and its age in hours.
