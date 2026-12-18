@@ -95,8 +95,8 @@ func TestProcessDiskIO(t *testing.T) {
 	if err := f.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, e := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, 4, 0, 0); e != 0 {
-		t.Fatal(e)
+	if err := unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED); err != nil {
+		t.Fatal(err)
 	}
 	uses("a read", func() {
 		if _, err := f.ReadAt(page, 0); err != nil {
