@@ -27,8 +27,9 @@ func (lg *loadgen) prepareSignOuts(ctx context.Context) error {
 	}
 	chain := !strings.HasPrefix(health.Version, "cocoon")
 	start := time.Now()
-	each := (*signOuts + len(lg.normal) - 1) / len(lg.normal)
-	err := forEach(ctx, lg.normal, 32, func(a *pclient.Account) error {
+	accounts := lg.normal[:min(200, len(lg.normal))] // the first token of each costs a password hash in both servers
+	each := (*signOuts + len(accounts) - 1) / len(accounts)
+	err := forEach(ctx, accounts, 32, func(a *pclient.Account) error {
 		last := ""
 		for range each {
 			var out struct{ RefreshJwt string }
