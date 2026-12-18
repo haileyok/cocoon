@@ -54,7 +54,7 @@ func (s *Server) handlePushRegistration(e echo.Context) error {
 	if err != nil {
 		return s.writeProxyError(e, unreachable(err))
 	}
-	token, err := mintServiceToken(e.Get("repo").(*models.RepoActor), target.did, method)
+	token, err := s.mintServiceToken(e.Get("repo").(*models.RepoActor), target.did, method)
 	if err != nil {
 		return s.writeProxyError(e, err)
 	}

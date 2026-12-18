@@ -271,7 +271,7 @@ func TestServiceTokenContents(t *testing.T) {
 		}
 		return res.Token
 	}
-	proxied, err := mintServiceToken(repo, aud, lxm)
+	proxied, err := s.mintServiceToken(repo, aud, lxm)
 	if err != nil {
 		t.Fatal(err)
 	}

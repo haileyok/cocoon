@@ -66,11 +66,13 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 	if err := s.db.Raw(ctx, "SELECT id FROM oauth_tokens WHERE sub = ?", nil, did).Scan(&sessions).Error; err != nil {
 		return fmt.Errorf("listing the account's OAuth sessions: %w", err)
 	}
-	if err := s.unlinkAccount(ctx, did, &repo, allowed); err != nil {
-		var refused *xrpc.Error
-		if errors.As(err, &refused) {
-			return err
-		}
+	err := s.unlinkAccount(ctx, did, &repo, allowed)
+	var refused *xrpc.Error
+	if errors.As(err, &refused) {
+		return err
+	}
+	s.signingKeys.forget(did)
+	if err != nil {
 		// A COMMIT can take effect and still report an error.
 		var done int64
 		if lookupErr := s.db.Client().WithContext(ctx).Model(&models.AccountDeletion{}).Where("did = ?", did).Count(&done).Error; lookupErr != nil || done == 0 {
