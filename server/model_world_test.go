@@ -14,8 +14,10 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,7 +121,6 @@ func (w *world) start() {
 	w.build()
 	s := w.s
 	w.must(s.indexOlderWrites(context.Background()), "index what an older version wrote")
-	w.must(s.migrateSinceFloor(context.Background()), "migrate since_floor")
 	w.must(s.closeUnfinishedImports(context.Background()), "close unfinished imports")
 	w.must(s.migratePublicBlobIndexes(context.Background()), "migrate public blob indexes")
 	w.must(s.settleImports(context.Background()), "settle imports")
@@ -324,28 +325,41 @@ func (w *world) collect() {
 }
 
 // eventsSoFar takes every event broadcast so far off a live stream of s. They are
-// all before one that is broadcast now. That is an #identity, which filters in
-// tests let through.
+// all before one that is broadcast now, an #identity, which filters in tests let
+// through. It isn't stored, so a stream with a cursor gets it only once it has
+// joined the live one, and until then it is sent again.
 func eventsSoFar(s *Server, stream <-chan *firehose.Event) (evts []*firehose.Event, err error) {
 	const marker = "did:plc:marker"
-	s.evtpersister.Broadcast(&firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: marker}})
+	did := marker + strconv.FormatInt(markers.Add(1), 10)
+	again := time.NewTicker(100 * time.Millisecond)
+	defer again.Stop()
+	end := time.After(10 * time.Second)
 	for {
-		select {
-		case evt, ok := <-stream:
-			switch {
-			case !ok:
-				return evts, errors.New("it ended")
-			case evt.Error != nil:
-				return evts, errors.New(evt.Error.Error)
-			case evt.RepoIdentity != nil && evt.RepoIdentity.DID == marker:
-				return evts, nil
+		s.evtpersister.Broadcast(&firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}})
+		for waiting := true; waiting; {
+			select {
+			case evt, ok := <-stream:
+				switch {
+				case !ok:
+					return evts, errors.New("it ended")
+				case evt.Error != nil:
+					return evts, errors.New(evt.Error.Error)
+				case evt.RepoIdentity != nil && evt.RepoIdentity.DID == did:
+					return evts, nil
+				case evt.RepoIdentity != nil && strings.HasPrefix(evt.RepoIdentity.DID, marker):
+					continue // of an earlier call
+				}
+				evts, end = append(evts, evt), time.After(10*time.Second)
+			case <-again.C:
+				waiting = false
+			case <-end:
+				return evts, errors.New("it hangs")
 			}
-			evts = append(evts, evt)
-		case <-time.After(10 * time.Second):
-			return evts, errors.New("it hangs")
 		}
 	}
 }
+
+var markers atomic.Int64
 
 // drain runs every event broadcast so far through the live consumer, and
 // checks that each is stored exactly as it was sent.

@@ -7,10 +7,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -195,6 +197,234 @@ func TestTooLarge(t *testing.T) {
 	}
 	checkNoReader(t, w)
 	mustQuery(t, p, NewQuery("SELECT 1")).Close()
+}
+
+// streamed reads all of q's rows in pieces of up to most, and returns them and the sizes of
+// the pieces.
+func streamed(t *testing.T, p *Pool, q *Query, most int, args ...any) (rows, pieces []int) {
+	t.Helper()
+	s, err := p.Stream(t.Context(), q, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for r := s.Next(most); r != nil; r = s.Next(most) {
+		if r.Len() == 0 || r.Len() > most {
+			t.Fatalf("a piece of %d rows, up to %d wanted", r.Len(), most)
+		}
+		size := 0
+		for r.Next() {
+			k, v := r.Int(), r.Bytes()
+			if int(k) != len(rows)+1 || r.String() != "x" {
+				t.Fatalf("row %d after %d", k, len(rows))
+			}
+			for i, b := range v {
+				if b != byte(int(k)+i) {
+					t.Fatalf("row %d is another one", k)
+				}
+			}
+			rows, size = append(rows, len(v)), size+len(v)
+		}
+		if size > keepBuffer && r.Len() > 1 {
+			t.Errorf("%d rows of together %d bytes in one piece", r.Len(), size)
+		}
+		pieces = append(pieces, r.Len())
+	}
+	if err := s.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if s.Next(most) != nil {
+		t.Error("a row after the last one")
+	}
+	return rows, pieces
+}
+
+// A stream has the rows of its query, whatever fits in a piece.
+func TestStream(t *testing.T) {
+	_, w, _ := newDB(t)
+	p := NewStreamPool(pathOf(t, w), 2)
+	t.Cleanup(p.Close)
+	q := NewQuery("SELECT k, v, 'x' FROM t WHERE k <= ? ORDER BY k")
+	rng := rand.New(rand.NewPCG(1, 2))
+	for round := range 60 {
+		mustExec(t, w, "DELETE FROM t")
+		var want []int
+		around := []int{0, 100, 16 << 10, streamBuffer, keepBuffer}[round%5]
+		for k := 1; k <= rng.IntN(60); k++ {
+			n := rng.IntN(300)
+			if rng.IntN(4) == 0 {
+				n = max(0, around-30+rng.IntN(60))
+			}
+			v := make([]byte, n)
+			for i := range v {
+				v[i] = byte(k + i)
+			}
+			mustExec(t, w, "INSERT INTO t VALUES (?, ?)", k, v)
+			want = append(want, n)
+		}
+		most := 1 + rng.IntN(20)
+		if got, pieces := streamed(t, p, q, most, 1000); !slices.Equal(got, want) {
+			t.Fatalf("up to %d rows at once: %v, want %v; pieces %v", most, got, want, pieces)
+		}
+		checkNoReader(t, w)
+		mustExec(t, w, "DELETE FROM t")
+	}
+}
+
+func pathOf(t *testing.T, w *sql.DB) (path string) {
+	t.Helper()
+	if err := w.QueryRow("SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// All pieces are from the same commit, and none is read before it's asked for.
+func TestStreamIsOneSnapshot(t *testing.T) {
+	_, w, _ := newDB(t)
+	p := NewStreamPool(pathOf(t, w), 2)
+	t.Cleanup(p.Close)
+	mustExec(t, w, "INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5000) SELECT i, 1 FROM n")
+	q := NewQuery("SELECT k, v FROM t ORDER BY k")
+	s, err := p.Stream(t.Context(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rows := 0
+	for r := s.Next(7); r != nil; r = s.Next(7) {
+		for r.Next() {
+			rows++
+			if k, v := r.Int(), r.Int(); int(k) != rows || v != 1 {
+				t.Fatalf("row %d is %d, %d", rows, k, v)
+			}
+		}
+		if rows == 7 {
+			mustExec(t, w, "UPDATE t SET v = 2")
+			mustExec(t, w, "DELETE FROM t WHERE k % 2")
+		}
+	}
+	if rows != 5000 || s.Err() != nil {
+		t.Errorf("%d rows, %v", rows, s.Err())
+	}
+	checkNoReader(t, w) // though it isn't closed yet
+}
+
+// A stream that is closed early, or whose context ends, lets go of the snapshot, and its
+// connection is good afterwards.
+// A row of many MB doesn't stay in memory for the rest of the answer.
+func TestStreamAfterLargeRow(t *testing.T) {
+	_, w, _ := newDB(t)
+	p := NewStreamPool(pathOf(t, w), 1)
+	t.Cleanup(p.Close)
+	mustExec(t, w, "INSERT INTO t SELECT value, zeroblob(CASE value WHEN 2 THEN 3000000 ELSE 10 END) FROM json_each('[1,2,3,4]')")
+	s, err := p.Stream(t.Context(), NewQuery("SELECT k, v, 'x' FROM t ORDER BY k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for k := range 4 {
+		r := s.Next(1)
+		if r.Len() != 1 {
+			t.Fatalf("row %d: %v", k, s.Err())
+		}
+		if size := cap(r.buf); (size > keepBuffer) != (k == 1) {
+			t.Errorf("a buffer of %d bytes for row %d", size, k)
+		}
+	}
+}
+
+func TestStreamEndsEarly(t *testing.T) {
+	_, w, _ := newDB(t)
+	p := NewStreamPool(pathOf(t, w), 1)
+	t.Cleanup(p.Close)
+	mustExec(t, w, "INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5000) SELECT i, zeroblob(100) FROM n")
+	q := NewQuery("SELECT k, v, 'x' FROM t ORDER BY k")
+	begin := func(ctx context.Context, rows int) *Stream {
+		s, err := p.Stream(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows > 0 && s.Next(rows).Len() != rows {
+			t.Fatal("no rows")
+		}
+		return s
+	}
+	for _, rows := range []int{0, 1, 5} {
+		s := begin(t.Context(), rows)
+		if _, err := p.Stream(t.Context(), q); !errors.Is(err, ErrOpen) || !errors.Is(err, errBusy) {
+			t.Fatalf("a second one of one: %v", err)
+		}
+		s.Close()
+		s.Close()
+		checkNoReader(t, w)
+	}
+	for _, rows := range []int{0, 1, 5} {
+		ctx, cancel := context.WithCancel(t.Context())
+		s := begin(ctx, rows)
+		cancel()
+		for deadline := time.Now().Add(10 * time.Second); s.Next(1) != nil; {
+			if time.Now().After(deadline) {
+				t.Fatal("it goes on")
+			}
+		}
+		if !errors.Is(s.Err(), context.Canceled) {
+			t.Errorf("err = %v", s.Err())
+		}
+		checkNoReader(t, w)
+		s.Close()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := p.Stream(ctx, q); !errors.Is(err, context.Canceled) {
+		t.Errorf("begun without a context: %v", err)
+	}
+	if n := len(p.idle); n != 1 {
+		t.Errorf("%d connections were kept, want the one", n)
+	}
+	mustExec(t, w, "DELETE FROM t WHERE k > 3")
+	mustExec(t, w, "UPDATE t SET v = x''")
+	if rows, _ := streamed(t, p, q, 2); len(rows) != 3 {
+		t.Errorf("%d rows afterwards", len(rows))
+	}
+}
+
+// What a query finds only on its way is an error, after the pieces before it.
+func TestStreamFails(t *testing.T) {
+	_, w, _ := newDB(t)
+	p := NewStreamPool(pathOf(t, w), 1)
+	t.Cleanup(p.Close)
+	mustExec(t, w, "INSERT INTO t VALUES (1, '{}'), (2, '{}'), (3, '{'), (4, '{}')")
+	for sql, want := range map[string]error{
+		"SELECT json_extract(v, '$.a') FROM t ORDER BY k":                            nil,
+		"SELECT zeroblob(CASE k WHEN 3 THEN 150000000 ELSE 5 END) FROM t ORDER BY k": ErrTooLarge,
+	} {
+		s, err := p.Stream(t.Context(), NewQuery(sql))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Next(1).Len() != 1 || s.Next(1).Len() != 1 {
+			t.Fatal("not the rows before", s.Err())
+		}
+		if r := s.Next(1); r != nil || s.Err() == nil || want != nil && !errors.Is(s.Err(), want) {
+			t.Errorf("%d rows, %v", r.Len(), s.Err())
+		}
+		if s.Next(1) != nil {
+			t.Error("a row after the error")
+		}
+		checkNoReader(t, w)
+		mustExec(t, w, "DELETE FROM t WHERE k > 4")
+		s.Close()
+	}
+	if _, err := p.Stream(t.Context(), NewQuery("SELECT k FROM nowhere")); err == nil || errors.Is(err, ErrOpen) {
+		t.Errorf("err = %v", err)
+	}
+	if _, err := p.Stream(t.Context(), NewQuery("SELECT ?")); err == nil {
+		t.Error("an argument is missing")
+	}
+	if len(p.sem) != 0 {
+		t.Errorf("%d connections are still taken", len(p.sem))
+	}
 }
 
 // checkNoReader fails if a read transaction is open: it would keep the WAL from

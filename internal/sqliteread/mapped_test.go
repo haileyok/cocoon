@@ -485,6 +485,27 @@ func TestMappingFails(t *testing.T) {
 	dropCaches(t, w)
 	plain := NewPool(path)
 	t.Cleanup(plain.Close)
+	all := NewQuery("SELECT v FROM t WHERE k > 0 ORDER BY k")
+	stream, err := p.Stream(t.Context(), all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	n := 0
+	next := func() bool {
+		t.Helper()
+		rows := stream.Next(100)
+		for rows != nil && rows.Next() {
+			if n++; rows.String() != rowOf(n, 1) {
+				t.Fatalf("row %d of the stream is wrong", n)
+			}
+		}
+		return rows != nil
+	}
+	if !next() {
+		t.Fatal(stream.Err())
+	}
+	given := n
 
 	// To cut a file off is a way to have pages that can't be read without a broken disk.
 	if err := os.Truncate(path, int64(len(whole)/2)); err != nil {
@@ -497,6 +518,9 @@ func TestMappingFails(t *testing.T) {
 	}
 	if !m.over() || !m.failed() {
 		t.Errorf("the mapping is over: %v, a page couldn't be read: %v", m.over(), m.failed())
+	}
+	if next() || stream.Err() != ErrPage || n != given {
+		t.Errorf("the stream has given %d rows, and then the error %v", n, stream.Err())
 	}
 	if _, err := p.Query(t.Context(), oneRow, last-1); err == nil {
 		t.Error("no error for another row that is cut off")
@@ -529,6 +553,28 @@ func TestMappingFails(t *testing.T) {
 	}
 	if n := readCalls(t) - before; n < last/4 {
 		t.Errorf("%d system calls to read %d rows", n, last)
+	}
+	ends.check(t, ErrPage)
+}
+
+// TestStreamEndsMapping: a stream alone notices that a page can't be read, and reports it.
+func TestStreamEndsMapping(t *testing.T) {
+	path, w, p := newDB(t)
+	_, ends := mapDB(t, p)
+	fill(t, w, 1, 3000, 1)
+	checkpoint(t, w)
+	st, err := p.Stream(t.Context(), NewQuery("SELECT v FROM t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := os.Truncate(path, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	for st.Next(100) != nil {
+	}
+	if st.Err() != ErrPage {
+		t.Errorf("the error is %v", st.Err())
 	}
 	ends.check(t, ErrPage)
 }
@@ -579,6 +625,38 @@ func TestMappingNeverLies(t *testing.T) {
 			}
 		})
 	}
+	streams := NewStreamPool(path, 4)
+	t.Cleanup(streams.Close)
+	var ended, broken atomic.Int64 // streams
+	all := NewQuery("SELECT k, v FROM t WHERE k >= ? ORDER BY k")
+	for range 4 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				first := last - 20*rows + rand.IntN(rows)
+				st, err := streams.Stream(t.Context(), all, first)
+				if err != nil {
+					refused.Add(1)
+					continue
+				}
+				k := first
+				for r := st.Next(1000); r != nil; r = st.Next(1000) {
+					for ; r.Next(); k++ {
+						if r.Int() != int64(k) || r.Int() != 7*int64(k) {
+							wrong.Add(1)
+						}
+					}
+				}
+				if st.Err() != nil {
+					broken.Add(1)
+				} else if k != last+1 {
+					wrong.Add(1)
+				} else {
+					ended.Add(1)
+				}
+				st.Close()
+			}
+		})
+	}
 	var m *Mapping
 	mappings, failed := 0, 0
 	for ctx.Err() == nil {
@@ -587,6 +665,7 @@ func TestMappingNeverLies(t *testing.T) {
 				failed++
 			}
 			m, _ = mapDB(t, p)
+			streams.ReadFrom(m)
 			mappings++
 			time.Sleep(time.Millisecond) // for queries that read from it
 		}
@@ -600,11 +679,11 @@ func TestMappingNeverLies(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	wg.Wait()
-	t.Logf("%d bytes, %d right, %d refused, %d of %d mappings failed", len(whole), right.Load(), refused.Load(), failed, mappings)
+	t.Logf("%d bytes, %d right, %d refused, %d streams whole, %d broken off, %d of %d mappings failed", len(whole), right.Load(), refused.Load(), ended.Load(), broken.Load(), failed, mappings)
 	if wrong.Load() > 0 {
 		t.Errorf("%d answers were wrong", wrong.Load())
 	}
-	if right.Load() == 0 || failed < 10 {
+	if right.Load() == 0 || ended.Load() == 0 || broken.Load() == 0 || failed < 10 {
 		t.Error("too little happened")
 	}
 }

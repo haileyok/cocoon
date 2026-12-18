@@ -280,7 +280,6 @@ func (w *world) olderWrite(a *mAccount, op mOp, counts map[string]int) {
 	if len(rows) > 0 {
 		w.must(w.mdb.gdb.Create(&rows).Error, "put repeated_records back")
 	}
-	w.must(w.s.migrateSinceFloor(context.Background()), "migrate since_floor")
 	w.must(w.s.migratePublicBlobIndexes(context.Background()), "migrate public blob indexes")
 	counts["older-write"]++
 }

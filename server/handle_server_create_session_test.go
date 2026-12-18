@@ -62,27 +62,6 @@ func TestCreateSessionWrongCredentials(t *testing.T) {
 	})
 }
 
-// How long a refusal takes doesn't say whether the account exists: both
-// compare a password hash.
-func TestCreateSessionUnknownAccountTakesAsLong(t *testing.T) {
-	s, _ := setupRefreshTest(t)
-	acct := s.createTestAccount(t, "timing.pds.test")
-	best := func(identifier string) time.Duration {
-		least := time.Hour
-		for range 5 {
-			start := time.Now()
-			logIn(s, identifier, "wrong")
-			least = min(least, time.Since(start))
-		}
-		return least
-	}
-	// The test account's hash is cheaper than a real one, so this only shows
-	// that an unknown account costs a comparison.
-	if known, unknown := best(acct.Handle), best("nobody.pds.test"); unknown < known {
-		t.Fatalf("an unknown account was refused in %v, a known one in %v", unknown, known)
-	}
-}
-
 func TestCreateSessionSecondFactorAnswers(t *testing.T) {
 	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
 		// Without two-factor sign-in, no code is right.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -99,6 +100,50 @@ type groupQueue struct {
 	shared  []*groupCommit
 	led     bool                 // someone stores a group, and hands over when it's done
 	alone   map[string]time.Time // accounts that had a commit fail then
+
+	// Whoever stores a group has these: how many of the next groups giveWay leaves
+	// alone, and how many it did the last time.
+	skip, skipped int
+}
+
+// giveWay lets requests that are ready to go on hand in their commits before a group
+// begins. If Go has a single processor, they otherwise don't get to it: whoever stores
+// has it, so nobody waits, and each commit has a transaction of its own. With a second
+// one they hand them in meanwhile.
+//
+// The one who gives way comes back after all that is ready to run. If that is mostly
+// reads, a commit waits for them and hardly any others come. So this does it again only
+// if it was worth it, and otherwise tries after 1, 2, 4 ... groups.
+func (q *groupQueue) giveWay() {
+	if runtime.GOMAXPROCS(0) > 1 {
+		return
+	}
+	if q.skip > 0 {
+		q.skip--
+		return
+	}
+	before, start := q.length(), time.Now()
+	runtime.Gosched()
+	came := q.length() - before
+	if came >= worthGivingWay && time.Since(start) <= time.Duration(came)*worthWaiting {
+		q.skipped = 0
+		return
+	}
+	q.skipped = min(2*q.skipped+1, maxSkipped)
+	q.skip = q.skipped
+}
+
+// Giving way is worth it if at least so many commits come, and one in so much time.
+const worthGivingWay = 3
+
+var worthWaiting = time.Millisecond // a variable for the tests
+
+const maxSkipped = 127
+
+func (q *groupQueue) length() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.waiting) + len(q.shared)
 }
 
 // join adds c, unless nobody stores a group. Then c's request has to.
@@ -310,6 +355,7 @@ func (p *DbPersister) storeGroup(ctx context.Context, first *groupCommit) {
 		}
 	}()
 	came := time.Now()
+	p.queue.giveWay()
 	p.Lk.Lock()
 	defer p.Lk.Unlock()
 

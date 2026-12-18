@@ -59,6 +59,30 @@ func (db *DB) ReadAhead(ctx context.Context, q *sqliteread.Query, args ...any) (
 	return ahead.Query(ctx, q, args...)
 }
 
+// Streams is how many queries ReadStream runs at once.
+const Streams = 64
+
+// ReadStream runs q for an answer that is too large for ReadAll. It returns nil where that
+// needs the driver: on PostgreSQL, in a transaction, for a SQLite database that isn't a
+// file, and while Streams others run. The caller has to close the stream, and mustn't wait for a client before.
+func (db *DB) ReadStream(ctx context.Context, q *sqliteread.Query, args ...any) (*sqliteread.Stream, error) {
+	pool, ok := db.cli.Statement.ConnPool.(*SQLitePool)
+	if !ok || pool.reader(ctx) == nil {
+		return nil, nil
+	}
+	pool.readerMu.RLock()
+	streams := pool.streams
+	pool.readerMu.RUnlock()
+	if streams == nil {
+		return nil, nil // closed just now
+	}
+	s, err := streams.Stream(ctx, q, args...)
+	if errors.Is(err, sqliteread.ErrOpen) {
+		return nil, nil // the driver has a connection for each query
+	}
+	return s, err
+}
+
 // readAll is ReadAll by way of the driver: for PostgreSQL, in a transaction, and
 // for a SQLite database that isn't a file.
 func readAll(cli *gorm.DB, q *sqliteread.Query, args []any) (*sqliteread.Rows, error) {
@@ -114,22 +138,24 @@ func (p *SQLitePool) reader(ctx context.Context) *sqliteread.Pool {
 	if file != "" {
 		p.readers = sqliteread.NewPool(file)
 		p.ahead = sqliteread.NewAheadPool(file, AheadConns)
+		p.streams = sqliteread.NewStreamPool(file, Streams)
 		p.readers.ReadFrom(p.mapping)
 		p.ahead.ReadFrom(p.mapping)
+		p.streams.ReadFrom(p.mapping)
 	}
 	p.readersKnown = true
 	return p.readers
 }
 
-// MapReads has ReadAll and ReadAhead read the database file from memory from now on: from
-// one mapping, which the whole process shares and keeps. Otherwise each of their
-// connections copies the pages it needs with a system call for each, and again whenever
-// another one has committed. See sqliteread.Mapping. If the file isn't in memory as a
-// whole, or can't be mapped, it returns an error, and all stays as it was. It does nothing
-// for a database in memory.
+// MapReads has ReadAll, ReadAhead and ReadStream read the database file from memory from
+// now on: from one mapping, which the whole process shares and keeps. Otherwise each of
+// their connections copies the pages it needs with a system call for each, and again
+// whenever another one has committed. See sqliteread.Mapping. If the file isn't in memory
+// as a whole, or can't be mapped, it returns an error, and all stays as it was. It does
+// nothing for a database in memory.
 //
 // ended is called once if the mapping is over later, with the reason. No query fails or
-// waits because of that.
+// waits because of that, but a stream that has begun fails if the disk can't read a page.
 func (p *SQLitePool) MapReads(ctx context.Context, ended func(error)) error {
 	f, err := openForever(ctx, p.DB)
 	if f == nil {
@@ -145,6 +171,7 @@ func (p *SQLitePool) MapReads(ctx context.Context, ended func(error)) error {
 	if p.readers != nil {
 		p.readers.ReadFrom(m)
 		p.ahead.ReadFrom(m)
+		p.streams.ReadFrom(m)
 	}
 	return nil
 }
@@ -174,13 +201,24 @@ func (p *SQLitePool) HasReader() bool {
 	return p.readers != nil
 }
 
-// closeReaders closes the connections for ReadAll and ReadAhead, for good.
+// Streaming is how many streams of ReadStream are open.
+func (p *SQLitePool) Streaming() int {
+	p.readerMu.RLock()
+	defer p.readerMu.RUnlock()
+	if p.streams == nil {
+		return 0
+	}
+	return p.streams.InUse()
+}
+
+// closeReaders closes the connections for ReadAll, ReadAhead and ReadStream, for good.
 func (p *SQLitePool) closeReaders() {
 	p.readerMu.Lock()
 	defer p.readerMu.Unlock()
 	if p.readers != nil {
 		p.readers.Close()
 		p.ahead.Close()
+		p.streams.Close()
 	}
-	p.readers, p.ahead, p.readersKnown = nil, nil, true
+	p.readers, p.ahead, p.streams, p.readersKnown = nil, nil, nil, true
 }

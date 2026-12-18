@@ -50,7 +50,8 @@ type SQLitePool struct {
 	readerMu     sync.RWMutex
 	readers      *sqliteread.Pool    // for DB.ReadAll; nil unless the database is a file
 	ahead        *sqliteread.Pool    // for DB.ReadAhead; nil if readers is
-	mapping      *sqliteread.Mapping // which both read from; nil without MapReads
+	streams      *sqliteread.Pool    // for DB.ReadStream; nil if readers is
+	mapping      *sqliteread.Mapping // which they read from; nil without MapReads
 	readersKnown bool                // readers is what it will be
 	watched      atomic.Bool         // everything goes through gorm: see ReadThroughDriver
 

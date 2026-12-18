@@ -9,7 +9,8 @@
 // A Pool has connections of its own, through the same SQLite library as the
 // driver. They only read. Each query is a read transaction that starts with it
 // and has ended when it returns, so it sees every commit before it, and none
-// keeps the WAL from starting over.
+// keeps the WAL from starting over. For answers that are too large for that there is
+// Stream.
 package sqliteread
 
 /*
@@ -17,6 +18,8 @@ package sqliteread
 #cgo nocallback cocoon_read_query
 #cgo noescape cocoon_read_more
 #cgo nocallback cocoon_read_more
+#cgo noescape cocoon_read_some
+#cgo nocallback cocoon_read_some
 #cgo darwin LDFLAGS: -Wl,-undefined,dynamic_lookup
 #include "sqliteread.h"
 */
@@ -105,6 +108,8 @@ const (
 	// aheadCachePages is SQLite's page cache of a connection that reads ahead: room
 	// for the upper pages of a large table.
 	aheadCachePages = 64
+	// streamCachePages is that of one that streams, which hardly comes to a page twice.
+	streamCachePages = 256
 
 	busyTimeout = 10 * time.Second
 )
@@ -146,6 +151,12 @@ func (p *Pool) ReadFrom(m *Mapping) {
 	}
 }
 
+// NewStreamPool returns a pool for up to n streams at once. A connection takes little more
+// than 1 MB at most.
+func NewStreamPool(path string, n int) *Pool {
+	return &Pool{path: path, sem: make(chan struct{}, n), keep: keepConns, cache: streamCachePages}
+}
+
 type conn struct {
 	r     *C.cocoon_reader
 	m     *Mapping
@@ -165,6 +176,11 @@ func (p *Pool) get(ctx context.Context) (*conn, error) {
 			return nil, ctx.Err()
 		}
 	}
+	return p.connect()
+}
+
+// connect returns a connection for a caller that has a place in sem.
+func (p *Pool) connect() (*conn, error) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -210,6 +226,9 @@ func (p *Pool) put(c *conn, broken bool) {
 	p.mu.Unlock()
 	<-p.sem
 }
+
+// InUse is how many connections are taken.
+func (p *Pool) InUse() int { return len(p.sem) }
 
 // sweep closes the connections that nobody used for a while.
 func (p *Pool) sweep() {
@@ -325,18 +344,7 @@ func (c *conn) query(ctx context.Context, r *Rows, q *Query) (broken bool, err e
 	}
 
 	if ctx.Done() != nil {
-		stop := (*int32)(unsafe.Pointer(&c.r.stop))
-		ended := c.ended
-		cancel := context.AfterFunc(ctx, func() {
-			atomic.StoreInt32(stop, 1)
-			ended <- struct{}{}
-		})
-		defer func() {
-			if !cancel() {
-				<-ended // or it would end the next query
-				atomic.StoreInt32(stop, 0)
-			}
-		}()
+		defer c.stopWith(ctx)()
 	}
 
 	buf := r.buf[:cap(r.buf)]
@@ -362,6 +370,23 @@ func (c *conn) query(ctx context.Context, r *Rows, q *Query) (broken bool, err e
 	}
 	r.buf, r.n = buf[:res.len], int(res.rows)
 	return false, nil
+}
+
+// stopWith ends what runs on c when ctx does. The function it returns has to be called
+// when nothing runs any more.
+func (c *conn) stopWith(ctx context.Context) func() {
+	stop := (*int32)(unsafe.Pointer(&c.r.stop))
+	ended := c.ended
+	cancel := context.AfterFunc(ctx, func() {
+		atomic.StoreInt32(stop, 1)
+		ended <- struct{}{}
+	})
+	return func() {
+		if !cancel() {
+			<-ended // or it would end the next query
+			atomic.StoreInt32(stop, 0)
+		}
+	}
 }
 
 // prepare returns q's statement on c.
