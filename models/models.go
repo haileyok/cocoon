@@ -226,6 +226,9 @@ type UnfinishedImport struct {
 	// the old one, and its rows can be a mix of both.
 	Switched  bool
 	CreatedAt time.Time
+	// Owner is new for whoever begins to change the repo's rows, and who has another one
+	// stops: see repoRows.mine. NULL if an older version wrote this.
+	Owner string
 }
 
 // Takedown hides one public record or one blob of an account. It is about the

@@ -51,7 +51,6 @@ import (
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/jcalabro/atmos"
-	"github.com/jcalabro/atmos/cbor"
 	echo_session "github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
 	"github.com/lestrrat-go/jwx/v2/jwk"
@@ -1459,16 +1458,6 @@ func requestCrawlResult(err error) string {
 		return outbound.StatusResult(xrpcErr.StatusCode)
 	}
 	return outbound.ErrorResult(err)
-}
-
-// UpdateRepo leaves written_rev as it is: recommit may run before there is such a
-// column. The next start looks at the account once more.
-func (s *Server) UpdateRepo(ctx context.Context, did string, root cbor.CID, rev string) error {
-	if err := s.db.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, root.Bytes(), rev, did).Error; err != nil {
-		return err
-	}
-
-	return nil
 }
 
 // sqliteMaxIdleConns is how many SQLite connections the pool keeps open

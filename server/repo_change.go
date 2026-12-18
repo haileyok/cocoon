@@ -64,9 +64,15 @@ type repeatedRecords struct {
 // wrote it again.
 const renewBlockSQL = "UPDATE blocks SET rev = ?, value = ? WHERE did = ? AND cid = ? AND rev IS DISTINCT FROM ?"
 
-// moveHeadSQL makes a commit the account's current one. It takes the rev three
-// times.
-const moveHeadSQL = "UPDATE repos SET root = ?, rev = ?, checked_rev = ?, written_rev = ? WHERE did = ?"
+// moveHeadSQL makes a commit the account's current one, if the head still is the commit
+// that it builds on. It takes the rev three times.
+const moveHeadSQL = "UPDATE repos SET root = ?, rev = ?, checked_rev = ?, written_rev = ? WHERE did = ? AND root = ?"
+
+// errHeadMoved means that another process has changed the repo since this one read it:
+// the write locks are in the memory of each. At an update the old server can still answer
+// requests while the new one starts. Whoever returns it has changed nothing, or fails its
+// transaction.
+var errHeadMoved = errors.New("another process has changed the repository meanwhile")
 
 // execFunc runs a statement in the caller's transaction and returns how many rows
 // it changed.
@@ -89,6 +95,17 @@ func insertRows(exec execFunc, into, row, conflict string, n int, args func(i in
 		changed += c
 	}
 	return changed, nil
+}
+
+// moveHead comes before all else that the commit stores, for two reasons. If the head has
+// moved, nothing has to be undone, so a group of commits goes on without this one. And
+// PostgreSQL has whoever else moves it wait until this transaction ends.
+func (c *repoChange) moveHead(exec execFunc) error {
+	n, err := exec(moveHeadSQL, c.newRoot.Bytes(), c.rev, c.rev, c.rev, c.did, c.oldRoot.Bytes())
+	if err == nil && n != 1 {
+		err = errHeadMoved
+	}
+	return err
 }
 
 // storeBlocks stores the commit's blocks and what it does to repeated_records.

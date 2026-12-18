@@ -158,7 +158,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.repo.applyWrites":                {stmts: 34, locks: 1, loops: 2}, // one of the records has the content of another
 	"POST /xrpc/com.atproto.repo.uploadBlob":                 {stmts: 6, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.repo.uploadBlob (again)":         {stmts: 6, locks: 3, loops: 0},
-	"POST /xrpc/com.atproto.repo.importRepo":                 {stmts: 40, locks: 7, loops: 0}, // in steps: see storeImport
+	"POST /xrpc/com.atproto.repo.importRepo":                 {stmts: 46, locks: 7, loops: 1}, // in steps: see storeImport. Each asks first whether the import is still its own
 	"POST /xrpc/app.bsky.actor.putPreferences":               {stmts: 5, locks: 1, loops: 0},
 	"GET /xrpc/com.atproto.space.listSpaces":                 {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.space.getSpace":                   {stmts: 3, locks: 0, loops: 0},

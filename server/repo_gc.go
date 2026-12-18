@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -9,7 +10,9 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos/cbor"
+	"github.com/jcalabro/atmos/mst"
 	"gorm.io/gorm"
 )
 
@@ -34,6 +37,10 @@ type RepoGcResult struct {
 	Err           error
 }
 
+// LeftAlone tells whether the repo is as it was because a running server changed it at the
+// same time.
+func (r RepoGcResult) LeftAlone() bool { return errors.Is(r.Err, errHeadMoved) }
+
 // RunRepoGcMigration removes blocks that are unreachable from a repo's
 // current head commit: superseded MST nodes, blocks of deleted or
 // overwritten records, and historical commit objects — the strata
@@ -45,9 +52,9 @@ type RepoGcResult struct {
 //
 // The repo itself is never mutated: no new commit, no re-signing, no
 // firehose events. The exception is one whose recent blocks are damaged, which
-// can't be read before it has a new commit (see rebuildRepo). It is still safest to run with the PDS stopped (a
-// concurrent write would race this pass), and a VACUUM may be needed
-// afterwards to return SQLite file space to the OS.
+// can't be read before it has a new commit (see rebuildRepo). If a running server changes
+// the repo meanwhile, this leaves it alone, and LeftAlone tells that of Err. A VACUUM may be
+// needed afterwards to return SQLite file space to the OS.
 func RunRepoGcMigration(ctx context.Context, gdb *gorm.DB, opts RepoGcOptions) ([]RepoGcResult, error) {
 	logger := opts.Logger
 	if logger == nil {
@@ -114,6 +121,10 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 	// rows by their exact bytes, as go-cid did.
 	bs := s.getBlockstore(ctx, did)
 	reachable, err := repocore.Reachable(bs, head)
+	if errors.Is(err, mst.ErrBlockNotFound) && s.repoman.headMoved(ctx, urepo.Repo) {
+		res.Err = errHeadMoved
+		return res
+	}
 	if err != nil {
 		res.Err = fmt.Errorf("open repo at head: %w", err)
 		return res
@@ -176,21 +187,41 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 		return res
 	}
 
-	if len(dead) > 0 {
-		if err := bs.DeleteRaw(ctx, dead); err != nil {
+	// Before the server has run once there may be no counts and no imports yet.
+	counted := s.db.Client().Migrator().HasColumn(&models.Repo{}, "checked_rev")
+	imports := s.db.Client().Migrator().HasTable(&models.UnfinishedImport{})
+	if err := s.db.Transaction(ctx, func(tx *db.DB) error {
+		// Dead is what the head that was read doesn't lead to. PostgreSQL has a commit of
+		// a running server wait here for the end of this, as the row changes.
+		set := "root = root"
+		if counted {
+			// A record that became part of the repo again while such a block of it
+			// was stored counts as linked twice. The next write counts anew.
+			set = "checked_rev = ''"
+		}
+		n, err := tx.Do(ctx, "UPDATE repos SET "+set+" WHERE did = ? AND root = ?", did, urepo.Repo.Root)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errHeadMoved
+		}
+		if imports {
+			// No head leads to the blocks of an import that isn't done.
+			var importing int64
+			if err := tx.Raw(ctx, "SELECT COUNT(*) FROM unfinished_imports WHERE did = ? AND NOT switched", nil, did).Scan(&importing).Error; err != nil {
+				return err
+			}
+			if importing > 0 {
+				return fmt.Errorf("%w: it is importing one, or has to undo that first", errHeadMoved)
+			}
+		}
+		return sqlite_blockstore.New(ctx, did, tx).DeleteRaw(ctx, dead)
+	}); err != nil {
+		res.RemovedBlocks = 0
+		if res.Err = err; !res.LeftAlone() {
 			res.Err = fmt.Errorf("delete garbage blocks: %w", err)
-			return res
 		}
 	}
-
-	// A record that became part of the repo again while such a block of it was
-	// stored counts as linked twice. The next write counts anew. Before the
-	// server has run once there may be no counts yet.
-	if s.db.Client().Migrator().HasColumn(&models.Repo{}, "checked_rev") {
-		if err := s.db.Exec(ctx, "UPDATE repos SET checked_rev = '' WHERE did = ?", nil, did).Error; err != nil {
-			res.Err = fmt.Errorf("have the records counted anew: %w", err)
-		}
-	}
-
 	return res
 }

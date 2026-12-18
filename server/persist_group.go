@@ -49,15 +49,17 @@ type groupCommit struct {
 	did string          // whose repository it is. "" if shared
 	// write may run twice, and on the goroutine of another request. That one goes on
 	// when this request's client leaves, so write uses the context that it is given.
+	// If it returns errHeadMoved, it has changed nothing.
 	write  func(ctx context.Context, tx *db.DB) error
 	event  *firehose.Event
 	shared bool // it has no event: see storeShared
 	size   int  // in bytes, roughly
 	since  time.Time
 
-	gone bool      // the client is, before its turn
-	turn chan bool // true: store the next group. false: err is the outcome
-	err  error
+	gone  bool      // the client is, before its turn
+	moved bool      // write returned errHeadMoved, so the group goes on without it
+	turn  chan bool // true: store the next group. false: err is the outcome
+	err   error
 }
 
 // errGroupPanic is the outcome for the others if whoever stores the group panics. As
@@ -384,11 +386,12 @@ func (p *DbPersister) storeGroup(ctx context.Context, first *groupCommit) {
 			for i := 0; i < now; i++ {
 				c := todo[i]
 				if c.gone = c.ctx.Err() != nil; !c.gone {
-					if err := c.store(ctx, p, tx); err != nil {
+					err := c.store(ctx, p, tx)
+					if c.moved = errors.Is(err, errHeadMoved); err != nil && !c.moved {
 						failed = i
 						return nil, err
 					}
-					if !c.shared {
+					if !c.shared && !c.moved {
 						events = append(events, c.event)
 					}
 				}
@@ -412,6 +415,8 @@ func (p *DbPersister) storeGroup(ctx context.Context, first *groupCommit) {
 		for _, c := range todo[:now] {
 			if c.err = err; c.gone {
 				c.err = c.ctx.Err()
+			} else if c.moved {
+				c.err = errHeadMoved
 			}
 		}
 		if todo = todo[now:]; !began {

@@ -68,6 +68,9 @@ const (
 	// while its operation is still on its way.
 	pendingSignupTTL       = time.Hour
 	accountCleanupInterval = 10 * time.Minute
+	// settledElsewhereInterval is how often a server that lost an import to another one
+	// looks whether that is done. Without such an import it looks at nothing.
+	settledElsewhereInterval = 5 * time.Second
 )
 
 // The reasons storing an account is refused, once its DID may exist.
@@ -491,6 +494,8 @@ func newAccountEvents(repo *models.Repo, handle string, genesis *genesisRepo) ([
 func (s *Server) accountCleanupRoutine(ctx context.Context) {
 	ticker := time.NewTicker(accountCleanupInterval)
 	defer ticker.Stop()
+	settled := time.NewTicker(settledElsewhereInterval)
+	defer settled.Stop()
 	for {
 		if err := s.settleImports(ctx); err != nil && ctx.Err() == nil {
 			s.logger.Error("finishing interrupted imports", "error", err)
@@ -501,10 +506,15 @@ func (s *Server) accountCleanupRoutine(ctx context.Context) {
 		if err := s.retirePendingSignups(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			s.logger.Error("retiring the DIDs of unfinished signups", "error", err)
 		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
+		for next := false; !next; {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				next = true
+			case <-settled.C:
+				s.openSettled(ctx)
+			}
 		}
 	}
 }
