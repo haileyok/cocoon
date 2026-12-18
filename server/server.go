@@ -39,6 +39,7 @@ import (
 	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/internal/sigmemo"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
@@ -616,6 +617,7 @@ func New(args *Args) (*Server, error) {
 		if !args.SqliteNoMmap {
 			mapReads(context.Background(), args.Logger, gdb.ConnPool.(*db.SQLitePool))
 		}
+		logWALWriter(args.Logger, sqliteread.WALWriter())
 	}
 	dbw := db.NewDB(gdb)
 
@@ -1576,6 +1578,13 @@ func mapReads(ctx context.Context, logger *slog.Logger, pool interface {
 	}
 }
 
+// logWALWriter says so if there is no VFS that writes the pages of a transaction together.
+func logWALWriter(logger *slog.Logger, vfs string) {
+	if vfs == "" {
+		logger.Info("writing each page to SQLite's write-ahead log (WAL) with system calls of its own, as SQLite doesn't take the layer that puts them together: that works too, but takes more of the CPU")
+	}
+}
+
 // logHeldUpWrites says why writes are slow.
 func logHeldUpWrites(logger *slog.Logger, held time.Duration, total, copied int) {
 	logger.Warn("writes had to wait because the disk is slower in copying SQLite's write-ahead log (WAL) into the database file than they fill it, or because a long read, like a backup, keeps it from being copied",
@@ -1692,6 +1701,8 @@ func SQLiteDialector(name string, syncFull bool) gorm.Dialector {
 //   - synchronous is NORMAL, the driver's default and what the reference PDS
 //     runs in WAL mode, unless syncFull asks for FULL (the reference PDS's
 //     PDS_SQLITE_SYNCHRONOUS_FULL).
+//   - The pages of a transaction go to the WAL together: see
+//     sqliteread.WALWriter.
 func sqliteDSN(name string, syncFull bool) string {
 	sync := "NORMAL"
 	if syncFull {
@@ -1701,6 +1712,10 @@ func sqliteDSN(name string, syncFull bool) string {
 	if strings.Contains(name, "?") {
 		sep = "&"
 	}
-	return name + sep + "_busy_timeout=10000&_txlock=immediate&_synchronous=" + sync +
+	dsn := name + sep + "_busy_timeout=10000&_txlock=immediate&_synchronous=" + sync +
 		"&_stmt_cache_size=" + strconv.Itoa(sqliteStmtCacheSize)
+	if vfs := sqliteread.WALWriter(); vfs != "" && !strings.Contains(name, "vfs=") {
+		dsn += "&vfs=" + vfs
+	}
+	return dsn
 }

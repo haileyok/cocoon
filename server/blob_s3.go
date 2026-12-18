@@ -147,14 +147,14 @@ func s3DeleteOptions(o *s3.Options) {
 	})
 }
 
-// s3BodyHashMiddleware computes Content-MD5 and the SigV4 SHA-256 payload hash
-// in a single pass over a seekable PutObject stream before retries, matching
-// SDK v1's computeBodyHashes.
-type s3BodyHashMiddleware struct{}
+// s3BodyHashMiddleware sets Content-MD5 and the SigV4 SHA-256 payload hash before
+// retries, matching SDK v1's computeBodyHashes. Unless they are known, it computes them
+// in a single pass over a seekable stream.
+type s3BodyHashMiddleware struct{ md5, sha256 []byte }
 
 func (*s3BodyHashMiddleware) ID() string { return "CocoonS3BodyHash" }
 
-func (*s3BodyHashMiddleware) HandleBuild(
+func (m *s3BodyHashMiddleware) HandleBuild(
 	ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler,
 ) (middleware.BuildOutput, middleware.Metadata, error) {
 	req, ok := in.Request.(*smithyhttp.Request)
@@ -165,19 +165,22 @@ func (*s3BodyHashMiddleware) HandleBuild(
 		if !req.IsStreamSeekable() {
 			return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("unseekable stream is not supported for computing body hashes")
 		}
-		md5Sum := md5.New()
-		shaSum := sha256.New()
-		if _, err := io.Copy(io.MultiWriter(md5Sum, shaSum), stream); err != nil {
-			return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("computing body hashes: %w", err)
-		}
-		if err := req.RewindStream(); err != nil {
-			return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("rewinding stream after computing body hashes: %w", err)
+		md5Sum, shaSum := m.md5, m.sha256
+		if md5Sum == nil || shaSum == nil {
+			md5Hash, shaHash := md5.New(), sha256.New()
+			if _, err := io.Copy(io.MultiWriter(md5Hash, shaHash), stream); err != nil {
+				return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("computing body hashes: %w", err)
+			}
+			if err := req.RewindStream(); err != nil {
+				return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("rewinding stream after computing body hashes: %w", err)
+			}
+			md5Sum, shaSum = md5Hash.Sum(nil), shaHash.Sum(nil)
 		}
 		if req.Header.Get("Content-Md5") == "" {
-			req.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(md5Sum.Sum(nil)))
+			req.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(md5Sum))
 		}
 		if v4.GetPayloadHash(ctx) == "" {
-			ctx = v4.SetPayloadHash(ctx, hex.EncodeToString(shaSum.Sum(nil)))
+			ctx = v4.SetPayloadHash(ctx, hex.EncodeToString(shaSum))
 		}
 	}
 	return next.HandleBuild(ctx, in)
@@ -186,17 +189,23 @@ func (*s3BodyHashMiddleware) HandleBuild(
 // s3PutObjectOptions restores SDK v1's single-pass Content-MD5 and signed
 // SHA-256 payload hashing over both HTTP and HTTPS without aws-chunked
 // encoding or optional CRC32 headers.
-func s3PutObjectOptions(o *s3.Options) {
-	o.APIOptions = append(o.APIOptions,
-		func(stack *middleware.Stack) error {
-			if err := stack.Build.Add(&s3BodyHashMiddleware{}, middleware.Before); err != nil {
+func s3PutObjectOptions(o *s3.Options) { s3PutHashed(nil, nil)(o) }
+
+// s3PutHashed is s3PutObjectOptions for a body whose hashes are known: it is only read
+// to be sent. S3 refuses a body that has others.
+func s3PutHashed(md5, sha256 []byte) func(*s3.Options) {
+	return func(o *s3.Options) {
+		o.APIOptions = append(o.APIOptions,
+			func(stack *middleware.Stack) error {
+				if err := stack.Build.Add(&s3BodyHashMiddleware{md5: md5, sha256: sha256}, middleware.Before); err != nil {
+					return err
+				}
+				m := &v4.ComputePayloadSHA256{}
+				_, err := stack.Finalize.Swap(m.ID(), m)
 				return err
-			}
-			m := &v4.ComputePayloadSHA256{}
-			_, err := stack.Finalize.Swap(m.ID(), m)
-			return err
-		},
-	)
+			},
+		)
+	}
 }
 
 func s3BlobKey(did string, c cidutil.Key) string {

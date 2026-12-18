@@ -530,11 +530,17 @@ func TestDeclarations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ours = append(ours, vfs...)
 	source, err := os.ReadFile("sqliteread.c")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// It declares and checks one function itself.
+	writer, err := os.ReadFile("walwrite.c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours = append(append(ours, vfs...), writer...)
+	source = append(source, writer...)
 	comments := regexp.MustCompile(`(?s)/\*.*?\*/`)
 	decl := regexp.MustCompile(`(?sm)^(?:SQLITE_API|API)\s+([^;#]*?\b(sqlite3_\w+)\s*\([^;#]*\))\s*;`)
 	squash := func(s string) string {
