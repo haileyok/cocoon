@@ -119,10 +119,10 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.sync.getRecord":                        {stmts: 3, locks: 0, loops: 0}, // the first block, with the recent ones, and the others
 	"GET /xrpc/com.atproto.sync.getBlocks":                        {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.sync.getHead":                          {stmts: 1, locks: 0, loops: 0},
-	"GET /xrpc/com.atproto.sync.getCheckout":                      {stmts: 2, locks: 0, loops: 0},
+	"GET /xrpc/com.atproto.sync.getCheckout":                      {stmts: 3, locks: 0, loops: 0}, // as getRepo
 	"GET /xrpc/com.atproto.sync.getLatestCommit":                  {stmts: 1, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.sync.getRepoStatus":                    {stmts: 1, locks: 0, loops: 0},
-	"GET /xrpc/com.atproto.sync.getRepo":                          {stmts: 2, locks: 0, loops: 0},
+	"GET /xrpc/com.atproto.sync.getRepo":                          {stmts: 3, locks: 0, loops: 0}, // one only until it is known that recent_blocks has no rows
 	"GET /xrpc/com.atproto.sync.listBlobs":                        {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.sync.getBlob":                          {stmts: 3, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.sync.subscribeRepos":                   {stmts: 3, locks: 0, loops: 0}, // it asks for the lengths of a page of events first

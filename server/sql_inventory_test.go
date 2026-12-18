@@ -1403,7 +1403,7 @@ var readsWhole = map[string]string{
 	"SELECT count(*) FROM `spaces_migrations`": "the same",
 	"AS repo_blocks, (SELECT data FROM":        "checkAccountStatus counts",
 	"WITH RECURSIVE collection(nsid)":          "describeRepo, which goes from one collection to the next",
-	"SELECT root, COALESCE((SELECT data FROM":  "getRepo returns them all",
+	"SELECT root, (SELECT value FROM blocks":   "getRepo returns them all",
 	"SELECT COUNT(*) FROM records WHERE did":   "an import, which has just replaced them all",
 	"FROM repos WHERE checked_rev IS DISTINCT": "checkRepos returns them all: the index has only the unchecked ones",
 
