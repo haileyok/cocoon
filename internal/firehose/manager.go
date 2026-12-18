@@ -272,8 +272,8 @@ func subscribe[T any](ctx context.Context, em *EventManager, ident string, filte
 			switch {
 			case err == nil, errors.Is(err, ErrCaughtUp):
 				return true
-			case errors.Is(err, ErrPlaybackShutdown):
-				em.log.Warn("events playback", "err", err)
+			case errors.Is(err, ErrPlaybackShutdown), errors.Is(err, context.Canceled) && ctx.Err() != nil:
+				em.log.Info("events playback", "err", err) // the consumer left
 			default:
 				em.log.Error("events playback", "err", err)
 			}

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/helpers"
@@ -138,6 +140,12 @@ func (l *echoLogger) Errorf(format string, args ...any) {
 
 func (l *echoLogger) Errorj(j log.JSON) {
 	l.emit(log.ERROR, slog.LevelError, fmt.Sprint(j))
+}
+
+// connectionClosed reports whether err says that the other side has closed the connection.
+// One that is only slow gives a timeout.
+func connectionClosed(err error) bool {
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, net.ErrClosed)
 }
 
 // clientClosedRequest answers 499 instead of 500 when a handler fails because
