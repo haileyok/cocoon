@@ -51,7 +51,7 @@ func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 	if err != nil {
 		return xrpc.Write(e, fmt.Errorf("counting what %s has: %w", did, err))
 	}
-	if repo.Recent == nil {
+	if len(repo.Recent) == 0 {
 		if err := headStored(ctx, s.db, did); err != nil {
 			return xrpc.Write(e, fmt.Errorf("counting the blocks of %s: %w", did, err))
 		}

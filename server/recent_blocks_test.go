@@ -241,6 +241,19 @@ func checkBlockCount(t *testing.T, s *Server, did string) {
 	}
 }
 
+// statusRefused tells whether checkAccountStatus gives an error instead of a wrong count.
+func statusRefused(t *testing.T, s *Server, did string) bool {
+	t.Helper()
+	repo, err := s.getRepoActorByDid(t.Context(), did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachStatusDID(t, s, &testAccount{Did: did, SigningKey: repo.SigningKey}, did, "valid")
+	c, w := newRequestContext("GET", "/xrpc/com.atproto.server.checkAccountStatus", "", nil)
+	c.Set("repo", repo)
+	return s.handleServerCheckAccountStatus(c) != nil || w.Code != 200
+}
+
 // changeRow lets change have did's row and stores what comes out.
 func changeRow(t *testing.T, s *Server, did string, change func(*recentblocks.Row)) {
 	t.Helper()
@@ -1342,6 +1355,10 @@ func TestDamagedRow(t *testing.T) {
 				if err := s.db.Client().Exec("UPDATE recent_blocks SET data = ? WHERE did = ?", damages[name](row.Data[:size]), did).Error; err != nil {
 					t.Fatal(err)
 				}
+				// Where the sum is right the count is, too.
+				if !statusRefused(t, s, did) && name != "wrong when it was written" {
+					t.Error("checkAccountStatus counts the blocks without the row's")
+				}
 				switch i % 3 {
 				case 0:
 					mustUnpackAll(t, s)
@@ -1402,16 +1419,6 @@ func TestDamagedRow(t *testing.T) {
 // If they can't be read either, or the row was damaged where it names the account and so has
 // been removed, the repo gets one with all its records.
 func TestRowThatNamesAnotherHead(t *testing.T) {
-	refused := func(t *testing.T, s *Server, did string) bool {
-		t.Helper()
-		repo, err := s.getRepoActorByDid(t.Context(), did)
-		if err != nil {
-			t.Fatal(err)
-		}
-		c, w := newRequestContext("GET", "/xrpc/com.atproto.server.checkAccountStatus", "", nil)
-		c.Set("repo", repo)
-		return s.handleServerCheckAccountStatus(c) != nil || w.Code != 200
-	}
 	const root = "UPDATE recent_blocks SET root = CAST(substr(root, 1, 20) || x'00' || substr(root, 22) AS BLOB) WHERE did = ?"
 	damages := map[string]struct {
 		how  []string
@@ -1467,7 +1474,7 @@ func TestRowThatNamesAnotherHead(t *testing.T) {
 				if got, err := s.readBlocks(t.Context(), did, []cidutil.Key{key}); !errors.Is(err, recentblocks.ErrDamaged) {
 					t.Errorf("getBlocks takes the head for missing: %d blocks, %v", len(got), err)
 				}
-				if !refused(t, s, did) {
+				if !statusRefused(t, s, did) {
 					t.Error("checkAccountStatus counts the blocks without the row's")
 				}
 
