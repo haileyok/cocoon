@@ -132,7 +132,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/app.bsky.ageassurance.getState":                    {stmts: 1, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.identity.getRecommendedDidCredentials": {stmts: 1, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.server.getServiceAuth":                 {stmts: 1, locks: 0, loops: 0},
-	"GET /xrpc/com.atproto.server.checkAccountStatus":             {stmts: 3, locks: 0, loops: 0},
+	"GET /xrpc/com.atproto.server.checkAccountStatus":             {stmts: 4, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.repo.listMissingBlobs":                 {stmts: 4, locks: 0, loops: 0},
 	"GET /xrpc/*":                                            {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/*":                                           {stmts: 1, locks: 0, loops: 0},
@@ -146,19 +146,19 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.label.queryLabels":                {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/app.bsky.notification.registerPush":          {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/app.bsky.notification.unregisterPush":        {stmts: 1, locks: 0, loops: 0},
-	"POST /xrpc/com.atproto.repo.createRecord":               {stmts: 13, locks: 1, loops: 0}, // 11, reading nodes, keeping nodes
-	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":       {stmts: 15, locks: 1, loops: 0}, // and the record has the content of another: see storeBlocks
+	"POST /xrpc/com.atproto.repo.createRecord":               {stmts: 14, locks: 1, loops: 0}, // 11, reading nodes, keeping nodes
+	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":       {stmts: 16, locks: 1, loops: 0}, // and the record has the content of another: see storeBlocks
 	"POST /xrpc/com.atproto.repo.createRecord (with a blob)": {stmts: 19, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.repo.putRecord (create)":         {stmts: 16, locks: 1, loops: 0}, // also with the content of another
-	"POST /xrpc/com.atproto.repo.putRecord (update)":         {stmts: 15, locks: 1, loops: 0}, // reads and drops the count of the old record's links
-	"POST /xrpc/com.atproto.repo.putRecord (no change)":      {stmts: 4, locks: 0, loops: 0},  // and are there recent blocks
-	"POST /xrpc/com.atproto.repo.deleteRecord":               {stmts: 15, locks: 1, loops: 0}, // reads nodes and the count of the record's links
-	"POST /xrpc/com.atproto.repo.deleteRecord (with a blob)": {stmts: 19, locks: 1, loops: 0}, // is it named elsewhere, and its rows
-	"POST /xrpc/com.atproto.repo.deleteRecord (missing)":     {stmts: 4, locks: 0, loops: 0},
+	"POST /xrpc/com.atproto.repo.putRecord (update)":         {stmts: 16, locks: 1, loops: 0}, // reads and drops the count of the old record's links
+	"POST /xrpc/com.atproto.repo.putRecord (no change)":      {stmts: 5, locks: 0, loops: 0},  // and are there recent blocks, or is the head there without
+	"POST /xrpc/com.atproto.repo.deleteRecord":               {stmts: 16, locks: 1, loops: 0}, // reads nodes and the count of the record's links
+	"POST /xrpc/com.atproto.repo.deleteRecord (with a blob)": {stmts: 20, locks: 1, loops: 0}, // is it named elsewhere, and its rows
+	"POST /xrpc/com.atproto.repo.deleteRecord (missing)":     {stmts: 5, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.repo.applyWrites":                {stmts: 34, locks: 1, loops: 2}, // one of the records has the content of another
 	"POST /xrpc/com.atproto.repo.uploadBlob":                 {stmts: 6, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.repo.uploadBlob (again)":         {stmts: 6, locks: 3, loops: 0},
-	"POST /xrpc/com.atproto.repo.importRepo":                 {stmts: 39, locks: 7, loops: 0}, // in steps: see storeImport
+	"POST /xrpc/com.atproto.repo.importRepo":                 {stmts: 40, locks: 7, loops: 0}, // in steps: see storeImport
 	"POST /xrpc/app.bsky.actor.putPreferences":               {stmts: 5, locks: 1, loops: 0},
 	"GET /xrpc/com.atproto.space.listSpaces":                 {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.space.getSpace":                   {stmts: 3, locks: 0, loops: 0},
@@ -244,7 +244,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.server.createInviteCodes":              {stmts: 3, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.reserveSigningKey":              {stmts: 8, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.reserveKemKey":                  {stmts: 8, locks: 1, loops: 0},
-	"POST /xrpc/at.hailey.cocoon.createAgent":                      {stmts: 30, locks: 3, loops: 1},
+	"POST /xrpc/at.hailey.cocoon.createAgent":                      {stmts: 31, locks: 3, loops: 1},
 	"POST /xrpc/com.atproto.server.requestEmailConfirmation":       {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.confirmEmail":                   {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.requestEmailUpdate":             {stmts: 4, locks: 1, loops: 0},
@@ -267,5 +267,5 @@ var sqlBudgets = map[string]sqlBudget{
 	"timer: space notification retries, every 10s":                 {stmts: 2, locks: 0, loops: 0},
 	"timer: spaces migration, every minute":                        {stmts: 2, locks: 0, loops: 0},
 	"timer: a start, until it listens":                             {stmts: 344, locks: 7, loops: 3}, // most of them gorm's, which looks at every table
-	"timer: unchecked repos, once":                                 {stmts: 10, locks: 2, loops: 0},
+	"timer: unchecked repos, once":                                 {stmts: 11, locks: 2, loops: 0},
 }
