@@ -202,6 +202,9 @@ func mustMigrate(t *testing.T, s *Server) {
 	if err := migrateSessions(s.db.Client(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.pruneLostAppPasswords(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // otherForm is an ES256 token with its signature in the other of its two

@@ -320,6 +320,16 @@ log says "removed the past events of deleted accounts". Otherwise, if an account
 the same DID has been created again meanwhile, the older version replays the old
 account's events.
 
+Later versions may keep the blocks of an account's last commits together in the
+table `recent_blocks`, where versions that don't know it don't find them: writes,
+exports and proofs of these accounts would fail there. This version reads that table,
+doesn't add to it, and moves what it has to `blocks` while it serves. To go back from
+such a version to one before this, start this one first and wait until its log says
+"Any version can be started now". Until then it logs every minute how many accounts
+are left. On a spinning disk it can take hours. Or, with the server stopped, run
+`cocoon unpack-recent-blocks --confirm`; without `--confirm` it only says how many
+accounts are left.
+
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress
 commits in batches of 2,048 records; a failed upgrade resumes at the last completed

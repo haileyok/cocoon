@@ -113,3 +113,80 @@ func TestSessionRefreshOfSessionEndedBetweenAttempts(t *testing.T) {
 		t.Errorf("a refresh of a session that has ended: %v", refused)
 	}
 }
+
+// Sign-outs stored with commits end as they do one by one, also if the group is stored
+// again because a commit fails, and in either order with a refresh of the same session.
+func TestSignOutInCommitGroups(t *testing.T) {
+	limit := groupCommits
+	t.Cleanup(func() { groupCommits = limit })
+	run := func(t *testing.T, commits int, failing bool) (outcome string) {
+		groupCommits = commits
+		s := newTestServer(t)
+		s.evtman = s.newTestEvtman(t)
+		s.repoman = NewRepoMan(s)
+		_, missing := blobRecord(t, "not uploaded")
+		var fns []func()
+		var did string
+		errs := make([]error, 11)
+		for i := range errs {
+			acct := s.createTestAccount(t, fmt.Sprintf("a%d.pds.test", i))
+			s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+			repo, rec := mustRepoActor(t, s, acct.Did).Repo, rmPostRecord("x")
+			if did = acct.Did; failing && i == len(errs)-1 {
+				rec = &missing
+			}
+			fns = append(fns, func() {
+				_, errs[i] = s.repoman.applyWrites(t.Context(), repo, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Record: rec}}, nil, nil)
+			})
+		}
+		claims := make([]*sessionClaims, 4)
+		for i := range claims {
+			var err error
+			if claims[i], err = s.parseSessionToken(mustCreateSession(t, s, did).RefreshToken); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, refreshed := make([]error, 4), make([]error, 2)
+		var next *Session
+		fns = append(fns,
+			func() { out[0] = s.endSession(t.Context(), claims[0]) },
+			func() { out[1] = s.endSession(t.Context(), claims[0]) }, // it's over already
+			func() { next, refreshed[0] = s.refreshSession(t.Context(), claims[1]) },
+			func() { out[2] = s.endSession(t.Context(), claims[1]) },
+			func() { out[3] = s.endSession(t.Context(), claims[2]) },
+			func() { _, refreshed[1] = s.refreshSession(t.Context(), claims[2]) },
+		)
+		transactions := 0
+		s.evtpersister.AfterPersist = func() { transactions++ }
+		inOrder(t, s, fns...)
+		for i, err := range errs {
+			if (err != nil) != (failing && i == len(errs)-1) {
+				t.Errorf("commit %d: %v", i, err)
+			}
+		}
+		if commits > 1 && transactions != 1 {
+			t.Errorf("%d transactions with commits, so they weren't stored together", transactions)
+		}
+		outcome = fmt.Sprintf("signed out: %v, refreshed: %v\n", out, refreshed)
+		if next != nil {
+			c, err := s.parseSessionToken(next.RefreshToken)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = s.refreshSession(t.Context(), c)
+			outcome += fmt.Sprintf("refreshed, then signed out, then refreshed: %v\n", err)
+		}
+		_, err := s.refreshSession(t.Context(), claims[3])
+		return outcome + fmt.Sprintf("the other session: %v; %d sessions and %d tokens left", err,
+			countRows(t, s, "SELECT COUNT(*) FROM sessions"), countRows(t, s, "SELECT COUNT(*) FROM session_refresh_tokens"))
+	}
+	want := fmt.Sprintf("signed out: [<nil> <nil> <nil> <nil>], refreshed: [<nil> %v]\nrefreshed, then signed out, then refreshed: %[1]v\nthe other session: <nil>; 1 sessions and 2 tokens left", errSessionEnded)
+	for _, c := range []struct {
+		commits int
+		failing bool
+	}{{1, false}, {64, false}, {64, true}} {
+		if got := run(t, c.commits, c.failing); got != want {
+			t.Errorf("up to %d together, with a commit that fails: %t:\n%s\nwant:\n%s", c.commits, c.failing, got, want)
+		}
+	}
+}

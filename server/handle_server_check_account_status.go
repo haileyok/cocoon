@@ -32,6 +32,7 @@ func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 		Root           []byte
 		Rev            string
 		RepoBlocks     int64
+		Recent         []byte
 		IndexedRecords int64
 		ExpectedBlobs  int64
 		ImportedBlobs  int64
@@ -40,6 +41,7 @@ func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 		// One statement, so that the counts are those of the commit.
 		err = s.db.Raw(ctx, `SELECT root, rev,
 		(SELECT COUNT(*) FROM blocks WHERE blocks.did = repos.did) AS repo_blocks,
+		(SELECT data FROM recent_blocks WHERE recent_blocks.did = repos.did AND recent_blocks.root = repos.root) AS recent,
 		(SELECT COUNT(*) FROM records WHERE records.did = repos.did) AS indexed_records,
 		(SELECT COUNT(DISTINCT blob_cid) FROM public_blob_refs WHERE public_blob_refs.did = repos.did) AS expected_blobs,
 		(SELECT COUNT(DISTINCT cid) FROM blobs WHERE blobs.did = repos.did AND LENGTH(cid) > 0) AS imported_blobs
@@ -48,6 +50,13 @@ func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 	})
 	if err != nil {
 		return xrpc.Write(e, fmt.Errorf("counting what %s has: %w", did, err))
+	}
+	if len(repo.Recent) > 0 {
+		n, err := s.countRecentBlocks(ctx, did, repo.Root, repo.Recent)
+		if err != nil {
+			return xrpc.Write(e, fmt.Errorf("counting the recent blocks of %s: %w", did, err))
+		}
+		repo.RepoBlocks += n
 	}
 	root, err := repoRootCID(repo.Root)
 	if err != nil {

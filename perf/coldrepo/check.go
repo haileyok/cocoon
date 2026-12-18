@@ -1,7 +1,7 @@
 package main
 
 import (
-	"context"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,11 +10,10 @@ import (
 	"maps"
 	"os"
 
-	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/recentblocks"
 	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/server"
-	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/atmos/mst"
 	"gorm.io/driver/sqlite"
@@ -52,9 +51,16 @@ func check(args []string) {
 		log.Fatal(err)
 	}
 	hasCounts := gdb.Migrator().HasTable(&models.RepeatedRecord{})
-	missing, extra, checked, wrong, rows := 0, 0, 0, 0, 0
+	missing, extra, checked, wrong, rows, inRows := 0, 0, 0, 0, 0, 0
 	for _, r := range repos {
-		links, recs, err := readLinks(gdb, r.Did, r.Root)
+		row, err := readRow(gdb, r.Did, r.Root)
+		if err != nil {
+			wrong++
+			log.Printf("%s: %v", r.Did, err)
+			continue
+		}
+		inRows += len(row)
+		links, recs, err := readLinks(gdb, r.Did, r.Root, row)
 		if err != nil {
 			wrong++
 			log.Printf("%s: %v", r.Did, err)
@@ -65,12 +71,26 @@ func check(args []string) {
 			log.Fatal(err)
 		}
 		have := map[cbor.CID]bool{}
+		// A block of the row may be in blocks too, with a link of its own there.
+		inBlocks := map[string]bool{}
+		for _, raw := range stored {
+			inBlocks[string(raw)] = true
+		}
+		inRow := map[cbor.CID]int64{}
+		for _, e := range row {
+			if have[e.CID] = true; e.Kind == recentblocks.Node || inBlocks[string(e.CID.Bytes())] {
+				inRow[e.CID]++
+			}
+			if links[e.CID] == 0 {
+				extra++
+			}
+		}
 		for _, raw := range stored {
 			c, err := cbor.ParseCIDBytes(raw)
 			if err == nil {
 				have[c] = true
 			}
-			if err != nil || links[c] == 0 {
+			if err != nil || links[c] == inRow[c] {
 				extra++
 			}
 		}
@@ -109,6 +129,7 @@ func check(args []string) {
 		}
 		rows += len(got)
 		for c, n := range links {
+			n -= inRow[c] // such a link isn't counted
 			if n > 1 && got[c] < n {
 				wrong++
 				log.Printf("%s: block %s has %d links, but a count of %d", r.Did, c, n, got[c])
@@ -121,15 +142,69 @@ func check(args []string) {
 			}
 		}
 	}
-	fmt.Printf("%d repos, %d checked with %d counts; %d blocks missing, %d blocks or counts too many, %d repos or counts wrong\n", len(repos), checked, rows, missing, extra, wrong)
+	fmt.Printf("%d repos, %d checked with %d counts; %d blocks missing, %d blocks or counts too many, %d repos or counts wrong; %d blocks in rows of recent_blocks\n", len(repos), checked, rows, missing, extra, wrong, inRows)
 	if missing+wrong > 0 {
 		os.Exit(1)
 	}
 }
 
+// readRow returns the blocks of the account's row in recent_blocks.
+func readRow(gdb *gorm.DB, did string, root []byte) (entries []recentblocks.Entry, err error) {
+	if !gdb.Migrator().HasTable(&models.RecentBlocks{}) {
+		return nil, nil
+	}
+	var row models.RecentBlocks
+	if err := gdb.Raw("SELECT root, data FROM recent_blocks WHERE did = ?", did).Scan(&row).Error; err != nil || row.Data == nil {
+		return nil, err
+	}
+	if !bytes.Equal(row.Root, root) {
+		return nil, errors.New("its row in recent_blocks is of another head")
+	}
+	content, err := recentblocks.Decode(row.Root, row.Data)
+	if err != nil {
+		return nil, err
+	}
+	if content.After != "" {
+		var newer int64
+		if err := gdb.Raw("SELECT COUNT(*) FROM blocks WHERE did = ? AND rev > ?", did, content.After).Scan(&newer).Error; err != nil {
+			return nil, err
+		}
+		if newer > 0 {
+			return nil, fmt.Errorf("its row in recent_blocks says that it has all since %s, but %d newer blocks are elsewhere", content.After, newer)
+		}
+	}
+	return content.Entries, recentblocks.Check(content.Entries)
+}
+
+// blockStore reads blocks, and those of the row first.
+type blockStore struct {
+	*mst.MemBlockStore
+	gdb *gorm.DB
+	did string
+}
+
+func (s blockStore) GetBlock(c cbor.CID) ([]byte, error) {
+	if b, err := s.MemBlockStore.GetBlock(c); err == nil {
+		return b, nil
+	}
+	var block models.Block
+	if err := s.gdb.Raw("SELECT value FROM blocks WHERE did = ? AND cid = ?", s.did, c.Bytes()).Scan(&block).Error; err != nil {
+		return nil, err
+	}
+	if block.Value == nil {
+		return nil, fmt.Errorf("%w: %s", mst.ErrBlockNotFound, c)
+	}
+	return block.Value, nil
+}
+
 // readLinks returns how many links the repo has to each block, and its records.
-func readLinks(gdb *gorm.DB, did string, rawRoot []byte) (map[cbor.CID]int64, map[string]string, error) {
-	bs := sqlite_blockstore.NewReadOnly(context.Background(), did, db.NewDB(gdb))
+func readLinks(gdb *gorm.DB, did string, rawRoot []byte, row []recentblocks.Entry) (map[cbor.CID]int64, map[string]string, error) {
+	bs := blockStore{mst.NewMemBlockStore(), gdb, did}
+	for _, e := range row {
+		if err := bs.PutBlock(e.CID, e.Data); err != nil {
+			return nil, nil, err
+		}
+	}
 	root, err := cbor.ParseCIDBytes(rawRoot)
 	if err != nil {
 		return nil, nil, err

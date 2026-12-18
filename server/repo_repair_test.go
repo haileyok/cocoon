@@ -149,7 +149,7 @@ func (l *legacyCocoon) apply(writes ...legacyWrite) {
 		l.t.Fatal(err)
 	}
 	if err := l.s.db.Transaction(ctx, func(tx *db.DB) error {
-		_, _, err := indexRecords(ctx, tx, l.did, res.Signed.Rev, entries, nil)
+		_, _, err := indexRecords(ctx, tx, l.did, res.Signed.Rev, entries, nil, nil)
 		return err
 	}); err != nil {
 		l.t.Fatal(err)

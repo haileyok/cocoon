@@ -80,16 +80,17 @@ func RunRecommitMigration(ctx context.Context, gdb *gorm.DB, opts RecommitOption
 	}
 
 	s := &Server{
-		db:     dbw,
-		logger: logger,
-		evtman: firehose.NewEventManager(persister),
-		config: &config{BlockstoreVariant: bsv},
+		db:           dbw,
+		logger:       logger,
+		evtman:       firehose.NewEventManager(persister),
+		evtpersister: persister,
+		config:       &config{BlockstoreVariant: bsv},
 	}
 	s.repoman = NewRepoMan(s)
 	if !opts.DryRun {
 		// The new head hides who stored the old one from migrateSinceFloor, so
 		// recommitOne sets this column itself. It may run before any server.
-		if err := gdb.WithContext(ctx).AutoMigrate(&models.Repo{}); err != nil {
+		if err := gdb.WithContext(ctx).AutoMigrate(&models.Repo{}, &models.RecentBlocks{}); err != nil {
 			return nil, fmt.Errorf("migrating repos: %w", err)
 		}
 	}
@@ -104,6 +105,12 @@ func RunRecommitMigration(ctx context.Context, gdb *gorm.DB, opts RecommitOption
 func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) RecommitResult {
 	res := RecommitResult{Did: did}
 
+	if !dryRun {
+		if err := s.unpackRecentBlocks(ctx, s.db, did); err != nil {
+			res.Err = fmt.Errorf("moving the recent blocks: %w", err)
+			return res
+		}
+	}
 	urepo, err := s.storedAccount(ctx, did)
 	if err != nil {
 		res.Err = err

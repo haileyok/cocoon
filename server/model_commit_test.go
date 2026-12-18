@@ -23,8 +23,8 @@ type storedBlock struct {
 }
 
 func (w *world) blockRows(did string) map[cbor.CID]storedBlock {
-	var rows []models.Block
-	w.must(w.mdb.gdb.Find(&rows, "did = ?", did).Error, "load blocks")
+	rows, err := allBlocks(w.mdb.gdb, did)
+	w.must(err, "load blocks")
 	blocks := make(map[cbor.CID]storedBlock, len(rows))
 	for _, b := range rows {
 		c, err := cbor.ParseCIDBytes(b.Cid)
@@ -264,6 +264,7 @@ func (op mOp) olderKind() string { return []string{"create", "put", "delete", "b
 // repos.written_rev and repeated_records, and what this one's next start does
 // about it. It does the same to all other tables.
 func (w *world) olderWrite(a *mAccount, op mOp, counts map[string]int) {
+	w.unpack() // or no older version may run
 	var repo models.Repo
 	w.must(w.mdb.gdb.First(&repo, "did = ?", a.did).Error, "load the account")
 	var rows []models.RepeatedRecord

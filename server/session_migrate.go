@@ -31,15 +31,10 @@ import (
 // it would undo sign-outs.
 func migrateSessions(gdb *gorm.DB, now time.Time) error {
 	err := gdb.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec("DELETE FROM session_refresh_tokens WHERE session_id IN (SELECT id FROM sessions WHERE legacy = ?)", true).Error; err != nil {
+		if err := tx.Exec("DELETE FROM session_refresh_tokens WHERE (did, session_id) IN (SELECT did, id FROM sessions WHERE legacy)").Error; err != nil {
 			return err
 		}
-		if err := tx.Exec("DELETE FROM sessions WHERE legacy = ?", true).Error; err != nil {
-			return err
-		}
-		// Nor does the earlier version know of app passwords, if it deleted an
-		// account.
-		return tx.Exec("DELETE FROM app_passwords WHERE NOT EXISTS (SELECT 1 FROM repos r WHERE r.did = app_passwords.did)").Error
+		return tx.Exec("DELETE FROM sessions WHERE legacy").Error
 	})
 	if err != nil {
 		return err

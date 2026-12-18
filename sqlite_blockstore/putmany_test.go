@@ -21,7 +21,7 @@ func openTestDB(t *testing.T) *db.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := gdb.AutoMigrate(&models.Block{}); err != nil {
+	if err := gdb.AutoMigrate(&models.Repo{}, &models.Block{}, &models.RecentBlocks{}); err != nil {
 		t.Fatal(err)
 	}
 	return db.NewDB(gdb)
