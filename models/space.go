@@ -53,8 +53,8 @@ type SpaceRecord struct {
 
 // SpaceRecordBlob ties a blob to a space record that references it.
 type SpaceRecordBlob struct {
-	Did       string `gorm:"not null;index"`
-	BlobCid   string `gorm:"primaryKey"`
+	Did       string `gorm:"not null;index:idx_space_record_blobs_did_cid,priority:1"`
+	BlobCid   string `gorm:"primaryKey;index:idx_space_record_blobs_did_cid,priority:2"`
 	RecordUri string `gorm:"primaryKey;index"`
 }
 

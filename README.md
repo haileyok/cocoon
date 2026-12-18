@@ -122,8 +122,9 @@ COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # Optional: fsync on every commit (SQLite synchronous=FULL). The default,
 # NORMAL, is what the reference PDS runs; with it a power loss or OS crash
 # can roll back the last few commits, but never corrupts the database.
-# With FULL the write-ahead log is not checkpointed in the background: now and
-# then a commit does it, and writers wait for that (seconds on a slow disk).
+# With FULL, writers wait now and then while the write-ahead log is copied into
+# the database, for seconds on a spinning disk. On a disk that proves fast enough
+# that happens in the background.
 COCOON_SQLITE_SYNCHRONOUS_FULL=true
 ```
 
@@ -294,9 +295,9 @@ Startup does not invent revisions for old references.
 Do not import repositories on an older build after upgrading: those imports can
 move revisions backwards and invalidate incremental listing boundaries. Plan
 rollback with matching database and blob backups before accepting new writes;
-account for later writes before restoring backups. Older builds may recreate a
-redundant blob index that this version removes on startup, so allow extra startup
-time when moving between versions on a large database.
+account for later writes before restoring backups. Older builds may recreate two
+redundant blob indexes that this version removes on startup, so allow extra
+startup time when moving between versions on a large database.
 
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress

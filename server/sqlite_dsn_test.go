@@ -21,7 +21,7 @@ func TestSqliteDSNSetsEveryConnection(t *testing.T) {
 	for _, tc := range []struct {
 		full bool
 		want int // PRAGMA synchronous: 1 NORMAL, 2 FULL
-		ckpt int // with FULL nothing checkpoints between commits
+		ckpt int // with FULL checkpoints are kept short
 	}{{false, 1, 100000}, {true, 2, 10000}} {
 		gdb, err := gorm.Open(SQLiteDialector(filepath.Join(t.TempDir(), "c.db"), tc.full), &gorm.Config{})
 		if err != nil {

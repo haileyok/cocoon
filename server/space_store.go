@@ -561,20 +561,21 @@ func (st *spaceStore) deleteSpace(uri string) error {
 
 // dropSpaceBlobRefs removes the blob references of this account's records in a
 // space, leaving those in the keep collections, and returns the blobs that
-// were referenced, for the caller to collect once the records are gone.
+// were referenced, for the caller to collect once the records are gone. It gives
+// the references no account: SQLite would go through all of the account's.
 func (st *spaceStore) dropSpaceBlobRefs(uri string, keep []string) ([]string, error) {
 	where := "record_uri IN (SELECT uri FROM space_records WHERE did = ? AND space = ?"
-	args := []any{st.did, st.did, uri}
+	args := []any{st.did, uri}
 	if len(keep) > 0 {
 		where += " AND collection NOT IN ?"
 		args = append(args, keep)
 	}
 	where += ")"
 	var cids []string
-	if err := st.db.Raw("SELECT DISTINCT blob_cid FROM space_record_blobs WHERE did = ? AND "+where, args...).Scan(&cids).Error; err != nil {
+	if err := st.db.Raw("SELECT DISTINCT blob_cid FROM space_record_blobs WHERE "+where, args...).Scan(&cids).Error; err != nil {
 		return nil, err
 	}
-	return cids, st.db.Exec("DELETE FROM space_record_blobs WHERE did = ? AND "+where, args...).Error
+	return cids, st.db.Exec("DELETE FROM space_record_blobs WHERE "+where, args...).Error
 }
 
 // buildCommit is the repo's current commit. Nil when the repo has never been
