@@ -96,6 +96,37 @@ func TestGetBlobOfEverySize(t *testing.T) {
 			}
 		}
 		sizes("with room")
+		s.readAheads.memoryUsual = 1
+		sizes("without room")
+		srv.Close() // waits for the handlers
+		if memory, _, _ := s.readAheads.holds(); memory != 0 {
+			t.Errorf("%d bytes are still held", memory)
+		}
+	})
+}
+
+// While other downloads hold all the memory, a slow client holds one part.
+func TestManySlowGetBlobsHoldLittle(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		const size = 16 << 20
+		target := blobTarget(acct, publishBlob(t, s, acct, strings.Repeat("0123456789abcde\n", size/16), "video/mp4"))
+		srv := httptest.NewServer(s.echo)
+		t.Cleanup(srv.Close)
+		s.readAheads.memoryUsual = 4 << 20
+		before := heapMB()
+		var clients []*http.Response
+		for range 60 {
+			clients = append(clients, stalledClient(t, srv, target))
+		}
+		time.Sleep(500 * time.Millisecond)
+		if held := heapMB() - before; held > 16 { // 4 and 56 parts, and 60 connections
+			t.Errorf("60 clients that read nothing hold %.0f MB", held)
+		}
+		for i, res := range []*http.Response{clients[0], clients[59]} {
+			if n, err := io.Copy(io.Discard, res.Body); n != size || err != nil {
+				t.Errorf("client %d then got %d bytes, %v", i, n, err)
+			}
+		}
 	})
 }
 

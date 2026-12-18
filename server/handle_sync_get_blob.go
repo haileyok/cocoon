@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -69,11 +70,12 @@ func (s *Server) handleSyncGetBlob(e echo.Context) error {
 	case blob.Storage == "sqlite":
 		// The first page comes before the headers, so that an error can still
 		// be answered.
-		page, err := s.blobPage(ctx, blob.ID, -1)
+		body, err := s.openStoredBlob(ctx, blob.ID, blob.Size)
 		if err != nil {
 			return xrpc.Write(e, err)
 		}
-		send = func() error { return s.sendStoredBlob(e, blob, page) }
+		defer body.close()
+		send = func() error { return body.send(e) }
 	case blob.Storage == "s3":
 		key := blob.HiddenKey
 		if key == "" {
@@ -183,58 +185,115 @@ func (s *Server) getPublicBlob(ctx context.Context, did string, c cidutil.Key) (
 
 // blobPageParts is how many parts of a blob are read at a time. They just fit
 // into a read buffer of 1 MB, the largest that is used again.
-const blobPageParts = 15
+const (
+	blobPageParts = 15
+	blobPageBytes = 1 << 20
+)
 
-var blobPageQuery = sqliteread.NewQuery(fmt.Sprintf(`SELECT p.idx, p.data FROM blobs b LEFT JOIN blob_parts p ON p.blob_id = b.id AND p.idx > ?
-	WHERE b.id = ? ORDER BY p.idx LIMIT %d`, blobPageParts))
+var blobPageQuery = sqliteread.NewQuery(`SELECT p.idx, p.data FROM blobs b LEFT JOIN blob_parts p ON p.blob_id = b.id AND p.idx > ?
+	WHERE b.id = ? ORDER BY p.idx LIMIT ?`)
 
-// blobPage reads the next parts of a database-backed blob, those after the given
-// one. They are read in the statement that finds the blob, so one that was freed
-// since it was looked up is errBlobNotFound and not the end of the file.
-func (s *Server) blobPage(ctx context.Context, id uint, after int64) (*sqliteread.Rows, error) {
-	page, err := s.db.ReadAll(ctx, blobPageQuery, after, int64(id))
-	if err != nil {
-		return nil, fmt.Errorf("reading blob: %w", err)
-	}
-	if page.Len() == 0 {
-		page.Close()
-		return nil, errBlobNotFound
-	}
-	return page, nil
+// storedBlob is a database-backed blob while it is sent, which is done as the
+// client takes it, one page at a time: nothing is open in the database meanwhile,
+// which would keep SQLite from reusing its WAL, and a slow client holds one page.
+// The pages count as read ahead. While that has no room, a page is a single part.
+type storedBlob struct {
+	s     *Server
+	id    uint
+	size  *int64
+	room  bool
+	parts [][]byte // the next page
+	last  int64    // the number of its last part
+	end   bool     // there is none after it
+	rows  *sqliteread.Rows
 }
 
-// sendStoredBlob answers with a database-backed blob, of which page is the
-// first. The others are read as the client takes them: nothing is open in the
-// database meanwhile, which would keep SQLite from reusing its WAL, and a slow
-// client holds one page. The blob can be freed while it is sent. That breaks the
+// openStoredBlob reads the first page. The caller has to close the blob.
+func (s *Server) openStoredBlob(ctx context.Context, id uint, size *int64) (*storedBlob, error) {
+	b := &storedBlob{s: s, id: id, size: size, last: -1, room: s.readAheads.takeMemory(blobPageBytes, s.readAheads.usual())}
+	if err := b.next(ctx); err != nil {
+		b.close()
+		return nil, err
+	}
+	return b, nil
+}
+
+// next reads the parts after the last. The statement finds the blob, too, so one
+// that was freed meanwhile is errBlobNotFound and not at its end.
+func (b *storedBlob) next(ctx context.Context) error {
+	limit := blobPageParts
+	if !b.room {
+		limit = 1
+	}
+	rows, err := b.s.db.ReadAll(ctx, blobPageQuery, b.last, int64(b.id), limit)
+	if err != nil {
+		return fmt.Errorf("reading blob: %w", err)
+	}
+	b.parts, b.end, b.rows = b.parts[:0], rows.Len() < limit, rows
+	if rows.Len() == 0 {
+		return errBlobNotFound
+	}
+	for rows.Next() {
+		idx, data := rows.StringPtr(), rows.Bytes()
+		if idx == nil { // no parts, or none after the last
+			b.end = true
+			break
+		}
+		n, err := strconv.ParseInt(*idx, 10, 64)
+		if err != nil {
+			return err
+		}
+		b.last = n
+		b.parts = append(b.parts, data)
+	}
+	if !b.room { // keep the part and not the buffer, which is larger
+		for i := range b.parts {
+			b.parts[i] = bytes.Clone(b.parts[i])
+		}
+		b.freePage()
+	}
+	return nil
+}
+
+func (b *storedBlob) freePage() {
+	if b.rows != nil {
+		b.rows.Close()
+		b.rows = nil
+	}
+}
+
+func (b *storedBlob) close() {
+	b.freePage()
+	if b.room {
+		b.s.readAheads.giveMemory(blobPageBytes)
+		b.room = false
+	}
+}
+
+// send answers with the blob. It can be freed meanwhile, which breaks the
 // response off.
-func (s *Server) sendStoredBlob(e echo.Context, blob *publicBlob, page *sqliteread.Rows) error {
+func (b *storedBlob) send(e echo.Context) error {
 	res := e.Response()
 	res.WriteHeader(http.StatusOK)
 	var sent int64
 	for {
-		read, last := page.Len(), int64(0)
-		for page.Next() {
-			last = page.Int()
-			data := page.Bytes() // nil in the row that says there are no more
+		for _, data := range b.parts {
 			if _, err := res.Write(data); err != nil {
-				page.Close()
 				return nil // the client went away
 			}
 			sent += int64(len(data))
 		}
-		page.Close()
-		if read < blobPageParts {
+		b.freePage()
+		if b.end {
 			break
 		}
-		var err error
-		if page, err = s.blobPage(e.Request().Context(), blob.ID, last); err != nil {
-			s.abortResponse(e, err)
+		if err := b.next(e.Request().Context()); err != nil {
+			b.s.abortResponse(e, err)
 		}
 	}
 	// An account's deletion takes its parts away a few at a time.
-	if blob.Size != nil && sent != *blob.Size {
-		s.abortResponse(e, fmt.Errorf("only %d of the blob's %d bytes are left", sent, *blob.Size))
+	if b.size != nil && sent != *b.size {
+		b.s.abortResponse(e, fmt.Errorf("only %d of the blob's %d bytes are left", sent, *b.size))
 	}
 	return nil
 }
