@@ -214,7 +214,7 @@ func exchangeRefreshToken(ctx context.Context, tx *db.DB, claims *sessionClaims,
 // endSession ends the session a token belongs to, with every other token
 // issued for it. Ending one that is already over changes nothing.
 func (s *Server) endSession(ctx context.Context, claims *sessionClaims) error {
-	return s.db.Transaction(ctx, func(tx *db.DB) error {
+	end := func(ctx context.Context, tx *db.DB) error {
 		if err := tx.Exec(ctx, "DELETE FROM sessions WHERE id = ? AND did = ?", nil, claims.SessionID, claims.Did).Error; err != nil {
 			return err
 		}
@@ -225,7 +225,12 @@ func (s *Server) endSession(ctx context.Context, claims *sessionClaims) error {
 			return nil // the refresh that issued it has deleted them
 		}
 		return deleteLegacyTokens(ctx, tx, claims.Did, claims.SessionID)
-	})
+	}
+	if claims.legacy {
+		// Reads all tokens that an earlier version stored for the account.
+		return s.db.Transaction(ctx, func(tx *db.DB) error { return end(ctx, tx) })
+	}
+	return s.evtpersister.storeShared(ctx, 0, end)
 }
 
 // deleteLegacyTokens removes the rows an earlier version keeps for a session,
