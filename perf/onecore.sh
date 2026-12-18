@@ -12,10 +12,11 @@
 #   CLIENTS  default "1 32"
 #   NOREF    1 to leave the reference out
 #   DUR, WARMUP, FROM   as in lines.sh
+#   ANSWERS  1 to ask each server the same things first and compare the answers (answers.py)
 #   TRIAL    1 for a try outside the queue, in memory on the shared cores: its figures mean nothing
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ $# -ge 3 ]] || { sed -n 2,18p "$0"; exit 2; }
+[[ $# -ge 3 ]] || { sed -n 2,19p "$0"; exit 2; }
 tag=$1 rounds=$2; shift 2
 cores=${CORES:-1}
 export PERF_DIR=${ONE_DIR:-$HOME/cocoon-perf/passthrough/one}
@@ -65,5 +66,7 @@ only=(); for v in $(compgen -v ONLY_ || true); do only+=("$v=${!v}"); done
 perf/net.sh stop
 trap 'perf/net.sh stop' EXIT
 date -u +"%FT%TZ, server on CPUs $CPUS, load on $LOAD_CPUS, ${DUR} a run"
-perf/net.sh env BY=lines.sh FROM="$FROM" "${only[@]}" perf/pt.sh "$tag" "$rounds" "$lines" "${args[@]}"
+hook=(); [[ -z ${ANSWERS:-} ]] || hook=(HOOK="$PWD/perf/answers.py ask")
+perf/net.sh env BY=lines.sh FROM="$FROM" "${hook[@]}" "${only[@]}" perf/pt.sh "$tag" "$rounds" "$lines" "${args[@]}"
+[[ -z ${ANSWERS:-} ]] || for b in "$@"; do echo "ref and ${b%%=*}:"; python3 -I perf/answers.py compare ref "${b%%=*}"; done
 python3 -I perf/lines.py "$out" | tee "$out.md"
