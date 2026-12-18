@@ -26,6 +26,17 @@ type repoChange struct {
 	repeats          repeatedRecords
 }
 
+// size is how many bytes of data it stores.
+func (c *repoChange) size() (n int) {
+	for _, b := range c.blocks {
+		n += len(b.Data)
+	}
+	for _, r := range c.records {
+		n += len(r.Value)
+	}
+	return n
+}
+
 // repeatedRecords is what a commit does to the account's rows in
 // repeated_records: see models.RepeatedRecord. A count that is too low would
 // delete a block that is still needed; one that is too high only leaves a block
