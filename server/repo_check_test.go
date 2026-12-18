@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -99,7 +100,10 @@ func TestCheckRepos(t *testing.T) {
 		}
 		checked := newUncheckedRepo(t, s, "checked", 5)
 		mustApply(t, s, checked, newPost("new", "new"))
-		s.createTestAccount(t, "norepo.pds.test")
+		norepo := s.createTestAccount(t, "norepo.pds.test") // older versions left its rev NULL
+		if err := s.db.Client().Exec("UPDATE repos SET rev = NULL WHERE did = ?", norepo.Did).Error; err != nil {
+			t.Fatal(err)
+		}
 
 		listed := listUnchecked(t, s)
 		if want := append([]string{broken.Did, damaged}, good...); !sameDids(listed, want) {
@@ -216,6 +220,36 @@ func TestCheckRepoDuringAWrite(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A check stores nothing while someone else changes the repo. On PostgreSQL the two
+// could wait for each other's rows.
+func TestCheckRepoWaitsToStore(t *testing.T) {
+	s, _ := newCheckServer(t, newTestServer)
+	did := newUncheckedRepo(t, s, "a", 5)
+	unlock := sync.OnceFunc(s.lockRepoWrite(did))
+	defer unlock()
+	done := make(chan error, 1)
+	go func() {
+		ok, err := s.checkRepo(context.Background(), did)
+		if err == nil && !ok {
+			err = errors.New("left to the next write")
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("the check was done while the repo was locked, with %v", err)
+	case <-time.After(200 * time.Millisecond):
+		if got := getRepo(t, s, did).CheckedRev; got != "" {
+			t.Errorf("the check stored %q while the repo was locked", got)
+		}
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	checkLinks(t, s, did)
 }
 
 // A check that an import interrupts reads the repo that came with it.
