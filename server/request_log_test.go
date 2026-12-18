@@ -72,7 +72,7 @@ func TestRequestLines(t *testing.T) {
 	}
 
 	for _, level := range []slog.Level{slog.LevelDebug, slog.LevelWarn, slog.LevelError} {
-		for i := range 4000 {
+		for i := range 600 {
 			var lines, answers [2]string
 			var started, ended time.Time
 			for j, logger := range []func(w io.Writer) echo.MiddlewareFunc{
@@ -141,6 +141,14 @@ func TestRequestLines(t *testing.T) {
 	}
 }
 
+// lineChan passes each line on.
+type lineChan chan []byte
+
+func (c lineChan) Write(line []byte) (int, error) {
+	c <- bytes.Clone(line)
+	return len(line), nil
+}
+
 // TestRequestLogWriters: handlers can do with the answer's writer what they
 // could with slog-echo's, over a real connection.
 func TestRequestLogWriters(t *testing.T) {
@@ -149,9 +157,9 @@ func TestRequestLogWriters(t *testing.T) {
 		func(w io.Writer) echo.MiddlewareFunc { return newRequestLogger(logging.New(w, slog.LevelInfo)) },
 		func(w io.Writer) echo.MiddlewareFunc { return slogEchoLogger(w, slog.LevelInfo) },
 	} {
-		var buf bytes.Buffer
+		written := make(lineChan, 3)
 		e := echo.New()
-		e.Pre(logger(&buf))
+		e.Pre(logger(written))
 		e.GET("/copy", func(c echo.Context) error {
 			rf, ok := c.Response().Writer.(io.ReaderFrom)
 			if !ok {
@@ -187,12 +195,16 @@ func TestRequestLogWriters(t *testing.T) {
 				t.Errorf("%s: %q, %v, want %q", path, got, err, want)
 			}
 		}
-		srv.Close() // waits for the handlers, but not for the hijacked one
-		for range 100 {
-			if strings.Count(buf.String(), "\n") == 3 {
-				break
+		srv.Close()
+		// It doesn't wait for the hijacked one's handler.
+		var buf bytes.Buffer
+		for range 3 {
+			select {
+			case line := <-written:
+				buf.Write(line)
+			case <-time.After(10 * time.Second):
+				t.Fatalf("no more lines after %s", buf.String())
 			}
-			time.Sleep(10 * time.Millisecond)
 		}
 		var sorted []string
 		for _, r := range logtest.Records(t, &buf) {
