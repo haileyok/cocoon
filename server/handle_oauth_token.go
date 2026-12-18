@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -424,11 +423,11 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 
 		sessionLifetime, refreshLifetime := oauth.GetSessionLifetimes(oauthToken)
 		checkedAt := time.Now()
-		storedAuth, err := json.Marshal(oauthToken.ClientAuth)
+		storedAuth, err := provider.StoredJSON(oauthToken.ClientAuth)
 		if err != nil {
 			return rejectRefresh(serverError("Unable to store client authentication", err))
 		}
-		storedParams, err := json.Marshal(oauthToken.Parameters)
+		storedParams, err := provider.StoredJSON(oauthToken.Parameters)
 		if err != nil {
 			return rejectRefresh(serverError("Unable to store session parameters", err))
 		}

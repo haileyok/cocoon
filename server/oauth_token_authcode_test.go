@@ -959,6 +959,16 @@ func (c *goneCtx) Err() error {
 	return c.Context.Err()
 }
 
+// Value finds the context itself, in one made from it, by goneKey.
+func (c *goneCtx) Value(key any) any {
+	if key == (goneKey{}) {
+		return c
+	}
+	return c.Context.Value(key)
+}
+
+type goneKey struct{}
+
 // A valid exchange whose client has gone away before the consume keeps its
 // code: 499, and a retry with a fresh proof is issued a token.
 func TestOauthCodeExchangeDisconnectBeforeConsumeKeepsCode(t *testing.T) {
@@ -968,7 +978,7 @@ func TestOauthCodeExchangeDisconnectBeforeConsumeKeepsCode(t *testing.T) {
 	// The client goes away once the last check that reads the database, the
 	// account lookup, has run.
 	if err := watched(s.db.Client()).Callback().Row().After("gorm:row").Register("gone-after-account-lookup", func(tx *gorm.DB) {
-		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT "+accountColumns+" FROM repos r") && tx.Statement.Context == context.Context(reqCtx) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT "+accountColumns+" FROM repos r") && tx.Statement.Context.Value(goneKey{}) == any(reqCtx) {
 			reqCtx.gone.Store(true)
 		}
 	}); err != nil {

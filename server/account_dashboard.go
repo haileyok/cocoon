@@ -38,6 +38,10 @@ const (
 	// (removeOldExpiredQB), so someone who comes back to an expired sign-in
 	// is told it expired, rather than that it doesn't exist.
 	authorizationRequestPruneDelay = 10 * time.Minute
+
+	// authorizationRequestCleanupInterval is how often the expired ones are
+	// looked for while there may be some.
+	authorizationRequestCleanupInterval = time.Minute
 )
 
 // Variables so tests can change them.
@@ -410,6 +414,39 @@ func (s *Server) pruneOauthAuthorizationRequests(ctx context.Context, now time.T
 			pause.Stop()
 			return n, ctx.Err()
 		case <-pause.C:
+		}
+	}
+}
+
+// authorizationRequestExpires notes that a request expires at t, for the
+// cleanup. Call it for every request written or extended.
+func (s *Server) authorizationRequestExpires(t time.Time) {
+	for {
+		last := s.lastRequestExpiry.Load()
+		if t.UnixNano() <= last || s.lastRequestExpiry.CompareAndSwap(last, t.UnixNano()) {
+			return
+		}
+	}
+}
+
+// authorizationRequestCleanupRoutine deletes authorization requests at the
+// first tick after they have been expired for authorizationRequestPruneDelay.
+// Anyone can add them, so they must not wait for the hourly cleanup. Once the
+// last one is gone it leaves the database alone until there is another.
+func (s *Server) authorizationRequestCleanupRoutine(ctx context.Context, ticks <-chan time.Time) {
+	s.authorizationRequestExpires(time.Now().Add(max(constants.ParExpiresIn, constants.AuthorizationInactivityTimeout))) // an earlier run's
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticks:
+			// One interval more than it takes, as a tick can come late.
+			if now.UnixNano() > s.lastRequestExpiry.Load()+int64(authorizationRequestPruneDelay+2*authorizationRequestCleanupInterval) {
+				continue
+			}
+			if _, err := s.pruneOauthAuthorizationRequests(ctx, now); err != nil && ctx.Err() == nil {
+				s.logger.Error("pruning expired oauth authorization requests", "error", err)
+			}
 		}
 	}
 }

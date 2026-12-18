@@ -120,8 +120,10 @@ type Server struct {
 	notifyRevokedLimits    spaceNotifyLimiter
 	// spaceWriteLimiter counts each account's space writes, if it is enabled.
 	spaceWriteLimiter spaceWriteLimiter
-	// oauthLimits counts requests to the OAuth endpoints per endpoint and IP.
-	oauthLimits limitPool
+	oauthLimits       oauthLimiter
+	// lastRequestExpiry is when the last OAuth authorization request expires,
+	// in Unix nanoseconds. See authorizationRequestExpires.
+	lastRequestExpiry atomic.Int64
 
 	http   *http.Client
 	httpd  *http.Server
@@ -840,9 +842,9 @@ func (s *Server) addRoutes() {
 	s.echo.POST("/oauth/authorize", s.handleOauthAuthorizePost)
 
 	// oauth authorization
-	s.echo.POST("/oauth/par", s.handleOauthPar, s.oauthRateLimit("par"), s.oauthProvider.BaseMiddleware)
-	s.echo.POST("/oauth/token", s.handleOauthToken, s.oauthRateLimit("token"), s.oauthProvider.BaseMiddleware)
-	s.echo.POST("/oauth/revoke", s.handleOauthRevoke, s.oauthRateLimit("revoke"), s.oauthProvider.BaseMiddleware)
+	s.echo.POST("/oauth/par", s.handleOauthPar, s.parRateLimit, s.limitClientFetches, s.oauthProvider.BaseMiddleware)
+	s.echo.POST("/oauth/token", s.handleOauthToken, s.limitClientFetches, s.oauthProvider.BaseMiddleware)
+	s.echo.POST("/oauth/revoke", s.handleOauthRevoke, s.limitClientFetches, s.oauthProvider.BaseMiddleware)
 
 	// authed
 	method("com.atproto.server.getSession", s.handleGetSession, session...)
@@ -1265,6 +1267,11 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.backupRoutine(routinesCtx) })
 	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
 	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
+	routines.Go(func() {
+		ticker := time.NewTicker(authorizationRequestCleanupInterval)
+		defer ticker.Stop()
+		s.authorizationRequestCleanupRoutine(routinesCtx, ticker.C)
+	})
 	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
 	routines.Go(func() { s.accountDeletionRoutine(routinesCtx) })
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })

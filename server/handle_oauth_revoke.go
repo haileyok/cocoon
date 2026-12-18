@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo/v4"
@@ -81,6 +82,9 @@ func (s *Server) revokeOauthSession(e echo.Context, logger *slog.Logger, credent
 		clientAuth = nil
 	}
 	if err := checkRevocation(&session, credentials.ClientID, clientAuth, proof); err != nil {
+		if errors.Is(authErr, client.ErrFetchLimit) {
+			return authErr // rather than let the client think that it is signed out
+		}
 		logger.Warn("token not revoked", "client_id", credentials.ClientID, "error", err)
 		return nil
 	}
