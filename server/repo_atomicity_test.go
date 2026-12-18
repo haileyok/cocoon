@@ -20,7 +20,7 @@ import (
 )
 
 func TestRepoWriteAtomicity(t *testing.T) {
-	for _, failure := range []string{"record", "head", "blob-cleanup", "block-cleanup", "commit", "event-insert", "event-commit", "cancel", "late-invalid-record", "no-broadcast", "none"} {
+	for _, failure := range []string{"record", "head", "blob-cleanup", "block-cleanup", "commit", "event-insert", "event-commit", "client-gone", "late-invalid-record", "no-broadcast", "none"} {
 		t.Run(failure, func(t *testing.T) {
 			s, account := endpointTestServer(t)
 			s.repoman = NewRepoMan(s)
@@ -90,9 +90,9 @@ func TestRepoWriteAtomicity(t *testing.T) {
 					"CREATE TABLE atomic_guard (id INTEGER REFERENCES atomic_parent(id) DEFERRABLE INITIALLY DEFERRED)",
 					"CREATE TRIGGER fail_atomic AFTER INSERT ON " + table + " BEGIN INSERT INTO atomic_guard VALUES (1); END",
 				}
-			case "cancel":
-				if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("cancel-atomic-head", func(tx *gorm.DB) {
-					if tx.Statement.SQL.String() == "UPDATE repos SET root = ?, rev = ? WHERE did = ?" {
+			case "client-gone": // once its turn has come, the write is stored
+				if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("leave-at-head", func(tx *gorm.DB) {
+					if tx.Statement.SQL.String() == moveHeadSQL {
 						cancel()
 					}
 				}); err != nil {
@@ -120,7 +120,10 @@ func TestRepoWriteAtomicity(t *testing.T) {
 				return w
 			}
 			w := request(ctx, failure == "late-invalid-record")
-			if failure != "none" && failure != "no-broadcast" {
+			if failure == "client-gone" && ctx.Err() == nil {
+				t.Fatal("the client didn't leave")
+			}
+			if failure != "none" && failure != "no-broadcast" && failure != "client-gone" {
 				if w.Code < 400 {
 					t.Fatalf("expected write failure: %d %s", w.Code, w.Body.String())
 				}
@@ -136,12 +139,7 @@ func TestRepoWriteAtomicity(t *testing.T) {
 				if err := s.db.Client().Exec("DROP TRIGGER IF EXISTS fail_atomic").Error; err != nil {
 					t.Fatal(err)
 				}
-				if failure == "cancel" {
-					if err := watched(s.db.Client()).Callback().Raw().Remove("cancel-atomic-head"); err != nil {
-						t.Fatal(err)
-					}
-				}
-				// Retry with the same head to exercise the cached tree after rollback.
+				// Retry with the same head: nothing may be left of the write that failed.
 				w = request(context.Background(), false)
 			}
 			wantPublished := 1

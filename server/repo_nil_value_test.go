@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
-	"github.com/haileyok/cocoon/internal/repocore"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/labstack/echo/v4"
@@ -64,8 +63,7 @@ func createRealPost(t *testing.T, s *Server, did, rkey string) {
 }
 
 // TestWritesRejectMissingValue: a create or update without a value is a 400
-// InvalidRequest (the lexicon requires it) and leaves the repo untouched,
-// including the cached tree a later write commits from.
+// InvalidRequest (the lexicon requires it) and leaves the repo untouched.
 func TestWritesRejectMissingValue(t *testing.T) {
 	s, did := newApplyWritesServer(t)
 	const ghost = "app.bsky.feed.post/3lghostghos2x"
@@ -109,60 +107,13 @@ func TestWritesRejectMissingValue(t *testing.T) {
 		})
 	}
 
-	// The next write commits from the cached tree: it must not carry the
-	// first batch's create along.
+	// The next write must not carry the first batch's create along.
 	createRealPost(t, s, did, "3lrealrealre2x")
 	if !repoHasPath(t, s, did, "app.bsky.feed.post/3lrealrealre2x") {
 		t.Fatal("follow-up record missing from the commit")
 	}
 	if repoHasPath(t, s, did, ghost) {
 		t.Fatal("commit contains a record from a rejected batch")
-	}
-}
-
-// TestWithRepoPanicDropsCachedTree: a callback that panics after changing the
-// tree must not leave that change cached for the next write to commit.
-func TestWithRepoPanicDropsCachedTree(t *testing.T) {
-	ctx := context.Background()
-	s, did := newApplyWritesServer(t)
-	createRealPost(t, s, did, "3lseedseedse2x")
-
-	ra := mustRepoActor(t, s, did)
-	root, err := cbor.ParseCIDBytes(ra.Repo.Root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const ghost = "app.bsky.feed.post/3lghostghos2x"
-
-	panicked := false
-	func() {
-		defer func() {
-			// t.Fatal in the callback unwinds by Goexit, which recover
-			// does not see: only report a lost panic if one was raised.
-			if p := recover(); panicked && p == nil {
-				t.Fatal("callback panic was swallowed")
-			}
-		}()
-		_ = s.repoman.withRepo(ctx, did, root, func(r *openedRepo) (cbor.CID, error) {
-			seed, err := treeGet(r.tree, "app.bsky.feed.post/3lseedseedse2x")
-			if err != nil || seed == nil {
-				t.Fatalf("seed record: %v", err)
-			}
-			if _, err := repocore.ApplyOp(r.tree, ghost, seed); err != nil {
-				t.Fatal(err)
-			}
-			panicked = true
-			panic("boom")
-		})
-	}()
-
-	// The repo lock must have been released, or this deadlocks.
-	createRealPost(t, s, did, "3lrealrealre2x")
-	if !repoHasPath(t, s, did, "app.bsky.feed.post/3lrealrealre2x") {
-		t.Fatal("follow-up record missing from the commit")
-	}
-	if repoHasPath(t, s, did, ghost) {
-		t.Fatal("commit contains an op from a callback that panicked")
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -34,8 +35,11 @@ func (l *pipeListener) Close() error   { l.once.Do(func() { close(l.conns) }); r
 func (l *pipeListener) Addr() net.Addr { return &net.UnixAddr{Name: "pipe"} }
 
 // TestTransferLimits drives clients of various speeds against limits of 400 ms
-// and 10 KB a second.
-func TestTransferLimits(t *testing.T) {
+// and 10 KB a second. The clock is simulated, so a busy machine can't make one of
+// them slower than it is.
+func TestTransferLimits(t *testing.T) { synctest.Test(t, testTransferLimits) }
+
+func testTransferLimits(t *testing.T) {
 	limits := transferLimits{wait: 400 * time.Millisecond, rate: 10_000}
 	received := make(chan error, 1)
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -149,6 +153,7 @@ func TestTransferLimits(t *testing.T) {
 	if _, err := io.ReadAll(c); err != nil {
 		t.Errorf("the connection of an unread body was not closed: %v", err)
 	}
+	time.Sleep(time.Hour) // the stalled client still waits
 }
 
 // TestServedStack sends a WebSocket, an upload and a large compressed answer

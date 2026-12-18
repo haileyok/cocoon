@@ -3,16 +3,25 @@
 // stop_wanted is called every so many steps of SQLite's virtual machine.
 static int stop_wanted(void *p) { return __atomic_load_n(&((cocoon_reader *)p)->stop, __ATOMIC_RELAXED); }
 
-int cocoon_read_open(const char *path, int busy_ms, cocoon_reader **out) {
+// cache_pages is the size of SQLite's page cache, or 0 for the usual one.
+int cocoon_read_open(const char *path, int busy_ms, int cache_pages, cocoon_reader **out) {
 	cocoon_reader *r = calloc(1, sizeof *r);
 	*out = r;
 	if (!r) return SQLITE_NOMEM;
 	int rc = sqlite3_open_v2(path, &r->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, 0);
 	if (rc) return rc;
 	sqlite3_extended_result_codes(r->db, 1);
+	// A plan doesn't depend on the arguments then. Otherwise SQLite compiles a statement
+	// anew for each new value of a LIMIT and of some conditions, which took longer than
+	// reading a short page.
+	sqlite3_db_config(r->db, SQLITE_DBCONFIG_ENABLE_QPSG, 1, (int *)0);
 	sqlite3_busy_timeout(r->db, busy_ms);
 	sqlite3_progress_handler(r->db, 1000, stop_wanted, r);
-	return sqlite3_exec(r->db, "PRAGMA query_only = 1", 0, 0, 0);
+	rc = sqlite3_exec(r->db, "PRAGMA query_only = 1", 0, 0, 0);
+	if (rc || !cache_pages) return rc;
+	char sql[64];
+	snprintf(sql, sizeof sql, "PRAGMA cache_size = %d", cache_pages);
+	return sqlite3_exec(r->db, sql, 0, 0, 0);
 }
 
 // The statements must be finalized.
@@ -26,6 +35,9 @@ void cocoon_read_close(cocoon_reader *r) {
 int cocoon_read_prepare(cocoon_reader *r, const char *sql, int nsql, sqlite3_stmt **st) {
 	return sqlite3_prepare_v3(r->db, sql, nsql, SQLITE_PREPARE_PERSISTENT, st, 0);
 }
+
+// How often SQLite has compiled st again.
+int cocoon_read_recompiled(sqlite3_stmt *st) { return sqlite3_stmt_status(st, SQLITE_STMTSTATUS_REPREPARE, 0); }
 
 static int bind_all(sqlite3_stmt *st, const unsigned char *a, const unsigned char *end) {
 	int n = 0, rc = SQLITE_OK;
@@ -135,8 +147,8 @@ const char *cocoon_read_missing(void) {
 #define NEED(f) if (!f) return #f;
 	NEED(sqlite3_open_v2) NEED(sqlite3_close_v2) NEED(sqlite3_errmsg) NEED(sqlite3_errstr)
 	NEED(sqlite3_extended_errcode) NEED(sqlite3_extended_result_codes) NEED(sqlite3_system_errno)
-	NEED(sqlite3_busy_timeout) NEED(sqlite3_progress_handler) NEED(sqlite3_exec) NEED(sqlite3_prepare_v3)
-	NEED(sqlite3_finalize) NEED(sqlite3_step) NEED(sqlite3_reset) NEED(sqlite3_stmt_readonly)
+	NEED(sqlite3_busy_timeout) NEED(sqlite3_progress_handler) NEED(sqlite3_db_config) NEED(sqlite3_exec) NEED(sqlite3_prepare_v3)
+	NEED(sqlite3_finalize) NEED(sqlite3_step) NEED(sqlite3_reset) NEED(sqlite3_stmt_readonly) NEED(sqlite3_stmt_status)
 	NEED(sqlite3_bind_parameter_count) NEED(sqlite3_bind_null) NEED(sqlite3_bind_int64) NEED(sqlite3_bind_double)
 	NEED(sqlite3_bind_text) NEED(sqlite3_bind_blob) NEED(sqlite3_column_count) NEED(sqlite3_column_type)
 	NEED(sqlite3_column_int64) NEED(sqlite3_column_double) NEED(sqlite3_column_blob)

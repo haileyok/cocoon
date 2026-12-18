@@ -15,7 +15,7 @@ import (
 func normalizeStoredEmails(db *gorm.DB, logger *slog.Logger) error {
 	type row struct{ Did, Email string }
 	var rows []row
-	if err := db.Raw("SELECT did, email FROM repos WHERE email <> lower(email) ORDER BY created_at, did").Scan(&rows).Error; err != nil {
+	if err := db.Raw(mixedCaseEmailsQuery).Scan(&rows).Error; err != nil {
 		return err
 	}
 	for _, r := range rows {

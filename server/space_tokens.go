@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
@@ -76,9 +78,13 @@ func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 			// answers BadJwt ("Invalid <type> token: ..."). Returned as is,
 			// verifySpaceToken does the same here. BadJwtIss stays for the
 			// rest.
+			// The same goes for a document that is too large.
 			var mismatch *identity.DidDocIdMismatchError
 			if errors.As(err, &mismatch) {
 				return "", err
+			}
+			if errors.Is(err, gttp.ErrResponseTooLarge) {
+				return "", errors.New("Response too large")
 			}
 			return "", errAuthRequired("BadJwtIss", "could not resolve DID: %s", iss)
 		}
@@ -92,7 +98,11 @@ func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 
 // verifySpaceToken verifies a space token, mapping every failure to a 401.
 func (s *Server) verifySpaceToken(ctx context.Context, typ space.TokenType, jwt string) (*space.Token, error) {
-	tok, err := space.VerifySpaceToken(typ, jwt, space.VerifyTokenOpts{GetSigningKey: s.resolveSpaceKey(ctx)})
+	opts := space.VerifyTokenOpts{GetSigningKey: s.resolveSpaceKey(ctx)}
+	if !space.TokenSpecs[typ].SingleUse {
+		opts.Good = s.credentialSigs
+	}
+	tok, err := space.VerifySpaceToken(typ, jwt, opts)
 	if err != nil {
 		var xe *xrpc.Error
 		if errors.As(err, &xe) {
@@ -109,8 +119,8 @@ func (s *Server) verifySpaceToken(ctx context.Context, typ space.TokenType, jwt 
 
 // verifyRequestSignature checks the signature on a request presenting a
 // space credential, by the credential's bound key.
-func verifyRequestSignature(e echo.Context, keyID string) error {
-	if err := space.VerifyCredentialSig(e.Request().Header, keyID); err != nil {
+func (s *Server) verifyRequestSignature(e echo.Context, keyID string) error {
+	if err := space.VerifyCredentialSig(e.Request().Header, keyID, s.requestSigs); err != nil {
 		return errAuthRequired("BadSpaceSignature", "%s", err.Error())
 	}
 	return nil
@@ -144,7 +154,7 @@ func (s *Server) verifySpaceCredentialRequest(e echo.Context) (*spaceCredentialA
 	if _, err := atmos.ParseDID(audience); err != nil {
 		return nil, errAuthRequired("BadSpaceSignature", "missing or invalid space audience DID")
 	}
-	if err := verifyRequestSignature(e, tok.Payload.Cnf.Kid); err != nil {
+	if err := s.verifyRequestSignature(e, tok.Payload.Cnf.Kid); err != nil {
 		return nil, err
 	}
 	revoked, err := s.isSpaceCredentialRevoked(ctx, ref.String(), tok.Payload.Jti)
@@ -241,11 +251,15 @@ func (s *Server) addRevokedSpaceCredentials(ctx context.Context, spaceURI string
 }
 
 func (s *Server) isSpaceCredentialRevoked(ctx context.Context, spaceURI, jti string) (bool, error) {
-	var n int64
-	err := s.db.Client().WithContext(ctx).Model(&models.RevokedSpaceCredential{}).
-		Where("space = ? AND jti = ? AND expires_at > ?", spaceURI, jti, time.Now().UTC().Format(time.RFC3339Nano)).Count(&n).Error
-	return n > 0, err
+	rows, err := s.db.ReadAll(ctx, revokedCredentialQuery, spaceURI, jti, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	return rows.Len() > 0, nil
 }
+
+var revokedCredentialQuery = sqliteread.NewQuery("SELECT 1 FROM revoked_space_credentials WHERE space = ? AND jti = ? AND expires_at > ?")
 
 // mintServiceAuth signs a service auth JWT as iss.
 func mintServiceAuth(key atcrypto.PrivateKey, iss, aud, lxm string, ttl time.Duration) (string, error) {
@@ -351,7 +365,9 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 	input := []byte(parts[0] + "." + parts[1])
 	key := func(fresh bool) (atcrypto.PublicKey, error) {
 		doc, err := s.fetchDidDoc(ctx, did, fresh)
-		if err != nil {
+		if errors.Is(err, gttp.ErrResponseTooLarge) {
+			return nil, fmt.Errorf("resolving the issuer of a service token: %w", err) // a 500, as in the reference
+		} else if err != nil {
 			return nil, errAuthRequired("", "could not resolve iss did")
 		}
 		didKey, ok := didDocKey(doc, keyID)

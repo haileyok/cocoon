@@ -93,7 +93,7 @@ func (s *Server) handleServerGetServiceAuth(e echo.Context) error {
 		return xrpc.ErrInvalidRequest("may not generate createAccount tokens for this server")
 	}
 
-	token, err := signTokenAs(e.Get("repo").(*models.RepoActor), aud, lxm, now, exp)
+	token, err := s.signTokenAs(signerOf(e.Get("repo").(*models.RepoActor)), aud, lxm, now, exp)
 	if err != nil {
 		return err
 	}

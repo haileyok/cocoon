@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
@@ -61,11 +62,17 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 		}
 	}
 
-	if err := s.unlinkAccount(ctx, did, &repo, allowed); err != nil {
-		var refused *xrpc.Error
-		if errors.As(err, &refused) {
-			return err
-		}
+	var sessions []int64
+	if err := s.db.Raw(ctx, "SELECT id FROM oauth_tokens WHERE sub = ?", nil, did).Scan(&sessions).Error; err != nil {
+		return fmt.Errorf("listing the account's OAuth sessions: %w", err)
+	}
+	err := s.unlinkAccount(ctx, did, &repo, allowed)
+	var refused *xrpc.Error
+	if errors.As(err, &refused) {
+		return err
+	}
+	s.signingKeys.forget(did)
+	if err != nil {
 		// A COMMIT can take effect and still report an error.
 		var done int64
 		if lookupErr := s.db.Client().WithContext(ctx).Model(&models.AccountDeletion{}).Where("did = ?", did).Count(&done).Error; lookupErr != nil || done == 0 {
@@ -74,10 +81,14 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 		s.logger.Warn("an account was deleted although its transaction reported an error", "did", did, "error", err)
 	}
 
-	s.repoGates.settle(did, nil)
+	s.openRepo(did)
 
 	if err := s.finishAccountDeletion(ctx, did); err != nil {
 		s.logger.Error("removing what a deleted account left; will try again", "did", did, "error", err)
+	}
+	// There can be thousands. If this stops halfway, the hourly cleanup does it.
+	if err := s.deleteUsedRefreshTokens(ctx, sessions); err != nil {
+		s.logger.Error("removing the used refresh tokens of a deleted account; will try again", "did", did, "error", err)
 	}
 	return nil
 }
@@ -136,7 +147,7 @@ func (s *Server) unlinkAccount(ctx context.Context, did string, repo *models.Rep
 	})
 }
 
-// accountDeletionBatch is how many rows of a deleted account one statement
+// accountDeletionBatch is the most rows of a deleted account that one statement
 // removes. A variable so tests can make it small.
 var accountDeletionBatch = 2000
 
@@ -194,6 +205,7 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 		space any
 	}{
 		{sql: "DELETE FROM blocks WHERE did = @did AND cid IN (SELECT cid FROM blocks WHERE did = @did LIMIT @n)"},
+		{sql: "DELETE FROM repeated_records WHERE did = @did AND cid IN (SELECT cid FROM repeated_records WHERE did = @did LIMIT @n)"},
 		{sql: "DELETE FROM records WHERE did = @did AND (nsid, rkey) IN (SELECT nsid, rkey FROM records WHERE did = @did LIMIT @n)"},
 		{sql: "DELETE FROM public_blob_refs WHERE did = @did AND (nsid, rkey, blob_cid) IN (SELECT nsid, rkey, blob_cid FROM public_blob_refs WHERE did = @did LIMIT @n)"},
 		{sql: "DELETE FROM public_blob_indices WHERE did IN (SELECT did FROM public_blob_indices WHERE did = @did LIMIT @n)"},
@@ -219,22 +231,12 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 				continue
 			}
 		}
-		n := max(accountDeletionBatch/max(stmt.share, 1), 1)
-		for {
-			start := time.Now()
-			res := conn.Exec(stmt.sql, map[string]any{"did": did, "n": n})
-			if res.Error != nil {
-				return fmt.Errorf("%s: %w", stmt.sql, res.Error)
-			}
-			if res.RowsAffected < int64(n) {
-				break
-			}
-			if conn.Name() == "sqlite" {
-				// SQLite has one write lock and no queue for it: whoever
-				// waits tries again now and then. Without a pause as long as
-				// the batch they would find it taken until this is done.
-				time.Sleep(time.Since(start))
-			}
+		limit := max(accountDeletionBatch/max(stmt.share, 1), 1)
+		if _, err := deleteInSteps(ctx, s.db, limit, func(tx *db.DB, n int) (int64, error) {
+			res := tx.Client().Exec(stmt.sql, map[string]any{"did": did, "n": n})
+			return res.RowsAffected, res.Error
+		}); err != nil {
+			return fmt.Errorf("%s: %w", stmt.sql, err)
 		}
 	}
 	return conn.Exec("DELETE FROM account_deletions WHERE did = ?", did).Error
@@ -271,14 +273,15 @@ func (s *Server) deleteAccountState(tx *gorm.DB, did string) error {
 	return s.deleteAccountSpaces(tx, did)
 }
 
-// deleteAccountGrants removes the account's app passwords and OAuth state.
+// deleteAccountGrants removes the account's app passwords and OAuth state, but
+// for the hashes of used refresh tokens, which are good for nothing without
+// their session (see deleteUsedRefreshTokens).
 // Grants are checked against the account's session_version; a recreated DID gets a fresh one
 // (initialSessionVersion), but nothing issued to the deleted account should
 // outlive it either way.
 func deleteAccountGrants(tx *gorm.DB, did string) error {
 	return execAll(tx, did,
 		"DELETE FROM app_passwords WHERE did = ?",
-		"DELETE FROM oauth_used_refresh_tokens WHERE oauth_token_id IN (SELECT id FROM oauth_tokens WHERE sub = ?)",
 		"DELETE FROM oauth_tokens WHERE sub = ?",
 		"DELETE FROM oauth_authorization_requests WHERE sub = ?",
 	)
@@ -304,6 +307,7 @@ func execAll(tx *gorm.DB, did string, stmts ...string) error {
 // too and stay.
 func (s *Server) deleteAccountSpaces(tx *gorm.DB, did string) error {
 	prefix := space.SpaceURIPrefix + did + "/"
+	column := byBytes("space", tx.Dialector.Name() == "postgres")
 	for _, d := range []struct {
 		model any
 		query string
@@ -322,10 +326,10 @@ func (s *Server) deleteAccountSpaces(tx *gorm.DB, did string) error {
 		// workers would drop them once the account is gone, but would send
 		// them again if the DID were recreated first.
 		{&models.SpaceNotificationRetry{}, "repo = ?", []any{did}},
-		// An exact, case-sensitive prefix comparison. LIKE would need
-		// escaping (a DID may contain % and _) and is case-insensitive on
-		// SQLite.
-		{&models.SpaceSyncerNotificationRetry{}, "substr(space, 1, length(?)) = ?", []any{prefix, prefix}},
+		// What starts with prefix, byte for byte: '0' comes after '/'. LIKE
+		// would need escaping (a DID may contain % and _) and is
+		// case-insensitive on SQLite.
+		{&models.SpaceSyncerNotificationRetry{}, column + " >= ? AND " + column + " < ?", []any{prefix, strings.TrimSuffix(prefix, "/") + "0"}},
 	} {
 		if exists, err := s.spaceTableExists(tx, d.model, did); err != nil {
 			return err

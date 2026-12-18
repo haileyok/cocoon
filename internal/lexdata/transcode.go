@@ -34,11 +34,11 @@ func appendRecordJSON(dst, b []byte, decode func([]byte) (map[string]any, error)
 	if err != nil {
 		return dst, err
 	}
-	return appendJSON(dst, obj)
+	return AppendJSON(dst, obj)
 }
 
-// appendJSON appends v as encoding/json writes it without HTML escaping.
-func appendJSON(dst []byte, v any) ([]byte, error) {
+// AppendJSON appends v as encoding/json writes it without HTML escaping.
+func AppendJSON(dst []byte, v any) ([]byte, error) {
 	buf := bytes.NewBuffer(dst)
 	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)
@@ -53,7 +53,7 @@ func AppendJSONString[T []byte | string](dst []byte, s T) []byte {
 	if out, ok := appendString(dst, s); ok {
 		return out
 	}
-	out, _ := appendJSON(dst, string(s)) // a string has no error
+	out, _ := AppendJSON(dst, string(s)) // a string has no error
 	return out
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/internal/sigmemo"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
@@ -88,6 +89,7 @@ func newTestServer(t *testing.T) *Server {
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
+		&models.RepeatedRecord{},
 		&models.Record{},
 		&models.PublicBlobRef{},
 		&models.PublicBlobIndex{},
@@ -133,12 +135,15 @@ func newTestServer(t *testing.T) *Server {
 	}
 
 	return &Server{
-		evtpersister: &DbPersister{Db: gdb},
-		db:           dbw,
-		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
-		privateKey:   pkey,
-		publicJwk:    publicJwk,
-		publicKid:    publicKid,
+		evtpersister:   &DbPersister{Db: gdb},
+		db:             dbw,
+		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		privateKey:     pkey,
+		publicJwk:      publicJwk,
+		publicKid:      publicKid,
+		sessionSigs:    sigmemo.New(1 << 20),
+		credentialSigs: sigmemo.New(1 << 20),
+		requestSigs:    sigmemo.New(1 << 20),
 		config: &config{
 			Version:          "test",
 			Did:              testDid,

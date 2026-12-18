@@ -7,6 +7,7 @@
 // reports one that nobody defines.
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,12 +27,14 @@ API int sqlite3_extended_result_codes(sqlite3*, int onoff);
 API int sqlite3_system_errno(sqlite3*);
 API int sqlite3_busy_timeout(sqlite3*, int ms);
 API void sqlite3_progress_handler(sqlite3*, int, int(*)(void*), void*);
+API int sqlite3_db_config(sqlite3*, int op, ...);
 API int sqlite3_exec(sqlite3*, const char *sql, int (*callback)(void*,int,char**,char**), void *, char **errmsg);
 API int sqlite3_prepare_v3(sqlite3 *db, const char *zSql, int nByte, unsigned int prepFlags, sqlite3_stmt **ppStmt, const char **pzTail);
 API int sqlite3_finalize(sqlite3_stmt *pStmt);
 API int sqlite3_step(sqlite3_stmt*);
 API int sqlite3_reset(sqlite3_stmt *pStmt);
 API int sqlite3_stmt_readonly(sqlite3_stmt *pStmt);
+API int sqlite3_stmt_status(sqlite3_stmt*, int op,int resetFlg);
 API int sqlite3_bind_parameter_count(sqlite3_stmt*);
 API int sqlite3_bind_null(sqlite3_stmt*, int);
 API int sqlite3_bind_double(sqlite3_stmt*, int, double);
@@ -61,6 +64,8 @@ API int sqlite3_column_bytes(sqlite3_stmt*, int iCol);
 #define SQLITE_OPEN_READWRITE 0x00000002
 #define SQLITE_OPEN_NOMUTEX 0x00008000
 #define SQLITE_PREPARE_PERSISTENT 0x01
+#define SQLITE_DBCONFIG_ENABLE_QPSG 1007
+#define SQLITE_STMTSTATUS_REPREPARE 5
 
 const char *cocoon_read_missing(void);
 
@@ -85,9 +90,10 @@ enum { TAG_NULL = 0, TAG_INT = 1, TAG_FLOAT = 2, TAG_TEXT = 3, TAG_BLOB = 4 };
 // cocoon_read_more goes on with more room, cocoon_read_end gives up.
 #define READ_FULL 1000
 
-int cocoon_read_open(const char *path, int busy_ms, cocoon_reader **out);
+int cocoon_read_open(const char *path, int busy_ms, int cache_pages, cocoon_reader **out);
 void cocoon_read_close(cocoon_reader *r);
 int cocoon_read_prepare(cocoon_reader *r, const char *sql, int nsql, sqlite3_stmt **st);
+int cocoon_read_recompiled(sqlite3_stmt *st);
 int cocoon_read_query(cocoon_reader *r, sqlite3_stmt *st, int64_t narg, unsigned char *out, int64_t cap, cocoon_result *res);
 int cocoon_read_more(sqlite3_stmt *st, unsigned char *out, int64_t cap, cocoon_result *res);
 void cocoon_read_end(sqlite3_stmt *st);

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
@@ -34,22 +35,16 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 		return xrpc.InvalidRequest(e, "Could not resolve DID: "+repo.Did)
 	}
 
-	// From one collection to the next in the index. DISTINCT reads an entry
-	// for each record.
-	collections, err := readRepo(ctx, s, repo.Did, func() (collections []string, err error) {
-		err = s.db.Raw(ctx, `WITH RECURSIVE collection(nsid) AS (
-			SELECT MIN(nsid) FROM records WHERE did = ?
-			UNION ALL
-			SELECT (SELECT MIN(nsid) FROM records WHERE did = ? AND nsid > collection.nsid)
-			FROM collection WHERE collection.nsid IS NOT NULL
-		) SELECT nsid FROM collection WHERE nsid IS NOT NULL ORDER BY nsid`, nil, repo.Did, repo.Did).Scan(&collections).Error
-		return collections, err
+	rows, err := readRepo(ctx, s, repo.Did, func() (*sqliteread.Rows, error) {
+		return s.db.ReadAll(ctx, collectionsQuery, repo.Did, repo.Did)
 	})
 	if err != nil {
 		return xrpc.Write(e, fmt.Errorf("listing the collections of %s: %w", repo.Did, err))
 	}
-	if collections == nil {
-		collections = []string{}
+	defer rows.Close()
+	collections := make([]string, 0, rows.Len())
+	for rows.Next() {
+		collections = append(collections, rows.String())
 	}
 
 	return e.JSON(200, ComAtprotoRepoDescribeRepoResponse{
@@ -60,6 +55,15 @@ func (s *Server) handleDescribeRepo(e echo.Context) error {
 		HandleIsCorrect: repo.Handle == docHandle(doc),
 	})
 }
+
+// collectionsQuery goes from one collection to the next in the index. DISTINCT
+// would read an entry for each record.
+var collectionsQuery = sqliteread.NewQuery(`WITH RECURSIVE collection(nsid) AS (
+		SELECT MIN(nsid) FROM records WHERE did = ?
+		UNION ALL
+		SELECT (SELECT MIN(nsid) FROM records WHERE did = ? AND nsid > collection.nsid)
+		FROM collection WHERE collection.nsid IS NOT NULL
+	) SELECT nsid FROM collection WHERE nsid IS NOT NULL ORDER BY nsid`)
 
 // docHandle is the handle that a DID document gives, as it is written there.
 func docHandle(doc *identity.DidDoc) string {

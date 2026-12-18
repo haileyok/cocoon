@@ -63,6 +63,12 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 		args = append(args, since)
 	}
 	sqlite := s.db.Client().Dialector.Name() == "sqlite"
+	step := func(next func() bool) bool { return next() }
+	if sqlite {
+		ahead := newExportAhead(ctx, s, did, since)
+		defer ahead.stop()
+		step = ahead.step
+	}
 	rows, err := s.db.Raw(ctx, repoCARQuery(sqlite, since != ""), nil, args...).Rows()
 	if err != nil {
 		return fmt.Errorf("reading repo: %w", err)
@@ -76,7 +82,8 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 		dest = []any{&cid, &value}
 	}
 	sentHead := false
-	for rows.Next() {
+	next := rows.Next
+	for step(next) {
 		if err := rows.Scan(dest...); err != nil {
 			return fmt.Errorf("reading repo: %w", err)
 		}
@@ -132,8 +139,11 @@ func (s *Server) writeRepoCAR(ctx context.Context, w io.Writer, did, since strin
 // earlier rev gets the whole repo.
 //
 // It runs at each start, before anything is written: an older version may have
-// run in between. A commit of this version hides the traces.
+// run in between. A commit of this version hides the traces. The accounts stay
+// in the list until migratePublicBlobIndexes has seen them too.
 func (s *Server) migrateSinceFloor(ctx context.Context) error {
-	return s.db.Exec(ctx, `UPDATE repos SET since_floor = rev WHERE COALESCE(since_floor, '') <> rev
-		AND EXISTS (SELECT 1 FROM blocks WHERE blocks.did = repos.did AND blocks.cid = repos.root AND blocks.rev <> repos.rev)`, nil).Error
+	return s.db.Exec(ctx, sinceFloorQuery, nil).Error
 }
+
+const sinceFloorQuery = `UPDATE repos SET since_floor = rev WHERE ` + writtenByOlder + ` AND COALESCE(since_floor, '') <> rev
+	AND EXISTS (SELECT 1 FROM blocks WHERE blocks.did = repos.did AND blocks.cid = repos.root AND blocks.rev <> repos.rev)`

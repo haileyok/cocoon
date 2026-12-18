@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/haileyok/cocoon/internal/sigmemo"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
@@ -108,8 +109,12 @@ func CreateSpaceSigHeaders(key atcrypto.PrivateKey, authorization, audience stri
 
 // VerifyCredentialSig verifies the signature on a request authorized by a
 // space credential, against the key the credential is bound to (its cnf.kid).
-func VerifyCredentialSig(h http.Header, keyID string) error {
-	if err := verifyCredentialSig(h, keyID); err != nil {
+//
+// good, if any, remembers good signatures. A signature covers the credential
+// and the audience and no time, so a client can send one again for as long as
+// its credential lasts. The reference's client signs once for each audience.
+func VerifyCredentialSig(h http.Header, keyID string, good *sigmemo.Set) error {
+	if err := verifyCredentialSig(h, keyID, good); err != nil {
 		if se, ok := err.(*SignatureError); ok {
 			return se
 		}
@@ -118,7 +123,7 @@ func VerifyCredentialSig(h http.Header, keyID string) error {
 	return nil
 }
 
-func verifyCredentialSig(h http.Header, keyID string) error {
+func verifyCredentialSig(h http.Header, keyID string, good *sigmemo.Set) error {
 	auths := h.Values("Authorization")
 	if len(auths) != 1 || auths[0] == "" {
 		return sigErr(`missing or malformed "authorization" field`)
@@ -134,17 +139,24 @@ func verifyCredentialSig(h http.Header, keyID string) error {
 	if err != nil {
 		return err
 	}
-	if !IsP256DIDKey(keyID) {
-		return sigErr("signature key must be a P-256 did:key")
-	}
 	base := signatureBase(credentialComponents, []string{auths[0], auds[0]}, found.signatureParams)
+	var k sigmemo.Key
+	if good != nil {
+		if k = sigmemo.KeyOf("space request", keyID, sigAlg, string(base), string(found.signature)); good.Has(k) {
+			return nil
+		}
+	}
 	pub, err := ParseDIDKey(keyID)
 	if err != nil {
+		return sigErr("signature key must be a P-256 did:key")
+	}
+	if _, ok := pub.(*atcrypto.P256PublicKey); !ok {
 		return sigErr("signature key must be a P-256 did:key")
 	}
 	if len(found.signature) != 64 || pub.HashAndVerifyLenient(base, found.signature) != nil {
 		return sigErr("invalid HTTP message signature")
 	}
+	good.Add(k)
 	return nil
 }
 

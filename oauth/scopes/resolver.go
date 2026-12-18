@@ -4,18 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexschema"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -31,15 +30,10 @@ type PermissionSetResolver interface {
 // Missing/unavailable local records and database failures must return errors.
 type LocalLexiconReader func(context.Context, atmos.DID, atmos.NSID) (record []byte, hosted bool, err error)
 
-type cacheEntry struct {
-	ps      *lexschema.SchemaPermissionSet
-	err     error
-	expires time.Time
-}
-
 // LexiconResolver resolves permission sets through lexicon resolution (DNS
 // TXT `_lexicon.<authority>` -> DID -> `com.atproto.lexicon.schema` record),
-// with a small in-memory TTL cache for both positive and negative results.
+// with a small in-memory TTL cache for both positive and negative results. The
+// cache also has the space types and the space permissions of sets.
 type LexiconResolver struct {
 	dir         directory
 	dns         nsidResolver
@@ -49,9 +43,7 @@ type LexiconResolver struct {
 	posTTL time.Duration
 	negTTL time.Duration
 
-	mu         sync.Mutex
-	cache      map[string]cacheEntry
-	spaceCache map[string]spaceCacheEntry
+	cache *lookupCache
 }
 
 // SetLocalLexiconReader installs the local actor-store hook during startup,
@@ -81,7 +73,7 @@ func NewLexiconResolverWithPLCURL(plcURL string) *LexiconResolver {
 	// indigo's default cache sizes. Its 24-hour hit lifetime applied only to
 	// identities whose handle verified; this directory does not verify
 	// handles, so every hit gets indigo's 5-minute unverified lifetime.
-	return NewLexiconResolverWithDirectory(newCacheDirectory(base, 250_000, 5*time.Minute, 2*time.Minute))
+	return NewLexiconResolverWithDirectory(newCacheDirectory(base, 5*time.Minute, 2*time.Minute))
 }
 
 // NewLexiconResolverWithDirectory uses a caller-controlled identity directory.
@@ -92,7 +84,7 @@ func NewLexiconResolverWithDirectory(dir directory) *LexiconResolver {
 		httpClient: newLexiconHTTPClient(""),
 		posTTL:     time.Hour,
 		negTTL:     time.Minute,
-		cache:      map[string]cacheEntry{},
+		cache:      newLookupCache(),
 	}
 }
 
@@ -144,13 +136,9 @@ func (t *lexiconTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 func (r *LexiconResolver) ResolvePermissionSet(ctx context.Context, nsidStr string) (*lexschema.SchemaPermissionSet, error) {
-	if cached, ok := r.lookup(nsidStr); ok {
-		return cached.ps, cached.err
-	}
-
-	ps, err := r.resolve(ctx, nsidStr)
-	r.store(nsidStr, ps, err)
-	return ps, err
+	return lookup(ctx, r.cache, "include:"+nsidStr, r.posTTL, r.negTTL, func() (*lexschema.SchemaPermissionSet, error) {
+		return r.resolve(ctx, nsidStr)
+	})
 }
 
 func (r *LexiconResolver) resolve(ctx context.Context, nsidStr string) (*lexschema.SchemaPermissionSet, error) {
@@ -164,7 +152,7 @@ func (r *LexiconResolver) resolve(ctx context.Context, nsidStr string) (*lexsche
 		return nil, fmt.Errorf("could not resolve permission set %q: %w", nsidStr, err)
 	}
 	var sf lexschema.SchemaFile
-	if err := json.Unmarshal(record, &sf); err != nil {
+	if err := untrusted.Decode(ctx, len(record), func() error { return json.Unmarshal(record, &sf) }); err != nil {
 		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
 	}
 
@@ -196,7 +184,9 @@ func (r *LexiconResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (js
 			return nil, err
 		}
 		if hosted {
-			return parseLexiconRecord(record, nsid)
+			var doc json.RawMessage
+			err := untrusted.Decode(ctx, len(record), func() (err error) { doc, err = parseLexiconRecord(record, nsid); return err })
+			return doc, err
 		}
 	}
 	ident, err := r.dir.LookupDID(ctx, did)
@@ -219,9 +209,9 @@ func (r *LexiconResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (js
 		return nil, err
 	}
 	defer resp.Body.Close()
-	// Read the guarded body before decoding: json.Decoder can accept a complete
-	// value while ignoring a size-limit error returned with its final bytes.
-	body, err := io.ReadAll(resp.Body)
+	// All of it before decoding: json.Decoder can accept a complete value while
+	// ignoring a size-limit error returned with its final bytes.
+	body, err := untrusted.Read(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading lexicon response: %w", err)
 	}
@@ -230,36 +220,20 @@ func (r *LexiconResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (js
 			Name    string `json:"error"`
 			Message string `json:"message,omitempty"`
 		}
-		if err := json.Unmarshal(body, &failure); err != nil {
+		if err := untrusted.Decode(ctx, len(body), func() error { return json.Unmarshal(body, &failure) }); err != nil {
 			return nil, &APIError{StatusCode: resp.StatusCode}
 		}
-		return nil, &APIError{StatusCode: resp.StatusCode, Name: failure.Name, Message: failure.Message}
+		return nil, &APIError{StatusCode: resp.StatusCode, Name: shortText(failure.Name, 100), Message: shortText(failure.Message, 300)}
 	}
-	record, err := verifyLexiconProof(ctx, body, ident, nsid)
+	var record json.RawMessage
+	err = untrusted.Decode(ctx, len(body), func() (err error) {
+		record, err = verifyLexiconProof(ctx, body, ident, nsid)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("invalid lexicon proof: %w", err)
 	}
 	return record, nil
-}
-
-func (r *LexiconResolver) lookup(nsid string) (cacheEntry, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	entry, ok := r.cache[nsid]
-	if !ok || time.Now().After(entry.expires) {
-		return cacheEntry{}, false
-	}
-	return entry, true
-}
-
-func (r *LexiconResolver) store(nsid string, ps *lexschema.SchemaPermissionSet, err error) {
-	ttl := r.posTTL
-	if err != nil {
-		ttl = r.negTTL
-	}
-	r.mu.Lock()
-	r.cache[nsid] = cacheEntry{ps: ps, err: err, expires: time.Now().Add(ttl)}
-	r.mu.Unlock()
 }
 
 // lexiconRecordRequest builds the com.atproto.sync.getRecord request for a

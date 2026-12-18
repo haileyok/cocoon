@@ -102,14 +102,19 @@ const (
 	keepConns = 4
 	// idleTime is how long the others stay.
 	idleTime = 30 * time.Second
+	// aheadCachePages is SQLite's page cache of a connection that reads ahead: room
+	// for the upper pages of a large table.
+	aheadCachePages = 64
 
 	busyTimeout = 10 * time.Second
 )
 
 // Pool is a pool of connections to one database file.
 type Pool struct {
-	path string
-	sem  chan struct{} // holds one for each connection in use
+	path  string
+	sem   chan struct{} // holds one for each connection in use
+	keep  int           // keepConns
+	cache C.int         // of each connection, in pages; 0 for the usual size
 
 	mu       sync.Mutex
 	idle     []*conn // the last one used is the last
@@ -119,7 +124,14 @@ type Pool struct {
 
 // NewPool returns a pool for the database file. It opens nothing yet.
 func NewPool(path string) *Pool {
-	return &Pool{path: path, sem: make(chan struct{}, maxConns)}
+	return &Pool{path: path, sem: make(chan struct{}, maxConns), keep: keepConns}
+}
+
+// NewAheadPool returns a pool of up to n connections for queries that only have the
+// system read pages which others need soon. They take little memory, and none stays open
+// when nothing happens.
+func NewAheadPool(path string, n int) *Pool {
+	return &Pool{path: path, sem: make(chan struct{}, n), cache: aheadCachePages}
 }
 
 type conn struct {
@@ -153,7 +165,7 @@ func (p *Pool) get(ctx context.Context) (*conn, error) {
 		return c, nil
 	}
 	p.mu.Unlock()
-	c, err := open(p.path)
+	c, err := open(p.path, p.cache)
 	if err != nil {
 		<-p.sem
 		return nil, fmt.Errorf("%w: %w", ErrOpen, err)
@@ -172,7 +184,7 @@ func (p *Pool) put(c *conn, broken bool) {
 	}
 	c.used = time.Now()
 	p.idle = append(p.idle, c)
-	if len(p.idle) > keepConns && !p.sweeping {
+	if len(p.idle) > p.keep && !p.sweeping {
 		p.sweeping = true
 		time.AfterFunc(idleTime, p.sweep)
 	}
@@ -184,14 +196,14 @@ func (p *Pool) put(c *conn, broken bool) {
 func (p *Pool) sweep() {
 	p.mu.Lock()
 	n := 0
-	for n < len(p.idle)-keepConns && time.Since(p.idle[n].used) >= idleTime {
+	for n < len(p.idle)-p.keep && time.Since(p.idle[n].used) >= idleTime {
 		n++
 	}
 	old := append([]*conn(nil), p.idle[:n]...)
 	rest := copy(p.idle, p.idle[n:])
 	clear(p.idle[rest:])
 	p.idle = p.idle[:rest]
-	p.sweeping = len(p.idle) > keepConns
+	p.sweeping = len(p.idle) > p.keep
 	if p.sweeping {
 		time.AfterFunc(idleTime, p.sweep)
 	}
@@ -212,11 +224,11 @@ func (p *Pool) Close() {
 	}
 }
 
-func open(path string) (*conn, error) {
+func open(path string, cache C.int) (*conn, error) {
 	name := C.CString(path)
 	defer C.free(unsafe.Pointer(name))
 	c := &conn{ended: make(chan struct{}, 1)}
-	if rc := C.cocoon_read_open(name, C.int(busyTimeout.Milliseconds()), &c.r); rc != C.SQLITE_OK {
+	if rc := C.cocoon_read_open(name, C.int(busyTimeout.Milliseconds()), cache, &c.r); rc != C.SQLITE_OK {
 		err := c.error(rc)
 		c.close()
 		return nil, err
@@ -346,6 +358,9 @@ func (c *conn) prepare(q *Query) (*C.sqlite3_stmt, error) {
 	c.stmts[q.id] = st
 	return st, nil
 }
+
+// recompiled is how often SQLite has compiled q again on c. Tests can't use cgo.
+func (c *conn) recompiled(q *Query) int { return int(C.cocoon_read_recompiled(c.stmts[q.id])) }
 
 // setArgs copies the arguments to C's memory, where SQLite may read them
 // between two calls.

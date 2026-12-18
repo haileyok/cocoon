@@ -287,6 +287,8 @@ func importState(t *testing.T, s *Server, did string) storedRepo {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A refused write or a no-op can store that it read the whole tree.
+	state.Repo.CheckedRev = ""
 	if err := s.db.Client().Where("did = ?", did).Order("cid").Find(&state.Blocks).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -655,7 +657,7 @@ func TestImportSerializesWithWrites(t *testing.T) {
 	c.Set("repo", repo)
 	paused, resume := make(chan struct{}), make(chan struct{})
 	if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("pause-head", func(tx *gorm.DB) {
-		if tx.Statement.SQL.String() == "UPDATE repos SET root = ?, rev = ? WHERE did = ?" {
+		if tx.Statement.SQL.String() == moveHeadSQL {
 			close(paused)
 			<-resume
 		}

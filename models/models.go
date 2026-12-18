@@ -44,7 +44,16 @@ type Repo struct {
 	Root   []byte
 	// SinceFloor is the earliest rev that getRepo can tell newer blocks from.
 	// See migrateSinceFloor.
-	SinceFloor  string
+	SinceFloor string
+	// WrittenRev is the rev of the last commit that a version with this column
+	// stored, or that a start of one has looked at. Where it isn't Rev, an older
+	// version has written since. See olderWrites.
+	WrittenRev *string
+	// CheckedRev is the rev at which the whole tree was last known to be one that
+	// atmos accepts, with repeated_records right about it. While it is Rev, a
+	// write reads only the part of the tree that it changes. Whatever moves Root
+	// in another way, or an older version, leaves it behind.
+	CheckedRev  string `gorm:"not null;default:''"`
 	Preferences []byte
 	Deactivated bool
 	// DeactivatedAt is when that was last set. It says nothing about an
@@ -242,7 +251,7 @@ type InviteCodeUse struct {
 // are worth nothing without the server's signature.
 type Session struct {
 	ID  string `gorm:"primaryKey"`
-	Did string `gorm:"index;not null"`
+	Did string `gorm:"not null;index:idx_sessions_did_app_password,priority:1"`
 	// SessionVersion is the account's when the session began. The session is
 	// over once the account's has moved on.
 	SessionVersion int64 `gorm:"not null;default:0"`
@@ -250,13 +259,14 @@ type Session struct {
 	Scope string `gorm:"not null"`
 	// AppPassword is the name of the app password it began with, if it did.
 	// Revoking that ends the session.
-	AppPassword *string
+	AppPassword *string `gorm:"index:idx_sessions_did_app_password,priority:2"`
 	// Legacy means the session's tokens are still the pair an earlier version
 	// issued, whose rows are in tokens and refresh_tokens as well. Its first
 	// refresh ends that.
 	Legacy    bool      `gorm:"not null;default:false"`
 	CreatedAt time.Time `gorm:"not null"`
-	// ExpiresAt is when the last token issued for the session expires.
+	// ExpiresAt is when the session can be deleted: when the last token issued for
+	// it expires or up to a day later, see sessionExpiryMargin. Nothing else goes by it.
 	ExpiresAt time.Time `gorm:"index;not null"`
 }
 
@@ -264,14 +274,16 @@ type Session struct {
 // newest, or one exchanged a short while ago.
 type SessionRefreshToken struct {
 	ID        string `gorm:"primaryKey"` // the token's jti
-	SessionID string `gorm:"not null"`
-	Did       string `gorm:"index;not null"`
+	SessionID string `gorm:"not null;index:idx_session_refresh_tokens_did_session,priority:2"`
+	Did       string `gorm:"not null;index:idx_session_refresh_tokens_did_session,priority:1"`
 	// NextID is the token this one was exchanged for. Exchanging it again gives
 	// that same token, so clients that refresh at once, or that lost the
 	// answer, stay in one session.
 	NextID    *string
 	CreatedAt time.Time `gorm:"not null"`
-	ExpiresAt time.Time `gorm:"index;not null"`
+	// ExpiresAt has an index for deleting the used ones. The unused one goes with its
+	// session, so issuing it needn't write to that index.
+	ExpiresAt time.Time `gorm:"not null;index:idx_session_refresh_tokens_used,where:next_id IS NOT NULL"`
 }
 
 // AppPassword is a password made for one app, which lets it do less than the
@@ -365,6 +377,18 @@ type Block struct {
 	Cid   []byte `gorm:"primaryKey"`
 	Rev   string `gorm:"index:idx_blocks_by_rev,sort:desc"`
 	Value []byte
+}
+
+// RepeatedRecord is a block that an account's repo links more than once: a record
+// that several keys hold, or one whose bytes are also a tree node's. Links is the
+// number of keys, plus one if it is a node or the commit too. A block without a
+// row has one link at most. Deleting a link deletes the block only if no other is
+// left. The rows mean something only while the repo's CheckedRev is its Rev. See
+// server/repo_change.go.
+type RepeatedRecord struct {
+	Did   string `gorm:"primaryKey"`
+	Cid   []byte `gorm:"primaryKey"`
+	Links int64  `gorm:"not null"`
 }
 
 type Blob struct {

@@ -40,7 +40,8 @@ func TestModelSequences(t *testing.T) {
 		}
 		t.Logf("%d sequences: %v", len(seeds), counts)
 		// A run that never reaches the interesting states proves nothing.
-		for _, k := range []string{"commit", "noop", "refused", "repair", "import", "gc", "replay", "inactive-commit", "blob-freed", "account-deleted", "like-replaced"} {
+		for _, k := range []string{"commit", "noop", "refused", "repair", "import", "gc", "replay", "inactive-commit", "blob-freed", "account-deleted", "like-replaced",
+			"repeat-written", "repeat-kept", "dropped-in-batch", "dropped-in-batch-kept", "older-write", "checked-again"} {
 			if counts[k] == 0 && len(seeds) >= 24 {
 				t.Errorf("no sequence reached %q: %v", k, counts)
 			}
@@ -112,6 +113,7 @@ func (r *seqRunner) run(ops []mOp, seed uint64, counts map[string]int) (failure 
 	}()
 	w := newWorld(r.t, mdb, 1+int(seed%3))
 	defer func() { w.stopEvts() }()
+	w.compareCommits = true
 	if counts == nil {
 		counts = map[string]int{}
 	}
@@ -210,13 +212,11 @@ func (w *world) apply(op mOp, counts map[string]int) {
 			w.checkAccount(a)
 		}
 		return
-	case "evict":
-		w.s.repoman.cacheMu.Lock()
-		clear(w.s.repoman.cache)
-		w.s.repoman.cacheMu.Unlock()
-		return
 	case "prune":
 		w.prune()
+		return
+	case "check-repos":
+		w.checkRepos(counts)
 		return
 	}
 	if len(w.accts) == 0 {
@@ -226,6 +226,8 @@ func (w *world) apply(op mOp, counts map[string]int) {
 	switch op.Kind {
 	case "create", "put", "delete", "batch":
 		w.write(context.Background(), a, op, counts)
+	case "older-write":
+		w.olderWrite(a, op, counts)
 	case "upload":
 		w.upload(a, op)
 	case "read":
@@ -327,6 +329,10 @@ func placeholders(ws []resolvedWrite) []resolvedWrite {
 func (w *world) write(ctx context.Context, a *mAccount, op mOp, counts map[string]int) {
 	req, ws := w.writeRequest(a, op)
 	want := a.evalWrites(op, placeholders(ws))
+	var compare *commitCheck
+	if w.compareCommits {
+		compare = w.beforeCommit(a)
+	}
 	got := w.session(ctx, a, req)
 	if a.takendown {
 		if got.code/100 != 4 {
@@ -347,6 +353,7 @@ func (w *world) write(ctx context.Context, a *mAccount, op mOp, counts map[strin
 		w.failf("got %s, want success", got)
 	}
 	w.accept(a, ws, op, got, counts)
+	compare.check(a, ws, counts)
 }
 
 // accept applies a successful write to the model and checks the answer.
@@ -586,7 +593,10 @@ func (w *world) badImport(a *mAccount, op mOp) {
 	car, _ := w.importCAR(a, op)
 	switch op.B % 4 {
 	case 0:
-		car = car[:len(car)*(op.A%100)/100]
+		// The last byte begins another block: the CAR may repeat blocks, and lacks
+		// nothing if it is cut before such a one.
+		n := len(car) * (op.A % 100) / 100
+		car = append(car[:n:n], 0xff)
 	case 1:
 		car[len(car)-1-op.A%20] ^= 1
 	case 2: // another account's repo

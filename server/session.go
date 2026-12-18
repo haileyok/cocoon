@@ -8,7 +8,9 @@ import (
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/sigmemo"
 	"github.com/haileyok/cocoon/models"
+	"gorm.io/gorm"
 )
 
 // Password sessions follow the reference PDS's (account-manager/helpers/auth.ts
@@ -27,6 +29,9 @@ const (
 	refreshTokenLifetime = 90 * 24 * time.Hour
 	// refreshGracePeriod is how long a refresh token can be used again.
 	refreshGracePeriod = 2 * time.Hour
+	// sessionExpiryMargin is how much later than its last token a session expires.
+	// So its row and its index are written once in that time, not at each refresh.
+	sessionExpiryMargin = 24 * time.Hour
 )
 
 // The scopes of session tokens, as in the reference PDS's auth-scope.ts.
@@ -68,7 +73,7 @@ func (s *Server) beginSession(ctx context.Context, database *db.DB, repo *models
 		SessionVersion: repo.SessionVersion,
 		Scope:          scope,
 		CreatedAt:      now,
-		ExpiresAt:      now.Add(refreshTokenLifetime),
+		ExpiresAt:      now.Add(refreshTokenLifetime + sessionExpiryMargin),
 	}
 	refresh := models.SessionRefreshToken{
 		ID:        uuid.NewString(),
@@ -107,65 +112,103 @@ func (s *Server) beginSession(ctx context.Context, database *db.DB, repo *models
 	return tokens, nil
 }
 
+// sessionBytes is roughly what a refresh writes.
+const sessionBytes = 500
+
 // refreshSession exchanges a refresh token. It returns errSessionEnded if the
 // token or its session is gone.
 //
 // Nothing is lost if the answer never reaches the client, or if signing it
 // fails: the same refresh token can be exchanged again.
 func (s *Server) refreshSession(ctx context.Context, claims *sessionClaims) (*Session, error) {
-	now := time.Now().UTC()
-	var sess models.Session
-	nextID := uuid.NewString()
-	err := s.db.Transaction(ctx, func(tx *db.DB) error {
-		// Start by writing the session's row. On Postgres its lock makes
-		// requests for one session take turns from here on, refreshes and
-		// sign-outs alike; SQLite has one writer anyway.
-		if err := tx.Raw(ctx, `UPDATE sessions SET expires_at = ?, legacy = ? WHERE id = ? AND did = ?
-			AND session_version = (SELECT session_version FROM repos WHERE did = ?) RETURNING *`,
-			nil, now.Add(refreshTokenLifetime), false, claims.SessionID, claims.Did, claims.Did).Scan(&sess).Error; err != nil {
-			return err
-		}
-		if sess.ID == "" {
-			return errSessionEnded
-		}
-		var token models.SessionRefreshToken
-		if err := tx.Raw(ctx, "SELECT * FROM session_refresh_tokens WHERE id = ? AND session_id = ?",
-			nil, claims.TokenID, sess.ID).Scan(&token).Error; err != nil {
-			return err
-		}
-		if token.ID == "" || !now.Before(token.ExpiresAt) {
-			return errSessionEnded
-		}
-		if token.NextID != nil {
-			nextID = *token.NextID
-			return nil
-		}
-		expires := now.Add(refreshGracePeriod)
-		if token.ExpiresAt.Before(expires) {
-			expires = token.ExpiresAt.UTC()
-		}
-		if err := tx.Exec(ctx, "UPDATE session_refresh_tokens SET next_id = ?, expires_at = ? WHERE id = ?",
-			nil, nextID, expires, token.ID).Error; err != nil {
-			return err
-		}
-		if err := tx.Create(ctx, &models.SessionRefreshToken{
-			ID:        nextID,
-			SessionID: sess.ID,
-			Did:       sess.Did,
-			CreatedAt: now,
-			ExpiresAt: now.Add(refreshTokenLifetime),
-		}, nil).Error; err != nil {
-			return err
-		}
-		if !claims.legacy {
-			return nil
-		}
-		return deleteLegacyTokens(ctx, tx, sess.Did, sess.ID)
-	})
+	sess := models.Session{ID: claims.SessionID, Did: claims.Did}
+	var now time.Time
+	var nextID string
+	exchange := func(ctx context.Context, tx *db.DB) (err error) {
+		now = time.Now().UTC() // it may have waited
+		sess.Scope, nextID, err = exchangeRefreshToken(ctx, tx, claims, now)
+		return err
+	}
+	var err error
+	if claims.legacy {
+		// Reads all tokens that an earlier version stored for the account.
+		err = s.db.Transaction(ctx, func(tx *db.DB) error { return exchange(ctx, tx) })
+	} else {
+		err = s.evtpersister.storeShared(ctx, sessionBytes, exchange)
+	}
 	if err != nil {
 		return nil, err
 	}
+	if nextID == "" {
+		return nil, errSessionEnded
+	}
 	return s.signSessionTokens(&sess, nextID, now)
+}
+
+const (
+	// liveSession takes a session's ID and twice its account's DID.
+	liveSession = "FROM sessions WHERE id = ? AND did = ? AND session_version = (SELECT session_version FROM repos WHERE did = ?)"
+	// scopeAndDue is a session's scope, after a 1 if its row is due to be written and a 0 if
+	// it isn't. It takes the time that the session must not expire before.
+	scopeAndDue = "CASE WHEN expires_at < ? OR legacy THEN '1' ELSE '0' END || scope"
+
+	// useRefreshTokenSQL makes the decision and the change in one go.
+	useRefreshTokenSQL = "UPDATE session_refresh_tokens SET next_id = ?, expires_at = CASE WHEN expires_at < ? THEN expires_at ELSE ? END " +
+		"WHERE id = ? AND session_id = ? AND next_id IS NULL AND expires_at > ? AND EXISTS (SELECT 1 " + liveSession + ") " +
+		"RETURNING (SELECT " + scopeAndDue + " FROM sessions WHERE id = session_refresh_tokens.session_id)"
+	usedRefreshTokenSQL = "SELECT next_id FROM session_refresh_tokens WHERE id = ? AND session_id = ? AND next_id IS NOT NULL AND expires_at > ?"
+	addRefreshTokenSQL  = "INSERT INTO session_refresh_tokens (id, session_id, did, created_at, expires_at) VALUES (?, ?, ?, ?, ?)"
+)
+
+// exchangeRefreshToken returns the session's scope and the ID of the token that
+// comes after the one in claims, or two empty strings if that one or its session
+// is gone.
+//
+// Anybody with an old token can be refused, so that is not an error, which would undo
+// what else is in the transaction. It changes nothing then. And it depends on nothing but
+// its arguments and the database, so it can run again.
+func exchangeRefreshToken(ctx context.Context, tx *db.DB, claims *sessionClaims, now time.Time) (scope, nextID string, err error) {
+	session := []any{claims.SessionID, claims.Did, claims.Did}
+	last := now.Add(refreshTokenLifetime) // when the next token expires
+	if tx.Client().Name() != "sqlite" {
+		// This lock makes requests for one session take turns from here on,
+		// refreshes and sign-outs alike. SQLite has one writer anyway.
+		if live, err := tx.Strings(ctx, "SELECT scope "+liveSession+" FOR UPDATE", session...); err != nil || len(live) == 0 {
+			return "", "", err
+		}
+	}
+	nextID = uuid.NewString()
+	grace := now.Add(refreshGracePeriod)
+	found, err := tx.Strings(ctx, useRefreshTokenSQL, append(append([]any{nextID, grace, grace, claims.TokenID, claims.SessionID, now}, session...), last)...)
+	if err != nil {
+		return "", "", err
+	}
+	if len(found) > 0 {
+		if _, err := tx.Do(ctx, addRefreshTokenSQL, nextID, claims.SessionID, claims.Did, now, last); err != nil {
+			return "", "", err
+		}
+		if claims.legacy {
+			if err := deleteLegacyTokens(ctx, tx, claims.Did, claims.SessionID); err != nil {
+				return "", "", err
+			}
+		}
+	} else {
+		// Used before? Then it leads to the same token again.
+		used, err := tx.Strings(ctx, usedRefreshTokenSQL, claims.TokenID, claims.SessionID, now)
+		if err != nil || len(used) == 0 {
+			return "", "", err
+		}
+		nextID = used[0]
+		if found, err = tx.Strings(ctx, "SELECT "+scopeAndDue+" "+liveSession, append([]any{last}, session...)...); err != nil || len(found) == 0 {
+			return "", "", err
+		}
+	}
+	if found[0][0] == '1' {
+		if _, err := tx.Do(ctx, "UPDATE sessions SET expires_at = ?, legacy = ? WHERE id = ?", last.Add(sessionExpiryMargin), false, claims.SessionID); err != nil {
+			return "", "", err
+		}
+	}
+	return found[0][1:], nextID, nil
 }
 
 // endSession ends the session a token belongs to, with every other token
@@ -177,6 +220,9 @@ func (s *Server) endSession(ctx context.Context, claims *sessionClaims) error {
 		}
 		if err := tx.Exec(ctx, "DELETE FROM session_refresh_tokens WHERE did = ? AND session_id = ?", nil, claims.Did, claims.SessionID).Error; err != nil {
 			return err
+		}
+		if !claims.legacy {
+			return nil // the refresh that issued it has deleted them
 		}
 		return deleteLegacyTokens(ctx, tx, claims.Did, claims.SessionID)
 	})
@@ -211,17 +257,11 @@ func deleteLegacyTokens(ctx context.Context, tx *db.DB, did, sessionID string) e
 // sessionAccount returns the account an access token acts for, or
 // errSessionEnded. It is the one query every request with a session pays for.
 func (s *Server) sessionAccount(ctx context.Context, claims *sessionClaims) (*models.RepoActor, error) {
-	var repo models.RepoActor
-	if err := s.db.Raw(ctx, `SELECT r.*, a.* FROM sessions s
-		JOIN repos r ON r.did = s.did AND r.session_version = s.session_version
-		LEFT JOIN actors a ON a.did = r.did
-		WHERE s.id = ? AND s.did = ?`, nil, claims.SessionID, claims.Did).Scan(&repo).Error; err != nil {
-		return nil, err
-	}
-	if repo.Repo.Did == "" {
+	repo, err := s.readAccount(ctx, accountBySessionQuery, claims.SessionID, claims.Did)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, errSessionEnded
 	}
-	return &repo, nil
+	return repo, err
 }
 
 // sessionClaims is what a verified session token says.
@@ -278,18 +318,30 @@ func (s *Server) signSessionToken(claims jwt.MapClaims) (string, error) {
 // been set back since.
 func (s *Server) parseSessionToken(tokenstr string) (*sessionClaims, error) {
 	parser := jwt.Parser{ValidMethods: []string{jwt.SigningMethodES256.Alg()}, SkipClaimsValidation: true}
-	token, err := parser.Parse(tokenstr, func(*jwt.Token) (any, error) { return s.privateKey.Public(), nil })
+	signature, claims := s.sessionSignature(tokenstr), jwt.MapClaims{}
+	good := s.sessionSigs.Has(signature)
+	var err error
+	if good {
+		_, _, err = parser.ParseUnverified(tokenstr, claims)
+	} else {
+		_, err = parser.ParseWithClaims(tokenstr, claims, func(*jwt.Token) (any, error) { return s.privateKey.Public(), nil })
+	}
 	if err != nil {
 		return nil, err
-	}
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok {
-		return nil, errNotSessionToken
 	}
 	if claims["aud"] != s.config.Did {
 		return nil, errors.New("a session token for another server")
 	}
-	return sessionClaimsFrom(claims)
+	c, err := sessionClaimsFrom(claims)
+	if err == nil && !good && !c.isRefresh() { // a refresh token is used once
+		s.sessionSigs.Add(signature)
+	}
+	return c, err
+}
+
+// sessionSignature stands for the signature of a session token by this server.
+func (s *Server) sessionSignature(tokenstr string) sigmemo.Key {
+	return sigmemo.KeyOf("session token", s.publicKid, tokenstr)
 }
 
 // errNotSessionToken is for tokens this server signed for something else.

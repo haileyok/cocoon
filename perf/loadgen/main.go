@@ -46,6 +46,7 @@ type config struct {
 	metrics     string
 	wal         string
 	window      string
+	signOnce    bool
 }
 
 func main() {
@@ -73,6 +74,7 @@ func main() {
 	flag.StringVar(&cfg.metrics, "metrics", "http://127.0.0.1:2584", "server metrics listener, for -server-pid")
 	flag.StringVar(&cfg.wal, "wal", "", "SQLite WAL to report the peak size of, for -server-pid")
 	flag.StringVar(&cfg.window, "window", "", "when the measured time starts, write \"SERVER-PID SECONDS OUT\" to this file, for instructions.sh")
+	flag.BoolVar(&cfg.signOnce, "sign-once", false, "spaces/mixed: sign once per credential and repo and send that with each request, as the reference's client does, instead of signing each request")
 	flag.Parse()
 
 	seed, err := pclient.LoadSeed(cfg.seedPath)

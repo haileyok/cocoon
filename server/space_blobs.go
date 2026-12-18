@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/http"
 	"slices"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 // Space blobs, following the reference PDS's space/getBlob.ts and
@@ -175,18 +175,16 @@ func (st *spaceStore) gcBlobs(cids []string) error {
 		if err != nil {
 			continue
 		}
-		var inPublic int64
-		if err := st.db.Model(&models.PublicBlobRef{}).Where("did = ? AND blob_cid = ?", st.did, cs).Count(&inPublic).Error; err != nil {
+		var public bool
+		if err := st.db.Raw("SELECT EXISTS (SELECT 1 FROM public_blob_refs WHERE did = ? AND blob_cid = ?)", st.did, cs).Scan(&public).Error; err != nil {
 			return err
 		}
-		if inPublic > 0 {
+		if public {
 			continue
 		}
-		var inSpaces int64
-		if err := st.db.Model(&models.SpaceRecordBlob{}).Where("did = ? AND blob_cid = ?", st.did, cs).Count(&inSpaces).Error; err != nil {
+		if inSpaces, err := blobInSpaces(st.db, st.did, cs); err != nil {
 			return err
-		}
-		if inSpaces > 0 {
+		} else if inSpaces {
 			continue
 		}
 		inS3, err := deleteUnreferencedBlob(st.db, st.did, c)
@@ -200,25 +198,27 @@ func (st *spaceStore) gcBlobs(cids []string) error {
 	return nil
 }
 
-func (st *spaceStore) listBlobs(uri string, limit int, cursor string) ([]string, error) {
-	q := st.db.Table("space_record_blobs AS b").
-		Joins("JOIN space_records r ON r.uri = b.record_uri").
-		Where("r.did = ? AND r.space = ?", st.did, uri).
-		Group("b.blob_cid").Order("b.blob_cid asc").Limit(limit)
-	if cursor != "" {
-		q = q.Where("b.blob_cid > ?", cursor)
-	}
-	var cids []string
-	qerr := q.Pluck("b.blob_cid", &cids).Error
-	return cids, qerr
+// blobInSpaces reports whether any of the account's space records names the blob.
+func blobInSpaces(tx *gorm.DB, did, blobCid string) (in bool, err error) {
+	err = tx.Raw("SELECT EXISTS (SELECT 1 FROM space_record_blobs WHERE did = ? AND blob_cid = ?)", did, blobCid).Scan(&in).Error
+	return in, err
 }
 
-func (st *spaceStore) isBlobInSpace(uri, blobCid string) (bool, error) {
-	var n int64
-	err := st.db.Table("space_record_blobs AS b").
-		Joins("JOIN space_records r ON r.uri = b.record_uri").
-		Where("r.did = ? AND r.space = ? AND b.blob_cid = ?", st.did, uri, blobCid).Count(&n).Error
-	return n > 0, err
+func (st *spaceStore) listBlobs(uri string, limit int, cursor string) ([]string, error) {
+	var cids []string
+	err := st.db.Raw(spaceBlobsQuery, st.did, uri, cursor, limit).Scan(&cids).Error
+	return cids, err
+}
+
+const spaceBlobsQuery = `SELECT DISTINCT blob_cid FROM space_record_blobs
+	WHERE did = ? AND space = ? AND blob_cid > ? ORDER BY blob_cid LIMIT ?`
+
+// It goes from the records that name the blob to their space. As a join SQLite
+// would do it the other way round, and go through all the records there.
+func (st *spaceStore) isBlobInSpace(uri, blobCid string) (in bool, err error) {
+	err = st.db.Raw(`SELECT EXISTS (SELECT 1 FROM space_record_blobs b WHERE b.did = ? AND b.blob_cid = ? AND EXISTS (
+		SELECT 1 FROM space_records r WHERE r.did = b.did AND r.space = ? AND r.uri = b.record_uri))`, st.did, blobCid, uri).Scan(&in).Error
+	return in, err
 }
 
 func (s *Server) handleSpaceGetBlob(e echo.Context) error {
@@ -238,21 +238,14 @@ func (s *Server) handleSpaceGetBlob(e echo.Context) error {
 	if !in {
 		return writeSpaceResult(e, nil, errInvalid("BlobNotFound", "Blob not found"))
 	}
-	data, mimeType, found, err := s.readBlob(e.Request().Context(), p.repo, c)
+	blob, err := s.getBlob(e.Request().Context(), p.repo, c)
+	if err == nil && blob.TakenDown {
+		err = errBlobNotFound
+	}
 	if err != nil {
 		return writeSpaceResult(e, nil, err)
 	}
-	if !found {
-		return writeSpaceResult(e, nil, errInvalid("BlobNotFound", "Blob not found"))
-	}
-	h := e.Response().Header()
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", c.String()))
-	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-	return e.Blob(http.StatusOK, mimeType, data)
+	return s.sendBlob(e, p.repo, c, blob)
 }
 
 func (s *Server) handleSpaceListBlobs(e echo.Context) error {

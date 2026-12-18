@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/jcalabro/atmos"
@@ -98,7 +97,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 
 	// A random password the agent never needs (it signs in via OAuth).
 	pw := fmt.Sprintf("%s-%s", helpers.RandomVarchar(12), helpers.RandomVarchar(12))
-	hashed, err := password.Hash(pw)
+	hashed, err := s.passwords.Hash(ctx, "", pw)
 	if err != nil {
 		return nil, err
 	}

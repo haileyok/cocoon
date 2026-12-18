@@ -37,7 +37,7 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 	// The account and the blocks are read in two statements. A write in between
 	// does no harm, as writeRepoCAR reads the head again. An import would: the
 	// floor is from before it then.
-	_, err := readRepo(ctx, s, did, func() (none struct{}, err error) {
+	_, err := readStoredBlocks(ctx, s, did, func() (none struct{}, err error) {
 		stop()
 		repo, err := s.repoForRead(e, did)
 		if err != nil {
@@ -53,7 +53,7 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 		if from < repo.SinceFloor {
 			from = "" // what is newer than that isn't known: send it all
 		}
-		car = newReadAhead(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, repo.Did, from) })
+		car = s.readAheads.start(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, repo.Did, from) })
 		return none, car.wait()
 	})
 	if errors.Is(err, errNoRepoRoot) {
@@ -66,7 +66,7 @@ func (s *Server) sendRepo(e echo.Context, did, since string) error {
 		}
 	}
 	if err != nil {
-		return xrpc.Write(e, err)
+		return writeReadAheadError(e, err)
 	}
 	if e.Request().Method == http.MethodHead {
 		// The size isn't known without reading it all.

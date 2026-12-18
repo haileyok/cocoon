@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"strings"
 
@@ -71,17 +72,22 @@ func encodePreferences(prefs []preference) json.RawMessage {
 // replacePreferences puts an account's app.bsky preferences in place of the
 // stored ones. Everything else that is stored stays.
 func (s *Server) replacePreferences(ctx context.Context, did string, prefs []preference, fullAccess bool) error {
-	return s.db.Transaction(ctx, func(tx *db.DB) error {
-		query := "SELECT preferences FROM repos WHERE did = ?"
-		if tx.Client().Dialector.Name() == "postgres" {
-			query += " FOR UPDATE" // SQLite's transactions hold the write lock from the start
-		}
-		var raw []byte
-		if err := tx.Raw(ctx, query, nil, did).Row().Scan(&raw); err != nil {
+	size := 0
+	for _, p := range prefs {
+		size += len(p.value)
+	}
+	query := "SELECT COALESCE(preferences, '') FROM repos WHERE did = ?"
+	if s.db.Client().Name() == "postgres" {
+		query += " FOR UPDATE" // SQLite's transactions hold the write lock from the start
+	}
+	found := false
+	err := s.evtpersister.storeShared(ctx, size, func(ctx context.Context, tx *db.DB) error {
+		stored, err := tx.Strings(ctx, query, did)
+		if found = len(stored) > 0; err != nil || !found {
 			return err
 		}
 		var next []preference
-		for _, p := range parsePreferences(raw) {
+		for _, p := range parsePreferences([]byte(stored[0])) {
 			if !p.inNamespace() || !p.allowed(fullAccess) {
 				next = append(next, p)
 			}
@@ -91,6 +97,11 @@ func (s *Server) replacePreferences(ctx context.Context, did string, prefs []pre
 				next = append(next, p)
 			}
 		}
-		return tx.Exec(ctx, "UPDATE repos SET preferences = ? WHERE did = ?", nil, []byte(encodePreferences(next)), did).Error
+		_, err = tx.Do(ctx, "UPDATE repos SET preferences = ? WHERE did = ?", []byte(encodePreferences(next)), did)
+		return err
 	})
+	if err == nil && !found {
+		return sql.ErrNoRows // the account has just been deleted
+	}
+	return err
 }

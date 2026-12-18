@@ -3,13 +3,17 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
 	atcrypto "github.com/jcalabro/atmos/crypto"
+	"gorm.io/gorm"
 )
 
 // The spaces migration, after the reference's spaces-migration at
@@ -370,6 +374,64 @@ func TestSpacesMigrationHealth(t *testing.T) {
 	m.s.config.SpacesMigration.State = spacesMigrationComplete
 	if _, ok := health()["spacesMigration"]; ok {
 		t.Fatal("summary reported once complete")
+	}
+}
+
+// TestHealthCountsAreKept: many who ask at once cost one count, the numbers
+// don't get older than healthCountsAge, and a failed count isn't kept.
+func TestHealthCountsAreKept(t *testing.T) {
+	m := newMigrationEnv(t)
+	m.account(t, "first.pds.test")
+	var counts atomic.Int64
+	fail := false
+	broken := errors.New("broken")
+	if err := watched(m.s.db.Client()).Callback().Query().Before("gorm:query").Register("test:health", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Model.(*models.Repo); !ok {
+			return
+		}
+		counts.Add(1)
+		if fail {
+			tx.AddError(broken)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = watched(m.s.db.Client()).Callback().Query().Remove("test:health") })
+	total := func() any {
+		c, rec := newRequestContext(http.MethodGet, "/xrpc/_health", "", nil)
+		if err := m.s.handleHealth(c); err != nil {
+			t.Error(err)
+		}
+		var out struct{ SpacesMigration map[string]any }
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+			t.Error(rec.Code, err)
+		}
+		return out.SpacesMigration["total"]
+	}
+
+	counts.Store(0)
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if got := total(); got != float64(1) {
+				t.Errorf("total %v, want 1", got)
+			}
+		})
+	}
+	wg.Wait()
+	if n := counts.Load(); n != 1 {
+		t.Errorf("counted %d times for 20 requests, want once", n)
+	}
+
+	m.account(t, "second.pds.test")
+	m.s.healthCounts.at = m.s.healthCounts.at.Add(-healthCountsAge)
+	fail = true
+	if got := total(); got != nil {
+		t.Errorf("total %v after a failed count, want none", got)
+	}
+	fail = false
+	if got := total(); got != float64(2) {
+		t.Errorf("total %v once counting works again, want 2", got)
 	}
 }
 

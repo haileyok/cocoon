@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -130,10 +131,11 @@ func TestInviteCodeWithoutUses(t *testing.T) {
 
 func TestValidateInviteCodesRequestHugeCount(t *testing.T) {
 	for _, tc := range []struct{ codeCount, accounts int }{
-		{4398046511104, 1}, // the fatal out-of-memory from the report
-		{1 << 62, 1},
-		{1, 1 << 62},
-		{1 << 31, 1 << 31}, // product overflows int32 and would wrap in a naive check
+		// An int may have 32 bits.
+		{min(4398046511104, math.MaxInt), 1}, // the fatal out-of-memory from the report
+		{min(1<<62, math.MaxInt), 1},
+		{1, min(1<<62, math.MaxInt)},
+		{min(1<<31, math.MaxInt), min(1<<31, math.MaxInt)}, // product overflows int32 and would wrap in a naive check
 	} {
 		if msg := validateInviteCodesRequest(tc.codeCount, tc.accounts); msg == "" {
 			t.Errorf("accepted codeCount=%d accounts=%d", tc.codeCount, tc.accounts)

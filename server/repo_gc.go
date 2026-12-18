@@ -77,7 +77,7 @@ func RunRepoGcMigration(ctx context.Context, gdb *gorm.DB, opts RepoGcOptions) (
 func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcResult {
 	res := RepoGcResult{Did: did}
 
-	urepo, err := s.getRepoActorByDid(ctx, did)
+	urepo, err := s.storedAccount(ctx, did)
 	if err != nil {
 		res.Err = err
 		return res
@@ -140,6 +140,15 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 		if err := bs.DeleteRaw(ctx, dead); err != nil {
 			res.Err = fmt.Errorf("delete garbage blocks: %w", err)
 			return res
+		}
+	}
+
+	// A record that became part of the repo again while such a block of it was
+	// stored counts as linked twice. The next write counts anew. Before the
+	// server has run once there may be no counts yet.
+	if s.db.Client().Migrator().HasColumn(&models.Repo{}, "checked_rev") {
+		if err := s.db.Exec(ctx, "UPDATE repos SET checked_rev = '' WHERE did = ?", nil, did).Error; err != nil {
+			res.Err = fmt.Errorf("have the records counted anew: %w", err)
 		}
 	}
 

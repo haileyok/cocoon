@@ -109,7 +109,7 @@ func TestAccountStatusWaitsForRepoWrite(t *testing.T) {
 			c.Set("repo", repo)
 			paused, resume := make(chan struct{}), make(chan struct{})
 			if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("pause-head", func(tx *gorm.DB) {
-				if tx.Statement.SQL.String() == "UPDATE repos SET root = ?, rev = ? WHERE did = ?" {
+				if tx.Statement.SQL.String() == moveHeadSQL {
 					close(paused)
 					<-resume
 				}
@@ -236,7 +236,7 @@ func onReloadUnderLock(t *testing.T, s *Server, change func()) {
 	t.Helper()
 	loads := 0
 	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("change-before-reload", func(tx *gorm.DB) {
-		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos r") {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT "+accountColumns+" FROM repos r") {
 			if loads++; loads == 2 {
 				change()
 			}
@@ -364,7 +364,7 @@ func TestActivateAccountRechecksTakedownUnderLock(t *testing.T) {
 	s, account, _, c, w := activationTestServer(t)
 	loads := 0
 	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("takedown-before-reload", func(tx *gorm.DB) {
-		if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos r") {
+		if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT "+accountColumns+" FROM repos r") {
 			return
 		}
 		// The second load is the reload under the lock.

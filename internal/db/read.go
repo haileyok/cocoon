@@ -37,6 +37,28 @@ func (db *DB) ReadAll(ctx context.Context, q *sqliteread.Query, args ...any) (*s
 	return readAll(db.cli.WithContext(ctx), q, args)
 }
 
+// AheadConns is how many queries ReadAhead runs at once.
+const AheadConns = 32
+
+// ReadAhead runs q for the pages that it reads: they are in the system's page cache
+// afterwards, for a query that comes to them soon. It has connections of its own, so it
+// keeps none from ReadAll, and doesn't log what is slow. It returns nil where that can't
+// help: on PostgreSQL and for a SQLite database that isn't a file. The caller has to
+// close the rows.
+func (db *DB) ReadAhead(ctx context.Context, q *sqliteread.Query, args ...any) (*sqliteread.Rows, error) {
+	pool, ok := db.cli.Statement.ConnPool.(*SQLitePool)
+	if !ok || pool.reader(ctx) == nil {
+		return nil, nil
+	}
+	pool.readerMu.RLock()
+	ahead := pool.ahead
+	pool.readerMu.RUnlock()
+	if ahead == nil {
+		return nil, nil // closed just now
+	}
+	return ahead.Query(ctx, q, args...)
+}
+
 // readAll is ReadAll by way of the driver: for PostgreSQL, in a transaction, and
 // for a SQLite database that isn't a file.
 func readAll(cli *gorm.DB, q *sqliteread.Query, args []any) (*sqliteread.Rows, error) {
@@ -85,24 +107,35 @@ func (p *SQLitePool) reader(ctx context.Context) *sqliteread.Pool {
 	if p.readersKnown {
 		return p.readers
 	}
-	var file string
-	// SQLite knows best what it opened, whatever the name in the DSN was.
-	if err := p.DB.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&file); err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			return nil // ask again next time
-		}
+	file, err := databaseFile(ctx, p.DB)
+	if err != nil {
+		return nil // ask again next time
 	}
 	if file != "" {
 		p.readers = sqliteread.NewPool(file)
+		p.ahead = sqliteread.NewAheadPool(file, AheadConns)
 	}
 	p.readersKnown = true
 	return p.readers
 }
 
+// databaseFile returns the path of the database file, or "" if there is none. SQLite
+// knows best what it opened, whatever the name in the DSN was.
+func databaseFile(ctx context.Context, conn *sql.DB) (file string, err error) {
+	err = conn.QueryRowContext(ctx, "SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&file)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return file, err
+}
+
 // ReadThroughDriver makes ReadAll ask the driver from now on, as it does for a
-// database in memory. It is for tests that watch queries with gorm's callbacks,
-// which ReadAll goes past otherwise.
-func (p *SQLitePool) ReadThroughDriver() { p.closeReaders() }
+// database in memory, and Do and Strings go through gorm. It is for tests that
+// watch statements with gorm's callbacks, which all three go past otherwise.
+func (p *SQLitePool) ReadThroughDriver() {
+	p.watched.Store(true)
+	p.closeReaders()
+}
 
 // HasReader tells whether ReadAll has used connections of its own.
 func (p *SQLitePool) HasReader() bool {
@@ -111,12 +144,13 @@ func (p *SQLitePool) HasReader() bool {
 	return p.readers != nil
 }
 
-// closeReaders closes the connections for ReadAll, for good.
+// closeReaders closes the connections for ReadAll and ReadAhead, for good.
 func (p *SQLitePool) closeReaders() {
 	p.readerMu.Lock()
 	defer p.readerMu.Unlock()
 	if p.readers != nil {
 		p.readers.Close()
+		p.ahead.Close()
 	}
-	p.readers, p.readersKnown = nil, true
+	p.readers, p.ahead, p.readersKnown = nil, nil, true
 }

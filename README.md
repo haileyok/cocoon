@@ -120,14 +120,22 @@ For SQLite (default):
 COCOON_DB_TYPE="sqlite"
 COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # Optional: fsync on every commit (SQLite synchronous=FULL). The default,
-# NORMAL, is what the reference PDS runs; with it a power loss or OS crash
-# can roll back the last few commits, but never corrupts the database.
-# With FULL the write-ahead log is not checkpointed in the background: now and
-# then a commit does it, and writers wait for that (seconds on a slow disk).
+# NORMAL, is what the reference PDS runs. With it a power loss or OS crash can
+# take the newest writes with it, but never corrupts the database. On ext4 and
+# XFS (Linux 5.12 or newer) Cocoon has the disk store them about a second later,
+# and nobody waits for that: so it can cost about the last second, or two to three
+# seconds under constant full load. On others, like btrfs, ZFS and FUSE (Unraid's
+# user shares), writes might have to wait for it. There it's up to the system,
+# which stores them after about half a minute, ZFS after 5 to 10 seconds.
+# With FULL, writers wait now and then while the write-ahead log is copied into
+# the database, for up to 2.5 seconds on a slow disk. On one that proves fast enough
+# that happens in the background.
 COCOON_SQLITE_SYNCHRONOUS_FULL=true
 ```
 
-> **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB, and while a backup runs it grows by everything that is written meanwhile. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
+> **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB, or 600 MB on a very slow disk, and while a backup runs it grows by everything that is written meanwhile. From 225 MB on, writes may have to wait for the disk if it can't keep up. On a slow one they wait longer and longer under constant full load, in the end for half a minute or more. That is what keeps the log from growing. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
+
+> **Note**: When Cocoon starts, and some minutes before each backup, it reads the database file once from front to back (on Linux), so that the system has it in memory. On a spinning disk that makes a great difference: otherwise each request waits for one place on the disk after the other, and a backup of 1 GB takes a quarter of an hour or more instead of half a minute. It only does this if the file is smaller than the available memory, and a container's limit counts. So give the server, or its container, more memory than `cocoon.db` has, plus some for Cocoon itself. Twice as much is better: the copy for a backup is as large, and pushes parts of the database out otherwise. The log says at each start whether the file was read. That memory isn't taken away from other programs: the system gives it up when they need it.
 
 > **Note**: When using PostgreSQL, database backups to S3 are not handled by Cocoon. Use `pg_dump` or your database provider's backup solution instead.
 
@@ -149,6 +157,13 @@ The proxy must set `X-Forwarded-For` or append to it. A proxy that passes a clie
 - HAProxy's `option forwardfor` appends to it, but not with `if-none`, which keeps a header the client sent.
 - nginx passes the client's header through unless told otherwise. Add `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. nginx only inherits `proxy_set_header` lines into a block that sets none of its own, so repeat this line in every `location` that has its own `proxy_set_header` lines.
 
+Over TCP, Cocoon believes the header only from a proxy that connects from a loopback, link-local or private address. From any other address, such as a public one or one of Tailscale's (`100.64.0.0/10`), all users have the proxy's address: they share the per-IP rate limits, and someone who sends many passwords at once makes everybody else who signs in wait for them. No setting changes that, so let the proxy connect over a private network or run it on Cocoon's host.
+
+If a CDN stands in front of your proxy, the address at the right end of the header is the CDN's, which many users share as well. Your proxy has to put the client's there instead, and must believe only the CDN about it:
+
+- nginx: `set_real_ip_from` with each of the CDN's ranges, and `real_ip_header` with the header the CDN sends, beside the line above.
+- Caddy: the global `servers` options `trusted_proxies` with those ranges and `client_ip_headers` with that header, and `header_up X-Forwarded-For {client_ip}` in `reverse_proxy`.
+
 Some requests have no client IP:
 
 - requests that reach the socket without `X-Forwarded-For`;
@@ -166,6 +181,8 @@ It also logs a warning for each reason at most every ten minutes, with the numbe
 An address that sends 30 wrong admin passwords within five minutes, or 300 within a day, gets a `429` until that time is over, even for the right password. Requests with the right password are never counted. The addresses are kept in memory, so a restart forgets them. If your proxy doesn't pass on client addresses, anyone can lock you out this way.
 
 Each request that the admin password was accepted for is logged as `admin password used`, with its `method`, the `accounts` it named, the client's `ip` and the response's `status`.
+
+Each request of an OAuth app carries a proof that is good for one use. Cocoon remembers used proofs for up to three minutes, in at most a sixteenth of the memory that is free when it starts (never less than 16 MB or more than 96, and only as much as it needs; after a busy time it gives that memory back with the next such request). Of 1 GB that is enough for about 16,000 such requests a second. Beyond that they get a `503`, and a line in the log says so once a minute. Used proofs are only kept in memory, so after a restart no proof from before is accepted: each app is told so once and repeats its request.
 
 > **Upgrading with `unix:` from v0.16.0 or later**: those versions gave every request on the socket the same, empty client IP, so the per-IP limits applied to the whole server whatever the proxy sent. Cocoon now trusts the proxy's `X-Forwarded-For`, so check the proxy configuration before upgrading. A proxy that passes a client's header through unchanged now lets each request choose its own client IP.
 
@@ -201,11 +218,12 @@ file by default, including requests without a Content-Length header. This
 matches the limit the official PDS installer configures, which leaves room for
 video uploads forwarded by the video service. Set `COCOON_BLOB_UPLOAD_LIMIT` or `--blob-upload-limit`
 to a positive byte count to change it; zero uses the default and negative values
-are rejected. Larger uploads return `BlobTooLarge`. This setting does not apply
+are rejected. Larger uploads return `PayloadTooLarge`. This setting does not apply
 to Spaces uploads or repository imports.
 
-Uploads spool to temporary files before persistence, so allow temporary disk
-space for concurrent uploads. Database-backed blob metadata and parts commit
+An upload of more than 1 MB, and every one that goes to S3, is kept in a
+temporary file until all of it has arrived, so allow temporary disk space for
+concurrent uploads. Database-backed blob metadata and parts commit
 together. S3 objects are not deleted on failure: a lost upload or commit
 acknowledgment could otherwise cause a successful upload to be deleted.
 Failed S3 publication can therefore leave an unreferenced object. This is not
@@ -228,9 +246,11 @@ An import that has begun to change the repository goes on if its client leaves. 
 it fails or the server stops, the old repository is put back, after a stop when
 the server starts again. Until then requests for that repository get HTTP 503
 `RepoUnavailable`. Importing again also ends this state, and is the only way out of
-it if the old repository had lost blocks before. The table `unfinished_imports`
-lists these accounts. It should be empty before an older build is started, which
-would serve a mix of both repositories.
+it if the old repository had lost blocks before. If the server stops when the new
+repository is in place already, the next start only removes what is left of the old
+one. Until then `getRepo` and `getBlocks` wait, and everything else works. The table
+`unfinished_imports` lists these accounts too. It should be empty before an older
+build is started, which would serve a mix of both repositories.
 
 #### Signing Key Reservations
 
@@ -286,9 +306,9 @@ Startup does not invent revisions for old references.
 Do not import repositories on an older build after upgrading: those imports can
 move revisions backwards and invalidate incremental listing boundaries. Plan
 rollback with matching database and blob backups before accepting new writes;
-account for later writes before restoring backups. Older builds may recreate a
-redundant blob index that this version removes on startup, so allow extra startup
-time when moving between versions on a large database.
+account for later writes before restoring backups. Older builds may recreate two
+redundant blob indexes that this version removes on startup, so allow extra
+startup time when moving between versions on a large database.
 
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress
@@ -328,10 +348,39 @@ COCOON_S3_SECRET_KEY="your-secret-key"
 ```
 
 Hourly SQLite backups stream from a private temporary file. Leave enough space
-in the system temporary directory for one database snapshot. Cocoon runs one
-backup at a time. Slow uploads can run longer than an hour. Cocoon cancels an
-upload if it makes no progress for an hour. Only a successful upload updates
-the last backup time.
+in the system temporary directory for one database snapshot, and next to the
+database for what is written meanwhile: at 46 GB on an NVMe disk the snapshot
+took 8.5 minutes, and with 50 new posts a second the log (`cocoon.db-wal`) grew
+to 3 GB. Cocoon runs one backup at a time, and after it a break at least as long
+as it took, so backups that take more than half an hour come less often. Cocoon
+cancels an upload if it makes no progress for an hour. Only a successful upload
+updates the last backup time.
+
+Each backup is one object, `cocoon-backup-<time>.db`, and a complete SQLite
+database. Above 5 GB, which is the most that S3 takes at once, Cocoon uploads it
+in parts. That needs `s3:PutObject`, as before. Grant
+`s3:AbortMultipartUpload` on `cocoon-backup-*` as well, so that Cocoon can
+remove the parts of an upload that failed. If Cocoon is killed during such an
+upload, its parts stay in the bucket. They are in no list of objects, but cost
+as much as one. A lifecycle rule that aborts incomplete multipart uploads
+after two days removes them.
+
+Cocoon logs an error for each backup that fails, with the time of the last
+good one. Watch for that, or have Prometheus do it:
+
+- `cocoon_backup_last_success_timestamp_seconds` is the time of the last good
+  backup, or 0 if there has been none. An alert on
+  `time() - cocoon_backup_last_success_timestamp_seconds > 3 * 3600` goes off
+  after three hours without one. Choose more if your uploads take longer.
+- `cocoon_backup_failures_total` counts the failures since the start.
+
+Servers that don't make backups themselves, such as those on PostgreSQL, don't
+have these metrics.
+
+If Cocoon is killed during a backup, its temporary file stays. The next backup
+removes it. Files that versions before this one left
+(`cocoon-backup-<number>.db` in the temporary directory) are removed when they
+are a day old.
 
 On shutdown, Cocoon cancels the backup and waits for SQLite to finish any
 pending disk sync before removing the temporary file. If you run Cocoon in a

@@ -12,11 +12,14 @@ import (
 	"html/template"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/smtp"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,7 +27,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/go-playground/validator"
@@ -35,6 +37,8 @@ import (
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/lexicon"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/internal/sigmemo"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
@@ -74,9 +78,29 @@ type S3Config struct {
 	CDNUrl           string
 }
 
+// What the signatures remembered may take. 8 MB are 260,000 access tokens: half
+// of 500,000 accounts may use theirs within its two hours. Space credentials
+// have a table of their own, since anyone can make good ones, for a space of
+// their own, and push out others.
+const (
+	sessionSignatureMemory    = 8 << 20
+	credentialSignatureMemory = 4 << 20
+	// A client that signs each request anew fills this one, so credentials have
+	// theirs apart.
+	requestSignatureMemory = 4 << 20
+)
+
 type Server struct {
 	// jtiSweptAt is when useSpaceTokenOnce last deleted expired jtis (unix s).
 	jtiSweptAt atomic.Int64
+
+	// readAheads is what slow clients have yet to take of their downloads. Uploads
+	// in memory count there, too.
+	readAheads readAheads
+	// exportReads is what exports have the disk read before they come to it.
+	exportReads readLimit
+	// passwords hashes every password of a request.
+	passwords password.Queue
 
 	// agentLimits counts agents each principal created in the last hour.
 	agentLimits agentLimiter
@@ -102,7 +126,11 @@ type Server struct {
 	http   *http.Client
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
-	echo   *echo.Echo
+	// preloadFile is db.Preload if nil; tests swap it.
+	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace func() db.Pace) (db.Preloaded, error)
+	// slowestPreload is the longest that reading the file took so far, without pauses.
+	slowestPreload atomic.Int64
+	echo           *echo.Echo
 	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
 	// requestBodyLimit doesn't. It is written only while routes are registered.
 	limitedAfterAuth map[string]bool
@@ -113,6 +141,10 @@ type Server struct {
 	privateKey       *ecdsa.PrivateKey
 	publicJwk        jwk.Key
 	publicKid        string
+	sessionSigs      *sigmemo.Set // of access tokens
+	credentialSigs   *sigmemo.Set // of space credentials
+	requestSigs      *sigmemo.Set // of requests with a space credential
+	signingKeys      signingKeys  // of accounts
 	repoman          *RepoMan
 	oauthProvider    *provider.Provider
 	evtman           *firehose.EventManager
@@ -127,10 +159,11 @@ type Server struct {
 	// registered by tapping them. Nil when no Yubico API key is configured.
 	yubiCloud *yubicloud.Client
 
-	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
+	repoWriteLocks keyedMutexes // by DID; shared by writes and imports
 	repoGates      repoGates
-	// handleUpdateLocks: DID -> *sync.Mutex; one handle update per account.
-	handleUpdateLocks sync.Map
+	oldBlocks      repoGates // shut for repos that still have blocks of the one before an import
+	// handleUpdateLocks, by DID: one handle update per account.
+	handleUpdateLocks keyedMutexes
 	// handleLocks: one signup or update at a time that claims a handle, so
 	// that none publishes in PLC a handle another is about to take.
 	handleLocks keyedLocks
@@ -153,6 +186,7 @@ type Server struct {
 	spaceHTTPOnce sync.Once
 
 	spacesMigration *spacesMigrationPublisher
+	healthCounts    healthCounts
 
 	// Responses from other services are forwarded with this client. It is never
 	// nil in production: the proxy paths must not fall back to
@@ -566,7 +600,7 @@ func New(args *Args) (*Server, error) {
 		}
 		configureSQLitePool(sqlDB)
 
-		logger.Info("connected to SQLite database", "path", args.DbName)
+		logger.Info("connected to SQLite database", "path", args.DbName, "fdatasync", db.Fdatasync)
 	}
 	dbw := db.NewDB(gdb)
 
@@ -616,15 +650,18 @@ func New(args *Args) (*Server, error) {
 	}
 
 	s := &Server{
-		http:       h,
-		httpd:      httpd,
-		echo:       e,
-		logger:     args.Logger,
-		db:         dbw,
-		plcClient:  plcClient,
-		privateKey: &pkey,
-		publicJwk:  publicJwk,
-		publicKid:  publicKid,
+		http:           h,
+		httpd:          httpd,
+		echo:           e,
+		logger:         args.Logger,
+		db:             dbw,
+		plcClient:      plcClient,
+		privateKey:     &pkey,
+		publicJwk:      publicJwk,
+		publicKid:      publicKid,
+		sessionSigs:    sigmemo.New(sessionSignatureMemory),
+		credentialSigs: sigmemo.New(credentialSignatureMemory),
+		requestSigs:    sigmemo.New(requestSignatureMemory),
 		config: &config{
 			Version:           args.Version,
 			Did:               args.Did,
@@ -650,7 +687,7 @@ func New(args *Args) (*Server, error) {
 		},
 		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,
-		passport:      identity.NewPassport(nil, identity.NewMemCache(10_000), identity.WithPlcURL(plcURL)),
+		passport:      identity.NewPassport(nil, identity.NewMemCache(10_000, args.FallbackProxy, args.ModProxy, args.ReportProxy), identity.WithPlcURL(plcURL)),
 		scopeResolver: scopes.NewLexiconResolverWithPLCURL(plcURL),
 
 		dbName:   args.DbName,
@@ -666,9 +703,9 @@ func New(args *Args) (*Server, error) {
 				Logger: args.Logger.With("component", "oauth-client-manager"),
 			},
 			DpopManagerArgs: dpop.ManagerArgs{
-				NonceSecret: loadNonceSecret(nonceSecretPath, logger),
 				Logger:      args.Logger.With("component", "dpop-manager"),
 				Hostname:    args.Hostname,
+				ProofMemory: proofMemory(db.MemoryRoom()),
 			},
 		}),
 		spacesMigration:   newSpacesMigrationPublisher(args.SpacesMigration),
@@ -910,6 +947,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
+		&models.RepeatedRecord{},
 		&models.Record{},
 		&models.PublicBlobRef{},
 		&models.PublicBlobIndex{},
@@ -929,16 +967,25 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return errors.Join(append(errs, ctx.Err())...)
 	}
-	if err := dropUnusedRecordIndexes(gdb); err != nil {
-		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
+	if err := dropUnusedIndexes(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("dropping unused indexes failed: %w", err))
+	}
+	if err := dropReplacedIndexes(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("dropping replaced indexes failed: %w", err))
 	}
 	if err := migrateBacklinks(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
+	if err := indexUncheckedRepos(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("listing the repos that are unchecked: %w", err))
+	}
+	if err := gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_outdated ON repos (created_at, did) WHERE " + outdatedAccount).Error; err != nil {
+		errs = append(errs, fmt.Errorf("listing the accounts stored by older versions: %w", err))
+	}
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
 	}
-	if err := gdb.Exec("UPDATE repos SET deactivated_at = ? WHERE deactivated AND deactivated_at IS NULL", time.Now().UTC()).Error; err != nil {
+	if err := gdb.Exec(dateDeactivationsQuery, time.Now().UTC()).Error; err != nil {
 		errs = append(errs, fmt.Errorf("dating deactivations from before this was recorded: %w", err))
 	}
 	if err := markAgentRepos(gdb); err != nil {
@@ -950,25 +997,69 @@ func (s *Server) Migrate(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// unusedRecordIndexes are indexes older versions created on records. No query
-// filters or sorts records by created_at, and the primary key (did, nsid,
-// rkey) already serves lookups by (did, nsid), so each one only made every
-// record write update one more B-tree.
-var unusedRecordIndexes = []string{
-	"idx_records_created_at",
-	"idx_record_did_created_at",
-	"idx_record_did_nsid",
+// outdatedAccount is what the migrations of accounts look for. A partial index
+// with this condition keeps a start from reading every account to find, as a
+// rule, none. It is used only by statements that repeat all of it.
+const (
+	outdatedAccount = "(" + mixedCaseEmail + " OR " + undatedDeactivation + " OR " + unmarkedAgent + ")"
+
+	mixedCaseEmail      = "(email <> lower(email))"
+	undatedDeactivation = "(deactivated AND deactivated_at IS NULL)"
+	unmarkedAgent       = "(NOT agent AND lower(email) LIKE '%@" + agentEmailDomain + "')"
+
+	mixedCaseEmailsQuery   = "SELECT did, email FROM repos WHERE " + outdatedAccount + " AND " + mixedCaseEmail + " ORDER BY created_at, did"
+	dateDeactivationsQuery = "UPDATE repos SET deactivated_at = ? WHERE " + outdatedAccount + " AND " + undatedDeactivation
+	markAgentsQuery        = "UPDATE repos SET agent = true WHERE " + outdatedAccount + " AND " + unmarkedAgent
+)
+
+// unusedIndexes are indexes older versions created, and create again when they
+// are started in between. Each one only made every write update one more B-tree.
+var unusedIndexes = []struct {
+	model any
+	names []string
+}{
+	// No query filters or sorts records by created_at, and the primary key (did,
+	// nsid, rkey) already serves lookups by (did, nsid).
+	{&models.Record{}, []string{"idx_records_created_at", "idx_record_did_created_at", "idx_record_did_nsid"}},
+	// No query looks for the requests of a client, or for deleted ones.
+	{&provider.OauthAuthorizationRequest{}, []string{"idx_oauth_authorization_requests_client_id", "idx_oauth_authorization_requests_deleted_at"}},
 }
 
-// dropUnusedRecordIndexes drops unusedRecordIndexes where they exist.
-func dropUnusedRecordIndexes(gdb *gorm.DB) error {
+// dropUnusedIndexes drops unusedIndexes where they exist.
+func dropUnusedIndexes(gdb *gorm.DB) error {
 	m := gdb.Migrator()
-	for _, name := range unusedRecordIndexes {
-		if !m.HasIndex(&models.Record{}, name) {
+	for _, i := range unusedIndexes {
+		for _, name := range i.names {
+			if !m.HasIndex(i.model, name) {
+				continue
+			}
+			if err := m.DropIndex(i.model, name); err != nil {
+				return fmt.Errorf("dropping %s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// replacedIndexes are indexes older versions created on an account's sessions.
+// The one that takes the place of each starts with the same column.
+var replacedIndexes = []struct {
+	model    any
+	name, by string
+}{
+	{&models.Session{}, "idx_sessions_did", "idx_sessions_did_app_password"},
+	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_did", "idx_session_refresh_tokens_did_session"},
+	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_expires_at", "idx_session_refresh_tokens_used"},
+}
+
+// dropReplacedIndexes drops replacedIndexes where the new one exists.
+func dropReplacedIndexes(gdb *gorm.DB) error {
+	for _, i := range replacedIndexes {
+		if !gdb.Migrator().HasIndex(i.model, i.by) {
 			continue
 		}
-		if err := m.DropIndex(&models.Record{}, name); err != nil {
-			return fmt.Errorf("dropping %s: %w", name, err)
+		if err := gdb.Exec("DROP INDEX IF EXISTS " + i.name).Error; err != nil {
+			return fmt.Errorf("dropping %s: %w", i.name, err)
 		}
 	}
 	return nil
@@ -1072,8 +1163,28 @@ func listenUnix(ctx context.Context, path string, probe func(path string) error)
 
 func (s *Server) Serve(ctx context.Context) error {
 	logger := s.logger.With("name", "Serve")
+	// The server keeps so little in memory that the garbage collector would run
+	// after every few MB of requests. These bytes are never touched and so take no
+	// memory, but they count: it lets as much more pile up first. GOMEMLIMIT
+	// counts them too, so not with one.
+	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
+		gcFloor := make([]byte, 16<<20)
+		defer runtime.KeepAlive(gcFloor)
+	}
 
 	s.addRoutes()
+
+	// Nothing waits for this but the check of the repos.
+	preloadCtx, stopPreload := context.WithCancel(ctx)
+	listening, preloaded := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(preloaded)
+		s.preloadAtStart(preloadCtx, logger, listening)
+	}()
+	defer func() {
+		stopPreload()
+		<-preloaded
+	}()
 
 	logger.Info("migrating...")
 
@@ -1103,7 +1214,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	// Preserve unrelated migration handling, but never serve repos whose blocks
 	// may be left out, or an incomplete public blob index for an existing
 	// account.
-	if err = s.migrateSinceFloor(ctx); err != nil {
+	if err = s.indexOlderWrites(ctx); err != nil {
+		err = fmt.Errorf("listing the accounts that an older version wrote to failed: %w", err)
+	} else if err = s.migrateSinceFloor(ctx); err != nil {
 		err = fmt.Errorf("checking the stored blocks' revs failed: %w", err)
 	} else if err = s.closeUnfinishedImports(ctx); err != nil {
 		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
@@ -1141,6 +1254,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.httpd.Serve(ln) }()
+	close(listening)
 
 	routinesCtx, stopRoutines := context.WithCancel(ctx)
 	var routines sync.WaitGroup
@@ -1151,6 +1265,14 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
+	routines.Go(func() { s.walSyncRoutine(routinesCtx) })
+	routines.Go(func() {
+		select {
+		case <-preloaded:
+			s.checkReposRoutine(routinesCtx)
+		case <-routinesCtx.Done():
+		}
+	})
 	s.startSpaceWorkers()
 
 	s.notifyRelays(crawlTriggerStartup)
@@ -1282,151 +1404,8 @@ func requestCrawlResult(err error) string {
 	return outbound.ErrorResult(err)
 }
 
-// Keep the snapshot seekable for S3 retries. A slow backup can span multiple
-// hourly ticks as long as the SDK keeps reading it.
-type backupBody struct {
-	io.ReadSeeker
-	idle *time.Timer
-}
-
-func (b *backupBody) Read(p []byte) (int, error) {
-	n, err := b.ReadSeeker.Read(p)
-	if n > 0 {
-		b.idle.Reset(time.Hour)
-	}
-	return n, err
-}
-
-func (s *Server) doBackup(ctx context.Context) {
-	logger := s.logger.With("name", "doBackup")
-
-	if ctx.Err() != nil {
-		return
-	}
-
-	start := time.Now()
-	logger.Info("beginning backup to s3...")
-
-	// VACUUM INTO accepts an empty file. Keep the private, seekable handle
-	// for S3 signing and retries instead of loading the database into memory.
-	file, err := os.CreateTemp("", "cocoon-backup-*.db")
-	if err != nil {
-		logger.Error("error creating tmp backup file", "error", err)
-		return
-	}
-	defer func() {
-		if err := os.Remove(file.Name()); err != nil {
-			logger.Error("error removing temporary backup", "error", err)
-		}
-	}()
-	closeFile := sync.OnceFunc(func() {
-		if err := file.Close(); err != nil {
-			logger.Error("error closing temporary backup", "error", err)
-		}
-	})
-	defer closeFile()
-
-	// Report snapshot errors here so GORM doesn't log shutdown as a SQL error.
-	snapshot := s.db.Client().Session(&gorm.Session{Context: ctx, Logger: gormlogger.Discard})
-	if err := snapshot.Exec("VACUUM INTO ?", file.Name()).Error; err != nil && !errors.Is(err, ctx.Err()) {
-		logger.Error("error creating SQLite snapshot", "error", err)
-		return
-	}
-	if ctx.Err() != nil {
-		logger.Info("backup cancelled")
-		return
-	}
-
-	logger.Info("sending to s3...")
-
-	currTime := time.Now().Format("2006-01-02_15-04-05")
-	key := "cocoon-backup-" + currTime + ".db"
-
-	svc, err := s.s3Client(ctx)
-	if err != nil {
-		logger.Error("error creating s3 client", "error", err)
-		return
-	}
-
-	uploadCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	idle := time.AfterFunc(time.Hour, cancel)
-	defer idle.Stop()
-	// The SDK also reads the whole file to hash it before sending the request.
-	stopClose := context.AfterFunc(uploadCtx, closeFile)
-	defer stopClose()
-	if _, err := svc.PutObject(uploadCtx, &s3.PutObjectInput{
-		Bucket: aws.String(s.s3Config.Bucket),
-		Key:    aws.String(key),
-		Body:   &backupBody{ReadSeeker: file, idle: idle},
-	}, s3PutObjectOptions); err != nil {
-		switch {
-		case ctx.Err() != nil:
-			logger.Info("backup cancelled")
-		case uploadCtx.Err() != nil:
-			logger.Error("backup upload stalled for an hour")
-		default:
-			logger.Error("error uploading file to s3", "error", err)
-		}
-		return
-	}
-
-	logger.Info("finished uploading backup to s3", "key", key, "duration", time.Since(start).Seconds())
-
-	if err := os.WriteFile("last-backup.txt", []byte(time.Now().Format(time.RFC3339Nano)), 0644); err != nil {
-		logger.Error("error recording backup completion", "error", err)
-	}
-}
-
-func (s *Server) backupRoutine(ctx context.Context) {
-	logger := s.logger.With("name", "backupRoutine")
-
-	if s.s3Config == nil || !s.s3Config.BackupsEnabled {
-		return
-	}
-
-	if s.dbType == "postgres" {
-		logger.Info("skipping S3 backup - PostgreSQL backups should be handled externally (pg_dump, managed database backups, etc.)")
-		return
-	}
-
-	if s.s3Config.Region == "" {
-		logger.Warn("no s3 region configured but backups are enabled. backups will not run.")
-		return
-	}
-
-	if s.s3Config.Bucket == "" {
-		logger.Warn("no s3 bucket configured but backups are enabled. backups will not run.")
-		return
-	}
-
-	if s.s3Config.AccessKey == "" {
-		logger.Warn("no s3 access key configured but backups are enabled. backups will not run.")
-		return
-	}
-
-	if s.s3Config.SecretKey == "" {
-		logger.Warn("no s3 secret key configured but backups are enabled. backups will not run.")
-		return
-	}
-
-	ticker := time.NewTicker(time.Hour)
-	defer ticker.Stop()
-	stamp, err := os.ReadFile("last-backup.txt")
-	lastBackup, parseErr := time.Parse(time.RFC3339Nano, string(stamp))
-	if err != nil || parseErr != nil || time.Since(lastBackup) > time.Hour {
-		s.doBackup(ctx)
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.doBackup(ctx)
-		}
-	}
-}
-
+// UpdateRepo leaves written_rev as it is: recommit may run before there is such a
+// column. The next start looks at the account once more.
 func (s *Server) UpdateRepo(ctx context.Context, did string, root cbor.CID, rev string) error {
 	if err := s.db.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, root.Bytes(), rev, did).Error; err != nil {
 		return err
@@ -1459,33 +1438,28 @@ func configureSQLitePool(db *sql.DB) {
 // the same hot pages again each time. 10000 pages (40 MB) cut disk writes per
 // record write by about 40%.
 //
-// Where checkpointRoutine runs, that does the regular work, and the limit is
-// sqliteWalSafetyLimit (400 MB). Commits still have to keep the WAL from growing
-// without end: under constant load the routine finds no gap to finish in. But
-// with the lower limit, after a long read (a backup) the next commit would get
-// to copy everything that had waited for it, before the routine does: at 10
-// creates a second on a simulated slow disk, writers waited for 3.4 s.
+// Where checkpointRoutine runs, that does the work, and slows writers down from
+// db.LongWALPages on if it has to. Commits checkpoint only from
+// sqliteWalSafetyLimit (400 MB) on: that is for when the routine does not run. Each
+// checkpoint in a commit holds up every writer, and on a slow disk for long: one of
+// a WAL that had grown under constant load took 107 s on a simulated spinning disk.
+//
+// With synchronous=FULL the lower limit stays, as each checkpoint is to be short there.
+// While checkpointRoutine runs it doesn't leave them to commits either, but lets writers
+// wait for them at the same length, unless the disk is fast enough to do them meanwhile.
 const (
 	sqliteWalAutocheckpoint = 10000
 	sqliteWalSafetyLimit    = 100000
 )
 
-// checkpointRoutine checkpoints SQLite's WAL outside of commits. It leaves that
-// to them with synchronous=FULL: then each commit syncs the WAL, and on a disk
-// that does one thing at a time it would wait for the sync of a checkpoint. A
-// few long waits would become many shorter ones.
+// checkpointRoutine checkpoints SQLite's WAL outside of commits. If it fails it is
+// started again: commits do it until then.
 func (s *Server) checkpointRoutine(ctx context.Context) {
 	pool, ok := s.db.Client().ConnPool.(*db.SQLitePool)
 	if !ok {
 		return
 	}
-	var sync int // 2 is FULL; every connection has the same
-	if err := pool.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&sync); err != nil || sync >= 2 {
-		if err != nil && ctx.Err() == nil {
-			s.logger.Error("reading SQLite's synchronous setting; only commits will checkpoint", "error", err)
-		}
-		return
-	}
+	pool.HeldUp = func(held time.Duration, total, copied int) { logHeldUpWrites(s.logger, held, total, copied) }
 	for {
 		err := pool.KeepCheckpointed(ctx, db.CheckpointPages)
 		if ctx.Err() != nil {
@@ -1495,12 +1469,70 @@ func (s *Server) checkpointRoutine(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(checkpointRetry): // from sqliteWalSafetyLimit on commits try too, but say nothing
+		case <-time.After(checkpointRetry): // from their limit on commits try too, but say nothing
 		}
 	}
 }
 
-// checkpointRetry is how long checkpointRoutine waits after a failure.
+// walSyncRoutine has the disk write SQLite's WAL about a second after each write, beside
+// the writers, unless every commit does that or writers might have to wait for it. If it
+// fails it is started again.
+func (s *Server) walSyncRoutine(ctx context.Context) {
+	if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok {
+		keepWALSynced(ctx, s.logger, pool)
+	}
+}
+
+type walSyncer interface {
+	WALToSync(ctx context.Context) (wal string, beside bool, err error)
+	KeepSynced(ctx context.Context, wal string) error
+}
+
+func keepWALSynced(ctx context.Context, logger *slog.Logger, pool walSyncer) {
+	for said := false; ; {
+		wal, beside, err := pool.WALToSync(ctx)
+		if err == nil {
+			if wal == "" {
+				return
+			}
+			if !said {
+				logWALSync(logger, beside)
+				said = true
+			}
+			if !beside {
+				return
+			}
+			err = pool.KeepSynced(ctx, wal)
+		}
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		logger.Error("could not have the disk write SQLite's write-ahead log (WAL): until that works, a power loss can take more than the writes of the last second with it. Check the disk's health",
+			"error", err, "retryIn", checkpointRetry.String())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(checkpointRetry):
+		}
+	}
+}
+
+// logWALSync says what a power loss can cost.
+func logWALSync(logger *slog.Logger, beside bool) {
+	if beside {
+		logger.Info("the disk stores new writes about a second later: a power loss can cost those of about the last second")
+		return
+	}
+	logger.Info("the system decides when the disk stores new writes, on Linux after about half a minute: a power loss can cost those. On ext4 and XFS it would be about a second. On this file system writes might have to wait for that")
+}
+
+// logHeldUpWrites says why writes are slow.
+func logHeldUpWrites(logger *slog.Logger, held time.Duration, total, copied int) {
+	logger.Warn("writes had to wait because the disk is slower in copying SQLite's write-ahead log (WAL) into the database file than they fill it, or because a long read, like a backup, keeps it from being copied",
+		"waited", held.Round(time.Millisecond).String(), "walPages", total, "notCopiedPages", total-copied)
+}
+
+// checkpointRetry is how long checkpointRoutine and walSyncRoutine wait after a failure.
 const checkpointRetry = time.Minute
 
 // logCheckpointFailure says what a failed checkpoint means. Writes still succeed,
@@ -1529,7 +1561,7 @@ func init() {
 				return err
 			}
 			limit := sqliteWalSafetyLimit
-			if full { // checkpointRoutine doesn't run
+			if full {
 				limit = sqliteWalAutocheckpoint
 			}
 			_, err = c.Exec("PRAGMA wal_autocheckpoint="+strconv.Itoa(limit), nil)

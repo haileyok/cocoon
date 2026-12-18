@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"math"
 	"net/url"
 	"sort"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	cache "github.com/go-pkgz/expirable-cache/v3"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
@@ -278,36 +280,96 @@ func (s *Server) loadAccountApps(ctx context.Context, repo *models.RepoActor, no
 	return apps, nil
 }
 
-// pruneOauthTokens deletes OAuth tokens that can never be used again:
-// past every lifetime, or issued before the account's current session
-// version (a password reset or "sign out everywhere"). It also deletes refresh
-// replay history whose session no longer exists.
+// The conditions for a session that can never be used again: it is past every
+// lifetime, or was signed in before the account's current session version (a
+// password reset or "sign out everywhere").
+const (
+	oauthTokenTooOld  = "(created_at < ? OR updated_at < ?)"
+	oauthTokenRevoked = "session_version < (SELECT r.session_version FROM repos r WHERE r.did = oauth_tokens.sub)"
+)
+
+const (
+	// oauthPruneIDs is how many session IDs pruneOauthTokens looks at with one
+	// query, and oauthPruneBatchSize the most rows that one statement deletes.
+	oauthPruneIDs       = 1000
+	oauthPruneBatchSize = 1000
+)
+
+// pruneOauthTokens deletes the OAuth sessions that can never be used again, and
+// returns how many. It also deletes the used refresh tokens of sessions that no
+// longer exist: they only serve to notice a replay while the session does, and
+// several paths revoke a session by deleting just its row.
+//
+// To find them it has to look at every session, so it does that without the
+// write lock, a range of IDs at a time. A session can be refreshed in the
+// meantime, so what is deleted is checked again.
 func (s *Server) pruneOauthTokens(ctx context.Context, now time.Time) (int64, error) {
-	res := s.db.Exec(ctx,
-		"DELETE FROM oauth_tokens WHERE created_at < ? OR updated_at < ?",
-		nil, now.Add(-maxOauthSessionLifetime), now.Add(-maxOauthRefreshLifetime),
-	)
-	if res.Error != nil {
-		return 0, res.Error
+	var ids struct{ Oldest, OldestUsed, Newest, NewestUsed *int64 }
+	if err := s.db.Raw(ctx, `SELECT (SELECT MIN(id) FROM oauth_tokens) AS oldest, (SELECT MAX(id) FROM oauth_tokens) AS newest,
+		(SELECT MIN(oauth_token_id) FROM oauth_used_refresh_tokens) AS oldest_used,
+		(SELECT MAX(oauth_token_id) FROM oauth_used_refresh_tokens) AS newest_used`, nil).Scan(&ids).Error; err != nil {
+		return 0, err
 	}
-	n := res.RowsAffected
-
-	res = s.db.Exec(ctx,
-		"DELETE FROM oauth_tokens WHERE session_version < (SELECT r.session_version FROM repos r WHERE r.did = oauth_tokens.sub)",
-		nil,
-	)
-	if res.Error != nil {
-		return n, res.Error
+	first, last := int64(math.MaxInt64), int64(0)
+	for _, id := range []*int64{ids.Oldest, ids.OldestUsed, ids.Newest, ids.NewestUsed} {
+		if id != nil {
+			first, last = min(first, *id), max(last, *id)
+		}
 	}
-	n += res.RowsAffected
+	lifetimes := []any{now.Add(-maxOauthSessionLifetime), now.Add(-maxOauthRefreshLifetime)}
 
-	// Several paths revoke sessions by deleting them directly. Replay history
-	// is only needed while its session exists, so remove it afterward.
-	res = s.db.Exec(ctx,
-		"DELETE FROM oauth_used_refresh_tokens WHERE NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.id = oauth_used_refresh_tokens.oauth_token_id)",
-		nil,
-	)
-	return n, res.Error
+	var total int64
+	for ; first <= last; first += oauthPruneIDs {
+		end := first + oauthPruneIDs
+		var dead []int64
+		// Not one condition: the first half reads the sessions from the disk in
+		// one go, and the second then looks up their accounts all over it.
+		if err := s.db.Raw(ctx, "SELECT id FROM oauth_tokens WHERE id >= ? AND id < ? AND "+oauthTokenTooOld+
+			" UNION SELECT id FROM oauth_tokens WHERE id >= ? AND id < ? AND "+oauthTokenRevoked, nil,
+			first, end, lifetimes[0], lifetimes[1], first, end).Scan(&dead).Error; err != nil {
+			return total, err
+		}
+		if len(dead) > 0 {
+			if _, err := deleteInSteps(ctx, s.db, oauthPruneBatchSize, func(tx *db.DB, n int) (int64, error) {
+				n = min(n, len(dead))
+				if n == 0 {
+					return 0, nil
+				}
+				res := tx.Exec(ctx, "DELETE FROM oauth_tokens WHERE id IN ? AND ("+oauthTokenTooOld+" OR "+oauthTokenRevoked+")", nil,
+					dead[:n], lifetimes[0], lifetimes[1])
+				dead = dead[n:]
+				total += res.RowsAffected
+				return int64(n), res.Error
+			}); err != nil {
+				return total, err
+			}
+		}
+
+		var gone []int64
+		if err := s.db.Raw(ctx, `SELECT oauth_token_id FROM oauth_used_refresh_tokens WHERE oauth_token_id >= ? AND oauth_token_id < ?
+			EXCEPT SELECT id FROM oauth_tokens WHERE id >= ? AND id < ?`, nil, first, end, first, end).Scan(&gone).Error; err != nil {
+			return total, err
+		}
+		if err := s.deleteUsedRefreshTokens(ctx, gone); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+// deleteUsedRefreshTokens deletes the used refresh tokens of the sessions,
+// except those of a session that exists.
+func (s *Server) deleteUsedRefreshTokens(ctx context.Context, sessions []int64) error {
+	if len(sessions) == 0 {
+		return nil
+	}
+	_, err := deleteInSteps(ctx, s.db, oauthPruneBatchSize, func(tx *db.DB, n int) (int64, error) {
+		res := tx.Exec(ctx, `DELETE FROM oauth_used_refresh_tokens WHERE token_hash IN
+			(SELECT u.token_hash FROM oauth_used_refresh_tokens u WHERE u.oauth_token_id IN ?
+			AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.id = u.oauth_token_id) LIMIT ?)`, nil, sessions, n)
+		return res.RowsAffected, res.Error
+	})
+	return err
 }
 
 // pruneOauthAuthorizationRequests deletes authorization requests that can no

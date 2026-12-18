@@ -50,6 +50,19 @@ func readRepo[T any](ctx context.Context, s *Server, did string, read func() (T,
 	}
 }
 
+// readStoredBlocks is readRepo for whoever sends all blocks that are stored, or those
+// that a client names, and not just those that the head needs.
+func readStoredBlocks[T any](ctx context.Context, s *Server, did string, read func() (T, error)) (T, error) {
+	gate := s.oldBlocks.use(did)
+	_, err := s.oldBlocks.pass(ctx, gate)
+	s.oldBlocks.drop(did, gate)
+	if err != nil {
+		var none T
+		return none, err
+	}
+	return readRepo(ctx, s, did, read)
+}
+
 // pass waits until gate is open.
 func (g *repoGates) pass(ctx context.Context, gate *repoGate) (shuts int, err error) {
 	for {

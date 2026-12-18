@@ -87,18 +87,25 @@ type OauthToken struct {
 // whose session no longer exists are pruned with expired OAuth tokens.
 type OauthUsedRefreshToken struct {
 	TokenHash    string `gorm:"primaryKey"`
-	OauthTokenID uint   `gorm:"not null"`
+	OauthTokenID uint   `gorm:"not null;index"`
 }
 
 type OauthAuthorizationRequest struct {
-	gorm.Model
-	ClientId       string     `gorm:"index"`
-	ClientAuth     ClientAuth `gorm:"type:json"`
-	Parameters     ParRequest `gorm:"type:json"`
-	ExpiresAt      time.Time  `gorm:"index"`
-	DeviceId       *string
-	Sub            *string
-	SessionVersion int64 `gorm:"not null;default:0"`
+	// The columns of gorm.Model, but deleted_at without its index: PAR writes a row for
+	// whoever asks, and no query looks for deleted ones. The same goes for client_id.
+	ID         uint `gorm:"primaryKey"`
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+	DeletedAt  gorm.DeletedAt
+	ClientId   string
+	ClientAuth ClientAuth `gorm:"type:json"`
+	Parameters ParRequest `gorm:"type:json"`
+	ExpiresAt  time.Time  `gorm:"index"`
+	DeviceId   *string
+	// Sub is the account, once it has consented. The index is for ending the
+	// account's requests with its sessions, and has only the few that got there.
+	Sub            *string `gorm:"index:idx_oauth_authorization_requests_sub,where:sub IS NOT NULL"`
+	SessionVersion int64   `gorm:"not null;default:0"`
 	// Code is looked up on every token exchange. The index covers only rows
 	// with a code: anyone can add requests through PAR, and until consent
 	// they have none. A query on code = ? implies code IS NOT NULL, so SQLite

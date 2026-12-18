@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -21,26 +21,9 @@ type SpacePermissionSetResolver interface {
 
 // ResolveSpacePermissions resolves a permission set's space permissions.
 func (r *LexiconResolver) ResolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
-	key := "set:" + nsidStr
-	r.mu.Lock()
-	if e, ok := r.spaceCache[key]; ok && time.Now().Before(e.expires) {
-		r.mu.Unlock()
-		return e.permissions, e.err
-	}
-	r.mu.Unlock()
-
-	perms, err := r.resolveSpacePermissions(ctx, nsidStr)
-	ttl := r.posTTL
-	if err != nil {
-		ttl = r.negTTL
-	}
-	r.mu.Lock()
-	if r.spaceCache == nil {
-		r.spaceCache = map[string]spaceCacheEntry{}
-	}
-	r.spaceCache[key] = spaceCacheEntry{permissions: perms, err: err, expires: time.Now().Add(ttl)}
-	r.mu.Unlock()
-	return perms, err
+	return lookup(ctx, r.cache, "set:"+nsidStr, r.posTTL, r.negTTL, func() ([]*SpacePermission, error) {
+		return r.resolveSpacePermissions(ctx, nsidStr)
+	})
 }
 
 func (r *LexiconResolver) resolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
@@ -52,7 +35,8 @@ func (r *LexiconResolver) resolveSpacePermissions(ctx context.Context, nsidStr s
 	if err != nil {
 		return nil, fmt.Errorf("could not resolve permission set %q: %w", nsidStr, err)
 	}
-	data, err := lexdata.ParseJSON(record)
+	var data map[string]any
+	err = untrusted.Decode(ctx, len(record), func() (err error) { data, err = lexdata.ParseJSON(record); return err })
 	if err != nil {
 		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
 	}

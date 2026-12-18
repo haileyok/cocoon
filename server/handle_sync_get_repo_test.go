@@ -218,7 +218,7 @@ func TestGetRepoClientGone(t *testing.T) {
 	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
 		fillRepo(t, s, acct.Did, 300)
 		ctx, cancel := context.WithCancel(t.Context())
-		car := newReadAhead(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, acct.Did, "") })
+		car := s.readAheads.start(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, acct.Did, "") })
 		if _, err := car.next(); err != nil {
 			t.Fatal(err)
 		}
@@ -359,8 +359,17 @@ func TestGetRepoSinceCoversBlocksOfOlderVersions(t *testing.T) {
 		}
 		first := create("first")
 		second := create("second") // by an older version
-		if err := s.db.Exec(t.Context(), "UPDATE blocks SET rev = '3222222222222' WHERE did = ? AND rev > ?", nil, acct.Did, first).Error; err != nil {
-			t.Fatal(err)
+		for _, stmt := range []string{
+			"UPDATE blocks SET rev = '3222222222222' WHERE did = ? AND rev > ?",
+			"UPDATE repos SET written_rev = ? WHERE did = ?", // it left this behind
+		} {
+			args := []any{acct.Did, first}
+			if strings.Contains(stmt, "written_rev") {
+				args = []any{first, acct.Did}
+			}
+			if err := s.db.Exec(t.Context(), stmt, nil, args...).Error; err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := s.migrateSinceFloor(t.Context()); err != nil { // this version starts
 			t.Fatal(err)

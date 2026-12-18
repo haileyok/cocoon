@@ -63,3 +63,41 @@ func (l *keyedLocks) drop(key string, k *keyedLock) {
 		delete(l.held, key)
 	}
 }
+
+// keyedMutexes is keyedLocks made of mutexes: no wait can be given up, but with
+// several clients that write to one account they got more done. A mutex goes to
+// whoever is running, a channel to whoever is next in line. The zero value is ready.
+type keyedMutexes struct {
+	mu   sync.Mutex
+	held map[string]*keyedMutex
+}
+
+type keyedMutex struct {
+	mu    sync.Mutex
+	users int // the holder and those waiting
+}
+
+// lock takes key's lock and returns what releases it.
+func (l *keyedMutexes) lock(key string) func() {
+	l.mu.Lock()
+	k := l.held[key]
+	if k == nil {
+		k = &keyedMutex{}
+		if l.held == nil {
+			l.held = map[string]*keyedMutex{}
+		}
+		l.held[key] = k
+	}
+	k.users++
+	l.mu.Unlock()
+
+	k.mu.Lock()
+	return func() {
+		k.mu.Unlock()
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if k.users--; k.users == 0 {
+			delete(l.held, key)
+		}
+	}
+}

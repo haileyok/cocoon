@@ -3,8 +3,6 @@ package server
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -19,10 +17,8 @@ import (
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/xrpc"
-	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
-	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
 
 // proxyTarget is a service that requests can be proxied to.
@@ -283,8 +279,8 @@ func (s *Server) openUpstream(e echo.Context, target proxyTarget, aud, lxm, acce
 	}
 	req.Header.Set("Accept-Encoding", acceptEncoding)
 	req.Header.Set("User-Agent", "") // none, rather than Go's
-	if repo, ok := e.Get("repo").(*models.RepoActor); ok {
-		token, err := mintServiceToken(repo, aud, lxm)
+	if signer, ok := requestSigner(e); ok {
+		token, err := s.mintServiceToken(signer, aud, lxm)
 		if err != nil {
 			return nil, err
 		}
@@ -299,14 +295,17 @@ func (s *Server) doUpstream(req *http.Request) (*http.Response, error) {
 	if client == nil {
 		client = defaultProxyHTTPClient
 	}
-	resp, err := client.Do(req)
+	ctx, cancel := context.WithTimeout(req.Context(), proxyRequestTimeout)
+	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
+		cancel()
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
 			err = urlErr.Err // without the URL, whose query is the user's business
 		}
 		return nil, unreachable(err)
 	}
+	resp.Body = cancelBody{resp.Body, cancel}
 	if resp.StatusCode >= 400 {
 		defer resp.Body.Close()
 		return nil, readUpstreamError(resp)
@@ -314,17 +313,28 @@ func (s *Server) doUpstream(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// mintServiceToken signs a token that lets the holder act as repo's account
-// for the method lxm at the service aud, for a minute.
-func mintServiceToken(repo *models.RepoActor, aud, lxm string) (string, error) {
-	now := int(time.Now().Unix())
-	return signTokenAs(repo, aud, lxm, now, now+60)
+// cancelBody is a body that ends its request's time limit when it is closed.
+type cancelBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
 }
 
-// signTokenAs signs a token as repo's account, with times in seconds. An
+func (b cancelBody) Close() error {
+	defer b.cancel()
+	return b.ReadCloser.Close()
+}
+
+// mintServiceToken signs a token that lets the holder act as signer's account
+// for the method lxm at the service aud, for a minute.
+func (s *Server) mintServiceToken(signer tokenSigner, aud, lxm string) (string, error) {
+	now := int(time.Now().Unix())
+	return s.signTokenAs(signer, aud, lxm, now, now+60)
+}
+
+// signTokenAs signs a token as signer's account, with times in seconds. An
 // empty lxm leaves the claim out. The header has what the reference's has:
 // verifiers go by alg, and by the issuer's DID document for the curve.
-func signTokenAs(repo *models.RepoActor, aud, lxm string, iat, exp int) (string, error) {
+func (s *Server) signTokenAs(signer tokenSigner, aud, lxm string, iat, exp int) (string, error) {
 	// this is a little dumb. i should probably figure out a better way to do this, and use
 	// a single way of creating/signing jwts throughout the pds. kinda limited here because
 	// im using the atproto crypto lib for this though. will come back to it
@@ -333,7 +343,7 @@ func signTokenAs(repo *models.RepoActor, aud, lxm string, iat, exp int) (string,
 		return "", err
 	}
 	claims := map[string]any{
-		"iss": repo.Repo.Did,
+		"iss": signer.did,
 		"aud": aud,
 		"jti": uuid.NewString(),
 		"iat": iat,
@@ -347,21 +357,15 @@ func signTokenAs(repo *models.RepoActor, aud, lxm string, iat, exp int) (string,
 		return "", err
 	}
 	input := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
-	hash := sha256.Sum256([]byte(input))
-
-	sk, err := secp256k1secec.NewPrivateKey(repo.SigningKey)
+	key, err := s.signingKeys.of(signer.did, signer.key)
 	if err != nil {
 		return "", fmt.Errorf("load signing key: %w", err)
 	}
-	r, s, _, err := sk.SignRaw(rand.Reader, hash[:])
+	sig, err := key.HashAndSign([]byte(input))
 	if err != nil {
 		return "", fmt.Errorf("sign service token: %w", err)
 	}
-	var sig [64]byte
-	rb, sb := r.Bytes(), s.Bytes()
-	copy(sig[32-len(rb):], rb)
-	copy(sig[64-len(sb):], sb)
-	return input + "." + base64.RawURLEncoding.EncodeToString(sig[:]), nil
+	return input + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
 // Forward only representation and ATProto protocol headers across the proxy boundary.

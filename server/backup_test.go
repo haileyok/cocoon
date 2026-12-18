@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +38,9 @@ func TestBackupRestore(t *testing.T) {
 		files, err := os.ReadDir(tmp)
 		if err != nil || len(files) != 1 {
 			t.Errorf("expected one temporary snapshot: %v, %v", files, err)
-		} else if info, err := files[0].Info(); err != nil || info.Mode().Perm() != 0600 {
+		} else if info, err := files[0].Info(); err != nil || info.Mode().Perm() != 0700 {
+			t.Errorf("the snapshot's directory should be private: %v, %v", info, err)
+		} else if info, err := os.Stat(filepath.Join(tmp, files[0].Name(), "snapshot.db")); err != nil || info.Mode().Perm() != 0600 {
 			t.Errorf("snapshot should be private: %v, %v", info, err)
 		}
 		data, err := io.ReadAll(r.Body)
@@ -98,7 +102,7 @@ func TestBackupRoutineSlowUpload(t *testing.T) {
 				<-r.Context().Done()
 				return nil, r.Context().Err()
 			}
-			// Keep making progress across the next hourly tick.
+			// Keep making progress for more than an hour.
 			for range 3 {
 				select {
 				case <-r.Context().Done():
@@ -117,16 +121,95 @@ func TestBackupRoutineSlowUpload(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go s.backupRoutine(ctx)
-		time.Sleep(140 * time.Minute)
+		time.Sleep(280 * time.Minute)
 		synctest.Wait()
-		if len(attempts) != 3 || attempts[0] != 0 || attempts[1] != 75*time.Minute || attempts[2] != 135*time.Minute {
-			t.Errorf("upload starts: %v, want 0, 75 and 135 minutes", attempts)
+		if len(attempts) != 3 || attempts[0] != 0 || attempts[1] != 150*time.Minute || attempts[2] != 270*time.Minute {
+			t.Errorf("upload starts: %v, want 0, 150 and 270 minutes", attempts)
 		}
 		marker, err := os.ReadFile("last-backup.txt")
 		if err != nil || string(marker) != start.Add(75*time.Minute).Format(time.RFC3339Nano) {
 			t.Errorf("expected the slow backup to succeed, got %q: %v", marker, err)
 		}
 	})
+}
+
+// TestBackupTimes checks when backups start: an hour after the one before, and
+// after a break as long as that one took, whether it failed or not.
+func TestBackupTimes(t *testing.T) {
+	isolateAWSEnv(t)
+	previous := http.DefaultTransport
+	defer func() { http.DefaultTransport = previous }()
+	type upload struct {
+		minutes int
+		failed  bool
+	}
+	for _, c := range []struct {
+		name    string
+		last    int // the last good backup, minutes before the start
+		uploads []upload
+		want    []int // when each starts, in minutes
+		waits   int   // how often the log says that the next one waits
+	}{
+		{"quick", -1, []upload{{}, {}, {}}, []int{0, 60, 120}, 0},
+		{"up to half an hour", -1, []upload{{minutes: 29}, {minutes: 30}, {}}, []int{0, 60, 120}, 0},
+		{"longer", -1, []upload{{minutes: 31}, {minutes: 5}, {}}, []int{0, 62, 122}, 1},
+		{"twice longer", -1, []upload{{minutes: 55}, {minutes: 45}, {}}, []int{0, 110, 200}, 2},
+		{"failed at once", -1, []upload{{failed: true}, {failed: true}, {}}, []int{0, 60, 120}, 0},
+		{"failed after a while", -1, []upload{{minutes: 50, failed: true}, {}, {}}, []int{0, 100, 160}, 1},
+		{"after a restart", 20, []upload{{}, {minutes: 40}, {}}, []int{60, 120, 200}, 1},
+		{"after a long stop", 61, []upload{{}, {}, {}}, []int{0, 60, 120}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			s := newTestServer(t)
+			s.s3Config = &S3Config{BackupsEnabled: true, Endpoint: "http://localhost:1", Bucket: "bucket", Region: "test", AccessKey: "test", SecretKey: "test"}
+			var output bytes.Buffer
+			s.logger = slog.New(slog.NewTextHandler(&output, nil))
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				if c.last >= 0 {
+					if err := os.WriteFile(lastBackupFile, []byte(start.Add(-time.Duration(c.last)*time.Minute).Format(time.RFC3339Nano)), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var starts []int
+				http.DefaultTransport = backupTransport(func(r *http.Request) (*http.Response, error) {
+					defer r.Body.Close()
+					starts = append(starts, int(time.Since(start)/time.Minute))
+					var u upload
+					if len(starts) <= len(c.uploads) {
+						u = c.uploads[len(starts)-1]
+					}
+					select {
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					case <-time.After(time.Duration(u.minutes) * time.Minute):
+					}
+					if _, err := io.Copy(io.Discard, r.Body); err != nil {
+						return nil, err
+					}
+					status := http.StatusOK
+					if u.failed {
+						status = http.StatusForbidden // the SDK doesn't try this again
+					}
+					return &http.Response{StatusCode: status, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+				})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				go s.backupRoutine(ctx)
+				time.Sleep(time.Duration(c.want[2])*time.Minute + time.Second)
+				synctest.Wait()
+				if !slices.Equal(starts, c.want) {
+					t.Errorf("backups started after %v minutes, want %v", starts, c.want)
+				}
+				cancel()
+				synctest.Wait()
+				if n := strings.Count(output.String(), "next_backup="); n != c.waits {
+					t.Errorf("the log says %d times that the next one waits, want %d:\n%s", n, c.waits, output.String())
+				}
+			})
+		})
+	}
 }
 
 func TestBackupRejectedThenRetried(t *testing.T) {

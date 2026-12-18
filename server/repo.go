@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/Azure/go-autorest/autorest/to"
@@ -20,7 +19,6 @@ import (
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/recording_blockstore"
-	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/atmos/api/lextypes"
@@ -31,28 +29,15 @@ import (
 	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
-// openedRepo is a repo loaded at one commit: its tree, fully in memory, and
-// the clock its next commit's rev is minted from.
+// openedRepo is a repo opened at one commit: its tree and the clock its next
+// commit's rev is minted from.
 type openedRepo struct {
 	did   string
 	tree  *mst.Tree
-	data  cbor.CID // the tree root the loaded commit names
+	data  cbor.CID // the tree root the opened commit names
 	clock *atmos.TIDClock
-	// refs counts tree's leaves; nil until the first commit needs it.
-	refs repocore.LeafRefs
-	// lastWrote holds the blocks the last commit wrote. The next commit's
-	// diff reads the previous tree's changed nodes, and most of them are
-	// these, so it finds them here instead of in the database.
-	lastWrote map[cbor.CID][]byte
-}
-
-type cachedRepo struct {
-	mu   sync.Mutex
-	repo *openedRepo
-	root cbor.CID
 }
 
 type RepoMan struct {
@@ -60,8 +45,7 @@ type RepoMan struct {
 	s     *Server
 	clock *atmos.TIDClock
 
-	cacheMu sync.Mutex
-	cache   map[string]*cachedRepo
+	prefetching chan struct{} // holds the one write that prefetches
 }
 
 func NewRepoMan(s *Server) *RepoMan {
@@ -71,51 +55,9 @@ func NewRepoMan(s *Server) *RepoMan {
 		s:     s,
 		db:    s.db,
 		clock: clock,
-		cache: make(map[string]*cachedRepo),
+
+		prefetching: make(chan struct{}, 1),
 	}
-}
-
-func (rm *RepoMan) withRepo(ctx context.Context, did string, rootCid cbor.CID, fn func(r *openedRepo) (newRoot cbor.CID, err error)) error {
-	rm.cacheMu.Lock()
-	cr, ok := rm.cache[did]
-	if !ok {
-		cr = &cachedRepo{}
-		rm.cache[did] = cr
-	}
-	rm.cacheMu.Unlock()
-
-	cr.mu.Lock()
-	defer cr.mu.Unlock()
-
-	if cr.repo == nil || cr.root != rootCid {
-		bs := rm.s.getBlockstore(ctx, did)
-		r, err := openRepo(bs, rootCid, did)
-		if err != nil {
-			return err
-		}
-		cr.repo = r
-		cr.root = rootCid
-	}
-
-	// fn may have partly mutated the tree before failing, by error or by
-	// panic: drop the cached state unless it returned cleanly. Runs before
-	// the unlock above.
-	succeeded := false
-	defer func() {
-		if !succeeded {
-			cr.repo = nil
-			cr.root = cbor.CID{}
-		}
-	}()
-
-	newRoot, err := fn(cr.repo)
-	if err != nil {
-		return err
-	}
-
-	cr.root = newRoot
-	succeeded = true
-	return nil
 }
 
 type OpType string
@@ -230,12 +172,16 @@ func readRepoCommit(bs mst.BlockStore, root cbor.CID) (*arepo.Commit, error) {
 // commitRepo writes the tree's changed nodes and a new signed commit to bs,
 // and returns the commit's CID and rev.
 func commitRepo(bs mst.BlockStore, r *openedRepo, signingKey []byte) (cbor.CID, string, error) {
-	privkey, err := atcrypto.ParsePrivateK256(signingKey)
+	key, err := atcrypto.ParsePrivateK256(signingKey)
 	if err != nil {
 		return cbor.CID{}, "", fmt.Errorf("parsing signing key: %w", err)
 	}
+	return commitRepoWith(bs, r, key)
+}
+
+func commitRepoWith(bs mst.BlockStore, r *openedRepo, key atcrypto.PrivateKey) (cbor.CID, string, error) {
 	rev := r.clock.Next().String()
-	commitCid, data, err := repocore.CommitTree(bs, r.tree, r.did, rev, privkey)
+	commitCid, data, err := repocore.CommitTree(bs, r.tree, r.did, rev, key)
 	if err != nil {
 		return cbor.CID{}, "", err
 	}
@@ -349,10 +295,7 @@ func repoGoneError(e echo.Context) error {
 
 // Serializes repository mutations within this server process.
 func (s *Server) lockRepoWrite(did string) func() {
-	value, _ := s.repoWriteLocks.LoadOrStore(did, &sync.Mutex{})
-	mu := value.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	return s.repoWriteLocks.lock(did)
 }
 
 // waitForRepoWrite is lockRepoWrite with a wait that ends with ctx. It costs a
@@ -447,68 +390,45 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		writes = append(dups, writes...)
 	}
 
-	// The swap above is against the stored head. Stage any repair in memory:
-	// a rejected write or a no-op must not change that head.
-	var repair *repoRepair
-	if err := rm.withRepo(ctx, urepo.Did, rootcid, func(r *openedRepo) (cbor.CID, error) { return rootcid, nil }); err != nil {
-		if !needsRepair(err) {
-			return nil, nil, err
+	keys := make([]string, len(writes))
+	for i := range writes {
+		op := &writes[i]
+		if op.Rkey == nil { // of a create: see checkWriteKeys
+			op.Rkey = to.StringPtr(rm.clock.Next().String())
 		}
-		repair, err = rm.s.prepareRepoRepair(ctx, urepo, repairOpts{})
-		if err != nil {
-			return nil, nil, fmt.Errorf("repairing repository: %w", err)
-		}
-		rootcid = repair.head
-		urepo.Rev = repair.rev
+		keys[i] = op.Collection + "/" + *op.Rkey
 	}
 
-	// Stage blocks in memory until the whole batch is ready to commit. After
-	// a repair, read through its store, which holds the repaired tree.
-	dbs := sqlite_blockstore.NewReadOnly(ctx, urepo.Did, rm.db)
-	if repair != nil {
-		dbs = repair.dbs
-	}
-	bs := recording_blockstore.New(dbs)
-
-	// Use the signed commit for both previous-state fields, as the reference PDS
-	// does. Legacy database revisions can be malformed or stale.
-	previous, err := readRepoCommit(dbs, rootcid)
-	if err != nil {
-		return nil, nil, err
-	}
-	prevDataLink := lexLink(previous.Data)
-	var since gt.Option[string]
-	if isValidRev(previous.Rev) {
-		since = gt.Some(previous.Rev)
-	}
-
-	results := make([]ApplyWriteResult, 0, len(writes))
+	var results []ApplyWriteResult
+	var previous *arepo.Commit
 	var ops []*repocore.Op
-	var entries []models.Record
-	var newroot cbor.CID
-	var newData cbor.CID
-	var rev string
-	var removedCids []cbor.CID
+	var buf []byte
+	change := repoChange{did: urepo.Did}
 	noop := false
 
-	apply := func(r *openedRepo) (cbor.CID, error) {
+	// stage makes the commit in memory. A refused write or one that changes
+	// nothing must not change the stored head, so a repair is only staged too.
+	stage := func(w *repoWrite) error {
+		r := w.repo
+		bs := recording_blockstore.New(w.base)
+		results, ops, change.records = make([]ApplyWriteResult, 0, len(writes)), nil, make([]models.Record, 0, len(writes))
+		// Use the signed commit for both previous-state fields, as the reference PDS
+		// does. Legacy database revisions can be malformed or stale.
+		var err error
+		if previous, err = readRepoCommit(bs, w.root); err != nil {
+			return err
+		}
 		// Authorize the entire batch under the write lock before persisting blocks.
 		// Earlier operations in the batch affect whether a later write creates or updates.
 		present := make(map[string]bool)
 		for i := range writes {
 			op := &writes[i]
-			if op.Rkey == nil {
-				if op.Type != OpTypeCreate {
-					return cbor.CID{}, fmt.Errorf("invalid rkey")
-				}
-				op.Rkey = to.StringPtr(rm.clock.Next().String())
-			}
-			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
+			path := keys[i]
 			exists, seen := present[path]
 			if !seen {
 				existing, err := treeGet(r.tree, path)
 				if err != nil {
-					return cbor.CID{}, err
+					return err
 				}
 				exists = existing != nil
 			}
@@ -521,17 +441,17 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			action := actionForOpType(op.Type)
 			if authorize != nil && !op.implied {
 				if err := authorize(op.Collection, action); err != nil {
-					return cbor.CID{}, err
+					return err
 				}
 			}
 			if swapErr != nil || op.SwapRecord != nil {
 				existing, err := treeGet(r.tree, path)
 				if err != nil {
-					return cbor.CID{}, err
+					return err
 				}
 				if !skipNoop || !op.changesNothing(existing) {
 					if swapErr != nil {
-						return cbor.CID{}, swapErr
+						return swapErr
 					}
 					var current *cidutil.Key
 					at := "null"
@@ -539,45 +459,46 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 						current, at = swapKey(*existing), existing.String()
 					}
 					if !op.SwapRecord.matches(current) {
-						return cbor.CID{}, swapError("Record was at " + at)
+						return swapError("Record was at " + at)
 					}
 				}
 			}
 			switch {
 			case op.Type == OpTypeCreate && exists:
-				return cbor.CID{}, fmt.Errorf("%w: a record already exists at %s", errInvalidWrite, path)
+				return fmt.Errorf("%w: a record already exists at %s", errInvalidWrite, path)
 			case op.Type == OpTypeUpdate && !exists:
-				return cbor.CID{}, fmt.Errorf("%w: no record to update at %s", errInvalidWrite, path)
+				return fmt.Errorf("%w: no record to update at %s", errInvalidWrite, path)
 			}
 			present[path] = op.Type != OpTypeDelete
 		}
 
 		// The tree before this batch, to find the blocks the commit supersedes.
 		prevData := r.data
+		var written []cbor.CID
 
-		entries = make([]models.Record, 0, len(writes))
-		for _, op := range writes {
-			path := fmt.Sprintf("%s/%s", op.Collection, *op.Rkey)
+		for i, op := range writes {
+			path := keys[i]
 
 			switch op.Type {
 			case OpTypeCreate, OpTypeUpdate:
 				rec := op.prepared
 				if rec == nil {
 					if rec, err = prepareRecordMap(*op.Record); err != nil {
-						return cbor.CID{}, err
+						return err
 					}
 				}
 				if err := bs.PutBlock(rec.cid, rec.cbor); err != nil {
-					return cbor.CID{}, err
+					return err
 				}
+				written = append(written, rec.cid)
 
 				atpOp, err := repocore.ApplyOp(r.tree, path, &rec.cid)
 				if err != nil {
-					return cbor.CID{}, err
+					return err
 				}
 				ops = append(ops, atpOp)
 
-				entries = append(entries, models.Record{
+				change.records = append(change.records, models.Record{
 					Did:       urepo.Did,
 					CreatedAt: rm.clock.Next().String(),
 					Nsid:      op.Collection,
@@ -594,7 +515,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 				})
 			case OpTypeDelete:
 				// No Cid: indexRecords deletes the record.
-				entries = append(entries, models.Record{
+				change.records = append(change.records, models.Record{
 					Did:  urepo.Did,
 					Nsid: op.Collection,
 					Rkey: *op.Rkey,
@@ -602,7 +523,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 
 				atpOp, err := repocore.ApplyOp(r.tree, path, nil)
 				if err != nil {
-					return cbor.CID{}, err
+					return err
 				}
 				ops = append(ops, atpOp)
 
@@ -611,7 +532,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 				})
 			default:
 				// checkWriteKeys refuses these; never skip an op silently.
-				return cbor.CID{}, invalidWriteError("Action not supported: " + string(op.Type))
+				return invalidWriteError("Action not supported: " + string(op.Type))
 			}
 		}
 
@@ -620,50 +541,70 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		}) {
 			// The tree is untouched: no-op writes do not modify it.
 			noop = true
-			return rootcid, nil
+			return nil
 		}
 		// One op per path, from its value in the previous commit to its
 		// value in this one.
 		ops = repocore.NetOps(ops)
 
-		// commit and get the new root
-		var commitErr error
-		newroot, rev, commitErr = commitRepo(bs, r, urepo.SigningKey)
-		if commitErr != nil {
-			return cbor.CID{}, commitErr
-		}
-		if isValidRev(urepo.Rev) && rev <= urepo.Rev {
-			return cbor.CID{}, fmt.Errorf("repository revision cannot advance beyond %s", urepo.Rev)
-		}
-		newData = r.data
-
-		if r.refs == nil {
-			if r.refs, err = repocore.BuildLeafRefs(r.tree); err != nil {
-				return cbor.CID{}, err
-			}
-		} else {
-			r.refs.Apply(ops)
-		}
-		bs.ReadThrough(r.lastWrote)
-		removedCids, err = repocore.RemovedBlocks(bs, r.tree, r.refs, prevData, newData, rootcid, newroot, ops)
+		key, err := rm.s.signingKeys.of(urepo.Did, urepo.SigningKey)
 		if err != nil {
-			return cbor.CID{}, err
+			return fmt.Errorf("parsing signing key: %w", err)
 		}
-		wrote := bs.GetWriteLog()
-		r.lastWrote = make(map[cbor.CID][]byte, len(wrote))
-		for _, b := range wrote {
-			r.lastWrote[b.CID] = b.Data
+		newroot, rev, err := commitRepoWith(bs, r, key)
+		if err != nil {
+			return err
 		}
+		if isValidRev(w.rev) && rev <= w.rev {
+			return fmt.Errorf("repository revision cannot advance beyond %s", w.rev)
+		}
+		change.oldRoot, change.newRoot, change.rev, change.blocks = w.root, newroot, rev, bs.GetWriteLog()
+		diff, err := repocore.DiffTrees(bs, prevData, r.data, bs.Wrote)
+		if err != nil {
+			return err
+		}
+		var links repocore.LeafRefs
+		if links, change.repeats, err = w.count(bs, diff, ops, written, newroot); err != nil {
+			return err
+		}
+		if change.removed, err = repocore.Superseded(bs, diff, links, w.root, newroot, ops); err != nil {
+			return err
+		}
+		buf, err = repocore.CommitCAR(bs, newroot, r.data, ops, change.removed)
+		if err == nil && len(buf) > maxCommitBytes {
+			err = errCommitTooBig
+		}
+		return err
+	}
 
-		return newroot, nil
-	}
-	if repair != nil {
-		// Keep the uncommitted tree out of the repo cache.
-		_, err = apply(repair.repo)
-	} else {
-		err = rm.withRepo(ctx, urepo.Did, rootcid, apply)
-	}
+	// What a write needs to know about the parts of the tree that it doesn't read
+	// holds while the repo is at CheckedRev. Otherwise it reads all of it.
+	var w *repoWrite
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if err := rm.saveCheck(ctx, urepo.Did, w); err != nil {
+			rm.s.logger.Warn("could not store that a repo was checked", "did", urepo.Did, "error", err)
+		}
+	}()
+	cold, err := readsDisk(func() (err error) {
+		for whole := urepo.CheckedRev == "" || urepo.CheckedRev != urepo.Rev; ; whole = true {
+			w, err = rm.openForWrite(ctx, urepo, rootcid, whole, keys)
+			if err == nil {
+				err = stage(w)
+			}
+			if err == nil || whole || !treeUnlike(err) {
+				return err
+			}
+			rm.s.logger.Warn("a write found a part of its repo damaged and reads all of it", "did", urepo.Did, "rev", urepo.Rev, "error", err)
+		}
+	})
 	if err != nil {
+		if errors.Is(err, mst.ErrBlockNotFound) {
+			rm.s.logger.Error("a write failed, as its repo lacks a block", "did", urepo.Did, "rev", urepo.Rev, "error", err)
+		}
 		return nil, nil, err
 	}
 	if noop {
@@ -673,13 +614,10 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		return results, nil, nil
 	}
 
-	// create a buffer for dumping our new cbor into
-	buf, err := repocore.CommitCAR(bs, newroot, newData, ops, removedCids)
-	if err == nil && len(buf) > maxCommitBytes {
-		err = errCommitTooBig
-	}
-	if err != nil {
-		return nil, nil, err
+	repair := w.repair
+	var since gt.Option[string]
+	if isValidRev(previous.Rev) {
+		since = gt.Some(previous.Rev)
 	}
 
 	// create the repo ops for the firehose from the tracked operations
@@ -720,19 +658,20 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		RepoCommit: &comatproto.SyncSubscribeRepos_Commit{
 			Repo:     urepo.Did,
 			Blocks:   buf,
-			Rev:      rev,
+			Rev:      change.rev,
 			Since:    since,
-			Commit:   lexLink(newroot),
-			PrevData: gt.Some(prevDataLink),
+			Commit:   lexLink(change.newRoot),
+			PrevData: gt.Some(lexLink(previous.Data)),
 			Time:     httpclient.FormatISO8601(time.Now()),
 			Ops:      repoOps,
 			TooBig:   false,
 			Blobs:    nil, // deprecated, and always empty in the reference too
 		},
 	}
+	change.events = []*firehose.Event{event}
 	var s3Deletes []cidutil.Key
 	var carriedMissing []carriedOverMissing
-	write := func(tx *db.DB) error {
+	write := func(ctx context.Context, tx *db.DB) error {
 		var drops []models.Record
 		if repair != nil {
 			if err := repair.store(ctx, tx); err != nil {
@@ -740,36 +679,39 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			}
 			drops = repair.deletes()
 		}
-		persisted := sqlite_blockstore.New(ctx, urepo.Did, tx).AtRev(rev)
-		if err := persisted.PutMany(bs.GetWriteLog()); err != nil {
+		if err := change.storeBlocks(execIn(ctx, tx)); err != nil {
 			return err
 		}
 		var err error
-		s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, rev, entries, drops)
+		s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, change.rev, change.records, drops)
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, newroot.Bytes(), rev, urepo.Did).Error; err != nil {
+		if _, err := tx.Do(ctx, moveHeadSQL, change.newRoot.Bytes(), change.rev, change.rev, change.rev, urepo.Did); err != nil {
 			return err
 		}
-		return persisted.DeleteMany(ctx, removedCids)
+		return change.deleteBlocks(execIn(ctx, tx), tx.Client().Dialector.Name() != "sqlite")
+	}
+	if cold {
+		rm.prefetch(ctx, &change, w)
 	}
 	switch {
 	case !urepo.Active():
-		err = rm.db.Transaction(ctx, write)
+		err = rm.db.Transaction(ctx, func(tx *db.DB) error { return write(ctx, tx) })
 	case repair != nil:
 		// Relays take the repaired head from #sync, then this #commit
 		// against it. Both are stored with the write or not at all.
 		var syncEvt *firehose.Event
 		if syncEvt, err = repair.syncEvent(); err == nil {
-			err = rm.s.evtpersister.persistWith(ctx, write, syncEvt, event)
+			err = rm.s.evtpersister.persistWith(ctx, func(tx *db.DB) error { return write(ctx, tx) }, syncEvt, event)
 		}
 	default:
-		err = rm.s.evtpersister.persistWith(ctx, write, event)
+		err = rm.s.evtpersister.persistCommit(ctx, urepo.Did, change.size()+len(buf), event, write)
 	}
 	if err != nil {
 		return nil, nil, err
 	}
+	committed = true
 	if repair != nil {
 		rm.s.logRepair(repair)
 	}
@@ -782,7 +724,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		}
 	}
 
-	commit := &RepoCommit{Cid: newroot.String(), Rev: rev}
+	commit := &RepoCommit{Cid: change.newRoot.String(), Rev: change.rev}
 	for i := range results {
 		results[i].Type = to.StringPtr(*results[i].Type + "Result")
 		results[i].Commit = commit
@@ -997,51 +939,93 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 	}
 	last := ""
 	for {
-		var repo models.Repo
-		result := s.db.Client().WithContext(ctx).Select("did", "rev").Where("did > ?", last).Order("did").Limit(1).Find(&repo)
-		if result.Error != nil {
-			return result.Error
+		var accounts []olderWrite
+		if err := s.db.Raw(ctx, olderWritesQuery, nil, last).Scan(&accounts).Error; err != nil {
+			return err
 		}
-		if result.RowsAffected == 0 {
+		if len(accounts) == 0 {
 			return nil
 		}
-		last = repo.Did
-		if s.repoGates.broken(repo.Did) {
-			// Its records are a mix of two repos. settleImport indexes them.
-			continue
-		}
-		// An older build that ran after this one changed records without
-		// maintaining the index: its revision no longer matches. Rebuild it
-		// rather than trust references that may be missing.
-		var index models.PublicBlobIndex
-		found := s.db.Client().WithContext(ctx).Where("did = ?", repo.Did).Find(&index)
-		if found.Error != nil {
-			return found.Error
-		}
-		if found.RowsAffected != 0 && index.Rev != repo.Rev {
-			s.logger.Warn("public blob index is behind the repository, rebuilding", "did", repo.Did, "indexRev", index.Rev, "repoRev", repo.Rev)
-			if err := s.db.Transaction(ctx, func(tx *db.DB) error {
-				for _, model := range []any{&models.PublicBlobRef{}, &models.PublicBlobIndex{}} {
-					if err := tx.Client().WithContext(ctx).Where("did = ?", repo.Did).Delete(model).Error; err != nil {
-						return err
-					}
-				}
-				return nil
-			}); err != nil {
-				return fmt.Errorf("resetting public blob index for %s: %w", repo.Did, err)
+		done := make([]string, 0, len(accounts))
+		for _, a := range accounts {
+			last = a.Did
+			if s.repoGates.broken(a.Did) {
+				// Its records are a mix of two repos. settleImport indexes them.
+				continue
 			}
+			if err := s.catchUpPublicBlobIndex(ctx, a); err != nil {
+				return err
+			}
+			done = append(done, a.Did)
 		}
-		if err := s.preparePublicBlobIndex(ctx, repo.Did); err != nil {
-			return fmt.Errorf("indexing public blobs for %s: %w", repo.Did, err)
+		// Nothing else looks at what an older version wrote.
+		if err := s.db.Exec(ctx, "UPDATE repos SET written_rev = rev WHERE did IN ?", nil, done).Error; err != nil {
+			return err
 		}
 	}
+}
+
+// olderWrite is an account that an older version may have written to since a
+// version that knows repos.written_rev last did, or last started.
+type olderWrite struct {
+	Did, Rev string
+	IndexRev *string // nil if the account has no public blob index
+	Complete bool
+}
+
+const (
+	writtenByOlder   = "repos.written_rev IS DISTINCT FROM repos.rev"
+	olderWritesQuery = `SELECT repos.did, COALESCE(repos.rev, '') AS rev, i.rev AS index_rev, COALESCE(i.complete, false) AS complete
+		FROM repos LEFT JOIN public_blob_indices i ON i.did = repos.did
+		WHERE ` + writtenByOlder + ` AND repos.did > ? ORDER BY repos.did LIMIT 500`
+)
+
+// indexOlderWrites keeps the accounts of olderWrite in a partial index of their
+// own, so that a start which finds none reads nothing for each account. An older
+// version fills it without knowing it. PostgreSQL goes through the table once
+// instead: there an index on a column that each commit changes would keep those
+// updates from being made in place (HOT).
+//
+// The index says IS NOT, which is the same: SQLite before 3.39 can't open a
+// database whose schema says IS DISTINCT FROM.
+func (s *Server) indexOlderWrites(ctx context.Context) error {
+	if s.db.Client().Dialector.Name() == "postgres" {
+		return nil
+	}
+	return s.db.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_repos_written_by_older ON repos (did) WHERE written_rev IS NOT rev", nil).Error
+}
+
+func (s *Server) catchUpPublicBlobIndex(ctx context.Context, a olderWrite) error {
+	if a.IndexRev != nil && *a.IndexRev == a.Rev && a.Complete {
+		return nil
+	}
+	// An older build that ran after this one changed records without
+	// maintaining the index: its revision no longer matches. Rebuild it
+	// rather than trust references that may be missing.
+	if a.IndexRev != nil && *a.IndexRev != a.Rev {
+		s.logger.Warn("public blob index is behind the repository, rebuilding", "did", a.Did, "indexRev", *a.IndexRev, "repoRev", a.Rev)
+		if err := s.db.Transaction(ctx, func(tx *db.DB) error {
+			for _, model := range []any{&models.PublicBlobRef{}, &models.PublicBlobIndex{}} {
+				if err := tx.Client().WithContext(ctx).Where("did = ?", a.Did).Delete(model).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("resetting public blob index for %s: %w", a.Did, err)
+		}
+	}
+	if err := s.preparePublicBlobIndex(ctx, a.Did); err != nil {
+		return fmt.Errorf("indexing public blobs for %s: %w", a.Did, err)
+	}
+	return nil
 }
 
 // deletePublicBlobRefs takes a record out of the index and returns the blobs
 // the index had for it. In a complete index they are those in its value.
 func deletePublicBlobRefs(ctx context.Context, tx *db.DB, did, nsid, rkey string) ([]cidutil.Key, error) {
-	var texts []string
-	if err := tx.Raw(ctx, "DELETE FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ? RETURNING blob_cid", nil, did, nsid, rkey).Scan(&texts).Error; err != nil {
+	texts, err := tx.Strings(ctx, "DELETE FROM public_blob_refs WHERE did = ? AND nsid = ? AND rkey = ? RETURNING blob_cid", did, nsid, rkey)
+	if err != nil {
 		return nil, err
 	}
 	var cids []cidutil.Key
@@ -1053,6 +1037,18 @@ func deletePublicBlobRefs(ctx context.Context, tx *db.DB, did, nsid, rkey string
 		cids = append(cids, c)
 	}
 	return cids, nil
+}
+
+const storeRecordSQL = "INSERT INTO records (did, created_at, nsid, rkey, cid, backlink, value) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+	"ON CONFLICT (did, nsid, rkey) DO UPDATE SET created_at = excluded.created_at, cid = excluded.cid, backlink = excluded.backlink, value = excluded.value"
+
+// storeRecord does what gorm's Create does for a Record that may exist already.
+func storeRecord(ctx context.Context, tx *db.DB, r models.Record) error {
+	if err := r.BeforeCreate(nil); err != nil {
+		return err
+	}
+	_, err := tx.Do(ctx, storeRecordSQL, r.Did, r.CreatedAt, r.Nsid, r.Rkey, r.Cid, r.Backlink, r.Value)
+	return err
 }
 
 // addPublicBlobRefs indexes a record that is not in the index, and returns the
@@ -1074,6 +1070,11 @@ func addPublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record, rev
 	return cids, nil
 }
 
+// maxCountedRefs is how many references to a blob a write counts to correct the
+// blob's ref_count. Some accounts name the same one in every record. With more it
+// follows the commit's changes, and is at least this.
+const maxCountedRefs = 1000
+
 // indexRecords applies a commit's record changes to the records table, the
 // public blob index and blob reference counts, and frees blobs left
 // unreferenced. entries are the writes, in batch order (a Cid of "" deletes the
@@ -1094,13 +1095,12 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 	var missing []carriedOverMissing
 	// The index gets the commit's rev. This finds out on the way whether it is
 	// complete, as it is unless an older version left the account without one.
-	marked := tx.Exec(ctx, "UPDATE public_blob_indices SET rev = ? WHERE did = ? AND complete", nil, rev, did)
-	if marked.Error != nil {
-		return nil, nil, marked.Error
+	marked, err := tx.Do(ctx, "UPDATE public_blob_indices SET rev = ? WHERE did = ? AND complete", rev, did)
+	if err != nil {
+		return nil, nil, err
 	}
-	complete := marked.RowsAffected == 1
+	complete := marked == 1
 	if !complete {
-		var err error
 		if complete, err = advancePublicBlobIndex(ctx, tx, did, rev); err != nil {
 			return nil, nil, err
 		}
@@ -1144,7 +1144,7 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 		}
 		pathMissing[path] = nil
 		if entry.Cid == "" {
-			if err := tx.Delete(ctx, &entry, nil).Error; err != nil {
+			if _, err := tx.Do(ctx, "DELETE FROM records WHERE did = ? AND nsid = ? AND rkey = ?", entry.Did, entry.Nsid, entry.Rkey); err != nil {
 				return nil, nil, err
 			}
 			continue
@@ -1156,9 +1156,7 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := tx.Create(ctx, &entry, []clause.Expression{clause.OnConflict{
-			Columns: []clause.Column{{Name: "did"}, {Name: "nsid"}, {Name: "rkey"}}, UpdateAll: true,
-		}}).Error; err != nil {
+		if err := storeRecord(ctx, tx, entry); err != nil {
 			return nil, nil, err
 		}
 		for _, c := range current {
@@ -1181,11 +1179,15 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 			}
 			continue
 		}
-		var count int64
-		if err := tx.Raw(ctx, "SELECT COUNT(*) FROM public_blob_refs WHERE did = ? AND blob_cid = ?", nil, did, c.String()).Scan(&count).Error; err != nil {
+		var count int
+		if err := tx.Raw(ctx, "SELECT COUNT(*) FROM (SELECT 1 FROM public_blob_refs WHERE did = ? AND blob_cid = ? LIMIT ?) AS refs", nil, did, c.String(), maxCountedRefs).Scan(&count).Error; err != nil {
 			return nil, nil, err
 		}
-		if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ? WHERE did = ? AND cid = ?", nil, count, did, c.Bytes()).Error; err != nil {
+		refs := gorm.Expr("?", count)
+		if count == maxCountedRefs { // or more
+			refs = gorm.Expr("CASE WHEN ref_count + ? > ? THEN ref_count + ? ELSE ? END", delta, count, delta, count)
+		}
+		if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ? WHERE did = ? AND cid = ?", nil, refs, did, c.Bytes()).Error; err != nil {
 			return nil, nil, err
 		}
 		// As in the reference PDS, keep uploads named by any create or
@@ -1194,11 +1196,9 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 			continue
 		}
 		// A blob a space record still names keeps its bytes.
-		var inSpaces int64
-		if err := tx.Raw(ctx, "SELECT COUNT(*) FROM space_record_blobs WHERE did = ? AND blob_cid = ?", nil, did, c.String()).Scan(&inSpaces).Error; err != nil {
+		if inSpaces, err := blobInSpaces(tx.Client().WithContext(ctx), did, c.String()); err != nil {
 			return nil, nil, err
-		}
-		if inSpaces > 0 {
+		} else if inSpaces {
 			continue
 		}
 		inS3, err := deleteUnreferencedBlob(tx.Client(), did, c)

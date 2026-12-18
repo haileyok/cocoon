@@ -208,8 +208,8 @@ func ReadNode(store mst.BlockStore, c cbor.CID) (*Node, error) {
 	return &Node{CID: c, Data: nd, Keys: keys}, nil
 }
 
-// children returns a node's child CIDs, left first.
-func (n *Node) children() []cbor.CID {
+// Children returns a node's child CIDs, left first.
+func (n *Node) Children() []cbor.CID {
 	var out []cbor.CID
 	if n.Data.Left.HasVal() {
 		out = append(out, n.Data.Left.Val())
@@ -327,7 +327,7 @@ func WalkNodes(store mst.BlockStore, root cbor.CID, node func(cbor.CID), leaf fu
 				leaf(n.Keys[i], e.Value)
 			}
 		}
-		for _, ch := range n.children() {
+		for _, ch := range n.Children() {
 			stack = append(stack, item{ch, it.depth + 1})
 		}
 	}
@@ -375,7 +375,7 @@ func DiffTrees(store mst.BlockStore, prevRoot, currRoot cbor.CID, wrote func(cbo
 		if err != nil {
 			return nil, err
 		}
-		for _, ch := range n.children() {
+		for _, ch := range n.Children() {
 			stack = append(stack, item{ch, it.depth + 1})
 		}
 	}
@@ -399,7 +399,7 @@ func DiffTrees(store mst.BlockStore, prevRoot, currRoot cbor.CID, wrote func(cbo
 		for _, e := range n.Data.Entries {
 			d.RemovedLeaves = append(d.RemovedLeaves, e.Value)
 		}
-		for _, ch := range n.children() {
+		for _, ch := range n.Children() {
 			stack = append(stack, item{ch, it.depth + 1})
 		}
 	}
