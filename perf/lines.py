@@ -11,7 +11,10 @@ pages back in between, and the runs didn't do the same work.
 
 A run counts only if the sibling threads of the server's cores were at most 10% busy. CPU time
 per request, and what is made of it, comes from all such runs, also in rounds whose rates don't
-count: others on the machine change it far less than the rate."""
+count: others on the machine change it far less than the rate.
+
+A ratio is taken within each round, and the one in the middle is shown. If there is no round in
+which both runs count, it comes from all rounds and is marked with +."""
 import collections, glob, json, math, os, statistics, sys
 
 d, ref = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "ref"
@@ -66,9 +69,11 @@ for name, clients, label in {k for js in rounds.values() for k in js}:
 for rep in sorted(rounds):
     for k, j in rounds[rep].items():
         if (rep, *k[:2]) not in uneven and not busy(k, rep):
+            j["round"] = rep
             allRuns[k].append(j)
             if rep in counted:
                 runs[k].append(j)
+counts = {id(runs): {k: {j["round"] for j in js} for k, js in runs.items()}, id(allRuns): {k: {j["round"] for j in js} for k, js in allRuns.items()}}
 weak = set()  # what has no run that counts, and is shown with those that don't
 for k in {k for js in rounds.values() for k in js}:
     if not runs[k]:
@@ -97,6 +102,24 @@ def figures(js, allJs):
     return out
 
 
+pooled = False
+
+
+def beside_ref(k, which, value):
+    """The ratio of value to the reference's, the middle one of the rounds in which both runs count."""
+    global pooled
+    a, b = (*k[:2], ref), k
+    if k[2] == ref:
+        return ""
+    both = [rep for rep in counts[id(which)].get(a, set()) & counts[id(which)].get(b, set())]
+    every = [rep for rep in rounds if a in rounds[rep] and b in rounds[rep]]
+    of = [value(rounds[rep][b]) / value(rounds[rep][a]) for rep in both or every if value(rounds[rep][a]) and value(rounds[rep][b])]
+    if not of:
+        return ""
+    pooled = pooled or not both
+    return f"**{statistics.median(of):.1f}**{'' if both else '+'}"
+
+
 num = lambda x: f"{x:,.0f}" if x >= 100 else f"{x:.1f}" if x >= 10 else f"{x:.2f}" if x >= 0.1 else f"{x:.3f}"
 print("| request | clients | build | per s | times ref | CPU ms | CPU ratio | p50 ms | p99 ms | max ms | core busy | KB an answer | GC % | spread % | runs for the rate, for the CPU time |")
 print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
@@ -105,8 +128,6 @@ fans = [k for k in order if any("fanout.deliveriesPerSec" in (j.get("extra") or 
 for name, clients in order:
     if (name, clients) in fans:
         continue
-    base = runs.get((name, clients, ref))
-    base = base and figures(base, allRuns[name, clients, ref])
     for l in labels:
         js = runs.get((name, clients, l))
         if not js:
@@ -116,8 +137,8 @@ for name, clients in order:
         except (ValueError, ZeroDivisionError, KeyError) as e:
             print(f"| {name} | {clients} | {l} | nothing ({e!r}) |" + " |" * 11)
             continue
-        ratio = lambda a, b: f"**{a / b:.1f}**" if base and l != ref and a and b else ""
-        print(f"| {name} | {clients} | {l}{'*' if (name, clients, l) in weak else ''} | {num(f['rate'])} | {ratio(f['rate'], base and base['rate'])} | {num(f['cpu'])} | {ratio(base['cpu'], f['cpu']) if base else ''} "
+        k = name, clients, l
+        print(f"| {name} | {clients} | {l}{'*' if (name, clients, l) in weak else ''} | {num(f['rate'])} | {beside_ref(k, runs, lambda j: j['okPerSec'])} | {num(f['cpu'])} | {beside_ref(k, allRuns, lambda j: 1 / max(j['server']['cpuMsPerOp'], 1e-9))} "
               f"| {num(f['p50'])} | {num(f['p99'])} | {num(f['max'])} | {f['cores']:.2f} | {num(f['kb'])} | {f['gc']:.1f} | {f['spread']:.0f} | {f['n']} |")
         if f["errors"]:
             errors.append(f"{name} {clients} {l}: {f['errors']} errors, " + str([m for j in js for o in j["ops"] for m in (o.get("errorMsgs") or {}).items()][:2]))
@@ -125,15 +146,15 @@ if fans:
     print("\n| consumers | build | writes per s | times ref | events per s | times ref | CPU us an event | CPU ratio | delay p50 ms | p99 ms | max ms | core busy | lost | runs |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 for name, clients in fans:
-    base = None
     for l in labels:
         js = runs.get((name, clients, l))
         if not js:
             continue
         x = lambda k: statistics.median([j["extra"].get("fanout." + k, 0) for j in js])
         f = [statistics.median([j["okPerSec"] for j in js]), x("deliveriesPerSec"), x("cpuUsPerDelivery")]
-        base = f if l == ref else base
-        by = [f"**{v:.1f}**" if base and l != ref else "" for v in ((f[0] / base[0], f[1] / base[1], base[2] / f[2]) if base and min(*base, *f) else (0, 0, 0))]
+        of = lambda n: lambda j: j["extra"].get("fanout." + n, 0)
+        k = name, clients, l
+        by = [beside_ref(k, runs, lambda j: j["okPerSec"]), beside_ref(k, runs, of("deliveriesPerSec")), beside_ref(k, allRuns, lambda j: 1 / max(of("cpuUsPerDelivery")(j), 1e-9))]
         print(f"| {name} | {l} | {num(f[0])} | {by[0]} | {num(f[1])} | {by[1]} | {num(f[2])} | {by[2]} | {num(x('lagMs.p50'))} | {num(x('lagMs.p99'))} | {num(x('lagMs.max'))} "
               f"| {statistics.median([j['server']['cpuCores'] for j in js]):.2f} | {sum(sum((j['extra'].get('fanout.lostConsumers') or {}).values()) for j in js)} | {len(js)} |")
         errors += [f"{name} {l}: {j['totalErrors']} errors" for j in js if j["totalErrors"]]
@@ -141,6 +162,8 @@ print()
 print("\n".join(errors) or "0 errors")
 if weak:
     print("\n* No run of these counts, or only for the CPU time. Shown is what there is.")
+if pooled:
+    print("\n+ There is no round in which both runs count. The ratio is the middle one of all rounds.")
 print("\nThe machine in each round: the median of all lines, and the worst.\n")
 print("| round | load | clock MHz | all disks write MB/s | ms a flush | MB read twice | siblings busy % | runs left out for that | same build, CPU time | same build, rate | differs by % in the line in the middle | counts |")
 print("|---|---|---|---|---|---|---|---|---|---|---|---|")
