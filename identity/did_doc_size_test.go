@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/untrusted"
@@ -197,4 +198,38 @@ func TestLargeDocumentsWaitForAPlace(t *testing.T) {
 		_, err := p.FetchDoc(ctx, "did:web:b.example.com")
 		return err
 	})
+}
+
+// What is kept of a document runs out after five minutes, and its text counts too.
+func TestDocumentsRunOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const did, service = "did:web:a.example.com", "did:web:b.example.com"
+		mc := NewMemCache(10, service+"#svc")
+		for _, name := range []string{did, service} {
+			_ = mc.PutDoc(name, &DidDoc{Id: name})
+		}
+		time.Sleep(4 * time.Minute)
+		for _, name := range []string{did, service} {
+			if _, ok := mc.GetDoc(name); !ok {
+				t.Errorf("%s is gone after 4 minutes", name)
+			}
+		}
+		time.Sleep(2 * time.Minute)
+		for _, name := range []string{did, service} {
+			if _, ok := mc.GetDoc(name); ok {
+				t.Errorf("%s is there after 6 minutes", name)
+			}
+		}
+		time.Sleep(time.Minute) // until nothing is kept
+	})
+	var small, large DidDoc
+	if err := json.Unmarshal([]byte(`{"id":"did:web:a.example.com"}`), &small); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"id":"did:web:a.example.com","x":"`+strings.Repeat("a", 10_000)+`"}`), &large); err != nil {
+		t.Fatal(err)
+	}
+	if n := large.memory() - small.memory(); n < 10_000 {
+		t.Errorf("10,000 bytes of text count as %d", n)
+	}
 }

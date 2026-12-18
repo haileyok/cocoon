@@ -2,14 +2,17 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/haileyok/cocoon/internal/untrusted/untrustedtest"
+	"github.com/haileyok/cocoon/oauth/oautherr"
 )
 
 // clientSites is a manager for clients whose metadata has the members of metadata, and
@@ -62,6 +65,7 @@ func TestClientsKeepLittleMemory(t *testing.T) {
 		{"a key with many members", 3, asPrivate + `,"jwks":{"keys":[` + ecKey(`,"z":`+list("{}", large)) + `]}`, ""},
 		{"a published key with many members", 3, ownKeys, `{"keys":[` + ecKey(`,"z":`+list("{}", large)) + `]}`},
 		{"many that are not so large", 200, asPrivate + `,"jwks":{"keys":[` + ecKey(`,"z":`+list(`"a"`, small)) + `]}`, ""},
+		{"many that are just small enough", 300, asPublic + `,"client_name":"` + strings.Repeat("a", 120_000) + `"`, ""},
 	} {
 		m, _ := clientSites(tt.metadata, tt.jwks)
 		before := heapInUse()
@@ -136,26 +140,30 @@ func TestLargeClientsWaitForAPlace(t *testing.T) {
 // Nobody is told all that is wrong with a document that has nothing right.
 func TestClientErrorsAreShort(t *testing.T) {
 	long := strings.Repeat("a", 400_000)
-	for _, tt := range []struct{ metadata, jwks, want string }{
-		{asPublic + `,"contacts":` + list("1", 400_000), "", `Validation of "contacts.0" failed with error: Expected string, received number Validation of "contacts.1" failed`},
-		{asPublic + `,"scope":"atproto ` + long + " " + long[:50_000] + `é"`, "", ""},
-		{asPublic + `,"grant_types":["authorization_code","` + long + `"]`, "", ""},
-		{ownKeys, `{"keys":` + list("1", 400_000) + `,"keys":"` + long + `"}`, ""},
+	for _, tt := range []struct{ metadata, code, want string }{
+		{asPublic + `,"contacts":` + list("1", 400_000), oautherr.InvalidClientMetadata, `Unable to obtain client metadata for "https://a.apps.dev/m.json": Validation of "contacts.0" failed with error: Expected string, received number Validation of "contacts.1" failed`},
+		{asPublic + `,"redirect_uris":["https://user:pw@HOST/` + long + `"]`, oautherr.InvalidRedirectURI, "Redirect URI https://user:pw@a.apps.dev/aaa"},
+		{asPublic + `,"scope":"atproto ` + long[:200_000] + " " + long[:200_000] + `"`, oautherr.InvalidClientMetadata, `Duplicate scope "aaa`},
 	} {
-		m, _ := clientSites(tt.metadata, tt.jwks)
+		m, _ := clientSites(tt.metadata, "")
 		_, err := m.GetClient(t.Context(), "https://a.apps.dev/m.json")
-		if tt.want == "" && err == nil {
-			continue // not a mistake
-		}
-		if err == nil || len(err.Error()) > 10_000 || !strings.Contains(err.Error(), tt.want) {
+		var oe *oautherr.Error
+		if !errors.As(err, &oe) || oe.Code != tt.code || !strings.HasPrefix(oe.Description, tt.want) || len(oe.Description) > 5000 || len(err.Error()) > 10_000 {
 			text := fmt.Sprint(err)
 			t.Errorf("%d bytes: %.500s", len(text), text)
 		}
 	}
 	// The reference stops at a URL that can't be parsed, also at one after many mistakes.
-	m, _ := clientSites(asPublic+`,"contacts":`+list("1", 10_000)+`,"redirect_uris":["https://[",1]`, "")
+	m, _ := clientSites(asPublic+`,"redirect_uris":[`+strings.Repeat("1,", 10_000)+`"https://["]`, "")
 	if _, err := m.GetClient(t.Context(), "https://a.apps.dev/m.json"); err == nil || !strings.HasSuffix(err.Error(), ": Invalid URL") {
 		t.Errorf("got %.500v", err)
+	}
+	if s := shortText("a" + strings.Repeat("é", 3000)); !utf8.ValidString(s) || len(s) < maxErrorText || len(s) > maxErrorText+3 {
+		t.Errorf("cut to %d bytes, ending in %q", len(s), s[len(s)-6:])
+	}
+	// Their text isn't even made.
+	if n := len(schemaError(make([]issue, 100_000)).Error()); n > 5000 {
+		t.Errorf("%d bytes for 100,000 mistakes", n)
 	}
 	// And all that is wrong with an ordinary one is said.
 	m, _ = clientSites(asPublic+`,"contacts":`+list("1", 60), "")

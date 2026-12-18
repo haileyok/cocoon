@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/haileyok/cocoon/internal/logging"
 	"github.com/haileyok/cocoon/internal/untrusted/untrustedtest"
@@ -109,5 +111,34 @@ func TestAttestingClientsKeepLittleMemory(t *testing.T) {
 	untrustedtest.NeedsPlace(t, "a large document", func(ctx context.Context) error {
 		_, err := cachedClientDocument(ctx, func(context.Context, string) ([]byte, error) { return large, nil }, clients.metadata, "a", parseAttestingClient)
 		return err
+	})
+}
+
+// One that can't be read is fetched again the next time, so that its author can put it
+// right, and one that can be read after an hour.
+func TestAttestingClientsAreFetchedAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var clients attestationClients
+		clients.init()
+		doc, asked := `{"redirect_uris":[]}`, 0
+		get := func() error {
+			_, err := cachedClientDocument(t.Context(), func(context.Context, string) ([]byte, error) { asked++; return []byte(doc), nil }, clients.metadata, "a", parseAttestingClient)
+			return err
+		}
+		expect := func(when string, bad bool, want int) {
+			t.Helper()
+			if err := get(); (err != nil) != bad || asked != want {
+				t.Errorf("%s: %v, fetched %d times, want %d", when, err, asked, want)
+			}
+		}
+		expect("a bad one", true, 1)
+		expect("a bad one again", true, 2)
+		doc = `{"redirect_uris":["https://a.dev/cb"]}`
+		expect("put right", false, 3)
+		time.Sleep(59 * time.Minute)
+		expect("within the hour", false, 3)
+		time.Sleep(2 * time.Minute)
+		expect("after it", false, 4)
+		time.Sleep(2 * time.Hour) // until nothing is kept
 	})
 }

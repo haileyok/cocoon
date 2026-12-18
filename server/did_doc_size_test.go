@@ -131,12 +131,10 @@ func TestConfiguredServicesStay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, did := range services {
+		fetch(did)
+	}
 	for i := range 1000 { // more than there is room for
-		if i%500 == 0 {
-			for _, did := range services {
-				fetch(did)
-			}
-		}
 		fetch("did:plc:" + strings.NewReplacer("0", "a", "1", "b", "8", "c", "9", "d").Replace(fmt.Sprintf("%024d", i)))
 	}
 	for _, did := range services {
