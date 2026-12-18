@@ -1262,6 +1262,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
 	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
 	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.accountDeletionRoutine(routinesCtx) })
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })

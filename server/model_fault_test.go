@@ -242,7 +242,7 @@ func (w *world) interrupted(op mOp, at int, mode faultMode) (hit, how, violation
 	w.must(w.s.settleImports(context.Background()), "settle imports")
 	before := w.save()
 	// A deletion may have left rows that nothing reads, for
-	// accountCleanupRoutine to remove.
+	// accountDeletionRoutine to remove.
 	w.must(w.s.finishAccountDeletions(context.Background()), "finish deletions")
 
 	nothing := w.try(func() { w.expectEvents(nil); w.checkAll() })

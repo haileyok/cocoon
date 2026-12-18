@@ -181,8 +181,12 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 			return nil, errDidHasAccount()
 		}
 		// The DID may have had an account here, whose deletion didn't finish.
-		unlockRepo := s.lockRepoWrite(request.Did)
-		err := s.finishAccountDeletion(ctx, request.Did)
+		// It may still be going on.
+		unlockRepo, err := s.waitForRepoWrite(ctx, request.Did)
+		if err != nil {
+			return nil, err
+		}
+		err = s.finishAccountDeletion(ctx, request.Did)
 		unlockRepo()
 		if err != nil {
 			return nil, fmt.Errorf("finishing the deletion of %s's last account: %w", request.Did, err)

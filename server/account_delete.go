@@ -31,9 +31,15 @@ import (
 //
 // Once the first is done the account doesn't exist. Only a request that began
 // before can still come upon what is left, so getRepo looks for the account in
-// the statement that reads its blocks. If the second is interrupted,
-// accountCleanupRoutine does it again, or createAccount does if the DID comes
+// the statement that reads its blocks. The second makes way for all other writers
+// (see deleteInSteps), and can take long. If it is interrupted,
+// accountDeletionRoutine does it again, or createAccount does if the DID comes
 // back first.
+
+// deletionAnswerWait is how long the answer to a deletion waits for the second step.
+// The first is all that the client has to know of. A variable, so that tests can make it
+// short.
+var deletionAnswerWait = 10 * time.Second
 
 // deleteAccount removes an account. allowed, unless it is nil, is asked about
 // the account as it is when it is removed, and says why it can't be. Without
@@ -46,7 +52,12 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 	// Deletion must serialize with lazy index backfill and blob publication,
 	// not just ordinary repository writes, and with the DID's return.
 	unlock := s.lockRepoWrite(did)
-	defer unlock()
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			unlock()
+		}
+	}()
 
 	var repo models.Repo
 	if allowed != nil {
@@ -83,12 +94,22 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 
 	s.openRepo(did)
 
-	if err := s.finishAccountDeletion(ctx, did); err != nil {
-		s.logger.Error("removing what a deleted account left; will try again", "did", did, "error", err)
-	}
-	// There can be thousands. If this stops halfway, the hourly cleanup does it.
-	if err := s.deleteUsedRefreshTokens(ctx, sessions); err != nil {
-		s.logger.Error("removing the used refresh tokens of a deleted account; will try again", "did", did, "error", err)
+	handedOver = true
+	cleaned := make(chan struct{})
+	go func() {
+		defer close(cleaned)
+		defer unlock()
+		if err := s.finishAccountDeletion(ctx, did); err != nil {
+			s.logger.Error("removing what a deleted account left; will try again", "did", did, "error", err)
+		}
+		// There can be thousands. If this stops halfway, the hourly cleanup does it.
+		if err := s.deleteUsedRefreshTokens(ctx, sessions); err != nil {
+			s.logger.Error("removing the used refresh tokens of a deleted account; will try again", "did", did, "error", err)
+		}
+	}()
+	select {
+	case <-cleaned:
+	case <-time.After(deletionAnswerWait):
 	}
 	return nil
 }
@@ -242,6 +263,23 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 	return conn.Exec("DELETE FROM account_deletions WHERE did = ?", did).Error
 }
 
+// accountDeletionRoutine removes what deleted accounts left, if the server stopped or
+// something failed before that was done.
+func (s *Server) accountDeletionRoutine(ctx context.Context) {
+	ticker := time.NewTicker(accountCleanupInterval)
+	defer ticker.Stop()
+	for {
+		if err := s.finishAccountDeletions(ctx); err != nil && ctx.Err() == nil {
+			s.logger.Error("finishing interrupted account deletions", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 // finishAccountDeletions finishes the deletions that were interrupted.
 func (s *Server) finishAccountDeletions(ctx context.Context) error {
 	var dids []string
@@ -250,10 +288,10 @@ func (s *Server) finishAccountDeletions(ctx context.Context) error {
 	}
 	var errs []error
 	for _, did := range dids {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		unlock, err := s.waitForRepoWrite(ctx, did)
+		if err != nil {
+			return err
 		}
-		unlock := s.lockRepoWrite(did)
 		if err := s.finishAccountDeletion(ctx, did); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", did, err))
 		}

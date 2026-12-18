@@ -339,8 +339,8 @@ func TestImportWaitsForCheckpoints(t *testing.T) {
 	for _, stuck := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stuck=%v", stuck), func(t *testing.T) {
 			defer fatalFailure(t)
-			oldPages, oldWait := importWALPages, importCheckpointWait
-			defer func() { importWALPages, importCheckpointWait = oldPages, oldWait }()
+			oldPages, oldWait := patientWALPages, importCheckpointWait
+			defer func() { patientWALPages, importCheckpointWait = oldPages, oldWait }()
 			if stuck {
 				importCheckpointWait = 200 * time.Millisecond
 			}
@@ -377,20 +377,20 @@ func TestImportWaitsForCheckpoints(t *testing.T) {
 			}()
 			car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
 			answer := make(chan *reply, 1)
-			importWALPages = int(walPages()) + 20 // the import writes about 80
+			patientWALPages = int(walPages()) + 20 // the import writes about 80
 			go func() { answer <- w.session(t.Context(), a, importRequest(car)) }()
 			var got *reply
 			if stuck {
 				got = <-answer // it doesn't wait forever
 			} else {
-				eventually(t, "the WAL is as long as an import may make it", func() bool { return walPages() >= int64(importWALPages) })
+				eventually(t, "the WAL is as long as an import may make it", func() bool { return walPages() >= int64(patientWALPages) })
 				select {
 				case got = <-answer:
 					t.Errorf("did not wait: %s", got)
 				case <-time.After(500 * time.Millisecond):
 				}
-				if n := walPages(); n > int64(importWALPages)+30 {
-					t.Errorf("the WAL has %d pages, want %d and one transaction's", n, importWALPages)
+				if n := walPages(); n > int64(patientWALPages)+30 {
+					t.Errorf("the WAL has %d pages, want %d and one transaction's", n, patientWALPages)
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
