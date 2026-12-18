@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -278,38 +280,63 @@ type sessionClaims struct {
 func (c *sessionClaims) isRefresh() bool { return c.Scope == refreshScope }
 
 func (s *Server) signSessionTokens(sess *models.Session, refreshID string, now time.Time) (*Session, error) {
-	access, err := s.signSessionToken(jwt.MapClaims{
-		"scope": sess.Scope,
-		"aud":   s.config.Did,
-		"sub":   sess.Did,
-		"iat":   now.Unix(),
-		"exp":   now.Add(accessTokenLifetime).Unix(),
-		"sid":   sess.ID,
-	})
+	claims := issuedClaims{
+		Audience:  s.config.Did,
+		ExpiresAt: now.Add(accessTokenLifetime).Unix(),
+		IssuedAt:  now.Unix(),
+		Scope:     sess.Scope,
+		SessionID: sess.ID,
+		Subject:   sess.Did,
+	}
+	access, err := s.signToken(s.publicKid, claims)
 	if err != nil {
 		return nil, err
 	}
-	refresh, err := s.signSessionToken(jwt.MapClaims{
-		"scope": refreshScope,
-		"aud":   s.config.Did,
-		"sub":   sess.Did,
-		"iat":   now.Unix(),
-		"exp":   now.Add(refreshTokenLifetime).Unix(),
-		"sid":   sess.ID,
-		"jti":   refreshID,
-	})
+	claims.ExpiresAt = now.Add(refreshTokenLifetime).Unix()
+	claims.Scope = refreshScope
+	claims.TokenID = refreshID
+	refresh, err := s.signToken("", claims)
 	if err != nil {
 		return nil, err
 	}
 	return &Session{AccessToken: access, RefreshToken: refresh}, nil
 }
 
-func (s *Server) signSessionToken(claims jwt.MapClaims) (string, error) {
-	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
-	if claims["scope"] != refreshScope {
-		token.Header["kid"] = s.publicKid
+// issuedClaims is what a session token says, in the order of the names.
+type issuedClaims struct {
+	Audience  string `json:"aud"`
+	ExpiresAt int64  `json:"exp"`
+	IssuedAt  int64  `json:"iat"`
+	TokenID   string `json:"jti,omitempty"`
+	Scope     string `json:"scope"`
+	SessionID string `json:"sid"`
+	Subject   string `json:"sub"`
+}
+
+// signToken signs a JWT, naming the key unless kid is empty. jwt.Token wants
+// maps for this, which take three times as long to write as structs.
+func (s *Server) signToken(kid string, claims any) (string, error) {
+	header := struct {
+		Algorithm string `json:"alg"`
+		KeyID     string `json:"kid,omitempty"`
+		Type      string `json:"typ"`
+	}{jwt.SigningMethodES256.Alg(), kid, "JWT"}
+	var text []byte
+	for i, part := range []any{header, claims} {
+		b, err := json.Marshal(part)
+		if err != nil {
+			return "", err
+		}
+		if i > 0 {
+			text = append(text, '.')
+		}
+		text = base64.RawURLEncoding.AppendEncode(text, b)
 	}
-	return token.SignedString(s.privateKey)
+	signature, err := jwt.SigningMethodES256.Sign(string(text), s.privateKey)
+	if err != nil {
+		return "", err
+	}
+	return string(text) + "." + signature, nil
 }
 
 // parseSessionToken checks that this server signed a session token, and reads
