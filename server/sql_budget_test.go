@@ -155,8 +155,8 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.repo.deleteRecord":                     {stmts: 14, locks: 1, loops: 0}, // reads nodes and the count of the record's links
 	"POST /xrpc/com.atproto.repo.deleteRecord (missing)":           {stmts: 4, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.repo.applyWrites":                      {stmts: 34, locks: 1, loops: 2}, // one of the records has the content of another
-	"POST /xrpc/com.atproto.repo.uploadBlob":                       {stmts: 11, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.repo.uploadBlob (again)":               {stmts: 11, locks: 3, loops: 0},
+	"POST /xrpc/com.atproto.repo.uploadBlob":                       {stmts: 6, locks: 1, loops: 0},
+	"POST /xrpc/com.atproto.repo.uploadBlob (again)":               {stmts: 6, locks: 3, loops: 0},
 	"POST /xrpc/com.atproto.repo.importRepo":                       {stmts: 36, locks: 7, loops: 0}, // in steps: see storeImport
 	"POST /xrpc/app.bsky.actor.putPreferences":                     {stmts: 5, locks: 1, loops: 0},
 	"GET /xrpc/com.atproto.space.listSpaces":                       {stmts: 2, locks: 0, loops: 0},

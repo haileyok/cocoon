@@ -127,7 +127,7 @@ COCOON_DB_NAME="/data/cocoon/cocoon.db"
 COCOON_SQLITE_SYNCHRONOUS_FULL=true
 ```
 
-> **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB, and while a backup runs it grows by everything that is written meanwhile. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
+> **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB (from 225 MB on, writes may have to wait for the disk if it can't keep up), and while a backup runs it grows by everything that is written meanwhile. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
 
 > **Note**: When using PostgreSQL, database backups to S3 are not handled by Cocoon. Use `pg_dump` or your database provider's backup solution instead.
 
@@ -208,11 +208,12 @@ file by default, including requests without a Content-Length header. This
 matches the limit the official PDS installer configures, which leaves room for
 video uploads forwarded by the video service. Set `COCOON_BLOB_UPLOAD_LIMIT` or `--blob-upload-limit`
 to a positive byte count to change it; zero uses the default and negative values
-are rejected. Larger uploads return `BlobTooLarge`. This setting does not apply
+are rejected. Larger uploads return `PayloadTooLarge`. This setting does not apply
 to Spaces uploads or repository imports.
 
-Uploads spool to temporary files before persistence, so allow temporary disk
-space for concurrent uploads. Database-backed blob metadata and parts commit
+An upload of more than 1 MB, and every one that goes to S3, is kept in a
+temporary file until all of it has arrived, so allow temporary disk space for
+concurrent uploads. Database-backed blob metadata and parts commit
 together. S3 objects are not deleted on failure: a lost upload or commit
 acknowledgment could otherwise cause a successful upload to be deleted.
 Failed S3 publication can therefore leave an unreferenced object. This is not
