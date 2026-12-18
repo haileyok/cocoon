@@ -46,6 +46,7 @@ type config struct {
 	metrics     string
 	wal         string
 	window      string
+	keep        string
 	signOnce    bool
 }
 
@@ -75,6 +76,7 @@ func main() {
 	flag.StringVar(&cfg.wal, "wal", "", "SQLite WAL to report the peak size of, for -server-pid")
 	flag.StringVar(&cfg.window, "window", "", "when the measured time starts, write \"SERVER-PID SECONDS OUT\" to this file, for instructions.sh")
 	flag.BoolVar(&cfg.signOnce, "sign-once", false, "spaces/mixed: sign once per credential and repo and send that with each request, as the reference's client does, instead of signing each request")
+	flag.StringVar(&cfg.keep, "keep", "", "pt:refresh, pt:oauth: take the sessions that the run before left in this file, and leave them there again, for several runs on one server")
 	flag.Parse()
 
 	seed, err := pclient.LoadSeed(cfg.seedPath)
@@ -140,6 +142,9 @@ func main() {
 		used = watch.stop(ok)
 	}
 	<-done
+	if err := lg.writeKept(); err != nil {
+		log.Fatalf("keep: %v", err)
+	}
 	sum := lg.stats.summary(cfg, elapsed)
 	sum.Server = used
 	lg.extra(sum)
@@ -492,6 +497,7 @@ type summary struct {
 	TotalOK     int64       `json:"totalOk"`
 	TotalErrors int64       `json:"totalErrors"`
 	OKPerSec    float64     `json:"okPerSec"`
+	All         opSummary   `json:"all"` // of every operation
 	Ops         []opSummary `json:"ops"`
 	// CutOff requests had no answer when the run ended; the longest had waited
 	// CutOffMaxMs. They are in no percentile.
@@ -522,6 +528,7 @@ func (s *stats) summary(cfg config, elapsed time.Duration) *summary {
 	defer s.mu.Unlock()
 	sum := &summary{Workload: cfg.workload, Duration: elapsed.Round(time.Millisecond).String(), Concurrency: cfg.concurrency, Extra: map[string]any{},
 		CutOff: s.cut, CutOffMaxMs: float64(s.cutMax) / float64(time.Millisecond)}
+	var all []time.Duration
 	for name, o := range s.ops {
 		minutes := s.byMinute(name, o)
 		sort.Slice(o.lat, func(i, j int) bool { return o.lat[i] < o.lat[j] })
@@ -537,11 +544,16 @@ func (s *stats) summary(cfg config, elapsed time.Duration) *summary {
 		sum.Ops = append(sum.Ops, os)
 		if !o.part {
 			sum.TotalOK += int64(len(o.lat))
+			all = append(all, o.lat...)
+			sum.All.MBPerSec += os.MBPerSec
 		}
 		sum.TotalErrors += int64(o.errs)
 	}
 	sort.Slice(sum.Ops, func(i, j int) bool { return sum.Ops[i].Count > sum.Ops[j].Count })
 	sum.OKPerSec = float64(sum.TotalOK) / elapsed.Seconds()
+	slices.Sort(all)
+	sum.All.Count, sum.All.PerSec, sum.All.Errors = len(all), sum.OKPerSec, int(sum.TotalErrors)
+	sum.All.P50ms, sum.All.P90ms, sum.All.P99ms, sum.All.MaxMs = pct(all, 0.5), pct(all, 0.9), pct(all, 0.99), pct(all, 1)
 	return sum
 }
 

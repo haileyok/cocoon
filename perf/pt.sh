@@ -45,4 +45,4 @@ for v in $(compgen -v ENV_ || true); do
 	fi
 done
 export COCOON_ENV="$common_cocoon ${COCOON_ENV:-}" REF_ENV="$common_ref ${REF_ENV:-}"
-LOADGEN_FLAGS="-stub http://127.0.0.1:$STUB_PORT ${LOADGEN_FLAGS:-}" "$HERE/ab.sh" "$@"
+LOADGEN_FLAGS="-stub http://127.0.0.1:$STUB_PORT ${LOADGEN_FLAGS:-}" "$HERE/${BY:-ab.sh}" "$@"

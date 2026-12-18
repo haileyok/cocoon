@@ -77,6 +77,8 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 		return workers(lg.timelineOp)
 	case "pt:app":
 		return workers(lg.appOp)
+	case "pt:day":
+		return workers(lg.dayOp)
 	case "pt:unread":
 		return workers(func(ctx context.Context, r *rand.Rand) {
 			lg.proxied(ctx, lg.anyone(r), "app.bsky.notification.getUnreadCount", nil, nil)
@@ -173,6 +175,14 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 		return lg.plainStub(ctx)
 	case "pt:timeline", "pt:app", "pt:unread":
 		return lg.plainStub(ctx)
+	case "pt:day":
+		if err := lg.plainStub(ctx); err != nil {
+			return err
+		}
+		if err := lg.setupReads(ctx); err != nil {
+			return err
+		}
+		return lg.openSessions()
 	case "pt:timeline.merge":
 		return lg.fallBehind(ctx)
 	case "pt:login.app":
@@ -397,6 +407,50 @@ func (lg *loadgen) appOp(ctx context.Context, r *rand.Rand) {
 	}
 }
 
+// dayOp is a guess at what people's accounts bring to a server on a day without
+// imports or many exports: their open apps, the AppView and relays that read, and
+// what they write. No measurement of a real server is behind the shares.
+func (lg *loadgen) dayOp(ctx context.Context, r *rand.Rand) {
+	a := lg.anyone(r)
+	switch n := r.IntN(100); {
+	case n < 45:
+		lg.appOp(ctx, r)
+	case n < 57:
+		lg.createRecord(ctx, r, a)
+	case n < 67:
+		k := lg.pickKnown(r)
+		lg.get(ctx, "repo.getRecord", "com.atproto.repo.getRecord", url.Values{"repo": {k.did}, "collection": {k.collection}, "rkey": {k.rkey}})
+	case n < 72:
+		lg.get(ctx, "repo.listRecords", "com.atproto.repo.listRecords", url.Values{"repo": {a.DID}, "collection": {"app.bsky.feed.post"}, "limit": {"50"}})
+	case n < 78:
+		lg.timed(ctx, "server.getSession", func() (int64, error) {
+			return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.server.getSession", Token: a.Token}, nil)
+		})
+	case n < 81:
+		lg.refreshOp(ctx, r)
+	case n < 86:
+		lg.timed(ctx, "actor.getPreferences", func() (int64, error) {
+			return lg.c.Do(ctx, pclient.Req{NSID: "app.bsky.actor.getPreferences", Token: a.Token}, nil)
+		})
+	case n < 94:
+		for len(lg.seed.Blobs[a.DID]) == 0 {
+			a = lg.anyone(r)
+		}
+		bs := lg.seed.Blobs[a.DID]
+		lg.get(ctx, "sync.getBlob", "com.atproto.sync.getBlob", url.Values{"did": {a.DID}, "cid": {bs[r.IntN(len(bs))]}})
+	case n < 96:
+		body, mime := blobBody(r, 100_000)
+		lg.timed(ctx, "repo.uploadBlob", func() (int64, error) {
+			_, err := lg.upload(ctx, a, body, mime)
+			return int64(len(body)), err
+		})
+	case n < 99:
+		lg.get(ctx, "sync.getLatestCommit", "com.atproto.sync.getLatestCommit", url.Values{"did": {a.DID}})
+	default:
+		lg.getRepo(ctx, a)
+	}
+}
+
 // --- password sessions ---
 
 func (lg *loadgen) loginOp(ctx context.Context, r *rand.Rand) {
@@ -468,6 +522,14 @@ var refreshTokens chan string
 
 func (lg *loadgen) openSessions() error {
 	refreshTokens = make(chan string, len(lg.normal))
+	if k, err := lg.readKept(); err != nil {
+		return err
+	} else if len(k.Refresh) > 0 {
+		for _, t := range k.Refresh[:min(len(k.Refresh), len(lg.normal))] {
+			refreshTokens <- t
+		}
+		return nil
+	}
 	for _, a := range lg.normal {
 		if a.Refresh == "" {
 			return errors.New("the seed file has access tokens but no refresh tokens")
@@ -487,8 +549,9 @@ func (lg *loadgen) refreshOp(ctx context.Context, _ *rand.Rand) {
 		return
 	}
 	var out struct{ RefreshJwt string }
-	if lg.timed(ctx, "server.refreshSession", func() (int64, error) {
-		return lg.c.Do(ctx, pclient.Req{Method: http.MethodPost, NSID: "com.atproto.server.refreshSession", Token: token}, &out)
+	if lg.whole(ctx, "server.refreshSession", func(ctx context.Context) error {
+		_, err := lg.c.Do(ctx, pclient.Req{Method: http.MethodPost, NSID: "com.atproto.server.refreshSession", Token: token}, &out)
+		return err
 	}) == nil {
 		token = out.RefreshJwt
 	}

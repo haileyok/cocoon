@@ -239,17 +239,20 @@ func (lg *loadgen) openOauth(ctx context.Context) error {
 		return err
 	}
 	start := time.Now()
-	as.sessions = make([]*oauthSession, pt.sessions)
-	next := make([]int, pt.sessions)
-	for i := range next {
-		next[i] = i
-	}
-	err := forEach(ctx, next, 8, func(i int) (err error) {
-		as.sessions[i], err = lg.signIn(ctx, lg.normal[i%len(lg.normal)])
+	if ok, err := lg.keptOauth(); err != nil {
 		return err
-	})
-	if err != nil {
-		return err
+	} else if !ok {
+		as.sessions = make([]*oauthSession, pt.sessions)
+		next := make([]int, pt.sessions)
+		for i := range next {
+			next[i] = i
+		}
+		if err := forEach(ctx, next, 8, func(i int) (err error) {
+			as.sessions[i], err = lg.signIn(ctx, lg.normal[i%len(lg.normal)])
+			return err
+		}); err != nil {
+			return err
+		}
 	}
 	as.free = make(chan *oauthSession, len(as.sessions))
 	for _, s := range as.sessions {
@@ -557,8 +560,8 @@ func (lg *loadgen) oauthGet(method, query string) opFunc {
 func (lg *loadgen) oauthRefreshOp(ctx context.Context, _ *rand.Rand) {
 	select {
 	case s := <-as.free:
-		lg.timed(ctx, "oauth.token(refresh)", func() (int64, error) {
-			return 0, s.token(ctx, lg, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {s.refresh}})
+		lg.whole(ctx, "oauth.token(refresh)", func(ctx context.Context) error {
+			return s.token(ctx, lg, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {s.refresh}})
 		})
 		as.free <- s
 	case <-ctx.Done():

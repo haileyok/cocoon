@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# The table that counts first: cocoon beside the
+# reference, each with all its threads on the same CORES cores of this machine, whose
+# sibling threads stay idle. The load generator, the AppView and the PLC directory run on others.
+#
+#   perf/onecore.sh TAG ROUNDS LABEL=BINARY...        inside bench.sh; labels full* run with SYNCHRONOUS_FULL
+#   perf/onecore.sh one-dd8e 2 new=$B/next-dd8e full=$B/next-dd8e
+#
+# Environment:
+#   CORES    1 (default), 2 or 4
+#   LINES_   which lines of the list below, by a regular expression on NAME (default all)
+#   CLIENTS  default "1 32"
+#   NOREF    1 to leave the reference out
+#   DUR, WARMUP, FROM   as in lines.sh
+#   TRIAL    1 for a try outside the queue, in memory on the shared cores: its figures mean nothing
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $# -ge 3 ]] || { sed -n 2,18p "$0"; exit 2; }
+tag=$1 rounds=$2; shift 2
+cores=${CORES:-1}
+export PERF_DIR=${ONE_DIR:-$HOME/cocoon-perf/passthrough/one}
+if [[ ${TRIAL:-} ]]; then
+	export PERF_DIR=/dev/shm/cocoon-passthrough/one CPUS=8-$((7 + cores)) LOAD_CPUS=0-7,24-31 NET_NAME=onecore-trial
+	export NET_MOUNTS=/dev/shm/cocoon-passthrough:/dev/shm/cocoon-passthrough
+else
+	[[ -n ${COCOON_BENCH:-} ]] || { echo "only inside bench.sh, or with TRIAL=1" >&2; exit 1; }
+	export CPUS=12-$((11 + cores)) LOAD_CPUS=$((12 + (cores > 2 ? cores : 2)))-23,$((36 + (cores > 2 ? cores : 2)))-47 NET_NAME=onecore
+fi
+export RUN_DIR=$PERF_DIR/run DUR=${DUR:-4s} WARMUP=${WARMUP:-1s} FROM=${FROM:-1}
+mkdir -p "$PERF_DIR/bin" "$PERF_DIR/snapshots"
+for x in abstat appviewstub loadgen plcstub s3stub snapsync; do go build -o "$PERF_DIR/bin/$x" "./perf/$x"; done
+for s in cocoon-2kc ref-2kc; do ln -sfn "$HOME/cocoon-perf/scale/snapshots/$s" "$PERF_DIR/snapshots/$s"; done
+
+# NAME WORKLOAD FLAGS; * marks what writes, which the FULL builds run too.
+list='getRecord        op:repo.getRecord
+listRecords50    op:repo.listRecords
+OAuth-getSession pt:oauth.getSession /-sessions=32
+timeline         pt:timeline
+unreadCount      pt:unread
+getBlob500       pt:getblob /-blob-bytes=500000
+getRepo          op:getRepo
+*createRecord    creates
+*refreshSession  pt:refresh
+*OAuth-refresh   pt:oauth.refresh /-sessions=32
+*upload100       pt:upload /-blob-bytes=100000
+*upload500       pt:upload /-blob-bytes=500000
+*day             pt:day
+*mixed           mixed /-sign-once'
+lines='' writes=''
+while read -r name workload flags; do
+	[[ $name != \** ]] || writes+="|${name#\*}"
+	name=${name#\*}
+	[[ $name =~ ${LINES_:-.} ]] || continue
+	for c in ${CLIENTS:-1 32}; do lines+=" $name/$workload/$c$flags"; done
+done <<<"$list"
+
+args=() out=$RUN_DIR/results/$tag
+[[ ${NOREF:-} ]] || args+=(ref=ref@ref-2kc)
+for b in "$@"; do
+	[[ -x ${b#*=} ]] || { echo "no build ${b#*=}" >&2; exit 1; }
+	args+=("$b@cocoon-2kc")
+	[[ $b != full* ]] || declare -x "ENV_${b%%=*}=COCOON_SQLITE_SYNCHRONOUS_FULL=true" "ONLY_${b%%=*}=^(${writes#|})\$"
+done
+only=(); for v in $(compgen -v ONLY_ || true); do only+=("$v=${!v}"); done
+perf/net.sh stop
+trap 'perf/net.sh stop' EXIT
+date -u +"%FT%TZ, server on CPUs $CPUS, load on $LOAD_CPUS, ${DUR} a run"
+perf/net.sh env BY=lines.sh FROM="$FROM" "${only[@]}" perf/pt.sh "$tag" "$rounds" "$lines" "${args[@]}"
+python3 -I perf/lines.py "$out" | tee "$out.md"
