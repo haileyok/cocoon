@@ -963,7 +963,11 @@ func TestSpaceSyncMacs(t *testing.T) {
 		if err := space.VerifyCommit(commit, space.VerifyCommitParams{Space: sp, Repo: bob.did, VerifyMacParams: wrongSecret}); err == nil {
 			t.Fatal("commit verified under the wrong HPKE secret")
 		}
-		serverSecret, err := space.Decapsulate(bob.kem, enc.KeyShare)
+		kem, err := bob.kem.ECDH()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverSecret, err := space.Decapsulate(kem, enc.KeyShare)
 		if err != nil {
 			t.Fatal(err)
 		}

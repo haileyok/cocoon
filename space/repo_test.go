@@ -436,7 +436,7 @@ func TestReferenceExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret, err := Decapsulate(kem, exp.KeyShare)
+	secret, err := Decapsulate(ecdhOf(t, kem), exp.KeyShare)
 	if err != nil || hex.EncodeToString(secret) != exp.SharedSecret {
 		t.Fatalf("decapsulate: %v", err)
 	}

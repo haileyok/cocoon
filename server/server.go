@@ -81,11 +81,17 @@ type S3Config struct {
 const (
 	sessionSignatureMemory    = 8 << 20
 	credentialSignatureMemory = 4 << 20
+	// A client that signs each request anew fills this one, so credentials have
+	// theirs apart.
+	requestSignatureMemory = 4 << 20
 )
 
 type Server struct {
 	// jtiSweptAt is when useSpaceTokenOnce last deleted expired jtis (unix s).
 	jtiSweptAt atomic.Int64
+
+	// readAheads is what slow clients have yet to take of their downloads.
+	readAheads readAheads
 
 	// agentLimits counts agents each principal created in the last hour.
 	agentLimits agentLimiter
@@ -124,6 +130,7 @@ type Server struct {
 	publicKid        string
 	sessionSigs      *sigmemo.Set // of access tokens
 	credentialSigs   *sigmemo.Set // of space credentials
+	requestSigs      *sigmemo.Set // of requests with a space credential
 	repoman          *RepoMan
 	oauthProvider    *provider.Provider
 	evtman           *firehose.EventManager
@@ -638,6 +645,7 @@ func New(args *Args) (*Server, error) {
 		publicKid:      publicKid,
 		sessionSigs:    sigmemo.New(sessionSignatureMemory),
 		credentialSigs: sigmemo.New(credentialSignatureMemory),
+		requestSigs:    sigmemo.New(requestSignatureMemory),
 		config: &config{
 			Version:           args.Version,
 			Did:               args.Did,

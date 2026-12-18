@@ -69,16 +69,12 @@ func Encapsulate(authorKemKey string) (*Encapsulation, error) {
 
 // Decapsulate derives, on the repo host, the shared secret for a syncer's
 // key share using the author's KEM private key.
-func Decapsulate(authorKem *atcrypto.P256PrivateKey, keyShare string) ([]byte, error) {
+func Decapsulate(authorKem *ecdh.PrivateKey, keyShare string) ([]byte, error) {
 	encPub, err := p256DIDKey(keyShare)
 	if err != nil {
 		return nil, err
 	}
-	priv, err := ecdh.P256().NewPrivateKey(authorKem.Bytes())
-	if err != nil {
-		return nil, &KemError{Message: "invalid KEM key", Cause: err}
-	}
-	sk, err := hpke.NewDHKEMPrivateKey(priv)
+	sk, err := hpke.NewDHKEMPrivateKey(authorKem)
 	if err != nil {
 		return nil, &KemError{Message: "invalid KEM key", Cause: err}
 	}
