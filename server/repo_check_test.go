@@ -445,41 +445,60 @@ func TestServeChecksRepos(t *testing.T) {
 	}
 }
 
-// The check logs its two lines, however long its queries take, and nothing about
-// those that a stop interrupts.
-func TestCheckReposIsQuiet(t *testing.T) {
+// A check that is stopped goes on with the next start where it was. It logs its two
+// lines, however long its queries take, and nothing about one that a stop interrupts.
+func TestCheckReposStopsAndGoesOn(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, _ string, newServer func(*testing.T) *Server) {
 		s, log := newCheckServer(t, newServer)
-		for _, name := range []string{"a", "b"} {
+		for _, name := range []string{"a", "b", "c"} {
 			newUncheckedRepo(t, s, name, 300)
 		}
+		listed := listUnchecked(t, s)
 		s.db.Client().Logger = gormlogger.NewSlogLogger(s.logger, gormlogger.Config{SlowThreshold: 1, LogLevel: gormlogger.Warn})
-		watched(s.db.Client())
+		cb := watched(s.db.Client()).Callback()
 		ctx, stop := context.WithCancel(t.Context())
-		stopping := true
-		if err := s.db.Client().Callback().Row().Before("gorm:row").Register("test:stop", func(tx *gorm.DB) {
-			if stopping && strings.Contains(tx.Statement.SQL.String(), "FROM blocks") {
-				stop()
+		defer stop()
+		checked, read := 0, map[string]bool{}
+		if err := cb.Raw().After("gorm:raw").Register("test:stop", func(tx *gorm.DB) {
+			if strings.HasPrefix(tx.Statement.SQL.String(), "UPDATE repos SET checked_rev") {
+				checked++
 			}
 		}); err != nil {
 			t.Fatal(err)
 		}
+		if err := cb.Row().Before("gorm:row").Register("test:stop", func(tx *gorm.DB) {
+			if strings.Contains(tx.Statement.SQL.String(), "FROM blocks") {
+				read[fmt.Sprint(tx.Statement.Vars[0])] = true
+				if checked == 1 {
+					stop()
+				}
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		logged := func() []string {
+			defer func() { log.lines = nil }()
+			return slices.Clone(log.lines)
+		}
 		if err := s.checkRepos(ctx); !errors.Is(err, context.Canceled) {
 			t.Fatalf("a stopped check returned %v", err)
 		}
-		if out := strings.Join(log.lines, ""); strings.Count(out, "\n") != 1 {
+		if out := logged(); len(out) != 1 || !strings.Contains(out[0], "repos=3") {
 			t.Errorf("a stopped check logged %q", out)
 		}
-		stopping = false
-		if left := listUnchecked(t, s); len(left) != 2 {
-			t.Fatalf("%d repos are unchecked after a stop during the first one", len(left))
+		if left := listUnchecked(t, s); !slices.Equal(left, listed[1:]) {
+			t.Fatalf("%v are unchecked after a stop during the second of %v", left, listed)
 		}
-		log.lines = nil
+		logged()
+		clear(read)
 		if err := s.checkRepos(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if out := strings.Join(log.lines, ""); strings.Count(out, "\n") != 2 {
-			t.Errorf("a check logged %q", out)
+		if out := logged(); len(out) != 2 || !strings.Contains(out[0], "repos=2") || !strings.Contains(out[1], "repos=2 leftToTheirNextWrites=0") {
+			t.Errorf("the next check logged %q", out)
+		}
+		if left := listUnchecked(t, s); len(left) != 0 || read[listed[0]] || len(read) != 2 {
+			t.Errorf("the next check read %v and left %v of %v", read, left, listed)
 		}
 	})
 }
