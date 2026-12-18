@@ -64,19 +64,25 @@ func AppendJSONString[T []byte | string](dst []byte, s T) []byte {
 // that they take for something special, except a blob in today's shape. Those go
 // the long way, so that its rules exist only once.
 func transcode(dst, b []byte) ([]byte, bool) {
+	t := transcoders.Get().(*transcoder)
+	out, ok := t.record(dst, b)
+	if cap(t.ents) <= 1<<12 && cap(t.tmp) <= 1<<18 {
+		transcoders.Put(t)
+	}
+	return out, ok
+}
+
+func (t *transcoder) record(dst, b []byte) ([]byte, bool) {
 	const object = 5 // the major type
 	if len(b) == 0 || len(b) > MaxCBORRecordSize || b[0]>>5 != object {
 		return dst, false
 	}
-	t := transcoders.Get().(*transcoder)
-	defer func() {
-		t.b = nil
-		if cap(t.ents) <= 1<<12 && cap(t.tmp) <= 1<<18 {
-			transcoders.Put(t)
-		}
-	}()
+	if t.known >= maxKnownKeys {
+		t.keys, t.known = keys{}, 0
+	}
 	t.b, t.ents = b, t.ents[:0]
 	out, pos, ok := t.value(dst, 0, 0)
+	t.b = nil
 	if !ok || pos != len(b) {
 		return dst, false
 	}
@@ -91,12 +97,88 @@ const maxTranscodeDepth = 64
 type entry struct{ keyFrom, keyTo, from, to int }
 
 type transcoder struct {
-	b    []byte
-	ents []entry // of the objects that are open, the innermost last
-	tmp  []byte
+	b     []byte
+	ents  []entry // of the objects that are open, the innermost last
+	tmp   []byte
+	keys  keys // the start of every object
+	known int  // how many are behind it
 }
 
 var transcoders = sync.Pool{New: func() any { return new(transcoder) }}
+
+// keys is an object's last key so far, with those before it. The records of a collection
+// nearly always have the same few keys in the same order. So what was found out about
+// them for one record is kept for the next.
+type keys struct {
+	cbor []byte // the last key, with its header of so many bytes
+	head int
+	json []byte // in quotes, with the colon
+	keyFacts
+	order []int   // of the fields in JSON, once an object that isn't sorted has ended here
+	next  []*keys // what has come behind it
+}
+
+type keyFacts struct {
+	sorted  bool // encoding/json has the keys so far in the same order
+	isType  bool // the last one is $type, whose value matters
+	oldBlob bool // an object of these keys and no more may be a blob in the old shape
+}
+
+// Records with unusual keys can't have a transcoder keep more than this.
+const (
+	maxKnownKeys = 1 << 10
+	maxNextKeys  = 6
+	maxKnownKey  = 64
+)
+
+// find returns the keys up to the one that b starts with, or nil.
+func (k *keys) find(b []byte) *keys {
+	for _, next := range k.next {
+		if bytes.HasPrefix(b, next.cbor) {
+			return next
+		}
+	}
+	return nil
+}
+
+// learn keeps what is known about the key cbor, which came behind k.
+func (t *transcoder) learn(k *keys, cbor []byte, head int, json []byte, facts keyFacts) *keys {
+	if k == nil || t.known >= maxKnownKeys || len(k.next) >= maxNextKeys || len(cbor) > maxKnownKey {
+		return nil
+	}
+	t.known++
+	next := &keys{cbor: bytes.Clone(cbor), head: head, json: bytes.Clone(json), keyFacts: facts}
+	k.next = append(k.next, next)
+	return next
+}
+
+// key appends the key at pos, the i-th of its object after one with the facts it gets. It
+// returns false if the decoders would refuse it, or if the object is something special.
+func (t *transcoder) key(dst []byte, pos, i int, facts keyFacts) ([]byte, entry, keyFacts, bool) {
+	b := t.b
+	keyFrom, keyTo, _, err := cbor.ReadTextKey(b, pos)
+	if err != nil || keyTo-keyFrom > MaxObjectKeyLen {
+		return dst, entry{}, facts, false
+	}
+	key := b[keyFrom:keyTo]
+	if i > 0 {
+		prev := t.ents[len(t.ents)-1]
+		if cbor.CheckMapKeyOrder(b, prev.keyFrom, prev.keyTo, keyFrom, keyTo) != nil {
+			return dst, entry{}, facts, false
+		}
+		before := b[prev.keyFrom:prev.keyTo]
+		// DAG-CBOR sorts keys by length first, encoding/json by their bytes.
+		facts.sorted = facts.sorted && bytes.Compare(before, key) < 0
+		facts.oldBlob = i == 1 && string(before) == "cid" && string(key) == "mimeType"
+	}
+	facts.isType = string(key) == "$type"
+	if string(key) == "$link" || string(key) == "$bytes" {
+		return dst, entry{}, facts, false
+	}
+	e := entry{keyFrom: keyFrom, keyTo: keyTo, from: len(dst)}
+	dst, ok := appendString(dst, key)
+	return append(dst, ':'), e, facts, ok
+}
 
 var cidText = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 
@@ -122,6 +204,16 @@ func (t *transcoder) value(dst []byte, pos, depth int) ([]byte, int, bool) {
 		return dst, 0, false
 	}
 	first := b[pos]
+	// Most values are text of less than 256 bytes.
+	if end := pos + 1 + int(first-0x60); first >= 0x60 && first < 0x78 && end <= len(b) {
+		dst, ok := appendString(dst, b[pos+1:end])
+		return dst, end, ok
+	} else if first == 0x78 && pos+2 <= len(b) && b[pos+1] >= 24 {
+		if end := pos + 2 + int(b[pos+1]); end <= len(b) {
+			dst, ok := appendString(dst, b[pos+2:end])
+			return dst, end, ok
+		}
+	}
 	major, arg, pos, err := cbor.ReadHeader(b, pos)
 	if err != nil {
 		return dst, 0, false
@@ -202,58 +294,61 @@ func (t *transcoder) object(dst []byte, pos int, n uint64, depth int) ([]byte, i
 	}
 	outer, start := len(t.ents), len(dst)+1
 	dst = append(dst, '{')
-	sorted, mimeType, cid := true, false, false
+	k, facts := &t.keys, keyFacts{sorted: true} // k is nil from the first key on that isn't known
 	for i := range n {
-		keyFrom, keyTo, at, err := cbor.ReadTextKey(b, pos)
-		if err != nil || keyTo-keyFrom > MaxObjectKeyLen {
-			return dst, 0, false
+		before := k
+		if k != nil && pos < len(b) {
+			k = k.find(b[pos:])
 		}
-		key := b[keyFrom:keyTo]
-		if i > 0 {
-			prev := t.ents[len(t.ents)-1]
-			if cbor.CheckMapKeyOrder(b, prev.keyFrom, prev.keyTo, keyFrom, keyTo) != nil {
+		var e entry
+		if k != before && k != nil {
+			e = entry{keyFrom: pos + k.head, keyTo: pos + len(k.cbor), from: len(dst)}
+			facts = k.keyFacts
+			dst = append(dst, k.json...)
+		} else {
+			var ok bool
+			if dst, e, facts, ok = t.key(dst, pos, int(i), facts); !ok {
 				return dst, 0, false
 			}
-			sorted = sorted && bytes.Compare(b[prev.keyFrom:prev.keyTo], key) < 0
+			k = t.learn(before, b[pos:e.keyTo], e.keyFrom-pos, dst[e.from:], facts)
 		}
-		switch string(key) {
-		case "$link", "$bytes":
+		pos = e.keyTo
+		// Text that isn't empty, and not a blob in another shape.
+		if facts.isType && (pos >= len(b) || b[pos]>>5 != 3 || b[pos] == 0x60 || bytes.HasPrefix(b[pos:], []byte("\x64blob"))) {
 			return dst, 0, false
-		case "mimeType":
-			mimeType = true
-		case "cid":
-			cid = true
-		case "$type":
-			// Text that isn't empty, and not a blob in another shape.
-			if at >= len(b) || b[at]>>5 != 3 || b[at] == 0x60 || bytes.HasPrefix(b[at:], []byte("\x64blob")) {
-				return dst, 0, false
-			}
 		}
 		// The value's own entries come behind this one, and go before it ends.
-		t.ents = append(t.ents, entry{keyFrom: keyFrom, keyTo: keyTo, from: len(dst)})
+		t.ents = append(t.ents, e)
 		var ok bool
-		if dst, ok = appendString(dst, key); !ok {
-			return dst, 0, false
-		}
-		dst = append(dst, ':')
-		if dst, pos, ok = t.value(dst, at, depth+1); !ok {
+		if dst, pos, ok = t.value(dst, pos, depth+1); !ok {
 			return dst, 0, false
 		}
 		dst = append(dst, ',')
 		t.ents[len(t.ents)-1].to = len(dst)
 	}
-	if n == 2 && mimeType && cid { // perhaps an old blob
+	if facts.oldBlob {
 		return dst, 0, false
 	}
-	if ents := t.ents[outer:]; !sorted {
-		// DAG-CBOR sorts keys by length first, encoding/json by their bytes.
-		slices.SortFunc(ents, func(x, y entry) int {
-			return bytes.Compare(b[x.keyFrom:x.keyTo], b[y.keyFrom:y.keyTo])
-		})
+	if ents := t.ents[outer:]; !facts.sorted {
 		t.tmp = append(t.tmp[:0], dst[start:]...)
 		dst = dst[:start]
-		for _, e := range ents {
-			dst = append(dst, t.tmp[e.from-start:e.to-start]...)
+		byKey := func(x, y entry) int { return bytes.Compare(b[x.keyFrom:x.keyTo], b[y.keyFrom:y.keyTo]) }
+		if k == nil {
+			slices.SortFunc(ents, byKey)
+			for _, e := range ents {
+				dst = append(dst, t.tmp[e.from-start:e.to-start]...)
+			}
+		} else {
+			if k.order == nil {
+				k.order = make([]int, len(ents))
+				for i := range k.order {
+					k.order[i] = i
+				}
+				slices.SortFunc(k.order, func(x, y int) int { return byKey(ents[x], ents[y]) })
+			}
+			for _, i := range k.order {
+				dst = append(dst, t.tmp[ents[i].from-start:ents[i].to-start]...)
+			}
 		}
 	}
 	t.ents = t.ents[:outer]
@@ -309,8 +404,8 @@ const (
 // notPlain looks at 8 bytes at once. It is not 0 if one of them isn't ASCII or
 // has to be escaped. It may also be so for a byte behind such a one.
 func notPlain(x uint64) uint64 {
-	quote, backslash := x^(lowBits*'"'), x^(lowBits*'\\')
-	return (x | (x - lowBits*0x20) | (quote - lowBits) | (backslash - lowBits)) & highBits
+	// With the second lowest bit turned, a quote is right behind the control characters.
+	return (x | ((x ^ lowBits*2) - lowBits*0x21) | ((x ^ lowBits*'\\') - lowBits)) & highBits
 }
 
 func load64[T []byte | string](s T, i int) uint64 {
@@ -323,13 +418,15 @@ func isPlainByte(c byte) bool { return c >= 0x20 && c < utf8.RuneSelf && c != '"
 
 // isPlain reports whether s is the same in JSON.
 func isPlain[T []byte | string](s T) bool {
-	i := 0
-	for ; i+8 <= len(s); i += 8 {
-		if notPlain(load64(s, i)) != 0 {
-			return false
+	if len(s) >= 8 {
+		for i := 0; i+8 < len(s); i += 8 {
+			if notPlain(load64(s, i)) != 0 {
+				return false
+			}
 		}
+		return notPlain(load64(s, len(s)-8)) == 0 // the rest, and what comes before it once more
 	}
-	for ; i < len(s); i++ {
+	for i := range len(s) {
 		if !isPlainByte(s[i]) {
 			return false
 		}
