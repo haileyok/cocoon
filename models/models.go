@@ -251,7 +251,7 @@ type InviteCodeUse struct {
 // are worth nothing without the server's signature.
 type Session struct {
 	ID  string `gorm:"primaryKey"`
-	Did string `gorm:"index;not null"`
+	Did string `gorm:"not null;index:idx_sessions_did_app_password,priority:1"`
 	// SessionVersion is the account's when the session began. The session is
 	// over once the account's has moved on.
 	SessionVersion int64 `gorm:"not null;default:0"`
@@ -259,7 +259,7 @@ type Session struct {
 	Scope string `gorm:"not null"`
 	// AppPassword is the name of the app password it began with, if it did.
 	// Revoking that ends the session.
-	AppPassword *string
+	AppPassword *string `gorm:"index:idx_sessions_did_app_password,priority:2"`
 	// Legacy means the session's tokens are still the pair an earlier version
 	// issued, whose rows are in tokens and refresh_tokens as well. Its first
 	// refresh ends that.
@@ -273,8 +273,8 @@ type Session struct {
 // newest, or one exchanged a short while ago.
 type SessionRefreshToken struct {
 	ID        string `gorm:"primaryKey"` // the token's jti
-	SessionID string `gorm:"not null"`
-	Did       string `gorm:"index;not null"`
+	SessionID string `gorm:"not null;index:idx_session_refresh_tokens_did_session,priority:2"`
+	Did       string `gorm:"not null;index:idx_session_refresh_tokens_did_session,priority:1"`
 	// NextID is the token this one was exchanged for. Exchanging it again gives
 	// that same token, so clients that refresh at once, or that lost the
 	// answer, stay in one session.
