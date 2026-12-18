@@ -345,7 +345,8 @@ Some work that this version has left unfinished isn't known to older ones. So go
 these steps:
 
 1. Start this version, or let it run on, and wait until its log says "Any version can be
-   started now". It does so once after each start, mostly within seconds.
+   started now". It does so once after each start, mostly within seconds, but later if it
+   has a deleted account or many accounts' last blocks to finish.
 2. Stop it. If the log then says "don't start an older version now", something new was
    unfinished at that moment, for example an import. Go back to step 1. Do that too if the
    server was killed rather than stopped.
@@ -363,8 +364,9 @@ This is what the log waits for, and what an older version does otherwise:
   lesser harm.
 - **The past events of deleted accounts.** They are removed after the account's data (see
   "Deleting an account"), and the log says "removed the past events of deleted accounts".
-  That can take some minutes longer. If an account with the same DID has been created
-  again meanwhile, an older version replays the old account's events.
+  If the data wasn't all gone when the server stopped, that comes up to about 10 minutes
+  after the start. If an account with the same DID has been created again meanwhile, an
+  older version replays the old account's events.
 - **The last blocks of accounts, after a later version.** Later versions may keep them
   together in the table `recent_blocks`, where versions that don't know it don't find
   them: writes, exports and proofs of these accounts would fail there. This version reads

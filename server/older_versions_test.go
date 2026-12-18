@@ -51,10 +51,14 @@ func TestLogSaysWhenOlderVersionsCanStart(t *testing.T) {
 		name          string
 		before, while []func(*testing.T, *Server, string) // what is unfinished at the start, and what begins later
 		never, notYet bool
+		rows          int // of recent_blocks, left at the end
 	}{
 		{name: "nothing"},
 		{name: "an import", before: []func(*testing.T, *Server, string){cutOff}},
 		{name: "last blocks", before: []func(*testing.T, *Server, string){rows}},
+		{name: "a damaged row that belongs to nobody", rows: 1, before: []func(*testing.T, *Server, string){func(t *testing.T, s *Server, _ string) {
+			exec(t, s, "INSERT INTO recent_blocks (did, root, data) VALUES ('did:plc:nobody', ?, ?)", []byte{1}, []byte{2})
+		}}},
 		{name: "past events", before: []func(*testing.T, *Server, string){deletion}},
 		{name: "all three", before: []func(*testing.T, *Server, string){rows, cutOff, deletion}},
 		{name: "an import that the stop cuts off", while: []func(*testing.T, *Server, string){cutOff}, notYet: true},
@@ -89,8 +93,8 @@ func TestLogSaysWhenOlderVersionsCanStart(t *testing.T) {
 				t.Errorf("it says it: %v\n%s", said(), log)
 			}
 			if !tt.never {
-				if n := countRows(t, s, "SELECT (SELECT COUNT(*) FROM unfinished_imports) + (SELECT COUNT(*) FROM recent_blocks) + (SELECT COUNT(*) FROM account_deletions)"); n != 0 {
-					t.Errorf("%d things are unfinished", n)
+				if n := countRows(t, s, "SELECT (SELECT COUNT(*) FROM unfinished_imports) + (SELECT COUNT(*) FROM recent_blocks) + (SELECT COUNT(*) FROM account_deletions)"); n != tt.rows {
+					t.Errorf("%d things are unfinished, want %d", n, tt.rows)
 				}
 				if n := countRows(t, s, "SELECT COUNT(*) FROM records WHERE did = ?", did); n != records {
 					t.Errorf("the repo has %d of its %d records", n, records)
