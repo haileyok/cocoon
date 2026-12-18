@@ -56,6 +56,13 @@ func migrateSpaceTables(db *gorm.DB, logger *slog.Logger) error {
 	if err := stopped(); err != nil {
 		return errors.Join(append(errs, err)...)
 	}
+	// An older version's index, the start of idx_space_record_blobs_did_cid. It
+	// makes it again when it starts on this database.
+	if db.Migrator().HasIndex(&models.SpaceRecordBlob{}, "idx_space_record_blobs_did_cid") {
+		if err := db.Exec("DROP INDEX IF EXISTS idx_space_record_blobs_did").Error; err != nil {
+			errs = append(errs, fmt.Errorf("space blob index: %w", err))
+		}
+	}
 	if err := migrateSpaceURIs(db, logger); err != nil {
 		errs = append(errs, fmt.Errorf("space uris: %w", err))
 	}

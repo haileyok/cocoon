@@ -294,9 +294,9 @@ Startup does not invent revisions for old references.
 Do not import repositories on an older build after upgrading: those imports can
 move revisions backwards and invalidate incremental listing boundaries. Plan
 rollback with matching database and blob backups before accepting new writes;
-account for later writes before restoring backups. Older builds may recreate a
-redundant blob index that this version removes on startup, so allow extra startup
-time when moving between versions on a large database.
+account for later writes before restoring backups. Older builds may recreate two
+redundant blob indexes that this version removes on startup, so allow extra
+startup time when moving between versions on a large database.
 
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress
