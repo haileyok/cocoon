@@ -118,7 +118,7 @@ func valueBytes(v any) int64 {
 }
 
 var (
-	sqlPlaceholderList = regexp.MustCompile(`\((?:\?|\$\d+)(?:,\s*(?:\?|\$\d+))+\)`)
+	sqlPlaceholderList = regexp.MustCompile(`\( ?(?:\?|\$\d+)(?:,\s*(?:\?|\$\d+))+\)`)
 	sqlRowList         = regexp.MustCompile(`(\(\?\.\.\))(?:,\s*\(\?\.\.\))+`)
 	sqlNumbered        = regexp.MustCompile(`\$\d+`)
 	sqlSavepoint       = regexp.MustCompile(`(?i)^(savepoint|rollback to savepoint|release savepoint) \S+`)

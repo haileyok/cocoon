@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/haileyok/cocoon/identity"
@@ -172,10 +171,7 @@ func isDidDocMisconfiguredError(err error) bool {
 // lockHandleUpdate serializes handle updates for one account. It is separate
 // from the account write lock because a handle update waits on the network.
 func (s *Server) lockHandleUpdate(did string) func() {
-	value, _ := s.handleUpdateLocks.LoadOrStore(did, &sync.Mutex{})
-	mu := value.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+	return s.handleUpdateLocks.lock(did)
 }
 
 const updateHandleNSID = "com.atproto.identity.updateHandle"

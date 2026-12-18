@@ -143,25 +143,6 @@ func (bs *SqliteBlockstore) PutMany(blocks []carutil.Block) error {
 	return nil
 }
 
-// DeleteMany removes blocks from the database. Call it in a transaction: if it
-// fails, some of them may be gone.
-func (bs *SqliteBlockstore) DeleteMany(ctx context.Context, cids []cbor.CID) error {
-	if len(cids) == 0 {
-		return nil
-	}
-	raw := make([][]byte, len(cids))
-	for i, c := range cids {
-		raw[i] = c.Bytes()
-	}
-	if err := bs.deleteRaw(ctx, bs.db, raw); err != nil {
-		return err
-	}
-	for _, c := range cids {
-		delete(bs.inserts, c)
-	}
-	return nil
-}
-
 // DeleteRaw removes the rows whose cid column equals one of raw, byte for
 // byte, in one transaction. It can delete rows atmos cannot parse (CIDv0).
 func (bs *SqliteBlockstore) DeleteRaw(ctx context.Context, raw [][]byte) error {

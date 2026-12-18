@@ -143,5 +143,14 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 		}
 	}
 
+	// A record that became part of the repo again while such a block of it was
+	// stored counts as linked twice. The next write counts anew. Before the
+	// server has run once there may be no counts yet.
+	if s.db.Client().Migrator().HasColumn(&models.Repo{}, "checked_rev") {
+		if err := s.db.Exec(ctx, "UPDATE repos SET checked_rev = '' WHERE did = ?", nil, did).Error; err != nil {
+			res.Err = fmt.Errorf("have the records counted anew: %w", err)
+		}
+	}
+
 	return res
 }

@@ -691,6 +691,9 @@ func TestRepairRequiresCommittedWrite(t *testing.T) {
 			if !reflect.DeepEqual(before, importState(t, s, acct.Did)) {
 				t.Fatal("uncommitted edit changed the repository or its blobs")
 			}
+			if rev := mustRepoActor(t, s, acct.Did).Repo.CheckedRev; rev != "" {
+				t.Errorf("a tree that needs repair counts as checked at %s", rev)
+			}
 		})
 	}
 }

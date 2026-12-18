@@ -26,11 +26,15 @@ type sqlBudget struct {
 const maxSQLRepeats = 4
 
 // blockStmts run once per MST node on a record's path (the DELETE only on
-// Postgres). How many that is depends on the hashes of the keys, so a run of
-// them counts as one.
+// Postgres, the UPDATE for nodes that come out as they were), or once per level
+// for a batch of writes. How many that is depends on the hashes of the keys, so
+// a run of them counts as one.
 var blockStmts = []string{
 	"SELECT value FROM blocks WHERE did = ? AND cid = ?",
-	"DELETE FROM blocks WHERE did = ? AND cid = ?",
+	normalizeSQL(blockQueries[0].SQL()),
+	normalizeSQL(blockQueries[1].SQL()),
+	"UPDATE blocks SET rev = ?, value = ? WHERE did = ? AND cid = ? AND rev <> ?",
+	"DELETE FROM blocks WHERE did = ? AND cid IN ( ?) AND NOT EXISTS (SELECT 1 FROM repeated_records r WHERE r.did = blocks.did AND r.cid = blocks.cid)",
 }
 
 // countedStmts is what counts against a budget. getBlocks reads the blocks it
@@ -39,7 +43,7 @@ func countedStmts(stmts []recordedStmt) []recordedStmt {
 	var out []recordedStmt
 	for i, s := range stmts {
 		onPath := slices.Contains(blockStmts, s.Norm) && !strings.Contains(strings.Join(s.Site, " "), "handleGetBlocks")
-		if onPath && i > 0 && s.Norm == stmts[i-1].Norm {
+		if onPath && i > 0 && slices.Contains(blockStmts, stmts[i-1].Norm) && s.Kind == stmts[i-1].Kind {
 			continue
 		}
 		out = append(out, s)
@@ -142,15 +146,15 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.label.queryLabels":                      {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/app.bsky.notification.registerPush":                {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/app.bsky.notification.unregisterPush":              {stmts: 1, locks: 0, loops: 0},
-	"POST /xrpc/com.atproto.repo.createRecord":                     {stmts: 12, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":             {stmts: 13, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.repo.createRecord (with a blob)":       {stmts: 17, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.repo.putRecord (create)":               {stmts: 12, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.repo.putRecord (update)":               {stmts: 12, locks: 1, loops: 0},
+	"POST /xrpc/com.atproto.repo.createRecord":                     {stmts: 14, locks: 1, loops: 0}, // 12, reading nodes, keeping nodes
+	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":             {stmts: 16, locks: 1, loops: 0}, // and the record has the content of another: see storeBlocks
+	"POST /xrpc/com.atproto.repo.createRecord (with a blob)":       {stmts: 19, locks: 1, loops: 0},
+	"POST /xrpc/com.atproto.repo.putRecord (create)":               {stmts: 16, locks: 1, loops: 0}, // also with the content of another
+	"POST /xrpc/com.atproto.repo.putRecord (update)":               {stmts: 14, locks: 1, loops: 0}, // reads and drops the count of the old record's links
 	"POST /xrpc/com.atproto.repo.putRecord (no change)":            {stmts: 3, locks: 0, loops: 0},
-	"POST /xrpc/com.atproto.repo.deleteRecord":                     {stmts: 12, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.repo.deleteRecord (missing)":           {stmts: 3, locks: 0, loops: 0},
-	"POST /xrpc/com.atproto.repo.applyWrites":                      {stmts: 30, locks: 1, loops: 2},
+	"POST /xrpc/com.atproto.repo.deleteRecord":                     {stmts: 14, locks: 1, loops: 0}, // reads nodes and the count of the record's links
+	"POST /xrpc/com.atproto.repo.deleteRecord (missing)":           {stmts: 4, locks: 0, loops: 0},
+	"POST /xrpc/com.atproto.repo.applyWrites":                      {stmts: 34, locks: 1, loops: 2}, // one of the records has the content of another
 	"POST /xrpc/com.atproto.repo.uploadBlob":                       {stmts: 11, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.repo.uploadBlob (again)":               {stmts: 11, locks: 3, loops: 0},
 	"POST /xrpc/com.atproto.repo.importRepo":                       {stmts: 36, locks: 7, loops: 0}, // in steps: see storeImport
@@ -224,7 +228,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.admin.updateAccountEmail":              {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateAccountHandle":             {stmts: 8, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateAccountPassword":           {stmts: 9, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.admin.deleteAccount":                   {stmts: 57, locks: 15, loops: 1},
+	"POST /xrpc/com.atproto.admin.deleteAccount":                   {stmts: 58, locks: 16, loops: 1}, // a transaction for each batch of rows
 	"POST /xrpc/com.atproto.server.createAppPassword":              {stmts: 2, locks: 1, loops: 0},
 	"GET /xrpc/com.atproto.server.listAppPasswords":                {stmts: 2, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.server.revokeAppPassword":              {stmts: 6, locks: 1, loops: 0},
@@ -239,7 +243,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.server.createInviteCodes":              {stmts: 3, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.reserveSigningKey":              {stmts: 8, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.reserveKemKey":                  {stmts: 8, locks: 1, loops: 0},
-	"POST /xrpc/at.hailey.cocoon.createAgent":                      {stmts: 28, locks: 3, loops: 1},
+	"POST /xrpc/at.hailey.cocoon.createAgent":                      {stmts: 30, locks: 3, loops: 1},
 	"POST /xrpc/com.atproto.server.requestEmailConfirmation":       {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.confirmEmail":                   {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.requestEmailUpdate":             {stmts: 4, locks: 1, loops: 0},
@@ -255,7 +259,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.admin.getSubjectStatus":                 {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateSubjectStatus":             {stmts: 11, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.requestAccountDelete":           {stmts: 4, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.server.deleteAccount":                  {stmts: 59, locks: 15, loops: 1},
+	"POST /xrpc/com.atproto.server.deleteAccount":                  {stmts: 60, locks: 16, loops: 1},
 	"timer: event retention, hourly":                               {stmts: 1, locks: 1, loops: 0},
 	"timer: OAuth tokens, hourly":                                  {stmts: 3, locks: 3, loops: 0},
 	"timer: OAuth authorization requests, hourly":                  {stmts: 1, locks: 1, loops: 0},
