@@ -1226,6 +1226,14 @@ func TestRowOfAnotherHead(t *testing.T) {
 		if local, err := s.recordsSince(t.Context(), did, since); err != nil || len(local.posts) != 1 {
 			t.Errorf("read-after-write finds %+v, %v", local, err)
 		}
+		acct := &testAccount{Did: did, SigningKey: mustRepoActor(t, s, did).SigningKey}
+		attachStatusDID(t, s, acct, did, "valid")
+		if status := checkAccountStatus(t, s, acct); status.RepoBlocks != int64(len(blocks)) {
+			t.Errorf("checkAccountStatus counts %d blocks of %d", status.RepoBlocks, len(blocks))
+		}
+		if row, err := s.recentBlocks(t.Context(), did); err != nil || len(row.Entries) > 0 {
+			t.Errorf("gc-repos looks at %d blocks of the other head, %v", len(row.Entries), err)
+		}
 		checkExport(t, s, did, "")
 	}
 	for name, act := range map[string]func(t *testing.T, s *Server, did string){
