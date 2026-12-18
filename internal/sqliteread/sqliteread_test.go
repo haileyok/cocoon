@@ -764,13 +764,17 @@ func TestDeclarations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// It declares and checks one function itself.
+	// These two declare and check one function each themselves.
 	writer, err := os.ReadFile("walwrite.c")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ours = append(append(ours, vfs...), writer...)
-	source = append(source, writer...)
+	cache, err := os.ReadFile("cache.c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours = slices.Concat(ours, vfs, writer, cache)
+	source = slices.Concat(source, writer, cache)
 	comments := regexp.MustCompile(`(?s)/\*.*?\*/`)
 	decl := regexp.MustCompile(`(?sm)^(?:SQLITE_API|API)\s+([^;#]*?\b(sqlite3_\w+)\s*\([^;#]*\))\s*;`)
 	squash := func(s string) string {
@@ -809,7 +813,7 @@ func TestDeclarations(t *testing.T) {
 			t.Errorf("struct %s is\n%s\nin the library\n%s", m[1], got, want)
 		}
 	}
-	if n != 3 {
+	if n != 4 {
 		t.Errorf("found %d structs", n)
 	}
 	for _, m := range regexp.MustCompile(`#define (SQLITE_\w+)\s+(\w+)`).FindAllSubmatch(ours, -1) {
