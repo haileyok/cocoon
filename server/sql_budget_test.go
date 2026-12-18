@@ -121,7 +121,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.sync.getRepo":                          {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.sync.listBlobs":                        {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.sync.getBlob":                          {stmts: 3, locks: 0, loops: 0},
-	"GET /xrpc/com.atproto.sync.subscribeRepos":                   {stmts: 2, locks: 0, loops: 0},
+	"GET /xrpc/com.atproto.sync.subscribeRepos":                   {stmts: 3, locks: 0, loops: 0}, // it asks for the lengths of a page of events first
 	"GET /xrpc/com.atproto.server.getSession":                     {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/com.atproto.server.getSession (OAuth)":             {stmts: 2, locks: 0, loops: 0},
 	"GET /xrpc/app.bsky.actor.getPreferences":                     {stmts: 1, locks: 0, loops: 0},
