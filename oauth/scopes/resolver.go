@@ -223,7 +223,7 @@ func (r *LexiconResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (js
 		if err := untrusted.Decode(ctx, len(body), func() error { return json.Unmarshal(body, &failure) }); err != nil {
 			return nil, &APIError{StatusCode: resp.StatusCode}
 		}
-		return nil, &APIError{StatusCode: resp.StatusCode, Name: shortText(failure.Name, 100), Message: shortText(failure.Message, 300)}
+		return nil, &APIError{StatusCode: resp.StatusCode, Name: untrusted.ShortText(failure.Name, 100), Message: untrusted.ShortText(failure.Message, 300)}
 	}
 	var record json.RawMessage
 	err = untrusted.Decode(ctx, len(body), func() (err error) {

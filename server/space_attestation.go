@@ -30,7 +30,8 @@ import (
 // its jti. It returns the verified client_id.
 func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expectedAud string) (string, error) {
 	invalid := func(format string, args ...any) error {
-		return errInvalid("InvalidClientAttestation", format, args...)
+		// What the app publishes is in some of them, and can be of any length.
+		return errInvalid("InvalidClientAttestation", "%s", untrusted.ShortText(fmt.Sprintf(format, args...), 4000))
 	}
 	parsed, err := space.ParseSpaceToken(space.TokenClientAttestation, attestation)
 	if err != nil {

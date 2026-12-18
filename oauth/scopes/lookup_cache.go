@@ -3,7 +3,6 @@ package scopes
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/untrusted"
@@ -46,7 +45,7 @@ func lookup[V any](ctx context.Context, c *lookupCache, name string, hitTTL, mis
 		return v, nil
 	}
 	if text := err.Error(); len(text) > maxErrorText {
-		err = errors.New(shortText(text, maxErrorText))
+		err = errors.New(untrusted.ShortText(text, maxErrorText))
 	}
 	// That the caller left or ran out of time says nothing about the name.
 	if ctx.Err() == nil {
@@ -54,13 +53,4 @@ func lookup[V any](ctx context.Context, c *lookupCache, name string, hitTTL, mis
 		c.answers.Put(name, lookupAnswer{err: errors.New(err.Error())}, len(err.Error()), missTTL)
 	}
 	return v, err
-}
-
-// shortText is s, or its beginning if it has more than n bytes, up to the last
-// whole character.
-func shortText(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return strings.ToValidUTF8(s[:n], "") + "..."
 }
