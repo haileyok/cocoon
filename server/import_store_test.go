@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +20,7 @@ import (
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/repomodel"
 	"github.com/haileyok/cocoon/models"
+	"gorm.io/gorm"
 )
 
 var usualBatchRows, usualPageRows = importBatchRows, importPageRows
@@ -803,7 +806,7 @@ func TestGetRepoSinceAfterAnImport(t *testing.T) {
 	var once sync.Once
 	mdb.faults.mu.Lock()
 	mdb.faults.hook = func(query string) {
-		if strings.Contains(query, "ORDER BY rev DESC") {
+		if strings.Contains(query, "value FROM blocks") && strings.Contains(query, "ORDER BY rev DESC") { // getRepo's
 			once.Do(func() {
 				if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
 					t.Errorf("import: %s", got)
@@ -903,4 +906,382 @@ func TestServeAfterAShutdownDuringAnImport(t *testing.T) {
 	w.start()
 	defer func() { w.stopEvts() }()
 	w.checkAll()
+}
+
+// An import over blocks that are there compares them with its own. It reads them
+// before each transaction: on a slow disk the longest one would keep other writers
+// waiting until they give up.
+func TestImportReadsBeforeItsTransactions(t *testing.T) {
+	eachBackend(t, func(t *testing.T, database string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, database).open()
+		defer done()
+		w, a := importWorld(t, mdb)
+		defer func() { w.stopEvts() }()
+		car, recs := w.importCAR(a, mOp{A: 3, Seed: 11}) // with all that the account has
+		sqlite := mdb.gdb.Name() == "sqlite"
+		var stored []models.Block
+		w.must(mdb.gdb.Find(&stored, "did = ?", a.did).Error, "read the blocks")
+		there := map[string]bool{}
+		for _, b := range stored {
+			there[string(b.Cid)] = true
+		}
+
+		compares := map[string]bool{}
+		for _, q := range comparedQueries {
+			compares[q.SQL()] = true
+		}
+		var mu sync.Mutex
+		ahead, compared := map[string]bool{}, 0
+		cb := watched(w.s.db.Client()).Callback()
+		w.must(cb.Row().Before("gorm:row").Register("test:ahead", func(tx *gorm.DB) {
+			sql := sqlNumbered.ReplaceAllString(tx.Statement.SQL.String(), "?") // PostgreSQL's $1
+			if !compares[sql] {
+				return
+			}
+			if _, inside := tx.Statement.ConnPool.(gorm.TxCommitter); inside {
+				t.Errorf("read inside a transaction: %.80s", sql)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for _, v := range tx.Statement.Vars {
+				if cid, ok := v.([]byte); ok {
+					ahead[string(cid)] = true
+				}
+			}
+		}), "watch the reads")
+		w.must(cb.Create().Before("gorm:create").Register("test:ahead", func(tx *gorm.DB) {
+			rows, _ := tx.Statement.Dest.([]models.Block)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, b := range rows {
+				if there[string(b.Cid)] {
+					if compared == 0 {
+						// Whatever was read ahead, what counts is what is there now.
+						res := tx.Session(&gorm.Session{NewDB: true}).Exec("UPDATE blocks SET value = ? WHERE did = ? AND cid = ?", []byte("other"), a.did, b.Cid)
+						if res.Error != nil || res.RowsAffected != 1 {
+							t.Errorf("change a block: %d rows, %v", res.RowsAffected, res.Error)
+						}
+					}
+					if compared++; ahead[string(b.Cid)] != sqlite {
+						t.Errorf("block %x, which is there: read before it is compared: %t", b.Cid, !sqlite)
+					}
+				}
+			}
+		}), "watch the blocks")
+		if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+			t.Fatalf("import: %s", got)
+		}
+		if compared < 5 {
+			t.Errorf("only %d blocks were compared", compared)
+		}
+		w.imported(a, recs)
+		w.checkAll()
+		var other int64
+		w.must(mdb.gdb.Model(&models.Block{}).Where("did = ? AND value = ?", a.did, []byte("other")).Count(&other).Error, "count changed blocks")
+		if other != 0 {
+			t.Error("a block that changed after it was read ahead was left so")
+		}
+	})
+}
+
+// What an import deletes of the repo before it can take long on a slow disk, so it
+// follows from how long that takes how much is in one transaction.
+func TestImportDeletesInShortSteps(t *testing.T) {
+	defer fatalFailure(t)
+	importBatches(t, 100, 1<<20, 100)
+	mdb, done := newSeqRunner(t, "sqlite").open()
+	defer done()
+	w, a := importWorld(t, mdb)
+	defer func() { w.stopEvts() }()
+	const each = 5 * time.Millisecond
+	rec := recordSQL(t, mdb.gdb, sqliteDSN(mdb.path, false))
+	w.must(w.s.db.Client().Callback().Raw().Before("gorm:raw").Register("test:slow", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") {
+			time.Sleep(each * time.Duration(len(tx.Statement.Vars)-1))
+		}
+	}), "slow down deletions")
+	car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
+	if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+		t.Fatalf("import: %s", got)
+	}
+	deleted, all := map[int64]int64{}, int64(0)
+	for _, s := range rec.take() {
+		if strings.HasPrefix(s.Norm, "DELETE FROM blocks") {
+			deleted[s.Tx] += s.Rows
+			all += s.Rows
+		}
+	}
+	for _, n := range deleted {
+		if n > int64(deleteStepTime/each) {
+			t.Errorf("one transaction deleted %d of %d blocks, which took %v", n, all, each*time.Duration(n))
+		}
+	}
+	if all < 8 {
+		t.Errorf("only %d blocks were deleted", all)
+	}
+	w.imported(a, recs)
+	w.checkAll()
+}
+
+// importSteps is an account that imports a repo which has nothing of its own. Between
+// two of the steps that delete the old repo's blocks, meanwhile is called.
+func importSteps(t *testing.T, mdb *modelDB, meanwhile func(w *world, a *mAccount, old []byte)) (w *world, a *mAccount, recs map[string]*mRecord) {
+	w, a = importWorld(t, mdb)
+	old := w.get("com.atproto.sync.getRepo", "did", a.did).body
+	car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
+	deletes := 0
+	mdb.faults.mu.Lock()
+	mdb.faults.hook = func(query string) {
+		if strings.HasPrefix(query, "DELETE FROM blocks") {
+			if deletes++; deletes == 2 {
+				meanwhile(w, a, old)
+			}
+		}
+	}
+	mdb.faults.mu.Unlock()
+	if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+		t.Fatalf("import: %s", got)
+	}
+	mdb.faults.mu.Lock()
+	mdb.faults.hook = nil
+	mdb.faults.mu.Unlock()
+	if deletes < 3 && countWhere(t, w.s, "unfinished_imports", "did = ?", a.did) == 0 {
+		t.Fatalf("the old blocks were deleted with %d statements", deletes)
+	}
+	return w, a, recs
+}
+
+// oldestWrite is importWorld's first write again. Its record's block is the last one
+// that an import deletes.
+func oldestWrite(w *world, a *mAccount) (request, resolvedWrite) {
+	req, ws := w.writeRequest(a, mOp{Kind: "put", Writes: []mWrite{{Action: "put", Coll: 0, Key: 6, Val: 0, Blobs: []int{0}}}})
+	return req, ws[0]
+}
+
+// onlyRepo checks that the blocks of a CAR are those of a complete repo with recs, and
+// no others.
+func onlyRepo(t *testing.T, a *mAccount, body []byte, recs map[string]*mRecord) {
+	t.Helper()
+	car, err := repomodel.ParseCAR(body)
+	if err != nil {
+		t.Errorf("not a CAR: %v", err)
+		return
+	}
+	_, records, reachable, err := repomodel.LoadRepo(car.Map(), car.Roots[0], a.key)
+	if err != nil {
+		t.Errorf("the repo isn't complete: %v", err)
+		return
+	}
+	if len(car.Blocks) != len(reachable) {
+		t.Errorf("%d blocks, of which the repo has %d", len(car.Blocks), len(reachable))
+	}
+	if want := (&mAccount{recs: recs}).cids(); !maps.Equal(records, want) {
+		t.Errorf("the records are %v, want %v", records, want)
+	}
+}
+
+// What is written between two steps can have blocks that the next ones delete. So it
+// waits for the last one.
+//
+// For a record that is the account's write lock alone, and without it this fails. A
+// second import has three locks to wait for: that one, imports.accounts and
+// imports.turn. Each is enough, so that half only fails without all of them.
+func TestWritesBetweenTheStepsOfAnImport(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		for _, what := range []string{"a record", "the old repo"} {
+			t.Run(what, func(t *testing.T) {
+				defer fatalFailure(t)
+				mdb, done := newSeqRunner(t, backend).open()
+				defer done()
+				answer := make(chan *reply, 1)
+				var write resolvedWrite
+				var old map[string]*mRecord
+				w, a, recs := importSteps(t, mdb, func(w *world, a *mAccount, car []byte) {
+					var req request
+					req, write = oldestWrite(w, a)
+					if old = a.recs; what == "the old repo" {
+						req = importRequest(car)
+					}
+					go func() { answer <- w.session(t.Context(), a, req) }()
+					select {
+					case got := <-answer:
+						t.Errorf("it didn't wait for the import: %s", got)
+						answer <- got
+					case <-time.After(100 * time.Millisecond):
+					}
+				})
+				defer func() { w.stopEvts() }()
+				if got := <-answer; got.code != 200 {
+					t.Fatalf("%s: %s", what, got)
+				}
+				if what == "the old repo" {
+					recs = old
+				} else {
+					recs[write.path()] = write.rec
+				}
+				onlyRepo(t, a, w.get("com.atproto.sync.getRepo", "did", a.did).body, recs)
+			})
+		}
+	})
+}
+
+// If the server is killed between two steps, the account has the new repo and some
+// blocks of the old one. The next start removes them, and gives them to nobody before.
+// What the owner writes until then can need some of them again.
+func TestStartAfterAKillBetweenTheStepsOfAnImport(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, backend).open()
+		defer done()
+		before := ""
+		var oldest request
+		var write resolvedWrite
+		w, a, recs := importSteps(t, mdb, func(w *world, a *mAccount, _ []byte) {
+			before = a.rev
+			oldest, write = oldestWrite(w, a)
+			w.s.imports.stop() // what is not committed by now never is
+		})
+		defer func() { w.stopEvts() }()
+		note := func() int64 { return countWhere(t, w.s, "unfinished_imports", "did = ? AND switched", a.did) }
+		if n := note(); n != 1 {
+			t.Fatalf("%d notes that blocks are left", n)
+		}
+		var left [][]byte // the old repo's blocks, oldest first
+		w.must(mdb.gdb.Raw("SELECT cid FROM blocks WHERE did = ? AND rev <= ? ORDER BY rev", a.did, before).Scan(&left).Error, "list the blocks that are left")
+		returns := write.rec.cid
+		var old *repomodel.CID // one that nobody needs again
+		found := false
+		for _, raw := range left {
+			c, err := repomodel.CIDFromBytes(raw)
+			w.must(err, "parse a CID")
+			if c == returns {
+				found = true
+			} else {
+				old = &c
+			}
+		}
+		if old == nil || !found {
+			t.Fatalf("%d blocks are left, not the ones for this test", len(left))
+		}
+
+		w.stopEvts()
+		w.build()
+		w.must(w.s.closeUnfinishedImports(t.Context()), "close unfinished imports")
+		w.must(w.s.migratePublicBlobIndexes(t.Context()), "migrate public blob indexes")
+		answers := map[string]chan *reply{}
+		for name, read := range map[string][]string{
+			"getRepo":       {"com.atproto.sync.getRepo", "did", a.did},
+			"getRepo since": {"com.atproto.sync.getRepo", "did", a.did, "since", before},
+			"getBlocks":     {"com.atproto.sync.getBlocks", "did", a.did, "cids", old.String()},
+		} {
+			answer := make(chan *reply, 1)
+			answers[name] = answer
+			go func() { answer <- w.get(read[0], read[1:]...) }()
+		}
+		// A client that hangs up isn't waited for, and nothing else ends its wait.
+		ctx, hangUp := context.WithCancel(t.Context())
+		left100ms := time.AfterFunc(100*time.Millisecond, hangUp)
+		start := time.Now()
+		w.send(ctx, request{method: "GET", nsid: "com.atproto.sync.getRepo", query: url.Values{"did": {a.did}}})
+		if left100ms.Stop() || time.Since(start) > 5*time.Second {
+			t.Errorf("a client that hung up after 100 ms got its answer after %v", time.Since(start))
+		}
+		for name, answer := range answers {
+			if len(answer) > 0 {
+				got := <-answer
+				t.Errorf("%s answered while old blocks were left: %d, %d bytes", name, got.code, len(got.body))
+				answers[name] = nil
+			}
+		}
+		if got := w.get("com.atproto.repo.listRecords", "repo", a.did, "collection", write.coll); got.code != 200 {
+			t.Errorf("listRecords before the rest is removed: %s", got) // it sends no blocks, and doesn't wait
+		}
+		if got := w.session(t.Context(), a, oldest); got.code != 200 {
+			t.Errorf("a write before the rest is removed: %s", got)
+		}
+		w.must(w.s.settleImports(t.Context()), "settle imports")
+		recs[write.path()] = write.rec
+		for name, answer := range answers {
+			if answer == nil {
+				continue
+			}
+			var got *reply
+			select {
+			case got = <-answer:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s still waits", name)
+			}
+			if name != "getBlocks" {
+				onlyRepo(t, a, got.body, recs)
+			} else if got.code != 400 || got.error() != "InvalidRequest" {
+				t.Errorf("getBlocks of an old block: %s", got)
+			}
+		}
+		onlyRepo(t, a, w.get("com.atproto.sync.getRepo", "did", a.did).body, recs)
+		if n := note(); n != 0 {
+			t.Error("the note is still there")
+		}
+		if n := len(w.s.repoGates.gates) + len(w.s.oldBlocks.gates); n != 0 {
+			t.Errorf("%d gates are kept", n)
+		}
+	})
+}
+
+// If the old blocks can't be removed, the account can be read all the same: too many
+// blocks do less harm than none. Each try says so in the log.
+func TestImportWhoseRestCannotBeRemoved(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, backend).open()
+		defer done()
+		w, a := importWorld(t, mdb)
+		defer func() { w.stopEvts() }()
+		full := true
+		fail := func() {
+			w.must(w.s.db.Client().Callback().Raw().Before("gorm:raw").Replace("test:full", func(tx *gorm.DB) {
+				if full && strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") {
+					_ = tx.AddError(errors.New("the disk is full"))
+				}
+			}), "let deletions fail")
+		}
+		fail()
+		car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
+		if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+			t.Fatalf("import: %s", got)
+		}
+		check := func(when string, failures int) {
+			t.Helper()
+			said := 0
+			for _, line := range w.log.lines {
+				if strings.Contains(line, "level=ERROR") && strings.Contains(line, "the disk is full") && strings.Contains(line, "will try again") && strings.Contains(line, a.did) {
+					said++
+				}
+			}
+			if said != failures {
+				t.Errorf("%s: %d errors in the log, want %d", when, said, failures)
+			}
+			got := w.get("com.atproto.sync.getRepo", "did", a.did)
+			c, err := repomodel.ParseCAR(got.body)
+			if err != nil {
+				t.Fatalf("%s: getRepo: %d, %v", when, got.code, err)
+			}
+			if _, records, _, err := repomodel.LoadRepo(c.Map(), c.Roots[0], a.key); err != nil || !maps.Equal(records, (&mAccount{recs: recs}).cids()) {
+				t.Errorf("%s: getRepo sends %v, %v", when, records, err)
+			}
+		}
+		check("after the import", 1)
+		w.must(w.s.settleImports(t.Context()), "settle imports")
+		check("after the next try", 2)
+		w.stopEvts()
+		w.build()
+		fail()
+		w.must(w.s.closeUnfinishedImports(t.Context()), "close unfinished imports")
+		w.must(w.s.settleImports(t.Context()), "settle imports")
+		check("after the next start", 3)
+		full = false
+		w.must(w.s.settleImports(t.Context()), "settle imports")
+		check("once there is room", 3)
+		onlyRepo(t, a, w.get("com.atproto.sync.getRepo", "did", a.did).body, recs)
+	})
 }

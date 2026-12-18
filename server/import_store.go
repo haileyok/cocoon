@@ -15,6 +15,7 @@ import (
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos"
@@ -118,7 +119,10 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 		// A COMMIT can take effect and still report an error.
 		switched, undoErr := s.settleImport(ctx, did)
 		if switched {
-			s.logger.Warn("a repo was imported although its transaction reported an error", "did", did, "error", errors.Join(err, undoErr))
+			s.logger.Warn("a repo was imported although its transaction reported an error", "did", did, "error", err)
+			if undoErr != nil {
+				s.logger.Error("the blocks of an imported repo's predecessor are left; will try again", "did", did, "error", undoErr)
+			}
 			return nil
 		}
 		return errors.Join(err, undoErr)
@@ -128,10 +132,13 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 	if err == nil {
 		err = r.finish()
 	}
-	if err != nil {
-		s.logger.Warn("the blocks of an imported repo's predecessor are left; will try again", "did", did, "error", err)
+	switch {
+	case err != nil && ctx.Err() != nil:
+		s.logger.Info("the server stops before the blocks of an imported repo's predecessor are removed; the next start does it", "did", did)
+	case err != nil:
+		s.logger.Error("the blocks of an imported repo's predecessor are left; will try again", "did", did, "error", err)
 	}
-	s.repoGates.settle(did, nil)
+	s.openRepo(did)
 	return nil
 }
 
@@ -145,7 +152,7 @@ func (s *Server) settleImport(ctx context.Context, did string) (switched bool, e
 		return false, fmt.Errorf("looking for an unfinished import: %w", err)
 	}
 	if note.Did == "" {
-		s.repoGates.settle(did, nil)
+		s.openRepo(did)
 		return false, nil
 	}
 	if !note.Switched {
@@ -156,7 +163,7 @@ func (s *Server) settleImport(ctx context.Context, did string) (switched bool, e
 		s.repoGates.settle(did, errRepoUnsettled)
 		return false, fmt.Errorf("undoing an import of %s: %w", did, err)
 	}
-	s.repoGates.settle(did, nil)
+	s.openRepo(did)
 	if err != nil {
 		return true, fmt.Errorf("removing what an import of %s replaced: %w", did, err)
 	}
@@ -178,7 +185,7 @@ func (s *Server) followHead(ctx context.Context, did string, blocksOnly bool) er
 	rev := ""
 	live := map[cbor.CID]bool{} // every stored block; true once the head is known to need it
 	if len(repo.Root) > 0 {
-		if err := r.eachBlock(func(raw []byte, _ int) {
+		if err := r.eachBlock(func(raw []byte) {
 			if c, err := cbor.ParseCIDBytes(raw); err == nil {
 				live[c] = false
 			}
@@ -281,22 +288,34 @@ func (h *headTree) Record(c cbor.CID) ([]byte, string, error) {
 // closeUnfinishedImports closes each repo whose import was interrupted to readers
 // and writers, until settleImport has gone back. It runs before the server takes
 // requests. Going back can take as long as the import did, so the other accounts
-// don't wait for that: accountCleanupRoutine does it.
+// don't wait for that: accountCleanupRoutine does it. If the import has happened and
+// only blocks of the old repo are left, whoever would be sent those waits.
 func (s *Server) closeUnfinishedImports(ctx context.Context) error {
-	var dids []string
-	if err := s.db.Raw(ctx, "SELECT did FROM unfinished_imports WHERE NOT switched", nil).Scan(&dids).Error; err != nil {
+	var notes []models.UnfinishedImport
+	if err := s.db.Raw(ctx, "SELECT did, switched FROM unfinished_imports", nil).Scan(&notes).Error; err != nil {
 		return err
 	}
-	for _, did := range dids {
-		s.repoGates.settle(did, errRepoUnsettled)
+	for _, note := range notes {
+		if note.Switched {
+			s.oldBlocks.shut(note.Did)
+		} else {
+			s.repoGates.settle(note.Did, errRepoUnsettled)
+		}
 	}
 	return nil
 }
 
-// settleImports finishes or undoes what is left of imports, as far as possible.
+// openRepo lets readers in, whatever kept them out.
+func (s *Server) openRepo(did string) {
+	s.repoGates.settle(did, nil)
+	s.oldBlocks.settle(did, nil)
+}
+
+// settleImports finishes or undoes what is left of imports, as far as possible. It
+// begins with those that readers wait for.
 func (s *Server) settleImports(ctx context.Context) error {
 	var dids []string
-	if err := s.db.Raw(ctx, "SELECT did FROM unfinished_imports ORDER BY did", nil).Scan(&dids).Error; err != nil {
+	if err := s.db.Raw(ctx, "SELECT did FROM unfinished_imports ORDER BY switched DESC, did", nil).Scan(&dids).Error; err != nil {
 		return err
 	}
 	// A repo may also be closed because its note could not be read.
@@ -359,6 +378,32 @@ func (r *repoRows) transact(change func(tx *db.DB) error) error {
 	return nil
 }
 
+// comparedQueries read the blocks that an import compares with its own. The
+// comparison here says nothing, but makes SQLite read all of a value.
+var comparedQueries = lookups("SELECT value = x'' FROM blocks")
+
+// readAhead reads the blocks that a transaction will compare, so that it finds them in
+// the page cache. On a slow disk a transaction that reads 2,000 blocks itself takes
+// half a minute, and other writers give up after 10 seconds. Nothing that is read here
+// is used, so it may fail or be out of date.
+func (r *repoRows) readAhead(blocks []models.Block) error {
+	b := newBlockReader(r.ctx, r.s.db, r.did)
+	if !b.sqlite() {
+		return nil
+	}
+	if err := r.waitForCheckpoint(); err != nil { // before it reads: that can take minutes
+		return err
+	}
+	cids := make([]cbor.CID, 0, len(blocks))
+	for _, block := range blocks {
+		if c, err := cbor.ParseCIDBytes(block.Cid); err == nil {
+			cids = append(cids, c)
+		}
+	}
+	_ = b.lookUp(comparedQueries, cids, func(*sqliteread.Rows) error { return nil })
+	return nil
+}
+
 // waitForCheckpoint waits as importWALPages says.
 func (r *repoRows) waitForCheckpoint() error {
 	pool, ok := r.s.db.Client().ConnPool.(*db.SQLitePool)
@@ -418,6 +463,9 @@ func keyBytes(parts ...string) int {
 // there already stay as they are, unless their bytes are wrong.
 func (r *repoRows) addBlocks(im *repocore.Import, commit carutil.Block, rev string) error {
 	batch := rowBatch[models.Block]{store: func(rows []models.Block) error {
+		if err := r.readAhead(rows); err != nil {
+			return err
+		}
 		return r.transact(func(tx *db.DB) error {
 			return tx.Client().WithContext(r.ctx).Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "did"}, {Name: "cid"}},
@@ -446,50 +494,54 @@ const (
 	cidChars = 59
 )
 
-// removeBlocks removes the blocks that keep doesn't want.
+// removeBlocks removes the blocks that keep doesn't want. When a page of the table
+// is almost empty, SQLite reads the ones beside it, which are other accounts', and
+// nothing here reads those ahead. So this goes in steps that follow from how long
+// that takes.
 func (r *repoRows) removeBlocks(keep func(cbor.CID) bool) error {
-	type block struct {
-		cid  []byte
-		size int
-	}
-	var unwanted []block
-	if err := r.eachBlock(func(raw []byte, size int) {
+	var unwanted [][]byte
+	if err := r.eachBlock(func(raw []byte) {
 		if c, err := cbor.ParseCIDBytes(raw); err != nil || !keep(c) {
-			unwanted = append(unwanted, block{bytes.Clone(raw), size})
+			unwanted = append(unwanted, bytes.Clone(raw))
 		}
 	}); err != nil {
 		return err
 	}
-	batch := rowBatch[[]byte]{store: func(cids [][]byte) error {
-		return r.transact(func(tx *db.DB) error {
-			return sqlite_blockstore.New(r.ctx, r.did, tx).DeleteRaw(r.ctx, cids)
-		})
-	}}
-	for _, b := range unwanted {
-		if err := batch.add(b.cid, b.size); err != nil {
+	for cids := range slices.Chunk(unwanted, 5*importBatchRows) {
+		if err := r.waitForCheckpoint(); err != nil {
+			return err
+		}
+		if _, err := deleteInSteps(r.ctx, r.s.db, importBatchRows, func(tx *db.DB, n int) (int64, error) {
+			n = min(n, len(cids))
+			if err := sqlite_blockstore.New(r.ctx, r.did, tx).DeleteRaw(r.ctx, cids[:n]); err != nil {
+				return 0, err
+			}
+			if cids = cids[n:]; len(cids) == 0 {
+				return 0, nil // the last step
+			}
+			return int64(n), nil
+		}); err != nil {
 			return fmt.Errorf("removing blocks: %w", err)
 		}
-	}
-	if err := batch.flush(); err != nil {
-		return fmt.Errorf("removing blocks: %w", err)
 	}
 	return nil
 }
 
-// eachBlock calls fn for every stored block. cid is only valid until it returns.
-func (r *repoRows) eachBlock(fn func(cid []byte, size int)) error {
-	rows, err := r.s.db.Raw(r.ctx, "SELECT cid, length(value) FROM blocks WHERE did = ?", nil, r.did).Rows()
+// eachBlock calls fn for every stored block, newest first: that is about the order in
+// which they are in the table, and a transaction writes every page that it changes.
+// cid is only valid until fn returns.
+func (r *repoRows) eachBlock(fn func(cid []byte)) error {
+	rows, err := r.s.db.Raw(r.ctx, "SELECT cid FROM blocks WHERE did = ? ORDER BY rev DESC", nil, r.did).Rows()
 	if err != nil {
 		return fmt.Errorf("listing blocks: %w", err)
 	}
 	defer rows.Close()
 	var cid sql.RawBytes
-	var size int
 	for rows.Next() {
-		if err := rows.Scan(&cid, &size); err != nil {
+		if err := rows.Scan(&cid); err != nil {
 			return fmt.Errorf("listing blocks: %w", err)
 		}
-		fn(cid, size)
+		fn(cid)
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("listing blocks: %w", err)

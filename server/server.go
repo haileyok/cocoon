@@ -144,6 +144,7 @@ type Server struct {
 	sessionSigs      *sigmemo.Set // of access tokens
 	credentialSigs   *sigmemo.Set // of space credentials
 	requestSigs      *sigmemo.Set // of requests with a space credential
+	signingKeys      signingKeys  // of accounts
 	repoman          *RepoMan
 	oauthProvider    *provider.Provider
 	evtman           *firehose.EventManager
@@ -160,6 +161,7 @@ type Server struct {
 
 	repoWriteLocks keyedMutexes // by DID; shared by writes and imports
 	repoGates      repoGates
+	oldBlocks      repoGates // shut for repos that still have blocks of the one before an import
 	// handleUpdateLocks, by DID: one handle update per account.
 	handleUpdateLocks keyedMutexes
 	// handleLocks: one signup or update at a time that claims a handle, so

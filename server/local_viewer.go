@@ -374,7 +374,7 @@ func (v *localViewer) quotedView(method, param, uri, field, typ string) (jsonObj
 // query asks the configured AppView something as the requester.
 func (v *localViewer) query(method string, params url.Values) (jsonObject, error) {
 	aud, _, _ := strings.Cut(v.s.config.FallbackProxy, "#")
-	token, err := mintServiceToken(v.repo, aud, method)
+	token, err := v.s.mintServiceToken(v.repo, aud, method)
 	if err != nil {
 		return nil, err
 	}
