@@ -23,6 +23,7 @@ import (
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/jcalabro/atmos/mst"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // countStatements adds up what count returns for every statement and the number
@@ -593,4 +594,35 @@ func TestRepoWritePlans(t *testing.T) {
 	if !kinds["SELECT"] || !kinds["UPDATE"] || !kinds["DELETE"] || len(seen) < 8 {
 		t.Errorf("only %d statements of the kinds %v", len(seen), kinds)
 	}
+}
+
+// gc-repos also puts right a count that a block without a link made too high.
+func TestRepoGcCountsAnew(t *testing.T) {
+	s, did := newApplyWritesServer(t)
+	op := func(typ OpType, key, text string) Op {
+		o := Op{Type: typ, Collection: "app.bsky.feed.post", Rkey: &key}
+		if typ != OpTypeDelete {
+			o.Record = rmPostRecord(text)
+		}
+		return o
+	}
+	mustApply(t, s, did, op(OpTypeCreate, "one", "x"))
+	var kept []models.Block
+	if err := s.db.Client().Find(&kept, "did = ?", did).Error; err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, s, did, op(OpTypeUpdate, "one", "y"))
+	// As an older version's repair left them.
+	if err := s.db.Client().Clauses(clause.OnConflict{DoNothing: true}).Create(&kept).Error; err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, s, did, op(OpTypeCreate, "two", "x"))
+	if rows := repeatedRows(t, s, did); len(rows) != 1 {
+		t.Fatalf("repeated_records has %v, want one count that is too high", rows)
+	}
+	if res, err := RunRepoGcMigration(t.Context(), s.db.Client(), RepoGcOptions{Dids: []string{did}, Logger: s.logger}); err != nil || res[0].Err != nil || res[0].RemovedBlocks == 0 {
+		t.Fatalf("%+v, %v", res, err)
+	}
+	mustApply(t, s, did, op(OpTypeDelete, "two", ""))
+	checkLinks(t, s, did)
 }
