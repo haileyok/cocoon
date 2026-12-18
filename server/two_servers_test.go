@@ -70,6 +70,11 @@ func twoServers(t *testing.T, newServer func(*testing.T) *Server) (one, two *Ser
 	one.repoman, one.evtman = NewRepoMan(one), one.newTestEvtman(t)
 	acct := one.createTestAccount(t, "both.pds.test")
 	one.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+	// With an empty log each would begin with the number of its own second, and the second one
+	// wouldn't send what the first one stores below that.
+	if err := one.evtman.AddEvent(t.Context(), identityEvent(acct.Did, "both.pds.test")); err != nil {
+		t.Fatal(err)
+	}
 	return one, otherServer(t, one), acct.Did
 }
 
@@ -352,8 +357,8 @@ func TestWriteBeginsAnewOtherwise(t *testing.T) {
 				t.Error(err)
 			}
 			var n int64
-			if err := two.db.Client().Raw("SELECT (SELECT COUNT(*) FROM records) + (SELECT COUNT(*) FROM event_records)").Scan(&n).Error; err != nil || n != 0 {
-				t.Errorf("%d records and events are left: %v", n, err)
+			if err := two.db.Client().Raw("SELECT (SELECT COUNT(*) FROM records) + (SELECT COUNT(*) FROM event_records WHERE type = ?)", firehose.TypeCommit).Scan(&n).Error; err != nil || n != 0 {
+				t.Errorf("%d records and commits are left: %v", n, err)
 			}
 		})
 		t.Run("needs a repair", func(t *testing.T) {
