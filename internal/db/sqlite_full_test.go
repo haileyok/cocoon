@@ -279,10 +279,10 @@ func TestTimedCommitCountsItsPages(t *testing.T) {
 // wait for the rest, until it is time to see if that has changed.
 func TestFullSlowDiskDoesNotStopWriters(t *testing.T) {
 	const limit = 100
-	const perPage = 3 * time.Millisecond
+	const perPage = 10 * time.Millisecond
 	p := openFull(t, limit)
 	p.longestStop = 60 * time.Millisecond
-	p.maxWait = limit * perPage // who waits for all of it fails
+	p.maxWait = limit * perPage // who waits for all of it fails, but not who waits for a slow sync of the real disk
 	copyWAL := p.copyWAL
 	var full, stops atomic.Int64 // checkpoints of a WAL that had started over
 	p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {

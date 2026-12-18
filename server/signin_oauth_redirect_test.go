@@ -18,7 +18,6 @@ import (
 	"github.com/haileyok/cocoon/oauth"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/provider"
-	"gorm.io/gorm"
 )
 
 var queryParamsField = regexp.MustCompile(`name="query_params"[^>]*value="([^"]*)"`)
@@ -415,16 +414,16 @@ func TestLiveOauthTokensSkipsDeadSessions(t *testing.T) {
 	now := time.Now()
 	day := 24 * time.Hour
 
-	live := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", Model: gorm.Model{CreatedAt: now.Add(-30 * day), UpdatedAt: now.Add(-day)}})
-	livePublic := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://b.example/c.json", ClientAuth: provider.ClientAuth{Method: "none"}, Model: gorm.Model{CreatedAt: now.Add(-3 * day), UpdatedAt: now.Add(-time.Hour)}})
+	live := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", CreatedAt: now.Add(-30 * day), UpdatedAt: now.Add(-day)})
+	livePublic := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://b.example/c.json", ClientAuth: provider.ClientAuth{Method: "none"}, CreatedAt: now.Add(-3 * day), UpdatedAt: now.Add(-time.Hour)})
 	// Public client past its two-week lifetime.
-	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://b.example/c.json", ClientAuth: provider.ClientAuth{Method: "none"}, Model: gorm.Model{CreatedAt: now.Add(-20 * day), UpdatedAt: now.Add(-time.Hour)}})
+	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://b.example/c.json", ClientAuth: provider.ClientAuth{Method: "none"}, CreatedAt: now.Add(-20 * day), UpdatedAt: now.Add(-time.Hour)})
 	// Not refreshed in over three months.
-	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", Model: gorm.Model{CreatedAt: now.Add(-200 * day), UpdatedAt: now.Add(-100 * day)}})
+	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", CreatedAt: now.Add(-200 * day), UpdatedAt: now.Add(-100 * day)})
 	// From before a password reset.
-	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", SessionVersion: -1, Model: gorm.Model{CreatedAt: now.Add(-day), UpdatedAt: now}})
+	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", SessionVersion: -1, CreatedAt: now.Add(-day), UpdatedAt: now})
 	// Someone else's.
-	insertOauthToken(t, s, provider.OauthToken{Sub: "did:plc:someoneelse", ClientId: "https://a.example/c.json", Model: gorm.Model{CreatedAt: now.Add(-day), UpdatedAt: now}})
+	insertOauthToken(t, s, provider.OauthToken{Sub: "did:plc:someoneelse", ClientId: "https://a.example/c.json", CreatedAt: now.Add(-day), UpdatedAt: now})
 
 	got, err := s.liveOauthTokens(context.Background(), acct.Did, 0, now)
 	if err != nil {
@@ -447,9 +446,9 @@ func TestLoadAccountAppsGroupsByClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", Model: gorm.Model{CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour)}})
-	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://b.example/c.json", Model: gorm.Model{CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute)}})
-	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", Model: gorm.Model{CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-2 * time.Hour)}})
+	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour)})
+	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://b.example/c.json", CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Minute)})
+	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-2 * time.Hour)})
 
 	// No client manager: names fall back to hostnames without any lookups.
 	apps, err := s.loadAccountApps(context.Background(), repo, now)
@@ -472,10 +471,10 @@ func TestPruneOauthTokens(t *testing.T) {
 	acct := s.createTestAccount(t, "alice.pds.test")
 	now := time.Now()
 	day := 24 * time.Hour
-	keep := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "c", Model: gorm.Model{CreatedAt: now.Add(-day), UpdatedAt: now}})
-	expired := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "c", Model: gorm.Model{CreatedAt: now.Add(-800 * day), UpdatedAt: now}})
-	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "c", Model: gorm.Model{CreatedAt: now.Add(-100 * day), UpdatedAt: now.Add(-95 * day)}})
-	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "c", SessionVersion: -1, Model: gorm.Model{CreatedAt: now.Add(-day), UpdatedAt: now}})
+	keep := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "c", CreatedAt: now.Add(-day), UpdatedAt: now})
+	expired := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "c", CreatedAt: now.Add(-800 * day), UpdatedAt: now})
+	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "c", CreatedAt: now.Add(-100 * day), UpdatedAt: now.Add(-95 * day)})
+	insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "c", SessionVersion: -1, CreatedAt: now.Add(-day), UpdatedAt: now})
 	// Replay history goes with its session: pruned now, or already revoked.
 	for hash, id := range map[string]uint{"kept": keep.ID, "pruned": expired.ID, "revoked": keep.ID + 100} {
 		if err := s.db.Create(context.Background(), &provider.OauthUsedRefreshToken{TokenHash: hash, OauthTokenID: id}, nil).Error; err != nil {
@@ -509,9 +508,9 @@ func TestPruneOauthTokens(t *testing.T) {
 func TestAccountRevokeOnlyTouchesOwnSessions(t *testing.T) {
 	s, acct, cookie := manageServer(t)
 	now := time.Now()
-	mine := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", Model: gorm.Model{CreatedAt: now, UpdatedAt: now}})
-	mine2 := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", Model: gorm.Model{CreatedAt: now, UpdatedAt: now}})
-	theirs := insertOauthToken(t, s, provider.OauthToken{Sub: "did:plc:someoneelse", ClientId: "https://a.example/c.json", Model: gorm.Model{CreatedAt: now, UpdatedAt: now}})
+	mine := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", CreatedAt: now, UpdatedAt: now})
+	mine2 := insertOauthToken(t, s, provider.OauthToken{Sub: acct.Did, ClientId: "https://a.example/c.json", CreatedAt: now, UpdatedAt: now})
+	theirs := insertOauthToken(t, s, provider.OauthToken{Sub: "did:plc:someoneelse", ClientId: "https://a.example/c.json", CreatedAt: now, UpdatedAt: now})
 
 	count := func(id uint) int64 {
 		var n int64

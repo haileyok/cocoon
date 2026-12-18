@@ -11,6 +11,7 @@ import (
 	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/jsonscan"
 	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/recentblocks"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/mst"
@@ -73,9 +74,8 @@ func (s *Server) recordsSince(ctx context.Context, did, rev string) (*localRecor
 	if _, err := atmos.ParseTID(rev); err != nil {
 		return local, nil
 	}
-	var blocks []models.Block
-	if err := s.db.Raw(ctx, "SELECT cid, CASE WHEN length(value) <= ? THEN value END AS value FROM blocks WHERE did = ? AND rev > ? ORDER BY rev LIMIT ?",
-		nil, maxNodeBytes, did, rev, maxRecentBlocks+1).Scan(&blocks).Error; err != nil {
+	blocks, err := s.blocksSince(ctx, did, rev)
+	if err != nil {
 		return nil, fmt.Errorf("read recent blocks: %w", err)
 	}
 	if len(blocks) == 0 || len(blocks) > maxRecentBlocks {
@@ -133,6 +133,34 @@ func (s *Server) recordsSince(ctx context.Context, did, rev string) (*localRecor
 		}
 	}
 	return local, nil
+}
+
+// blocksSince returns the blocks that did's repo has got since the commit rev, or
+// more than maxRecentBlocks of them. Those that can't be tree nodes have no value.
+func (s *Server) blocksSince(ctx context.Context, did, rev string) ([]models.Block, error) {
+	var rows []struct{ Cid, Value, Root []byte }
+	if err := s.db.Raw(ctx, "SELECT cid, value, NULL AS root FROM (SELECT cid, CASE WHEN length(value) <= ? THEN value END AS value FROM blocks WHERE did = ? AND rev > ? ORDER BY rev LIMIT ?) AS newer"+
+		" UNION ALL SELECT NULL, data, root FROM recent_blocks WHERE did = ? AND "+recentblocks.Current,
+		nil, maxNodeBytes, did, rev, maxRecentBlocks+1, did).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	blocks := make([]models.Block, 0, len(rows))
+	for _, row := range rows {
+		if row.Root == nil {
+			blocks = append(blocks, models.Block{Cid: row.Cid, Value: row.Value})
+			continue
+		}
+		recent, err := recentblocks.Decode(row.Root, row.Value)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range recent.Entries {
+			if e.Rev > rev {
+				blocks = append(blocks, models.Block{Cid: e.CID.Bytes(), Value: e.Data})
+			}
+		}
+	}
+	return blocks, nil
 }
 
 // recentKeys finds the keys of the records among blocks in the tree nodes that

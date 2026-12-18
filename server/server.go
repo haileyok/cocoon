@@ -83,7 +83,12 @@ type S3Config struct {
 // have a table of their own, since anyone can make good ones, for a space of
 // their own, and push out others.
 const (
-	sessionSignatureMemory    = 8 << 20
+	sessionSignatureMemory = 8 << 20
+	// Refresh tokens are remembered when they are issued, and come back two hours later.
+	// With 100,000 in that time 93% are still here then, with 200,000 half, and with
+	// 500,000 hardly any. They have a table of their own so as not to push out access
+	// tokens in use.
+	refreshSignatureMemory    = 8 << 20
 	credentialSignatureMemory = 4 << 20
 	// A client that signs each request anew fills this one, so credentials have
 	// theirs apart.
@@ -147,6 +152,7 @@ type Server struct {
 	publicJwk        jwk.Key
 	publicKid        string
 	sessionSigs      *sigmemo.Set // of access tokens
+	refreshSigs      *sigmemo.Set // of refresh tokens
 	credentialSigs   *sigmemo.Set // of space credentials
 	requestSigs      *sigmemo.Set // of requests with a space credential
 	signingKeys      signingKeys  // of accounts
@@ -224,6 +230,10 @@ type Server struct {
 	// limitClock, if set, is the time unauthLimits, oauthLimits and
 	// deleteAccountLimits count at; for tests.
 	limitClock func() time.Time
+	// noRecentBlocks is set once recent_blocks has no row, as this version adds
+	// none.
+	noRecentBlocks atomic.Bool
+
 	// resetMail sends password reset mail for requests made without a
 	// session, one at a time, from a bounded queue.
 	resetMail mailQueue
@@ -667,6 +677,7 @@ func New(args *Args) (*Server, error) {
 		publicJwk:      publicJwk,
 		publicKid:      publicKid,
 		sessionSigs:    sigmemo.New(sessionSignatureMemory),
+		refreshSigs:    sigmemo.New(refreshSignatureMemory),
 		credentialSigs: sigmemo.New(credentialSignatureMemory),
 		requestSigs:    sigmemo.New(requestSignatureMemory),
 		config: &config{
@@ -957,6 +968,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
+		&models.RecentBlocks{},
 		&models.RepeatedRecord{},
 		&models.Record{},
 		&models.PublicBlobRef{},
@@ -986,7 +998,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := migrateBacklinks(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
-	if err := indexUncheckedRepos(gdb); err != nil {
+	if err := indexUncheckedRepos(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("listing the repos that are unchecked: %w", err))
 	}
 	if err := gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_outdated ON repos (created_at, did) WHERE " + outdatedAccount).Error; err != nil {
@@ -1033,6 +1045,8 @@ var unusedIndexes = []struct {
 	{&models.Record{}, []string{"idx_records_created_at", "idx_record_did_created_at", "idx_record_did_nsid"}},
 	// No query looks for the requests of a client, or for deleted ones.
 	{&provider.OauthAuthorizationRequest{}, []string{"idx_oauth_authorization_requests_client_id", "idx_oauth_authorization_requests_deleted_at"}},
+	// The same goes for sessions, and the cleanup looks at when they were made and refreshed.
+	{&provider.OauthToken{}, []string{"idx_oauth_tokens_client_id", "idx_oauth_tokens_deleted_at", "idx_oauth_tokens_expires_at"}},
 }
 
 // dropUnusedIndexes drops unusedIndexes where they exist.
@@ -1182,6 +1196,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		defer runtime.KeepAlive(gcFloor)
 	}
 
+	var procs processors
+	procs.adjust()
+
 	s.addRoutes()
 
 	// Nothing waits for this but the check of the repos.
@@ -1226,8 +1243,6 @@ func (s *Server) Serve(ctx context.Context) error {
 	// account.
 	if err = s.indexOlderWrites(ctx); err != nil {
 		err = fmt.Errorf("listing the accounts that an older version wrote to failed: %w", err)
-	} else if err = s.migrateSinceFloor(ctx); err != nil {
-		err = fmt.Errorf("checking the stored blocks' revs failed: %w", err)
 	} else if err = s.closeUnfinishedImports(ctx); err != nil {
 		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
 	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
@@ -1239,7 +1254,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		// Cancellation may roll back a transaction before Commit sees it,
 		// producing ErrTxDone rather than the context error.
 		if ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone)) {
-			logger.Info("startup stopped; public blob indexing will resume on next start")
+			logger.Info("startup stopped; what an older version wrote will be checked on next start")
 			return nil
 		}
 		return err
@@ -1270,6 +1285,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	routinesCtx, stopRoutines := context.WithCancel(ctx)
 	var routines sync.WaitGroup
+	routines.Go(func() { procs.keepAdjusted(routinesCtx) })
 	routines.Go(func() { s.backupRoutine(routinesCtx) })
 	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
 	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
@@ -1283,6 +1299,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
+	routines.Go(func() { s.unpackRoutine(routinesCtx) })
 	routines.Go(func() { s.walSyncRoutine(routinesCtx) })
 	routines.Go(func() {
 		if err := s.evtpersister.dropDidIndex(routinesCtx); err != nil && routinesCtx.Err() == nil {

@@ -67,6 +67,11 @@ func RunRepoGcMigration(ctx context.Context, gdb *gorm.DB, opts RepoGcOptions) (
 	}
 	s.repoman = NewRepoMan(s)
 
+	// It may run before any server of this version.
+	if err := gdb.WithContext(ctx).AutoMigrate(&models.RecentBlocks{}); err != nil {
+		return nil, fmt.Errorf("migrating the recent blocks: %w", err)
+	}
+
 	results := make([]RepoGcResult, 0, len(opts.Dids))
 	for _, did := range opts.Dids {
 		results = append(results, s.repoGcOne(ctx, did, opts.DryRun))
@@ -77,6 +82,12 @@ func RunRepoGcMigration(ctx context.Context, gdb *gorm.DB, opts RepoGcOptions) (
 func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcResult {
 	res := RepoGcResult{Did: did}
 
+	if !dryRun {
+		if err := s.unpackRecentBlocks(ctx, s.db, did); err != nil {
+			res.Err = fmt.Errorf("moving the recent blocks: %w", err)
+			return res
+		}
+	}
 	urepo, err := s.storedAccount(ctx, did)
 	if err != nil {
 		res.Err = err
@@ -130,6 +141,27 @@ func (s *Server) repoGcOne(ctx context.Context, did string, dryRun bool) RepoGcR
 		}
 	}
 	res.TotalBlocks = int64(len(rows))
+	if dryRun {
+		// Those that aren't in blocks yet are all live.
+		recent, err := s.recentBlocks(ctx, did)
+		if err == nil {
+			err = s.checkAfter(ctx, s.db, did, recent)
+		}
+		if err != nil {
+			res.Err = fmt.Errorf("load the recent blocks: %w", err)
+			return res
+		}
+		held := map[string]bool{}
+		for _, row := range rows {
+			held[string(row.Cid)] = true
+		}
+		for _, e := range recent.Entries {
+			if raw := string(e.CID.Bytes()); !held[raw] {
+				held[raw] = true
+				res.TotalBlocks++
+			}
+		}
+	}
 	res.RemovedBlocks = int64(len(dead))
 
 	if dryRun {

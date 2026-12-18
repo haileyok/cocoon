@@ -179,6 +179,7 @@ func TestDeletedAccountCantBeRead(t *testing.T) {
 	if _, err := fmt.Sscan(replay(0)[0], &middle); err != nil {
 		t.Fatal(err)
 	}
+	mustPack(t, p.s, alice.did, 3, false, 1)
 	before := look("before")
 
 	// The deletion waits for its turn, while this takes the steps one by one.
@@ -247,7 +248,7 @@ func TestDeletedAccountCantBeRead(t *testing.T) {
 	if len(after.replays[0]) != 1 || len(after.replays[1]) != 1 {
 		t.Errorf("replays in the end: %v, want only the deletion", after.replays)
 	}
-	for _, table := range []string{"blocks", "records", "blobs", "event_records", "space_records", "space_record_oplogs"} {
+	for _, table := range []string{"recent_blocks", "blocks", "records", "blobs", "event_records", "space_records", "space_record_oplogs"} {
 		if !tables[table] {
 			t.Errorf("never stopped in %s, only in %v", table, slices.Sorted(maps.Keys(tables)))
 		}

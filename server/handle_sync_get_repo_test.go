@@ -38,8 +38,8 @@ func testGetRepoSendsTheStoredBlocks(t *testing.T, s *Server, acct *testAccount)
 	}
 
 	want := map[string]models.Block{}
-	var blocks []models.Block
-	if err := s.db.Client().Raw("SELECT * FROM blocks WHERE did = ?", acct.Did).Scan(&blocks).Error; err != nil {
+	blocks, err := allBlocks(s.db.Client(), acct.Did)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if len(blocks) < 50 {
@@ -135,15 +135,16 @@ func TestRepoCARQueryPlan(t *testing.T) {
 	if err := s.db.Exec(t.Context(), "ANALYZE", nil).Error; err != nil {
 		t.Fatal(err)
 	}
-	for search, args := range map[string][]any{
-		"(did=?)":           {acct.Did, acct.Did},
-		"(did=? AND rev>?)": {acct.Did, acct.Did, "3l3qo2vutsx22"},
-	} {
-		plan := sqliteQueryPlan(t, s, repoCARQuery(true, len(args) == 3), args...)
-		byRev := strings.Contains(plan, "SEARCH blocks USING INDEX idx_blocks_by_rev "+search) ||
-			strings.Contains(plan, "SEARCH blocks USING COVERING INDEX idx_blocks_by_rev "+search)
-		if strings.Contains(plan, "TEMP B-TREE") || !byRev {
-			t.Errorf("getRepo query plan, want %s:\n%s", search, plan)
+	for search, since := range map[string]string{"(did=?)": "", "(did=? AND rev>?)": "3l3qo2vutsx22"} {
+		for _, recent := range []bool{true, false} {
+			query, args := repoCARQuery(true, recent, acct.Did, since)
+			plan := sqliteQueryPlan(t, s, query, args...)
+			byRev := strings.Contains(plan, "SEARCH blocks USING INDEX idx_blocks_by_rev "+search) ||
+				strings.Contains(plan, "SEARCH blocks USING COVERING INDEX idx_blocks_by_rev "+search)
+			all := strings.Contains(plan, "idx_blocks_by_rev (did=?)")
+			if strings.Contains(plan, "TEMP B-TREE") || !byRev || all != (since == "") {
+				t.Errorf("getRepo query plan, want %s:\n%s", search, plan)
+			}
 		}
 	}
 }
@@ -371,11 +372,11 @@ func TestGetRepoSinceCoversBlocksOfOlderVersions(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := s.migrateSinceFloor(t.Context()); err != nil { // this version starts
+		if err := s.migratePublicBlobIndexes(t.Context()); err != nil { // this version starts
 			t.Fatal(err)
 		}
 		third := create("third")
-		if err := s.migrateSinceFloor(t.Context()); err != nil {
+		if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		create("fourth")

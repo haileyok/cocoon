@@ -3,9 +3,11 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
@@ -255,4 +257,95 @@ func TestWriteWithIncompleteBlobIndex(t *testing.T) {
 		}
 		checkBlobIndex(t, s, did)
 	})
+}
+
+// A key that is used again keeps nothing of the record that was there. A new record
+// doesn't look for blobs of an old one, so the deletion must have removed them.
+func TestBlobIndexOfAKeyUsedAgain(t *testing.T) {
+	const coll, key = "app.bsky.feed.post", "again"
+	op := func(typ OpType, rec MarshalableMap) Op {
+		o := Op{Type: typ, Collection: coll, Rkey: new(key)}
+		if rec != nil {
+			o.Record = &rec
+		}
+		return o
+	}
+	first, withFirst := blobRecord(t, "first")
+	second, withSecond := blobRecord(t, "second")
+	plain := MarshalableMap{"$type": coll, "text": "x", "createdAt": "2024-01-01T00:00:00Z"}
+	create, update, remove := OpTypeCreate, OpTypeUpdate, op(OpTypeDelete, nil)
+	with := func(ops ...Op) [][]Op { return [][]Op{ops} }
+
+	for _, tc := range []struct {
+		name  string
+		did   [][]Op // one commit each, after one that creates the record with the first blob
+		index string // what the index has for the key at last
+	}{
+		{"without a blob", [][]Op{{remove}, {op(create, plain)}}, ""},
+		{"with another blob", [][]Op{{remove}, {op(create, withSecond)}}, second.String()},
+		{"with the same blob", [][]Op{{remove}, {op(create, withFirst)}}, first.String()},
+		{"in one commit", with(remove, op(create, plain)), ""},
+		{"twice in one commit", with(remove, op(create, withSecond), remove, op(create, plain)), ""},
+		{"and changed in one commit", with(remove, op(create, plain), op(update, withSecond)), second.String()},
+		{"changed only", with(op(update, plain)), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			s.evtman, s.repoman = s.newTestEvtman(t), NewRepoMan(s)
+			acct := s.createTestAccount(t, "alice.pds.test")
+			s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+			uploadTestBlob(t, s, acct, "first")
+			mustApply(t, s, acct.Did, op(create, withFirst))
+			uploadTestBlob(t, s, acct, "second")
+			for _, ops := range tc.did {
+				if ops[0].Type == create && tc.index == first.String() {
+					uploadTestBlob(t, s, acct, "first") // it went with the record
+				}
+				mustApply(t, s, acct.Did, ops...)
+				checkBlobIndex(t, s, acct.Did)
+			}
+			var refs []string
+			if err := s.db.Client().Raw("SELECT blob_cid FROM public_blob_refs WHERE did = ? AND rkey = ?", acct.Did, key).Scan(&refs).Error; err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(refs, " "); got != tc.index {
+				t.Errorf("the index has %q for the key, want %q", got, tc.index)
+			}
+			var held int64
+			if err := s.db.Client().Raw("SELECT COALESCE(SUM(ref_count), 0) FROM blobs WHERE did = ? AND cid = ?", acct.Did, first.Bytes()).Scan(&held).Error; err != nil {
+				t.Fatal(err)
+			}
+			if want := int64(len(refs)); tc.index != second.String() && held != want || tc.index == second.String() && held != 0 {
+				t.Errorf("the first blob has %d links", held)
+			}
+		})
+	}
+}
+
+// If the table has a record that the tree doesn't, a create at its key replaces it, with
+// its blobs, whether or not the index is finished.
+func TestCreateOverALeftoverRecord(t *testing.T) {
+	for _, complete := range []bool{true, false} {
+		t.Run(fmt.Sprintf("complete %t", complete), func(t *testing.T) {
+			s, did := newApplyWritesServer(t)
+			mustApply(t, s, did, recentPostAt("one"))
+			c, rec := blobRecord(t, "old")
+			insertTestRecord(t, s, did, "app.bsky.feed.post", "left", map[string]any(rec))
+			if err := errors.Join(
+				s.db.Exec(t.Context(), "INSERT INTO public_blob_refs (did, nsid, rkey, blob_cid, rev) VALUES (?, 'app.bsky.feed.post', 'left', ?, '')", nil, did, c.String()).Error,
+				s.db.Exec(t.Context(), "UPDATE public_blob_indices SET complete = ? WHERE did = ?", nil, complete, did).Error); err != nil {
+				t.Fatal(err)
+			}
+			mustApply(t, s, did, recentPostAt("left"))
+			checkBlobIndex(t, s, did)
+			if n := countRows(t, s, "SELECT COUNT(*) FROM public_blob_refs"); n != 0 {
+				t.Errorf("%d blobs are left in the index", n)
+			}
+		})
+	}
+}
+
+func recentPostAt(key string) Op {
+	rec := postRecord("x")
+	return Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: &key, Record: &rec}
 }
