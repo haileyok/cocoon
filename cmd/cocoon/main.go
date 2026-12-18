@@ -37,7 +37,14 @@ import (
 var Version = "dev"
 
 func main() {
-	app := &cli.App{
+	if err := newApp().Run(os.Args); err != nil {
+		fmt.Printf("Error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func newApp() *cli.App {
+	return &cli.App{
 		Name:  "cocoon",
 		Usage: "An atproto PDS",
 		Flags: []cli.Flag{
@@ -270,11 +277,6 @@ func main() {
 		},
 		ErrWriter: os.Stdout,
 		Version:   Version,
-	}
-
-	if err := app.Run(os.Args); err != nil {
-		fmt.Printf("Error: %v\n", err)
-		os.Exit(1)
 	}
 }
 
@@ -848,7 +850,20 @@ func newAgentServer(cmd *cli.Context) (*server.Server, error) {
 	})
 }
 
-func newDb(cmd *cli.Context) (*gorm.DB, error) {
+// newDb opens the database, unless it needs something that this version doesn't know. A
+// command that undoes such a thing passes its name.
+func newDb(cmd *cli.Context, undoes ...string) (*gorm.DB, error) {
+	gdb, err := openDb(cmd)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.CheckNeeds(gdb, undoes...); err != nil {
+		return nil, err
+	}
+	return gdb, nil
+}
+
+func openDb(cmd *cli.Context) (*gorm.DB, error) {
 	dbType := cmd.String("db-type")
 	if dbType == "" {
 		dbType = "sqlite"

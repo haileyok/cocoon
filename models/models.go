@@ -395,6 +395,26 @@ type Block struct {
 	Value []byte
 }
 
+// DatabaseNeed is something about the database that a version has to know, or it would
+// answer wrongly. One that finds a name here that it doesn't know doesn't open the database:
+// see db.CheckNeeds. This version writes none and doesn't make the table. No table and an
+// empty one mean the same.
+//
+// A later version that wants to store something in a way that this one would overlook, as
+// opposed to fail at, makes the table and writes a name before, or in the transaction with,
+// the first such thing. Its command that undoes it deletes the name in the transaction with
+// the last. Hint says how to go back, for a person to read: this version prints it and
+// nothing more.
+//
+// A server looks here only when it starts. One that is already running goes on without
+// knowing what another process has written since, until its next start, and nothing keeps
+// two processes apart. So only the server itself may write a name, or a command for which
+// the server has to be stopped.
+type DatabaseNeed struct {
+	Name string `gorm:"primaryKey"`
+	Hint string
+}
+
 // RecentBlocks holds the blocks that an account's last commits wrote and that are still
 // in its repo, together in one value: see internal/recentblocks. Root is the repo's head
 // when that was written. A row with another head than the repo's counts as none: a version
