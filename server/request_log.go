@@ -3,6 +3,8 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
@@ -18,6 +20,9 @@ import (
 
 // requestLines is slogecho.NewWithConfig as newRequestLogger sets it up, for a
 // logger that writes to lines. It puts each line together itself.
+//
+// One line differs: if the client left during its answer, slog-echo's is at error and says
+// "Internal Server Error". This one is at info and says who left. Both have status 500.
 //
 // It has to run before the router (echo.Pre), where a path has no parameters
 // yet. So "params" is always empty, as it has been.
@@ -47,7 +52,9 @@ func requestLines(logger *slog.Logger, lines *logging.Lines) echo.MiddlewareFunc
 				}
 			}
 			level := slog.LevelInfo
-			if status >= http.StatusInternalServerError {
+			if res.Committed && leftDuringAnswer(req, err) {
+				cause = errClientClosed
+			} else if status >= http.StatusInternalServerError {
 				level = slog.LevelError
 			} else if status >= http.StatusBadRequest {
 				level = slog.LevelWarn
@@ -117,6 +124,16 @@ func requestLines(logger *slog.Logger, lines *logging.Lines) echo.MiddlewareFunc
 			return err
 		}
 	}
+}
+
+var errClientClosed = errors.New("client closed request")
+
+// leftDuringAnswer reports whether err is there only because the client of req went away.
+// Its status can no longer say so, as clientClosedRequest's does, but the log can. req has
+// to be the server's: only its context ends just with the client, or after the request.
+func leftDuringAnswer(req *http.Request, err error) bool {
+	return err != nil && errors.Is(req.Context().Err(), context.Canceled) &&
+		(connectionClosed(err) || errors.Is(err, context.Canceled) || errors.Is(err, sql.ErrTxDone))
 }
 
 var linePool = sync.Pool{New: func() any { return new([]byte) }}

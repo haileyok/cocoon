@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -123,6 +124,24 @@ func (c *streamConn) send(events ...*firehose.Event) error {
 		return fmt.Errorf("writing event frames: %w", c.failed)
 	}
 	return nil
+}
+
+// relayLevel is the level for an error of a relay's connection: info if the relay has left,
+// as every one does now and then, and level otherwise. A close with a code for something
+// that went wrong, a relay that has stopped reading and one that no longer answers aren't
+// that.
+func relayLevel(level slog.Level, err error) slog.Level {
+	left := connectionClosed(err) || errors.Is(err, websocket.ErrCloseSent)
+	if e := new(websocket.CloseError); errors.As(err, &e) {
+		switch e.Code {
+		case websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived, websocket.CloseAbnormalClosure:
+			left = true
+		}
+	}
+	if left {
+		return slog.LevelInfo
+	}
+	return level
 }
 
 // errorEvent is an error frame (op -1) naming a lexicon error, which is how a
@@ -249,7 +268,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		if err := conn.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(closeCode, closeReason),
 			deadline); err != nil && !errors.Is(err, websocket.ErrCloseSent) {
-			logger.Warn("error sending websocket close frame", "error", err)
+			logger.Log(ctx, relayLevel(slog.LevelWarn, err), "error sending websocket close frame", "error", err)
 		}
 		if err := conn.Close(); err != nil {
 			logger.Warn("error closing websocket", "error", err)
@@ -315,7 +334,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		}
 		logger.Warn("invalid parameters", "query", e.Request().URL.RawQuery, "error", err)
 		if err := stream.send(errorEvent(name, message)); err != nil {
-			logger.Error("error writing invalid parameters frame", "error", err)
+			logger.Log(ctx, relayLevel(slog.LevelError, err), "error writing invalid parameters frame", "error", err)
 		}
 		closeCode, closeReason = websocket.ClosePolicyViolation, name
 		return nil
@@ -381,8 +400,8 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 					"cursor", *since, "oldest", oldest)
 				if err := stream.send(infoEvent("OutdatedCursor",
 					"Requested cursor exceeded limit. Possibly missing events")); err != nil {
-					logger.Error("error writing outdated cursor frame", "error", err)
-					return err
+					logger.Log(ctx, relayLevel(slog.LevelError, err), "error writing outdated cursor frame", "error", err)
+					return nil // there is nobody to answer
 				}
 				metrics.RelaySends.WithLabelValues("OutdatedCursor").Inc()
 			}
@@ -412,7 +431,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 				return
 			default:
 				if _, _, err := conn.NextReader(); err != nil {
-					logger.Warn("websocket error", "error", err)
+					logger.Log(ctx, relayLevel(slog.LevelWarn, err), "websocket error", "error", err)
 					cancel()
 					return
 				}
@@ -450,7 +469,7 @@ forward:
 			}
 
 			if err := stream.send(batch...); err != nil {
-				logger.Error("error writing message to relay", "error", err)
+				logger.Log(ctx, relayLevel(slog.LevelError, err), "error writing message to relay", "error", err)
 				break forward
 			}
 			clear(sent)

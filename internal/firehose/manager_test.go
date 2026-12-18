@@ -1,9 +1,14 @@
 package firehose
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,8 +26,10 @@ type memPersister struct {
 	// onPlayback runs at the start of the nth Playback call, from 1, and
 	// afterPlayback when it has sent all it found.
 	onPlayback, afterPlayback func(n int)
-	// failPlayback is the number of the Playback call that fails, if any.
+	// failPlayback is the number of the Playback call that fails, if any, and
+	// failWith the error if it isn't the usual one.
 	failPlayback int
+	failWith     error
 }
 
 func (p *memPersister) SetEventBroadcaster(fn func(*Event)) { p.broadcast = fn }
@@ -55,7 +62,7 @@ func (p *memPersister) Playback(_ context.Context, since int64, cb func(*Event) 
 	fails := n == p.failPlayback
 	p.mu.Unlock()
 	if fails {
-		return errors.New("the database is gone")
+		return cmp.Or(p.failWith, errors.New("the database is gone"))
 	}
 	for _, e := range events {
 		if e.Sequence() > since {
@@ -387,6 +394,58 @@ func TestSubscribeEndsIfItCannotCatchUp(t *testing.T) {
 		t.Error("the stream did not end")
 	}
 	awaitSubscribers(t, em, 0) // before the consumer has noticed
+}
+
+// A consumer that leaves during the replay is no fault, whether the replay notices it or
+// its query does. A replay that fails is one, whatever the error.
+func TestPlaybackLogLevels(t *testing.T) {
+	canceled := fmt.Errorf("failed to query events: %w", context.Canceled)
+	for _, tt := range []struct {
+		name, level string
+		failWith    error
+		leaves      func(cancelContext, cancelSubscription func())
+	}{
+		{name: "it leaves between two events", level: "INFO", leaves: func(_, gone func()) { gone() }},
+		{name: "it leaves during a query", level: "INFO", failWith: canceled, leaves: func(cancel, _ func()) { cancel() }},
+		{name: "the query fails while it is there", level: "ERROR", failWith: errors.New("disk I/O error")},
+		{name: "the query fails when it has left", level: "ERROR", failWith: errors.New("disk I/O error"), leaves: func(cancel, _ func()) { cancel() }},
+		{name: "a query is cancelled while it is there", level: "ERROR", failWith: canceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			replaying, resume := make(chan struct{}), make(chan struct{})
+			p := &memPersister{failWith: tt.failWith, onPlayback: func(int) { close(replaying); <-resume }}
+			if tt.failWith != nil {
+				p.failPlayback = 1
+			}
+			for range 5 { // more than fit in its channel
+				p.store(accountEvent())
+			}
+			var log bytes.Buffer
+			em := NewEventManagerSized(p, 64, 1)
+			em.log = slog.New(slog.NewTextHandler(&log, nil))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			since := int64(0)
+			ch, gone, err := em.Subscribe(ctx, "test", nil, &since)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gone()
+			<-replaying
+			if tt.leaves != nil {
+				tt.leaves(cancel, gone)
+			}
+			close(resume)
+			if tt.failWith == nil {
+				time.Sleep(20 * time.Millisecond) // reading would let it go on
+			}
+			for range ch {
+			}
+			if n := strings.Count(log.String(), "events playback"); n != 1 || !strings.Contains(log.String(), "level="+tt.level+" ") {
+				t.Errorf("got %q, want one line at %s", log.String(), tt.level)
+			}
+		})
+	}
 }
 
 // What a slow consumer missed while it joined must not use up its queue: live
