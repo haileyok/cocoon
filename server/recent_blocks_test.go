@@ -1717,6 +1717,38 @@ func TestDontGiveAwayAnothersRow(t *testing.T) {
 		t.Error("the row is gone")
 	}
 	checkWhole(t, s, did)
+
+	// Who moves all rows leaves that one for the next time, and goes on.
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if err := s.db.Client().Exec(sql, args...).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustApply(t, s, other.Did, recentPost(OpTypeCreate, "one", "x"))
+	mustPack(t, s, other.Did, 3, false, 1)
+	exec("CREATE TABLE bobs AS SELECT * FROM recent_blocks WHERE did = ?", other.Did)
+	exec("DELETE FROM recent_blocks WHERE did = ?", other.Did)
+	exec("UPDATE recent_blocks SET did = 'did:plc:damaged'")
+	unlock := s.lockRepoWrite(did)
+	type result struct {
+		left int64
+		err  error
+	}
+	done := make(chan result)
+	go func() {
+		left, err := s.unpackAll(t.Context(), false)
+		done <- result{left, err}
+	}()
+	time.Sleep(200 * time.Millisecond) // it waits for the lock
+	exec("DELETE FROM recent_blocks")
+	exec("INSERT INTO recent_blocks (did, root, data) SELECT 'did:plc:damaged', root, data FROM bobs")
+	unlock()
+	if got := <-done; got.err != nil || got.left != 1 {
+		t.Errorf("%d rows are left, want 1: %v", got.left, got.err)
+	}
+	mustUnpackAll(t, s)
+	checkWhole(t, s, other.Did)
 }
 
 // The owner of a row with a damaged DID can write while its blocks are given back. That

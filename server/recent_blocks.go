@@ -554,9 +554,13 @@ func (s *Server) unpackSome(ctx context.Context, d *db.DB, dids []string, alone 
 		return nil, nil, err
 	}
 	for did, owner := range owners {
-		if err := s.unpackMisnamed(ctx, d, did, owner); errors.Is(err, recentblocks.ErrDamaged) {
+		var misnamed misnamedRow
+		switch err := s.unpackMisnamed(ctx, d, did, owner); {
+		case errors.Is(err, recentblocks.ErrDamaged):
 			nobodys = append(nobodys, did) // though it isn't: unpackAll says whose head is missing
-		} else if err != nil {
+		case errors.As(err, &misnamed):
+			s.logger.Warn("an account has been created with the DID of a damaged row, and has a row of its own now. That one stays until the next time", "did", did)
+		case err != nil:
 			return nil, nil, fmt.Errorf("%s: %w", did, err)
 		}
 	}

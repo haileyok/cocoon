@@ -328,7 +328,10 @@ such a version to one before this, start this one first and wait until its log s
 "Any version can be started now". Until then it logs every minute how many accounts
 are left. On a spinning disk it can take hours. Or, with the server stopped, run
 `cocoon unpack-recent-blocks --confirm`; without `--confirm` it only says how many
-accounts are left.
+accounts are left. A row that is damaged and belongs to no account stays there, as
+nobody can tell whose it was. If the log says that no repo needs it, it doesn't keep
+you from going back. It can still have records of an account that is deleted; remove
+it by hand if that matters.
 
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress
