@@ -749,7 +749,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, newroot.Bytes(), rev, urepo.Did).Error; err != nil {
+		if err := tx.Exec(ctx, moveHeadSQL, nil, newroot.Bytes(), rev, rev, urepo.Did).Error; err != nil {
 			return err
 		}
 		return persisted.DeleteMany(ctx, removedCids)
@@ -997,44 +997,90 @@ func (s *Server) migratePublicBlobIndexes(ctx context.Context) error {
 	}
 	last := ""
 	for {
-		var repo models.Repo
-		result := s.db.Client().WithContext(ctx).Select("did", "rev").Where("did > ?", last).Order("did").Limit(1).Find(&repo)
-		if result.Error != nil {
-			return result.Error
+		var accounts []olderWrite
+		if err := s.db.Raw(ctx, olderWritesQuery, nil, last).Scan(&accounts).Error; err != nil {
+			return err
 		}
-		if result.RowsAffected == 0 {
+		if len(accounts) == 0 {
 			return nil
 		}
-		last = repo.Did
-		if s.repoGates.broken(repo.Did) {
-			// Its records are a mix of two repos. settleImport indexes them.
-			continue
-		}
-		// An older build that ran after this one changed records without
-		// maintaining the index: its revision no longer matches. Rebuild it
-		// rather than trust references that may be missing.
-		var index models.PublicBlobIndex
-		found := s.db.Client().WithContext(ctx).Where("did = ?", repo.Did).Find(&index)
-		if found.Error != nil {
-			return found.Error
-		}
-		if found.RowsAffected != 0 && index.Rev != repo.Rev {
-			s.logger.Warn("public blob index is behind the repository, rebuilding", "did", repo.Did, "indexRev", index.Rev, "repoRev", repo.Rev)
-			if err := s.db.Transaction(ctx, func(tx *db.DB) error {
-				for _, model := range []any{&models.PublicBlobRef{}, &models.PublicBlobIndex{}} {
-					if err := tx.Client().WithContext(ctx).Where("did = ?", repo.Did).Delete(model).Error; err != nil {
-						return err
-					}
-				}
-				return nil
-			}); err != nil {
-				return fmt.Errorf("resetting public blob index for %s: %w", repo.Did, err)
+		done := make([]string, 0, len(accounts))
+		for _, a := range accounts {
+			last = a.Did
+			if s.repoGates.broken(a.Did) {
+				// Its records are a mix of two repos. settleImport indexes them.
+				continue
 			}
+			if err := s.catchUpPublicBlobIndex(ctx, a); err != nil {
+				return err
+			}
+			done = append(done, a.Did)
 		}
-		if err := s.preparePublicBlobIndex(ctx, repo.Did); err != nil {
-			return fmt.Errorf("indexing public blobs for %s: %w", repo.Did, err)
+		// Nothing else looks at what an older version wrote.
+		if err := s.db.Exec(ctx, "UPDATE repos SET written_rev = rev WHERE did IN ?", nil, done).Error; err != nil {
+			return err
 		}
 	}
+}
+
+// olderWrite is an account that an older version may have written to since a
+// version that knows repos.written_rev last did, or last started.
+type olderWrite struct {
+	Did, Rev string
+	IndexRev *string // nil if the account has no public blob index
+	Complete bool
+}
+
+// moveHeadSQL stores a commit's CID, its rev and once more its rev; see
+// models.Repo.WrittenRev.
+const moveHeadSQL = "UPDATE repos SET root = ?, rev = ?, written_rev = ? WHERE did = ?"
+
+const (
+	writtenByOlder   = "repos.written_rev IS DISTINCT FROM repos.rev"
+	olderWritesQuery = `SELECT repos.did, COALESCE(repos.rev, '') AS rev, i.rev AS index_rev, COALESCE(i.complete, false) AS complete
+		FROM repos LEFT JOIN public_blob_indices i ON i.did = repos.did
+		WHERE ` + writtenByOlder + ` AND repos.did > ? ORDER BY repos.did LIMIT 500`
+)
+
+// indexOlderWrites keeps the accounts of olderWrite in a partial index of their
+// own, so that a start which finds none reads nothing for each account. An older
+// version fills it without knowing it. PostgreSQL goes through the table once
+// instead: there an index on a column that each commit changes would keep those
+// updates from being made in place (HOT).
+//
+// The index says IS NOT, which is the same: SQLite before 3.39 can't open a
+// database whose schema says IS DISTINCT FROM.
+func (s *Server) indexOlderWrites(ctx context.Context) error {
+	if s.db.Client().Dialector.Name() == "postgres" {
+		return nil
+	}
+	return s.db.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_repos_written_by_older ON repos (did) WHERE written_rev IS NOT rev", nil).Error
+}
+
+func (s *Server) catchUpPublicBlobIndex(ctx context.Context, a olderWrite) error {
+	if a.IndexRev != nil && *a.IndexRev == a.Rev && a.Complete {
+		return nil
+	}
+	// An older build that ran after this one changed records without
+	// maintaining the index: its revision no longer matches. Rebuild it
+	// rather than trust references that may be missing.
+	if a.IndexRev != nil && *a.IndexRev != a.Rev {
+		s.logger.Warn("public blob index is behind the repository, rebuilding", "did", a.Did, "indexRev", *a.IndexRev, "repoRev", a.Rev)
+		if err := s.db.Transaction(ctx, func(tx *db.DB) error {
+			for _, model := range []any{&models.PublicBlobRef{}, &models.PublicBlobIndex{}} {
+				if err := tx.Client().WithContext(ctx).Where("did = ?", a.Did).Delete(model).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("resetting public blob index for %s: %w", a.Did, err)
+		}
+	}
+	if err := s.preparePublicBlobIndex(ctx, a.Did); err != nil {
+		return fmt.Errorf("indexing public blobs for %s: %w", a.Did, err)
+	}
+	return nil
 }
 
 // deletePublicBlobRefs takes a record out of the index and returns the blobs

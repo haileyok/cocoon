@@ -44,7 +44,11 @@ type Repo struct {
 	Root   []byte
 	// SinceFloor is the earliest rev that getRepo can tell newer blocks from.
 	// See migrateSinceFloor.
-	SinceFloor  string
+	SinceFloor string
+	// WrittenRev is the rev of the last commit that a version with this column
+	// stored, or that a start of one has looked at. Where it isn't Rev, an older
+	// version has written since. See olderWrites.
+	WrittenRev  *string
 	Preferences []byte
 	Deactivated bool
 	// DeactivatedAt is when that was last set. It says nothing about an

@@ -109,7 +109,7 @@ func TestAccountStatusWaitsForRepoWrite(t *testing.T) {
 			c.Set("repo", repo)
 			paused, resume := make(chan struct{}), make(chan struct{})
 			if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("pause-head", func(tx *gorm.DB) {
-				if tx.Statement.SQL.String() == "UPDATE repos SET root = ?, rev = ? WHERE did = ?" {
+				if tx.Statement.SQL.String() == moveHeadSQL {
 					close(paused)
 					<-resume
 				}

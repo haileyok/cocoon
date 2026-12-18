@@ -203,8 +203,8 @@ func TestServeIndexingTransactionFailure(t *testing.T) {
 			defer cancel()
 			// database/sql may report ErrTxDone instead of context.Canceled
 			// when cancellation rolls back a transaction before its commit.
-			if err := watched(s.db.Client()).Callback().Query().After("gorm:query").Register("test_index_transaction_failure", func(tx *gorm.DB) {
-				if tx.Statement.Table == "repos" {
+			if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("test_index_transaction_failure", func(tx *gorm.DB) {
+				if tx.Statement.SQL.String() == olderWritesQuery {
 					if cancelled {
 						cancel()
 					}

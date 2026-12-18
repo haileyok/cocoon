@@ -1116,7 +1116,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	// Preserve unrelated migration handling, but never serve repos whose blocks
 	// may be left out, or an incomplete public blob index for an existing
 	// account.
-	if err = s.migrateSinceFloor(ctx); err != nil {
+	if err = s.indexOlderWrites(ctx); err != nil {
+		err = fmt.Errorf("listing the accounts that an older version wrote to failed: %w", err)
+	} else if err = s.migrateSinceFloor(ctx); err != nil {
 		err = fmt.Errorf("checking the stored blocks' revs failed: %w", err)
 	} else if err = s.closeUnfinishedImports(ctx); err != nil {
 		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
@@ -1295,6 +1297,8 @@ func requestCrawlResult(err error) string {
 	return outbound.ErrorResult(err)
 }
 
+// UpdateRepo leaves written_rev as it is: recommit may run before there is such a
+// column. The next start looks at the account once more.
 func (s *Server) UpdateRepo(ctx context.Context, did string, root cbor.CID, rev string) error {
 	if err := s.db.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, root.Bytes(), rev, did).Error; err != nil {
 		return err

@@ -92,7 +92,7 @@ func TestRepoWriteAtomicity(t *testing.T) {
 				}
 			case "cancel":
 				if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("cancel-atomic-head", func(tx *gorm.DB) {
-					if tx.Statement.SQL.String() == "UPDATE repos SET root = ?, rev = ? WHERE did = ?" {
+					if tx.Statement.SQL.String() == moveHeadSQL {
 						cancel()
 					}
 				}); err != nil {

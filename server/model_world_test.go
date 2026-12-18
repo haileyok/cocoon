@@ -116,6 +116,7 @@ func (l *serverLog) errors(n int) string {
 func (w *world) start() {
 	w.build()
 	s := w.s
+	w.must(s.indexOlderWrites(context.Background()), "index what an older version wrote")
 	w.must(s.migrateSinceFloor(context.Background()), "migrate since_floor")
 	w.must(s.closeUnfinishedImports(context.Background()), "close unfinished imports")
 	w.must(s.migratePublicBlobIndexes(context.Background()), "migrate public blob indexes")
@@ -185,6 +186,7 @@ func (w *world) addAccount(did string) *mAccount {
 	w.must(w.s.db.Create(ctx, &models.Actor{Did: a.did, Handle: a.handle}, nil).Error, "insert actor")
 	root, rev, err := w.s.initializeGenesisRepo(ctx, a.did, repo.SigningKey)
 	w.must(err, "genesis")
+	w.must(w.s.db.Exec(ctx, "UPDATE repos SET written_rev = rev WHERE did = ?", nil, a.did).Error, "mark as written by this version")
 	w.adopt(a, repo.SigningKey)
 	w.plc.mu.Lock()
 	w.plc.ops[a.did] = map[string]any{
@@ -485,6 +487,13 @@ func (w *world) rows(query string, args []any, scan func(scan func(...any) error
 
 // checkAll checks the whole database against the model.
 func (w *world) checkAll() {
+	// Every write of this version says so, or the next start looks at it again.
+	w.rows("SELECT did FROM repos WHERE "+writtenByOlder, nil, func(scan func(...any) error) error {
+		var did string
+		err := scan(&did)
+		w.failf("%s counts as written by an older version", did)
+		return err
+	})
 	for _, a := range w.accts {
 		w.checkAccount(a)
 	}
