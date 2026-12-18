@@ -679,6 +679,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		}
 		return change.deleteBlocks(execIn(ctx, tx), tx.Client().Dialector.Name() != "sqlite")
 	}
+	change.prefetch(ctx, w)
 	switch {
 	case !urepo.Active():
 		err = rm.db.Transaction(ctx, write)
