@@ -508,6 +508,8 @@ func TestWriteToRepoWithMissingNode(t *testing.T) {
 			}
 			if line := logs.String(); !strings.Contains(line, "level=ERROR") || !strings.Contains(line, did) || !strings.Contains(line, c.String()) {
 				t.Errorf("no log of the missing block %s of %s: %q", c, did, line)
+			} else if strings.Contains(line, "reads all of it") {
+				t.Errorf("the whole tree was read, which can't bring back a block: %q", line)
 			}
 		}
 		// With the node back, nothing else may be missing or left over.
@@ -526,6 +528,43 @@ func TestWriteToRepoWithMissingNode(t *testing.T) {
 		t.Errorf("%d writes went through and %d failed; that tests one side only", written, failed)
 	}
 	t.Logf("%d writes went through, %d failed", written, failed)
+}
+
+// A repo whose rev was checked, but that was changed past cocoon: a write that
+// meets the damage reads the whole tree and puts it right.
+func TestDamageInACheckedRepo(t *testing.T) {
+	t.Run("tree", func(t *testing.T) {
+		s, acct := newRepairServer(t)
+		untrimmedFixture(t, s, acct, 1, 3)
+		if err := s.db.Client().Exec("UPDATE repos SET checked_rev = rev WHERE did = ?", acct.Did).Error; err != nil {
+			t.Fatal(err)
+		}
+		mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("new"), Record: rmPostRecord("new")})
+		if check, _ := headCheck(t, s, acct.Did); check.NeedsRepair() {
+			t.Errorf("not repaired: %v", check.Problems())
+		}
+		// The repair leaves the old nodes for gc-repos.
+		_, _, links := storedLinks(t, s, acct.Did)
+		if repo, rows := getRepo(t, s, acct.Did), repeatedRows(t, s, acct.Did); repo.CheckedRev != repo.Rev || !maps.Equal(rows, repeatedLinks(links)) {
+			t.Errorf("rev %s was checked at %q with the counts %v, want %v", repo.Rev, repo.CheckedRev, rows, repeatedLinks(links))
+		}
+	})
+	t.Run("counts", func(t *testing.T) {
+		s, did := newApplyWritesServer(t)
+		op := func(typ OpType, key string) Op {
+			o := Op{Type: typ, Collection: "app.bsky.feed.post", Rkey: &key}
+			if typ == OpTypeCreate {
+				o.Record = rmPostRecord("same")
+			}
+			return o
+		}
+		mustApply(t, s, did, op(OpTypeCreate, "a"), op(OpTypeCreate, "b"), op(OpTypeCreate, "c"), op(OpTypeCreate, "d"))
+		if err := s.db.Client().Exec("DELETE FROM repeated_records").Error; err != nil {
+			t.Fatal(err)
+		}
+		mustApply(t, s, did, op(OpTypeDelete, "a"), op(OpTypeDelete, "b"))
+		checkLinks(t, s, did)
+	})
 }
 
 // SQLite looks blocks and counts up by CID, also when its statistics say that an

@@ -666,15 +666,15 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			}
 			drops = repair.deletes()
 		}
-		checked, err := change.storeBlocks(execIn(ctx, tx))
-		if err != nil {
+		if err := change.storeBlocks(execIn(ctx, tx)); err != nil {
 			return err
 		}
+		var err error
 		s3Deletes, carriedMissing, err = indexRecords(ctx, tx, urepo.Did, change.rev, change.records, drops)
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec(ctx, moveHeadSQL, nil, change.newRoot.Bytes(), change.rev, checked, urepo.Did).Error; err != nil {
+		if err := tx.Exec(ctx, moveHeadSQL, nil, change.newRoot.Bytes(), change.rev, change.rev, urepo.Did).Error; err != nil {
 			return err
 		}
 		return change.deleteBlocks(execIn(ctx, tx), tx.Client().Dialector.Name() != "sqlite")

@@ -232,9 +232,10 @@ type repoWrite struct {
 	root cbor.CID // the commit it was opened at
 	rev  string
 
-	// reader is base unless the tree had to be repaired.
+	// reader is base, or nil if the tree had to be repaired.
 	reader *blockReader
 	repair *repoRepair
+	old    map[cbor.CID]bool // the tree nodes that were read
 
 	// links counts the links to every block before the write: see
 	// models.RepeatedRecord. It is nil if the tree is only read where the write
@@ -254,7 +255,7 @@ func (rm *RepoMan) openForWrite(ctx context.Context, repo models.Repo, root cbor
 	if err != nil {
 		return nil, err
 	}
-	w := &repoWrite{base: r, reader: r, root: root, rev: repo.Rev}
+	w := &repoWrite{base: r, reader: r, old: r.used, root: root, rev: repo.Rev}
 	if !whole {
 		// A single write finds most of its nodes in the last commit.
 		if len(keys) > 1 {
@@ -276,6 +277,8 @@ func (rm *RepoMan) openForWrite(ctx context.Context, repo models.Repo, root cbor
 			return nil, fmt.Errorf("repairing repository: %w", err)
 		}
 		w.base, w.reader, w.repo, w.root, w.rev = w.repair.dbs, nil, w.repair.repo, w.repair.head, w.repair.rev
+		nodes, w.old = nil, map[cbor.CID]bool{}
+		err = repocore.WalkNodes(w.base, w.repo.data, func(c cbor.CID) { nodes, w.old[c] = append(nodes, c), true }, nil)
 	}
 	if err != nil {
 		return nil, err
@@ -283,18 +286,17 @@ func (rm *RepoMan) openForWrite(ctx context.Context, repo models.Repo, root cbor
 	if w.links, err = repocore.BuildLeafRefs(w.repo.tree); err != nil {
 		return nil, err
 	}
-	if w.repair == nil {
-		for _, c := range append(nodes, root) {
-			w.links[c]++
-		}
+	for _, c := range append(nodes, w.root) {
+		w.links[c]++
 	}
 	return w, nil
 }
 
 // treeUnlike reports whether a write that read only a part of the tree found it
-// damaged or other than expected. Reading all of it then says what is wrong.
+// damaged or other than the counts say. Reading all of it can put both right. It
+// can't bring back a missing block.
 func treeUnlike(err error) bool {
-	return errors.Is(err, mst.ErrInvalidTree) || errors.Is(err, mst.ErrBlockNotFound) || errors.Is(err, errCountsWrong)
+	return errors.Is(err, mst.ErrInvalidTree) || errors.Is(err, errCountsWrong)
 }
 
 // repeatedLinks returns the rows that repeated_records has for links.
@@ -313,7 +315,7 @@ func repeatedLinks(links repocore.LeafRefs) map[cbor.CID]int32 {
 // only the records that the batch touched. written are those that it put. Call it
 // once the commit's blocks are in bs.
 func (w *repoWrite) count(bs *recording_blockstore.RecordingBlockstore, diff *repocore.Diff, ops []*repocore.Op, written []cbor.CID, newCommit cbor.CID) (repocore.LeafRefs, repeatedRecords, error) {
-	out := repeatedRecords{whole: w.links != nil, unsure: w.repair != nil}
+	out := repeatedRecords{whole: w.links != nil}
 	var links repocore.LeafRefs
 	var rows map[cbor.CID]int32
 	var replaced []cbor.CID
@@ -347,7 +349,7 @@ func (w *repoWrite) count(bs *recording_blockstore.RecordingBlockstore, diff *re
 
 	// The tree's own links. A node that the write neither made nor read is an old
 	// one, and so is one that it read and that ended up as it was.
-	isOld := func(c cbor.CID) bool { return !bs.Wrote(c) || w.reader != nil && w.reader.used[c] }
+	isOld := func(c cbor.CID) bool { return !bs.Wrote(c) || w.old[c] }
 	for _, c := range append(slices.Clone(diff.RemovedNodes), w.root) {
 		if links[c]--; links[c] <= 0 {
 			delete(links, c)
@@ -388,10 +390,11 @@ func (w *repoWrite) count(bs *recording_blockstore.RecordingBlockstore, diff *re
 
 // saveCheck stores that the whole tree was read and what it showed, for a write
 // that was refused, failed or changed nothing. Otherwise a client could have all
-// of it read again with every such write. It changes nothing if the tree needs a
-// repair, which only a commit stores, or if the repo has moved on since.
+// of it read again with every such write. It changes nothing if the repo has moved
+// on since, or if the tree needs a repair: that has a rev of its own, which only a
+// commit stores.
 func (rm *RepoMan) saveCheck(ctx context.Context, did string, w *repoWrite) error {
-	if w == nil || w.links == nil || w.repair != nil {
+	if w == nil || w.links == nil {
 		return nil
 	}
 	// The client may be gone, but the work is done.
@@ -404,8 +407,7 @@ func (rm *RepoMan) saveCheck(ctx context.Context, did string, w *repoWrite) erro
 		if err != nil || n == 0 {
 			return err
 		}
-		_, err = c.storeBlocks(exec)
-		return err
+		return c.storeBlocks(exec)
 	})
 }
 

@@ -42,9 +42,6 @@ type repeatedRecords struct {
 	// counts. Any other that is stored already is a record that is now a tree
 	// node or the commit too. Only an import can bring such a record.
 	known map[cbor.CID]bool
-	// unsure leaves the account unchecked, so that its next write reads the whole
-	// tree.
-	unsure bool
 }
 
 // moveHeadSQL makes a commit the account's current one.
@@ -73,36 +70,31 @@ func insertRows(exec execFunc, into, row, conflict string, n int, args func(i in
 	return changed, nil
 }
 
-// storeBlocks stores the commit's blocks and what it does to repeated_records. It
-// returns the repo's new checked_rev.
-func (c *repoChange) storeBlocks(exec execFunc) (checked string, err error) {
+// storeBlocks stores the commit's blocks and what it does to repeated_records.
+func (c *repoChange) storeBlocks(exec execFunc) error {
 	insert := func(conflict string) (int64, error) {
 		return insertRows(exec, "blocks (did, cid, rev, value)", "(?, ?, ?, ?)", "ON CONFLICT (did, cid) "+conflict, len(c.blocks), func(i int) []any {
 			return []any{c.did, c.blocks[i].CID.Bytes(), c.rev, c.blocks[i].Data}
 		})
 	}
 	r := &c.repeats
-	checked = c.rev
-	if r.unsure {
-		checked = ""
-	}
 	if r.whole {
 		if _, err := insert("DO UPDATE SET rev = excluded.rev, value = excluded.value"); err != nil {
-			return "", err
+			return err
 		}
 		// Rows from before an import, or before an older version wrote.
 		if _, err := exec("DELETE FROM repeated_records WHERE did = ?", c.did); err != nil {
-			return "", err
+			return err
 		}
-		return checked, c.setCounts(exec, r.counts)
+		return c.setCounts(exec, r.counts)
 	}
 
 	inserted, err := insert("DO NOTHING")
 	if err != nil {
-		return "", err
+		return err
 	}
 	if err := c.setCounts(exec, r.counts); err != nil {
-		return "", err
+		return err
 	}
 	stored := map[cbor.CID]bool{} // before this commit
 	var order []carutil.Block
@@ -115,7 +107,7 @@ func (c *repoChange) storeBlocks(exec execFunc) (checked string, err error) {
 		}
 		n, err := exec("UPDATE blocks SET rev = ?, value = ? WHERE did = ? AND cid = ? AND rev <> ?", c.rev, b.Data, c.did, b.CID.Bytes(), c.rev)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if n == 0 {
 			continue
@@ -137,10 +129,10 @@ func (c *repoChange) storeBlocks(exec execFunc) (checked string, err error) {
 			err = c.setCounts(exec, map[cbor.CID]int32{b.CID: links})
 		}
 		if err != nil {
-			return "", err
+			return err
 		}
 	}
-	return checked, nil
+	return nil
 }
 
 // likelyStored returns the commit's blocks, those first that may be stored
