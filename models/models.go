@@ -45,6 +45,10 @@ type Repo struct {
 	// SinceFloor is the earliest rev that getRepo can tell newer blocks from.
 	// See migrateSinceFloor.
 	SinceFloor string
+	// WrittenRev is the rev of the last commit that a version with this column
+	// stored, or that a start of one has looked at. Where it isn't Rev, an older
+	// version has written since. See olderWrites.
+	WrittenRev *string
 	// CheckedRev is the rev at which the whole tree was last known to be one that
 	// atmos accepts, with repeated_records right about it. While it is Rev, a
 	// write reads only the part of the tree that it changes. Whatever moves Root

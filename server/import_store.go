@@ -96,7 +96,7 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 		return s.db.Transaction(ctx, func(tx *db.DB) error {
 			// Blocks that both repos have keep the rev they were written with, so
 			// since can't tell what is new to a client with an older rev than this.
-			res := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ?, since_floor = ? WHERE did = ? AND rev = ?", nil, root.Bytes(), rev, rev, did, oldRev)
+			res := tx.Exec(ctx, "UPDATE repos SET root = ?, rev = ?, written_rev = ?, since_floor = ? WHERE did = ? AND rev = ?", nil, root.Bytes(), rev, rev, rev, did, oldRev)
 			if res.Error != nil {
 				return res.Error
 			}

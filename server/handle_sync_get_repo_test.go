@@ -359,8 +359,17 @@ func TestGetRepoSinceCoversBlocksOfOlderVersions(t *testing.T) {
 		}
 		first := create("first")
 		second := create("second") // by an older version
-		if err := s.db.Exec(t.Context(), "UPDATE blocks SET rev = '3222222222222' WHERE did = ? AND rev > ?", nil, acct.Did, first).Error; err != nil {
-			t.Fatal(err)
+		for _, stmt := range []string{
+			"UPDATE blocks SET rev = '3222222222222' WHERE did = ? AND rev > ?",
+			"UPDATE repos SET written_rev = ? WHERE did = ?", // it left this behind
+		} {
+			args := []any{acct.Did, first}
+			if strings.Contains(stmt, "written_rev") {
+				args = []any{first, acct.Did}
+			}
+			if err := s.db.Exec(t.Context(), stmt, nil, args...).Error; err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := s.migrateSinceFloor(t.Context()); err != nil { // this version starts
 			t.Fatal(err)

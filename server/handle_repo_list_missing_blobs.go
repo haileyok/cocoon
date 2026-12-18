@@ -85,8 +85,8 @@ func (s *Server) missingBlobs(ctx context.Context, did, cursor string, limit int
 }
 
 // indexPublicBlobs completes the account's index of the blobs its records
-// name. It is complete for every account that existed at startup or has
-// written a record since; for the others it has next to nothing to do.
+// name. It is complete for every account that has written a record; for the
+// others it has next to nothing to do.
 func (s *Server) indexPublicBlobs(ctx context.Context, did string) error {
 	complete, err := readRepo(ctx, s, did, func() (complete bool, err error) {
 		err = s.db.Raw(ctx, "SELECT complete FROM public_blob_indices WHERE did = ?", nil, did).Scan(&complete).Error
