@@ -132,7 +132,7 @@ type Server struct {
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
 	// preloadFile is db.Preload if nil; tests swap it.
-	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace func() db.Pace) (db.Preloaded, error)
+	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace db.Pace) (db.Preloaded, error)
 	// slowestPreload is the longest that reading the file took so far, without pauses.
 	slowestPreload atomic.Int64
 	echo           *echo.Echo
@@ -172,6 +172,8 @@ type Server struct {
 	// handleLocks: one signup or update at a time that claims a handle, so
 	// that none publishes in PLC a handle another is about to take.
 	handleLocks keyedLocks
+
+	accountDeletions accountDeletions
 	// imports lets one importRepo at a time be parsed and stored.
 	imports      importQueue
 	relayStreams relayStreams
@@ -1230,6 +1232,8 @@ func (s *Server) Serve(ctx context.Context) error {
 		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
 	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
 		err = fmt.Errorf("public blob indexing failed: %w", err)
+	} else if err = s.hidePastEvents(ctx); err != nil { // a consumer could come at once
+		err = fmt.Errorf("hiding the events of accounts that an older version deleted failed: %w", err)
 	}
 	if err != nil {
 		// Cancellation may roll back a transaction before Commit sees it,
@@ -1275,9 +1279,16 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.authorizationRequestCleanupRoutine(routinesCtx, ticker.C)
 	})
 	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.accountDeletionRoutine(routinesCtx) })
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
+	routines.Go(func() { s.walSyncRoutine(routinesCtx) })
+	routines.Go(func() {
+		if err := s.evtpersister.dropDidIndex(routinesCtx); err != nil && routinesCtx.Err() == nil {
+			logger.Error("dropping the index of events by DID; will try again at the next start", "error", err)
+		}
+	})
 	routines.Go(func() {
 		select {
 		case <-preloaded:
@@ -1302,6 +1313,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	// live.
 	stopRoutines()
 	s.imports.stop()
+	s.accountDeletions.stop()
 	// Drain HTTP and hijacked relay streams within the same budget. Leave the
 	// database open for handlers that outlive the deadline.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)
@@ -1327,6 +1339,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	// SQLite can finish a disk sync after cancellation. Let it release the
 	// snapshot and journal before the process exits, even after HTTP drains.
 	routines.Wait()
+	s.accountDeletions.wait()
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}
@@ -1486,13 +1499,65 @@ func (s *Server) checkpointRoutine(ctx context.Context) {
 	}
 }
 
+// walSyncRoutine has the disk write SQLite's WAL about a second after each write, beside
+// the writers, unless every commit does that or writers might have to wait for it. If it
+// fails it is started again.
+func (s *Server) walSyncRoutine(ctx context.Context) {
+	if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok {
+		keepWALSynced(ctx, s.logger, pool)
+	}
+}
+
+type walSyncer interface {
+	WALToSync(ctx context.Context) (wal string, beside bool, err error)
+	KeepSynced(ctx context.Context, wal string) error
+}
+
+func keepWALSynced(ctx context.Context, logger *slog.Logger, pool walSyncer) {
+	for said := false; ; {
+		wal, beside, err := pool.WALToSync(ctx)
+		if err == nil {
+			if wal == "" {
+				return
+			}
+			if !said {
+				logWALSync(logger, beside)
+				said = true
+			}
+			if !beside {
+				return
+			}
+			err = pool.KeepSynced(ctx, wal)
+		}
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		logger.Error("could not have the disk write SQLite's write-ahead log (WAL): until that works, a power loss can take more than the writes of the last second with it. Check the disk's health",
+			"error", err, "retryIn", checkpointRetry.String())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(checkpointRetry):
+		}
+	}
+}
+
+// logWALSync says what a power loss can cost.
+func logWALSync(logger *slog.Logger, beside bool) {
+	if beside {
+		logger.Info("the disk stores new writes about a second later: a power loss can cost those of about the last second")
+		return
+	}
+	logger.Info("the system decides when the disk stores new writes, on Linux after about half a minute: a power loss can cost those. On ext4 and XFS it would be about a second. On this file system writes might have to wait for that")
+}
+
 // logHeldUpWrites says why writes are slow.
 func logHeldUpWrites(logger *slog.Logger, held time.Duration, total, copied int) {
 	logger.Warn("writes had to wait because the disk is slower in copying SQLite's write-ahead log (WAL) into the database file than they fill it, or because a long read, like a backup, keeps it from being copied",
 		"waited", held.Round(time.Millisecond).String(), "walPages", total, "notCopiedPages", total-copied)
 }
 
-// checkpointRetry is how long checkpointRoutine waits after a failure.
+// checkpointRetry is how long checkpointRoutine and walSyncRoutine wait after a failure.
 const checkpointRetry = time.Minute
 
 // logCheckpointFailure says what a failed checkpoint means. Writes still succeed,

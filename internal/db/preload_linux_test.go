@@ -75,7 +75,7 @@ func TestPreloadReadsTheWholeFile(t *testing.T) {
 			t.Skipf("%.0f%% of %s stay cached here: is it in memory?", 100*share, f.Name())
 		}
 	}
-	done, err := Preload(t.Context(), p.DB, nil)
+	done, err := Preload(t.Context(), p.DB, One)
 	if err != nil || !done.Done || done.Size < 38e6 {
 		t.Fatalf("%+v, %v", done, err)
 	}
@@ -115,7 +115,7 @@ func TestPreloadKeepsLocks(t *testing.T) {
 			return c.room, nil
 		}
 		writeFor(t, p, 4, 100*time.Millisecond)
-		got, err := Preload(c.ctx, p.DB, func() Pace { return Tenth })
+		got, err := Preload(c.ctx, p.DB, Tenth)
 		if !errors.Is(err, c.err) || got.Done != c.done || c.done && (got.Paused < got.Took/2 || got.Paused >= got.Took) {
 			t.Errorf("%s: %+v, %v", name, got, err)
 		}
@@ -139,7 +139,7 @@ func TestPreloadKeepsLocks(t *testing.T) {
 
 func TestPreloadInMemory(t *testing.T) {
 	p := openPool(t, ":memory:")
-	if got, err := Preload(t.Context(), p.DB, nil); err != nil || got != (Preloaded{}) {
+	if got, err := Preload(t.Context(), p.DB, One); err != nil || got != (Preloaded{}) {
 		t.Fatalf("%+v, %v", got, err)
 	}
 }

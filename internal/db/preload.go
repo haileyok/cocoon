@@ -23,11 +23,9 @@ import (
 // where pages do, so where it starts over the system has to read each page that isn't
 // cached before it can write into it.
 //
-// pace is asked again and again how fast it should go; nil means One.
-//
 // It does nothing for a database in memory, and only Linux says how much room there
 // is.
-func Preload(ctx context.Context, db *sql.DB, pace func() Pace) (Preloaded, error) {
+func Preload(ctx context.Context, db *sql.DB, pace Pace) (Preloaded, error) {
 	var p Preloaded
 	if !canPreload {
 		return p, nil
@@ -93,8 +91,8 @@ type Pace int
 
 const (
 	One   Pace = iota // One read at a time, without a break.
-	Rush              // Many at once. Requests that read much one by one would keep getting in between, and all of them are better off when this is done.
-	Tenth             // A few at a time, and then nothing for nine times as long as they took.
+	Half              // In turns: a few, and then nothing for as long as they took. Requests get half of the disk, and this is done soon even if they read all the time.
+	Tenth             // In turns, too, but with nothing for nine times as long.
 )
 
 const (
@@ -103,19 +101,23 @@ const (
 	// rest without saying so. 128 KB is Linux's usual read-ahead.
 	preloadStep = 128 << 10
 
-	rushAhead = 32 << 20
 	// One at a time: others wait no longer than they do for one more client.
 	calmAhead = preloadStep
 	// More than one step, or the disk would spend most of a turn on finding the place.
 	tenthAhead = 1 << 20
+	halfAhead  = 4 << 20 // some 30 ms on a spinning disk
 )
 
-const tenthPause = 9 // times as long as the reads before it took
+// How long a pause is, in times of the turn before it.
+const (
+	halfPause  = 1
+	tenthPause = 9
+)
 
 // inOrder reads a file from front to back.
 type inOrder struct {
 	size int64
-	pace func() Pace
+	pace Pace
 	ask  func(at, n int64)                     // has the system read n bytes from at on, and doesn't wait for it
 	read func(p []byte, at int64) (int, error) // waits
 
@@ -124,27 +126,28 @@ type inOrder struct {
 
 func (r *inOrder) run(ctx context.Context) error {
 	buf := make([]byte, preloadStep)
-	turn := time.Now() // when the reads of a Tenth began
+	ahead, pause := int64(calmAhead), time.Duration(0)
+	switch r.pace {
+	case Half:
+		ahead, pause = halfAhead, halfPause
+	case Tenth:
+		ahead, pause = tenthAhead, tenthPause
+	}
+	turn := time.Now() // when the reads under way began
 	for asked, read := int64(0), int64(0); read < r.size; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		ahead := int64(calmAhead)
-		if r.pace != nil {
-			switch r.pace() {
-			case Rush:
-				ahead = rushAhead
-			case Tenth:
-				if ahead = 0; read >= asked {
-					if err := r.pause(ctx, tenthPause*time.Since(turn)); err != nil {
-						return err
-					}
-					turn, ahead = time.Now(), tenthAhead
+		if pause == 0 || read >= asked { // or the turn isn't over
+			if pause > 0 {
+				if err := r.pause(ctx, pause*time.Since(turn)); err != nil {
+					return err
 				}
+				turn = time.Now()
 			}
-		}
-		for ; asked < r.size && asked < read+ahead; asked += preloadStep {
-			r.ask(asked, preloadStep)
+			for ; asked < r.size && asked < read+ahead; asked += preloadStep {
+				r.ask(asked, preloadStep)
+			}
 		}
 		// Reading what was asked for waits for it. Where asking does nothing, this
 		// does the work.

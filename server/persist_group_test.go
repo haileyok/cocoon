@@ -87,13 +87,22 @@ func (t *groupTestTx) Commit() error {
 
 func (t *groupTestTx) Rollback() error { return t.ConnPool.(gorm.TxCommitter).Rollback() }
 
+// noGroupTime lets a group take more for as long as there is room: on a slow machine it
+// would end after groupTime with fewer than the test counts on. It comes before the test's
+// server, which has to stop before the limit is back.
+func noGroupTime(t *testing.T) {
+	limit := groupTime
+	t.Cleanup(func() { groupTime = limit })
+	groupTime = time.Hour
+}
+
 // newGroupTest leaves the limits on a group to the test, but for the time: store holds
 // a transaction open until everyone waits.
 func newGroupTest(t *testing.T) *groupTest {
 	t.Helper()
-	commits, bytes, limit := groupCommits, groupBytes, groupTime
-	t.Cleanup(func() { groupCommits, groupBytes, groupTime = commits, bytes, limit })
-	groupTime = time.Hour
+	commits, bytes := groupCommits, groupBytes
+	t.Cleanup(func() { groupCommits, groupBytes = commits, bytes })
+	noGroupTime(t)
 	s := newTestServer(t)
 	p, err := NewDbPersister(s.db.Client(), time.Hour)
 	if err != nil {
@@ -850,6 +859,7 @@ func TestCommitWhoseEventFails(t *testing.T) {
 // each write came alone, and the firehose has each account's commits in order.
 func TestCommitGroupsStoreWhatSingleCommitsDo(t *testing.T) {
 	const accounts, steps, keys = 12, 40, 9
+	noGroupTime(t)
 	type server struct {
 		s    *Server
 		dids []string
@@ -993,6 +1003,7 @@ func TestCommitGroupsWithEveryNthFailing(t *testing.T) {
 
 func testCommitGroupsWithEveryNthFailing(t *testing.T, nth int) {
 	const accounts = 16
+	noGroupTime(t)
 	s := newTestServer(t)
 	s.evtman = s.newTestEvtman(t)
 	s.repoman = NewRepoMan(s)
@@ -1128,6 +1139,7 @@ func testCommitGroupsWithEveryNthFailing(t *testing.T, nth int) {
 // outcome is known, and about what each request hears if its group is stored again.
 func TestSwapsInCommitGroups(t *testing.T) {
 	const accounts, clients, rounds = 6, 5, 8
+	noGroupTime(t)
 	s := newTestServer(t)
 	s.evtman = s.newTestEvtman(t)
 	s.repoman = NewRepoMan(s)
