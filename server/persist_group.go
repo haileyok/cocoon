@@ -19,6 +19,8 @@ import (
 // own and those that wait by then. Then it hands over to the first of those that have
 // come since. So there is always someone who stores, nobody waits for others to come,
 // and it needs no goroutine that could end before the requests do.
+//
+// Other small writes can join them: see storeShared.
 
 // How much one transaction stores at most. Then other writers get their turn.
 // Variables so tests can make them small.
@@ -28,6 +30,10 @@ var (
 	groupTime    = 20 * time.Millisecond
 )
 
+// Shared writes get at most one place in sharedPart of a group's, and one byte. Anyone
+// can send some of them without an account, and commits shouldn't wait for those.
+const sharedPart = 4
+
 // An account whose commit failed has the next ones go alone for a minute. A client can
 // make its own fail, for example with a blob that isn't there, and each time a group
 // would be stored again. The list has at most aloneMax accounts.
@@ -36,16 +42,17 @@ const (
 	aloneMax = 1000
 )
 
-// groupCommit is a commit that waits to be stored with its event.
+// groupCommit is a commit that waits to be stored with its event, or a shared write.
 type groupCommit struct {
 	ctx context.Context // of the request
-	did string          // whose repository it is
+	did string          // whose repository it is. "" if shared
 	// write may run twice, and on the goroutine of another request. That one goes on
 	// when this request's client leaves, so write uses the context that it is given.
-	write func(ctx context.Context, tx *db.DB) error
-	event *firehose.Event
-	size  int // in bytes, roughly
-	since time.Time
+	write  func(ctx context.Context, tx *db.DB) error
+	event  *firehose.Event
+	shared bool // it has no event: see storeShared
+	size   int  // in bytes, roughly
+	since  time.Time
 
 	gone bool      // the client is, before its turn
 	turn chan bool // true: store the next group. false: err is the outcome
@@ -71,7 +78,7 @@ func (c *groupCommit) store(ctx context.Context, p *DbPersister, tx *db.DB) (err
 			err = &writePanic{v, debug.Stack()}
 		}
 	}()
-	if err := c.write(ctx, tx); err != nil {
+	if err := c.write(ctx, tx); err != nil || c.shared {
 		return err
 	}
 	return p.insertEvent(ctx, tx, c.event)
@@ -89,6 +96,7 @@ func (c *groupCommit) outcome() error {
 type groupQueue struct {
 	mu      sync.Mutex
 	waiting []*groupCommit
+	shared  []*groupCommit
 	led     bool                 // someone stores a group, and hands over when it's done
 	alone   map[string]time.Time // accounts that had a commit fail then
 }
@@ -105,38 +113,74 @@ func (q *groupQueue) join(c *groupCommit) (leads bool) {
 		return true
 	}
 	c.since = time.Now()
-	q.waiting = append(q.waiting, c)
+	list := q.list(c)
+	*list = append(*list, c)
 	return false
+}
+
+func (q *groupQueue) list(c *groupCommit) *[]*groupCommit {
+	if c.shared {
+		return &q.shared
+	}
+	return &q.waiting
 }
 
 // leave takes c out if nobody has taken it yet.
 func (q *groupQueue) leave(c *groupCommit) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for i, w := range q.waiting {
-		if w == c {
-			q.waiting = append(q.waiting[:i:i], q.waiting[i+1:]...)
-			return true
-		}
+	list := q.list(c)
+	i := slices.Index(*list, c)
+	if i < 0 {
+		return false
 	}
-	return false
+	*list = append((*list)[:i:i], (*list)[i+1:]...)
+	return true
 }
 
-// take returns the first that waits, unless it has more than size bytes.
-func (q *groupQueue) take(size int) *groupCommit {
+// groupSize is what a group has, and of that what is shared.
+type groupSize struct{ n, bytes, shared, sharedBytes int }
+
+func (g *groupSize) add(c *groupCommit) {
+	g.n, g.bytes = g.n+1, g.bytes+c.size
+	if c.shared {
+		g.shared, g.sharedBytes = g.shared+1, g.sharedBytes+c.size
+	}
+}
+
+func (g *groupSize) hasRoom(c *groupCommit) bool {
+	if c.shared && (g.shared >= groupCommits/sharedPart || g.sharedBytes+c.size > groupBytes/sharedPart) {
+		return false
+	}
+	return g.n < groupCommits && g.bytes+c.size <= groupBytes
+}
+
+// take returns the next for a group, if one waits that it has room for. Commits go
+// first, but for every fourth place. A commit without room ends the group, to be the
+// first of the next one.
+func (q *groupQueue) take(g *groupSize) *groupCommit {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.waiting) == 0 || q.waiting[0].size > size {
-		return nil
+	if (g.shared+1)*sharedPart <= g.n+1 && len(q.shared) > 0 && g.hasRoom(q.shared[0]) {
+		return pop(&q.shared)
 	}
-	return q.pop()
+	if len(q.waiting) > 0 {
+		if !g.hasRoom(q.waiting[0]) {
+			return nil
+		}
+		return pop(&q.waiting)
+	}
+	if len(q.shared) > 0 && g.hasRoom(q.shared[0]) {
+		return pop(&q.shared)
+	}
+	return nil
 }
 
-func (q *groupQueue) pop() *groupCommit {
-	c := q.waiting[0]
-	q.waiting[0] = nil
-	if q.waiting = q.waiting[1:]; len(q.waiting) == 0 {
-		q.waiting = nil
+func pop(list *[]*groupCommit) *groupCommit {
+	c := (*list)[0]
+	(*list)[0] = nil
+	if *list = (*list)[1:]; len(*list) == 0 {
+		*list = nil
 	}
 	return c
 }
@@ -160,25 +204,32 @@ func (q *groupQueue) failed(did string) {
 	q.alone[did] = time.Now()
 }
 
-// handOver lets the first that waits store the next group.
-func (q *groupQueue) handOver() {
+// handOver lets the first commit that waits store the next group. If the last one, g,
+// had no place for a shared write, one that waits longer goes before it: commits that
+// go alone would keep it waiting as long as there are any.
+func (q *groupQueue) handOver(g *groupSize) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.waiting) == 0 {
+	switch {
+	case len(q.shared) > 0 && (len(q.waiting) == 0 || g.shared == 0 && q.shared[0].since.Before(q.waiting[0].since)):
+		pop(&q.shared).turn <- true
+	case len(q.waiting) > 0:
+		pop(&q.waiting).turn <- true
+	default:
 		q.led = false
-		return
 	}
-	q.pop().turn <- true
 }
 
 // fail ends the wait of those that waited at that time already.
 func (q *groupQueue) fail(at time.Time, err error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for len(q.waiting) > 0 && !q.waiting[0].since.After(at) {
-		c := q.pop()
-		c.err = err
-		c.turn <- false
+	for _, list := range []*[]*groupCommit{&q.waiting, &q.shared} {
+		for len(*list) > 0 && !(*list)[0].since.After(at) {
+			c := pop(list)
+			c.err = err
+			c.turn <- false
+		}
 	}
 }
 
@@ -189,7 +240,43 @@ func (p *DbPersister) persistCommit(ctx context.Context, did string, size int, e
 	if p.Db.Name() != "sqlite" {
 		return p.persistWith(ctx, func(tx *db.DB) error { return write(ctx, tx) }, event)
 	}
-	c := &groupCommit{ctx: ctx, did: did, write: write, event: event, size: size, turn: make(chan bool, 1), err: errGroupPanic}
+	return p.storeInGroup(&groupCommit{ctx: ctx, did: did, write: write, event: event, size: size})
+}
+
+// storeShared stores a small write that has no event, in one transaction with others and
+// with commits. It ends with ctx as persistCommit does. write may run twice, so it sets
+// all its results each time. If it fails, its group is stored again. So what a client can
+// cause at will isn't an error: then write changes nothing, returns nil and tells its
+// request another way.
+func (p *DbPersister) storeShared(ctx context.Context, size int, write func(context.Context, *db.DB) error) error {
+	if p.Db.Name() != "sqlite" {
+		return db.NewDB(p.Db).Transaction(ctx, func(tx *db.DB) error { return write(ctx, tx) })
+	}
+	return p.storeInGroup(&groupCommit{ctx: ctx, write: write, size: size, shared: true})
+}
+
+// storeStatement is storeShared for a single statement. PostgreSQL needs no transaction
+// for that.
+func (p *DbPersister) storeStatement(ctx context.Context, query string, args ...any) error {
+	write := func(ctx context.Context, tx *db.DB) error {
+		_, err := tx.Do(ctx, query, args...)
+		return err
+	}
+	if p.Db.Name() != "sqlite" {
+		return write(ctx, db.NewDB(p.Db))
+	}
+	size := 0
+	for _, arg := range args {
+		if b, ok := arg.([]byte); ok {
+			size += len(b)
+		}
+	}
+	return p.storeShared(ctx, size, write)
+}
+
+func (p *DbPersister) storeInGroup(c *groupCommit) error {
+	ctx := c.ctx
+	c.turn, c.err = make(chan bool, 1), errGroupPanic
 	if !p.queue.join(c) {
 		leads := false
 		select {
@@ -210,9 +297,10 @@ func (p *DbPersister) persistCommit(ctx context.Context, did string, size int, e
 
 // storeGroup stores first, and what waits when it gets to it.
 func (p *DbPersister) storeGroup(ctx context.Context, first *groupCommit) {
-	group := []*groupCommit{first}
+	group, size := []*groupCommit{first}, groupSize{}
+	size.add(first)
 	defer func() { // also after a panic
-		p.queue.handOver()
+		p.queue.handOver(&size)
 		for _, c := range group[1:] {
 			c.turn <- false
 		}
@@ -222,11 +310,11 @@ func (p *DbPersister) storeGroup(ctx context.Context, first *groupCommit) {
 	defer p.Lk.Unlock()
 
 	// If a commit fails, it takes the transaction along. Then those before it are stored
-	// again, and no new ones; if another one fails now, each of them alone. None builds
-	// on another: each has an account of its own, whose lock its request holds. With a
-	// savepoint for each they needn't be, but that takes a quarter of the throughput
-	// even if none fails.
-	began, size := false, first.size
+	// again, and no new ones; if another one fails now, each of them alone. No commit
+	// builds on another: each has an account of its own, whose lock its request holds.
+	// Shared writes may, so the order stays. With a savepoint for each they needn't be
+	// stored again, but that takes a quarter of the throughput even if none fails.
+	began := false
 	todo := group[:1:1]
 	for tries := 0; len(todo) > 0; tries++ {
 		now, more, failed := len(todo), tries == 0, -1
@@ -243,12 +331,14 @@ func (p *DbPersister) storeGroup(ctx context.Context, first *groupCommit) {
 						failed = i
 						return nil, err
 					}
-					events = append(events, c.event)
+					if !c.shared {
+						events = append(events, c.event)
+					}
 				}
-				if more && len(group) < groupCommits && time.Since(start) < groupTime {
-					if next := p.queue.take(groupBytes - size); next != nil {
+				if more && time.Since(start) < groupTime {
+					if next := p.queue.take(&size); next != nil {
 						group, todo, now = append(group, next), append(todo, next), now+1
-						size += next.size
+						size.add(next)
 					}
 				}
 			}
@@ -256,7 +346,9 @@ func (p *DbPersister) storeGroup(ctx context.Context, first *groupCommit) {
 		})
 		if err != nil && !committing && failed >= 0 {
 			todo[failed].err = err
-			p.queue.failed(todo[failed].did)
+			if c := todo[failed]; !c.shared {
+				p.queue.failed(c.did)
+			}
 			todo = slices.Delete(todo, failed, failed+1)
 			continue
 		}
