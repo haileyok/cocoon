@@ -304,6 +304,11 @@ redundant blob indexes that this version removes on startup, and an index of the
 events by DID that it removes while it serves, so allow extra startup time when
 moving between versions on a large database.
 
+After an account is deleted, its past events are removed in the background, within
+minutes. Before you start an older version, wait until the log says "removed the
+past events of deleted accounts". Otherwise, if an account with the same DID has
+been created again meanwhile, the older version replays the old account's events.
+
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress
 commits in batches of 2,048 records; a failed upgrade resumes at the last completed
