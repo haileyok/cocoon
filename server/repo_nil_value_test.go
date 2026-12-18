@@ -63,8 +63,7 @@ func createRealPost(t *testing.T, s *Server, did, rkey string) {
 }
 
 // TestWritesRejectMissingValue: a create or update without a value is a 400
-// InvalidRequest (the lexicon requires it) and leaves the repo untouched,
-// including the cached tree a later write commits from.
+// InvalidRequest (the lexicon requires it) and leaves the repo untouched.
 func TestWritesRejectMissingValue(t *testing.T) {
 	s, did := newApplyWritesServer(t)
 	const ghost = "app.bsky.feed.post/3lghostghos2x"
@@ -108,8 +107,7 @@ func TestWritesRejectMissingValue(t *testing.T) {
 		})
 	}
 
-	// The next write commits from the cached tree: it must not carry the
-	// first batch's create along.
+	// The next write must not carry the first batch's create along.
 	createRealPost(t, s, did, "3lrealrealre2x")
 	if !repoHasPath(t, s, did, "app.bsky.feed.post/3lrealrealre2x") {
 		t.Fatal("follow-up record missing from the commit")
