@@ -76,6 +76,7 @@ typedef struct {
 typedef struct {
 	int64_t len;  // bytes written to out
 	int64_t rows; // whole rows in them
+	int64_t next; // with READ_FULL: how many bytes the next row takes
 } cocoon_result;
 
 // Tags of a value in arguments and results. NULL is the tag alone. The numbers
@@ -84,11 +85,18 @@ enum { TAG_NULL = 0, TAG_INT = 1, TAG_FLOAT = 2, TAG_TEXT = 3, TAG_BLOB = 4 };
 
 // READ_FULL: out has no room for the next row, at which the statement stands.
 // cocoon_read_more goes on with more room, cocoon_read_end gives up.
+// READ_ENOUGH: out has as many rows as cocoon_read_some was asked for. The statement
+// stands at the last of them.
 #define READ_FULL 1000
+#define READ_ENOUGH 1001
 
 int cocoon_read_open(const char *path, int busy_ms, int cache_pages, cocoon_reader **out);
 void cocoon_read_close(cocoon_reader *r);
 int cocoon_read_prepare(cocoon_reader *r, const char *sql, int nsql, sqlite3_stmt **st);
 int cocoon_read_query(cocoon_reader *r, sqlite3_stmt *st, int64_t narg, unsigned char *out, int64_t cap, cocoon_result *res);
 int cocoon_read_more(sqlite3_stmt *st, unsigned char *out, int64_t cap, cocoon_result *res);
+// cocoon_read_begin binds the arguments. cocoon_read_some reads up to most rows from the
+// next one on, or from the one it stands at if at_row, which it returned READ_FULL for.
+int cocoon_read_begin(cocoon_reader *r, sqlite3_stmt *st, int64_t narg);
+int cocoon_read_some(sqlite3_stmt *st, int at_row, int64_t most, unsigned char *out, int64_t cap, cocoon_result *res);
 void cocoon_read_end(sqlite3_stmt *st);

@@ -364,11 +364,11 @@ func TestExportTellsHowFastTheDiskIs(t *testing.T) {
 	rows := func(reading, sending time.Duration) {
 		for first := true; first || a.rows%exportLook != 0; first = false {
 			looking := a.looking
-			a.step(func() bool {
+			a.step(func(int) int {
 				if looking {
 					time.Sleep(reading)
 				}
-				return true
+				return 1
 			})
 			if looking {
 				time.Sleep(sending)
@@ -403,7 +403,7 @@ func TestExportGivesItsThreadBack(t *testing.T) {
 	for rows := range 3 * exportLook {
 		a := newExportAhead(t.Context(), s, did, "")
 		for range rows {
-			a.step(func() bool { return true })
+			a.step(func(int) int { return 1 })
 		}
 		if kept() {
 			looked++

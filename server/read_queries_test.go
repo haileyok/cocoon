@@ -8,7 +8,7 @@ import (
 	"github.com/haileyok/cocoon/internal/sqliteread"
 )
 
-// TestReadQueriesUseIndexes looks at how SQLite runs each query of db.ReadAll:
+// TestReadQueriesUseIndexes looks at how SQLite runs each query of db.ReadAll and the like:
 // they answer most requests, and one that went through a table or sorted would
 // cost more with every account on the server.
 func TestReadQueriesUseIndexes(t *testing.T) {

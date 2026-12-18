@@ -7,11 +7,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos/cbor"
@@ -246,6 +248,7 @@ func TestGetRepoFailureMidwayBreaksTheTransfer(t *testing.T) {
 			if err := s.db.Exec(t.Context(), "UPDATE blocks SET value = zeroblob(400000) WHERE rowid = (SELECT MAX(rowid) FROM blocks WHERE rev = '2222222222222')", nil).Error; err != nil {
 				t.Fatal(err)
 			}
+			s.db.Client().ConnPool.(*db.SQLitePool).ReadThroughDriver() // it has the limit; see the next test for the other way
 			pool, err := s.db.Client().DB()
 			if err != nil {
 				t.Fatal(err)
@@ -265,22 +268,49 @@ func TestGetRepoFailureMidwayBreaksTheTransfer(t *testing.T) {
 		} else if err := s.db.Exec(t.Context(), "DELETE FROM blocks WHERE cid = (SELECT root FROM repos WHERE did = ?)", nil, acct.Did).Error; err != nil {
 			t.Fatal(err)
 		}
-		s.echo.Use(compress) // as in the server; what it has to send, it must not finish
-		srv := httptest.NewServer(s.echo)
-		defer srv.Close()
-		res, err := http.Get(srv.URL + "/xrpc/com.atproto.sync.getRepo?did=" + acct.Did)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer res.Body.Close()
-		if !res.Uncompressed {
-			t.Fatal("the CAR was not sent compressed")
-		}
-		n, err := io.Copy(io.Discard, res.Body)
-		if res.StatusCode != http.StatusOK || n == 0 || err == nil {
-			t.Fatalf("status %d, %d bytes, then %v; want a transfer that breaks", res.StatusCode, n, err)
-		}
+		wantBrokenTransfer(t, s, acct.Did)
 	})
+}
+
+// The same if a page can't be read.
+func TestGetRepoOfDamagedFileBreaksTheTransfer(t *testing.T) {
+	s, acct, _ := getRepoRaceServer(t)
+	fillRepo(t, s, acct.Did, 300)
+	var file string
+	if err := s.db.Raw(t.Context(), "SELECT file FROM pragma_database_list WHERE name = 'main'", nil).Scan(&file).Error; err != nil || file == "" {
+		t.Fatal(file, err)
+	}
+	if err := s.db.Exec(t.Context(), "PRAGMA wal_checkpoint(TRUNCATE)", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The blocks that were written last are sent last.
+	if err := os.Truncate(file, info.Size()-3<<20); err != nil {
+		t.Fatal(err)
+	}
+	wantBrokenTransfer(t, s, acct.Did)
+}
+
+func wantBrokenTransfer(t *testing.T, s *Server, did string) {
+	t.Helper()
+	s.echo.Use(compress) // as in the server; what it has to send, it must not finish
+	srv := httptest.NewServer(s.echo)
+	defer srv.Close()
+	res, err := http.Get(srv.URL + "/xrpc/com.atproto.sync.getRepo?did=" + did)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if !res.Uncompressed {
+		t.Fatal("the CAR was not sent compressed")
+	}
+	n, err := io.Copy(io.Discard, res.Body)
+	if res.StatusCode != http.StatusOK || n == 0 || err == nil {
+		t.Fatalf("status %d, %d bytes, then %v; want a transfer that breaks", res.StatusCode, n, err)
+	}
 }
 
 // With since, getRepo sends the blocks written after that rev. Together with
