@@ -36,11 +36,29 @@ type SQLitePool struct {
 	readerMu     sync.RWMutex
 	readers      *sqliteread.Pool // for DB.ReadAll; nil unless the database is a file
 	readersKnown bool             // readers is what it will be
+
+	brake walBrake
+
+	synced int // pages of the WAL that the disk has in the database file, as far as KeepCheckpointed knows
+
+	// HeldUp is called, at most once a minute, when writers had to wait for the
+	// disk to copy the WAL: for how long together since the last call, and how many
+	// pages are in the WAL and how many of them are copied. Set it before
+	// KeepCheckpointed.
+	HeldUp func(held time.Duration, total, copied int)
+
+	// Variables, so that tests can pretend to have little room and a slow disk.
+	copyWAL  func(ctx context.Context, conn rowQuerier, mode string) (total, copied int, err error)
+	longWAL  int
+	syncFile func() error
 }
 
 // NewSQLitePool returns a pool of db's connections.
 func NewSQLitePool(db *sql.DB) *SQLitePool {
-	return &SQLitePool{DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait, wrote: make(chan struct{}, 1)}
+	return &SQLitePool{
+		DB: db, turn: make(chan struct{}, 1), maxWait: maxWriteWait, wrote: make(chan struct{}, 1),
+		brake: walBrake{gate: make(chan struct{}, 1)}, longWAL: LongWALPages, copyWAL: checkpoint,
+	}
 }
 
 // OpenSQLitePool returns a pool for the database dsn of the named driver. When
@@ -73,8 +91,19 @@ func (c *sqliteConnector) Close() error {
 	return nil
 }
 
-// take waits for the turn. Whoever asks first gets it first.
+// take waits for the turn. Whoever asks first gets it first. If the disk doesn't
+// keep up, it waits for that first. That time doesn't count towards maxWait: under
+// more load than the disk can take, writes are slow but don't fail.
 func (p *SQLitePool) take(ctx context.Context) error {
+	if p.brake.on.Load() {
+		if err := p.brake.wait(ctx); err != nil {
+			return err
+		}
+	}
+	return p.takeTurn(ctx)
+}
+
+func (p *SQLitePool) takeTurn(ctx context.Context) error {
 	timeout := time.NewTimer(p.maxWait)
 	defer timeout.Stop()
 	select {
@@ -90,7 +119,11 @@ func (p *SQLitePool) take(ctx context.Context) error {
 // end gives the turn back.
 func (p *SQLitePool) end() {
 	<-p.turn
+	p.brake.turns.Add(1)
 	p.wake()
+	if p.brake.stale() {
+		_, _, _ = p.look(context.Background()) // KeepCheckpointed reports what is wrong
+	}
 }
 
 // wake makes KeepCheckpointed look at the WAL.
@@ -117,8 +150,27 @@ func (p *SQLitePool) ExecContext(ctx context.Context, query string, args ...any)
 		return nil, err
 	}
 	defer p.end()
-	return p.DB.ExecContext(ctx, query, args...)
+	if !p.leavesWAL() {
+		return p.DB.ExecContext(ctx, query, args...)
+	}
+	conn, err := p.DB.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, noCheckpoint); err != nil {
+		return nil, err
+	}
+	return conn.ExecContext(ctx, query, args...)
 }
+
+// noCheckpoint keeps the commits of a connection from copying the WAL.
+const noCheckpoint = "PRAGMA wal_autocheckpoint=0"
+
+// leavesWAL tells if a commit must leave a long WAL to KeepCheckpointed. It can
+// still get past the commits' limit, when a read was open for long. Once that ends,
+// the next commit would copy all of it, and every writer wait for that.
+func (p *SQLitePool) leavesWAL() bool { return p.brake.long.Load() && p.kept.Load() }
 
 func (p *SQLitePool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
 	if err := p.take(ctx); err != nil {
@@ -128,6 +180,13 @@ func (p *SQLitePool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.Con
 	if err != nil {
 		p.end()
 		return nil, err
+	}
+	if p.leavesWAL() {
+		if _, err := tx.ExecContext(ctx, noCheckpoint); err != nil {
+			_ = tx.Rollback()
+			p.end()
+			return nil, err
+		}
 	}
 	return &sqliteTx{Tx: tx, pool: p}, nil
 }
