@@ -239,9 +239,11 @@ An import that has begun to change the repository goes on if its client leaves. 
 it fails or the server stops, the old repository is put back, after a stop when
 the server starts again. Until then requests for that repository get HTTP 503
 `RepoUnavailable`. Importing again also ends this state, and is the only way out of
-it if the old repository had lost blocks before. The table `unfinished_imports`
-lists these accounts. It should be empty before an older build is started, which
-would serve a mix of both repositories.
+it if the old repository had lost blocks before. If the server stops when the new
+repository is in place already, the next start only removes what is left of the old
+one. Until then `getRepo` and `getBlocks` wait, and everything else works. The table
+`unfinished_imports` lists these accounts too. It should be empty before an older
+build is started, which would serve a mix of both repositories.
 
 #### Signing Key Reservations
 
