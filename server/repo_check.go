@@ -54,7 +54,7 @@ func (s *Server) checkReposRoutine(ctx context.Context) {
 func (s *Server) checkRepos(ctx context.Context) error {
 	// The check logs its errors itself. gorm would also log each query that a stop
 	// interrupts, or that takes long on a slow disk.
-	quiet := *s.repoman
+	quiet := NewRepoMan(s)
 	quiet.db = db.NewDB(s.db.Client().Session(&gorm.Session{Logger: gormlogger.Discard}))
 	var dids []string
 	if err := quiet.db.Raw(ctx, uncheckedReposQuery, nil).Scan(&dids).Error; err != nil || len(dids) == 0 {
