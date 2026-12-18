@@ -90,7 +90,7 @@ func TestKeysFollowJWKSURI(t *testing.T) {
 		t.Errorf("%d requests, want the second lookup cached", n)
 	}
 	site["/client-metadata.json"] = document{contentType: "application/json", body: strings.Replace(confidentialClient, "/jwks.json", "/new.json", 1)}
-	m.metadataCache.Purge()
+	m.metadataCache.Remove(testClientID)
 	if kid := get(); kid != "k2" {
 		t.Errorf("kid = %v after jwks_uri changed, want k2", kid)
 	}

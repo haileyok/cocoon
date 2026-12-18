@@ -288,15 +288,14 @@ func newServerFromArgs(t *testing.T, version string) *Server {
 	return newServerFromArgsWithLogger(t, version, slog.New(slog.NewTextHandler(io.Discard, nil)))
 }
 
-func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logger) *Server {
+func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logger, change ...func(*Args)) *Server {
 	t.Helper()
 	serverDir, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	// New writes nonce.secret to the working directory, and dev builds load
-	// templates from ./server/templates.
+	// Dev builds load templates from ./server/templates.
 	if err := os.Symlink(serverDir, filepath.Join(dir, "server")); err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +332,7 @@ func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logg
 	prometheus.DefaultRegisterer = prometheus.NewRegistry()
 	t.Cleanup(func() { prometheus.DefaultRegisterer = registerer })
 
-	s, err := New(&Args{
+	args := &Args{
 		Logger:           logger,
 		Addr:             "127.0.0.1:0",
 		DbName:           filepath.Join(dir, "test.db"),
@@ -346,7 +345,14 @@ func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logg
 		AdminPassword:    "admin-test-password",
 		SessionSecret:    "browser-cookie-test-signing-key-32",
 		SessionCookieKey: "session",
-	})
+		// Nobody listens there. Without it, a server that starts asks the real directory
+		// about the test's accounts.
+		PlcURL: "http://127.0.0.1:1",
+	}
+	for _, f := range change {
+		f(args)
+	}
+	s, err := New(args)
 	if err != nil {
 		t.Fatal(err)
 	}

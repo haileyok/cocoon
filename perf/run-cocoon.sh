@@ -77,8 +77,8 @@ start() {
 
 	local pin=()
 	[[ -n ${CPUS:-} ]] && pin=(taskset -c "$CPUS")
-	# cocoon loads ./server/templates and reads ./nonce.secret from its
-	# working directory, so run it from the state dir with templates linked.
+	# cocoon loads ./server/templates from its working directory, so run it from
+	# the state dir with templates linked.
 	mkdir -p "$STATE/server"
 	ln -sfn "$REPO/server/templates" "$STATE/server/templates"
 	(

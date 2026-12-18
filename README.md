@@ -120,8 +120,13 @@ For SQLite (default):
 COCOON_DB_TYPE="sqlite"
 COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # Optional: fsync on every commit (SQLite synchronous=FULL). The default,
-# NORMAL, is what the reference PDS runs; with it a power loss or OS crash
-# can roll back the last few commits, but never corrupts the database.
+# NORMAL, is what the reference PDS runs. With it a power loss or OS crash can
+# take the newest writes with it, but never corrupts the database. On ext4 and
+# XFS (Linux 5.12 or newer) Cocoon has the disk store them about a second later,
+# and nobody waits for that: so it can cost about the last second, or two to three
+# seconds under constant full load. On others, like btrfs, ZFS and FUSE (Unraid's
+# user shares), writes might have to wait for it. There it's up to the system,
+# which stores them after about half a minute, ZFS after 5 to 10 seconds.
 # With FULL, writers wait now and then while the write-ahead log is copied into
 # the database, for up to 2.5 seconds on a slow disk. On one that proves fast enough
 # that happens in the background.
@@ -176,6 +181,8 @@ It also logs a warning for each reason at most every ten minutes, with the numbe
 An address that sends 30 wrong admin passwords within five minutes, or 300 within a day, gets a `429` until that time is over, even for the right password. Requests with the right password are never counted. The addresses are kept in memory, so a restart forgets them. If your proxy doesn't pass on client addresses, anyone can lock you out this way.
 
 Each request that the admin password was accepted for is logged as `admin password used`, with its `method`, the `accounts` it named, the client's `ip` and the response's `status`.
+
+Each request of an OAuth app carries a proof that is good for one use. Cocoon remembers used proofs for up to three minutes, in at most a sixteenth of the memory that is free when it starts (never less than 16 MB or more than 96, and only as much as it needs; after a busy time it gives that memory back with the next such request). Of 1 GB that is enough for about 16,000 such requests a second. Beyond that they get a `503`, and a line in the log says so once a minute. Used proofs are only kept in memory, so after a restart no proof from before is accepted: each app is told so once and repeats its request.
 
 > **Upgrading with `unix:` from v0.16.0 or later**: those versions gave every request on the socket the same, empty client IP, so the per-IP limits applied to the whole server whatever the proxy sent. Cocoon now trusts the proxy's `X-Forwarded-For`, so check the proxy configuration before upgrading. A proxy that passes a client's header through unchanged now lets each request choose its own client IP.
 
