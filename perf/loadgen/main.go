@@ -129,6 +129,7 @@ func main() {
 	}
 	close(lg.measuring)
 	go lg.progress(runCtx, start)
+	go lg.stats.markMinutes(runCtx, cfg.serverPID)
 	<-runCtx.Done()
 	elapsed := time.Since(start)
 	ok, _ := lg.stats.totals()
@@ -357,6 +358,60 @@ type stats struct {
 	ops map[string]*opStats
 	ok  atomic.Int64
 	bad atomic.Int64
+	// minutes are marks for the results of each minute of a long run.
+	minutes []minuteMark
+}
+
+type minuteMark struct {
+	lat, errs map[string]int // by operation: how many there were
+	rssMB     float64
+}
+
+// markMinutes marks the end of every minute until ctx is done. A run of less than two
+// has no use for it.
+func (s *stats) markMinutes(ctx context.Context, pid int) {
+	tk := time.NewTicker(time.Minute)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+		}
+		m := minuteMark{lat: map[string]int{}, errs: map[string]int{}}
+		if pid > 0 {
+			m.rssMB = procStatus(pid)["rssMB"]
+		}
+		s.mu.Lock()
+		for name, o := range s.ops {
+			m.lat[name], m.errs[name] = len(o.lat), o.errs
+		}
+		s.minutes = append(s.minutes, m)
+		s.mu.Unlock()
+	}
+}
+
+type minuteSummary struct {
+	OK     int     `json:"ok"`
+	Errors int     `json:"errors"`
+	P99ms  float64 `json:"p99ms"`
+	RSSMB  float64 `json:"rssMB,omitempty"`
+}
+
+// byMinute returns what operation o did in each full minute. o.lat must still be in the
+// order in which it was recorded.
+func (s *stats) byMinute(name string, o *opStats) []minuteSummary {
+	if len(s.minutes) < 2 {
+		return nil
+	}
+	var out []minuteSummary
+	lat, errs := 0, 0
+	for _, m := range s.minutes {
+		part := slices.Sorted(slices.Values(o.lat[lat:m.lat[name]]))
+		out = append(out, minuteSummary{OK: len(part), Errors: m.errs[name] - errs, P99ms: pct(part, 0.99), RSSMB: m.rssMB})
+		lat, errs = m.lat[name], m.errs[name]
+	}
+	return out
 }
 
 func newStats() *stats { return &stats{ops: map[string]*opStats{}} }
@@ -410,16 +465,17 @@ func (s *stats) reset() {
 func (s *stats) totals() (int64, int64) { return s.ok.Load(), s.bad.Load() }
 
 type opSummary struct {
-	Op        string         `json:"op"`
-	Count     int            `json:"count"`
-	PerSec    float64        `json:"perSec"`
-	P50ms     float64        `json:"p50ms"`
-	P90ms     float64        `json:"p90ms"`
-	P99ms     float64        `json:"p99ms"`
-	MaxMs     float64        `json:"maxMs"`
-	MBPerSec  float64        `json:"mbPerSec"`
-	Errors    int            `json:"errors"`
-	ErrorMsgs map[string]int `json:"errorMsgs,omitempty"`
+	Op        string          `json:"op"`
+	Count     int             `json:"count"`
+	PerSec    float64         `json:"perSec"`
+	P50ms     float64         `json:"p50ms"`
+	P90ms     float64         `json:"p90ms"`
+	P99ms     float64         `json:"p99ms"`
+	MaxMs     float64         `json:"maxMs"`
+	MBPerSec  float64         `json:"mbPerSec"`
+	Errors    int             `json:"errors"`
+	ErrorMsgs map[string]int  `json:"errorMsgs,omitempty"`
+	Minutes   []minuteSummary `json:"minutes,omitempty"`
 }
 
 type summary struct {
@@ -448,9 +504,11 @@ func (s *stats) summary(cfg config, elapsed time.Duration) *summary {
 	defer s.mu.Unlock()
 	sum := &summary{Workload: cfg.workload, Duration: elapsed.Round(time.Millisecond).String(), Concurrency: cfg.concurrency, Extra: map[string]any{}}
 	for name, o := range s.ops {
+		minutes := s.byMinute(name, o)
 		sort.Slice(o.lat, func(i, j int) bool { return o.lat[i] < o.lat[j] })
 		os := opSummary{
-			Op: name, Count: len(o.lat), PerSec: float64(len(o.lat)) / elapsed.Seconds(),
+			Minutes: minutes,
+			Op:      name, Count: len(o.lat), PerSec: float64(len(o.lat)) / elapsed.Seconds(),
 			P50ms: pct(o.lat, 0.5), P90ms: pct(o.lat, 0.9), P99ms: pct(o.lat, 0.99), MaxMs: pct(o.lat, 1),
 			MBPerSec: float64(o.bytes) / elapsed.Seconds() / 1e6, Errors: o.errs,
 		}
