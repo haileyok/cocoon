@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -242,6 +243,37 @@ func readsOpen(t *testing.T, s *Server) int {
 		n += pool.Streaming()
 	}
 	return n
+}
+
+// leaving is a client that goes away after so many writes.
+type leaving int
+
+func (n *leaving) Write(p []byte) (int, error) {
+	if *n--; *n < 0 {
+		return 0, io.ErrClosedPipe
+	}
+	return len(p), nil
+}
+
+// The connection of an export is free as soon as its client has left, and so is the old
+// state of the database that it read.
+func TestExportWhoseClientLeaves(t *testing.T) {
+	s, did := busyRepo(t, 40)
+	fillRepo(t, s, did, 300)
+	for _, packed := range []bool{false, true} {
+		if packed {
+			mustPack(t, s, did, 10, false, 1)
+		}
+		for _, writes := range []int{0, 1, 5, 50, 500} {
+			w := leaving(writes)
+			if err := s.writeRepoCAR(t.Context(), &w, did, ""); !errors.Is(err, io.ErrClosedPipe) {
+				t.Errorf("after %d writes: %v", writes, err)
+			}
+			if n := readsOpen(t, s); n != 0 {
+				t.Fatalf("after %d writes %d connections are still in use", writes, n)
+			}
+		}
+	}
 }
 
 // An export that comes when as many run as have connections of their own doesn't wait for
