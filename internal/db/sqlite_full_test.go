@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"sync"
@@ -267,5 +268,64 @@ func TestFullCommitsCopyOnlyWithoutRoutine(t *testing.T) {
 		if total, _ := p.add(t, 50); i > 1 && total > limit+100 {
 			t.Fatalf("the WAL has %d pages, so commits don't copy it", total)
 		}
+	}
+}
+
+// When the last page is copied, the next writer starts the WAL over. Until it commits
+// SQLite says that there are no pages, and none copied. That isn't a read which keeps
+// the checkpoint from copying: the next one lets writers wait again. And it waits until
+// the WAL is long again.
+func TestFullCheckpointAfterWALStartedOver(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("committed=%v", committed), func(t *testing.T) {
+			const limit = 200
+			p := openFull(t, limit)
+			var file string
+			if err := p.DB.QueryRowContext(t.Context(), "SELECT file FROM pragma_database_list WHERE name = 'main'").Scan(&file); err != nil {
+				t.Fatal(err)
+			}
+			// It doesn't wait for its turn, as another process wouldn't. With so
+			// small a cache it writes to the WAL before it commits.
+			other, err := sql.Open("sqlite3", file+"?_busy_timeout=5000&_cache_size=5")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			other.SetMaxOpenConns(1)
+			exec := func(query string) {
+				if _, err := other.ExecContext(t.Context(), query); err != nil {
+					t.Errorf("%s: %v", query, err)
+				}
+			}
+			copyWAL, started := p.copyWAL, false
+			p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {
+				total, copied, err := copyWAL(ctx, conn, mode)
+				if !started && mode == "RESTART" && total == copied {
+					started = true
+					exec("BEGIN IMMEDIATE")
+					exec("INSERT INTO big WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50) SELECT hex(randomblob(2000)) FROM n")
+					if committed {
+						exec("COMMIT")
+					} else {
+						time.AfterFunc(100*time.Millisecond, func() { exec("COMMIT") })
+					}
+					if total, copied, err := p.checkpoint(ctx, "NOOP"); (total > 0) != committed || total >= limit || copied != 0 || err != nil {
+						t.Errorf("the WAL started over, and has %d pages, %d of them copied, %v", total, copied, err)
+					}
+				}
+				return total, copied, err
+			}
+			p.sync.Store(int64(2 * shortSync)) // a disk for which writers wait
+			keepCheckpointed(t, p.SQLitePool, 50)
+			modes, pages := p.next(t, 3)
+			for i, mode := range modes {
+				if mode != "RESTART" || pages[i] < limit {
+					t.Errorf("checkpoint %d was %s at %d pages", i+1, mode, pages[i])
+				}
+			}
+			if !started {
+				t.Error("the WAL didn't start over in time")
+			}
+		})
 	}
 }

@@ -143,7 +143,7 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 				}
 				shrinks := total-copied < left/2 && !p.brake.on.Load()
 				left = total - copied
-				before := copied
+				was, before := total, copied
 				if end && !shrinks && unsynced < 2*p.brake.newest.pages && p.brake.takes(unsynced) < longestStop {
 					err = p.lastPass(ctx, conn, total, copied)
 				} else if !beside.on && !stuck && unsynced <= 2*beside.pages {
@@ -154,7 +154,12 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 				}
 				if err == nil {
 					total, copied, err = p.look(ctx)
-					stuck = copied == before
+					// If the WAL started over, all of it was copied. SQLite says 0 of
+					// 0 pages then, until the first commit.
+					over := total < was
+					if stuck = copied == before && !over; over {
+						break
+					}
 				}
 			}
 		}
