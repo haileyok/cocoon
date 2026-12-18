@@ -970,6 +970,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := migrateBacklinks(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
+	if err := indexUncheckedRepos(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("listing the repos that are unchecked: %w", err))
+	}
 	if err := gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_outdated ON repos (created_at, did) WHERE " + outdatedAccount).Error; err != nil {
 		errs = append(errs, fmt.Errorf("listing the accounts stored by older versions: %w", err))
 	}
@@ -1237,6 +1240,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
+	routines.Go(func() { s.checkReposRoutine(routinesCtx) })
 	s.startSpaceWorkers()
 
 	s.notifyRelays(crawlTriggerStartup)

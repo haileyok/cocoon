@@ -236,6 +236,27 @@ func (w *world) uncheck(a *mAccount) {
 	w.must(w.mdb.gdb.Exec("UPDATE repos SET checked_rev = '' WHERE did = ?", a.did).Error, "clear checked_rev")
 }
 
+// checkRepos does what the server does in the background after a start.
+func (w *world) checkRepos(counts map[string]int) {
+	at := func(a *mAccount) (checked bool) {
+		w.must(w.mdb.gdb.Raw("SELECT checked_rev = rev FROM repos WHERE did = ?", a.did).Scan(&checked).Error, "load checked_rev")
+		return checked
+	}
+	before := map[*mAccount]bool{}
+	for _, a := range w.accts {
+		before[a] = at(a)
+	}
+	w.must(w.s.checkRepos(context.Background()), "check the repos")
+	for _, a := range w.accts {
+		if checked := at(a); checked == a.broken {
+			w.failf("%s: after a check of all repos checked is %t for a tree with broken=%t", a.did, checked, a.broken)
+		} else if checked && !before[a] {
+			counts["checked-again"]++
+		}
+		w.checkAccount(a)
+	}
+}
+
 // olderKind is what an "older-write" does.
 func (op mOp) olderKind() string { return []string{"create", "put", "delete", "batch"}[op.A%4] }
 
