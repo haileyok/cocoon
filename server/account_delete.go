@@ -198,7 +198,16 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 		return err
 	} else if exists {
 		s.logger.Warn("an account came back before its deletion was finished; leaving what is stored for it", "did", did)
-		return conn.Exec("DELETE FROM account_deletions WHERE did = ?", did).Error
+		if pending[0].EventsBefore == nil {
+			// Nothing says which of the DID's events are the old account's.
+			return conn.Exec("DELETE FROM account_deletions WHERE did = ?", did).Error
+		}
+		return conn.Exec("UPDATE account_deletions SET events_only = true WHERE did = ?", did).Error
+	}
+	if pending[0].EventsBefore == nil {
+		if err := s.hidePastEvents(ctx); err != nil {
+			return err
+		}
 	}
 	s.logger.Info("removing what a deleted account left", "did", did)
 	start, blocks := time.Now(), int64(0)
@@ -272,22 +281,37 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 			blocks = n
 		}
 	}
-	// The next consumer replaying from an older cursor doesn't get the account's
-	// commits, record bytes included, but still gets the deletion: its newest
-	// #account event. Keeping that also keeps seqs from going back (see
-	// NewDbPersister).
-	before := pending[0].EventsBefore
-	if before == nil {
-		var newest int64
-		if err := conn.Raw("SELECT COALESCE(MAX(seq), 0) FROM event_records WHERE did = ? AND type = ?", did, firehose.TypeAccount).Scan(&newest).Error; err != nil {
-			return fmt.Errorf("looking up the event of the deletion: %w", err)
-		}
-		before = &newest
-	}
-	if err := conn.Exec("UPDATE account_deletions SET events_before = ?, events_only = true WHERE did = ?", *before, did).Error; err != nil {
+	if err := conn.Exec("UPDATE account_deletions SET events_only = true WHERE did = ?", did).Error; err != nil {
 		return err
 	}
 	s.logger.Info("removed what a deleted account left", "did", did, "blocks", blocks, "duration", time.Since(start).Round(time.Millisecond).String())
+	return nil
+}
+
+// hidePastEvents does what the deletion's transaction does in this version, for the
+// deletions that an older one began: it says which events of the accounts are past. For
+// all of them at once, as it has to go through all stored events. The newest #account
+// event of each is its deletion's. If it has expired, so has everything before it.
+func (s *Server) hidePastEvents(ctx context.Context) error {
+	conn := s.db.Client().WithContext(ctx)
+	const unknown = "events_before IS NULL AND NOT EXISTS (SELECT 1 FROM repos r WHERE r.did = account_deletions.did)"
+	var dids []string
+	if err := conn.Raw("SELECT did FROM account_deletions WHERE " + unknown).Scan(&dids).Error; err != nil || len(dids) == 0 {
+		return err
+	}
+	var announced []models.EventRecord
+	if err := conn.Raw("SELECT did, MAX(seq) AS seq FROM event_records WHERE type = ? AND did IN (SELECT did FROM account_deletions WHERE "+unknown+") GROUP BY did", firehose.TypeAccount).Scan(&announced).Error; err != nil {
+		return fmt.Errorf("looking up the events of deletions: %w", err)
+	}
+	before := map[string]int64{}
+	for _, e := range announced {
+		before[e.Did] = e.Seq
+	}
+	for _, did := range dids {
+		if err := conn.Exec("UPDATE account_deletions SET events_before = ? WHERE did = ? AND "+unknown, before[did], did).Error; err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -314,7 +338,9 @@ var deletedEventsPage = 2000
 
 // removeDeletedEvents removes the past events of deleted accounts, which are no longer
 // replayed. It goes through all stored events, as they have no index by DID, for all
-// those accounts at once. It reads without the write lock, and pauses for others.
+// those accounts at once. It reads without the write lock, and pauses for others. The
+// event of the deletion stays: consumers need it, and it keeps seqs from going back (see
+// NewDbPersister).
 func (s *Server) removeDeletedEvents(ctx context.Context) error {
 	conn := s.db.Client().WithContext(ctx)
 	var done []models.AccountDeletion
@@ -377,6 +403,9 @@ func (s *Server) removeDeletedEvents(ctx context.Context) error {
 
 // finishAccountDeletions finishes the deletions that were interrupted.
 func (s *Server) finishAccountDeletions(ctx context.Context) error {
+	if err := s.hidePastEvents(ctx); err != nil {
+		return err
+	}
 	var dids []string
 	if err := s.db.Client().WithContext(ctx).Model(&models.AccountDeletion{}).Where("NOT events_only").Order("created_at, did").Pluck("did", &dids).Error; err != nil {
 		return err

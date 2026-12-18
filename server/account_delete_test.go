@@ -690,3 +690,81 @@ func TestDropDidIndex(t *testing.T) {
 		}
 	})
 }
+
+// TestEventsOfDeletionsThatAnOlderVersionBegan: an older version doesn't say which events
+// of an account that it deletes are past, and lets a DID come back before what was left of
+// it is gone. This version can take hours for the rest, and hides those events first.
+func TestEventsOfDeletionsThatAnOlderVersionBegan(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		w, large, _ := signedUp(t, signupDBs(t, backend)())
+		defer w.stopRelay()
+		s, ctx := w.s, context.Background()
+		const back, backUnknown = "did:plc:cameback", "did:plc:camebackunknown"
+		store := func(did string) {
+			t.Helper()
+			for range 3 {
+				if err := s.evtpersister.Persist(ctx, &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, did := range []string{large, back, backUnknown} {
+			store(did)
+			if err := s.unlinkAccount(ctx, did, &models.Repo{}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if did == large {
+				continue
+			}
+			if err := s.db.Create(ctx, &models.Repo{Did: did, CreatedAt: time.Now(), Email: did + "@test.invalid"}, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			store(did)
+		}
+		if err := s.db.Exec(ctx, "UPDATE account_deletions SET events_before = NULL WHERE did IN (?, ?)", nil, large, backUnknown).Error; err != nil {
+			t.Fatal(err)
+		}
+		check := func(when string, want map[string]string) {
+			t.Helper()
+			for did, want := range want {
+				got := ""
+				for _, typ := range replayedTypesFor(t, s, did) {
+					got += typ[:1]
+				}
+				if got != want {
+					t.Errorf("%s, the replayed events of %s are %s, want %s", when, did, got, want)
+				}
+			}
+		}
+
+		// The first statement that removes something fails.
+		failed := errors.New("no")
+		raw := s.db.Client().Callback().Raw()
+		if err := raw.Before("gorm:raw").Register("test:fail", func(tx *gorm.DB) {
+			if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") {
+				_ = tx.AddError(failed)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.finishAccountDeletions(ctx); !errors.Is(err, failed) {
+			t.Fatalf("setup: the deletions returned %v", err)
+		}
+		// Nothing says which events of backUnknown are the old account's.
+		want := map[string]string{large: "a", back: "aiii", backUnknown: "iiiaiii"}
+		check("before anything is removed", want)
+		if err := raw.Remove("test:fail"); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(s.finishAccountDeletions(ctx), s.removeDeletedEvents(ctx)); err != nil {
+			t.Fatal(err)
+		}
+		check("in the end", want)
+		if n := countWhere(t, s, "account_deletions", "true"); n != 0 {
+			t.Errorf("%d deletions are left", n)
+		}
+		if a, b := len(eventTypesFor(t, s, large)), len(eventTypesFor(t, s, back)); a != 1 || b != 4 {
+			t.Errorf("%d and %d events are stored, want 1 and 4", a, b)
+		}
+	})
+}
