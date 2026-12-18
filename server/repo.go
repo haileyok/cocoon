@@ -657,7 +657,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	change.events = []*firehose.Event{event}
 	var s3Deletes []cidutil.Key
 	var carriedMissing []carriedOverMissing
-	write := func(tx *db.DB) error {
+	write := func(ctx context.Context, tx *db.DB) error {
 		var drops []models.Record
 		if repair != nil {
 			if err := repair.store(ctx, tx); err != nil {
@@ -680,16 +680,16 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 	}
 	switch {
 	case !urepo.Active():
-		err = rm.db.Transaction(ctx, write)
+		err = rm.db.Transaction(ctx, func(tx *db.DB) error { return write(ctx, tx) })
 	case repair != nil:
 		// Relays take the repaired head from #sync, then this #commit
 		// against it. Both are stored with the write or not at all.
 		var syncEvt *firehose.Event
 		if syncEvt, err = repair.syncEvent(); err == nil {
-			err = rm.s.evtpersister.persistWith(ctx, write, syncEvt, event)
+			err = rm.s.evtpersister.persistWith(ctx, func(tx *db.DB) error { return write(ctx, tx) }, syncEvt, event)
 		}
 	default:
-		err = rm.s.evtpersister.persistWith(ctx, write, event)
+		err = rm.s.evtpersister.persistCommit(ctx, urepo.Did, change.size()+len(buf), event, write)
 	}
 	if err != nil {
 		return nil, nil, err
