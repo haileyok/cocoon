@@ -1102,6 +1102,10 @@ func testCommitGroupsWithEveryNthFailing(t *testing.T, nth int) {
 // repository when the one before is stored, or has failed. So of those that name the same
 // commit or record as the current one, the first that doesn't fail is stored, and the
 // others hear what is there now.
+//
+// The swap itself is checked before a commit is handed over, and doesn't run again with
+// the group. So this is about the account's lock, which has to last until the commit's
+// outcome is known, and about what each request hears if its group is stored again.
 func TestSwapsInCommitGroups(t *testing.T) {
 	const accounts, clients, rounds = 6, 5, 8
 	s := newTestServer(t)
