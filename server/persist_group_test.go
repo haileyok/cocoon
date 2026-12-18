@@ -1135,54 +1135,71 @@ func TestSwapsInCommitGroups(t *testing.T) {
 		}
 		return root, record
 	}
-	var wg sync.WaitGroup
-	for a, did := range dids {
-		wg.Go(func() {
-			for round := range rounds {
-				root, record := current(did)
-				repo := mustRepoActor(t, s, did).Repo
-				byCommit := (a+round)%2 == 0
-				errs := make([]error, clients)
-				var all sync.WaitGroup
-				for c := range clients {
-					all.Go(func() {
-						op := Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: rmPostRecord(fmt.Sprint(round, " by ", c))}
-						if c == 0 {
-							op.Record = &missing
-						}
-						var swap *repoSwap
-						if byCommit {
-							swap = &repoSwap{key: cidutil.KeyOf(root)}
-						} else {
-							op.SwapRecord = &repoSwap{key: cidutil.KeyOf(record)}
-						}
-						_, errs[c] = s.repoman.applyWrites(t.Context(), repo, []Op{op}, swap, nil)
-					})
-				}
-				all.Wait()
-				root, record = current(did)
-				lost := "Commit was at " + root.String()
-				if !byCommit {
-					lost = "Record was at " + record.String()
-				}
-				stored := 0
-				for c, err := range errs {
-					switch {
-					case err == nil && c > 0:
-						stored++
-					case err != nil && c == 0 && strings.Contains(err.Error(), "Could not find blob"):
-					case err != nil && errors.Is(err, errInvalidSwap) && err.Error() == lost:
-					default:
-						t.Errorf("client %d: %v, want nil or %q", c, err, lost)
+	queue := &s.evtpersister.queue
+	for round := range rounds {
+		// Those whose commits failed before would go alone.
+		queue.mu.Lock()
+		queue.alone = nil
+		queue.mu.Unlock()
+		tx, err := s.db.Client().Statement.ConnPool.(gorm.ConnPoolBeginner).BeginTx(t.Context(), nil) // so that they all wait
+		if err != nil {
+			t.Fatal(err)
+		}
+		byCommit := func(a int) bool { return (a+round)%2 == 0 }
+		bad := func(a int) int { return (a + round) % clients } // names a blob that isn't there
+		var roots, records [accounts]cbor.CID
+		var errs [accounts][clients]error
+		var wg sync.WaitGroup
+		for a, did := range dids {
+			roots[a], records[a] = current(did)
+			repo := mustRepoActor(t, s, did).Repo
+			for c := range clients {
+				wg.Go(func() {
+					op := Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: rmPostRecord(fmt.Sprint(round, " by ", c))}
+					if c == bad(a) {
+						op.Record = &missing
 					}
-				}
-				if stored != 1 {
-					t.Errorf("%d of the requests with the same swap were stored", stored)
+					var swap *repoSwap
+					if byCommit(a) {
+						swap = &repoSwap{key: cidutil.KeyOf(roots[a])}
+					} else {
+						op.SwapRecord = &repoSwap{key: cidutil.KeyOf(records[a])}
+					}
+					_, errs[a][c] = s.repoman.applyWrites(t.Context(), repo, []Op{op}, swap, nil)
+				})
+			}
+		}
+		for waiting := 0; waiting < accounts-1; time.Sleep(100 * time.Microsecond) { // one of each account, and one of them stores
+			queue.mu.Lock()
+			waiting = len(queue.waiting)
+			queue.mu.Unlock()
+		}
+		if err := tx.(gorm.TxCommitter).Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		wg.Wait()
+		for a, did := range dids {
+			root, record := current(did)
+			lost := "Commit was at " + root.String()
+			if !byCommit(a) {
+				lost = "Record was at " + record.String()
+			}
+			stored := 0
+			for c, err := range errs[a] {
+				switch {
+				case err == nil && c != bad(a):
+					stored++
+				case err != nil && c == bad(a) && strings.Contains(err.Error(), "Could not find blob"):
+				case err != nil && errors.Is(err, errInvalidSwap) && err.Error() == lost:
+				default:
+					t.Errorf("account %d, client %d: %v, want nil or %q", a, c, err, lost)
 				}
 			}
-		})
+			if stored != 1 {
+				t.Errorf("%d of the requests with the same swap were stored", stored)
+			}
+		}
 	}
-	wg.Wait()
 	if commits != accounts*rounds || transactions >= commits {
 		t.Errorf("%d commits in %d transactions, want %d in fewer", commits, transactions, accounts*rounds)
 	}
