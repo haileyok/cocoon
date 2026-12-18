@@ -46,6 +46,11 @@ run() {
 	"$HERE/$server" restore "$snap" >/dev/null
 	: >"$RUN_DIR/$name.log"
 	"$HERE/$server" start >/dev/null
+	if [[ $name == cocoon ]] && grep -qE 'fdatasync"?[:=]false' "$RUN_DIR/cocoon.log"; then
+		echo "$bin was built without CGO_CFLAGS=\"-g -O2 -DHAVE_FDATASYNC=1\", which released builds have" >&2
+		"$HERE/$server" stop
+		exit 1
+	fi
 	local warm=${WARMUP:-5s}
 	[[ $w == firehose ]] && warm=0s # catching up from cursor 1 is what it measures
 	"${pin[@]}" "$PERF_DIR/bin/loadgen" -workload "$w" -warmup "$warm" -duration "${DUR:-20s}" \

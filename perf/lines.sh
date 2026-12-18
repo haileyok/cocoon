@@ -40,6 +40,11 @@ run() {
 	[[ -n ${MEM_LIMIT:-} ]] || "${pin[@]}" find -L "$PERF_DIR/state/data" -type f -exec cat {} + >/dev/null # warm
 	: >"$RUN_DIR/$name.log"
 	"$HERE/$server" start >/dev/null
+	if [[ $name == cocoon ]] && grep -qE 'fdatasync"?[:=]false' "$RUN_DIR/cocoon.log"; then
+		echo "$bin was built without CGO_CFLAGS=\"-g -O2 -DHAVE_FDATASYNC=1\", which released builds have" >&2
+		"$HERE/$server" stop
+		exit 1
+	fi
 	local pid
 	pid=$(cat "$RUN_DIR/$name.pid")
 	echo "[$label #$rep] on CPUs $(for t in /proc/"$pid"/task/*/status; do sed -n 's/^Cpus_allowed_list:\t//p' "$t"; done | sort | uniq -c | tr -s ' \n' ' ')"
