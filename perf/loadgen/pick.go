@@ -3,10 +3,14 @@ package main
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"math"
 	"math/rand/v2"
+	"net/url"
+	"os"
 	"slices"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -86,19 +90,70 @@ func (lg *loadgen) runColdCreates(ctx context.Context) {
 	if lg.cfg.n > 0 && lg.cfg.n < len(order) {
 		order = order[:lg.cfg.n]
 	}
+	lg.runEach(ctx, len(order), func(ctx context.Context, r *rand.Rand, i int) {
+		start := time.Now()
+		if lg.createRecord(ctx, r, order[i]) == nil {
+			lg.stats.recordPart("cold."+sizeClass(order[i].Records), time.Since(start))
+		}
+	})
+}
+
+// runColdGets reads each record of the file cfg.keys once, in its order, and
+// then ends the run. So two servers do the same work from the same state, which
+// they don't in the same time: the faster one has more in memory sooner.
+func (lg *loadgen) runColdGets(ctx context.Context) {
+	<-lg.measuring
+	lg.runEach(ctx, len(lg.keys), func(ctx context.Context, _ *rand.Rand, i int) {
+		k := lg.keys[i]
+		lg.get(ctx, "repo.getRecord", "com.atproto.repo.getRecord", url.Values{"repo": {k.did}, "collection": {k.collection}, "rkey": {k.rkey}})
+	})
+}
+
+// runColdLists asks each of cfg.n accounts (0: all) once for its last posts, and
+// then ends the run. Accounts are drawn without weights, and the same ones each
+// time.
+func (lg *loadgen) runColdLists(ctx context.Context) {
+	<-lg.measuring
+	order := rand.New(rand.NewPCG(1, 1)).Perm(len(lg.seed.Accounts))
+	if lg.cfg.n > 0 && lg.cfg.n < len(order) {
+		order = order[:lg.cfg.n]
+	}
+	lg.runEach(ctx, len(order), func(ctx context.Context, _ *rand.Rand, i int) {
+		lg.get(ctx, "repo.listRecords", "com.atproto.repo.listRecords", url.Values{"repo": {lg.seed.Accounts[order[i]].DID}, "collection": {"app.bsky.feed.post"}, "limit": {"50"}})
+	})
+}
+
+// runEach has the workers do fn once for each of 0 to n-1, and then returns.
+func (lg *loadgen) runEach(ctx context.Context, n int, fn func(ctx context.Context, r *rand.Rand, i int)) {
 	var next atomic.Int64
 	ctx, done := context.WithCancel(ctx)
 	defer done()
 	lg.runWorkers(ctx, func(ctx context.Context, r *rand.Rand) {
 		i := int(next.Add(1)) - 1
-		if i >= len(order) {
+		if i >= n {
 			done()
 			return
 		}
 		// Not ctx: the last requests of the others must not be cut off.
-		start := time.Now()
-		if lg.createRecord(context.WithoutCancel(ctx), r, order[i]) == nil {
-			lg.stats.recordPart("cold."+sizeClass(order[i].Records), time.Since(start))
-		}
+		fn(context.WithoutCancel(ctx), r, i)
 	})
+}
+
+// loadKeys reads a file with one record a line: DID, collection and rkey.
+func loadKeys(path string, n int) ([]knownRecord, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var keys []knownRecord
+	for line := range strings.Lines(string(b)) {
+		f := strings.Fields(line)
+		if len(f) != 3 {
+			return nil, fmt.Errorf("%s: line %d has %d fields, not 3", path, len(keys)+1, len(f))
+		}
+		if keys = append(keys, knownRecord{did: f[0], collection: f[1], rkey: f[2]}); len(keys) == n {
+			break
+		}
+	}
+	return keys, nil
 }

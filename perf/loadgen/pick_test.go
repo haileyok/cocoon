@@ -3,6 +3,8 @@ package main
 import (
 	"math"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/haileyok/cocoon/perf/internal/pclient"
@@ -57,5 +59,25 @@ func TestShuffledFollowsWeights(t *testing.T) {
 	}
 	if share := float64(first[heavy]) / n; math.Abs(share-0.9) > 0.02 {
 		t.Errorf("the heavy account came first in %.3f of the orders, want 0.9", share)
+	}
+}
+
+func TestLoadKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "keys")
+	write := func(s string) {
+		if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("did:plc:a app.bsky.feed.post 1\ndid:plc:b app.bsky.feed.like 2\ndid:plc:c app.bsky.feed.post 3\n")
+	if keys, err := loadKeys(path, 0); err != nil || len(keys) != 3 || keys[1] != (knownRecord{did: "did:plc:b", collection: "app.bsky.feed.like", rkey: "2"}) {
+		t.Errorf("got %v, %v", keys, err)
+	}
+	if keys, err := loadKeys(path, 2); err != nil || len(keys) != 2 {
+		t.Errorf("with a limit of 2: got %d keys, %v", len(keys), err)
+	}
+	write("did:plc:a app.bsky.feed.post\n")
+	if _, err := loadKeys(path, 0); err == nil {
+		t.Error("a line without rkey was accepted")
 	}
 }

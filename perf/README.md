@@ -58,6 +58,8 @@ All of them use `-duration` (default 90s, so a 45s recording fits) and
 | `spaces` | Mirrors the production server's traffic: `space.listRecords` is about 60% (own repo with a session, other members' repos with a space credential), then `getDelegationToken`, `putRecord`, `authorizeSpaceSync`, `getRecord`, `listRepoOps` and `getLatestCommit`. The last three ask for a MAC, as a syncer does. Each request with a credential is signed anew; with `-sign-once` the signature for a repo is made once and sent again, as the reference's client does. |
 | `mixed` | 30% writes, 40% sync reads and 30% spaces, with 2 live firehose consumers. |
 | `creates` | `createRecord` only, spread evenly over the normal repos. |
+| `cold-creates` | One `createRecord` for each of `-n` accounts, those with more weight earlier. After a fresh start with `-warmup 0` it is the first write to each. |
+| `cold-gets`, `cold-lists` | One `getRecord` for each line of `-keys FILE` (DID, collection, rkey), or the last 50 posts of `-n` accounts, evenly drawn and always the same. The run ends when all are answered, so two servers do the same work. |
 | `prod` | Production's shape: 80% spaces, 17% sync reads, 3% creates, with 20 live firehose consumers. Use it with a low `-rate`. |
 | `op:NAME` | One operation only, such as `op:createRecord` or `op:getRepo.big` (the names are in `loadgen/ops.go`). With `-concurrency 1` it gives a request's own latency. |
 | `pt:NAME` | What clients ask for besides records; see "AppView, sessions, blobs and many consumers". |

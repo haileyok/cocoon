@@ -31,6 +31,10 @@ func (lg *loadgen) workload(name string) func(ctx context.Context) {
 		})
 	case "cold-creates":
 		return lg.runColdCreates
+	case "cold-gets":
+		return lg.runColdGets
+	case "cold-lists":
+		return lg.runColdLists
 	case "sync-reads":
 		return workers(lg.readOp)
 	case "spaces":
