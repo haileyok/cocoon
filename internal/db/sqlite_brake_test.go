@@ -1,12 +1,16 @@
 package db
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -295,6 +299,57 @@ func TestWALChild(t *testing.T) {
 			write(n)
 		}
 		t.Fatal("nothing was synced")
+	case "die late": // likewise, after writers waited long enough for it, with synchronous=FULL
+		conn, err := sql.Open("sqlite3", path+"?_busy_timeout=10000&_txlock=immediate&_synchronous=FULL&_journal_mode=WAL")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		p := NewSQLitePool(conn)
+		p.longestStop = 50 * time.Millisecond
+		p.commitPages.Store(100)
+		var wrote atomic.Int64
+		stopped := false
+		p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {
+			total, copied, err := checkpoint(ctx, conn, "NOOP")
+			if stopped = conn != rowQuerier(p.DB) && total-copied >= 100; !stopped || err != nil {
+				return checkpoint(ctx, conn, mode)
+			}
+			// All that the disk is sure to have of the database now.
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return 0, 0, err
+			}
+			if err := os.WriteFile(path+".synced", data, 0o600); err != nil {
+				return 0, 0, err
+			}
+			rows, err := p.QueryContext(ctx, "SELECT v FROM big") // so SQLite doesn't sync
+			if err != nil {
+				return 0, 0, err
+			}
+			defer rows.Close()
+			if !rows.Next() {
+				return 0, 0, rows.Err()
+			}
+			for n := wrote.Load(); wrote.Load() < n+20; time.Sleep(time.Millisecond) {
+			}
+			return checkpoint(ctx, conn, mode)
+		}
+		p.syncFile = func() error {
+			if stopped {
+				_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			}
+			return nil
+		}
+		writePages(t, p, 1)
+		keepCheckpointed(t, p, 50)
+		for n := range 2000 {
+			writePages(t, p, 1)
+			fmt.Println("wrote", n)
+			wrote.Add(1)
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("no writer waited too long")
 	}
 }
 
@@ -344,6 +399,63 @@ func TestKilledBeforeSync(t *testing.T) {
 	}
 	if wrote <= 60 || rows < wrote || check != "ok" {
 		t.Errorf("%d rows were written, %d are there: %s", wrote, rows, check)
+	}
+}
+
+// A power loss while a checkpoint goes on beside the writers that had waited for it loses
+// nothing with synchronous=FULL. The disk has the WAL then, and may have any of the pages
+// that were copied since the database was last synced.
+func TestPowerLossBesideWriters(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.db")
+	out, err := walChild(t, path, "die late")
+	if err == nil || !strings.Contains(err.Error(), "killed") {
+		t.Fatalf("the process was not killed: %v: %s", err, out)
+	}
+	wrote := strings.Count(out, "wrote ")
+	read := func(name string) []byte {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	copied, synced, wal := read(path), read(path+".synced"), read(path+"-wal")
+	const page = 4096
+	copies := 0
+	for try := range 20 {
+		data := slices.Clone(copied)
+		for i := 0; i < len(copied); i += page {
+			var old [page]byte // beyond its end the file has nothing yet
+			copy(old[:], synced[min(i, len(synced)):])
+			if !bytes.Equal(old[:], copied[i:i+page]) {
+				copies++
+				if try == 0 || try > 1 && rand.IntN(2) == 0 {
+					copy(data[i:], old[:])
+				}
+			}
+		}
+		path := filepath.Join(dir, fmt.Sprint(try))
+		for name, data := range map[string][]byte{path: data, path + "-wal": wal} {
+			if err := os.WriteFile(name, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p := openPool(t, path)
+		var rows int
+		var check string
+		if err := p.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM big").Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.QueryRowContext(t.Context(), "PRAGMA integrity_check").Scan(&check); err != nil {
+			t.Fatal(err)
+		}
+		if rows < wrote || check != "ok" {
+			t.Errorf("%d rows were written, %d are there: %s", wrote, rows, check)
+		}
+	}
+	if copies < 50 {
+		t.Errorf("only %d pages were copied and not synced", copies/20)
 	}
 }
 
