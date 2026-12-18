@@ -32,8 +32,9 @@ const (
 	// for one blob or record. It takes the account's DID and the subject (see
 	// models.Takedown): the blob's CID as text, or the record's path.
 	notTakenDown = "NOT EXISTS (SELECT 1 FROM takedowns WHERE did = ? AND subject = ?)"
-	// for any number of records. It takes the account's DID.
-	recordNotTakenDown = "nsid || '/' || rkey NOT IN (SELECT subject FROM takedowns WHERE did = ?)"
+	// for any number of records. It takes the account's DID twice. Hardly any account has
+	// a takedown, and to put a path together for each record is a fifth of listRecords' query.
+	recordNotTakenDown = "(NOT EXISTS (SELECT 1 FROM takedowns WHERE did = ?) OR nsid || '/' || rkey NOT IN (SELECT subject FROM takedowns WHERE did = ?))"
 )
 
 // takedownRef is what is stored for a takedown.

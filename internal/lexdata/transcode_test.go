@@ -3,8 +3,10 @@ package lexdata
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,6 +28,7 @@ func longWay(v any) ([]byte, error) {
 // checkTranscode compares both ways for b, and tells if transcode took it.
 func checkTranscode(t *testing.T, b []byte) bool {
 	t.Helper()
+	b = slices.Clip(b) // nothing may read behind it
 	before := bytes.Clone(b)
 	short, ok := transcode([]byte("before "), b)
 	if !ok && string(short) != "before " {
@@ -149,7 +152,7 @@ func TestTranscode(t *testing.T) {
 	// What an encoder doesn't write.
 	for _, s := range []string{
 		"", "\xa1", "\xa1\x61", "\xa1\x61a", "\xa1\x61a\x18\x01", "\xa2\x61b\x01\x61a\x02", "\xa2\x61a\x01\x61a\x02", "\xa1\x01\x02",
-		"\xa1\x61a\x01\x00", "\xa1\x61a\x62\xff\xff", "\xa1\x61\xff\x01", "\xa1\x61a\x63ab", "\xa1\x61a\x9f\xff", "\xbf\xff", "\xa1\x61a\xf7", "\xa1\x61a\xf8\x20",
+		"\xa1\x61a\x01\x00", "\xa1\x61a\x78\x01x", "\xa1\x61a\x78\x19x", "\xa1\x61a\x78", "\xa1\x61a\x62\xff\xff", "\xa1\x61\xff\x01", "\xa1\x61a\x63ab", "\xa1\x61a\x9f\xff", "\xbf\xff", "\xa1\x61a\xf7", "\xa1\x61a\xf8\x20",
 		"\xa1\x61a\xf9\x3c\x00", "\xa1\x61a\xc1\x01", "\xa1\x61a\xd8\x2a\x41\x00", "\xa1\x61a\xd8\x2a\x58\x25\x00\x01\x71\x12\x20", "\xa1\x61a\x1b\xff\xff\xff\xff\xff\xff\xff\xff",
 		"\xa1\x61a\x3b\xff\xff\xff\xff\xff\xff\xff\xff", "\xa1\x61a\x9a\xff\xff\xff\xff", "\xba\xff\xff\xff\xff", "\xa1\x61a\x5b\x7f\xff\xff\xff\xff\xff\xff\xff",
 	} {
@@ -161,7 +164,7 @@ func TestTranscode(t *testing.T) {
 
 var someText = []string{
 	"", "a", "b", "aa", "$type", "text", "cid", "mimeType", "ref", "size", "$link", "$bytes", "blob", "x\ny", "\u2028", "é", "<a&b>", "\x7f", "\"", "\\", "\x00", "\x1f",
-	"app.bsky.feed.post", "image/png", "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku", "日本語 text that is long", "a quote \" in the middle of it", "exactly8", "exactly\n", "\U0001f600\ufffd",
+	strings.Repeat("longer than any key that is kept ", 3), "app.bsky.feed.post", "image/png", "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku", "日本語 text that is long", "a quote \" in the middle of it", "exactly8", "exactly\n", "\U0001f600\ufffd",
 }
 
 func randomValue(r *rand.Rand, depth int) any {
@@ -224,6 +227,54 @@ func TestTranscodeRandom(t *testing.T) {
 	}
 	if short < n/3 || short > n*3/4 {
 		t.Errorf("transcode took %d of %d: the test doesn't try both ways", short, n)
+	}
+}
+
+// TestTranscodeKeepsKeys checks what a transcoder keeps of records for the next ones.
+func TestTranscodeKeepsKeys(t *testing.T) {
+	get := func() *transcoder { return &transcoder{} }
+	run := func(tr *transcoder, v any) {
+		t.Helper()
+		b := mustCBOR(t, v)
+		want, err := longWay(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := tr.record(nil, b); !ok || string(got) != string(want) {
+			t.Fatalf("got %.300s, want %.300s", got, want)
+		}
+		clear(b) // the memory was only lent
+	}
+	post := map[string]any{"$type": "x", "text": "y", "createdAt": "z", "reply": map[string]any{"root": "a", "parent": "b"}}
+
+	tr := get()
+	run(tr, post)
+	kept := tr.known
+	if kept != len(post)+2 {
+		t.Errorf("%d keys are kept of the first record, want %d", kept, len(post)+2)
+	}
+	for range 3 {
+		run(tr, post)
+	}
+	if tr.known != kept {
+		t.Errorf("%d keys are kept of the same records, want %d", tr.known, kept)
+	}
+
+	// Many keys, in one object and in many.
+	odd, objects := map[string]any{}, []any{}
+	for i := range 3 * maxKnownKeys {
+		odd[fmt.Sprintf("%05d", i)] = "a"
+		objects = append(objects, map[string]any{fmt.Sprintf("%05d", i): "a", "a": "b"})
+	}
+	for _, v := range []map[string]any{odd, {"list": objects}, odd} {
+		run(tr, v)
+		if tr.known > maxKnownKeys {
+			t.Fatalf("%d keys are kept, want at most %d", tr.known, maxKnownKeys)
+		}
+	}
+	run(tr, post)
+	if tr.known != kept {
+		t.Errorf("%d keys are kept after the odd ones, want %d", tr.known, kept)
 	}
 }
 
