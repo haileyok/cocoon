@@ -133,8 +133,8 @@ func (s *Server) sayAtStop() {
 	defer cancel()
 	const what = "don't start an older version now: this one has something to finish that older ones don't know of. Start it again first, and wait until its log says when any version can be started"
 	if u, err := s.readUnfinished(ctx); err != nil {
-		s.logger.Info(what, "error", err)
+		s.logger.Warn(what, "error", err)
 	} else if u.any() {
-		s.logger.Info(what, "unfinished_imports", len(u.Imports), "deleted_accounts", len(u.Deletions), "last_blocks", u.Blocks)
+		s.logger.Warn(what, "unfinished_imports", len(u.Imports), "deleted_accounts", len(u.Deletions), "last_blocks", u.Blocks)
 	}
 }

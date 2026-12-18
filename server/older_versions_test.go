@@ -109,7 +109,7 @@ func TestLogSaysWhenOlderVersionsCanStart(t *testing.T) {
 			if err := <-served; err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.Contains(log.String(), saysNotYet); got != tt.notYet {
+			if got := strings.Contains(log.String(), `level=WARN msg="`+saysNotYet); got != tt.notYet {
 				t.Errorf("at the stop it says that something is unfinished: %v, want %v\n%s", got, tt.notYet, log)
 			}
 			if n := strings.Count(log.String(), saysAnyVersion); n > 1 {
