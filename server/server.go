@@ -598,11 +598,17 @@ func New(args *Args) (*Server, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to postgres: %w", err)
 		}
+		if err := db.CheckNeeds(gdb); err != nil {
+			return nil, err
+		}
 		logger.Info("connected to PostgreSQL database")
 	default:
 		gdb, err = gorm.Open(SQLiteDialector(args.DbName, args.SqliteSyncFull), &gorm.Config{Logger: NewGormLogger(args.Logger)})
 		if err != nil {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
+		}
+		if err := db.CheckNeeds(gdb); err != nil {
+			return nil, err
 		}
 		gdb.Exec("PRAGMA journal_mode=WAL")
 		sqlDB, err := gdb.DB()
