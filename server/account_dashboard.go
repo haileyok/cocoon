@@ -301,8 +301,8 @@ const (
 // several paths revoke a session by deleting just its row.
 //
 // To find them it has to look at every session, so it does that without the
-// write lock, a range of IDs at a time. IDs are not used again, so what belongs
-// to no session stays that way.
+// write lock, a range of IDs at a time. A session can be refreshed in the
+// meantime, so what is deleted is checked again.
 func (s *Server) pruneOauthTokens(ctx context.Context, now time.Time) (int64, error) {
 	var ids struct{ Oldest, OldestUsed, Newest, NewestUsed *int64 }
 	if err := s.db.Raw(ctx, `SELECT (SELECT MIN(id) FROM oauth_tokens) AS oldest, (SELECT MAX(id) FROM oauth_tokens) AS newest,
@@ -353,7 +353,8 @@ func (s *Server) pruneOauthTokens(ctx context.Context, now time.Time) (int64, er
 		if len(gone) > 0 {
 			if _, err := deleteInSteps(ctx, s.db, oauthPruneBatchSize, func(tx *db.DB, n int) (int64, error) {
 				res := tx.Exec(ctx, `DELETE FROM oauth_used_refresh_tokens WHERE token_hash IN
-					(SELECT token_hash FROM oauth_used_refresh_tokens WHERE oauth_token_id IN ? LIMIT ?)`, nil, gone, n)
+					(SELECT u.token_hash FROM oauth_used_refresh_tokens u WHERE u.oauth_token_id IN ?
+					AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.id = u.oauth_token_id) LIMIT ?)`, nil, gone, n)
 				return res.RowsAffected, res.Error
 			}); err != nil {
 				return total, err

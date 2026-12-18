@@ -255,6 +255,63 @@ func TestPruneOauthTokensModel(t *testing.T) {
 	})
 }
 
+// TestPruneOauthTokensChecksAgain lets a session come to life between the look
+// without the lock and the step that deletes. It must stay, and so must its used
+// refresh tokens, or a replay of them would go unnoticed.
+func TestPruneOauthTokensChecksAgain(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		mdb := signupDBs(t, backend)()
+		s := &Server{db: db.NewDB(mdb.gdb), logger: discardLogger()}
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		old := gorm.Model{CreatedAt: now.Add(-maxOauthRefreshLifetime - time.Hour), UpdatedAt: now.Add(-maxOauthRefreshLifetime - time.Second)}
+		used := func(hash string, id uint) {
+			if err := s.db.Create(t.Context(), &provider.OauthUsedRefreshToken{TokenHash: hash, OauthTokenID: id}, nil).Error; err != nil {
+				t.Error(err)
+			}
+		}
+		dead := insertOauthToken(t, s, provider.OauthToken{Model: old, Sub: "did:plc:a", ClientId: "c"})
+		refreshed := insertOauthToken(t, s, provider.OauthToken{Model: old, Sub: "did:plc:a", ClientId: "c"})
+		returns := refreshed.ID + 1
+		used("dead", dead.ID)
+		used("refreshed", refreshed.ID)
+		used("returns", returns)
+		used("gone", returns+1)
+
+		var looks []string
+		between := func(tx *gorm.DB) {
+			switch sql := tx.Statement.SQL.String(); {
+			case strings.Contains(sql, " UNION SELECT id FROM oauth_tokens"):
+				looks = append(looks, "sessions")
+				if err := s.db.Exec(t.Context(), "UPDATE oauth_tokens SET updated_at = ? WHERE id = ?", nil, now, refreshed.ID).Error; err != nil {
+					t.Error(err)
+				}
+			case strings.Contains(sql, "EXCEPT SELECT id FROM oauth_tokens"):
+				looks = append(looks, "used tokens")
+				insertOauthToken(t, s, provider.OauthToken{Model: gorm.Model{ID: returns, CreatedAt: now, UpdatedAt: now}, Sub: "did:plc:a", ClientId: "c"})
+			}
+		}
+		if err := watched(mdb.gdb).Callback().Row().After("gorm:row").Register("test:between", between); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = watched(mdb.gdb).Callback().Row().Remove("test:between") })
+		if n, err := s.pruneOauthTokens(t.Context(), now); err != nil || n != 1 {
+			t.Errorf("deleted %d sessions, error %v; want the dead one", n, err)
+		}
+		if !slices.Equal(looks, []string{"sessions", "used tokens"}) {
+			t.Fatalf("the test saw %v, want one look at each table", looks)
+		}
+		var sessions []uint
+		var hashes []string
+		if err := errors.Join(s.db.Raw(t.Context(), "SELECT id FROM oauth_tokens ORDER BY id", nil).Scan(&sessions).Error,
+			s.db.Raw(t.Context(), "SELECT token_hash FROM oauth_used_refresh_tokens ORDER BY token_hash", nil).Scan(&hashes).Error); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(sessions, []uint{refreshed.ID, returns}) || !slices.Equal(hashes, []string{"refreshed", "returns"}) {
+			t.Errorf("left are the sessions %v and the used tokens %v, want %v and [refreshed returns]", sessions, hashes, []uint{refreshed.ID, returns})
+		}
+	})
+}
+
 // TestPruneOauthTokensLooksWithoutLock checks that looking at the sessions
 // doesn't wait for another writer, and so doesn't keep one waiting.
 func TestPruneOauthTokensLooksWithoutLock(t *testing.T) {
