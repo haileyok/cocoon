@@ -176,7 +176,7 @@ func TestBesideCommits(t *testing.T) {
 		}
 	}
 
-	for long, on := range map[int]bool{0: true, 2: true, 3: false, 20: false} { // of 20 commits
+	for long, on := range map[int]bool{0: true, 5: true, 6: false, 20: false} { // of 20 commits
 		b := newBesideCommits(true, pages, &commitTimes{})
 		for range besideAfter {
 			for i := range 20 {

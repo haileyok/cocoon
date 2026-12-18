@@ -39,8 +39,9 @@ const shortRead = 20 * time.Millisecond
 // pages of the WAL are few different ones of the database, and a simulated one copied
 // them in 350 ms. Beside the commits it went back and forth between the two files, needed
 // 12 s, and stored a third as much. But there each commit waits until the platter has
-// turned, for 8 ms. A cheap SSD needs 3. So all but one in ten commits have to be shorter
-// than shortSync too. That SSD needs up to 2 s beside the commits.
+// turned, for 8 ms. A cheap SSD needs 3. So three in four commits have to be shorter than
+// shortSync too: more than on a disk that is mostly idle, where the platter needs half a
+// turn on average. That SSD needs up to 2 s beside the commits.
 //
 // That is without the time for a commit's data, as many changes stored at once can have
 // hundreds of pages: pageTime for each. The SSDs need about that, a spinning disk twice
@@ -322,10 +323,10 @@ func (c *commitTimes) add(took time.Duration, pages int) {
 	}
 }
 
-// short tells if nearly all commits since the last call were short, if there were any.
+// short tells if three in four commits since the last call were short, if there were any.
 func (c *commitTimes) short() (short, known bool) {
 	all, long := c.all.Swap(0), c.long.Swap(0)
-	return all > 0 && long*10 <= all, all > 0
+	return all > 0 && long*4 <= all, all > 0
 }
 
 // timed adds a commit to p.commits. The caller made it and still has the turn.
