@@ -83,8 +83,8 @@ func accountsFrom(from string) accountQuery {
 	return accountQuery{query: sqliteread.NewQuery("SELECT " + accountColumns + " FROM " + from)}
 }
 
-// authenticatorAndAccountsFrom is accountsFrom where hasSecondFactor is sure to be asked. That
-// needs no query of its own then, and the account's costs hardly more.
+// authenticatorAndAccountsFrom is accountsFrom where hasSecondFactor is asked nearly every time.
+// That needs no query of its own then, and the account's costs hardly more.
 func authenticatorAndAccountsFrom(from string) accountQuery {
 	return accountQuery{sqliteread.NewQuery("SELECT EXISTS (SELECT 1 FROM two_factor_credentials WHERE did = r.did), " + accountColumns + " FROM " + from), true}
 }
