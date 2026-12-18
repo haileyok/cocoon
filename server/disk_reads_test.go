@@ -1,4 +1,6 @@
-//go:build linux
+//go:build linux && (amd64 || arm64)
+
+// With 32 bits fadvise takes other arguments, and on ARM it has another name.
 
 package server
 
