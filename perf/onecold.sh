@@ -32,7 +32,7 @@ args=() out=$RUN_DIR/results/$tag
 for b in "$@"; do
 	[[ -x ${b#*=} ]] || { echo "no build ${b#*=}" >&2; exit 1; }
 	args+=("$b@$coc")
-	[[ $b != full* ]] || declare -x "ENV_${b%%=*}=COCOON_SQLITE_SYNCHRONOUS_FULL=true"
+	[[ $b != full* ]] || declare -x "ENV_${b%%=*}=COCOON_SQLITE_SYNCHRONOUS_FULL=true $(v=ENV_${b%%=*}; echo "${!v:-}")"
 done
 perf/net.sh stop
 trap 'perf/net.sh stop' EXIT

@@ -12,12 +12,13 @@
 #   CLIENTS  default "1 32"
 #   NOREF    1 to leave the reference out
 #   REFGC    1 to run the reference a second time, as refgc, and count its collector's time
+#   ENV_<LABEL>  more environment for that build, e.g. ENV_new="GOMAXPROCS=2"
 #   DUR, WARMUP, FROM   as in lines.sh
 #   ANSWERS  1 to ask each server the same things first and compare the answers (answers.py)
 #   TRIAL    1 for a try outside the queue, in memory on the shared cores: its figures mean nothing
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ $# -ge 3 ]] || { sed -n 2,20p "$0"; exit 2; }
+[[ $# -ge 3 ]] || { sed -n 2,21p "$0"; exit 2; }
 tag=$1 rounds=$2; shift 2
 cores=${CORES:-1}
 export PERF_DIR=${ONE_DIR:-$HOME/cocoon-perf/passthrough/one}
@@ -71,7 +72,7 @@ fi
 for b in "$@"; do
 	[[ -x ${b#*=} ]] || { echo "no build ${b#*=}" >&2; exit 1; }
 	args+=("$b@cocoon-2kc")
-	[[ $b != full* ]] || declare -x "ENV_${b%%=*}=COCOON_SQLITE_SYNCHRONOUS_FULL=true" "ONLY_${b%%=*}=^(${writes#|})\$"
+	[[ $b != full* ]] || declare -x "ENV_${b%%=*}=COCOON_SQLITE_SYNCHRONOUS_FULL=true $(v=ENV_${b%%=*}; echo "${!v:-}")" "ONLY_${b%%=*}=^(${writes#|})\$"
 done
 only=(); for v in $(compgen -v ONLY_ || true); do only+=("$v=${!v}"); done
 perf/net.sh stop
