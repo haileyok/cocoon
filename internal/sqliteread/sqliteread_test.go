@@ -394,6 +394,41 @@ func TestSweep(t *testing.T) {
 	}
 }
 
+// An ahead pool takes little memory, and none once nothing happens.
+func TestAheadPool(t *testing.T) {
+	path, _, _ := newDB(t)
+	p := NewAheadPool(path, 2)
+	t.Cleanup(p.Close)
+	if r := mustQuery(t, p, NewQuery("SELECT cache_size FROM pragma_cache_size")); !r.Next() || r.Int() != aheadCachePages {
+		t.Error("the page cache has another size")
+	}
+	if len(p.idle) != 1 || !p.sweeping {
+		t.Fatalf("%d connections, sweeping %v", len(p.idle), p.sweeping)
+	}
+	p.mu.Lock()
+	p.idle[0].used = p.idle[0].used.Add(-idleTime)
+	p.mu.Unlock()
+	p.sweep()
+	if len(p.idle) != 0 || p.sweeping {
+		t.Errorf("%d connections are left, sweeping %v", len(p.idle), p.sweeping)
+	}
+	a, err := p.get(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := p.get(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	soon, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := p.get(soon); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a third connection: %v", err)
+	}
+	p.put(a, false)
+	p.put(b, false)
+}
+
 // TestReadsWhatWasCommitted: whoever was told that a write is done finds it,
 // with many writers and the WAL starting over all the time.
 func TestReadsWhatWasCommitted(t *testing.T) {

@@ -97,6 +97,8 @@ type Server struct {
 	// readAheads is what slow clients have yet to take of their downloads. Uploads
 	// in memory count there, too.
 	readAheads readAheads
+	// exportReads is what exports have the disk read before they come to it.
+	exportReads readLimit
 	// passwords hashes every password of a request.
 	passwords password.Queue
 
