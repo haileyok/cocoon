@@ -414,11 +414,16 @@ func TestLongCheckpointDoesNotSlowFewWrites(t *testing.T) {
 func TestFewWritesFindNoStop(t *testing.T) {
 	p := openWAL(t, "0")
 	slowDisk(t, p, 5*time.Millisecond)
-	var stops atomic.Int32
+	var stopped atomic.Int32 // the most pages that writers had to wait for
 	copyWAL := p.copyWAL
 	p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {
 		if mode != "PASSIVE" {
-			stops.Add(1)
+			total, copied, err := p.checkpoint(ctx, "NOOP")
+			if err != nil {
+				return 0, 0, err
+			}
+			t.Logf("writers wait for %d pages", total-copied)
+			stopped.Store(max(stopped.Load(), int32(total-copied)))
 		}
 		return copyWAL(ctx, conn, mode)
 	}
@@ -441,8 +446,8 @@ func TestFewWritesFindNoStop(t *testing.T) {
 	}
 	total, copied, err := p.checkpoint(t.Context(), "NOOP")
 	t.Logf("%d pages, then %d writes, the longest took %v; %d pages in the WAL, %d copied: %v", imported, writes, longest, total, copied, err)
-	if n := stops.Load(); n > 0 {
-		t.Errorf("writers had to stop for %d checkpoints", n)
+	if n := stopped.Load(); n > 10 { // the first pass leaves four times as many
+		t.Errorf("writers had to wait for %d pages", n)
 	}
 	if total >= p.longWAL {
 		t.Errorf("the WAL still has %d pages", total)

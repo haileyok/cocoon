@@ -1379,25 +1379,20 @@ func configureSQLitePool(db *sql.DB) {
 // sqliteWalSafetyLimit (400 MB) on: that is for when the routine does not run. Each
 // checkpoint in a commit holds up every writer, and on a slow disk for long: one of
 // a WAL that had grown under constant load took 107 s on a simulated spinning disk.
+//
+// With synchronous=FULL the lower limit stays, as each checkpoint is to be short there.
+// While checkpointRoutine runs it doesn't leave them to commits either, but lets writers
+// wait for them at the same length, unless the disk is fast enough to do them meanwhile.
 const (
 	sqliteWalAutocheckpoint = 10000
 	sqliteWalSafetyLimit    = 100000
 )
 
-// checkpointRoutine checkpoints SQLite's WAL outside of commits. It leaves that
-// to them with synchronous=FULL: then each commit syncs the WAL, and on a disk
-// that does one thing at a time it would wait for the sync of a checkpoint. A
-// few long waits would become many shorter ones.
+// checkpointRoutine checkpoints SQLite's WAL outside of commits. If it fails it is
+// started again: commits do it until then.
 func (s *Server) checkpointRoutine(ctx context.Context) {
 	pool, ok := s.db.Client().ConnPool.(*db.SQLitePool)
 	if !ok {
-		return
-	}
-	var sync int // 2 is FULL; every connection has the same
-	if err := pool.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&sync); err != nil || sync >= 2 {
-		if err != nil && ctx.Err() == nil {
-			s.logger.Error("reading SQLite's synchronous setting; only commits will checkpoint", "error", err)
-		}
 		return
 	}
 	pool.HeldUp = func(held time.Duration, total, copied int) { logHeldUpWrites(s.logger, held, total, copied) }
@@ -1410,7 +1405,7 @@ func (s *Server) checkpointRoutine(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(checkpointRetry): // from sqliteWalSafetyLimit on commits try too, but say nothing
+		case <-time.After(checkpointRetry): // from their limit on commits try too, but say nothing
 		}
 	}
 }
@@ -1450,7 +1445,7 @@ func init() {
 				return err
 			}
 			limit := sqliteWalSafetyLimit
-			if full { // checkpointRoutine doesn't run
+			if full {
 				limit = sqliteWalAutocheckpoint
 			}
 			_, err = c.Exec("PRAGMA wal_autocheckpoint="+strconv.Itoa(limit), nil)
