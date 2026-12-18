@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -1316,7 +1317,10 @@ func TestSQLInventory(t *testing.T) {
 			recorded[s.SQL] = true
 		}
 	}
-	checkReferencePlans(t, iv.s, results)
+	if os.Getenv("COCOON_SQL_INVENTORY_POSTGRES") == "" {
+		checkReferencePlans(t, iv.s, results)
+		checkWholeReads(t, iv.s, results)
+	}
 	// A budget is a limit, so it wouldn't show if db.ReadAll went past the
 	// recorder.
 	for _, q := range []*sqliteread.Query{servedRepoQuery, didByHandleQuery, recordQueries[recordQuery{notTakenDown: true}], recordsQueries[recordsQuery{}]} {
@@ -1385,5 +1389,113 @@ func checkReferencePlans(t *testing.T, s *Server, results []inventoryResult) {
 	}
 	if len(seen) < 10 {
 		t.Errorf("only %d statements on the references of blobs", len(seen))
+	}
+}
+
+// readsWhole has the statements that go through more rows of a table, an account
+// or a space than they return or change, by a part of their text, and why.
+var readsWhole = map[string]string{
+	"SELECT count(*) FROM `repos` WHERE 1 = 1": "the health check, which keeps the counts for a while",
+	"SELECT count(*) FROM `spaces_migrations`": "the same",
+	"AS repo_blocks, (SELECT COUNT(*) FROM":    "checkAccountStatus counts",
+	"WITH RECURSIVE collection(nsid)":          "describeRepo, which goes from one collection to the next",
+	"SELECT root, (SELECT value FROM blocks":   "getRepo returns them all",
+	"SELECT COUNT(*) FROM records WHERE did":   "an import, which has just replaced them all",
+
+	// Few for each account.
+	"FROM two_factor_credentials WHERE did":                                 "authenticators",
+	"FROM two_factor_backup_codes WHERE did":                                "at most a set of codes",
+	"FROM oauth_tokens WHERE sub = ? AND":                                   "the account page lists the apps",
+	"DELETE FROM sessions WHERE did = ? AND app_password = ?":               "revokeAppPassword",
+	"DELETE FROM session_refresh_tokens WHERE did = ? AND session_id NOT":   "the same",
+	"DELETE FROM session_refresh_tokens WHERE did = ? AND session_id = ?":   "deleteSession; those of 90 days",
+	"FROM `reserved_keys` WHERE did = ? ORDER BY created_at, key_did LIMIT": "keys reserved for a new account",
+	"FROM `reserved_kem_keys` WHERE did = ? ORDER BY":                       "the same",
+	"DELETE FROM invite_code_uses WHERE code IN (":                          "a deletion of the account",
+	"FROM invite_codes c) AS codes":                                         "invite codes, a list with a sum for each",
+
+	// The whole of a space goes.
+	"SELECT DISTINCT `collection` FROM `space_records`":            "clearRecords",
+	"WHERE record_uri IN (SELECT uri FROM space_records WHERE did": "clearRecords, deleteSpace and an import",
+
+	// Tables that stay small.
+	"WHERE 1 = 0":            "takes the write lock and reads nothing",
+	"FROM reserved_keys":     "there is a limit for all of them",
+	"FROM reserved_kem_keys": "the same",
+	"DELETE FROM oauth_authorization_requests WHERE sub = ?":             "sign-ins of the last hours; a change of the password, a takedown or a deletion",
+	"DELETE FROM `space_syncer_notification_retries` WHERE substr(space": "notices to try again; a deletion of the account",
+}
+
+// wholeColumns are the columns that many rows have in common, and wholeResult is
+// a statement that wants every row it finds by them.
+var (
+	wholeColumns = regexp.MustCompile(`\b(did|space|sub|repo|used_by)=\?`)
+	wholeResult  = regexp.MustCompile("(?i)^(select .* from|delete from|update) [`a-z_]+ (set .* )?where ((did|space|sub|repo) (= \\?|in \\(\\?\\))( and )?){1,2}( order by [a-z_, ]+)?$")
+	aggregate    = regexp.MustCompile(`(?i)\b(count|distinct)\b`)
+)
+
+// checkWholeReads finds the statements that go through all the rows a table has,
+// or has of an account or a space, for a few of them: SQLite has nothing to find
+// them by but the start of an index, and no LIMIT ends it. It doesn't see a LIMIT
+// that takes long to reach because of a condition that isn't in the index, nor
+// rows that the server reads and leaves out.
+func checkWholeReads(t *testing.T, s *Server, results []inventoryResult) {
+	t.Helper()
+	// The columns of each unique index, as a plan writes them.
+	unique := map[string]bool{}
+	var indexes []struct{ Name, Cols string }
+	if err := s.db.Raw(t.Context(), `SELECT l.name AS name, (SELECT group_concat(name, '=? AND ') FROM pragma_index_info(l.name)) AS cols
+		FROM sqlite_master m, pragma_index_list(m.name) l WHERE m.type = 'table' AND l."unique"`, nil).Scan(&indexes).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range indexes {
+		unique[i.Name+" ("+i.Cols+"=?)"] = true
+	}
+	seen, used := map[string]bool{}, map[string]bool{}
+	for _, r := range results {
+		for _, stmt := range r.Stmts {
+			if seen[stmt.Norm] || !slices.Contains([]string{"select", "update", "delete"}, stmt.Kind) || strings.Contains(stmt.SQL, "sqlite_master") {
+				continue
+			}
+			seen[stmt.Norm] = true
+			all := wholeResult.MatchString(stmt.Norm) && !aggregate.MatchString(stmt.Norm)
+			var plan []struct{ Detail string }
+			args := make([]any, strings.Count(stmt.SQL, "?"))
+			for i := range args {
+				args[i] = "1"
+			}
+			if err := s.db.Raw(t.Context(), "EXPLAIN QUERY PLAN "+stmt.SQL, nil, args...).Scan(&plan).Error; err != nil {
+				t.Errorf("%s: %v", stmt.SQL, err)
+				continue
+			}
+			var whole []string
+			sorted := false
+			for _, step := range plan {
+				_, index, _ := strings.Cut(strings.TrimSuffix(step.Detail, " LEFT-JOIN"), " INDEX ")
+				_, by, _ := strings.Cut(strings.TrimSuffix(index, ")"), "(")
+				if strings.HasPrefix(step.Detail, "SCAN") && step.Detail != "SCAN CONSTANT ROW" ||
+					by != "" && !all && !unique[index] && strings.Trim(wholeColumns.ReplaceAllString(by, ""), " AND") == "" {
+					whole = append(whole, step.Detail)
+				}
+				sorted = sorted || strings.HasPrefix(step.Detail, "USE TEMP B-TREE")
+			}
+			if len(whole) == 0 || strings.Contains(stmt.SQL, "LIMIT") && !sorted {
+				continue
+			}
+			known := false
+			for part := range readsWhole {
+				if strings.Contains(stmt.Norm, part) {
+					used[part], known = true, true
+				}
+			}
+			if !known {
+				t.Errorf("%s goes through too much: %s\n%q", r.Name, stmt.Norm, whole)
+			}
+		}
+	}
+	for part := range readsWhole {
+		if !used[part] {
+			t.Errorf("no statement with %q goes through too much any more", part)
+		}
 	}
 }
