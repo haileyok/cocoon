@@ -1,13 +1,16 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strings"
 
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/recentblocks"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
@@ -100,9 +103,10 @@ func (s *Server) readBlocks(ctx context.Context, did string, cids []cidutil.Key)
 	for bits.OnesCount(uint(len(list))) > 1 {
 		list = append(list, list[0])
 	}
-	type block struct{ Cid, Value []byte }
+	type block struct{ Cid, Value, Root []byte }
 	rows, err := readStoredBlocks(ctx, s, did, func() (rows []block, err error) {
-		err = s.db.Raw(ctx, "SELECT cid, value FROM blocks WHERE did = ? AND cid IN ?", nil, did, list).Scan(&rows).Error
+		err = s.db.Raw(ctx, "SELECT cid, value, NULL AS root FROM blocks WHERE did = ? AND cid IN ?"+
+			" UNION ALL SELECT NULL, data, root FROM recent_blocks WHERE did = ? AND "+recentblocks.Current, nil, did, list, did).Scan(&rows).Error
 		return rows, err
 	})
 	if err != nil {
@@ -110,7 +114,19 @@ func (s *Server) readBlocks(ctx context.Context, did string, cids []cidutil.Key)
 	}
 	blocks := make(map[string][]byte, len(rows))
 	for _, row := range rows {
-		blocks[string(row.Cid)] = row.Value
+		if row.Root == nil {
+			blocks[string(row.Cid)] = row.Value
+			continue
+		}
+		entries, err := recentblocks.Decode(row.Root, row.Value)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if raw := e.CID.Bytes(); slices.ContainsFunc(list, func(c []byte) bool { return bytes.Equal(c, raw) }) {
+				blocks[string(raw)] = e.Data
+			}
+		}
 	}
 	return blocks, nil
 }

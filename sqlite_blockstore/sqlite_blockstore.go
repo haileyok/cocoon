@@ -13,6 +13,7 @@ import (
 	"github.com/haileyok/cocoon/internal/carutil"
 
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/recentblocks"
 	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/models"
 	"github.com/jcalabro/atmos"
@@ -28,6 +29,13 @@ type SqliteBlockstore struct {
 	readonly bool
 	rev      string // of the blocks written; see AtRev
 	inserts  map[cbor.CID][]byte
+
+	// recent are the blocks of the account's row in recent_blocks, once looked is
+	// set. A block may move from there to blocks, but never back. So what a store
+	// has read once is good for every later look: what isn't in it is in blocks, or
+	// gone.
+	recent map[cbor.CID][]byte
+	looked bool
 }
 
 // New returns a store that writes each block to the database as it is put.
@@ -66,6 +74,12 @@ func (bs *SqliteBlockstore) GetBlock(c cbor.CID) ([]byte, error) {
 // It serves CIDs atmos cannot represent (CIDv0, other hashes), which a
 // stored row may still carry. A missing row wraps mst.ErrBlockNotFound.
 func (bs *SqliteBlockstore) GetRaw(raw []byte) ([]byte, error) {
+	if !bs.looked {
+		return bs.firstLook(raw)
+	}
+	if b, ok := bs.inRecent(raw); ok {
+		return b, nil
+	}
 	rows, err := bs.db.ReadAll(bs.ctx, blockQuery, bs.did, raw)
 	if err != nil {
 		return nil, err
@@ -77,7 +91,57 @@ func (bs *SqliteBlockstore) GetRaw(raw []byte) ([]byte, error) {
 	return bytes.Clone(rows.Bytes()), nil
 }
 
-var blockQuery = sqliteread.NewQuery("SELECT value FROM blocks WHERE did = ? AND cid = ?")
+// firstLook looks into both tables in one statement, so at one state of the repo.
+func (bs *SqliteBlockstore) firstLook(raw []byte) ([]byte, error) {
+	rows, err := bs.db.ReadAll(bs.ctx, firstBlockQuery, bs.did, raw, bs.did)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var block []byte
+	var recent map[cbor.CID][]byte
+	for rows.Next() {
+		root, value := rows.Bytes(), bytes.Clone(rows.Bytes())
+		if len(root) == 0 {
+			block = value
+			continue
+		}
+		entries, err := recentblocks.Decode(root, value)
+		if err != nil {
+			return nil, err
+		}
+		recent = make(map[cbor.CID][]byte, len(entries))
+		for _, e := range entries {
+			recent[e.CID] = e.Data
+		}
+	}
+	bs.recent, bs.looked = recent, true
+	if block != nil {
+		return block, nil
+	}
+	if b, ok := bs.inRecent(raw); ok {
+		return b, nil
+	}
+	return nil, mst.ErrBlockNotFound
+}
+
+func (bs *SqliteBlockstore) inRecent(raw []byte) ([]byte, bool) {
+	if len(bs.recent) == 0 {
+		return nil, false
+	}
+	c, err := cbor.ParseCIDBytes(raw)
+	if err != nil {
+		return nil, false // an older version's
+	}
+	b, ok := bs.recent[c]
+	return bytes.Clone(b), ok
+}
+
+var (
+	blockQuery      = sqliteread.NewQuery("SELECT value FROM blocks WHERE did = ? AND cid = ?")
+	firstBlockQuery = sqliteread.NewQuery("SELECT NULL, value FROM blocks WHERE did = ? AND cid = ?" +
+		" UNION ALL SELECT root, data FROM recent_blocks WHERE did = ? AND " + recentblocks.Current)
+)
 
 // PutBlock stores a block, and writes it to the database unless the store
 // is read-only.
