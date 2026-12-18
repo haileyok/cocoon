@@ -21,7 +21,7 @@
 //     rev in the same transaction, unless After is newer already.
 //   - Whoever can't tell what revs blocks has, as after an import, asks it for the newest
 //     one. If that isn't a rev, or if nobody asks, After stays empty, and getRepo reads
-//     both places.
+//     both places. If blocks has none of the repo, every rev is right.
 //   - After never goes back, except to what blocks has when it is asked.
 package recentblocks
 
