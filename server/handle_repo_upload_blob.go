@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -61,18 +62,23 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		return xrpc.Write(e, err)
 	}
 
-	// All of it has to be here before any row is written. What goes to S3 can't
-	// stay in memory: net/http may still read the body of a PUT that has failed.
+	// All of it has to be here before any row is written.
 	s3Upload := s.s3Config != nil && s.s3Config.BlobstoreEnabled
-	spool := uploadSpool{room: &s.readAheads}
+	spool := uploadSpool{room: &s.readAheads, limit: s.readAheads.usual()}
 	defer spool.close()
-	if s3Upload || e.Request().ContentLength > uploadMemory {
+	if e.Request().ContentLength > uploadMemory {
 		if err := spool.toFile(); err != nil {
 			return xrpc.InternalError(e, err)
 		}
 	}
-	hash := sha256.New()
-	read, err := copyUpload(io.MultiWriter(&spool, hash), e, s.blobUploadLimit())
+	hash, md5Hash := sha256.New(), md5.New()
+	w := []io.Writer{&spool, hash}
+	if s3Upload {
+		w = append(w, md5Hash)
+		// A slow S3 has uploads wait for it. The other half stays for downloads.
+		spool.limit /= 2
+	}
+	read, err := copyUpload(io.MultiWriter(w...), e, s.blobUploadLimit())
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
@@ -83,7 +89,8 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 	if mime == "" {
 		mime = declared
 	}
-	c, err := cidutil.FromSHA256(cbor.CodecRaw, hash.Sum(nil))
+	digest := hash.Sum(nil)
+	c, err := cidutil.FromSHA256(cbor.CodecRaw, digest)
 	if err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("encoding a blob's digest: %w", err))
 	}
@@ -145,9 +152,10 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		key := s3BlobKey(blob.Did, cidutil.KeyOf(c))
 		// Do not delete on failure: a lost PUT/COMMIT acknowledgment or a
 		// concurrent publisher may leave a successful upload using this key.
-		if _, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key), Body: io.NewSectionReader(spool.file, 0, read)}, s3PutObjectOptions); err != nil {
+		if _, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key), Body: io.NewSectionReader(&spool, 0, read)}, s3PutHashed(md5Hash.Sum(nil), digest)); err != nil {
 			return xrpc.InternalError(e, fmt.Errorf("uploading a blob to S3: %w", err))
 		}
+		spool.close()
 	}
 	if err := s.db.Transaction(ctx, func(tx *db.DB) error {
 		if err := tx.Create(ctx, &blob, nil).Error; err != nil {

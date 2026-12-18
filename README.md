@@ -223,9 +223,10 @@ to a positive byte count to change it; zero uses the default and negative values
 are rejected. Larger uploads return `PayloadTooLarge`. This setting does not apply
 to Spaces uploads or repository imports.
 
-An upload of more than 1 MB, and every one that goes to S3, is kept in a
-temporary file until all of it has arrived, so allow temporary disk space for
-concurrent uploads. Database-backed blob metadata and parts commit
+An upload of more than 1 MB is kept in a temporary file until all of it has
+arrived, and with S3 until it is stored there, so allow temporary disk space for
+concurrent uploads. Smaller ones stay in memory, or also go to a file when many
+arrive at the same time. Database-backed blob metadata and parts commit
 together. S3 objects are not deleted on failure: a lost upload or commit
 acknowledgment could otherwise cause a successful upload to be deleted.
 Failed S3 publication can therefore leave an unreferenced object. This is not
