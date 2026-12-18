@@ -6,13 +6,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math/bits"
+	"io"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,15 +24,32 @@ import (
 	"unsafe"
 )
 
-// mapDB has p read from a mapping of its file, and counts its failures.
-func mapDB(t testing.TB, p *Pool) (m *Mapping, failures *atomic.Int64) {
+var opened struct {
+	sync.Mutex
+	files []*os.File
+}
+
+// openForever opens a file that is never closed, also not by the garbage collector: that
+// would drop SQLite's locks, and a mapping needs it.
+func openForever(t testing.TB, path string, flags int) *os.File {
 	t.Helper()
-	f, err := os.Open(p.path) // and never closed, which would drop SQLite's locks
+	f, err := os.OpenFile(path, flags, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	failures = new(atomic.Int64)
-	m, err = Map(f, func() { failures.Add(1) })
+	opened.Lock()
+	defer opened.Unlock()
+	opened.files = append(opened.files, f)
+	return f
+}
+
+// mapDB has p read from a mapping of its file. It returns why the mapping ended, once for
+// each time that this was reported.
+func mapDB(t testing.TB, p *Pool) (*Mapping, *reasons) {
+	t.Helper()
+	f := openForever(t, p.path, os.O_RDONLY)
+	ends := new(reasons)
+	m, err := Map(f, ends.add)
 	if errors.Is(err, syscall.ENOTSUP) {
 		t.Skip(err)
 	}
@@ -39,8 +57,30 @@ func mapDB(t testing.TB, p *Pool) (m *Mapping, failures *atomic.Int64) {
 		t.Fatal(err)
 	}
 	p.ReadFrom(m)
-	return m, failures
+	return m, ends
 }
+
+type reasons struct {
+	mu  sync.Mutex
+	all []error
+}
+
+func (r *reasons) add(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.all = append(r.all, err)
+}
+
+func (r *reasons) check(t testing.TB, want ...error) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !slices.Equal(r.all, want) {
+		t.Errorf("the mapping ended with %v, want %v", r.all, want)
+	}
+}
+
+func (m *Mapping) over() bool { return atomic.LoadUint32((*uint32)(&m.m.over)) != 0 }
 
 // dropCaches has all connections read their pages again, as any commit does.
 func dropCaches(t testing.TB, w *sql.DB) {
@@ -109,10 +149,10 @@ func checkRow(t testing.TB, p *Pool, k, version int) {
 }
 
 // TestMapping: what others write is in the mapping at once, also what the file grows by,
-// and what a VACUUM cuts off is no loss. No page costs more than two system calls.
+// and what a VACUUM cuts off is no loss. No page costs a system call.
 func TestMapping(t *testing.T) {
 	path, w, p := newDB(t)
-	m, failures := mapDB(t, p) // the file has two pages
+	m, ends := mapDB(t, p) // the file has two pages
 	version := 0
 	check := func(last int) {
 		t.Helper()
@@ -148,8 +188,6 @@ func TestMapping(t *testing.T) {
 	}
 	plain := NewPool(path)
 	t.Cleanup(plain.Close)
-	calls(p)
-	calls(p) // each page twice
 	// The first page always takes one. Then there are the root of the table and a leaf.
 	if n, of := calls(p), calls(plain); n > 1100 || of < 2900 {
 		t.Errorf("1000 queries made %d system calls to read, and without a mapping %d", n, of)
@@ -168,130 +206,74 @@ func TestMapping(t *testing.T) {
 	checkpoint(t, w)
 	check(4000)
 
-	if m.failures() != 0 || failures.Load() != 0 {
-		t.Errorf("%d failures, %d reported", m.failures(), failures.Load())
+	if m.over() {
+		t.Error("the mapping is over")
+	}
+	ends.check(t)
+}
+
+// onDisk opens the file at path, which must be on a disk, once more, with nothing of it
+// waiting to be written: the system can drop its pages then.
+func onDisk(t testing.TB, path string) *os.File {
+	t.Helper()
+	f := openForever(t, path, os.O_RDWR)
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+const adviceRandom, adviceDontNeed = 1, 4 // POSIX_FADV_*
+
+func advise(t testing.TB, f *os.File, advice uintptr) {
+	t.Helper()
+	if _, _, errno := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, advice, 0, 0); errno != 0 {
+		t.Fatal(errno)
 	}
 }
 
-// TestMappingLeavesTheDisk: a page is read by a system call twice, as the system notices
-// then whether someone reads in order, and reads no more than that needs. From then on it
-// comes from the mapping, until the system needs the memory for other things. With Look
-// the mapping has everything that is cached. A page is cached if all of its parts are.
-func TestMappingLeavesTheDisk(t *testing.T) {
+// TestMapNeedsTheFile: a file is only mapped if all of it is in memory, but for a page in
+// a thousand.
+func TestMapNeedsTheFile(t *testing.T) {
 	t.Setenv("TMPDIR", "/var/tmp") // /tmp can be in memory, where nothing drops the cache
-	t.Run("pages of 4 KB", func(t *testing.T) { leavesTheDisk(t, 4096, 0) })
-	t.Run("the first part of pages is cached", func(t *testing.T) { leavesTheDisk(t, 65536, os.Getpagesize()) })
-}
-
-// counted returns how many pages of memory count as cached.
-func (m *Mapping) counted() (n int) {
-	info, err := m.file.Stat()
-	if err != nil {
-		panic(err)
-	}
-	for _, b := range unsafe.Slice((*uint64)(m.m.cached), info.Size()/int64(os.Getpagesize())/64+1) {
-		n += bits.OnesCount64(b)
-	}
-	return n
-}
-
-func leavesTheDisk(t *testing.T, pageSize, kept int) {
 	path, w, p := newDB(t)
-	mustExec(t, w, "PRAGMA journal_mode = DELETE")
-	mustExec(t, w, fmt.Sprintf("PRAGMA page_size = %d", pageSize))
-	mustExec(t, w, "VACUUM")
-	mustExec(t, w, "PRAGMA journal_mode = WAL")
-	m, _ := mapDB(t, p)
-	const last = 30000
-	fill(t, w, 1, last, 1)
+	mapDB(t, p) // or skip
+	fill(t, w, 1, 30000, 1)
 	checkpoint(t, w)
-	f, err := os.OpenFile(path, os.O_RDWR, 0) // never closed either
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Sync(); err != nil { // or its pages stay in the cache
-		t.Fatal(err)
-	}
+	f := onDisk(t, path)
 	info, err := f.Stat()
 	if err != nil {
 		t.Fatal(err)
 	}
-	const random, dontNeed = 1, 4 // POSIX_FADV_*
-	for _, advice := range []uintptr{random, dontNeed} {
-		if _, _, errno := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, advice, 0, 0); errno != 0 {
-			t.Fatal(errno)
+	page := int64(os.Getpagesize())
+	pages := info.Size() / page
+	advise(t, f, adviceRandom) // or the system reads more than it is asked for
+	for _, c := range []struct {
+		name    string
+		missing func(page int64) bool
+		mapped  bool
+	}{
+		{"all", func(int64) bool { return false }, true},
+		{"nothing", func(int64) bool { return true }, false},
+		{"not the last page", func(i int64) bool { return i == pages-1 }, true},
+		{"not one in 700", func(i int64) bool { return i%700 == 5 }, false},
+		{"not one in 1,500", func(i int64) bool { return i%1500 == 5 }, true},
+		{"not one part", func(i int64) bool { return i/100 == 30 }, false},
+		{"not the last 20", func(i int64) bool { return i >= pages-20 }, false},
+	} {
+		advise(t, f, adviceDontNeed)
+		for i := range pages {
+			if c.missing(i) {
+				continue
+			}
+			if _, err := f.ReadAt(make([]byte, page), i*page); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	for at := int64(0); kept > 0 && at < info.Size(); at += int64(pageSize) {
-		if _, err := f.ReadAt(make([]byte, kept), at); err != nil {
-			t.Fatal(err)
+		m, err := Map(f, nil)
+		if c.mapped != (err == nil) || err != nil && err != ErrNotInMemory || (m == nil) != (err != nil) {
+			t.Errorf("%s of %d pages in memory: %v", c.name, pages, err)
 		}
-	}
-	if err := m.Look(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	bits := unsafe.Slice((*uint64)(m.m.cached), info.Size()/int64(os.Getpagesize())/64+1)
-	for i := range info.Size() / int64(os.Getpagesize()) {
-		if got, want := bits[i/64]>>(i%64)&1 == 1, kept > 0 && i*int64(os.Getpagesize())%int64(pageSize) == 0; got != want {
-			t.Fatalf("page %d counts as cached: %v", i, got)
-		}
-	}
-	keys := rand.Perm(last)[:200]
-	read := func() (calls, faults int) {
-		var before, after syscall.Rusage
-		syscall.Getrusage(syscall.RUSAGE_SELF, &before)
-		calls = readCalls(t)
-		for _, k := range keys {
-			checkRow(t, p, k+1, 1)
-		}
-		calls = readCalls(t) - calls
-		syscall.Getrusage(syscall.RUSAGE_SELF, &after)
-		return calls, int(after.Majflt - before.Majflt)
-	}
-	calls, faults := read()
-	if faults > 20 {
-		t.Errorf("%d faults read from the disk, and %d system calls", faults, calls)
-	} else if calls < 100 {
-		t.Skipf("%d system calls to read: the file is still cached", calls)
-	}
-	dropCaches(t, w)
-	if calls, _ := read(); calls < 100 {
-		t.Errorf("%d system calls to read each page for the second time", calls)
-	}
-	dropCaches(t, w)
-	if calls, _ := read(); calls > 20 {
-		t.Errorf("%d system calls to read what is cached by now", calls)
-	}
-
-	before := m.counted()
-	m.m.checked = 0
-	checkRow(t, p, 1, 1)
-	if after := m.counted(); before < 100 || after < before {
-		t.Errorf("%d pages counted as cached, and a second later %d", before, after)
-	}
-	m.m.checked = 0
-	m.m.faults -= 1000 // as if so many had read from the disk since
-	checkRow(t, p, 1, 1)
-	if after := m.counted(); after > before/10 {
-		t.Errorf("%d of %d pages still count as cached although many weren't", after, before)
-	}
-	for range 2 {
-		dropCaches(t, w)
-		if calls, _ := read(); calls < 100 {
-			t.Errorf("%d system calls to read each page twice again", calls)
-		}
-	}
-	again := m.counted()
-	m.m.checked = 0
-	checkRow(t, p, 1, 1)
-	if after := m.counted(); again < 100 || after < again {
-		t.Errorf("%d pages counted as cached again, and a second later %d", again, after)
-	}
-	if err := m.Look(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if after := m.counted(); after < before {
-		t.Errorf("%d pages count as cached after another look, and %d did before", after, before)
 	}
 }
 
@@ -306,10 +288,7 @@ func (m *Mapping) dropPages(t testing.TB, f *os.File) {
 	if err := syscall.Madvise(unsafe.Slice((*byte)(unsafe.Pointer(m.m.base)), info.Size()), syscall.MADV_DONTNEED); err != nil {
 		t.Fatal(err)
 	}
-	const dontNeed = 4 // POSIX_FADV_DONTNEED
-	if _, _, errno := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, dontNeed, 0, 0); errno != 0 {
-		t.Fatal(errno)
-	}
+	advise(t, f, adviceDontNeed)
 }
 
 func diskFaults(t testing.TB) int64 {
@@ -321,27 +300,18 @@ func diskFaults(t testing.TB) int64 {
 	return r.Majflt
 }
 
-// TestMappingGivesWay: when the system has dropped many pages that count as cached, so that
-// faults read from the disk, system calls read them again. Queries that are at work then
-// go on, with the right rows.
+// TestMappingGivesWay: when the system has dropped much of the file, so that faults read
+// from the disk, the mapping is over. Queries that are at work then go on, with the right
+// rows, and later ones read with system calls. Faults alone change nothing, and neither do
+// missing parts that nobody needs.
 func TestMappingGivesWay(t *testing.T) {
 	t.Setenv("TMPDIR", "/var/tmp") // /tmp can be in memory, where nothing drops the cache
 	path, w, p := newDB(t)
-	m, failures := mapDB(t, p)
+	mapDB(t, p) // or skip
 	const last = 30000
 	fill(t, w, 1, last, 1)
 	checkpoint(t, w)
-	f, err := os.OpenFile(path, os.O_RDWR, 0) // never closed either
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Sync(); err != nil { // or its pages stay in the cache
-		t.Fatal(err)
-	}
-	if err := m.Look(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	all := NewQuery("SELECT k, v FROM t WHERE k BETWEEN ? AND ? ORDER BY k")
+	f := onDisk(t, path)
 	some := func() (calls int, faults int64) {
 		calls, faults = readCalls(t), diskFaults(t)
 		for range 200 {
@@ -349,33 +319,42 @@ func TestMappingGivesWay(t *testing.T) {
 		}
 		return readCalls(t) - calls, diskFaults(t) - faults
 	}
-	// off waits until most pages don't count as cached any more: it looks once a second.
-	off := func(before int) {
+	// wait reads until a second has passed, and the mapping is over if that's what it does.
+	wait := func(m *Mapping) {
 		t.Helper()
-		for start := time.Now(); m.counted() > before/2; {
-			if time.Since(start) > 5*time.Second {
-				t.Fatalf("%d of %d pages still count as cached", m.counted(), before)
-			}
+		for start := time.Now(); !m.over() && time.Since(start) < 2500*time.Millisecond; {
 			checkRow(t, p, 1, 1)
 		}
 	}
-	before := m.counted()
-	m.dropPages(t, f)
-	calls, faults := some()
-	if faults < 30 {
-		t.Skipf("%d faults read from the disk: the file is still cached", faults)
+
+	m, ends := mapDB(t, p)
+	othersFaults := func() { atomic.AddInt64((*int64)(&m.m.faults), -1000) } // as if so many had read from the disk
+	othersFaults()
+	wait(m)
+	if m.over() {
+		t.Error("the mapping is over because of others' faults")
 	}
-	off(before)
-	if err := m.Look(t.Context()); err != nil {
+	info, err := f.Stat()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if n := m.counted(); n > 2*(int(faults)+calls) {
-		t.Errorf("%d faults and %d system calls read %d pages", faults, calls, n)
+	if _, _, errno := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), uintptr(info.Size()/2), uintptr(info.Size()/20), adviceDontNeed, 0, 0); errno != 0 {
+		t.Fatal(errno)
 	}
+	wait(m)
+	if m.over() {
+		t.Error("the mapping is over because of a part of the file that nobody needs")
+	}
+	ends.check(t)
+	othersFaults()
+	wait(m)
+	ends.check(t, ErrNotInMemory)
 
 	ctx, stop := context.WithCancel(t.Context())
-	defer stop()
 	var others sync.WaitGroup
+	defer others.Wait()
+	defer stop()
+	all := NewQuery("SELECT k, v FROM t WHERE k BETWEEN ? AND ? ORDER BY k")
 	var read atomic.Int64
 	for range 4 {
 		others.Go(func() {
@@ -402,25 +381,31 @@ func TestMappingGivesWay(t *testing.T) {
 			}
 		})
 	}
-	for range 5 {
-		if err := m.Look(t.Context()); err != nil {
+	for range 4 {
+		if _, err := io.Copy(io.Discard, io.NewSectionReader(f, 0, 1<<40)); err != nil { // all in memory again
 			t.Fatal(err)
 		}
-		before := m.counted()
+		m, ends := mapDB(t, p)
 		m.dropPages(t, f)
-		some()
-		off(before)
+		if _, faults := some(); faults < 30 {
+			t.Logf("%d faults read from the disk: others were faster", faults)
+		}
+		for start := time.Now(); !m.over(); m.dropPages(t, f) {
+			if time.Since(start) > 5*time.Second {
+				t.Fatal("the mapping isn't over")
+			}
+			some()
+		}
+		if calls, faults := some(); faults > 20 {
+			t.Errorf("%d system calls to read, and %d faults read from the disk", calls, faults)
+		}
+		if m.failed() {
+			t.Error("a page couldn't be read")
+		}
+		ends.check(t, ErrNotInMemory)
 	}
 	stop()
 	others.Wait()
-
-	m.dropPages(t, f)
-	if calls, faults := some(); calls < 100 || faults > 20 {
-		t.Errorf("%d system calls to read, and %d faults read from the disk", calls, faults)
-	}
-	if m.failures() != 0 || failures.Load() != 0 {
-		t.Errorf("%d failures, %d reported", m.failures(), failures.Load())
-	}
 	t.Logf("%d rows read beside", read.Load())
 }
 
@@ -440,9 +425,6 @@ func TestMappingTooShort(t *testing.T) {
 	}
 	if n := readCalls(t) - before; n < 2700 {
 		t.Errorf("%d system calls to read 1000 pages three times", n)
-	}
-	if n := m.counted(); n > 1<<16/os.Getpagesize() {
-		t.Errorf("%d pages count as cached, more than the mapping has", n)
 	}
 }
 
@@ -468,12 +450,9 @@ func TestReadFrom(t *testing.T) {
 // TestMappingOfLaterFile: when the file was replaced, the connections read the new one.
 func TestMappingOfLaterFile(t *testing.T) {
 	path, w, p := newDB(t)
-	m, _ := mapDB(t, p)
+	mapDB(t, p)
 	fill(t, w, 1, 100, 1)
 	checkpoint(t, w)
-	if err := m.Look(t.Context()); err != nil { // so that it has all pages
-		t.Fatal(err)
-	}
 	checkRow(t, p, 50, 1)
 
 	otherPath, other, _ := newDB(t)
@@ -491,10 +470,10 @@ func TestMappingOfLaterFile(t *testing.T) {
 }
 
 // TestMappingFails: a page that can't be read costs the process nothing. The queries
-// return the same as without a mapping, and all is well again when the page is back.
+// return the same as without a mapping, and the mapping is over.
 func TestMappingFails(t *testing.T) {
 	path, w, p := newDB(t)
-	m, failures := mapDB(t, p)
+	m, ends := mapDB(t, p)
 	const last = 3000
 	fill(t, w, 1, last, 1)
 	checkpoint(t, w)
@@ -502,12 +481,8 @@ func TestMappingFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		dropCaches(t, w)
-		for k := 1; k <= last; k++ {
-			checkRow(t, p, k, 1)
-		}
-	}
+	checkRow(t, p, last, 1)
+	dropCaches(t, w)
 	plain := NewPool(path)
 	t.Cleanup(plain.Close)
 
@@ -520,82 +495,54 @@ func TestMappingFails(t *testing.T) {
 	if want == nil || got == nil || got.Error() != want.Error() {
 		t.Errorf("the error is %v, without a mapping %v", got, want)
 	}
-	if m.failures() != 1 || failures.Load() != 1 {
-		t.Errorf("%d failures, %d reported", m.failures(), failures.Load())
+	if !m.over() || !m.failed() {
+		t.Errorf("the mapping is over: %v, a page couldn't be read: %v", m.over(), m.failed())
 	}
 	if _, err := p.Query(t.Context(), oneRow, last-1); err == nil {
 		t.Error("no error for another row that is cut off")
 	}
-	if m.failures() != 1 {
-		t.Errorf("%d failures: someone read from the mapping again", m.failures())
-	}
+	ends.check(t, ErrPage)
 
 	if err := os.WriteFile(path, whole, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Without the mapping, and none of the connections from before is of use.
-	for range 2 * mappingTries {
+	// None of the connections from before is of use.
+	for range 5 {
 		c, err := open(path, p.mapping, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		c.seen = 0
+		if !c.late {
+			t.Error("a new connection counts as one from before")
+		}
+		c.late = false
 		p.idle = append(p.idle, c)
 	}
 	checkRow(t, p, last, 1)
-	if m.m.renewed != 0 {
-		t.Error("the file was mapped again within a minute")
+	if len(p.idle) != 1 || !p.idle[0].late {
+		t.Errorf("%d connections are left", len(p.idle))
 	}
-	m.m.rest = 0
 	dropCaches(t, w)
-	checkRow(t, p, last, 1)
-	if m.m.renewed != 1 {
-		t.Error("the file wasn't mapped again after the rest")
+	before := readCalls(t)
+	for k := 1; k <= last; k++ {
+		checkRow(t, p, k, 1)
 	}
-	var n [3]int
-	for i := range n {
-		dropCaches(t, w)
-		before := readCalls(t)
-		for k := 1; k <= last; k++ {
-			checkRow(t, p, k, 1)
-		}
-		n[i] = readCalls(t) - before
+	if n := readCalls(t) - before; n < last/4 {
+		t.Errorf("%d system calls to read %d rows", n, last)
 	}
-	if n[0] < last/4 || n[2] > 100 {
-		t.Errorf("%d system calls to read: each page has to take one at first, or its next failure is one of the mapping, and none in the end", n)
-	}
-	if m.failures() != 1 || failures.Load() != 1 {
-		t.Errorf("%d failures, %d reported", m.failures(), failures.Load())
-	}
-
-	// A page that a system call can't read doesn't come from the mapping after that.
-	dropCaches(t, w)
-	m.m.checked = 0
-	m.m.faults -= 1000 // none counts as cached any more
-	if err := os.Truncate(path, int64(len(whole)/2)); err != nil {
-		t.Fatal(err)
-	}
-	for range 3 {
-		if _, err := p.Query(t.Context(), oneRow, last); err == nil {
-			t.Error("no error for a row that is cut off")
-		}
-	}
-	if m.failures() != 1 {
-		t.Errorf("%d failures: someone read from the mapping what no system call could read", m.failures())
-	}
+	ends.check(t, ErrPage)
 }
 
 // TestMappingNeverLies: whatever happens to the file, a query returns the right rows or
 // an error. Neither its own empty page nor that of another query passes for a page, not
 // even where it stood at a row of that page already.
 //
-// It notices some mistakes only by luck, so mind the order of steps in three places. on_bus
-// counts the failure before it puts the empty page there. open notes the count before it
-// opens the connection. And renew looks at replaced before it looks at failed.
+// It notices some mistakes only by luck, so mind the order of steps in two places. on_bus
+// ends the mapping, then notes the failure, and then puts the empty page there. And open
+// asks for the failure before it opens the connection.
 func TestMappingNeverLies(t *testing.T) {
 	path, w, p := newDB(t)
-	m, failures := mapDB(t, p)
-	m.m.rest = 0
+	mapDB(t, p)         // or skip
 	const last = 100000 // more than 200 to a page
 	mustExec(t, w, "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < ?) INSERT INTO t SELECT k, 7 * k FROM n", last)
 	checkpoint(t, w)
@@ -603,10 +550,7 @@ func TestMappingNeverLies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0) // stays open too
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := openForever(t, path, os.O_RDWR)
 	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
 	defer stop()
 	some := NewQuery("SELECT k, v FROM t WHERE k BETWEEN ? AND ? ORDER BY k")
@@ -635,7 +579,17 @@ func TestMappingNeverLies(t *testing.T) {
 			}
 		})
 	}
+	var m *Mapping
+	mappings, failed := 0, 0
 	for ctx.Err() == nil {
+		if m == nil || m.failed() {
+			if m != nil {
+				failed++
+			}
+			m, _ = mapDB(t, p)
+			mappings++
+			time.Sleep(time.Millisecond) // for queries that read from it
+		}
 		half := int64(len(whole)) / 2 &^ 0xffff // whole pages
 		if err := f.Truncate(half); err != nil {
 			t.Fatal(err)
@@ -646,34 +600,24 @@ func TestMappingNeverLies(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	wg.Wait()
-	t.Logf("%d bytes, %d right, %d refused, %d failures of the mapping, %d reported", len(whole), right.Load(), refused.Load(), m.failures(), failures.Load())
+	t.Logf("%d bytes, %d right, %d refused, %d of %d mappings failed", len(whole), right.Load(), refused.Load(), failed, mappings)
 	if wrong.Load() > 0 {
 		t.Errorf("%d answers were wrong", wrong.Load())
 	}
-	if right.Load() == 0 || m.failures() < 10 {
+	if right.Load() == 0 || failed < 10 {
 		t.Error("too little happened")
 	}
 }
 
-// TestLookAtOthersFile: of a file that this process may not write to the system says that
-// all is cached, and Look doesn't believe that.
-func TestLookAtOthersFile(t *testing.T) {
+// TestMapOthersFile: of a file that this process may not write to the system says that
+// all is in memory, and Map doesn't believe that.
+func TestMapOthersFile(t *testing.T) {
 	f, err := os.Open("/etc/passwd")
 	if err != nil || os.Getuid() == 0 {
 		t.Skip("no such file here")
 	}
-	m, err := Map(f, nil)
-	if errors.Is(err, syscall.ENOTSUP) {
-		t.Skip(err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Look(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if n := m.counted(); n > 0 {
-		t.Errorf("%d pages count as cached", n)
+	if _, err := Map(f, nil); err == nil || errors.Is(err, ErrNotInMemory) {
+		t.Errorf("the error is %v", err)
 	}
 }
 

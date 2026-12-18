@@ -132,6 +132,8 @@ type Server struct {
 	http   *http.Client
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
+	// mapDatabase: see mapReads.
+	mapDatabase bool
 	// preloadFile is db.Preload if nil; tests swap it.
 	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace db.Pace) (db.Preloaded, error)
 	// slowestPreload is the longest that reading the file took so far, without pauses.
@@ -614,9 +616,6 @@ func New(args *Args) (*Server, error) {
 		configureSQLitePool(sqlDB)
 
 		logger.Info("connected to SQLite database", "path", args.DbName, "fdatasync", db.Fdatasync)
-		if !args.SqliteNoMmap {
-			mapReads(context.Background(), args.Logger, gdb.ConnPool.(*db.SQLitePool))
-		}
 		logWALWriter(args.Logger, sqliteread.WALWriter())
 	}
 	dbw := db.NewDB(gdb)
@@ -667,6 +666,7 @@ func New(args *Args) (*Server, error) {
 	}
 
 	s := &Server{
+		mapDatabase:    !args.SqliteNoMmap,
 		http:           h,
 		httpd:          httpd,
 		echo:           e,
@@ -1563,19 +1563,6 @@ func logWALSync(logger *slog.Logger, beside bool) {
 		return
 	}
 	logger.Info("the system decides when the disk stores new writes, on Linux after about half a minute: a power loss can cost those. On ext4 and XFS it would be about a second. On this file system writes might have to wait for that")
-}
-
-// mapReads has the server read the database from memory that it shares with the system's
-// page cache, where that works.
-func mapReads(ctx context.Context, logger *slog.Logger, pool interface {
-	MapReads(ctx context.Context, failed func()) error
-}) {
-	err := pool.MapReads(ctx, func() {
-		logger.Error("the disk couldn't read a part of the SQLite database file, or the file got shorter. The requests that needed it fail. Check the disk's health, and have a backup ready")
-	})
-	if err != nil {
-		logger.Info("reading the SQLite database file with system calls, as it can't be mapped into memory here: that works too, but takes more of the CPU", "error", err)
-	}
 }
 
 // logWALWriter says so if there is no VFS that writes the pages of a transaction together.

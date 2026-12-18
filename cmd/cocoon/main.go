@@ -65,7 +65,7 @@ func main() {
 			},
 			&cli.BoolFlag{
 				Name:    "sqlite-mmap",
-				Usage:   "Read the SQLite database file through a memory mapping where the system can do that (64-bit Linux, and not every file system), which takes less of the CPU. The process looks larger then by the part of the file that it has read, though that memory belongs to the system's page cache.",
+				Usage:   "Read the SQLite database file through a memory mapping, which takes less of the CPU, if all of it is in memory after the start. The system has to be able to do that (64-bit Linux, and not every file system). The process looks larger then by the part of the file that it has read, though that memory belongs to the system's page cache.",
 				EnvVars: []string{"COCOON_SQLITE_MMAP"},
 				Value:   true,
 			},

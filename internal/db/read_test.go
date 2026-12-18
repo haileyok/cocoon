@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -264,44 +263,29 @@ func TestReadAllAfterWrite(t *testing.T) {
 }
 
 // TestMapReads: ReadAll and ReadAhead read from the mapping, whether they had connections
-// before or not, and whoever asked for it hears of a page that can't be read.
+// before or not, and whoever asked for it hears once of a page that can't be read.
 func TestMapReads(t *testing.T) {
 	for _, before := range []bool{false, true} {
-		path := filepath.Join(t.TempDir(), "x.db")
-		d, pool := openDB(t, path+fileOptions, nil)
-		createT(t, d)
-		if err := d.Exec(t.Context(), "CREATE TABLE other (k)", nil).Error; err != nil {
-			t.Fatal(err)
-		}
-		if before {
-			readAllT(t, d)
-		}
-		var failed atomic.Int64
-		if err := pool.MapReads(t.Context(), func() { failed.Add(1) }); errors.Is(err, syscall.ENOTSUP) {
-			t.Skip(err)
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		if err := d.Exec(t.Context(), "INSERT INTO t SELECT NULL, randomblob(500) FROM pragma_function_list LIMIT 100", nil).Error; err != nil {
-			t.Fatal(err)
-		}
-		if err := d.Exec(t.Context(), "PRAGMA wal_checkpoint(TRUNCATE)", nil).Error; err != nil {
-			t.Fatal(err)
-		}
-		whole, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i, read := range []func(context.Context, *sqliteread.Query, ...any) (*sqliteread.Rows, error){d.ReadAll, d.ReadAhead} {
-			if i > 0 {
-				if err := os.WriteFile(path, whole, 0o600); err != nil {
-					t.Fatal(err)
-				}
-				if err := pool.MapReads(t.Context(), func() { failed.Add(1) }); err != nil {
-					t.Fatal(err)
-				}
+		for _, ahead := range []bool{false, true} {
+			path := filepath.Join(t.TempDir(), "x.db")
+			d, pool := openDB(t, path+fileOptions, nil)
+			createT(t, d)
+			if err := d.Exec(t.Context(), "CREATE TABLE other (k)", nil).Error; err != nil {
+				t.Fatal(err)
 			}
-			if err := pool.LookAtCached(t.Context()); err != nil {
+			if before {
+				readAllT(t, d)
+			}
+			var ended []error
+			if err := pool.MapReads(t.Context(), func(err error) { ended = append(ended, err) }); errors.Is(err, syscall.ENOTSUP) {
+				t.Skip(err)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Exec(t.Context(), "INSERT INTO t SELECT NULL, randomblob(500) FROM pragma_function_list LIMIT 100", nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Exec(t.Context(), "PRAGMA wal_checkpoint(TRUNCATE)", nil).Error; err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Truncate(path, 3*4096); err != nil { // both tables' roots are there, but none of the rows
@@ -310,11 +294,17 @@ func TestMapReads(t *testing.T) {
 			if err := d.Exec(t.Context(), "INSERT INTO other VALUES (1)", nil).Error; err != nil { // or SQLite has the pages
 				t.Fatal(err)
 			}
-			if _, err := read(t.Context(), readT, 1); err == nil {
-				t.Errorf("before %v, query %d: no error", before, i)
+			read := d.ReadAll
+			if ahead {
+				read = d.ReadAhead
 			}
-			if n := failed.Load(); n != int64(i)+1 {
-				t.Errorf("before %v, query %d: %d failures heard of", before, i, n)
+			for range 2 {
+				if _, err := read(t.Context(), readT, 1); err == nil {
+					t.Errorf("before %v, ahead %v: no error", before, ahead)
+				}
+			}
+			if len(ended) != 1 || ended[0] != sqliteread.ErrPage {
+				t.Errorf("before %v, ahead %v: heard of %v", before, ahead, ended)
 			}
 		}
 	}

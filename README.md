@@ -132,11 +132,13 @@ COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # that happens in the background.
 COCOON_SQLITE_SYNCHRONOUS_FULL=true
 # Optional: don't read the database through a memory mapping. Cocoon does that by
-# default, which takes less of the CPU, wherever the system can: on 64-bit Linux, and on
-# file systems that allow it. Elsewhere it says so in the log and reads as before. The
-# process looks larger then (RSS), by the parts of the database that it has read. That
-# is the system's page cache, which gives way when others need the memory. On ZFS it is
-# a copy of what ZFS keeps itself, so there false can be the better choice.
+# default, which takes less of the CPU, if all of the file is in memory once the server
+# has read it after its start: see the second note below. It needs 64-bit Linux and a
+# file system that allows it. If the system needs the memory for other things later,
+# Cocoon goes back to system calls until its next start. The log says all of that. The
+# process looks larger (RSS) with a mapping, by the parts of the database that it has
+# read, but that is the system's page cache. On ZFS it is a copy of what ZFS keeps
+# itself, so there false can be the better choice.
 COCOON_SQLITE_MMAP=false
 ```
 

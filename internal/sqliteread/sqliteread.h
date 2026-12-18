@@ -69,15 +69,12 @@ API int sqlite3_column_bytes(sqlite3_stmt*, int iCol);
 
 const char *cocoon_read_missing(void);
 
-// A file that connections read from memory: see mapped.c. Only failed is for others.
+// A file that connections read from memory: see mapped.c. Only failed and over are for
+// others.
 typedef struct cocoon_mapping {
-	uint64_t failed; // how often a page of it couldn't be read
-	uint64_t replaced; // and how often an empty one was put in its place
-	uint64_t renewed; // the value of failed when there was no empty page left
-	int64_t when; // the last failure, on the monotonic clock
-	int64_t rest; // how long after it the file is mapped again, in ns
-	uint64_t *cached, *seen; // a bit for each page of memory: the page cache has had it lately; it was read once
-	int64_t checked, faults; // when, in s, and how many faults had read from the disk by then
+	uint32_t failed; // a page of it couldn't be read
+	uint32_t over;   // nobody gets a page of it any more
+	int64_t looked, faults; // when, in s, and how many faults of the process had read from the disk by then
 	unsigned char *base;
 	int64_t len;
 	int fd;
@@ -86,13 +83,11 @@ typedef struct cocoon_mapping {
 } cocoon_mapping;
 
 #define COCOON_MAPPED_VFS "cocoon-mapped"
+#define COCOON_NOT_IN_MEMORY -1
 
-// They return an errno.
+// It returns an errno, or COCOON_NOT_IN_MEMORY.
 int cocoon_map(int fd, cocoon_mapping **out);
 void cocoon_map_opening(cocoon_mapping *m);
-void cocoon_map_check(cocoon_mapping *m);
-void cocoon_map_look(cocoon_mapping *m, int64_t off, int64_t n);
-int cocoon_map_honest(cocoon_mapping *m);
 
 // A connection. Only one thread uses it at a time, but stop may be set by any.
 typedef struct {

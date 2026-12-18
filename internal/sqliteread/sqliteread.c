@@ -139,7 +139,6 @@ static int rows(sqlite3_stmt *st, int at_row, unsigned char *out, int64_t cap, c
 }
 
 int cocoon_read_query(cocoon_reader *r, sqlite3_stmt *st, int64_t narg, unsigned char *out, int64_t cap, cocoon_result *res) {
-	if (r->m) cocoon_map_check(r->m);
 	int rc = bind_all(st, r->arg, r->arg + narg);
 	return rc ? rc : rows(st, 0, out, cap, res);
 }

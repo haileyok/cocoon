@@ -124,17 +124,18 @@ func (p *SQLitePool) reader(ctx context.Context) *sqliteread.Pool {
 // MapReads has ReadAll and ReadAhead read the database file from memory from now on: from
 // one mapping, which the whole process shares and keeps. Otherwise each of their
 // connections copies the pages it needs with a system call for each, and again whenever
-// another one has committed. See sqliteread.Mapping. Where a file can't be mapped it returns
-// an error, and all stays as it was. It does nothing for a database in memory.
+// another one has committed. See sqliteread.Mapping. If the file isn't in memory as a
+// whole, or can't be mapped, it returns an error, and all stays as it was. It does nothing
+// for a database in memory.
 //
-// failed is called when the disk couldn't read a page. The query gets its answer or its
-// error in the usual way then, and for a minute no page is read from the mapping.
-func (p *SQLitePool) MapReads(ctx context.Context, failed func()) error {
+// ended is called once if the mapping is over later, with the reason. No query fails or
+// waits because of that.
+func (p *SQLitePool) MapReads(ctx context.Context, ended func(error)) error {
 	f, err := openForever(ctx, p.DB)
 	if f == nil {
 		return err
 	}
-	m, err := sqliteread.Map(f, failed)
+	m, err := sqliteread.Map(f, ended)
 	if err != nil {
 		return err
 	}
@@ -146,19 +147,6 @@ func (p *SQLitePool) MapReads(ctx context.Context, failed func()) error {
 		p.ahead.ReadFrom(m)
 	}
 	return nil
-}
-
-// LookAtCached has the pages of the database file that the system has cached come from the
-// mapping at once. Without it, each comes from a system call once before. It does nothing
-// without MapReads.
-func (p *SQLitePool) LookAtCached(ctx context.Context) error {
-	p.readerMu.RLock()
-	m := p.mapping
-	p.readerMu.RUnlock()
-	if m == nil {
-		return nil
-	}
-	return m.Look(ctx)
 }
 
 // databaseFile returns the path of the database file, or "" if there is none. SQLite

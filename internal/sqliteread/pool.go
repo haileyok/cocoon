@@ -149,7 +149,7 @@ func (p *Pool) ReadFrom(m *Mapping) {
 type conn struct {
 	r     *C.cocoon_reader
 	m     *Mapping
-	seen  uint64            // the failures of m before c was opened
+	late  bool              // c was opened after a page of m couldn't be read
 	stmts []*C.sqlite3_stmt // by Query.id
 	used  time.Time
 	ended chan struct{} // the context's function has run
@@ -246,7 +246,7 @@ func (p *Pool) Close() {
 func open(path string, m *Mapping, cache C.int) (*conn, error) {
 	name := C.CString(path)
 	defer C.free(unsafe.Pointer(name))
-	c := &conn{m: m, seen: m.failures(), ended: make(chan struct{}, 1)}
+	c := &conn{m: m, late: m.failed(), ended: make(chan struct{}, 1)}
 	if rc := C.cocoon_read_open(name, m.c(), C.int(busyTimeout.Milliseconds()), cache, &c.r); rc != C.SQLITE_OK {
 		err := c.error(rc)
 		c.close()
@@ -284,7 +284,7 @@ func (p *Pool) Query(ctx context.Context, q *Query, args ...any) (*Rows, error) 
 		return nil, err
 	}
 	r := newRows()
-	for tries := 1; ; tries++ {
+	for {
 		var err error
 		r.buf = r.buf[:0]
 		for _, a := range args {
@@ -299,17 +299,17 @@ func (p *Pool) Query(ctx context.Context, q *Query, args ...any) (*Rows, error) 
 			return nil, err
 		}
 		broken, err := c.query(ctx, r, q)
-		if c.failed() { // whatever it says
-			broken, err = true, errMapping
+		void := c.failed()
+		p.put(c, broken || void)
+		c.m.tell()
+		if void { // whatever it says
+			continue
 		}
-		p.put(c, broken)
 		if err == nil {
 			return r, nil
 		}
-		if err != errMapping || tries == mappingTries {
-			r.Close()
-			return nil, err
-		}
+		r.Close()
+		return nil, err
 	}
 }
 
