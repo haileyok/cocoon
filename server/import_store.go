@@ -301,14 +301,15 @@ func (r *repoRows) followHead(blocksOnly bool) error {
 			return fmt.Errorf("%d records have no block", missing)
 		}
 	}
-	if err := r.removeBlocks(func(c cbor.CID) bool { return live[c] }); err != nil {
+	// A record that another process wrote while such a block of it was here counts as
+	// linked twice. The next write counts anew, as after gc-repos. That is settled before
+	// the blocks go: a write that comes in between moves the head, so this starts over.
+	if err := r.transact(func(tx *db.DB) error {
+		return tx.Exec(ctx, "UPDATE repos SET checked_rev = '' WHERE did = ? AND checked_rev <> ''", nil, did).Error
+	}); err != nil {
 		return err
 	}
-	// A record that another process wrote while such a block of it was here counts as
-	// linked twice. The next write counts anew, as after gc-repos.
-	if err := r.transact(func(tx *db.DB) error {
-		return tx.Exec(ctx, "UPDATE repos SET checked_rev = '' WHERE did = ?", nil, did).Error
-	}); err != nil {
+	if err := r.removeBlocks(func(c cbor.CID) bool { return live[c] }); err != nil {
 		return err
 	}
 	if blocksOnly {
