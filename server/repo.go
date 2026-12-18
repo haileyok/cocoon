@@ -1047,6 +1047,11 @@ func addPublicBlobRefs(ctx context.Context, tx *db.DB, record models.Record, rev
 	return cids, nil
 }
 
+// maxCountedRefs is how many references to a blob a write counts to correct the
+// blob's ref_count. Some accounts name the same one in every record. With more it
+// follows the commit's changes, and is at least this.
+const maxCountedRefs = 1000
+
 // indexRecords applies a commit's record changes to the records table, the
 // public blob index and blob reference counts, and frees blobs left
 // unreferenced. entries are the writes, in batch order (a Cid of "" deletes the
@@ -1154,11 +1159,15 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 			}
 			continue
 		}
-		var count int64
-		if err := tx.Raw(ctx, "SELECT COUNT(*) FROM public_blob_refs WHERE did = ? AND blob_cid = ?", nil, did, c.String()).Scan(&count).Error; err != nil {
+		var count int
+		if err := tx.Raw(ctx, "SELECT COUNT(*) FROM (SELECT 1 FROM public_blob_refs WHERE did = ? AND blob_cid = ? LIMIT ?) AS refs", nil, did, c.String(), maxCountedRefs).Scan(&count).Error; err != nil {
 			return nil, nil, err
 		}
-		if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ? WHERE did = ? AND cid = ?", nil, count, did, c.Bytes()).Error; err != nil {
+		refs := gorm.Expr("?", count)
+		if count == maxCountedRefs { // or more
+			refs = gorm.Expr("CASE WHEN ref_count + ? > ? THEN ref_count + ? ELSE ? END", delta, count, delta, count)
+		}
+		if err := tx.Exec(ctx, "UPDATE blobs SET ref_count = ? WHERE did = ? AND cid = ?", nil, refs, did, c.Bytes()).Error; err != nil {
 			return nil, nil, err
 		}
 		// As in the reference PDS, keep uploads named by any create or
@@ -1167,11 +1176,9 @@ func indexRecords(ctx context.Context, tx *db.DB, did, rev string, entries, drop
 			continue
 		}
 		// A blob a space record still names keeps its bytes.
-		var inSpaces int64
-		if err := tx.Raw(ctx, "SELECT COUNT(*) FROM space_record_blobs WHERE did = ? AND blob_cid = ?", nil, did, c.String()).Scan(&inSpaces).Error; err != nil {
+		if inSpaces, err := blobInSpaces(tx.Client().WithContext(ctx), did, c.String()); err != nil {
 			return nil, nil, err
-		}
-		if inSpaces > 0 {
+		} else if inSpaces {
 			continue
 		}
 		inS3, err := deleteUnreferencedBlob(tx.Client(), did, c)

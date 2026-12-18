@@ -122,12 +122,13 @@ COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # Optional: fsync on every commit (SQLite synchronous=FULL). The default,
 # NORMAL, is what the reference PDS runs; with it a power loss or OS crash
 # can roll back the last few commits, but never corrupts the database.
-# With FULL the write-ahead log is not checkpointed in the background: now and
-# then a commit does it, and writers wait for that (seconds on a slow disk).
+# With FULL, writers wait now and then while the write-ahead log is copied into
+# the database, for seconds on a spinning disk. On a disk that proves fast enough
+# that happens in the background.
 COCOON_SQLITE_SYNCHRONOUS_FULL=true
 ```
 
-> **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB, and while a backup runs it grows by everything that is written meanwhile. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
+> **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB (from 225 MB on, writes may have to wait for the disk if it can't keep up), and while a backup runs it grows by everything that is written meanwhile. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
 
 > **Note**: When using PostgreSQL, database backups to S3 are not handled by Cocoon. Use `pg_dump` or your database provider's backup solution instead.
 
@@ -148,6 +149,13 @@ The proxy must set `X-Forwarded-For` or append to it. A proxy that passes a clie
 - Caddy's `reverse_proxy` sets the header by default.
 - HAProxy's `option forwardfor` appends to it, but not with `if-none`, which keeps a header the client sent.
 - nginx passes the client's header through unless told otherwise. Add `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. nginx only inherits `proxy_set_header` lines into a block that sets none of its own, so repeat this line in every `location` that has its own `proxy_set_header` lines.
+
+Over TCP, Cocoon believes the header only from a proxy that connects from a loopback, link-local or private address. From any other address, such as a public one or one of Tailscale's (`100.64.0.0/10`), all users have the proxy's address: they share the per-IP rate limits, and someone who sends many passwords at once makes everybody else who signs in wait for them. No setting changes that, so let the proxy connect over a private network or run it on Cocoon's host.
+
+If a CDN stands in front of your proxy, the address at the right end of the header is the CDN's, which many users share as well. Your proxy has to put the client's there instead, and must believe only the CDN about it:
+
+- nginx: `set_real_ip_from` with each of the CDN's ranges, and `real_ip_header` with the header the CDN sends, beside the line above.
+- Caddy: the global `servers` options `trusted_proxies` with those ranges and `client_ip_headers` with that header, and `header_up X-Forwarded-For {client_ip}` in `reverse_proxy`.
 
 Some requests have no client IP:
 
@@ -201,11 +209,12 @@ file by default, including requests without a Content-Length header. This
 matches the limit the official PDS installer configures, which leaves room for
 video uploads forwarded by the video service. Set `COCOON_BLOB_UPLOAD_LIMIT` or `--blob-upload-limit`
 to a positive byte count to change it; zero uses the default and negative values
-are rejected. Larger uploads return `BlobTooLarge`. This setting does not apply
+are rejected. Larger uploads return `PayloadTooLarge`. This setting does not apply
 to Spaces uploads or repository imports.
 
-Uploads spool to temporary files before persistence, so allow temporary disk
-space for concurrent uploads. Database-backed blob metadata and parts commit
+An upload of more than 1 MB, and every one that goes to S3, is kept in a
+temporary file until all of it has arrived, so allow temporary disk space for
+concurrent uploads. Database-backed blob metadata and parts commit
 together. S3 objects are not deleted on failure: a lost upload or commit
 acknowledgment could otherwise cause a successful upload to be deleted.
 Failed S3 publication can therefore leave an unreferenced object. This is not
@@ -286,9 +295,9 @@ Startup does not invent revisions for old references.
 Do not import repositories on an older build after upgrading: those imports can
 move revisions backwards and invalidate incremental listing boundaries. Plan
 rollback with matching database and blob backups before accepting new writes;
-account for later writes before restoring backups. Older builds may recreate a
-redundant blob index that this version removes on startup, so allow extra startup
-time when moving between versions on a large database.
+account for later writes before restoring backups. Older builds may recreate two
+redundant blob indexes that this version removes on startup, so allow extra
+startup time when moving between versions on a large database.
 
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress
@@ -328,10 +337,13 @@ COCOON_S3_SECRET_KEY="your-secret-key"
 ```
 
 Hourly SQLite backups stream from a private temporary file. Leave enough space
-in the system temporary directory for one database snapshot. Cocoon runs one
-backup at a time. Slow uploads can run longer than an hour. Cocoon cancels an
-upload if it makes no progress for an hour. Only a successful upload updates
-the last backup time.
+in the system temporary directory for one database snapshot, and next to the
+database for what is written meanwhile: at 46 GB on an NVMe disk the snapshot
+took 8.5 minutes, and with 50 new posts a second the log (`cocoon.db-wal`) grew
+to 3 GB. Cocoon runs one backup at a time, and after it a break at least as long
+as it took, so backups that take more than half an hour come less often. Cocoon
+cancels an upload if it makes no progress for an hour. Only a successful upload
+updates the last backup time.
 
 Each backup is one object, `cocoon-backup-<time>.db`, and a complete SQLite
 database. Above 5 GB, which is the most that S3 takes at once, Cocoon uploads it

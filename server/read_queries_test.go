@@ -1,6 +1,7 @@
 package server
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -42,5 +43,28 @@ func TestReadQueriesUseIndexes(t *testing.T) {
 				t.Errorf("%s:\n%v", q.SQL(), plan)
 			}
 		}
+	}
+}
+
+// An upload's checks cost the same for an account with any number of blobs, also
+// in spaces.
+func TestUploadChecksDoNotGrow(t *testing.T) {
+	s := newTestServer(t)
+	var plan []struct{ Detail string }
+	if err := s.db.Raw(t.Context(), "EXPLAIN QUERY PLAN "+uploadStateQuery.SQL(), nil, "1", "1", "1", "1", "1").Scan(&plan).Error; err != nil {
+		t.Fatal(err)
+	}
+	for table, columns := range map[string]string{
+		"r": "(did=?)", "takedowns": "(did=? AND subject=?)", "public_blob_indices": "(did=?)",
+		"public_blob_refs": "(did=? AND blob_cid=?)", "space_record_blobs": "(did=? AND blob_cid=?)", "blobs": "(did=? AND cid=?)",
+	} {
+		if !slices.ContainsFunc(plan, func(step struct{ Detail string }) bool {
+			return strings.HasPrefix(step.Detail, "SEARCH "+table+" ") && strings.HasSuffix(step.Detail, columns)
+		}) {
+			t.Errorf("%s isn't searched by %s: %v", table, columns, plan)
+		}
+	}
+	if strings.Contains(uploadStateQuery.SQL(), "COUNT") {
+		t.Error("it counts")
 	}
 }

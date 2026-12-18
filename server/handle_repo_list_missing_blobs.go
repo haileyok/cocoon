@@ -46,42 +46,64 @@ func (s *Server) handleListMissingBlobs(e echo.Context) error {
 
 // missingBlobs returns up to limit blobs after cursor that the account's
 // records name and it has not uploaded, each with one of the records.
+//
+// A client that migrates an account asks for page after page, so this goes no
+// further than the page. The index has CIDs as text and the uploads have them as
+// bytes, so the database can't compare them.
 func (s *Server) missingBlobs(ctx context.Context, did, cursor string, limit int) ([]ComAtprotoRepoListMissingBlobsRecordBlob, error) {
-	// The index has CIDs as text and the uploads have them as bytes, so the
-	// database can't compare them.
-	var cids [][]byte
-	if err := s.db.Raw(ctx, "SELECT cid FROM blobs WHERE did = ? AND cid IS NOT NULL", nil, did).Scan(&cids).Error; err != nil {
-		return nil, err
-	}
-	stored := make(map[string]bool, len(cids))
-	for _, c := range cids {
-		stored[string(c)] = true
-	}
-
-	rows, err := s.db.Raw(ctx, "SELECT blob_cid, nsid, rkey FROM public_blob_refs WHERE did = ? AND blob_cid > ? ORDER BY blob_cid", nil, did, cursor).Rows()
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	missing := []ComAtprotoRepoListMissingBlobsRecordBlob{}
-	last := ""
-	for len(missing) < limit && rows.Next() {
-		var text, nsid, rkey string
-		if err := rows.Scan(&text, &nsid, &rkey); err != nil {
+	batch := max(limit, 100)
+	for len(missing) < limit {
+		var named []string
+		if err := s.db.Raw(ctx, "SELECT DISTINCT blob_cid FROM public_blob_refs WHERE did = ? AND blob_cid > ? ORDER BY blob_cid LIMIT ?", nil,
+			did, cursor, batch).Scan(&named).Error; err != nil {
 			return nil, err
 		}
-		if text == last {
-			continue
+		if len(named) == 0 {
+			break
 		}
-		last = text
-		if c, err := cidutil.DecodeKey(text); err != nil {
+		cursor = named[len(named)-1]
+
+		cids := make([][]byte, len(named))
+		for i, text := range named {
+			c, err := cidutil.DecodeKey(text)
+			if err != nil {
+				return nil, err
+			}
+			cids[i] = c.Bytes()
+		}
+		var found [][]byte
+		if err := s.db.Raw(ctx, "SELECT cid FROM blobs WHERE did = ? AND cid IN ?", nil, did, cids).Scan(&found).Error; err != nil {
 			return nil, err
-		} else if stored[string(c.Bytes())] {
-			continue
 		}
-		missing = append(missing, ComAtprotoRepoListMissingBlobsRecordBlob{Cid: text, RecordUri: "at://" + did + "/" + nsid + "/" + rkey})
+		stored := make(map[string]bool, len(found))
+		for _, c := range found {
+			stored[string(c)] = true
+		}
+		var absent []string
+		for i, text := range named {
+			if !stored[string(cids[i])] && len(missing)+len(absent) < limit {
+				absent = append(absent, text)
+			}
+		}
+		if len(absent) > 0 {
+			var refs []models.PublicBlobRef
+			if err := s.db.Raw(ctx, "SELECT blob_cid, nsid, rkey FROM public_blob_refs WHERE did = ? AND blob_cid IN ? ORDER BY blob_cid, rev", nil, did, absent).Scan(&refs).Error; err != nil {
+				return nil, err
+			}
+			last := ""
+			for _, r := range refs {
+				if r.BlobCid != last {
+					last = r.BlobCid
+					missing = append(missing, ComAtprotoRepoListMissingBlobsRecordBlob{Cid: r.BlobCid, RecordUri: "at://" + did + "/" + r.Nsid + "/" + r.Rkey})
+				}
+			}
+		}
+		if len(named) < batch {
+			break
+		}
 	}
-	return missing, rows.Err()
+	return missing, nil
 }
 
 // indexPublicBlobs completes the account's index of the blobs its records

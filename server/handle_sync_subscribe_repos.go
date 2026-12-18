@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -18,13 +20,9 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// errSkipEvent marks an event that cannot be represented as a subscribeRepos
-// frame. It is not fatal to the connection: the caller logs it and moves on.
-var errSkipEvent = errors.New("event has no subscribeRepos frame type")
-
 // wsWriteTimeout bounds how long a single frame write may block.
 //
-// The websocket write path is synchronous, and Upgrade clears the deadlines
+// The write path is synchronous, and Upgrade clears the deadlines
 // net/http had set on the connection, so nothing bounds a write by default. A
 // relay that stays connected but stops reading fills the socket buffers and
 // blocks that write indefinitely — and a blocked write cannot be interrupted by
@@ -47,88 +45,101 @@ var (
 	wsPongTimeout  = 90 * time.Second
 )
 
-// writeFrame writes one complete frame — the CBOR header followed by the body,
-// already encoded — to the relay connection.
-//
-// The websocket package buffers each frame inside the connection and flushes it
-// only when the writer is closed. A writer abandoned without Close is flushed
-// by the *next* NextWriter call rather than discarded, so a partial frame would
-// reach the relay and be read as a malformed event. Every error path here
-// returns before Close and leaves the buffer untouched; the caller tears the
-// connection down so nothing stale is ever written.
-func writeFrame(conn *websocket.Conn, frame []byte) error {
-	// Bound the whole frame: NextWriter, the write below and Close all flush
-	// through the same socket, and any of them can block on a stalled peer.
-	if err := conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout)); err != nil {
-		return fmt.Errorf("setting websocket write deadline: %w", err)
-	}
+// streamConn is a stream's connection. The events go out here, several in one
+// write, and the websocket package writes only its control frames to it.
+type streamConn struct {
+	net.Conn
 
-	wc, err := conn.NextWriter(websocket.BinaryMessage)
-	if err != nil {
-		return fmt.Errorf("opening websocket writer: %w", err)
-	}
+	// mu keeps control frames out of the middle of an event, and their deadline
+	// from an event that is stuck.
+	mu     sync.Mutex
+	failed error // no more may be written: it would continue a broken message, or follow a close
 
-	if _, err := wc.Write(frame); err != nil {
-		return fmt.Errorf("writing event frame: %w", err)
-	}
-	if err := wc.Close(); err != nil {
-		return fmt.Errorf("flushing event frame: %w", err)
-	}
+	messages net.Buffers // those being written, empty between writes
+}
 
+// streamHijacker gives the websocket package the connection as a streamConn.
+type streamHijacker struct {
+	http.ResponseWriter
+	conn *streamConn
+}
+
+func (h streamHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	h.conn.Conn = conn
+	return h.conn, rw, err
+}
+
+// Write is for the websocket package, which writes a control frame at once.
+func (c *streamConn) Write(b []byte) (n int, err error) {
+	const finalClose = 0x88
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failed != nil {
+		return 0, c.failed
+	}
+	n, err = c.Conn.Write(b)
+	if c.failed = err; err == nil && len(b) > 0 && b[0] == finalClose {
+		c.failed = websocket.ErrCloseSent
+	}
+	return n, err
+}
+
+func (c *streamConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// send writes the events, in one system call if the connection takes them all.
+// Each has wsWriteTimeout to go out.
+func (c *streamConn) send(events ...*firehose.Event) error {
+	messages := c.messages[:0]
+	for _, evt := range events {
+		m, err := evt.Message()
+		if errors.Is(err, firehose.ErrUnknownEvent) {
+			continue // for the caller to log
+		} else if err != nil {
+			return fmt.Errorf("encoding event frame: %w", err)
+		}
+		messages = append(messages, m)
+	}
+	c.messages = messages
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.failed == nil && len(messages) > 0 {
+		left := len(messages)
+		if c.failed = c.Conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout)); c.failed != nil {
+			break
+		}
+		// WriteTo takes what is written out of messages.
+		_, c.failed = messages.WriteTo(c.Conn)
+		if errors.Is(c.failed, os.ErrDeadlineExceeded) && len(messages) < left {
+			c.failed = nil // slow, but it moves
+		}
+	}
+	if c.failed != nil {
+		return fmt.Errorf("writing event frames: %w", c.failed)
+	}
 	return nil
 }
 
-// writeErrorFrame writes an error frame (op -1) naming a lexicon error, which
-// is how a stream reports that it will not serve the request at all.
-func writeErrorFrame(conn *websocket.Conn, name, message string) error {
-	frame, err := (&firehose.Event{Error: &firehose.ErrorFrame{Error: name, Message: message}}).AppendFrame(nil)
-	if err != nil {
-		return err
-	}
-	return writeFrame(conn, frame)
+// errorEvent is an error frame (op -1) naming a lexicon error, which is how a
+// stream reports that it will not serve the request at all.
+func errorEvent(name, message string) *firehose.Event {
+	return &firehose.Event{Error: &firehose.ErrorFrame{Error: name, Message: message}}
 }
 
-// infoEvent builds an #info message. Message is omitted when empty.
+// infoEvent builds an #info message. Message is omitted when empty. The stream
+// continues normally afterwards — this is a notice, not a refusal — which is why
+// it is a message frame rather than an error frame.
 func infoEvent(name, message string) *firehose.Event {
 	body := &comatproto.SyncSubscribeRepos_Info{Name: name}
 	if message != "" {
 		body.Message = gt.Some(message)
 	}
 	return &firehose.Event{RepoInfo: body}
-}
-
-// writeInfoFrame writes an #info message frame. The stream continues normally
-// afterwards — this is a notice, not a refusal — which is why it is a message
-// frame rather than an error frame.
-func writeInfoFrame(conn *websocket.Conn, name, message string) error {
-	frame, err := infoEvent(name, message).AppendFrame(nil)
-	if err != nil {
-		return err
-	}
-	return writeFrame(conn, frame)
-}
-
-// writeEventFrame writes evt, reusing the broadcaster's preserialized frame
-// when there is one (played-back events are encoded here).
-func writeEventFrame(conn *websocket.Conn, evt *firehose.Event) (string, error) {
-	msgType, ok := evt.MsgType()
-	if !ok {
-		return "", errSkipEvent
-	}
-
-	frame := evt.Preserialized
-	if frame == nil {
-		var err error
-		if frame, err = evt.AppendFrame(nil); err != nil {
-			return "", fmt.Errorf("encoding event frame: %w", err)
-		}
-	}
-
-	if err := writeFrame(conn, frame); err != nil {
-		return "", err
-	}
-
-	return msgType, nil
 }
 
 // relayStreams owns connections hijacked by subscribeRepos. Admission and
@@ -194,7 +205,8 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 			_ = xrpc.Fail(e, status, "InvalidRequest", reason.Error())
 		},
 	}
-	conn, err := upgrader.Upgrade(e.Response().Writer, e.Request(), e.Response().Header())
+	stream := new(streamConn)
+	conn, err := upgrader.Upgrade(streamHijacker{e.Response().Writer, stream}, e.Request(), e.Response().Header())
 	if err != nil {
 		if e.Response().Committed {
 			return nil // a bad handshake, and Error has answered it
@@ -302,7 +314,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 			name, message = xe.Name, xe.Message
 		}
 		logger.Warn("invalid parameters", "query", e.Request().URL.RawQuery, "error", err)
-		if err := writeErrorFrame(conn, name, message); err != nil {
+		if err := stream.send(errorEvent(name, message)); err != nil {
 			logger.Error("error writing invalid parameters frame", "error", err)
 		}
 		closeCode, closeReason = websocket.ClosePolicyViolation, name
@@ -367,8 +379,8 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 			if !all {
 				logger.Warn("cursor is older than the oldest retained event",
 					"cursor", *since, "oldest", oldest)
-				if err := writeInfoFrame(conn, "OutdatedCursor",
-					"Requested cursor exceeded limit. Possibly missing events"); err != nil {
+				if err := stream.send(infoEvent("OutdatedCursor",
+					"Requested cursor exceeded limit. Possibly missing events")); err != nil {
 					logger.Error("error writing outdated cursor frame", "error", err)
 					return err
 				}
@@ -382,7 +394,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		metrics.RelaysConnected.Dec()
 	}()
 
-	evts, evtManCancel, err := s.evtman.Subscribe(ctx, ident, func(evt *firehose.Event) bool {
+	evts, evtManCancel, err := s.evtman.SubscribeBatches(ctx, ident, func(evt *firehose.Event) bool {
 		return true
 	}, since)
 	if err != nil {
@@ -410,6 +422,7 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 
 	ping := time.NewTicker(wsPingInterval)
 	defer ping.Stop()
+	sent := make(map[string]float64) // of a batch, by type
 
 forward:
 	for {
@@ -429,28 +442,31 @@ forward:
 				time.Now().Add(wsWriteTimeout)); err != nil {
 				logger.Warn("error pinging relay", "error", err)
 			}
-		case evt, ok := <-evts:
+		case batch, ok := <-evts:
 			if !ok {
 				// The event manager retired this subscription (e.g. a slow
 				// consumer); no further events will arrive.
 				break forward
 			}
 
-			msgType, err := writeEventFrame(conn, evt)
-			if err != nil {
-				if errors.Is(err, errSkipEvent) {
-					logger.Warn("unrecognized event kind")
-					continue
-				}
-
+			if err := stream.send(batch...); err != nil {
 				logger.Error("error writing message to relay", "error", err)
 				break forward
 			}
-
-			metrics.RelaySends.WithLabelValues(msgType).Inc()
-			if evt.Error != nil {
+			clear(sent)
+			for _, evt := range batch {
+				if msgType, ok := evt.MsgType(); ok {
+					sent[msgType]++
+				} else {
+					logger.Warn("unrecognized event kind")
+				}
+			}
+			for msgType, n := range sent {
+				metrics.RelaySends.WithLabelValues(msgType).Add(n)
+			}
+			if last := batch[len(batch)-1]; last.Error != nil {
 				// An error frame ends the stream.
-				closeCode, closeReason = websocket.ClosePolicyViolation, evt.Error.Error
+				closeCode, closeReason = websocket.ClosePolicyViolation, last.Error.Error
 				break forward
 			}
 		}

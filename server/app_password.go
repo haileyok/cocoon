@@ -155,25 +155,55 @@ func (s *Server) handleRevokeAppPassword(e echo.Context) error {
 	return e.NoContent(http.StatusOK)
 }
 
+// revokeAppPassword deletes the app password and all its sessions at once, unless
+// they are many: a bot that logs in all the time leaves 100,000. Those go first, a
+// few at a time, so that nobody has to wait long for the write lock. If that is cut
+// short, the app password is still there to be revoked again.
 func (s *Server) revokeAppPassword(ctx context.Context, did, name string) error {
-	return s.db.Transaction(ctx, func(tx *db.DB) error {
-		// In this order nothing slips through on Postgres. Beginning a session
-		// locks its app password's row, and refreshing one the session's, so
-		// each statement waits for those and the next one sees what they did.
-		for _, q := range []struct {
-			query string
-			args  []any
-		}{
-			{"DELETE FROM app_passwords WHERE did = ? AND name = ?", []any{did, name}},
-			{"DELETE FROM sessions WHERE did = ? AND app_password = ?", []any{did, name}},
-			{"DELETE FROM session_refresh_tokens WHERE did = ? AND session_id NOT IN (SELECT id FROM sessions WHERE did = ?)", []any{did, did}},
-		} {
-			if err := tx.Exec(ctx, q.query, nil, q.args...).Error; err != nil {
+	for {
+		err := s.db.Transaction(ctx, func(tx *db.DB) error {
+			// First, since beginning a session locks this row on Postgres: the
+			// next statements find the sessions that were begun until now, and
+			// there will be no more.
+			if err := tx.Exec(ctx, "DELETE FROM app_passwords WHERE did = ? AND name = ?", nil, did, name).Error; err != nil {
 				return err
 			}
+			var n int
+			if err := tx.Raw(ctx, "SELECT COUNT(*) FROM (SELECT 1 FROM sessions WHERE did = ? AND app_password = ? LIMIT ?) AS some_of_them",
+				nil, did, name, sessionPruneBatchSize+1).Scan(&n).Error; err != nil {
+				return err
+			}
+			if n > sessionPruneBatchSize {
+				return errManySessions
+			}
+			// By now it's all of them. A step can end fewer than there are, if
+			// others end the same ones.
+			_, err := endAppPasswordSessions(ctx, tx, did, name, "DELETE FROM sessions WHERE did = ? AND app_password = ? RETURNING id")
+			return err
+		})
+		if !errors.Is(err, errManySessions) {
+			return err
 		}
-		return nil
-	})
+		if _, err := deleteInSteps(ctx, s.db, sessionPruneBatchSize, func(tx *db.DB, n int) (int64, error) {
+			return endAppPasswordSessions(ctx, tx, did, name, "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions WHERE did = ? AND app_password = ? LIMIT ?) RETURNING id", n)
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+var errManySessions = errors.New("too many sessions for one transaction")
+
+// endAppPasswordSessions runs a statement that deletes sessions begun with an app
+// password, deletes their refresh tokens, and returns how many sessions that were.
+// The sessions go first: a refresh locks its session's row, so once they are gone
+// no more refresh tokens can appear.
+func endAppPasswordSessions(ctx context.Context, tx *db.DB, did, name, sql string, args ...any) (int64, error) {
+	var ids []string
+	if err := tx.Raw(ctx, sql, nil, append([]any{did, name}, args...)...).Scan(&ids).Error; err != nil || len(ids) == 0 {
+		return 0, err
+	}
+	return int64(len(ids)), tx.Exec(ctx, "DELETE FROM session_refresh_tokens WHERE did = ? AND session_id IN ?", nil, did, ids).Error
 }
 
 // findAppPassword returns the account's app password that secret is, or nil. The

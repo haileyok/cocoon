@@ -94,7 +94,8 @@ type Server struct {
 	// jtiSweptAt is when useSpaceTokenOnce last deleted expired jtis (unix s).
 	jtiSweptAt atomic.Int64
 
-	// readAheads is what slow clients have yet to take of their downloads.
+	// readAheads is what slow clients have yet to take of their downloads. Uploads
+	// in memory count there, too.
 	readAheads readAheads
 	// passwords hashes every password of a request.
 	passwords password.Queue
@@ -177,6 +178,7 @@ type Server struct {
 	spaceHTTPOnce sync.Once
 
 	spacesMigration *spacesMigrationPublisher
+	healthCounts    healthCounts
 
 	// Responses from other services are forwarded with this client. It is never
 	// nil in production: the proxy paths must not fall back to
@@ -960,6 +962,9 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := dropUnusedRecordIndexes(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("dropping unused record indexes failed: %w", err))
 	}
+	if err := dropReplacedIndexes(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("dropping replaced indexes failed: %w", err))
+	}
 	if err := migrateBacklinks(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
@@ -1018,6 +1023,29 @@ func dropUnusedRecordIndexes(gdb *gorm.DB) error {
 		}
 		if err := m.DropIndex(&models.Record{}, name); err != nil {
 			return fmt.Errorf("dropping %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// replacedIndexes are indexes older versions created on an account's sessions.
+// The one that takes the place of each starts with the same column.
+var replacedIndexes = []struct {
+	model    any
+	name, by string
+}{
+	{&models.Session{}, "idx_sessions_did", "idx_sessions_did_app_password"},
+	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_did", "idx_session_refresh_tokens_did_session"},
+}
+
+// dropReplacedIndexes drops replacedIndexes where the new one exists.
+func dropReplacedIndexes(gdb *gorm.DB) error {
+	for _, i := range replacedIndexes {
+		if !gdb.Migrator().HasIndex(i.model, i.by) {
+			continue
+		}
+		if err := gdb.Exec("DROP INDEX IF EXISTS " + i.name).Error; err != nil {
+			return fmt.Errorf("dropping %s: %w", i.name, err)
 		}
 	}
 	return nil
@@ -1376,33 +1404,28 @@ func configureSQLitePool(db *sql.DB) {
 // the same hot pages again each time. 10000 pages (40 MB) cut disk writes per
 // record write by about 40%.
 //
-// Where checkpointRoutine runs, that does the regular work, and the limit is
-// sqliteWalSafetyLimit (400 MB). Commits still have to keep the WAL from growing
-// without end: under constant load the routine finds no gap to finish in. But
-// with the lower limit, after a long read (a backup) the next commit would get
-// to copy everything that had waited for it, before the routine does: at 10
-// creates a second on a simulated slow disk, writers waited for 3.4 s.
+// Where checkpointRoutine runs, that does the work, and slows writers down from
+// db.LongWALPages on if it has to. Commits checkpoint only from
+// sqliteWalSafetyLimit (400 MB) on: that is for when the routine does not run. Each
+// checkpoint in a commit holds up every writer, and on a slow disk for long: one of
+// a WAL that had grown under constant load took 107 s on a simulated spinning disk.
+//
+// With synchronous=FULL the lower limit stays, as each checkpoint is to be short there.
+// While checkpointRoutine runs it doesn't leave them to commits either, but lets writers
+// wait for them at the same length, unless the disk is fast enough to do them meanwhile.
 const (
 	sqliteWalAutocheckpoint = 10000
 	sqliteWalSafetyLimit    = 100000
 )
 
-// checkpointRoutine checkpoints SQLite's WAL outside of commits. It leaves that
-// to them with synchronous=FULL: then each commit syncs the WAL, and on a disk
-// that does one thing at a time it would wait for the sync of a checkpoint. A
-// few long waits would become many shorter ones.
+// checkpointRoutine checkpoints SQLite's WAL outside of commits. If it fails it is
+// started again: commits do it until then.
 func (s *Server) checkpointRoutine(ctx context.Context) {
 	pool, ok := s.db.Client().ConnPool.(*db.SQLitePool)
 	if !ok {
 		return
 	}
-	var sync int // 2 is FULL; every connection has the same
-	if err := pool.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&sync); err != nil || sync >= 2 {
-		if err != nil && ctx.Err() == nil {
-			s.logger.Error("reading SQLite's synchronous setting; only commits will checkpoint", "error", err)
-		}
-		return
-	}
+	pool.HeldUp = func(held time.Duration, total, copied int) { logHeldUpWrites(s.logger, held, total, copied) }
 	for {
 		err := pool.KeepCheckpointed(ctx, db.CheckpointPages)
 		if ctx.Err() != nil {
@@ -1412,9 +1435,15 @@ func (s *Server) checkpointRoutine(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(checkpointRetry): // from sqliteWalSafetyLimit on commits try too, but say nothing
+		case <-time.After(checkpointRetry): // from their limit on commits try too, but say nothing
 		}
 	}
+}
+
+// logHeldUpWrites says why writes are slow.
+func logHeldUpWrites(logger *slog.Logger, held time.Duration, total, copied int) {
+	logger.Warn("writes had to wait because the disk is slower in copying SQLite's write-ahead log (WAL) into the database file than they fill it, or because a long read, like a backup, keeps it from being copied",
+		"waited", held.Round(time.Millisecond).String(), "walPages", total, "notCopiedPages", total-copied)
 }
 
 // checkpointRetry is how long checkpointRoutine waits after a failure.
@@ -1446,7 +1475,7 @@ func init() {
 				return err
 			}
 			limit := sqliteWalSafetyLimit
-			if full { // checkpointRoutine doesn't run
+			if full {
 				limit = sqliteWalAutocheckpoint
 			}
 			_, err = c.Exec("PRAGMA wal_autocheckpoint="+strconv.Itoa(limit), nil)
