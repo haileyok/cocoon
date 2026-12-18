@@ -119,7 +119,10 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 		// A COMMIT can take effect and still report an error.
 		switched, undoErr := s.settleImport(ctx, did)
 		if switched {
-			s.logger.Warn("a repo was imported although its transaction reported an error", "did", did, "error", errors.Join(err, undoErr))
+			s.logger.Warn("a repo was imported although its transaction reported an error", "did", did, "error", err)
+			if undoErr != nil {
+				s.logger.Error("the blocks of an imported repo's predecessor are left; will try again", "did", did, "error", undoErr)
+			}
 			return nil
 		}
 		return errors.Join(err, undoErr)
@@ -129,8 +132,11 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 	if err == nil {
 		err = r.finish()
 	}
-	if err != nil {
-		s.logger.Warn("the blocks of an imported repo's predecessor are left; will try again", "did", did, "error", err)
+	switch {
+	case err != nil && ctx.Err() != nil:
+		s.logger.Info("the server stops before the blocks of an imported repo's predecessor are removed; the next start does it", "did", did)
+	case err != nil:
+		s.logger.Error("the blocks of an imported repo's predecessor are left; will try again", "did", did, "error", err)
 	}
 	s.openRepo(did)
 	return nil

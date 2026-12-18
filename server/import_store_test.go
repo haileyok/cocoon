@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
 	mrand "math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -1081,6 +1083,10 @@ func onlyRepo(t *testing.T, a *mAccount, body []byte, recs map[string]*mRecord) 
 
 // What is written between two steps can have blocks that the next ones delete. So it
 // waits for the last one.
+//
+// For a record that is the account's write lock alone, and without it this fails. A
+// second import has three locks to wait for: that one, imports.accounts and
+// imports.turn. Each is enough, so that half only fails without all of them.
 func TestWritesBetweenTheStepsOfAnImport(t *testing.T) {
 	eachBackend(t, func(t *testing.T, backend string) {
 		for _, what := range []string{"a record", "the old repo"} {
@@ -1173,7 +1179,14 @@ func TestStartAfterAKillBetweenTheStepsOfAnImport(t *testing.T) {
 			answers[name] = answer
 			go func() { answer <- w.get(read[0], read[1:]...) }()
 		}
-		time.Sleep(100 * time.Millisecond)
+		// A client that hangs up isn't waited for, and nothing else ends its wait.
+		ctx, hangUp := context.WithCancel(t.Context())
+		left100ms := time.AfterFunc(100*time.Millisecond, hangUp)
+		start := time.Now()
+		w.send(ctx, request{method: "GET", nsid: "com.atproto.sync.getRepo", query: url.Values{"did": {a.did}}})
+		if left100ms.Stop() || time.Since(start) > 5*time.Second {
+			t.Errorf("a client that hung up after 100 ms got its answer after %v", time.Since(start))
+		}
 		for name, answer := range answers {
 			if len(answer) > 0 {
 				got := <-answer
@@ -1212,5 +1225,63 @@ func TestStartAfterAKillBetweenTheStepsOfAnImport(t *testing.T) {
 		if n := len(w.s.repoGates.gates) + len(w.s.oldBlocks.gates); n != 0 {
 			t.Errorf("%d gates are kept", n)
 		}
+	})
+}
+
+// If the old blocks can't be removed, the account can be read all the same: too many
+// blocks do less harm than none. Each try says so in the log.
+func TestImportWhoseRestCannotBeRemoved(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		defer fatalFailure(t)
+		mdb, done := newSeqRunner(t, backend).open()
+		defer done()
+		w, a := importWorld(t, mdb)
+		defer func() { w.stopEvts() }()
+		full := true
+		fail := func() {
+			w.must(w.s.db.Client().Callback().Raw().Before("gorm:raw").Replace("test:full", func(tx *gorm.DB) {
+				if full && strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") {
+					_ = tx.AddError(errors.New("the disk is full"))
+				}
+			}), "let deletions fail")
+		}
+		fail()
+		car, recs := w.importCAR(a, mOp{A: 1, Seed: 11})
+		if got := w.session(t.Context(), a, importRequest(car)); got.code != 200 {
+			t.Fatalf("import: %s", got)
+		}
+		check := func(when string, failures int) {
+			t.Helper()
+			said := 0
+			for _, line := range w.log.lines {
+				if strings.Contains(line, "level=ERROR") && strings.Contains(line, "the disk is full") && strings.Contains(line, "will try again") && strings.Contains(line, a.did) {
+					said++
+				}
+			}
+			if said != failures {
+				t.Errorf("%s: %d errors in the log, want %d", when, said, failures)
+			}
+			got := w.get("com.atproto.sync.getRepo", "did", a.did)
+			c, err := repomodel.ParseCAR(got.body)
+			if err != nil {
+				t.Fatalf("%s: getRepo: %d, %v", when, got.code, err)
+			}
+			if _, records, _, err := repomodel.LoadRepo(c.Map(), c.Roots[0], a.key); err != nil || !maps.Equal(records, (&mAccount{recs: recs}).cids()) {
+				t.Errorf("%s: getRepo sends %v, %v", when, records, err)
+			}
+		}
+		check("after the import", 1)
+		w.must(w.s.settleImports(t.Context()), "settle imports")
+		check("after the next try", 2)
+		w.stopEvts()
+		w.build()
+		fail()
+		w.must(w.s.closeUnfinishedImports(t.Context()), "close unfinished imports")
+		w.must(w.s.settleImports(t.Context()), "settle imports")
+		check("after the next start", 3)
+		full = false
+		w.must(w.s.settleImports(t.Context()), "settle imports")
+		check("once there is room", 3)
+		onlyRepo(t, a, w.get("com.atproto.sync.getRepo", "did", a.did).body, recs)
 	})
 }
