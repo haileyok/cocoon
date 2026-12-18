@@ -926,6 +926,14 @@ func TestRowOfAnotherHead(t *testing.T) {
 		mustApply(t, s, did, recentPost(OpTypeCreate, "secret", "deleted since"))
 		gone = recordRows(t, s, did)["app.bsky.feed.post/secret"]
 		mustPack(t, s, did, 100, false, 1)
+		// getRepo would need no more than this row for since, were it the head's.
+		changeRow(t, s, did, func(row *recentblocks.Row) {
+			var err error
+			if row.After, err = newestElsewhere(s.db.Client(), did); err != nil {
+				t.Fatal(err)
+			}
+			row.After = max(row.After, "2222222222222")
+		})
 		var row models.RecentBlocks
 		if err := s.db.Client().Take(&row, "did = ?", did).Error; err != nil {
 			t.Fatal(err)
