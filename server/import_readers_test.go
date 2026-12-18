@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -30,13 +31,25 @@ var readsMix = map[string][]string{
 	"(*Server).setAccountStatus":    {"blocks"},
 	// There is no row during an import, and without one it frees no blob.
 	"(*spaceStore).gcBlobs": {"public_blob_indices"},
-	// The migrations of a start, which serves nobody yet. They leave the blob index of
-	// such a repo to settleImport.
-	"(*Server).Serve": repoTables,
+	// A start serves nobody yet. This notes the subject of a like in its own row, for
+	// records of older versions,
+	"migrateBacklinks": {"records"},
+	// this can only make getRepo with since send more,
+	"(*Server).migrateSinceFloor": {"repos", "blocks"},
+	// and this leaves the blob index of such a repo to settleImport. It only fills in
+	// the revs of references that an older version stored without.
+	"(*Server).migratePublicBlobIndexes": {"public_blob_refs", "public_blob_indices", "repos", "blocks"},
 }
+
+// columnProbe is how gorm's migrator asks which columns a table has. It looks at none
+// of the row's values.
+var columnProbe = regexp.MustCompile("^SELECT \\* FROM `\\w+` LIMIT 1$")
 
 // readsMixRightly tells whether s is by one of those.
 func readsMixRightly(s recordedStmt) bool {
+	if columnProbe.MatchString(s.Norm) {
+		return true
+	}
 	for _, site := range s.stack {
 		name, _, _ := strings.Cut(site, " ")
 		if tables := readsMix[name]; tables != nil {
