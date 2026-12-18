@@ -22,6 +22,9 @@ type Work struct{ turn time.Time }
 
 var working atomic.Int64
 
+// cores can be fewer than Go's processors (server/processors.go).
+var cores = runtime.NumCPU()
+
 func Begin() Work {
 	working.Add(1)
 	return Work{time.Now()}
@@ -46,7 +49,7 @@ func (w *Work) due() bool {
 	if time.Since(w.turn) < Interval {
 		return false
 	}
-	if 2*Working() > int64(runtime.GOMAXPROCS(0)) {
+	if 2*Working() > int64(min(cores, runtime.GOMAXPROCS(0))) {
 		return true
 	}
 	w.turn = time.Now()

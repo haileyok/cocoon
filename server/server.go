@@ -1182,6 +1182,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		defer runtime.KeepAlive(gcFloor)
 	}
 
+	var procs processors
+	procs.adjust()
+
 	s.addRoutes()
 
 	// Nothing waits for this but the check of the repos.
@@ -1270,6 +1273,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	routinesCtx, stopRoutines := context.WithCancel(ctx)
 	var routines sync.WaitGroup
+	routines.Go(func() { procs.keepAdjusted(routinesCtx) })
 	routines.Go(func() { s.backupRoutine(routinesCtx) })
 	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
 	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
