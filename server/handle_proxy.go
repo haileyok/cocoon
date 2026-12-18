@@ -299,19 +299,33 @@ func (s *Server) doUpstream(req *http.Request) (*http.Response, error) {
 	if client == nil {
 		client = defaultProxyHTTPClient
 	}
-	resp, err := client.Do(req)
+	ctx, cancel := context.WithTimeout(req.Context(), proxyRequestTimeout)
+	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
+		cancel()
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) {
 			err = urlErr.Err // without the URL, whose query is the user's business
 		}
 		return nil, unreachable(err)
 	}
+	resp.Body = cancelBody{resp.Body, cancel}
 	if resp.StatusCode >= 400 {
 		defer resp.Body.Close()
 		return nil, readUpstreamError(resp)
 	}
 	return resp, nil
+}
+
+// cancelBody is a body that ends its request's time limit when it is closed.
+type cancelBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b cancelBody) Close() error {
+	defer b.cancel()
+	return b.ReadCloser.Close()
 }
 
 // mintServiceToken signs a token that lets the holder act as repo's account

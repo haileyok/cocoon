@@ -149,6 +149,13 @@ The proxy must set `X-Forwarded-For` or append to it. A proxy that passes a clie
 - HAProxy's `option forwardfor` appends to it, but not with `if-none`, which keeps a header the client sent.
 - nginx passes the client's header through unless told otherwise. Add `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`. nginx only inherits `proxy_set_header` lines into a block that sets none of its own, so repeat this line in every `location` that has its own `proxy_set_header` lines.
 
+Over TCP, Cocoon believes the header only from a proxy that connects from a loopback, link-local or private address. From any other address, such as a public one or one of Tailscale's (`100.64.0.0/10`), all users have the proxy's address: they share the per-IP rate limits, and someone who sends many passwords at once makes everybody else who signs in wait for them. No setting changes that, so let the proxy connect over a private network or run it on Cocoon's host.
+
+If a CDN stands in front of your proxy, the address at the right end of the header is the CDN's, which many users share as well. Your proxy has to put the client's there instead, and must believe only the CDN about it:
+
+- nginx: `set_real_ip_from` with each of the CDN's ranges, and `real_ip_header` with the header the CDN sends, beside the line above.
+- Caddy: the global `servers` options `trusted_proxies` with those ranges and `client_ip_headers` with that header, and `header_up X-Forwarded-For {client_ip}` in `reverse_proxy`.
+
 Some requests have no client IP:
 
 - requests that reach the socket without `X-Forwarded-For`;
