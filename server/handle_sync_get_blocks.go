@@ -101,7 +101,7 @@ func (s *Server) readBlocks(ctx context.Context, did string, cids []cidutil.Key)
 		list = append(list, list[0])
 	}
 	type block struct{ Cid, Value []byte }
-	rows, err := readRepo(ctx, s, did, func() (rows []block, err error) {
+	rows, err := readStoredBlocks(ctx, s, did, func() (rows []block, err error) {
 		err = s.db.Raw(ctx, "SELECT cid, value FROM blocks WHERE did = ? AND cid IN ?", nil, did, list).Scan(&rows).Error
 		return rows, err
 	})

@@ -79,7 +79,7 @@ func (s *Server) deleteAccount(ctx context.Context, did string, allowed func(*mo
 		s.logger.Warn("an account was deleted although its transaction reported an error", "did", did, "error", err)
 	}
 
-	s.repoGates.settle(did, nil)
+	s.openRepo(did)
 
 	if err := s.finishAccountDeletion(ctx, did); err != nil {
 		s.logger.Error("removing what a deleted account left; will try again", "did", did, "error", err)
