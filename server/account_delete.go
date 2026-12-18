@@ -198,6 +198,13 @@ func (s *Server) unlinkAccount(ctx context.Context, did string, repo *models.Rep
 // removes. A variable so tests can make it small.
 var accountDeletionBatch = 2000
 
+// stillDeleted is part of each statement that removes what a deleted account left. Another
+// server may be finishing the same deletion, as the write lock is in the memory of each: at
+// an update both can run. Once one of them has marked it as done, the DID may have an account
+// again, whose rows the other one must leave alone. That account can be deleted as well by
+// then, so this names the deletion by its number too.
+const stillDeleted = "EXISTS (SELECT 1 FROM account_deletions d WHERE d.did = @did AND d.events_before = @before AND NOT d.events_only)"
+
 // finishAccountDeletion removes what a deleted account left behind, if
 // anything, but for its events. The caller holds the account's write lock.
 func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
@@ -210,7 +217,11 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 		if err := s.hidePastEvents(ctx); err != nil {
 			return err
 		}
+		if err := conn.Find(&pending, "did = ? AND NOT events_only", did).Error; err != nil || len(pending) == 0 || pending[0].EventsBefore == nil {
+			return err
+		}
 	}
+	before := *pending[0].EventsBefore
 	// This version never stores an account that has an unfinished deletion. An
 	// older one that ran in between doesn't know of them, and may have let the
 	// DID come back. Its data is now that account's, but for the old events.
@@ -218,7 +229,7 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 		return err
 	} else if exists {
 		s.logger.Warn("an account came back before its deletion was finished; leaving what is stored for it", "did", did)
-		return conn.Exec("UPDATE account_deletions SET events_only = true WHERE did = ?", did).Error
+		return conn.Exec("UPDATE account_deletions SET events_only = true WHERE did = ? AND events_before = ?", did, before).Error
 	}
 	s.logger.Info("removing what a deleted account left", "did", did)
 	start, blocks := time.Now(), int64(0)
@@ -283,7 +294,15 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 		}
 		limit := max(accountDeletionBatch/max(stmt.share, 1), 1)
 		n, err := deleteInSteps(ctx, s.db, limit, func(tx *db.DB, n int) (int64, error) {
-			res := tx.Client().Exec(stmt.sql, map[string]any{"did": did, "n": n})
+			if tx.Client().Name() == "postgres" {
+				// The other server's step may be deleting the same rows. This one would
+				// skip them, and take fewer than n for the end. On SQLite one waits for
+				// the other anyway.
+				if err := tx.Client().Exec("SELECT 1 FROM account_deletions WHERE did = ? FOR UPDATE", did).Error; err != nil {
+					return 0, err
+				}
+			}
+			res := tx.Client().Exec(stmt.sql+" AND "+stillDeleted, map[string]any{"did": did, "n": n, "before": before})
 			return res.RowsAffected, res.Error
 		})
 		if err != nil {
@@ -293,8 +312,13 @@ func (s *Server) finishAccountDeletion(ctx context.Context, did string) error {
 			blocks = n
 		}
 	}
-	if err := conn.Exec("UPDATE account_deletions SET events_only = true WHERE did = ?", did).Error; err != nil {
-		return err
+	done := conn.Exec("UPDATE account_deletions SET events_only = true WHERE did = ? AND events_before = ? AND NOT events_only", did, before)
+	if done.Error != nil {
+		return done.Error
+	}
+	if done.RowsAffected == 0 {
+		s.logger.Info("another process has removed what a deleted account left", "did", did)
+		return nil
 	}
 	s.logger.Info("removed what a deleted account left", "did", did, "blocks", blocks, "duration", time.Since(start).Round(time.Millisecond).String())
 	return nil
