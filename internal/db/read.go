@@ -139,9 +139,41 @@ func (p *SQLitePool) reader(ctx context.Context) *sqliteread.Pool {
 		p.readers = sqliteread.NewPool(file)
 		p.ahead = sqliteread.NewAheadPool(file, AheadConns)
 		p.streams = sqliteread.NewStreamPool(file, Streams)
+		p.readers.ReadFrom(p.mapping)
+		p.ahead.ReadFrom(p.mapping)
+		p.streams.ReadFrom(p.mapping)
 	}
 	p.readersKnown = true
 	return p.readers
+}
+
+// MapReads has ReadAll, ReadAhead and ReadStream read the database file from memory from
+// now on: from one mapping, which the whole process shares and keeps. Otherwise each of
+// their connections copies the pages it needs with a system call for each, and again
+// whenever another one has committed. See sqliteread.Mapping. If the file isn't in memory
+// as a whole, or can't be mapped, it returns an error, and all stays as it was. It does
+// nothing for a database in memory.
+//
+// ended is called once if the mapping is over later, with the reason. No query fails or
+// waits because of that, but a stream that has begun fails if the disk can't read a page.
+func (p *SQLitePool) MapReads(ctx context.Context, ended func(error)) error {
+	f, err := openForever(ctx, p.DB)
+	if f == nil {
+		return err
+	}
+	m, err := sqliteread.Map(f, ended)
+	if err != nil {
+		return err
+	}
+	p.readerMu.Lock()
+	defer p.readerMu.Unlock()
+	p.mapping = m
+	if p.readers != nil {
+		p.readers.ReadFrom(m)
+		p.ahead.ReadFrom(m)
+		p.streams.ReadFrom(m)
+	}
+	return nil
 }
 
 // databaseFile returns the path of the database file, or "" if there is none. SQLite

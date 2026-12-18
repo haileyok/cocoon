@@ -122,7 +122,8 @@ type Pool struct {
 	cache C.int         // of each connection, in pages; 0 for the usual size
 
 	mu       sync.Mutex
-	idle     []*conn // the last one used is the last
+	mapping  *Mapping // which connections read from, or nil
+	idle     []*conn  // the last one used is the last
 	closed   bool
 	sweeping bool
 }
@@ -139,6 +140,17 @@ func NewAheadPool(path string, n int) *Pool {
 	return &Pool{path: path, sem: make(chan struct{}, n), cache: aheadCachePages}
 }
 
+// ReadFrom has the pool's connections read from m, a Mapping of its file.
+func (p *Pool) ReadFrom(m *Mapping) {
+	p.mu.Lock()
+	idle := p.idle
+	p.idle, p.mapping = nil, m // put closes the others
+	p.mu.Unlock()
+	for _, c := range idle {
+		c.close()
+	}
+}
+
 // NewStreamPool returns a pool for up to n streams at once. A connection takes little more
 // than 1 MB at most.
 func NewStreamPool(path string, n int) *Pool {
@@ -147,6 +159,8 @@ func NewStreamPool(path string, n int) *Pool {
 
 type conn struct {
 	r     *C.cocoon_reader
+	m     *Mapping
+	late  bool              // c was opened after a page of m couldn't be read
 	stmts []*C.sqlite3_stmt // by Query.id
 	used  time.Time
 	ended chan struct{} // the context's function has run
@@ -173,15 +187,20 @@ func (p *Pool) connect() (*conn, error) {
 		<-p.sem
 		return nil, fmt.Errorf("%w: %w", ErrOpen, errClosed)
 	}
-	if n := len(p.idle); n > 0 {
+	for n := len(p.idle); n > 0; n-- {
 		c := p.idle[n-1]
 		p.idle[n-1] = nil
 		p.idle = p.idle[:n-1]
+		if c.failed() {
+			c.close()
+			continue
+		}
 		p.mu.Unlock()
 		return c, nil
 	}
+	m := p.mapping
 	p.mu.Unlock()
-	c, err := open(p.path, p.cache)
+	c, err := open(p.path, m, p.cache)
 	if err != nil {
 		<-p.sem
 		return nil, fmt.Errorf("%w: %w", ErrOpen, err)
@@ -192,7 +211,7 @@ func (p *Pool) connect() (*conn, error) {
 // put takes c back, unless it is broken.
 func (p *Pool) put(c *conn, broken bool) {
 	p.mu.Lock()
-	if broken || p.closed {
+	if broken || p.closed || c.m != p.mapping {
 		p.mu.Unlock()
 		c.close()
 		<-p.sem
@@ -243,11 +262,11 @@ func (p *Pool) Close() {
 	}
 }
 
-func open(path string, cache C.int) (*conn, error) {
+func open(path string, m *Mapping, cache C.int) (*conn, error) {
 	name := C.CString(path)
 	defer C.free(unsafe.Pointer(name))
-	c := &conn{ended: make(chan struct{}, 1)}
-	if rc := C.cocoon_read_open(name, C.int(busyTimeout.Milliseconds()), cache, &c.r); rc != C.SQLITE_OK {
+	c := &conn{m: m, late: m.failed(), ended: make(chan struct{}, 1)}
+	if rc := C.cocoon_read_open(name, m.c(), C.int(busyTimeout.Milliseconds()), cache, &c.r); rc != C.SQLITE_OK {
 		err := c.error(rc)
 		c.close()
 		return nil, err
@@ -284,25 +303,33 @@ func (p *Pool) Query(ctx context.Context, q *Query, args ...any) (*Rows, error) 
 		return nil, err
 	}
 	r := newRows()
-	var err error
-	for _, a := range args {
-		if r.buf, err = appendValue(r.buf, a); err != nil {
+	for {
+		var err error
+		r.buf = r.buf[:0]
+		for _, a := range args {
+			if r.buf, err = appendValue(r.buf, a); err != nil {
+				r.Close()
+				return nil, err
+			}
+		}
+		c, err := p.get(ctx)
+		if err != nil {
 			r.Close()
 			return nil, err
 		}
-	}
-	c, err := p.get(ctx)
-	if err != nil {
+		broken, err := c.query(ctx, r, q)
+		void := c.failed()
+		p.put(c, broken || void)
+		c.m.tell()
+		if void { // whatever it says
+			continue
+		}
+		if err == nil {
+			return r, nil
+		}
 		r.Close()
 		return nil, err
 	}
-	broken, err := c.query(ctx, r, q)
-	p.put(c, broken)
-	if err != nil {
-		r.Close()
-		return nil, err
-	}
-	return r, nil
 }
 
 // query runs q with the arguments in r and puts the rows there.

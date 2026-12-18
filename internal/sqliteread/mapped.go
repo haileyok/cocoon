@@ -1,0 +1,85 @@
+package sqliteread
+
+// #include "sqliteread.h"
+import "C"
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"sync/atomic"
+	"syscall"
+)
+
+// Mapping is a database file in memory, for the connections of any number of pools. They
+// see in it what a read of the file returns at that moment.
+//
+// Without one a connection copies each page with a system call, and keeps it only until
+// another connection commits. A Mapping needs the whole file in the system's page cache.
+// It ends for good when that no longer holds, or when the disk can't read a page of it: a
+// query that got no page then runs again. From then on all is as without one.
+type Mapping struct {
+	m     *C.cocoon_mapping
+	ended func(error)
+	told  atomic.Bool
+}
+
+var (
+	// ErrNotInMemory: parts of the file aren't in the system's page cache.
+	ErrNotInMemory = errors.New("not all of the database file is in memory")
+	// ErrPage: the disk couldn't read a page, or the file got shorter.
+	ErrPage = errors.New("a page of the database file could not be read")
+)
+
+// Map maps the database file f for as long as the process runs. f must stay open, and
+// SQLite must have opened the file for writing before f was: only then is it surely the
+// same one in a container's image. Map fails with ErrNotInMemory, where there is no room,
+// and where the file system can't do it or the system doesn't tell what is in memory. It
+// takes about 20 ms of the CPU for each GB.
+//
+// ended is called, if it isn't nil, by the query that notices that the mapping is over,
+// with one of the two errors.
+func Map(f *os.File, ended func(error)) (*Mapping, error) {
+	m := &Mapping{ended: ended}
+	switch errno := C.cocoon_map(C.int(f.Fd()), &m.m); errno {
+	case 0:
+		return m, nil
+	case C.COCOON_NOT_IN_MEMORY:
+		return nil, ErrNotInMemory
+	default:
+		return nil, fmt.Errorf("mapping %s: %w", f.Name(), syscall.Errno(errno))
+	}
+}
+
+func (m *Mapping) c() *C.cocoon_mapping {
+	if m == nil {
+		return nil
+	}
+	return m.m
+}
+
+// failed tells whether a page of m couldn't be read.
+func (m *Mapping) failed() bool {
+	return m != nil && atomic.LoadUint32((*uint32)(&m.m.failed)) != 0
+}
+
+// tell reports once that m is over.
+func (m *Mapping) tell() {
+	if m == nil || atomic.LoadUint32((*uint32)(&m.m.over)) == 0 || !m.told.CompareAndSwap(false, true) || m.ended == nil {
+		return
+	}
+	if m.failed() {
+		m.ended(ErrPage)
+	} else {
+		m.ended(ErrNotInMemory)
+	}
+}
+
+// failed tells whether c may have got an empty page instead of one that couldn't be read,
+// be it for its own query or for another. What it has returned since it was opened is
+// worth nothing then, and what it returns from now on. So every query has to ask after
+// its last page and before anyone sees its rows. If it has to run again, a new connection
+// can't fail in this way: it gets no page of the mapping.
+func (c *conn) failed() bool {
+	return c.m != nil && !c.late && c.m.failed()
+}

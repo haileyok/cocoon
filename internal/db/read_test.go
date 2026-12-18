@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/haileyok/cocoon/internal/sqliteread"
@@ -259,4 +260,63 @@ func TestReadAllAfterWrite(t *testing.T) {
 	wg.Wait()
 	close(done)
 	<-checks
+}
+
+// TestMapReads: ReadAll and ReadAhead read from the mapping, whether they had connections
+// before or not, and whoever asked for it hears once of a page that can't be read.
+func TestMapReads(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		for _, ahead := range []bool{false, true} {
+			path := filepath.Join(t.TempDir(), "x.db")
+			d, pool := openDB(t, path+fileOptions, nil)
+			createT(t, d)
+			if err := d.Exec(t.Context(), "CREATE TABLE other (k)", nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			if before {
+				readAllT(t, d)
+			}
+			var ended []error
+			if err := pool.MapReads(t.Context(), func(err error) { ended = append(ended, err) }); errors.Is(err, syscall.ENOTSUP) {
+				t.Skip(err)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Exec(t.Context(), "INSERT INTO t SELECT NULL, randomblob(500) FROM pragma_function_list LIMIT 100", nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Exec(t.Context(), "PRAGMA wal_checkpoint(TRUNCATE)", nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(path, 3*4096); err != nil { // both tables' roots are there, but none of the rows
+				t.Fatal(err)
+			}
+			if err := d.Exec(t.Context(), "INSERT INTO other VALUES (1)", nil).Error; err != nil { // or SQLite has the pages
+				t.Fatal(err)
+			}
+			read := d.ReadAll
+			if ahead {
+				read = d.ReadAhead
+			}
+			for range 2 {
+				if _, err := read(t.Context(), readT, 1); err == nil {
+					t.Errorf("before %v, ahead %v: no error", before, ahead)
+				}
+			}
+			if len(ended) != 1 || ended[0] != sqliteread.ErrPage {
+				t.Errorf("before %v, ahead %v: heard of %v", before, ahead, ended)
+			}
+		}
+	}
+}
+
+func TestMapReadsInMemory(t *testing.T) {
+	d, pool := openDB(t, "file::memory:?cache=shared", nil)
+	createT(t, d)
+	if err := pool.MapReads(t.Context(), nil); err != nil {
+		t.Error(err)
+	}
+	if got := readAllT(t, d); got != wantT {
+		t.Errorf("got %s", got)
+	}
 }

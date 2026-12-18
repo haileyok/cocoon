@@ -69,9 +69,30 @@ API int sqlite3_column_bytes(sqlite3_stmt*, int iCol);
 
 const char *cocoon_read_missing(void);
 
+// A file that connections read from memory: see mapped.c. Only failed and over are for
+// others.
+typedef struct cocoon_mapping {
+	uint32_t failed; // a page of it couldn't be read
+	uint32_t over;   // nobody gets a page of it any more
+	int64_t looked, faults; // when, in s, and how many faults of the process had read from the disk by then
+	unsigned char *base;
+	int64_t len;
+	int fd;
+	uint64_t dev, ino;
+	struct cocoon_mapping *next;
+} cocoon_mapping;
+
+#define COCOON_MAPPED_VFS "cocoon-mapped"
+#define COCOON_NOT_IN_MEMORY -1
+
+// It returns an errno, or COCOON_NOT_IN_MEMORY.
+int cocoon_map(int fd, cocoon_mapping **out);
+void cocoon_map_opening(cocoon_mapping *m);
+
 // A connection. Only one thread uses it at a time, but stop may be set by any.
 typedef struct {
 	sqlite3 *db;
+	cocoon_mapping *m;  // or 0
 	int stop;           // the query has to end
 	unsigned char *arg; // the arguments of the query that runs
 	int64_t arg_size;
@@ -94,7 +115,7 @@ enum { TAG_NULL = 0, TAG_INT = 1, TAG_FLOAT = 2, TAG_TEXT = 3, TAG_BLOB = 4 };
 #define READ_FULL 1000
 #define READ_ENOUGH 1001
 
-int cocoon_read_open(const char *path, int busy_ms, int cache_pages, cocoon_reader **out);
+int cocoon_read_open(const char *path, cocoon_mapping *m, int busy_ms, int cache_pages, cocoon_reader **out);
 void cocoon_read_close(cocoon_reader *r);
 int cocoon_read_prepare(cocoon_reader *r, const char *sql, int nsql, sqlite3_stmt **st);
 int cocoon_read_recompiled(sqlite3_stmt *st);

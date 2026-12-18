@@ -1,0 +1,776 @@
+package sqliteread
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime/debug"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+var opened struct {
+	sync.Mutex
+	files []*os.File
+}
+
+// openForever opens a file that is never closed, also not by the garbage collector: that
+// would drop SQLite's locks, and a mapping needs it.
+func openForever(t testing.TB, path string, flags int) *os.File {
+	t.Helper()
+	f, err := os.OpenFile(path, flags, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened.Lock()
+	defer opened.Unlock()
+	opened.files = append(opened.files, f)
+	return f
+}
+
+// mapDB has p read from a mapping of its file. It returns why the mapping ended, once for
+// each time that this was reported.
+func mapDB(t testing.TB, p *Pool) (*Mapping, *reasons) {
+	t.Helper()
+	f := openForever(t, p.path, os.O_RDONLY)
+	ends := new(reasons)
+	m, err := Map(f, ends.add)
+	if errors.Is(err, syscall.ENOTSUP) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.ReadFrom(m)
+	return m, ends
+}
+
+type reasons struct {
+	mu  sync.Mutex
+	all []error
+}
+
+func (r *reasons) add(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.all = append(r.all, err)
+}
+
+func (r *reasons) check(t testing.TB, want ...error) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !slices.Equal(r.all, want) {
+		t.Errorf("the mapping ended with %v, want %v", r.all, want)
+	}
+}
+
+func (m *Mapping) over() bool { return atomic.LoadUint32((*uint32)(&m.m.over)) != 0 }
+
+// dropCaches has all connections read their pages again, as any commit does.
+func dropCaches(t testing.TB, w *sql.DB) {
+	t.Helper()
+	mustExec(t, w, "INSERT OR REPLACE INTO t VALUES (0, random())")
+}
+
+// readCalls returns how many system calls for reading this process has made.
+func readCalls(t testing.TB) int {
+	t.Helper()
+	b, err := os.ReadFile("/proc/self/io")
+	if err != nil {
+		t.Skip(err)
+	}
+	m := regexp.MustCompile(`syscr: (\d+)`).FindSubmatch(b)
+	n, err := strconv.Atoi(string(m[1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// fill writes the rows from first to last, about three to a page of 4 KB, with the
+// content that rowOf returns.
+func fill(t testing.TB, w *sql.DB, first, last, version int) {
+	t.Helper()
+	tx, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for k := first; k <= last; k++ {
+		if _, err := tx.Exec("INSERT OR REPLACE INTO t VALUES (?, ?)", k, rowOf(k, version)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func rowOf(k, version int) string {
+	return strings.Repeat(fmt.Sprintf("%08d %06d ", k, version), 75)
+}
+
+func checkpoint(t testing.TB, w *sql.DB) {
+	t.Helper()
+	var busy, total, copied int
+	if err := w.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &total, &copied); err != nil || busy != 0 {
+		t.Fatalf("checkpoint: busy %d, %v", busy, err)
+	}
+}
+
+var oneRow = NewQuery("SELECT v FROM t WHERE k = ?")
+
+func checkRow(t testing.TB, p *Pool, k, version int) {
+	t.Helper()
+	r := mustQuery(t, p, oneRow, k)
+	defer r.Close()
+	if !r.Next() {
+		t.Fatalf("no row %d", k)
+	}
+	if got := r.String(); got != rowOf(k, version) {
+		t.Fatalf("row %d is %.30q, not %.30q", k, got, rowOf(k, version))
+	}
+}
+
+// TestMapping: what others write is in the mapping at once, also what the file grows by,
+// and what a VACUUM cuts off is no loss. No page costs a system call.
+func TestMapping(t *testing.T) {
+	path, w, p := newDB(t)
+	m, ends := mapDB(t, p) // the file has two pages
+	version := 0
+	check := func(last int) {
+		t.Helper()
+		for k := 1; k <= last; k += 7 {
+			checkRow(t, p, k, version)
+		}
+	}
+	size := func() int64 {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+	for _, last := range []int{1, 500, 3000, 6000} {
+		version++
+		fill(t, w, 1, last, version)
+		check(last) // from the WAL
+		checkpoint(t, w)
+		check(last)
+	}
+	// Each commit of another connection makes SQLite drop its cache.
+	calls := func(p *Pool) (n int) {
+		for k := 1; k <= 1000; k++ {
+			mustExec(t, w, "UPDATE t SET v = ? WHERE k = 6000", rowOf(6000, k))
+			counting := readCalls(t)
+			before := readCalls(t)
+			checkRow(t, p, k, version)
+			n += readCalls(t) - before - (before - counting)
+		}
+		return n
+	}
+	plain := NewPool(path)
+	t.Cleanup(plain.Close)
+	// The first page always takes one. Then there are the root of the table and a leaf.
+	if n, of := calls(p), calls(plain); n > 1100 || of < 2900 {
+		t.Errorf("1000 queries made %d system calls to read, and without a mapping %d", n, of)
+	}
+
+	full := size()
+	mustExec(t, w, "DELETE FROM t WHERE k > 1000")
+	mustExec(t, w, "VACUUM")
+	checkpoint(t, w)
+	if size() > full/2 {
+		t.Fatalf("the file has %d bytes after VACUUM, and had %d", size(), full)
+	}
+	check(1000)
+	version++
+	fill(t, w, 1, 4000, version)
+	checkpoint(t, w)
+	check(4000)
+
+	if m.over() {
+		t.Error("the mapping is over")
+	}
+	ends.check(t)
+}
+
+// onDisk opens the file at path, which must be on a disk, once more, with nothing of it
+// waiting to be written: the system can drop its pages then.
+func onDisk(t testing.TB, path string) *os.File {
+	t.Helper()
+	f := openForever(t, path, os.O_RDWR)
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+const adviceRandom, adviceDontNeed = 1, 4 // POSIX_FADV_*
+
+func advise(t testing.TB, f *os.File, advice uintptr) {
+	t.Helper()
+	if _, _, errno := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), 0, 0, advice, 0, 0); errno != 0 {
+		t.Fatal(errno)
+	}
+}
+
+// TestMapNeedsTheFile: a file is only mapped if all of it is in memory, but for a page in
+// a thousand.
+func TestMapNeedsTheFile(t *testing.T) {
+	t.Setenv("TMPDIR", "/var/tmp") // /tmp can be in memory, where nothing drops the cache
+	path, w, p := newDB(t)
+	mapDB(t, p) // or skip
+	fill(t, w, 1, 30000, 1)
+	checkpoint(t, w)
+	f := onDisk(t, path)
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := int64(os.Getpagesize())
+	pages := info.Size() / page
+	advise(t, f, adviceRandom) // or the system reads more than it is asked for
+	for _, c := range []struct {
+		name    string
+		missing func(page int64) bool
+		mapped  bool
+	}{
+		{"all", func(int64) bool { return false }, true},
+		{"nothing", func(int64) bool { return true }, false},
+		{"not the last page", func(i int64) bool { return i == pages-1 }, true},
+		{"not one in 700", func(i int64) bool { return i%700 == 5 }, false},
+		{"not one in 1,500", func(i int64) bool { return i%1500 == 5 }, true},
+		{"not one part", func(i int64) bool { return i/100 == 30 }, false},
+		{"not the last 20", func(i int64) bool { return i >= pages-20 }, false},
+	} {
+		advise(t, f, adviceDontNeed)
+		for i := range pages {
+			if c.missing(i) {
+				continue
+			}
+			if _, err := f.ReadAt(make([]byte, page), i*page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m, err := Map(f, nil)
+		if c.mapped != (err == nil) || err != nil && err != ErrNotInMemory || (m == nil) != (err != nil) {
+			t.Errorf("%s of %d pages in memory: %v", c.name, pages, err)
+		}
+	}
+}
+
+// dropPages has the system drop what it has cached of the file, as it does when others
+// need the memory. It doesn't drop pages that someone uses right then.
+func (m *Mapping) dropPages(t testing.TB, f *os.File) {
+	t.Helper()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Madvise(unsafe.Slice((*byte)(unsafe.Pointer(m.m.base)), info.Size()), syscall.MADV_DONTNEED); err != nil {
+		t.Fatal(err)
+	}
+	advise(t, f, adviceDontNeed)
+}
+
+func diskFaults(t testing.TB) int64 {
+	t.Helper()
+	var r syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &r); err != nil {
+		t.Fatal(err)
+	}
+	return r.Majflt
+}
+
+// TestMappingGivesWay: when the system has dropped much of the file, so that faults read
+// from the disk, the mapping is over. Queries that are at work then go on, with the right
+// rows, and later ones read with system calls. Faults alone change nothing, and neither do
+// missing parts that nobody needs.
+func TestMappingGivesWay(t *testing.T) {
+	t.Setenv("TMPDIR", "/var/tmp") // /tmp can be in memory, where nothing drops the cache
+	path, w, p := newDB(t)
+	mapDB(t, p) // or skip
+	const last = 30000
+	fill(t, w, 1, last, 1)
+	checkpoint(t, w)
+	f := onDisk(t, path)
+	some := func() (calls int, faults int64) {
+		calls, faults = readCalls(t), diskFaults(t)
+		for range 200 {
+			checkRow(t, p, 1+rand.IntN(last), 1)
+		}
+		return readCalls(t) - calls, diskFaults(t) - faults
+	}
+	// wait reads until a second has passed, and the mapping is over if that's what it does.
+	wait := func(m *Mapping) {
+		t.Helper()
+		for start := time.Now(); !m.over() && time.Since(start) < 2500*time.Millisecond; {
+			checkRow(t, p, 1, 1)
+		}
+	}
+
+	m, ends := mapDB(t, p)
+	othersFaults := func() { atomic.AddInt64((*int64)(&m.m.faults), -1000) } // as if so many had read from the disk
+	othersFaults()
+	wait(m)
+	if m.over() {
+		t.Error("the mapping is over because of others' faults")
+	}
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, errno := syscall.Syscall6(syscall.SYS_FADVISE64, f.Fd(), uintptr(info.Size()/2), uintptr(info.Size()/20), adviceDontNeed, 0, 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	wait(m)
+	if m.over() {
+		t.Error("the mapping is over because of a part of the file that nobody needs")
+	}
+	ends.check(t)
+	othersFaults()
+	wait(m)
+	ends.check(t, ErrNotInMemory)
+
+	ctx, stop := context.WithCancel(t.Context())
+	var others sync.WaitGroup
+	defer others.Wait()
+	defer stop()
+	all := NewQuery("SELECT k, v FROM t WHERE k BETWEEN ? AND ? ORDER BY k")
+	var read atomic.Int64
+	for range 4 {
+		others.Go(func() {
+			for ctx.Err() == nil {
+				first := 1 + rand.IntN(last-300)
+				r, err := p.Query(t.Context(), all, first, first+299)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				k := first
+				for ; r.Next(); k++ {
+					if got, v := r.Int(), r.String(); got != int64(k) || v != rowOf(k, 1) {
+						t.Errorf("row %d is %d, %.30q", k, got, v)
+						break
+					}
+				}
+				r.Close()
+				if k != first+300 {
+					t.Errorf("rows from %d to %d are missing", k, first+299)
+					return
+				}
+				read.Add(300)
+			}
+		})
+	}
+	for range 4 {
+		if _, err := io.Copy(io.Discard, io.NewSectionReader(f, 0, 1<<40)); err != nil { // all in memory again
+			t.Fatal(err)
+		}
+		m, ends := mapDB(t, p)
+		m.dropPages(t, f)
+		if _, faults := some(); faults < 30 {
+			t.Logf("%d faults read from the disk: others were faster", faults)
+		}
+		for start := time.Now(); !m.over(); m.dropPages(t, f) {
+			if time.Since(start) > 5*time.Second {
+				t.Fatal("the mapping isn't over")
+			}
+			some()
+		}
+		if calls, faults := some(); faults > 20 {
+			t.Errorf("%d system calls to read, and %d faults read from the disk", calls, faults)
+		}
+		if m.failed() {
+			t.Error("a page couldn't be read")
+		}
+		ends.check(t, ErrNotInMemory)
+	}
+	stop()
+	others.Wait()
+	t.Logf("%d rows read beside", read.Load())
+}
+
+// TestMappingTooShort: what the file has beyond the mapping's end comes from system calls.
+func TestMappingTooShort(t *testing.T) {
+	_, w, p := newDB(t)
+	m, _ := mapDB(t, p)
+	m.m.len = 1 << 16
+	fill(t, w, 1, 3000, 1)
+	checkpoint(t, w)
+	before := readCalls(t)
+	for range 3 {
+		dropCaches(t, w)
+		for k := 1; k <= 3000; k++ {
+			checkRow(t, p, k, 1)
+		}
+	}
+	if n := readCalls(t) - before; n < 2700 {
+		t.Errorf("%d system calls to read 1000 pages three times", n)
+	}
+}
+
+// TestReadFrom: connections without the mapping go, also one that is in use then.
+func TestReadFrom(t *testing.T) {
+	_, _, p := newDB(t)
+	busy, err := p.get(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustQuery(t, p, oneRow, 1).Close()
+	m, _ := mapDB(t, p)
+	p.put(busy, false)
+	if len(p.idle) != 0 {
+		t.Errorf("%d connections are left", len(p.idle))
+	}
+	mustQuery(t, p, oneRow, 1).Close()
+	if len(p.idle) != 1 || p.idle[0].m != m {
+		t.Error("a new connection doesn't read from the mapping, or is gone")
+	}
+}
+
+// TestMappingOfLaterFile: when the file was replaced, the connections read the new one.
+func TestMappingOfLaterFile(t *testing.T) {
+	path, w, p := newDB(t)
+	mapDB(t, p)
+	fill(t, w, 1, 100, 1)
+	checkpoint(t, w)
+	checkRow(t, p, 50, 1)
+
+	otherPath, other, _ := newDB(t)
+	fill(t, other, 1, 100, 2)
+	checkpoint(t, other)
+	other.Close()
+	w.Close()
+	p.ReadFrom(p.mapping) // closes the connections
+	os.Remove(path + "-wal")
+	os.Remove(path + "-shm")
+	if err := os.Rename(otherPath, path); err != nil {
+		t.Fatal(err)
+	}
+	checkRow(t, p, 50, 2)
+}
+
+// TestMappingFails: a page that can't be read costs the process nothing. The queries
+// return the same as without a mapping, and the mapping is over.
+func TestMappingFails(t *testing.T) {
+	path, w, p := newDB(t)
+	m, ends := mapDB(t, p)
+	const last = 3000
+	fill(t, w, 1, last, 1)
+	checkpoint(t, w)
+	whole, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRow(t, p, last, 1)
+	dropCaches(t, w)
+	plain := NewPool(path)
+	t.Cleanup(plain.Close)
+	all := NewQuery("SELECT v FROM t WHERE k > 0 ORDER BY k")
+	stream, err := p.Stream(t.Context(), all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	n := 0
+	next := func() bool {
+		t.Helper()
+		rows := stream.Next(100)
+		for rows != nil && rows.Next() {
+			if n++; rows.String() != rowOf(n, 1) {
+				t.Fatalf("row %d of the stream is wrong", n)
+			}
+		}
+		return rows != nil
+	}
+	if !next() {
+		t.Fatal(stream.Err())
+	}
+	given := n
+
+	// To cut a file off is a way to have pages that can't be read without a broken disk.
+	if err := os.Truncate(path, int64(len(whole)/2)); err != nil {
+		t.Fatal(err)
+	}
+	_, want := plain.Query(t.Context(), oneRow, last)
+	_, got := p.Query(t.Context(), oneRow, last)
+	if want == nil || got == nil || got.Error() != want.Error() {
+		t.Errorf("the error is %v, without a mapping %v", got, want)
+	}
+	if !m.over() || !m.failed() {
+		t.Errorf("the mapping is over: %v, a page couldn't be read: %v", m.over(), m.failed())
+	}
+	if next() || stream.Err() != ErrPage || n != given {
+		t.Errorf("the stream has given %d rows, and then the error %v", n, stream.Err())
+	}
+	if _, err := p.Query(t.Context(), oneRow, last-1); err == nil {
+		t.Error("no error for another row that is cut off")
+	}
+	ends.check(t, ErrPage)
+
+	if err := os.WriteFile(path, whole, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// None of the connections from before is of use.
+	for range 5 {
+		c, err := open(path, p.mapping, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !c.late {
+			t.Error("a new connection counts as one from before")
+		}
+		c.late = false
+		p.idle = append(p.idle, c)
+	}
+	checkRow(t, p, last, 1)
+	if len(p.idle) != 1 || !p.idle[0].late {
+		t.Errorf("%d connections are left", len(p.idle))
+	}
+	dropCaches(t, w)
+	before := readCalls(t)
+	for k := 1; k <= last; k++ {
+		checkRow(t, p, k, 1)
+	}
+	if n := readCalls(t) - before; n < last/4 {
+		t.Errorf("%d system calls to read %d rows", n, last)
+	}
+	ends.check(t, ErrPage)
+}
+
+// TestStreamEndsMapping: a stream alone notices that a page can't be read, and reports it.
+func TestStreamEndsMapping(t *testing.T) {
+	path, w, p := newDB(t)
+	_, ends := mapDB(t, p)
+	fill(t, w, 1, 3000, 1)
+	checkpoint(t, w)
+	st, err := p.Stream(t.Context(), NewQuery("SELECT v FROM t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := os.Truncate(path, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	for st.Next(100) != nil {
+	}
+	if st.Err() != ErrPage {
+		t.Errorf("the error is %v", st.Err())
+	}
+	ends.check(t, ErrPage)
+}
+
+// TestMappingNeverLies: whatever happens to the file, a query returns the right rows or
+// an error. Neither its own empty page nor that of another query passes for a page, not
+// even where it stood at a row of that page already.
+//
+// It notices some mistakes only by luck, so mind the order of steps in two places. on_bus
+// ends the mapping, then notes the failure, and then puts the empty page there. And open
+// asks for the failure before it opens the connection.
+func TestMappingNeverLies(t *testing.T) {
+	path, w, p := newDB(t)
+	mapDB(t, p)         // or skip
+	const last = 100000 // more than 200 to a page
+	mustExec(t, w, "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < ?) INSERT INTO t SELECT k, 7 * k FROM n", last)
+	checkpoint(t, w)
+	whole, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := openForever(t, path, os.O_RDWR)
+	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stop()
+	some := NewQuery("SELECT k, v FROM t WHERE k BETWEEN ? AND ? ORDER BY k")
+	const rows = 3000
+	var right, wrong, refused atomic.Int64
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				k := 1 + rand.IntN(last-rows)
+				r, err := p.Query(t.Context(), some, k, k+rows-1)
+				if err != nil {
+					refused.Add(1)
+					continue
+				}
+				n := 0
+				for r.Next() && r.Int() == int64(k+n) && r.Int() == 7*int64(k+n) {
+					n++
+				}
+				if n == rows {
+					right.Add(1)
+				} else {
+					wrong.Add(1)
+				}
+				r.Close()
+			}
+		})
+	}
+	streams := NewStreamPool(path, 4)
+	t.Cleanup(streams.Close)
+	var ended, broken atomic.Int64 // streams
+	all := NewQuery("SELECT k, v FROM t WHERE k >= ? ORDER BY k")
+	for range 4 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				first := last - 20*rows + rand.IntN(rows)
+				st, err := streams.Stream(t.Context(), all, first)
+				if err != nil {
+					refused.Add(1)
+					continue
+				}
+				k := first
+				for r := st.Next(1000); r != nil; r = st.Next(1000) {
+					for ; r.Next(); k++ {
+						if r.Int() != int64(k) || r.Int() != 7*int64(k) {
+							wrong.Add(1)
+						}
+					}
+				}
+				if st.Err() != nil {
+					broken.Add(1)
+				} else if k != last+1 {
+					wrong.Add(1)
+				} else {
+					ended.Add(1)
+				}
+				st.Close()
+			}
+		})
+	}
+	var m *Mapping
+	mappings, failed := 0, 0
+	for ctx.Err() == nil {
+		if m == nil || m.failed() {
+			if m != nil {
+				failed++
+			}
+			m, _ = mapDB(t, p)
+			streams.ReadFrom(m)
+			mappings++
+			time.Sleep(time.Millisecond) // for queries that read from it
+		}
+		half := int64(len(whole)) / 2 &^ 0xffff // whole pages
+		if err := f.Truncate(half); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(whole[half:], half); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	wg.Wait()
+	t.Logf("%d bytes, %d right, %d refused, %d streams whole, %d broken off, %d of %d mappings failed", len(whole), right.Load(), refused.Load(), ended.Load(), broken.Load(), failed, mappings)
+	if wrong.Load() > 0 {
+		t.Errorf("%d answers were wrong", wrong.Load())
+	}
+	if right.Load() == 0 || ended.Load() == 0 || broken.Load() == 0 || failed < 10 {
+		t.Error("too little happened")
+	}
+}
+
+// TestMapOthersFile: of a file that this process may not write to the system says that
+// all is in memory, and Map doesn't believe that.
+func TestMapOthersFile(t *testing.T) {
+	f, err := os.Open("/etc/passwd")
+	if err != nil || os.Getuid() == 0 {
+		t.Skip("no such file here")
+	}
+	if _, err := Map(f, nil); err == nil || errors.Is(err, ErrNotInMemory) {
+		t.Errorf("the error is %v", err)
+	}
+}
+
+// TestMapFails: a file that can't be mapped is an error, not the end.
+func TestMapFails(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if _, err := Map(r, nil); err == nil {
+		t.Error("a pipe was mapped")
+	}
+}
+
+// TestOthersFaults: a SIGBUS that has nothing to do with a mapping of ours is up to Go's
+// runtime, as ever: a panic for Go code that asked for that, a report and the end for C.
+func TestOthersFaults(t *testing.T) {
+	path, _, p := newDB(t)
+	mapDB(t, p)
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.WriteFile(other, bytes.Repeat([]byte("x"), 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	mem, err := syscall.Mmap(int(f.Fd()), 0, 1<<20, syscall.PROT_READ, syscall.MAP_SHARED)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Munmap(mem)
+	if err := os.Truncate(other, 0); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+		defer func() {
+			at := uintptr(unsafe.Pointer(&mem[1<<19]))
+			if r, ok := recover().(interface{ Addr() uintptr }); !ok || r.Addr() != at {
+				t.Errorf("recovered %v, not a fault at %#x", r, at)
+			}
+		}()
+		t.Errorf("read %d", mem[1<<19])
+	}()
+
+	if os.Getenv("COCOON_TEST_FAULT") == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestOthersFaults$", "-test.v")
+		cmd.Env = append(os.Environ(), "COCOON_TEST_FAULT=1")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !bytes.Contains(out, []byte("SIGBUS")) || !bytes.Contains(out, []byte("signal arrived during cgo execution")) {
+			t.Errorf("a fault in C ended with %v and\n%.3000s", err, out)
+		}
+		return
+	}
+	// SQLite maps the file itself here, and nobody watches over that.
+	w, err := sql.Open("sqlite3", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.SetMaxOpenConns(1)
+	fill(t, w, 1, 3000, 1)
+	checkpoint(t, w)
+	mustExec(t, w, "PRAGMA mmap_size = 100000000")
+	var v string
+	if err := w.QueryRow("SELECT v FROM t WHERE k = 3").Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, 8192); err != nil {
+		t.Fatal(err)
+	}
+	err = w.QueryRow("SELECT v FROM t WHERE k = 2990").Scan(&v)
+	t.Fatalf("still alive after %v", err)
+}

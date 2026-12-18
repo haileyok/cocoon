@@ -72,7 +72,11 @@ func (p *Pool) Stream(ctx context.Context, q *Query, args ...any) (*Stream, erro
 		}
 	}
 	if err != nil {
+		if c.failed() {
+			err = ErrPage // whatever it says
+		}
 		p.put(c, false)
+		c.m.tell()
 		return nil, err
 	}
 	s := &Stream{ctx: ctx, pool: p, conn: c, st: st, end: func() {}, rows: newRows()}
@@ -108,6 +112,10 @@ func (s *Stream) Next(most int) *Rows {
 			}
 			buf = nil
 			continue
+		}
+		if s.conn.failed() { // also what these rows are from may be an empty page
+			s.fail(ErrPage)
+			return nil
 		}
 		*r = Rows{buf: buf[:res.len], n: int(res.rows)}
 		if rc != C.READ_FULL && rc != C.READ_ENOUGH {
@@ -151,6 +159,7 @@ func (s *Stream) fail(err error) {
 func (s *Stream) release(err error) {
 	s.end()
 	s.pool.put(s.conn, s.broken)
+	s.conn.m.tell()
 	s.conn, s.err = nil, err
 }
 

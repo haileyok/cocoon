@@ -137,6 +137,8 @@ type Server struct {
 	http   *http.Client
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
+	// mapDatabase: see mapReads.
+	mapDatabase bool
 	// preloadFile is db.Preload if nil; tests swap it.
 	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace db.Pace) (db.Preloaded, error)
 	// slowestPreload is the longest that reading the file took so far, without pauses.
@@ -261,6 +263,7 @@ type Args struct {
 	DbName          string
 	DbType          string
 	SqliteSyncFull  bool // synchronous=FULL instead of NORMAL on every SQLite connection
+	SqliteNoMmap    bool // read the database file with system calls alone; see db.SQLitePool.MapReads
 	DatabaseURL     string
 	Version         string
 	Did             string
@@ -675,6 +678,7 @@ func New(args *Args) (*Server, error) {
 	}
 
 	s := &Server{
+		mapDatabase:    !args.SqliteNoMmap,
 		http:           h,
 		httpd:          httpd,
 		echo:           e,

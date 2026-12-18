@@ -3,12 +3,16 @@
 // stop_wanted is called every so many steps of SQLite's virtual machine.
 static int stop_wanted(void *p) { return __atomic_load_n(&((cocoon_reader *)p)->stop, __ATOMIC_RELAXED); }
 
-// cache_pages is the size of SQLite's page cache, or 0 for the usual one.
-int cocoon_read_open(const char *path, int busy_ms, int cache_pages, cocoon_reader **out) {
+// The connection reads pages from m, unless that is 0. cache_pages is the size of SQLite's
+// page cache, or 0 for the usual one.
+int cocoon_read_open(const char *path, cocoon_mapping *m, int busy_ms, int cache_pages, cocoon_reader **out) {
 	cocoon_reader *r = calloc(1, sizeof *r);
 	*out = r;
 	if (!r) return SQLITE_NOMEM;
-	int rc = sqlite3_open_v2(path, &r->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, 0);
+	r->m = m;
+	cocoon_map_opening(m);
+	int rc = sqlite3_open_v2(path, &r->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, m ? COCOON_MAPPED_VFS : 0);
+	cocoon_map_opening(0);
 	if (rc) return rc;
 	sqlite3_extended_result_codes(r->db, 1);
 	// A plan doesn't depend on the arguments then. Otherwise SQLite compiles a statement
@@ -18,6 +22,8 @@ int cocoon_read_open(const char *path, int busy_ms, int cache_pages, cocoon_read
 	sqlite3_busy_timeout(r->db, busy_ms);
 	sqlite3_progress_handler(r->db, 1000, stop_wanted, r);
 	rc = sqlite3_exec(r->db, "PRAGMA query_only = 1", 0, 0, 0);
+	// Without this SQLite doesn't ask the VFS for pages in memory. The number is of no use.
+	if (!rc && m) rc = sqlite3_exec(r->db, "PRAGMA mmap_size = 1000000000", 0, 0, 0);
 	if (rc || !cache_pages) return rc;
 	char sql[64];
 	snprintf(sql, sizeof sql, "PRAGMA cache_size = %d", cache_pages);

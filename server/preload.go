@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 )
 
 const (
@@ -71,14 +73,36 @@ func (s *Server) preload(ctx context.Context, logger *slog.Logger, atStart bool,
 	if p.Done && int64(busy) > s.slowestPreload.Load() {
 		s.slowestPreload.Store(int64(busy))
 	}
+	mapped := false
+	if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok && p.Done && atStart && s.mapDatabase {
+		mapped = mapReads(ctx, logger, pool)
+	}
 	switch {
 	case ctx.Err() != nil:
 	case err != nil:
 		logger.Warn("could not read the database file ahead; on a slow disk the first requests take longer", "error", err)
 	case !atStart && busy < time.Second:
 	case p.Done:
-		logger.Info("read the database file ahead", "bytes", p.Size, "duration", p.Took.Round(time.Millisecond).String(), "paused", p.Paused.Round(time.Millisecond).String())
+		logger.Info("read the database file ahead", "bytes", p.Size, "duration", p.Took.Round(time.Millisecond).String(), "paused", p.Paused.Round(time.Millisecond).String(), "mapped", mapped)
 	case p.Size > 0:
 		logger.Info("the database file is larger than the available memory, so it isn't read ahead; on a slow disk the first requests to an account take longer", "bytes", p.Size, "available", p.Room)
 	}
+}
+
+// mapReads has queries read the database file from memory that the server shares with the
+// system's page cache, if all of the file is there.
+func mapReads(ctx context.Context, logger *slog.Logger, pool interface {
+	MapReads(ctx context.Context, ended func(error)) error
+}) bool {
+	err := pool.MapReads(ctx, func(err error) {
+		if errors.Is(err, sqliteread.ErrPage) {
+			logger.Error("the disk couldn't read a part of the SQLite database file, or the file got shorter. The requests that need it fail. Check the disk's health, and have a backup ready")
+			return
+		}
+		logger.Info("the SQLite database file isn't in memory as a whole any more, so the server reads it with system calls until its next start: that works too, but takes more of the CPU")
+	})
+	if err != nil && !errors.Is(err, sqliteread.ErrNotInMemory) && ctx.Err() == nil {
+		logger.Info("reading the SQLite database file with system calls, as it can't be mapped into memory here: that works too, but takes more of the CPU", "error", err)
+	}
+	return err == nil
 }
