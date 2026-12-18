@@ -92,6 +92,25 @@ func TestSessionTokenText(t *testing.T) {
 	}
 }
 
+// A refresh token's ID is the last one in the index, so that many of them go to one page.
+func TestRefreshTokenIDsRise(t *testing.T) {
+	eachSessionDB(t, func(t *testing.T, s *Server, acct *testAccount) {
+		sess, last := mustCreateSession(t, s, acct.Did), ""
+		for i := range 20 {
+			id, _ := tokenClaims(t, sess.RefreshToken)["jti"].(string)
+			if i > 0 && id <= last {
+				t.Fatalf("token %d is %q, after %q", i, id, last)
+			}
+			last = id
+			code, next, body := refresh(s, sess.RefreshToken)
+			if code != 200 {
+				t.Fatal(code, body)
+			}
+			sess = next
+		}
+	})
+}
+
 // A used refresh token has two hours left, or what it had if that is less, and
 // using it again doesn't give it more.
 func TestRefreshGracePeriod(t *testing.T) {

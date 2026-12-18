@@ -60,6 +60,10 @@ func (s *Server) createSession(ctx context.Context, repo *models.Repo) (*Session
 	return s.createSessionWithDB(ctx, s.db, repo)
 }
 
+// risingID returns a UUID that comes after those before it. So all that are new
+// go to the last page of an index, where random ones each write another page.
+func risingID() string { return uuid.Must(uuid.NewV7()).String() }
+
 // createSessionWithDB is createSession in the caller's transaction.
 func (s *Server) createSessionWithDB(ctx context.Context, database *db.DB, repo *models.Repo) (*Session, error) {
 	return s.beginSession(ctx, database, repo, accessScope, nil)
@@ -70,7 +74,7 @@ func (s *Server) createSessionWithDB(ctx context.Context, database *db.DB, repo 
 func (s *Server) beginSession(ctx context.Context, database *db.DB, repo *models.Repo, scope string, app *models.AppPassword) (*Session, error) {
 	now := time.Now().UTC()
 	sess := models.Session{
-		ID:             uuid.NewString(),
+		ID:             risingID(),
 		Did:            repo.Did,
 		SessionVersion: repo.SessionVersion,
 		Scope:          scope,
@@ -78,7 +82,7 @@ func (s *Server) beginSession(ctx context.Context, database *db.DB, repo *models
 		ExpiresAt:      now.Add(refreshTokenLifetime + sessionExpiryMargin),
 	}
 	refresh := models.SessionRefreshToken{
-		ID:        uuid.NewString(),
+		ID:        risingID(),
 		SessionID: sess.ID,
 		Did:       repo.Did,
 		CreatedAt: now,
@@ -179,7 +183,7 @@ func exchangeRefreshToken(ctx context.Context, tx *db.DB, claims *sessionClaims,
 			return "", "", err
 		}
 	}
-	nextID = uuid.NewString()
+	nextID = risingID()
 	grace := now.Add(refreshGracePeriod)
 	found, err := tx.Strings(ctx, useRefreshTokenSQL, append(append([]any{nextID, grace, grace, claims.TokenID, claims.SessionID, now}, session...), last)...)
 	if err != nil {
