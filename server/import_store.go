@@ -53,12 +53,12 @@ var (
 )
 
 // An import writes faster than a slow disk can take it. While SQLite's WAL has
-// importWALPages pages or more, it waits for checkpointRoutine to copy them: at
-// sqliteWalSafetyLimit a commit does that, and every other writer waits for it. Half
-// of that is left for what others write during the copying, which can take minutes.
+// importWALPages pages or more, it waits for checkpointRoutine to copy them. A longer
+// WAL (db.LongWALPages) slows down the other writers too, so there is room left for
+// what they write during that, which can take more than a minute.
 // After importCheckpointWait the import goes on anyway, so that it ends.
 var (
-	importWALPages       = sqliteWalSafetyLimit / 2
+	importWALPages       = db.LongWALPages * 2 / 3
 	importCheckpointWait = 10 * time.Minute
 )
 

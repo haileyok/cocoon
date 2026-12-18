@@ -1373,12 +1373,11 @@ func configureSQLitePool(db *sql.DB) {
 // the same hot pages again each time. 10000 pages (40 MB) cut disk writes per
 // record write by about 40%.
 //
-// Where checkpointRoutine runs, that does the regular work, and the limit is
-// sqliteWalSafetyLimit (400 MB). Commits still have to keep the WAL from growing
-// without end: under constant load the routine finds no gap to finish in. But
-// with the lower limit, after a long read (a backup) the next commit would get
-// to copy everything that had waited for it, before the routine does: at 10
-// creates a second on a simulated slow disk, writers waited for 3.4 s.
+// Where checkpointRoutine runs, that does the work, and slows writers down from
+// db.LongWALPages on if it has to. Commits checkpoint only from
+// sqliteWalSafetyLimit (400 MB) on: that is for when the routine does not run. Each
+// checkpoint in a commit holds up every writer, and on a slow disk for long: one of
+// a WAL that had grown under constant load took 107 s on a simulated spinning disk.
 const (
 	sqliteWalAutocheckpoint = 10000
 	sqliteWalSafetyLimit    = 100000
@@ -1400,6 +1399,7 @@ func (s *Server) checkpointRoutine(ctx context.Context) {
 		}
 		return
 	}
+	pool.HeldUp = func(held time.Duration, total, copied int) { logHeldUpWrites(s.logger, held, total, copied) }
 	for {
 		err := pool.KeepCheckpointed(ctx, db.CheckpointPages)
 		if ctx.Err() != nil {
@@ -1412,6 +1412,12 @@ func (s *Server) checkpointRoutine(ctx context.Context) {
 		case <-time.After(checkpointRetry): // from sqliteWalSafetyLimit on commits try too, but say nothing
 		}
 	}
+}
+
+// logHeldUpWrites says why writes are slow.
+func logHeldUpWrites(logger *slog.Logger, held time.Duration, total, copied int) {
+	logger.Warn("writes had to wait because the disk is slower in copying SQLite's write-ahead log (WAL) into the database file than they fill it, or because a long read, like a backup, keeps it from being copied",
+		"waited", held.Round(time.Millisecond).String(), "walPages", total, "notCopiedPages", total-copied)
 }
 
 // checkpointRetry is how long checkpointRoutine waits after a failure.
