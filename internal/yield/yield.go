@@ -32,6 +32,9 @@ func Begin() Work {
 
 func (w *Work) End() { working.Add(-1) }
 
+// Working is how much long work goes on at the moment.
+func Working() int64 { return working.Load() }
+
 // Often is to be called more often than Interval passes. If it has passed, others go on
 // first, unless at least half of the processors are left for them anyway. If not, it takes
 // about 20 ns.
@@ -46,7 +49,7 @@ func (w *Work) due() bool {
 	if time.Since(w.turn) < Interval {
 		return false
 	}
-	if 2*working.Load() > int64(runtime.GOMAXPROCS(0)) {
+	if 2*Working() > int64(runtime.GOMAXPROCS(0)) {
 		return true
 	}
 	w.turn = time.Now()

@@ -64,8 +64,8 @@ func TestRequestsAreAnsweredBesideLongWork(t *testing.T) {
 	if err != nil {
 		t.Errorf("%v\n%s", err, out)
 	}
-	if working.Load() != 0 {
-		t.Errorf("%d still work", working.Load())
+	if Working() != 0 {
+		t.Errorf("%d still work", Working())
 	}
 }
 

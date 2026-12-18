@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/yield"
 )
 
 // pretendDisk says for each thread's reads that n pages of them came from the disk,
@@ -440,6 +441,9 @@ func TestExportGivesItsThreadBack(t *testing.T) {
 		a.stop()
 		if kept() {
 			t.Fatalf("it's kept after %d rows", rows)
+		}
+		if n := yield.Working(); n != 0 {
+			t.Fatalf("%d still work after %d rows", n, rows)
 		}
 	}
 	if want := exportFirstLook + 3*exportLookRows; looked != want {
