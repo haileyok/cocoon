@@ -271,7 +271,11 @@ func TestExportReadsAheadOnlyWhatIsCold(t *testing.T) {
 			seen.mu.Unlock()
 			pages.Store(1)
 		case again + 2*exportLook:
-			waitFor(t, "the next window", func() bool { return seen.has(rows[i]) })
+			waitFor(t, "the next window", func() bool { // whole, or the export's end can cut it short
+				seen.mu.Lock()
+				defer seen.mu.Unlock()
+				return seen.times[rows[i]] > 0 && len(seen.times) >= exportWindow
+			})
 		}
 		return nil
 	}}, did, ""); err != nil {
