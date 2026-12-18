@@ -345,6 +345,9 @@ func newServerFromArgsWithLogger(t *testing.T, version string, logger *slog.Logg
 		AdminPassword:    "admin-test-password",
 		SessionSecret:    "browser-cookie-test-signing-key-32",
 		SessionCookieKey: "session",
+		// Nobody listens there. Without it, a server that starts asks the real directory
+		// about the test's accounts.
+		PlcURL: "http://127.0.0.1:1",
 	}
 	for _, f := range change {
 		f(args)

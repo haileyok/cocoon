@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"slices"
 
 	"github.com/haileyok/cocoon/internal/cidutil"
@@ -316,34 +317,34 @@ func (st *spaceStore) listCollections(uri string) ([]string, error) {
 // Joining on the op's CID as well as its uri leaves out the values of ops a
 // later one superseded. With excludeValues they are all NULL, and not read.
 func (st *spaceStore) listRepoOps(uri string, limit int, since string, cursorRev string, cursorIdx int, hasCursor, excludeValues bool) (*sqliteread.Rows, error) {
-	which := spaceOpsQuery{noValues: excludeValues, since: since != "", after: hasCursor}
-	args := []any{st.did, uri}
-	if which.since {
-		args = append(args, since)
+	// The page begins after the later of the two.
+	if since != "" && (!hasCursor || cursorRev <= since) {
+		cursorRev, cursorIdx, hasCursor = since, math.MaxInt32, true
 	}
+	which := spaceOpsQuery{noValues: excludeValues, after: hasCursor}
+	args := []any{st.did, uri}
 	if which.after {
-		args = append(args, cursorRev, cursorRev, cursorIdx)
+		args = append(args, cursorRev, cursorIdx)
 	}
 	return st.readAll(spaceOpsQueries[which], append(args, limit)...)
 }
 
 // spaceOpsQuery is which of listRepoOps' queries it is.
-type spaceOpsQuery struct{ noValues, since, after bool }
+type spaceOpsQuery struct{ noValues, after bool }
 
 var spaceOpsQueries = func() map[spaceOpsQuery]*sqliteread.Query {
 	m := map[spaceOpsQuery]*sqliteread.Query{}
-	for i := range 8 {
-		which := spaceOpsQuery{i&1 != 0, i&2 != 0, i&4 != 0}
+	for i := range 4 {
+		which := spaceOpsQuery{i&1 != 0, i&2 != 0}
 		value, join := "r.value", " LEFT JOIN space_records r ON r.uri = o.uri AND r.cid = o.cid AND r.did = o.did"
 		if which.noValues {
 			value, join = "NULL", ""
 		}
 		q := "SELECT o.rev, o.idx, o.collection, o.rkey, o.cid, o.prev, " + value + " FROM space_record_oplogs o" + join + " WHERE o.did = ? AND o.space = ?"
-		if which.since {
-			q += " AND o.rev > ?"
-		}
 		if which.after {
-			q += " AND (o.rev > ? OR (o.rev = ? AND o.idx > ?))"
+			// Written with OR, SQLite would read the operations before these too, or
+			// sort all after them.
+			q += " AND (o.rev, o.idx) > (?, ?)"
 		}
 		m[which] = sqliteread.NewQuery(q + " ORDER BY o.rev, o.idx LIMIT ?")
 	}

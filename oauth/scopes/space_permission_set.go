@@ -5,10 +5,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-
-	"github.com/haileyok/cocoon/internal/lexdata"
-	"github.com/haileyok/cocoon/internal/untrusted"
-	"github.com/jcalabro/atmos"
 )
 
 // SpacePermissionSetResolver resolves the space permissions an include:
@@ -20,27 +16,15 @@ type SpacePermissionSetResolver interface {
 }
 
 // ResolveSpacePermissions resolves a permission set's space permissions.
-func (r *LexiconResolver) ResolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
-	return lookup(ctx, r.cache, "set:"+nsidStr, r.posTTL, r.negTTL, func() ([]*SpacePermission, error) {
-		return r.resolveSpacePermissions(ctx, nsidStr)
-	})
-}
-
-func (r *LexiconResolver) resolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
-	nsid, err := atmos.ParseNSID(nsidStr)
+func (r *LexiconResolver) ResolveSpacePermissions(ctx context.Context, nsid string) ([]*SpacePermission, error) {
+	l, err := r.lexicon(ctx, nsid)
 	if err != nil {
-		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)
+		return nil, err
 	}
-	record, err := r.fetchLexicon(ctx, nsid)
-	if err != nil {
-		return nil, fmt.Errorf("could not resolve permission set %q: %w", nsidStr, err)
+	if l.Set == nil {
+		return nil, fmt.Errorf("lexicon %q is not a permission set", nsid)
 	}
-	var data map[string]any
-	err = untrusted.Decode(ctx, len(record), func() (err error) { data, err = lexdata.ParseJSON(record); return err })
-	if err != nil {
-		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
-	}
-	return SpacePermissionsFromLexicon(nsidStr, data)
+	return l.SetSpaces, nil
 }
 
 // SpacePermissionsFromLexicon reads the space permissions of a permission

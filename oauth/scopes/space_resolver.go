@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/internal/lexsyntax"
-	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 )
 
@@ -18,27 +16,15 @@ type SpaceTypeResolver interface {
 }
 
 // ResolveSpaceCollections resolves a space type's declared collections.
-func (r *LexiconResolver) ResolveSpaceCollections(ctx context.Context, nsidStr string) ([]string, error) {
-	return lookup(ctx, r.cache, "space:"+nsidStr, r.posTTL, r.negTTL, func() ([]string, error) {
-		return r.resolveSpace(ctx, nsidStr)
-	})
-}
-
-func (r *LexiconResolver) resolveSpace(ctx context.Context, nsidStr string) ([]string, error) {
-	nsid, err := atmos.ParseNSID(nsidStr)
+func (r *LexiconResolver) ResolveSpaceCollections(ctx context.Context, nsid string) ([]string, error) {
+	l, err := r.lexicon(ctx, nsid)
 	if err != nil {
-		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)
+		return nil, err
 	}
-	record, err := r.fetchLexicon(ctx, nsid)
-	if err != nil {
-		return nil, fmt.Errorf("could not resolve space type %q: %w", nsidStr, err)
+	if !l.IsSpace {
+		return nil, fmt.Errorf("lexicon %q is not a space type", nsid)
 	}
-	var data map[string]any
-	err = untrusted.Decode(ctx, len(record), func() (err error) { data, err = lexdata.ParseJSON(record); return err })
-	if err != nil {
-		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
-	}
-	return SpaceCollectionsFromLexicon(data)
+	return l.Collections, nil
 }
 
 // SpaceDeclaration is a validated space type declaration: the defs.main of a

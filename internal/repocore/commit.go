@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/yield"
 	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/atmos/crypto"
@@ -158,10 +159,11 @@ func removedBlocks(bs *recording_blockstore.RecordingBlockstore, nodes, leaves [
 // on every write cost time proportional to the repo's size.
 type LeafRefs map[cbor.CID]int32
 
-// BuildLeafRefs counts the leaves of tree.
-func BuildLeafRefs(tree *mst.Tree) (LeafRefs, error) {
+// BuildLeafRefs counts the leaves of tree. It is a part of work.
+func BuildLeafRefs(tree *mst.Tree, work *yield.Work) (LeafRefs, error) {
 	refs := LeafRefs{}
 	if err := tree.Walk(func(_ string, v cbor.CID) error {
+		work.Often()
 		refs[v]++
 		return nil
 	}); err != nil {

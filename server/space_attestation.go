@@ -30,7 +30,8 @@ import (
 // its jti. It returns the verified client_id.
 func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expectedAud string) (string, error) {
 	invalid := func(format string, args ...any) error {
-		return errInvalid("InvalidClientAttestation", format, args...)
+		// What the app publishes is in some of them, and can be of any length.
+		return errInvalid("InvalidClientAttestation", "%s", untrusted.ShortText(fmt.Sprintf(format, args...), 4000))
 	}
 	parsed, err := space.ParseSpaceToken(space.TokenClientAttestation, attestation)
 	if err != nil {
@@ -43,7 +44,9 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 
 	clients := s.attestationClients.init()
 	client, err := cachedClientDocument(ctx, s.fetchClientMetadata, clients.metadata, clientID, parseAttestingClient)
-	if err != nil {
+	if limited := tooManyFetches(err); limited != nil {
+		return "", limited
+	} else if err != nil {
 		return "", invalid("Could not resolve client metadata for %q", clientID)
 	}
 	keys := client.keys
@@ -51,7 +54,10 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 		if client.jwksURI == "" {
 			return "", invalid("Client %q publishes no keys to verify an attestation against", clientID)
 		}
-		if keys, err = cachedClientDocument(ctx, s.fetchClientJWKS, clients.jwks, client.jwksURI, parseAttestationKeys); err != nil {
+		keys, err = cachedClientDocument(ctx, s.fetchClientJWKS, clients.jwks, client.jwksURI, parseAttestationKeys)
+		if limited := tooManyFetches(err); limited != nil {
+			return "", limited
+		} else if err != nil {
 			return "", invalid("Could not resolve client JWKS from %q", client.jwksURI)
 		}
 	}
@@ -104,6 +110,9 @@ func (c *attestationClients) init() *attestationClients {
 func cachedClientDocument[T any](ctx context.Context, fetch func(context.Context, string) ([]byte, error), c *untrusted.Cache[[]byte], u string, parse func([]byte) (T, error)) (doc T, err error) {
 	raw, cached := c.Get(u)
 	if !cached {
+		if err = untrusted.MayFetch(ctx); err != nil {
+			return doc, err
+		}
 		if raw, err = fetch(ctx, u); err != nil {
 			return doc, err
 		}

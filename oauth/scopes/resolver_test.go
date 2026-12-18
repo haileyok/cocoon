@@ -291,7 +291,8 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 			r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
 			r.SetLocalLexiconReader(func(_ context.Context, authority atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
 				if authority.String() != did || nsid != "com.example.lexicon" {
-					t.Fatalf("wrong local lookup before remote fallback: %s/%s", authority, nsid)
+					t.Errorf("wrong local lookup before remote fallback: %s/%s", authority, nsid)
+					return nil, true, errors.New("wrong local lookup")
 				}
 				return nil, false, nil
 			})

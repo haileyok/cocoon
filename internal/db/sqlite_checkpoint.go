@@ -126,6 +126,11 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 	p.beside = beside
 	p.synced = 0 // what others copied since the last time isn't known
 	p.brake.start()
+	least := pages
+	if !beside.on {
+		least = max(pages, beside.pages)
+	}
+	p.least.Store(int64(least))
 	p.kept.Store(true)
 	defer func() {
 		p.kept.Store(false)
@@ -416,9 +421,12 @@ func (p *SQLitePool) look(ctx context.Context) (total, copied int, err error) {
 // writer has to wait for that.
 //
 // It doesn't wait while KeepCheckpointed doesn't run: only commits copy the WAL
-// then, perhaps only those of the caller.
+// then, perhaps only those of the caller. Nor does it wait for a WAL that
+// KeepCheckpointed finds too short to copy. The caller must not have a read open:
+// what was written since can't be copied until that ends.
 func (p *SQLitePool) WaitForCheckpoint(ctx context.Context, pages int) error {
 	for p.kept.Load() {
+		pages = max(pages, int(p.least.Load()))
 		total, copied, err := p.checkpoint(ctx, "NOOP")
 		if err != nil || total < pages || copied == total {
 			return err
