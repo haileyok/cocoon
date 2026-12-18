@@ -1,9 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"sync/atomic"
 
@@ -45,12 +47,30 @@ func (p *picker) pick(r *rand.Rand) *pclient.Account {
 	return p.accounts[min(i, len(p.accounts)-1)]
 }
 
+// shuffled returns all accounts in random order. Weights count here, too: an
+// account that is picked twice as often tends to come earlier (Efraimidis and
+// Spirakis: sort by an exponential time divided by the weight).
+func (p *picker) shuffled() []*pclient.Account {
+	at := make(map[*pclient.Account]float64, len(p.accounts))
+	prev := 0.0
+	for i, a := range p.accounts {
+		w := 1.0
+		if p.upTo != nil {
+			w, prev = p.upTo[i]-prev, p.upTo[i]
+		}
+		at[a] = rand.ExpFloat64() / w // +Inf, last, without weight
+	}
+	out := slices.Clone(p.accounts)
+	slices.SortFunc(out, func(a, b *pclient.Account) int { return cmp.Compare(at[a], at[b]) })
+	return out
+}
+
 // runColdCreates sends one createRecord to each of cfg.n accounts (0: all), in
 // random order, and then ends the run. After a fresh start it is the first
 // write of each, so it costs what a server needs to open a repo.
 func (lg *loadgen) runColdCreates(ctx context.Context) {
 	<-lg.measuring
-	order := rand.Perm(len(lg.normal))
+	order := lg.any.shuffled()
 	if lg.cfg.n > 0 && lg.cfg.n < len(order) {
 		order = order[:lg.cfg.n]
 	}
@@ -64,6 +84,6 @@ func (lg *loadgen) runColdCreates(ctx context.Context) {
 			return
 		}
 		// Not ctx: the last requests of the others must not be cut off.
-		lg.createRecord(context.WithoutCancel(ctx), r, lg.normal[order[i]])
+		lg.createRecord(context.WithoutCancel(ctx), r, order[i])
 	})
 }
