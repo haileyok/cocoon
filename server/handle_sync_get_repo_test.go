@@ -14,6 +14,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/carutil"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/sqlite_blockstore"
 	"github.com/jcalabro/atmos/cbor"
@@ -190,10 +191,6 @@ func fillRepo(t *testing.T, s *Server, did string, n int) {
 func TestGetRepoReadDoesNotWaitForTheClient(t *testing.T) {
 	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
 		fillRepo(t, s, acct.Did, 300) // more than a connection buffers
-		db, err := s.db.Client().DB()
-		if err != nil {
-			t.Fatal(err)
-		}
 		srv := httptest.NewServer(s.echo)
 		defer srv.Close()
 		res, err := http.Get(srv.URL + "/xrpc/com.atproto.sync.getRepo?did=" + acct.Did)
@@ -201,7 +198,7 @@ func TestGetRepoReadDoesNotWaitForTheClient(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer res.Body.Close()
-		for deadline := time.Now().Add(10 * time.Second); db.Stats().InUse > 0; time.Sleep(5 * time.Millisecond) {
+		for deadline := time.Now().Add(10 * time.Second); readsOpen(t, s) > 0; time.Sleep(5 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatal("the read is still open while the client takes nothing")
 			}
@@ -227,14 +224,77 @@ func TestGetRepoClientGone(t *testing.T) {
 		}
 		cancel()
 		car.stop()
-		db, err := s.db.Client().DB()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if n := db.Stats().InUse; n != 0 {
+		if n := readsOpen(t, s); n != 0 {
 			t.Fatalf("%d connections still in use", n)
 		}
 	})
+}
+
+// readsOpen is how many connections are in use, the driver's and those of exports.
+func readsOpen(t *testing.T, s *Server) int {
+	t.Helper()
+	conns, err := s.db.Client().DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := conns.Stats().InUse
+	if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok {
+		n += pool.Streaming()
+	}
+	return n
+}
+
+// An export that comes when as many run as have connections of their own doesn't wait for
+// them. It goes through the driver, and sends the same.
+func TestExportBesideManyOthers(t *testing.T) {
+	s, did := busyRepo(t, 40)
+	fillRepo(t, s, did, 3)
+	large := append(make([]byte, 1100<<10), 1)
+	if err := sqlite_blockstore.New(t.Context(), did, s.db).AtRev("2222222222222").PutMany([]carutil.Block{{CID: cbor.ComputeCID(cbor.CodecRaw, large), Data: large}}); err != nil {
+		t.Fatal(err)
+	}
+	sinces, _ := sincesOf(t, s, did)
+	export := func(since string, own bool) []byte {
+		t.Helper()
+		pool, conns := s.db.Client().ConnPool.(*db.SQLitePool), 0
+		var b bytes.Buffer
+		if err := s.writeRepoCAR(t.Context(), &writeHook{w: &b, at: 5, fn: func() { conns = pool.Stats().InUse }}, did, since); err != nil {
+			t.Fatal(err)
+		}
+		// With another since, the row of recent blocks can be all it needs.
+		if got := conns == 0; since == "" && got != own {
+			t.Errorf("since %q the driver has %d connections in use; one of its own: %v", since, conns, own)
+		}
+		return b.Bytes()
+	}
+	for _, packed := range []bool{false, true} {
+		if packed {
+			mustPack(t, s, did, 10, false, 1)
+		}
+		var want [][]byte
+		for _, since := range sinces {
+			want = append(want, export(since, true))
+		}
+		var others []*sqliteread.Stream
+		for range db.Streams {
+			other, err := s.db.ReadStream(t.Context(), repoCARStreams[carForm{}], did, did)
+			if err != nil || other == nil {
+				t.Fatal(other, err)
+			}
+			others = append(others, other)
+		}
+		for i, since := range sinces {
+			if !bytes.Equal(export(since, false), want[i]) {
+				t.Errorf("since %q it sends something else", since)
+			}
+		}
+		for _, other := range others {
+			other.Close()
+		}
+	}
+	if n := readsOpen(t, s); n != 0 {
+		t.Errorf("%d connections still in use", n)
+	}
 }
 
 // When reading fails after part of the repo was sent, the client must not take

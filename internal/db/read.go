@@ -169,6 +169,16 @@ func (p *SQLitePool) HasReader() bool {
 	return p.readers != nil
 }
 
+// Streaming is how many streams of ReadStream are open.
+func (p *SQLitePool) Streaming() int {
+	p.readerMu.RLock()
+	defer p.readerMu.RUnlock()
+	if p.streams == nil {
+		return 0
+	}
+	return p.streams.InUse()
+}
+
 // closeReaders closes the connections for ReadAll, ReadAhead and ReadStream, for good.
 func (p *SQLitePool) closeReaders() {
 	p.readerMu.Lock()

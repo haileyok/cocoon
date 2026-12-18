@@ -208,6 +208,9 @@ func (p *Pool) put(c *conn, broken bool) {
 	<-p.sem
 }
 
+// InUse is how many connections are taken.
+func (p *Pool) InUse() int { return len(p.sem) }
+
 // sweep closes the connections that nobody used for a while.
 func (p *Pool) sweep() {
 	p.mu.Lock()
