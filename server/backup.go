@@ -117,8 +117,9 @@ func (s *Server) backup(ctx context.Context, logger *slog.Logger) (key string, s
 	defer closeFile()
 
 	// The snapshot reads the tables in the order of their keys, so nearly each page
-	// is somewhere else on the disk. No rush: requests come first here.
-	s.preload(ctx, logger, nil)
+	// is somewhere else on the disk. Most of the file is cached here: see
+	// preloadBefore. No rush for the rest: requests come first.
+	s.preload(ctx, logger, false, nil)
 
 	// Report snapshot errors here so GORM doesn't log shutdown as a SQL error.
 	snapshot := s.db.Client().Session(&gorm.Session{Context: ctx, Logger: gormlogger.Discard})
@@ -344,6 +345,9 @@ func (s *Server) backupRoutine(ctx context.Context) {
 		next = next.Add(backupInterval)
 	}
 	for {
+		if time.Until(next) > 0 {
+			s.preloadBefore(ctx, logger, next)
+		}
 		select {
 		case <-ctx.Done():
 			return

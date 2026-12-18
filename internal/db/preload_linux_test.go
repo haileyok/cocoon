@@ -114,8 +114,8 @@ func TestPreloadKeepsLocks(t *testing.T) {
 			return c.room, nil
 		}
 		writeFor(t, p, 4, 100*time.Millisecond)
-		got, err := Preload(c.ctx, p.DB, nil)
-		if !errors.Is(err, c.err) || got.Done != c.done {
+		got, err := Preload(c.ctx, p.DB, func() Pace { return Tenth })
+		if !errors.Is(err, c.err) || got.Done != c.done || c.done && (got.Paused < got.Took/2 || got.Paused >= got.Took) {
 			t.Errorf("%s: %+v, %v", name, got, err)
 		}
 		out, err := walChild(t, path, "lock")
