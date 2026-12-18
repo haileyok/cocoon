@@ -17,6 +17,12 @@ type OauthParResponse struct {
 	RequestURI string `json:"request_uri"`
 }
 
+// addAuthorizationRequestSQL adds the request that PAR accepted. gorm's Create would take
+// the turn to write for three statements, and build this one while it has it.
+const addAuthorizationRequestSQL = "INSERT INTO oauth_authorization_requests " +
+	"(created_at, updated_at, client_id, client_auth, parameters, expires_at, session_version, ip, request_id) " +
+	"VALUES (?, ?, ?, ?, ?, ?, 0, '', ?)"
+
 func (s *Server) handleOauthPar(e echo.Context) error {
 	ctx := e.Request().Context()
 	logger := s.logger.With("name", "handleOauthPar")
@@ -92,15 +98,8 @@ func (s *Server) handleOauthPar(e echo.Context) error {
 	eat := time.Now().Add(constants.ParExpiresIn)
 	id := oauth.GenerateRequestId()
 
-	authRequest := &provider.OauthAuthorizationRequest{
-		RequestId:  id,
-		ClientId:   client.Metadata.ClientID,
-		ClientAuth: *clientAuth,
-		Parameters: *authParams,
-		ExpiresAt:  eat,
-	}
-
-	if err := s.db.Create(ctx, authRequest, nil).Error; err != nil {
+	now := time.Now()
+	if err := s.db.Exec(ctx, addAuthorizationRequestSQL, nil, now, now, client.Metadata.ClientID, *clientAuth, *authParams, eat, id).Error; err != nil {
 		return oauthError(e, logger, "error creating auth request in db", err)
 	}
 
