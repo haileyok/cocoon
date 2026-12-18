@@ -306,7 +306,7 @@ func TestOauthTokenRefreshRotation(t *testing.T) {
 			// The replaying caller disconnects as revocation starts.
 			replayCtx, cancelReplay := context.WithCancel(ctx)
 			defer cancelReplay()
-			if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("cancel-replay", func(tx *gorm.DB) {
+			if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("cancel-replay", func(tx *gorm.DB) {
 				if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM oauth_tokens") {
 					cancelReplay()
 				}
@@ -317,7 +317,7 @@ func TestOauthTokenRefreshRotation(t *testing.T) {
 			s.echo.ServeHTTP(w, authorizationCodeRequest(t, s, url.Values{
 				"client_id": {auth.ClientId}, "grant_type": {"refresh_token"}, "refresh_token": {token.RefreshToken},
 			}).WithContext(replayCtx))
-			if err := s.db.Client().Callback().Raw().Remove("cancel-replay"); err != nil {
+			if err := watched(s.db.Client()).Callback().Raw().Remove("cancel-replay"); err != nil {
 				t.Fatal(err)
 			}
 			assertInvalidGrant(t, w)
@@ -602,7 +602,7 @@ func TestOauthRefreshAccountLookupDisconnectKeepsSession(t *testing.T) {
 	reqCtx, disconnect := context.WithCancel(t.Context())
 	defer disconnect()
 	var reached atomic.Bool
-	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("disconnect-at-account-lookup", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("disconnect-at-account-lookup", func(tx *gorm.DB) {
 		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos") && reached.CompareAndSwap(false, true) {
 			disconnect()
 		}

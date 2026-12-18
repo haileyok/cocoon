@@ -191,7 +191,7 @@ func TestRecordsSincePlan(t *testing.T) {
 		args  []any
 	}
 	var ran []statement
-	if err := f.s.db.Client().Callback().Row().After("gorm:row").Register("test:capture", func(tx *gorm.DB) {
+	if err := watched(f.s.db.Client()).Callback().Row().After("gorm:row").Register("test:capture", func(tx *gorm.DB) {
 		ran = append(ran, statement{tx.Statement.SQL.String(), tx.Statement.Vars})
 	}); err != nil {
 		t.Fatal(err)

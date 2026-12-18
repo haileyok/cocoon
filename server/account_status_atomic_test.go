@@ -62,7 +62,7 @@ func TestAccountStatusChangesWithItsEvents(t *testing.T) {
 				switch fault {
 				case "client gone":
 					// Just after the status is written.
-					if err := s.db.Client().Callback().Raw().After("gorm:raw").Register("test:disconnect", func(tx *gorm.DB) {
+					if err := watched(s.db.Client()).Callback().Raw().After("gorm:raw").Register("test:disconnect", func(tx *gorm.DB) {
 						if strings.HasPrefix(tx.Statement.SQL.String(), "UPDATE repos SET") {
 							cancel()
 						}

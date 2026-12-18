@@ -91,7 +91,7 @@ func TestRepoWriteAtomicity(t *testing.T) {
 					"CREATE TRIGGER fail_atomic AFTER INSERT ON " + table + " BEGIN INSERT INTO atomic_guard VALUES (1); END",
 				}
 			case "cancel":
-				if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("cancel-atomic-head", func(tx *gorm.DB) {
+				if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("cancel-atomic-head", func(tx *gorm.DB) {
 					if tx.Statement.SQL.String() == "UPDATE repos SET root = ?, rev = ? WHERE did = ?" {
 						cancel()
 					}
@@ -137,7 +137,7 @@ func TestRepoWriteAtomicity(t *testing.T) {
 					t.Fatal(err)
 				}
 				if failure == "cancel" {
-					if err := s.db.Client().Callback().Raw().Remove("cancel-atomic-head"); err != nil {
+					if err := watched(s.db.Client()).Callback().Raw().Remove("cancel-atomic-head"); err != nil {
 						t.Fatal(err)
 					}
 				}

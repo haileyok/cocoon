@@ -791,10 +791,10 @@ func TestOauthCodeExchangeConcurrentValidExchanges(t *testing.T) {
 			}
 		}
 	}
-	if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("hold-code-consume", hold); err != nil {
+	if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("hold-code-consume", hold); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("hold-code-consume", hold); err != nil {
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("hold-code-consume", hold); err != nil {
 		t.Fatal(err)
 	}
 	// Whoever consumes the code waits in scope resolution until the other has
@@ -862,7 +862,7 @@ func TestOauthCodeExchangeFailedCheckConsumesAfterDisconnect(t *testing.T) {
 	exchange := seedExchangeCodes(t, s, account, nil, "disconnect-code")
 	reqCtx, disconnect := context.WithCancel(t.Context())
 	defer disconnect()
-	if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("disconnect-before-consume", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("disconnect-before-consume", func(tx *gorm.DB) {
 		if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM oauth_authorization_requests") {
 			disconnect()
 		}
@@ -899,7 +899,7 @@ func TestOauthCodeExchangeAccountLookup(t *testing.T) {
 				}
 			case "lookup error", "client disconnect":
 				// Fail the first account lookup only.
-				if err := s.db.Client().Callback().Row().Before("gorm:row").Register("fail-account-lookup", func(tx *gorm.DB) {
+				if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("fail-account-lookup", func(tx *gorm.DB) {
 					if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos") || !failed.CompareAndSwap(false, true) {
 						return
 					}
@@ -968,7 +968,7 @@ func TestOauthCodeExchangeDisconnectBeforeConsumeKeepsCode(t *testing.T) {
 	reqCtx := &goneCtx{Context: context.Background()}
 	// The client goes away once the last check that reads the database, the
 	// account lookup, has run.
-	if err := s.db.Client().Callback().Row().After("gorm:row").Register("gone-after-account-lookup", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Row().After("gorm:row").Register("gone-after-account-lookup", func(tx *gorm.DB) {
 		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos") && tx.Statement.Context == context.Context(reqCtx) {
 			reqCtx.gone.Store(true)
 		}
@@ -1036,10 +1036,10 @@ func TestOauthCodeExchangeLostRaceRevokesSession(t *testing.T) {
 					}
 				}
 			}
-			if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("hold-code-consume", hold); err != nil {
+			if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("hold-code-consume", hold); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.db.Client().Callback().Row().Before("gorm:row").Register("hold-code-consume", hold); err != nil {
+			if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("hold-code-consume", hold); err != nil {
 				t.Fatal(err)
 			}
 			reqCtx, disconnect := context.WithCancel(ctx)

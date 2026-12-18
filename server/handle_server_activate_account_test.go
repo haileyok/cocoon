@@ -108,7 +108,7 @@ func TestAccountStatusWaitsForRepoWrite(t *testing.T) {
 			c, w := newRequestContext("POST", "/", "{}", nil)
 			c.Set("repo", repo)
 			paused, resume := make(chan struct{}), make(chan struct{})
-			if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("pause-head", func(tx *gorm.DB) {
+			if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("pause-head", func(tx *gorm.DB) {
 				if tx.Statement.SQL.String() == "UPDATE repos SET root = ?, rev = ? WHERE did = ?" {
 					close(paused)
 					<-resume
@@ -235,7 +235,7 @@ func countDIDFetches(t *testing.T, s *Server, account *testAccount) *atomic.Int3
 func onReloadUnderLock(t *testing.T, s *Server, change func()) {
 	t.Helper()
 	loads := 0
-	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("change-before-reload", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("change-before-reload", func(tx *gorm.DB) {
 		if strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos r") {
 			if loads++; loads == 2 {
 				change()
@@ -321,12 +321,12 @@ func TestActivateAccountFetchesDIDOnce(t *testing.T) {
 func TestActivateAccountFailsWholeWhenStatusReadFails(t *testing.T) {
 	s, account, persister, c, w := activationTestServer(t)
 	updated := false
-	if err := s.db.Client().Callback().Raw().After("gorm:raw").Register("saw-update", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Raw().After("gorm:raw").Register("saw-update", func(tx *gorm.DB) {
 		updated = updated || strings.HasPrefix(tx.Statement.SQL.String(), "UPDATE repos SET deactivated")
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("fail-status-read", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("fail-status-read", func(tx *gorm.DB) {
 		if updated {
 			_ = tx.AddError(errors.New("injected status read failure"))
 		}
@@ -339,7 +339,7 @@ func TestActivateAccountFailsWholeWhenStatusReadFails(t *testing.T) {
 	if !updated || w.Code != 500 {
 		t.Fatalf("activation: %d %s (status written: %t)", w.Code, w.Body.String(), updated)
 	}
-	if err := s.db.Client().Callback().Row().Remove("fail-status-read"); err != nil {
+	if err := watched(s.db.Client()).Callback().Row().Remove("fail-status-read"); err != nil {
 		t.Fatal(err)
 	}
 	if !mustRepoActor(t, s, account.Did).Repo.Deactivated {
@@ -363,7 +363,7 @@ func TestActivateAccountFailsWholeWhenStatusReadFails(t *testing.T) {
 func TestActivateAccountRechecksTakedownUnderLock(t *testing.T) {
 	s, account, _, c, w := activationTestServer(t)
 	loads := 0
-	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("takedown-before-reload", func(tx *gorm.DB) {
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("takedown-before-reload", func(tx *gorm.DB) {
 		if !strings.HasPrefix(tx.Statement.SQL.String(), "SELECT r.*, a.* FROM repos r") {
 			return
 		}

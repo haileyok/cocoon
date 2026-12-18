@@ -70,7 +70,7 @@ func TestSyncGetRecordWriteAfterHeadRead(t *testing.T) {
 				case <-time.After(500 * time.Millisecond):
 				}
 			}
-			if err := s.db.Client().Callback().Row().Before("gorm:row").Register("test:write_before_first_block", cb); err != nil {
+			if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("test:write_before_first_block", cb); err != nil {
 				t.Fatal(err)
 			}
 			armed.Store(true)
@@ -159,7 +159,7 @@ func TestSyncGetRecordRepoDeletedMidRequest(t *testing.T) {
 			}
 		}
 	}
-	if err := s.db.Client().Callback().Row().Before("gorm:row").Register("test:delete_before_first_block", cb); err != nil {
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("test:delete_before_first_block", cb); err != nil {
 		t.Fatal(err)
 	}
 	armed.Store(true)
