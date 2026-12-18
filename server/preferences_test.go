@@ -280,10 +280,11 @@ func TestReplacePreferencesConcurrently(t *testing.T) {
 			s := newTestServer(t)
 			if backend == "postgres" {
 				pg := postgresTestDB(t)
-				if err := pg.AutoMigrate(&models.Actor{}, &models.Repo{}); err != nil {
+				if err := pg.AutoMigrate(&models.Actor{}, &models.Repo{}, &models.EventRecord{}); err != nil {
 					t.Fatal(err)
 				}
 				s.db = db.NewDB(pg)
+				s.evtman = s.newTestEvtman(t) // they are stored through it
 			}
 			did := s.createTestAccount(t, "race.pds.test").Did
 			for i := range 100 {
