@@ -72,6 +72,9 @@ func TestSetFlood(t *testing.T) {
 	for i := range n {
 		s.Add(key(i))
 	}
+	if got := s.Len(); got != bytes/32 {
+		t.Errorf("Len is %d, want %d", got, bytes/32)
+	}
 	if got := len(s.rows) * rowBytes; got > bytes {
 		t.Errorf("%d bytes, want at most %d", got, bytes)
 	}

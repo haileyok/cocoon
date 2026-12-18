@@ -18,10 +18,10 @@ import (
 // signature. It returns the answer.
 func answersWithout(t *testing.T, s *Server, call func() xres) xres {
 	t.Helper()
-	with, sessions, credentials := call(), s.sessionSigs, s.credentialSigs
-	s.sessionSigs, s.credentialSigs = nil, nil
+	with, sessions, credentials, requests := call(), s.sessionSigs, s.credentialSigs, s.requestSigs
+	s.sessionSigs, s.credentialSigs, s.requestSigs = nil, nil, nil
 	without := call()
-	s.sessionSigs, s.credentialSigs = sessions, credentials
+	s.sessionSigs, s.credentialSigs, s.requestSigs = sessions, credentials, requests
 	if with.status != without.status || string(with.raw) != string(without.raw) {
 		t.Errorf("%d %s, want %d %s as with no signature remembered", with.status, with.raw, without.status, without.raw)
 	}
@@ -206,10 +206,16 @@ func TestRememberedSpaceCredential(t *testing.T) {
 			sp := createSpace(t, r.alice, spaceOpts{members: []*actor{r.bob}})
 			mustOK(t, doWrite(r.bob, sp, writeOpts{}))
 			cred := credentialFor(t, r.bob, r.pds1, sp)
+			headers := cred.headers(t, r.bob.did) // signed once, as the reference's client does
 			call := func() xres {
-				return cred.get(t, r.pds2, "com.atproto.space.listRecords", map[string]string{"space": sp, "repo": r.bob.did})
+				return r.pds2.get("com.atproto.space.listRecords", map[string]string{"space": sp, "repo": r.bob.did}, headers)
 			}
+			requests := r.pds2.s.requestSigs.Len()
 			mustOK(t, call())
+			mustOK(t, call())
+			if got := r.pds2.s.requestSigs.Len(); got != requests+1 {
+				t.Fatalf("%d signatures of requests remembered, want one more than %d", got, requests)
+			}
 			tok, err := space.ParseSpaceToken(space.TokenCredential, cred.credential)
 			if err != nil {
 				t.Fatal(err)
@@ -224,6 +230,41 @@ func TestRememberedSpaceCredential(t *testing.T) {
 			}
 		})
 	}
+
+	// Headers that are sent again are good for what they were signed for, and
+	// for nothing else.
+	t.Run("the request's headers for something else", func(t *testing.T) {
+		sp := createSpace(t, r.alice, spaceOpts{skey: "one", members: []*actor{r.bob}})
+		another := createSpace(t, r.alice, spaceOpts{skey: "another", members: []*actor{r.bob}})
+		mustOK(t, doWrite(r.bob, sp, writeOpts{}))
+		mustOK(t, doWrite(r.bob, another, writeOpts{}))
+		cred, other := credentialFor(t, r.bob, r.pds1, sp), credentialFor(t, r.bob, r.pds1, another)
+		headers := cred.headers(t, r.bob.did)
+		get := func(params, headers map[string]string) xres {
+			return answersWithout(t, r.pds2.s, func() xres { return r.pds2.get("com.atproto.space.listRecords", params, headers) })
+		}
+		params := map[string]string{"space": sp, "repo": r.bob.did}
+		mustOK(t, get(params, headers))
+		mustOK(t, get(params, headers))
+		with := func(name, value string) map[string]string {
+			h := maps.Clone(headers)
+			h[name] = value
+			return h
+		}
+		for name, res := range map[string]xres{
+			"another space":                get(map[string]string{"space": another, "repo": r.bob.did}, headers),
+			"another repo":                 get(map[string]string{"space": sp, "repo": r.alice.did}, headers),
+			"another credential":           get(map[string]string{"space": another, "repo": r.bob.did}, with("authorization", other.headers(t, r.bob.did)["authorization"])),
+			"another audience":             get(params, with("atproto-space-audience", r.alice.did)),
+			"a signature for someone else": get(params, with("signature", cred.headers(t, r.alice.did)["signature"])),
+			"a signature by another's key": get(params, with("signature", other.headers(t, r.bob.did)["signature"])),
+			"no signature":                 get(params, with("signature", "")),
+		} {
+			if res.status == 200 {
+				t.Errorf("%s: served: %s", name, res.raw)
+			}
+		}
+	})
 
 	// A token that is used once has no use for a place in the table.
 	t.Run("a delegation token", func(t *testing.T) {
