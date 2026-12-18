@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The table that counts first: cocoon beside the
-# reference, each with all its threads on the same CORES cores of this machine, whose
-# sibling threads stay idle. The load generator, the AppView and the PLC directory run on others.
+# reference, each with all its threads on the same CORES cores of this machine: those that
+# others used least in the minute before. Nothing of ours runs on their sibling threads. The load generator, the AppView and the PLC directory run on others.
 #
 #   perf/onecore.sh TAG ROUNDS LABEL=BINARY...        inside bench.sh; labels full* run with SYNCHRONOUS_FULL
 #   perf/onecore.sh one-dd8e 2 new=$B/next-dd8e full=$B/next-dd8e
@@ -24,7 +24,7 @@
 #   TRIAL    1 for a try outside the queue, in memory on the shared cores: its figures mean nothing
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ $# -ge 3 ]] || { sed -n 2,27p "$0"; exit 2; }
+[[ $# -ge 3 ]] || { sed -n 2,28p "$0"; exit 2; }
 tag=$1 rounds=$2; shift 2
 cores=${CORES:-1}
 export PERF_DIR=${ONE_DIR:-$HOME/cocoon-perf/passthrough/one}
@@ -33,7 +33,8 @@ if [[ ${TRIAL:-} ]]; then
 	export NET_MOUNTS=/dev/shm/cocoon-passthrough:/dev/shm/cocoon-passthrough
 else
 	[[ -n ${COCOON_BENCH:-} ]] || { echo "only inside bench.sh, or with TRIAL=1" >&2; exit 1; }
-	export CPUS=12-$((11 + cores)) LOAD_CPUS=$((12 + (cores > 2 ? cores : 2)))-23,$((36 + (cores > 2 ? cores : 2)))-47 NET_NAME=onecore
+	read -r CPUS LOAD_CPUS < <(perf/quietcores.sh "$cores" 60 12-23)
+	export CPUS LOAD_CPUS NET_NAME=onecore
 fi
 export RUN_DIR=$PERF_DIR/run DUR=${DUR:-4s} WARMUP=${WARMUP:-1s} FROM=${FROM:-1}
 mkdir -p "$PERF_DIR/bin" "$PERF_DIR/snapshots"

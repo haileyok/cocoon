@@ -7,11 +7,26 @@ the line in the middle. If they never do, it has every round and says so.
 
 A line with a fixed number of requests that has to read from the disk counts only in rounds in
 which every build read what it does in its other rounds, within 5%. Otherwise the kernel took
-pages back in between, and the runs didn't do the same work."""
+pages back in between, and the runs didn't do the same work.
+
+A run counts only if the sibling threads of the server's cores were at most 10% busy. CPU time
+per request, and what is made of it, comes from all such runs, also in rounds whose rates don't
+count: others on the machine change it far less than the rate."""
 import collections, glob, json, math, os, statistics, sys
 
 d, ref = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "ref"
 runs, order, rounds, builds = collections.defaultdict(list), [], collections.defaultdict(dict), []
+allRuns, beside = collections.defaultdict(list), {}
+machine = collections.defaultdict(list)
+if os.path.exists(d + "/machine.tsv"):
+    for line in open(d + "/machine.tsv"):
+        what, *rest = line.rstrip("\n").split("\t")
+        label, name, clients, rep = what.split(",")
+        rest = [float(x or 0) for x in rest]
+        machine[int(rep)].append(rest)
+        if len(rest) > 8:
+            beside[label, name, int(clients), int(rep)] = rest[8]
+busy = lambda k, rep: beside.get((k[2], k[0], k[1], rep), 0) > 10
 for f in sorted(glob.glob(d + "/*.json"), key=os.path.getmtime):
     label, name, clients, rep = os.path.basename(f)[:-5].split(",")
     rounds[int(rep)][name, int(clients), label] = json.load(open(f))
@@ -24,23 +39,20 @@ labels = sorted(builds, key=lambda l: (l != ref, l))
 # Which rounds were steady?
 first = next((l for l in builds if l not in (ref, "refgc", "same") and not l.endswith("again")), None)
 pairs = [(first if l == "same" else l[:-5], l) for l in builds if l == "same" or l.endswith("again")]
-machine = collections.defaultdict(list)
-if os.path.exists(d + "/machine.tsv"):
-    for line in open(d + "/machine.tsv"):
-        what, *rest = line.rstrip("\n").split("\t")
-        machine[int(what.rsplit(",", 1)[1])].append([float(x or 0) for x in rest])
 rate = lambda j: (j.get("extra") or {}).get("fanout.deliveriesPerSec") or j["okPerSec"]
 steady, about = [], []
-for rep, js in sorted(rounds.items()):
+for rep, all_ in sorted(rounds.items()):
+    js = {k: j for k, j in all_.items() if not busy(k, rep)}
     off = [math.log(rate(js[n, c, b]) / rate(js[n, c, a])) for a, b in pairs for n, c in order if rate(js.get((n, c, a)) or {"okPerSec": 0}) and rate(js.get((n, c, b)) or {"okPerSec": 0})]
     mean, middle = (statistics.mean(off), statistics.median(map(abs, off))) if off else (0, 0)
     good = bool(off) and abs(mean) <= math.log(1.05) and middle <= math.log(1.1)
     if good:
         steady.append(rep)
     of = lambda i: [m[i] for m in machine.get(rep, []) if i < len(m)]
-    shown = [f"{statistics.median(of(i)):.{n}f} ({max(of(i)):.{n}f})" if of(i) else "" for i, n in ((1, 0), (3, 0), (5, 2), (6, 0))]
+    shown = [f"{statistics.median(of(i)):.{n}f} ({max(of(i)):.{n}f})" if of(i) else "" for i, n in ((1, 0), (3, 0), (5, 2), (6, 0), (8, 0))]
+    cpu = [math.log(js[n, c, b]["server"]["cpuMsPerOp"] / js[n, c, a]["server"]["cpuMsPerOp"]) for a, b in pairs for n, c in order if (n, c, a) in js and (n, c, b) in js]
     clock = f"{statistics.median(of(2)):.0f} ({min(of(2)):.0f})" if of(2) else ""
-    about.append(f"| {rep} | {shown[0]} | {clock} | {shown[1]} | {shown[2]} | {shown[3]} | " + (f"{math.exp(mean):.2f} | {math.expm1(middle) * 100:.0f} | {'yes' if good else 'no'} |" if off else "| | |"))
+    about.append(f"| {rep} | {shown[0]} | {clock} | {shown[1]} | {shown[2]} | {shown[3]} | {shown[4]} | {sum(busy(k, rep) for k in all_)} of {len(all_)} | {f'{math.exp(statistics.mean(cpu)):.2f}' if cpu else ''} | " + (f"{math.exp(mean):.2f} | {math.expm1(middle) * 100:.0f} | {'yes' if good else 'no'} |" if off else "| | |"))
 counted = steady or sorted(rounds)
 uneven = {}
 for name, clients, label in {k for js in rounds.values() for k in js}:
@@ -51,26 +63,34 @@ for name, clients, label in {k for js in rounds.values() for k in js}:
     for rep, j in js.items():
         if usual > 20 and abs(j["server"]["diskReadMB"] / usual - 1) > 0.05:
             uneven.setdefault((rep, name, clients), []).append(f"{label} read {j['server']['diskReadMB']:.0f} MB, usually {usual:.0f}")
-for rep in counted:
+for rep in sorted(rounds):
     for k, j in rounds[rep].items():
-        if (rep, *k[:2]) not in uneven:
-            runs[k].append(j)
+        if (rep, *k[:2]) not in uneven and not busy(k, rep):
+            allRuns[k].append(j)
+            if rep in counted:
+                runs[k].append(j)
+weak = set()  # what has no run that counts, and is shown with those that don't
+for k in {k for js in rounds.values() for k in js}:
+    if not runs[k]:
+        weak.add(k)
+        runs[k] = list(allRuns[k]) or [rounds[rep][k] for rep in sorted(rounds) if k in rounds[rep]]
+        allRuns[k] = allRuns[k] or runs[k]
 
 
-def figures(js):
-    med = lambda f: statistics.median([f(j) for j in js])
+def figures(js, allJs):
+    med = lambda f, js=js: statistics.median([f(j) for j in js])
     out = dict(
         rate=med(lambda j: j["okPerSec"]),
         p50=med(lambda j: j["all"]["p50ms"]),
         p99=med(lambda j: j["all"]["p99ms"]),
         max=med(lambda j: j["all"]["maxMs"]),
-        cpu=med(lambda j: j["server"]["cpuMsPerOp"]),
+        cpu=med(lambda j: j["server"]["cpuMsPerOp"], allJs),
         cores=med(lambda j: j["server"]["cpuCores"]),
         kb=med(lambda j: j["all"]["mbPerSec"] * 1000 / max(j["okPerSec"], 1e-9)),
         gc=med(lambda j: j["server"].get("gcCPUShare", 0)) * 100,
         rss=max(j["server"]["peakRSSMB"] for j in js),
         errors=sum(j["totalErrors"] for j in js),
-        n=len(js),
+        n=f"{len(js)} of {len(allJs)}",
     )
     rates = [j["okPerSec"] for j in js]
     out["spread"] = (max(rates) - min(rates)) / max(out["rate"], 1e-9) * 100
@@ -78,7 +98,7 @@ def figures(js):
 
 
 num = lambda x: f"{x:,.0f}" if x >= 100 else f"{x:.1f}" if x >= 10 else f"{x:.2f}" if x >= 0.1 else f"{x:.3f}"
-print("| request | clients | build | per s | times ref | CPU ms | CPU ratio | p50 ms | p99 ms | max ms | core busy | KB an answer | GC % | spread % | runs |")
+print("| request | clients | build | per s | times ref | CPU ms | CPU ratio | p50 ms | p99 ms | max ms | core busy | KB an answer | GC % | spread % | runs for the rate, for the CPU time |")
 print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 errors = []
 fans = [k for k in order if any("fanout.deliveriesPerSec" in (j.get("extra") or {}) for l in labels for j in runs.get((*k, l), []))]
@@ -86,18 +106,18 @@ for name, clients in order:
     if (name, clients) in fans:
         continue
     base = runs.get((name, clients, ref))
-    base = base and figures(base)
+    base = base and figures(base, allRuns[name, clients, ref])
     for l in labels:
         js = runs.get((name, clients, l))
         if not js:
             continue
         try:
-            f = figures(js)
+            f = figures(js, allRuns[name, clients, l])
         except (ValueError, ZeroDivisionError, KeyError) as e:
             print(f"| {name} | {clients} | {l} | nothing ({e!r}) |" + " |" * 11)
             continue
         ratio = lambda a, b: f"**{a / b:.1f}**" if base and l != ref and a and b else ""
-        print(f"| {name} | {clients} | {l} | {num(f['rate'])} | {ratio(f['rate'], base and base['rate'])} | {num(f['cpu'])} | {ratio(base['cpu'], f['cpu']) if base else ''} "
+        print(f"| {name} | {clients} | {l}{'*' if (name, clients, l) in weak else ''} | {num(f['rate'])} | {ratio(f['rate'], base and base['rate'])} | {num(f['cpu'])} | {ratio(base['cpu'], f['cpu']) if base else ''} "
               f"| {num(f['p50'])} | {num(f['p99'])} | {num(f['max'])} | {f['cores']:.2f} | {num(f['kb'])} | {f['gc']:.1f} | {f['spread']:.0f} | {f['n']} |")
         if f["errors"]:
             errors.append(f"{name} {clients} {l}: {f['errors']} errors, " + str([m for j in js for o in j["ops"] for m in (o.get("errorMsgs") or {}).items()][:2]))
@@ -119,13 +139,15 @@ for name, clients in fans:
         errors += [f"{name} {l}: {j['totalErrors']} errors" for j in js if j["totalErrors"]]
 print()
 print("\n".join(errors) or "0 errors")
+if weak:
+    print("\n* No run of these counts, or only for the CPU time. Shown is what there is.")
 print("\nThe machine in each round: the median of all lines, and the worst.\n")
-print("| round | load | clock MHz | all disks write MB/s | ms a flush | MB read twice | same build, rate | differs by % in the line in the middle | counts |")
-print("|---|---|---|---|---|---|---|---|---|")
+print("| round | load | clock MHz | all disks write MB/s | ms a flush | MB read twice | siblings busy % | runs left out for that | same build, CPU time | same build, rate | differs by % in the line in the middle | counts |")
+print("|---|---|---|---|---|---|---|---|---|---|---|---|")
 print("\n".join(about))
 for (rep, name, clients), what in sorted(uneven.items()):
     print(f"\nNot counted: {name} with {clients} clients in round {rep}, {'; '.join(what)}.")
 if pairs and not steady:
-    print("\nNO ROUND WAS STEADY. The table has them all, and shows only large differences.")
+    print("\nNO ROUND WAS STEADY. The rates are from all of them, and show only large differences.")
 if not pairs:
     print("\nNo build ran twice, so nothing says which rounds to trust.")

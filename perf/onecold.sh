@@ -19,7 +19,8 @@ cd "$(dirname "$0")/.."
 tag=$1 rounds=$2; shift 2
 cores=${CORES:-1} S=$HOME/cocoon-perf/scale K=$HOME/cocoon-perf/perf-profile
 export PERF_DIR=${ONE_DIR:-$HOME/cocoon-perf/passthrough/one} NET_NAME=onecore LIVE_DIR=$S/live MEM_LIMIT=12G WRITE_MB=200
-export CPUS=12-$((11 + cores)) LOAD_CPUS=$((12 + (cores > 2 ? cores : 2)))-23,$((36 + (cores > 2 ? cores : 2)))-47
+read -r CPUS LOAD_CPUS < <(perf/quietcores.sh "$cores" 60 12-23)
+export CPUS LOAD_CPUS
 export RUN_DIR=$PERF_DIR/run DUR=400s WARMUP=0s FROM=${FROM:-1}
 mkdir -p "$PERF_DIR/bin" "$PERF_DIR/snapshots"
 for x in abstat appviewstub loadgen plcstub s3stub snapsync; do go build -o "$PERF_DIR/bin/$x" "./perf/$x"; done

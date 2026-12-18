@@ -13,7 +13,10 @@
 #   ONLY_<LABEL>  extended regular expression: that build runs only the lines whose name matches
 #   HOOK          command to run on each server when it has started, with LABEL as its argument
 #
-# RUN_DIR/results/TAG/machine.tsv says for each line what the whole machine did meanwhile.
+# RUN_DIR/results/TAG/machine.tsv says for each line what the whole machine did meanwhile:
+# LABEL,LINE,CLIENTS,ROUND, seconds, load, MHz, MB/s written to all disks, flushes a second,
+# ms a flush, MB that the server read twice, MB/s taken back from all page caches, how busy
+# the sibling threads of the server's cores were in %, and those cores.
 # A build that is there twice, the second time as same or LABELagain, tells lines.py which
 # rounds were steady enough to count.
 set -euo pipefail
@@ -31,11 +34,19 @@ pin=()
 
 # machine prints the load, the disks' sectors read and written, flushes and milliseconds spent
 # in them, pages that the server under a MEM_LIMIT had to read again as the kernel had taken
-# them back, pages taken back on the whole machine, all since the start, and the time.
+# them back, pages taken back on the whole machine, how long the server's cores and their
+# sibling threads were busy and there at all, each summed since the start, and the time.
+own=$(taskset -c "${CPUS:-0}" sh -c "sed -n 's/^Cpus_allowed_list:\t//p' /proc/self/status" | tr , '\n' | while IFS=- read -r a b; do seq "$a" "${b:-$a}"; done | paste -sd' ')
+siblings=$(for c in $own; do tr ',-' '\n' <"/sys/devices/system/cpu/cpu$c/topology/thread_siblings_list" | grep -vx "$c"; done | paste -sd' ')
 machine() {
 	awk '{ load = $1 } END { printf "%s ", load }' /proc/loadavg
 	awk '$3 ~ /^nvme[0-9]+n[0-9]+$/ { r += $6; w += $10; f += $19; ms += $20 } END { printf "%d %d %d %d ", r, w, f, ms }' /proc/diskstats
 	awk '$1 == "workingset_refault_file" { n = $2 } END { printf "%d ", n }' "/cgroup/perf-$(hostname)/memory.stat" 2>/dev/null || printf '0 '
+	awk -v own=" $own " -v siblings=" $siblings " '/^cpu[0-9]/ {
+		c = " " substr($1, 4) " "; b = $2 + $3 + $4 + $7 + $8 + $9; t = b + $5 + $6
+		if (index(siblings, c)) { sb += b; st += t }
+		if (index(own, c)) { ob += b; ot += t }
+	} END { printf "%d %d %d %d ", sb, st, ob, ot }' /proc/stat
 	awk '$1 == "pgsteal_kswapd" || $1 == "pgsteal_direct" { n += $2 } END { printf "%d ", n }' /proc/vmstat
 	date +%s.%N
 }
@@ -79,7 +90,9 @@ run() {
 			{ echo "[$label #$rep] ${part[0]} ${part[2]}: NOT MEASURED"; tail -2 "$RUN_DIR/line.log" | cut -c1-300; continue; }
 		wait "$clock"
 		awk -v OFS='\t' -v line="$label,${part[0]},${part[2]},$rep" -v clock="$(cat "$RUN_DIR/clock")" \
-			'{ s = $16 - $8; f = $12 - $4; print line, s, $9, clock, ($11 - $3) / 2048 / s, f / s, f ? ($13 - $5) / f : 0, ($14 - $6) / 256, ($15 - $7) / 256 / s }' \
+			'{ s = $24 - $12; f = $16 - $4
+				print line, s, $13, clock, ($15 - $3) / 2048 / s, f / s, f ? ($17 - $5) / f : 0, ($18 - $6) / 256, ($23 - $11) / 256 / s,
+					($20 == $8 ? 0 : 100 * ($19 - $7) / ($20 - $8)), ($22 == $10 ? 0 : 100 * ($21 - $9) / ($22 - $10)) }' \
 			<<<"$before $(machine)" >>"$OUT/machine.tsv"
 		grep '^==' "$RUN_DIR/line.log" | sed "s/^/[$label #$rep] ${part[0]} /" | cut -c1-200
 	done
