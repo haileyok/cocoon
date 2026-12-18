@@ -33,7 +33,7 @@ var blockStmts = []string{
 	"SELECT value FROM blocks WHERE did = ? AND cid = ?",
 	normalizeSQL(blockQueries[0].SQL()),
 	normalizeSQL(blockQueries[1].SQL()),
-	"UPDATE blocks SET rev = ?, value = ? WHERE did = ? AND cid = ? AND rev <> ?",
+	normalizeSQL(renewBlockSQL),
 	"DELETE FROM blocks WHERE did = ? AND cid IN ( ?) AND NOT EXISTS (SELECT 1 FROM repeated_records r WHERE r.did = blocks.did AND r.cid = blocks.cid)",
 }
 

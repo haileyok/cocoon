@@ -48,8 +48,13 @@ type repeatedRecords struct {
 	known map[cbor.CID]bool
 }
 
-// moveHeadSQL makes a commit the account's current one.
-const moveHeadSQL = "UPDATE repos SET root = ?, rev = ?, checked_rev = ? WHERE did = ?"
+// renewBlockSQL gives a block that was stored before the rev of the commit that
+// wrote it again.
+const renewBlockSQL = "UPDATE blocks SET rev = ?, value = ? WHERE did = ? AND cid = ? AND rev IS DISTINCT FROM ?"
+
+// moveHeadSQL makes a commit the account's current one. It takes the rev three
+// times.
+const moveHeadSQL = "UPDATE repos SET root = ?, rev = ?, checked_rev = ?, written_rev = ? WHERE did = ?"
 
 // execFunc runs a statement in the caller's transaction and returns how many rows
 // it changed.
@@ -109,7 +114,7 @@ func (c *repoChange) storeBlocks(exec execFunc) error {
 		if int64(len(c.blocks)-len(stored)) == inserted {
 			break // the others are new
 		}
-		n, err := exec("UPDATE blocks SET rev = ?, value = ? WHERE did = ? AND cid = ? AND rev IS DISTINCT FROM ?", c.rev, b.Data, c.did, b.CID.Bytes(), c.rev)
+		n, err := exec(renewBlockSQL, c.rev, b.Data, c.did, b.CID.Bytes(), c.rev)
 		if err != nil {
 			return err
 		}

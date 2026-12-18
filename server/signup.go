@@ -320,7 +320,7 @@ func (s *Server) storeNewAccount(ctx context.Context, in *signup, repo *models.R
 	if err != nil {
 		return nil, err
 	}
-	repo.Root, repo.Rev = genesis.root.Bytes(), genesis.rev
+	repo.Root, repo.Rev, repo.WrittenRev = genesis.root.Bytes(), genesis.rev, &genesis.rev
 	events, err := newAccountEvents(repo, in.handle, genesis)
 	if err != nil {
 		return nil, err
