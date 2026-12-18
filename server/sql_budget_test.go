@@ -146,8 +146,8 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.label.queryLabels":                {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/app.bsky.notification.registerPush":          {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/app.bsky.notification.unregisterPush":        {stmts: 1, locks: 0, loops: 0},
-	"POST /xrpc/com.atproto.repo.createRecord":               {stmts: 14, locks: 1, loops: 0}, // 12, reading nodes, keeping nodes
-	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":       {stmts: 16, locks: 1, loops: 0}, // and the record has the content of another: see storeBlocks
+	"POST /xrpc/com.atproto.repo.createRecord":               {stmts: 13, locks: 1, loops: 0}, // 11, reading nodes, keeping nodes
+	"POST /xrpc/com.atproto.repo.createRecord (OAuth)":       {stmts: 15, locks: 1, loops: 0}, // and the record has the content of another: see storeBlocks
 	"POST /xrpc/com.atproto.repo.createRecord (with a blob)": {stmts: 19, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.repo.putRecord (create)":         {stmts: 16, locks: 1, loops: 0}, // also with the content of another
 	"POST /xrpc/com.atproto.repo.putRecord (update)":         {stmts: 15, locks: 1, loops: 0}, // reads and drops the count of the old record's links
@@ -198,7 +198,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /oauth/authorize":                                         {stmts: 3, locks: 1, loops: 0},
 	"POST /oauth/authorize":                                        {stmts: 3, locks: 1, loops: 0},
 	"POST /oauth/authorize (reject)":                               {stmts: 2, locks: 1, loops: 0},
-	"POST /oauth/token (code)":                                     {stmts: 7, locks: 2, loops: 0},
+	"POST /oauth/token (code)":                                     {stmts: 9, locks: 2, loops: 0}, // with a BEGIN and COMMIT of the group that uses up the code
 	"POST /oauth/token (refresh)":                                  {stmts: 6, locks: 1, loops: 0},
 	"POST /oauth/revoke":                                           {stmts: 2, locks: 1, loops: 0},
 	"GET /account":                                                 {stmts: 3, locks: 0, loops: 0},
@@ -229,7 +229,7 @@ var sqlBudgets = map[string]sqlBudget{
 	"POST /xrpc/com.atproto.admin.updateAccountEmail":              {stmts: 4, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateAccountHandle":             {stmts: 8, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateAccountPassword":           {stmts: 9, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.admin.deleteAccount":                   {stmts: 125, locks: 29, loops: 3}, // a transaction for each step, the first of each table for one row
+	"POST /xrpc/com.atproto.admin.deleteAccount":                   {stmts: 126, locks: 29, loops: 3}, // a transaction for each step, the first of each table for one row
 	"POST /xrpc/com.atproto.server.createAppPassword":              {stmts: 2, locks: 1, loops: 0},
 	"GET /xrpc/com.atproto.server.listAppPasswords":                {stmts: 2, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.server.revokeAppPassword":              {stmts: 6, locks: 1, loops: 0},
@@ -260,11 +260,12 @@ var sqlBudgets = map[string]sqlBudget{
 	"GET /xrpc/com.atproto.admin.getSubjectStatus":                 {stmts: 1, locks: 0, loops: 0},
 	"POST /xrpc/com.atproto.admin.updateSubjectStatus":             {stmts: 11, locks: 1, loops: 0},
 	"POST /xrpc/com.atproto.server.requestAccountDelete":           {stmts: 4, locks: 1, loops: 0},
-	"POST /xrpc/com.atproto.server.deleteAccount":                  {stmts: 163, locks: 41, loops: 3},
+	"POST /xrpc/com.atproto.server.deleteAccount":                  {stmts: 164, locks: 41, loops: 3},
 	"timer: event retention, hourly":                               {stmts: 4, locks: 1, loops: 0}, // reads the pages first, then a transaction that measures how long it has the lock
 	"timer: OAuth tokens, hourly":                                  {stmts: 9, locks: 2, loops: 0}, // three queries for each 1000 sessions, a transaction for each step
 	"timer: OAuth authorization requests, hourly":                  {stmts: 1, locks: 1, loops: 0},
 	"timer: space notification retries, every 10s":                 {stmts: 2, locks: 0, loops: 0},
 	"timer: spaces migration, every minute":                        {stmts: 2, locks: 0, loops: 0},
+	"timer: a start, until it listens":                             {stmts: 344, locks: 7, loops: 3}, // most of them gorm's, which looks at every table
 	"timer: unchecked repos, once":                                 {stmts: 10, locks: 2, loops: 0},
 }

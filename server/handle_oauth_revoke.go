@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/labstack/echo/v4"
@@ -64,7 +65,7 @@ func (s *Server) revokeOauthSession(e echo.Context, logger *slog.Logger, credent
 		AllowMissingDpopProof: true,
 	})
 	if authErr != nil {
-		logger.Warn("could not authenticate client during revocation", "client_id", credentials.ClientID, "error", authErr)
+		logger.Warn("could not authenticate client during revocation", "client_id", logText(credentials.ClientID), "error", authErr)
 	}
 
 	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
@@ -81,7 +82,10 @@ func (s *Server) revokeOauthSession(e echo.Context, logger *slog.Logger, credent
 		clientAuth = nil
 	}
 	if err := checkRevocation(&session, credentials.ClientID, clientAuth, proof); err != nil {
-		logger.Warn("token not revoked", "client_id", credentials.ClientID, "error", err)
+		if errors.Is(authErr, client.ErrFetchLimit) {
+			return authErr // rather than let the client think that it is signed out
+		}
+		logger.Warn("token not revoked", "client_id", logText(credentials.ClientID), "error", err)
 		return nil
 	}
 	return s.db.Exec(ctx, "DELETE FROM oauth_tokens WHERE id = ?", nil, session.ID).Error

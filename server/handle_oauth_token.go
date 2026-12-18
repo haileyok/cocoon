@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -59,7 +58,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		AllowMissingDpopProof: true,
 	})
 	if err != nil {
-		logger.Error("error authenticating client", "client_id", req.ClientID, "error", err)
+		logger.Error("error authenticating client", "client_id", logText(req.ClientID), "error", err)
 		return oautherr.Respond(e, err)
 	}
 	// Every client here is DPoP-bound. Like the reference's authenticateClient
@@ -194,7 +193,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 				// The reference's code for this here, unlike at PAR.
 				err = unresolvedLexicon(oautherr.InvalidRequest, unresolved.Nsid, err)
 			}
-			return oauthError(e, logger.With("client_id", authReq.ClientId, "scope", requestedScope), "refusing to issue token: scope could not be resolved", err)
+			return oauthError(e, logger.With("client_id", logText(authReq.ClientId), "scope", logText(requestedScope)), "refusing to issue token: scope could not be resolved", err)
 		}
 		authReq.Parameters.Scope = expandedScope
 
@@ -224,17 +223,14 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			return oauthError(e, logger, "error signing token", err)
 		}
 
-		revokedSession := errors.New("authorization session is no longer valid")
-		err = s.db.Transaction(ctx, func(tx *db.DB) error {
+		var revoked bool
+		err = s.evtpersister.storeShared(ctx, sessionBytes+len(expandedScope), func(ctx context.Context, tx *db.DB) error {
 			// Recheck and lock the account after scope resolution. Password reset
 			// takes this same lock before removing sessions, so it cannot miss issuance.
 			result := tx.Exec(ctx, `UPDATE repos SET session_version = session_version
 				WHERE did = ? AND session_version = ?`, nil, *authReq.Sub, authReq.SessionVersion)
-			if result.Error != nil {
+			if revoked = result.Error == nil && result.RowsAffected != 1; revoked || result.Error != nil {
 				return result.Error
-			}
-			if result.RowsAffected != 1 {
-				return revokedSession
 			}
 			return tx.Create(ctx, &provider.OauthToken{
 				ClientId:       authReq.ClientId,
@@ -251,12 +247,13 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 				Ip:             authReq.Ip,
 			}, nil).Error
 		})
-		if errors.Is(err, revokedSession) {
-			return oauthError(e, logger, "session revoked during code exchange", invalidGrant("Session revoked"))
-		}
 		if err != nil {
 			return oauthError(e, logger, "error creating token in db", err)
 		}
+		if revoked {
+			return oauthError(e, logger, "session revoked during code exchange", invalidGrant("Session revoked"))
+		}
+		s.keepLexicons(ctx, repo.Repo.Did, requestedScope, expandedScope)
 
 		tokenType := "Bearer"
 		if authReq.Parameters.DpopJkt != nil {
@@ -374,12 +371,11 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		}
 		expandedScope, err := s.issueScope(ctx, oauthToken.RequestedScope, oauthToken.Sub)
 		if err != nil {
-			// A set or space type that can't be resolved (an outage, or a set
-			// that was deleted or moved) must neither mint a narrower token
-			// nor end the session. The reference can answer a 500 here because
-			// its lexicon store falls back to the last good copy; cocoon only
-			// caches resolutions briefly, so a set that stays gone would fail
-			// every refresh forever. Instead re-issue the scope this session
+			// A set or space type that can't be resolved (one that was turned
+			// into something else, or an outage while the last good one isn't
+			// kept) must neither mint a narrower token nor end the session. The
+			// reference answers a 500 here, forever if the set stays like
+			// that. Instead re-issue the scope this session
 			// was last issued: for a session with a stored consented scope it
 			// was built under the namespace rules. A legacy session's previous
 			// scope may predate those rules, so it gets a retryable
@@ -387,7 +383,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 			if legacy {
 				return oauthError(e, logger, "refusing to refresh legacy token: scope could not be resolved", serverError("Unable to resolve the session's permissions; try again later", err))
 			}
-			s.logger.Warn("re-issuing previous scope: consented scope could not be resolved", "client_id", oauthToken.ClientId, "scope", oauthToken.RequestedScope, "error", err)
+			s.logger.Warn("re-issuing previous scope: consented scope could not be resolved", "client_id", logText(oauthToken.ClientId), "scope", logText(oauthToken.RequestedScope), "error", err)
 			metrics.OauthRefreshScopeFallbacks.Inc()
 			// Edge case: until the set resolves again, the session keeps
 			// grants the set may since have dropped. RequestedScope is left
@@ -424,11 +420,11 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 
 		sessionLifetime, refreshLifetime := oauth.GetSessionLifetimes(oauthToken)
 		checkedAt := time.Now()
-		storedAuth, err := json.Marshal(oauthToken.ClientAuth)
+		storedAuth, err := provider.StoredJSON(oauthToken.ClientAuth)
 		if err != nil {
 			return rejectRefresh(serverError("Unable to store client authentication", err))
 		}
-		storedParams, err := json.Marshal(oauthToken.Parameters)
+		storedParams, err := provider.StoredJSON(oauthToken.Parameters)
 		if err != nil {
 			return rejectRefresh(serverError("Unable to store session parameters", err))
 		}
@@ -456,6 +452,7 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 		if !rotated {
 			return rejectRefresh(invalidGrant("Invalid refresh token"))
 		}
+		s.keepLexicons(ctx, oauthToken.Sub, oauthToken.RequestedScope, expandedScope)
 
 		// prob not needed
 		tokenType := "Bearer"
@@ -482,18 +479,22 @@ func (s *Server) handleOauthToken(e echo.Context) error {
 // is already gone has been used before: like the reference, which revokes
 // the session issued from a code presented again, this revokes any session
 // issued from it (RFC 6749 §4.1.2).
+//
+// The session itself is stored later, and not together with this: the code has
+// to be gone while its scopes are resolved, so that another request with it
+// finds no session to revoke yet.
 func (s *Server) consumeAuthorizationCode(ctx context.Context, code string) (consumed bool, err error) {
-	result := s.db.Exec(ctx, "DELETE FROM oauth_authorization_requests WHERE code = ?", nil, code)
-	if result.Error != nil {
-		return false, result.Error
-	}
-	if result.RowsAffected > 0 {
-		return true, nil
-	}
-	if err := s.db.Exec(ctx, "DELETE FROM oauth_tokens WHERE code = ?", nil, code).Error; err != nil {
-		return false, fmt.Errorf("revoking sessions issued from a reused code: %w", err)
-	}
-	return false, nil
+	err = s.evtpersister.storeStatements(ctx, 0, func(ctx context.Context, tx *db.DB) error {
+		result := tx.Exec(ctx, "DELETE FROM oauth_authorization_requests WHERE code = ?", nil, code)
+		if consumed = result.RowsAffected > 0; consumed || result.Error != nil {
+			return result.Error
+		}
+		if err := tx.Exec(ctx, "DELETE FROM oauth_tokens WHERE code = ?", nil, code).Error; err != nil {
+			return fmt.Errorf("revoking sessions issued from a reused code: %w", err)
+		}
+		return nil
+	})
+	return consumed, err
 }
 
 // legacyRequestedScope derives a consented scope for a session issued before

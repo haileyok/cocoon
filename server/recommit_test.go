@@ -48,6 +48,23 @@ func eventTypesFor(t *testing.T, s *Server, did string) []string {
 	return types
 }
 
+// replayedTypesFor returns the types of did's events that a consumer replaying from
+// the start gets.
+func replayedTypesFor(t *testing.T, s *Server, did string) []string {
+	t.Helper()
+	var types []string
+	if err := s.evtpersister.Playback(t.Context(), 0, func(e *firehose.Event) error {
+		typ, about, _, err := e.MarshalStored()
+		if about == did {
+			types = append(types, typ)
+		}
+		return err
+	}); err != nil {
+		t.Fatalf("replaying: %v", err)
+	}
+	return types
+}
+
 func currentRev(t *testing.T, s *Server, did string) string {
 	t.Helper()
 	urepo, err := s.getRepoActorByDid(context.Background(), did)

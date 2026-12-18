@@ -255,23 +255,27 @@ func (p *DbPersister) storeShared(ctx context.Context, size int, write func(cont
 	return p.storeInGroup(&groupCommit{ctx: ctx, write: write, size: size, shared: true})
 }
 
-// storeStatement is storeShared for a single statement. PostgreSQL needs no transaction
-// for that.
-func (p *DbPersister) storeStatement(ctx context.Context, query string, args ...any) error {
-	write := func(ctx context.Context, tx *db.DB) error {
-		_, err := tx.Do(ctx, query, args...)
-		return err
-	}
+// storeStatements is storeShared for a single statement, or for some that needn't be
+// stored together. PostgreSQL needs no transaction for that.
+func (p *DbPersister) storeStatements(ctx context.Context, size int, write func(context.Context, *db.DB) error) error {
 	if p.Db.Name() != "sqlite" {
 		return write(ctx, db.NewDB(p.Db))
 	}
+	return p.storeShared(ctx, size, write)
+}
+
+// storeStatement is storeStatements for a statement whose result doesn't matter.
+func (p *DbPersister) storeStatement(ctx context.Context, query string, args ...any) error {
 	size := 0
 	for _, arg := range args {
 		if b, ok := arg.([]byte); ok {
 			size += len(b)
 		}
 	}
-	return p.storeShared(ctx, size, write)
+	return p.storeStatements(ctx, size, func(ctx context.Context, tx *db.DB) error {
+		_, err := tx.Do(ctx, query, args...)
+		return err
+	})
 }
 
 func (p *DbPersister) storeInGroup(c *groupCommit) error {

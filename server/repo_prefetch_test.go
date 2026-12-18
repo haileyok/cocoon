@@ -32,7 +32,7 @@ func setCold(t *testing.T, cold bool) {
 func onPrefetch(t *testing.T, s *Server, note func(sql, did string, prefetches bool)) {
 	t.Helper()
 	prefetches := map[string]bool{}
-	for _, q := range slices.Concat([]*sqliteread.Query{prefetchAccountQuery, prefetchRecordQuery}, prefetchBlockQueries) {
+	for _, q := range slices.Concat([]*sqliteread.Query{prefetchAccountQuery, prefetchBlobsQuery, prefetchRecordQuery}, prefetchBlockQueries) {
 		prefetches[q.SQL()] = true
 	}
 	before := func(tx *gorm.DB) {
@@ -89,8 +89,8 @@ func TestPrefetchOnlyIfCold(t *testing.T) {
 	}{
 		{false, []Op{newPost("new1", "x")}, 0},
 		{true, []Op{newPost("new2", "x")}, 3}, // the account, the record and the blocks to delete
-		{true, []Op{dropPost("0001")}, 3},
-		{true, []Op{dropPost("0002"), newPost("new3", "x")}, 4},
+		{true, []Op{dropPost("0001")}, 4},     // and its blobs
+		{true, []Op{dropPost("0002"), newPost("new3", "x")}, 5},
 		{false, []Op{dropPost("0003")}, 0},
 	} {
 		setCold(t, tc.cold)

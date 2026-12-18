@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,16 +47,18 @@ func holdRequests(m *mockService, lxm string) (arrived chan mockCall, release fu
 	return arrived, release
 }
 
-// finishesWhileHeld runs fn and fails if it has not finished within a second,
-// far less than the deadline of any request a space method makes.
+// finishesWhileHeld runs fn and fails if it has not finished within five seconds, half
+// of the shortest deadline of any request a space method makes. It says what everything
+// waits for then, as a busy machine alone has taken more than a second.
 func finishesWhileHeld(t *testing.T, what string, fn func()) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() { defer close(done); fn() }()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
-		t.Fatalf("%s waits for what is held", what)
+	case <-time.After(5 * time.Second):
+		stacks := make([]byte, 1<<20)
+		t.Fatalf("%s waits for what is held\n%s", what, stacks[:runtime.Stack(stacks, true)])
 	}
 }
 

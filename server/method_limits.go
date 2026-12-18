@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"math"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -52,7 +53,11 @@ func (s *Server) limitMethod(nsid string, next echo.HandlerFunc) echo.HandlerFun
 // counted against, in the reference's headers (xrpc-server's
 // rate-limiter-http.ts), and reports whether the request may go on.
 func withinLimit(e echo.Context, st limitStatus, now time.Time) bool {
-	h := e.Response().Header()
+	st.setHeaders(e.Response().Header(), now)
+	return st.ok
+}
+
+func (st limitStatus) setHeaders(h http.Header, now time.Time) {
 	if h.Get("RateLimit-Limit") == "" { // deleteAccount is counted twice
 		h.Add("Access-Control-Expose-Headers", "RateLimit-Limit, RateLimit-Reset, RateLimit-Remaining, RateLimit-Policy")
 	}
@@ -64,5 +69,4 @@ func withinLimit(e echo.Context, st limitStatus, now time.Time) bool {
 		h.Set("Retry-After", strconv.Itoa(int(math.Ceil(st.resets.Sub(now).Seconds()))))
 		h.Add("Access-Control-Expose-Headers", "Retry-After")
 	}
-	return st.ok
 }

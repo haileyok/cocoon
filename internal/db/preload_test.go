@@ -12,21 +12,15 @@ import (
 func TestReadInOrder(t *testing.T) {
 	const size = 100<<20 + 5000
 	var asked, read int64
-	rush := true
-	r := inOrder{size: size, pace: func() Pace {
-		if rush {
-			return Rush
-		}
-		return One
-	}}
+	r := inOrder{size: size}
 	r.ask = func(at, n int64) {
 		if at != asked || n != preloadStep {
 			t.Fatalf("asked for %d bytes at %d after %d", n, at, asked)
 		}
 		asked += n
 		// A step more after the read that returned less.
-		if under := asked - read; under >= rushAhead+preloadStep || !rush && under >= calmAhead+preloadStep {
-			t.Fatalf("%d bytes under way, rush %v", asked-read, rush)
+		if under := asked - read; under >= calmAhead+preloadStep {
+			t.Fatalf("%d bytes under way", under)
 		}
 	}
 	most := int64(0)
@@ -40,15 +34,12 @@ func TestReadInOrder(t *testing.T) {
 			n = 1000 // the system may return less
 		}
 		read += n
-		if read > size/2 {
-			rush = false
-		}
 		return int(n), nil
 	}
 	if err := r.run(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if read != size || asked < size || most < rushAhead-preloadStep {
+	if read != size || asked < size || most < calmAhead {
 		t.Fatalf("read %d of %d, asked for %d, at most %d under way", read, size, asked, most)
 	}
 }
@@ -84,22 +75,32 @@ func TestReadInOrderEnds(t *testing.T) {
 	}
 }
 
-// At a tenth of the time the disk is free for nine times as long as each turn took.
-func TestReadInOrderTenth(t *testing.T) {
+// In turns, the disk is free after each for as long as it took, or for nine times as long.
+func TestReadInOrderInTurns(t *testing.T) {
+	for _, c := range []struct {
+		pace  Pace
+		ahead int64
+		pause time.Duration
+	}{{Half, halfAhead, halfPause}, {Tenth, tenthAhead, tenthPause}} {
+		testReadInOrderInTurns(t, c.pace, c.ahead, c.pause)
+	}
+}
+
+func testReadInOrderInTurns(t *testing.T, pace Pace, ahead int64, pauses time.Duration) {
 	synctest.Test(t, func(t *testing.T) {
 		const size = 50<<20 + 5000
 		var asked, read int64
 		var busy, turn time.Duration
 		last := time.Now()
-		r := inOrder{size: size, pace: func() Pace { return Tenth }}
+		r := inOrder{size: size, pace: pace}
 		r.ask = func(at, n int64) {
 			if at == read { // a turn begins
-				if pause := time.Since(last); pause != tenthPause*turn {
+				if pause := time.Since(last); pause != pauses*turn {
 					t.Fatalf("a pause of %v after %v", pause, turn)
 				}
 				turn = 0
 			}
-			if asked += n; asked-read > tenthAhead {
+			if asked += n; asked-read > ahead {
 				t.Fatalf("%d bytes under way", asked-read)
 			}
 		}
@@ -117,19 +118,20 @@ func TestReadInOrderTenth(t *testing.T) {
 		if err := r.run(t.Context()); err != nil || read != size {
 			t.Fatalf("read %d of %d: %v", read, size, err)
 		}
-		if r.paused != tenthPause*(busy-turn) || time.Since(start) != busy+r.paused {
+		if r.paused != pauses*(busy-turn) || time.Since(start) != busy+r.paused {
 			t.Errorf("paused for %v, busy for %v of %v, the last turn %v", r.paused, busy, time.Since(start), turn)
 		}
 
 		// It ends in the middle of a pause.
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		limit := time.Duration(ahead/preloadStep)*time.Millisecond + 500*time.Microsecond
+		ctx, cancel := context.WithTimeout(t.Context(), limit)
 		defer cancel()
 		start = time.Now()
 		r = inOrder{size: size, pace: r.pace, ask: func(_, _ int64) {}, read: func(p []byte, _ int64) (int, error) {
 			time.Sleep(time.Millisecond)
 			return len(p), nil
 		}}
-		if err := r.run(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 20*time.Millisecond {
+		if err := r.run(ctx); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != limit {
 			t.Errorf("ended after %v: %v", time.Since(start), err)
 		}
 	})

@@ -174,6 +174,10 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 	if refusal := authorizationRefusal(req, &clientId, device); refusal != "" {
 		return s.denyAuthorization(e, logger, req, refusal)
 	}
+	if time.Since(req.CreatedAt) > renewedFreely && !s.oauthLimits.allowRenewal(e.RealIP(), s.limitNow()) {
+		e.Response().Header().Set("Retry-After", "60")
+		return s.renderMessage(e, http.StatusTooManyRequests, "Too many sign-ins", "There were too many sign-ins from your network. Please try again in a few minutes.")
+	}
 	if device == "" {
 		device = s.newOauthDevice(e)
 	}
@@ -181,17 +185,19 @@ func (s *Server) handleOauthAuthorizeGet(e echo.Context) error {
 	// it, so that nobody can have another person finish a sign-in they began.
 	// The request stays valid while someone is working through sign-in and
 	// consent, however long a second factor takes.
-	res := s.db.Exec(ctx, "UPDATE oauth_authorization_requests SET device_id = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND (device_id IS NULL OR device_id = ?)", nil, device, time.Now().Add(constants.ParExpiresIn), req.RequestId, device)
+	expires := time.Now().Add(constants.ParExpiresIn)
+	res := s.db.Exec(ctx, "UPDATE oauth_authorization_requests SET device_id = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND (device_id IS NULL OR device_id = ?)", nil, device, expires, req.RequestId, device)
 	if res.Error != nil {
 		return s.authorizeFailed(e, logger, "binding authorization request to the browser", res.Error)
 	}
 	if res.RowsAffected == 0 { // another browser came first just now
 		return s.sendToClient(e, &req.Parameters, url.Values{"error": {"access_denied"}, "error_description": {requestFromAnotherDevice}})
 	}
+	s.authorizationRequestExpires(expires)
 
 	client, err := s.oauthProvider.ClientManager.GetClient(ctx, req.ClientId)
 	if err != nil {
-		logger.Warn("getting the client of an authorization request", "client_id", req.ClientId, "error", err)
+		logger.Warn("getting the client of an authorization request", "client_id", logText(req.ClientId), "error", err)
 		return s.renderMessage(e, http.StatusBadRequest, "Can't identify the app", "The app at "+clientHost(req.ClientId)+" didn't describe itself as it should. Go back to it and start again.")
 	}
 
@@ -356,13 +362,15 @@ func (s *Server) handleOauthAuthorizePost(e echo.Context) error {
 
 	// Only the first accept wins, even if the form is submitted twice.
 	// Start the code's exchange window at consent, not at request creation.
-	res := s.db.Exec(ctx, "UPDATE oauth_authorization_requests SET sub = ?, session_version = ?, code = ?, accepted = ?, ip = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND code IS NULL", nil, repo.Repo.Did, repo.SessionVersion, code, true, e.RealIP(), time.Now().Add(constants.AuthorizationInactivityTimeout), authReq.RequestId)
+	expires := time.Now().Add(constants.AuthorizationInactivityTimeout)
+	res := s.db.Exec(ctx, "UPDATE oauth_authorization_requests SET sub = ?, session_version = ?, code = ?, accepted = ?, ip = ?, expires_at = ? WHERE request_id = ? AND sub IS NULL AND code IS NULL", nil, repo.Repo.Did, repo.SessionVersion, code, true, e.RealIP(), expires, authReq.RequestId)
 	if res.Error != nil {
 		return s.authorizeFailed(e, logger, "updating authorization request", res.Error)
 	}
 	if res.RowsAffected == 0 {
 		return s.denyAuthorization(e, logger, authReq, requestAlreadyAuthorized)
 	}
+	s.authorizationRequestExpires(expires)
 
 	return s.sendToClient(e, &authReq.Parameters, url.Values{"code": {code}})
 }

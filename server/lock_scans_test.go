@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -186,36 +187,42 @@ func TestSessionIndexesReplaced(t *testing.T) {
 	})
 }
 
-// An older version creates the indexes on requests that no query uses. They go at each
-// start after it, and this version doesn't create them itself.
-func TestUnusedRequestIndexesDropped(t *testing.T) {
+// An older version creates indexes on requests and sessions that no query uses. They go
+// at each start after it, and this version doesn't create them itself.
+func TestUnusedOauthIndexesDropped(t *testing.T) {
 	eachDatabase(t, func(t *testing.T, _ string, newServer func(*testing.T) *Server) {
 		s := newServer(t)
 		gdb := s.db.Client()
-		unused := map[string]string{
-			"idx_oauth_authorization_requests_client_id":  "client_id",
-			"idx_oauth_authorization_requests_deleted_at": "deleted_at",
+		unused := map[any][]string{
+			&provider.OauthAuthorizationRequest{}: {"client_id", "deleted_at"},
+			&provider.OauthToken{}:                {"client_id", "deleted_at", "expires_at"},
+		}
+		each := func(do func(model any, table, column, index string)) {
+			for model, columns := range unused {
+				table := gdb.NamingStrategy.TableName(reflect.TypeOf(model).Elem().Name())
+				for _, c := range columns {
+					do(model, table, c, "idx_"+table+"_"+c)
+				}
+			}
 		}
 		for _, older := range []bool{false, true, false, true} {
 			if older {
-				for name, column := range unused {
-					if err := gdb.Exec("CREATE INDEX " + name + " ON oauth_authorization_requests (" + column + ")").Error; err != nil {
+				each(func(_ any, table, column, index string) {
+					if err := gdb.Exec("CREATE INDEX " + index + " ON " + table + " (" + column + ")").Error; err != nil {
 						t.Fatal(err)
 					}
-				}
-			} else if err := gdb.AutoMigrate(&provider.OauthAuthorizationRequest{}); err != nil {
-				t.Fatal(err)
-			}
-			if older {
+				})
 				if err := s.Migrate(t.Context()); err != nil {
 					t.Fatal(err)
 				}
+			} else if err := gdb.AutoMigrate(&provider.OauthAuthorizationRequest{}, &provider.OauthToken{}); err != nil {
+				t.Fatal(err)
 			}
-			for name := range unused {
-				if gdb.Migrator().HasIndex(&provider.OauthAuthorizationRequest{}, name) {
-					t.Errorf("after an older version: %t: %s is there", older, name)
+			each(func(model any, _, _, index string) {
+				if gdb.Migrator().HasIndex(model, index) {
+					t.Errorf("after an older version: %t: %s is there", older, index)
 				}
-			}
+			})
 		}
 	})
 }

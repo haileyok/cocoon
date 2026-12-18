@@ -19,9 +19,12 @@ import (
 )
 
 // inOrder starts each of fns once those before it wait to be stored, and holds the turn
-// until all do. So they are stored in one group, if it has room for them.
+// until all do. So they are stored in one group, if it has room for them, however slow the
+// machine is.
 func inOrder(t *testing.T, s *Server, fns ...func()) {
 	t.Helper()
+	defer func(limit time.Duration) { groupTime = limit }(groupTime)
+	groupTime = time.Hour
 	tx, err := s.db.Client().Statement.ConnPool.(gorm.ConnPoolBeginner).BeginTx(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -246,5 +249,225 @@ func TestOauthRefreshOfSessionEndedBetweenAttempts(t *testing.T) {
 	}
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "invalid_grant") {
 		t.Errorf("refresh of a session that has ended: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// Codes exchanged with commits end as they do one by one, also if the group is stored
+// again because a commit fails. A code that has been presented is used up, whatever comes
+// of it, and what fails afterwards doesn't bring it back. Of two exchanges of one code
+// the first gets a session, which stays: the reference looks for one to end when it finds
+// no code, and there is none yet.
+func TestCodesInCommitGroups(t *testing.T) {
+	limit := groupCommits
+	t.Cleanup(func() { groupCommits = limit })
+	run := func(t *testing.T, commits int, failing bool) (outcome string) {
+		groupCommits = commits
+		s, account := endpointTestServer(t)
+		s.evtman = s.newTestEvtman(t)
+		s.repoman = NewRepoMan(s)
+		codes := []string{"good", "twice", "expired", "wrong verifier", "wrong client", "wrong redirect_uri", "not stored", "also good"}
+		exchange := seedExchangeCodes(t, s, account, nil, codes...)
+		if err := errors.Join(
+			s.db.Exec(t.Context(), "UPDATE oauth_authorization_requests SET expires_at = ? WHERE code = 'expired'", nil, time.Now().Add(-time.Minute)).Error,
+			s.db.Exec(t.Context(), "CREATE TRIGGER fail_token BEFORE INSERT ON oauth_tokens WHEN NEW.code = 'not stored' BEGIN SELECT RAISE(ABORT, 'no room'); END", nil).Error,
+		); err != nil {
+			t.Fatal(err)
+		}
+		_, missing := blobRecord(t, "not uploaded")
+		var fns []func()
+		errs := make([]error, 9)
+		for i := range errs {
+			acct := s.createTestAccount(t, fmt.Sprintf("a%d.pds.test", i))
+			s.seedGenesisRepo(t, acct.Did, acct.SigningKey)
+			repo, rec := mustRepoActor(t, s, acct.Did).Repo, rmPostRecord("x")
+			if failing && i == len(errs)-1 {
+				rec = &missing
+			}
+			fns = append(fns, func() {
+				_, errs[i] = s.repoman.applyWrites(t.Context(), repo, []Op{{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Record: rec}}, nil, nil)
+			})
+		}
+		asked := append(codes, "twice", "unknown")
+		answers := make([]*httptest.ResponseRecorder, len(asked))
+		for i, code := range asked {
+			form := exchange(code, "")
+			switch code {
+			case "wrong verifier":
+				form.Set("code_verifier", strings.Repeat("x", 43))
+			case "wrong client":
+				form.Set("client_id", "http://localhost/")
+			case "wrong redirect_uri":
+				form.Set("redirect_uri", "http://127.0.0.1/other")
+			}
+			fns = append(fns, func() { answers[i] = tokenRequest(t, s, form, "") })
+		}
+		transactions := 0
+		s.evtpersister.AfterPersist = func() { transactions++ }
+		inOrder(t, s, fns...)
+
+		for i, err := range errs {
+			if (err != nil) != (failing && i == len(errs)-1) {
+				t.Errorf("commit %d: %v", i, err)
+			}
+		}
+		if commits > 1 && transactions != 1 {
+			t.Errorf("%d transactions with commits, so they weren't stored together", transactions)
+		}
+		refresh := func(rec *httptest.ResponseRecorder) int {
+			var got OauthTokenResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || got.RefreshToken == "" {
+				t.Errorf("a session without a refresh token: %s", rec.Body)
+			}
+			return tokenRequest(t, s, url.Values{"client_id": {"http://localhost"}, "grant_type": {"refresh_token"}, "refresh_token": {got.RefreshToken}}, "").Code
+		}
+		for i, rec := range answers {
+			body := rec.Body.String()
+			if rec.Code == 200 {
+				body = fmt.Sprintf("a session, refreshed: %d", refresh(rec))
+			}
+			outcome += fmt.Sprintf("%s: %d %s\n", asked[i], rec.Code, strings.TrimSpace(body))
+		}
+		outcome += fmt.Sprintf("%d codes and %d sessions left\n", countAuthRequests(t, s), countOauthTokens(t, s))
+		// Presented again, a code ends the session that came from it, and no other.
+		for _, code := range []string{"good", "not stored"} {
+			outcome += fmt.Sprintf("%s again: %d, %d sessions left\n", code, tokenRequest(t, s, exchange(code, ""), "").Code, countOauthTokens(t, s))
+		}
+		return outcome
+	}
+	refused := func(description string) string {
+		return fmt.Sprintf(`400 {"error":"invalid_grant","error_description":%q}`, description)
+	}
+	want := "good: 200 a session, refreshed: 200\n" +
+		"twice: 200 a session, refreshed: 200\n" +
+		"expired: " + refused("This code has expired") + "\n" +
+		"wrong verifier: " + refused("Invalid code_verifier") + "\n" +
+		"wrong client: " + refused("Token was not issued to this client") + "\n" +
+		"wrong redirect_uri: " + refused("The redirect_uri parameter must match the one used in the authorization request") + "\n" +
+		`not stored: 500 {"error":"server_error","error_description":"Server error"}` + "\n" +
+		"also good: 200 a session, refreshed: 200\n" +
+		"twice: " + refused("Invalid code") + "\n" +
+		"unknown: " + refused(unknownCode("unknown")) + "\n" +
+		"0 codes and 3 sessions left\n" +
+		"good again: 400, 2 sessions left\n" +
+		"not stored again: 400, 2 sessions left\n"
+	for _, c := range []struct {
+		commits int
+		failing bool
+	}{{1, false}, {64, false}, {64, true}} {
+		if got := run(t, c.commits, c.failing); got != want {
+			t.Errorf("up to %d together, with a commit that fails: %t:\n%s\nwant:\n%s", c.commits, c.failing, got, want)
+		}
+	}
+}
+
+// Two exchanges that have both found the code, and use it up in the same transaction: the
+// first gets a session, and it stays. The writes around them show that it is the same.
+func TestCodeUsedTwiceInOneGroup(t *testing.T) {
+	s, account := endpointTestServer(t)
+	exchange := seedExchangeCodes(t, s, account, nil, "code")
+	var in [2]*db.DB
+	var answers [2]*httptest.ResponseRecorder
+	mark := func(i int) func() {
+		return func() {
+			if err := s.evtpersister.storeShared(t.Context(), 1, func(_ context.Context, tx *db.DB) error { in[i] = tx; return nil }); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	redeem := func(i int) func() {
+		return func() { answers[i] = tokenRequest(t, s, exchange("code", ""), "") }
+	}
+	inOrder(t, s, mark(0), redeem(0), redeem(1), mark(1))
+	if in[0] == nil || in[0] != in[1] {
+		t.Fatal("not stored in one group")
+	}
+	if answers[0].Code != 200 || countOauthTokens(t, s) != 1 || countAuthRequests(t, s) != 0 {
+		t.Errorf("first: %d %s; %d sessions, %d codes", answers[0].Code, answers[0].Body, countOauthTokens(t, s), countAuthRequests(t, s))
+	}
+	assertOauthError(t, answers[1], 400, "invalid_grant", "Invalid code")
+}
+
+// A code can be used up between two attempts to store a group. Then an exchange that was
+// in both gets no session.
+func TestCodeUsedBetweenAttempts(t *testing.T) {
+	s, account := endpointTestServer(t)
+	exchange := seedExchangeCodes(t, s, account, nil, "code")
+	attempts := 0
+	var used, failed error
+	var rec *httptest.ResponseRecorder
+	inOrder(t, s, func() {
+		used = s.evtpersister.storeShared(t.Context(), 1, func(ctx context.Context, tx *db.DB) error {
+			if attempts++; attempts == 1 {
+				return nil
+			}
+			return tx.Exec(ctx, "DELETE FROM oauth_authorization_requests", nil).Error
+		})
+	}, func() { rec = tokenRequest(t, s, exchange("code", ""), "") }, func() {
+		failed = s.evtpersister.storeShared(t.Context(), 1, func(context.Context, *db.DB) error { return errors.New("no room") })
+	})
+	if used != nil || failed == nil || attempts != 2 {
+		t.Fatalf("%d attempts, %v, %v", attempts, used, failed)
+	}
+	if assertInvalidGrant(t, rec); countOauthTokens(t, s) != 0 {
+		t.Errorf("%d sessions from a code that was used up", countOauthTokens(t, s))
+	}
+}
+
+// A change of the password ends all sessions, and would miss one that is stored after it.
+// So that isn't stored, also if the change comes between two attempts to store it, but if
+// the change fails, it is.
+func TestSessionOfCodeAfterPasswordChange(t *testing.T) {
+	for _, c := range []struct {
+		name            string
+		first, second   bool  // whether the attempt changes the password
+		changeErr, fail error // of the change in the second attempt, and of another write
+		attempts        int
+	}{
+		{"changed", true, false, nil, nil, 1},
+		{"changed between two attempts", false, true, nil, errors.New("no room"), 2},
+		{"changed only in the attempt that fails", true, true, errors.New("too late"), errors.New("no room"), 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, account := endpointTestServer(t)
+			auth, form := authorizationCodeFixture(t, s, account)
+			auth.Parameters.Scope = "atproto include:com.example.permissions"
+			if err := s.db.Create(t.Context(), &auth, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			resolving, resolved := make(chan struct{}), make(chan struct{})
+			s.scopeResolver = codeExchangeResolver(func(context.Context) { close(resolving); <-resolved })
+			answer := make(chan *httptest.ResponseRecorder, 1)
+			go func() { answer <- tokenRequest(t, s, form, "") }()
+			<-resolving
+			attempts := 0
+			var changed, failed error
+			var rec *httptest.ResponseRecorder
+			inOrder(t, s, func() {
+				changed = s.evtpersister.storeShared(t.Context(), 1, func(ctx context.Context, tx *db.DB) error {
+					if attempts++; attempts == 1 && !c.first || attempts == 2 && !c.second {
+						return nil
+					}
+					if attempts == 2 && c.changeErr != nil {
+						return c.changeErr
+					}
+					return tx.Exec(ctx, "UPDATE repos SET session_version = session_version + 1 WHERE did = ?", nil, account.Did).Error
+				})
+			}, func() { close(resolved); rec = <-answer }, func() {
+				failed = s.evtpersister.storeShared(t.Context(), 1, func(context.Context, *db.DB) error { return c.fail })
+			})
+			if !errors.Is(changed, c.changeErr) || !errors.Is(failed, c.fail) || attempts != c.attempts {
+				t.Fatalf("%d attempts, %v, %v", attempts, changed, failed)
+			}
+			if c.changeErr != nil {
+				if rec.Code != 200 || countOauthTokens(t, s) != 1 {
+					t.Errorf("%d %s, %d sessions, though the password wasn't changed", rec.Code, rec.Body, countOauthTokens(t, s))
+				}
+				return
+			}
+			assertOauthError(t, rec, 400, "invalid_grant", "Session revoked")
+			if n := countOauthTokens(t, s); n != 0 {
+				t.Errorf("%d sessions after a change of the password", n)
+			}
+		})
 	}
 }

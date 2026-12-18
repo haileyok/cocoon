@@ -3,10 +3,14 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/haileyok/cocoon/metrics"
+	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/oautherr"
 	"github.com/haileyok/cocoon/oauth/provider"
@@ -29,11 +33,12 @@ func (s *Server) setOauthResponseHeaders(e echo.Context) {
 // and logs it. Only an *oautherr.Error says anything about itself to the client.
 func oauthError(e echo.Context, logger *slog.Logger, msg string, err error) error {
 	var oe *oautherr.Error
+	cause := untrusted.ShortText(fmt.Sprint(err), 1000) // it can repeat what the client sent
 	if errors.As(err, &oe) {
-		logger.Warn(msg, "error", err)
+		logger.Warn(msg, "error", cause)
 		return oautherr.Respond(e, err)
 	}
-	logger.Error(msg, "error", err)
+	logger.Error(msg, "error", cause)
 	if errors.Is(e.Request().Context().Err(), context.Canceled) {
 		// The client left: not our failure. ServerError answers 499.
 		return helpers.ServerError(e, nil)
@@ -42,8 +47,7 @@ func oauthError(e echo.Context, logger *slog.Logger, msg string, err error) erro
 }
 
 // replayCacheRetryAfter is the Retry-After given when a replay cache is full.
-// Entries live a little over three minutes, or six for clients whose clock is
-// fast (DpopReplayTTL), so two minutes is a reasonable first retry.
+// Entries live two to three minutes, so two minutes is a reasonable first retry.
 const replayCacheRetryAfter = "120"
 
 // replayCacheFull answers a request refused because a replay cache is full:
@@ -64,7 +68,7 @@ func replayRecordError(e echo.Context, err error) error {
 		return nil
 	case errors.Is(err, dpop.ErrReplayCacheFull):
 		return replayCacheFull(e)
-	case errors.Is(err, dpop.ErrProofReplayed):
+	case errors.Is(err, dpop.ErrProofReplayed), errors.Is(err, dpop.ErrUseDpopNonce):
 		return oautherr.Respond(e, err)
 	default:
 		// As the reference: a reused client assertion jti is invalid_grant.
@@ -82,12 +86,11 @@ func replayRecordError(e echo.Context, err error) error {
 // be reused elsewhere (htu pins the path), and replaying a pushed request
 // grants nothing without the DPoP key and the user's consent. So when a pool
 // or quota is full the request proceeds unrecorded, as with the reference,
-// which has no cap; it is logged and counted.
+// which has no cap; it is counted.
 func (s *Server) recordParCredentials(e echo.Context, proof *dpop.Proof, clientID string, auth *provider.ClientAuth) (handled bool, err error) {
 	failOpen := func(kind string, err error) error {
 		if errors.Is(err, dpop.ErrReplayCacheFull) {
 			metrics.OauthReplayUnrecorded.WithLabelValues(kind).Inc()
-			s.logger.Warn("replay pool full, accepting PAR credential unrecorded", "kind", kind, "client_id", clientID)
 			return nil
 		}
 		return err
@@ -116,5 +119,17 @@ func (s *Server) recordTokenCredentials(e echo.Context, proof *dpop.Proof, sub, 
 	if err := s.oauthProvider.ConsumeTokenAssertion(clientID, auth); err != nil {
 		return true, replayRecordError(e, err)
 	}
+	s.oauthProvider.ClientManager.InUse(clientID, sub)
 	return false, nil
+}
+
+// proofMemory returns how much memory used DPoP proofs may take, given what there is
+// room for at the start.
+func proofMemory(room int64, err error) int {
+	if err != nil {
+		return constants.ProofMemoryDefault
+	}
+	// -1 only asks for GOMEMLIMIT.
+	room = min(room, debug.SetMemoryLimit(-1))
+	return int(min(max(room/16, constants.ProofMemoryMin), constants.ProofMemoryMax))
 }

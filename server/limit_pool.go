@@ -24,7 +24,12 @@ type limitRule struct {
 	// events each, rather than one event per key. A rule with a hotAt has
 	// one limit (see checkRule).
 	hotAt int
+	// cost is what the event counts for, if not one. An event is allowed as
+	// long as there is any room, so the last one can go over the limit.
+	cost int
 }
+
+func (r limitRule) price() int { return max(r.cost, 1) }
 
 const (
 	// maxLimitWindows is the most limits a rule can have.
@@ -250,10 +255,10 @@ func (p *limitPool) take(r limitRule, now time.Time, key, site string, withSite,
 		if c.e == nil {
 			c.e = c.tier.admit(c.key, maxKeys)
 		}
-		c.tier.charge(c.e, r.limits, c.windows, now)
+		c.tier.charge(c.e, r.limits, c.windows, r.price(), now)
 		c.tier.heat(c.e, r.hotAt, now, r.limits)
 		c.tier.touch(c.e)
-		if st := c.e.status(r.limits, c.windows, c.factor, 1, now); i == 0 {
+		if st := c.e.status(r.limits, c.windows, c.factor, r.price(), now); i == 0 {
 			status = st
 		} else {
 			status = status.tighter(st)
@@ -359,9 +364,9 @@ func (e *limitEntry) status(limits []rateLimit, windows uint8, factor, counted i
 	return tightest
 }
 
-// charge counts one event in each window of e in windows (a bit per
-// window), starting afresh any that has finished.
-func (t *limitTier) charge(e *limitEntry, limits []rateLimit, windows uint8, now time.Time) {
+// charge counts an event of the given cost in each window of e in windows (a bit
+// per window), starting afresh any that has finished.
+func (t *limitTier) charge(e *limitEntry, limits []rateLimit, windows uint8, cost int, now time.Time) {
 	for i, lim := range limits {
 		if windows&(1<<i) == 0 {
 			continue
@@ -371,7 +376,7 @@ func (t *limitTier) charge(e *limitEntry, limits []rateLimit, windows uint8, now
 			t.live[i].remove(e, 1+i)
 			t.live[i].pushBack(e, 1+i)
 		}
-		e.counts[i]++
+		e.counts[i] += cost
 	}
 }
 

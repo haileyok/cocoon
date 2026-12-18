@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/haileyok/cocoon/space"
 	"github.com/lestrrat-go/jwx/v2/jwa"
 	"github.com/lestrrat-go/jwx/v2/jwk"
@@ -30,7 +30,8 @@ import (
 // its jti. It returns the verified client_id.
 func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expectedAud string) (string, error) {
 	invalid := func(format string, args ...any) error {
-		return errInvalid("InvalidClientAttestation", format, args...)
+		// What the app publishes is in some of them, and can be of any length.
+		return errInvalid("InvalidClientAttestation", "%s", untrusted.ShortText(fmt.Sprintf(format, args...), 4000))
 	}
 	parsed, err := space.ParseSpaceToken(space.TokenClientAttestation, attestation)
 	if err != nil {
@@ -43,7 +44,9 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 
 	clients := s.attestationClients.init()
 	client, err := cachedClientDocument(ctx, s.fetchClientMetadata, clients.metadata, clientID, parseAttestingClient)
-	if err != nil {
+	if limited := tooManyFetches(err); limited != nil {
+		return "", limited
+	} else if err != nil {
 		return "", invalid("Could not resolve client metadata for %q", clientID)
 	}
 	keys := client.keys
@@ -51,13 +54,16 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 		if client.jwksURI == "" {
 			return "", invalid("Client %q publishes no keys to verify an attestation against", clientID)
 		}
-		if keys, err = cachedClientDocument(ctx, s.fetchClientJWKS, clients.jwks, client.jwksURI, parseAttestationKeys); err != nil {
+		keys, err = cachedClientDocument(ctx, s.fetchClientJWKS, clients.jwks, client.jwksURI, parseAttestationKeys)
+		if limited := tooManyFetches(err); limited != nil {
+			return "", limited
+		} else if err != nil {
 			return "", invalid("Could not resolve client JWKS from %q", client.jwksURI)
 		}
 	}
 
 	if err := verifyAttestationJWT(attestation, keys, parsed, expectedAud, time.Now()); err != nil {
-		s.logger.Warn("client attestation refused", "client", clientID, "error", err)
+		s.logger.Warn("client attestation refused", "client", logText(clientID), "error", err)
 		return "", invalid("Invalid client attestation for %q", clientID)
 	}
 	// The signature is verified before the jti is consumed.
@@ -76,8 +82,8 @@ func (s *Server) verifyClientAttestation(ctx context.Context, attestation, expec
 type attestationClients struct {
 	once     sync.Once
 	http     *http.Client
-	metadata cache.Cache[string, *attestingClient]
-	jwks     cache.Cache[string, []attestationKey]
+	metadata *untrusted.Cache[[]byte]
+	jwks     *untrusted.Cache[[]byte]
 }
 
 // The reference's cache sizes and lifetime. An app that changes its keys has to
@@ -90,29 +96,32 @@ const (
 func (c *attestationClients) init() *attestationClients {
 	c.once.Do(func() {
 		c.http = outbound.WrapClient(httpsOnlyClient(helpers.NewSafeFetchClient()), outbound.ServiceSpaceClientMetadata)
-		c.metadata = cache.NewCache[string, *attestingClient]().WithLRU().WithMaxKeys(attestationCacheSize).WithTTL(attestationCacheTTL)
-		c.jwks = cache.NewCache[string, []attestationKey]().WithLRU().WithMaxKeys(attestationCacheSize).WithTTL(attestationCacheTTL)
+		// Real documents have a few KB. One that isn't kept is fetched each time.
+		limits := untrusted.Limits{Entries: attestationCacheSize, Bytes: 16 << 20, EntryBytes: 128 << 10}
+		c.metadata = untrusted.NewCache[[]byte](limits)
+		c.jwks = untrusted.NewCache[[]byte](limits)
 	})
 	return c
 }
 
 // cachedClientDocument returns a parsed document an app publishes, fetching it
-// if it isn't cached. Only what could be fetched and read is cached.
-func cachedClientDocument[T any](ctx context.Context, fetch func(context.Context, string) ([]byte, error), c cache.Cache[string, T], u string, parse func([]byte) (T, error)) (T, error) {
-	if doc, ok := c.Get(u); ok {
-		return doc, nil
+// if it isn't cached. Only what could be fetched and read is cached, and as text,
+// as how much memory a parsed key takes can't be told.
+func cachedClientDocument[T any](ctx context.Context, fetch func(context.Context, string) ([]byte, error), c *untrusted.Cache[[]byte], u string, parse func([]byte) (T, error)) (doc T, err error) {
+	raw, cached := c.Get(u)
+	if !cached {
+		if err = untrusted.MayFetch(ctx); err != nil {
+			return doc, err
+		}
+		if raw, err = fetch(ctx, u); err != nil {
+			return doc, err
+		}
 	}
-	var none T
-	raw, err := fetch(ctx, u)
-	if err != nil {
-		return none, err
+	err = untrusted.Decode(ctx, len(raw), func() (err error) { doc, err = parse(raw); return err })
+	if err == nil && !cached {
+		c.Put(u, slices.Clone(raw), len(raw), attestationCacheTTL)
 	}
-	doc, err := parse(raw)
-	if err != nil {
-		return none, err
-	}
-	c.Set(u, doc, 0)
-	return doc, nil
+	return doc, err
 }
 
 // attestingClient is what client metadata says about an app's keys: the ones it

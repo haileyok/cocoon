@@ -353,6 +353,10 @@ func (s *Server) storeNewAccount(ctx context.Context, in *signup, repo *models.R
 			if err := registerSpacesMigration(ctx, tx, repo.Did, repo.Deactivated); err != nil {
 				return nil, fmt.Errorf("registering spaces migration: %w", err)
 			}
+			// See pruneLostAppPasswords: those of an account it had here before.
+			if err := tx.Exec(ctx, "DELETE FROM app_passwords WHERE did = ?", nil, repo.Did).Error; err != nil {
+				return nil, fmt.Errorf("deleting the app passwords of an earlier account: %w", err)
+			}
 		}
 		// A reservation may already be the DID's published key. Only the one
 		// used goes, and only as the account's own copy is stored.
@@ -479,8 +483,8 @@ func newAccountEvents(repo *models.Repo, handle string, genesis *genesisRepo) ([
 }
 
 // accountCleanupRoutine ends what stopped halfway: it retires the DIDs of
-// signups that nobody continued, and removes what deleted accounts and imports
-// left.
+// signups that nobody continued, and removes what imports left. What deleted accounts
+// left can take so long that accountDeletionRoutine does it.
 func (s *Server) accountCleanupRoutine(ctx context.Context) {
 	ticker := time.NewTicker(accountCleanupInterval)
 	defer ticker.Stop()
@@ -488,8 +492,8 @@ func (s *Server) accountCleanupRoutine(ctx context.Context) {
 		if err := s.settleImports(ctx); err != nil && ctx.Err() == nil {
 			s.logger.Error("finishing interrupted imports", "error", err)
 		}
-		if err := s.finishAccountDeletions(ctx); err != nil && ctx.Err() == nil {
-			s.logger.Error("finishing interrupted account deletions", "error", err)
+		if err := s.removeDeletedEvents(ctx); err != nil && ctx.Err() == nil {
+			s.logger.Error("removing the past events of deleted accounts; will try again", "error", err)
 		}
 		if err := s.retirePendingSignups(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			s.logger.Error("retiring the DIDs of unfinished signups", "error", err)

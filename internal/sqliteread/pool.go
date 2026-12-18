@@ -384,6 +384,9 @@ func (c *conn) prepare(q *Query) (*C.sqlite3_stmt, error) {
 	return st, nil
 }
 
+// recompiled is how often SQLite has compiled q again on c. Tests can't use cgo.
+func (c *conn) recompiled(q *Query) int { return int(C.cocoon_read_recompiled(c.stmts[q.id])) }
+
 // setArgs copies the arguments to C's memory, where SQLite may read them
 // between two calls.
 func (c *conn) setArgs(args []byte) error {
