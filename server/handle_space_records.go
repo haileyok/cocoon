@@ -30,7 +30,7 @@ const spaceMaxWrites = 200
 const applyWritesPrefix = "com.atproto.space.applyWrites#"
 
 func (s *Server) accountSigner(repo models.Repo) (atcrypto.PrivateKey, error) {
-	return atcrypto.ParsePrivateK256(repo.SigningKey)
+	return s.signingKeys.of(repo.Did, repo.SigningKey)
 }
 
 // bindSpaceRecords is xrpc.Bind for a method whose body holds records. records

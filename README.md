@@ -123,14 +123,14 @@ COCOON_DB_NAME="/data/cocoon/cocoon.db"
 # NORMAL, is what the reference PDS runs; with it a power loss or OS crash
 # can roll back the last few commits, but never corrupts the database.
 # With FULL, writers wait now and then while the write-ahead log is copied into
-# the database, for seconds on a spinning disk. On a disk that proves fast enough
+# the database, for up to 2.5 seconds on a slow disk. On one that proves fast enough
 # that happens in the background.
 COCOON_SQLITE_SYNCHRONOUS_FULL=true
 ```
 
-> **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB (from 225 MB on, writes may have to wait for the disk if it can't keep up), and while a backup runs it grows by everything that is written meanwhile. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
+> **Note**: SQLite writes to a log next to the database first (`cocoon.db-wal`), and Cocoon copies it into the database in the background. Leave room for it: under constant full load it grows to about 400 MB, or 600 MB on a very slow disk, and while a backup runs it grows by everything that is written meanwhile. From 225 MB on, writes may have to wait for the disk if it can't keep up. On a slow one they wait longer and longer under constant full load, in the end for half a minute or more. That is what keeps the log from growing. SQLite uses the file again but never shrinks it, not even at a restart. `sqlite3 /data/cocoon/cocoon.db 'PRAGMA wal_checkpoint(TRUNCATE)'` gives the space back, also while Cocoon runs; writes may wait for a moment.
 
-> **Note**: When Cocoon starts, and before each backup, it reads the database file once from front to back (on Linux), so that the system has it in memory. On a spinning disk that makes a great difference: otherwise each request waits for one place on the disk after the other, and a backup of 1 GB takes a quarter of an hour or more instead of half a minute. It only does this if the file is smaller than the available memory, and a container's limit counts. So give the server, or its container, more memory than `cocoon.db` has, plus some for Cocoon itself. The log says at each start whether the file was read. That memory isn't taken away from other programs: the system gives it up when they need it.
+> **Note**: When Cocoon starts, and some minutes before each backup, it reads the database file once from front to back (on Linux), so that the system has it in memory. On a spinning disk that makes a great difference: otherwise each request waits for one place on the disk after the other, and a backup of 1 GB takes a quarter of an hour or more instead of half a minute. It only does this if the file is smaller than the available memory, and a container's limit counts. So give the server, or its container, more memory than `cocoon.db` has, plus some for Cocoon itself. Twice as much is better: the copy for a backup is as large, and pushes parts of the database out otherwise. The log says at each start whether the file was read. That memory isn't taken away from other programs: the system gives it up when they need it.
 
 > **Note**: When using PostgreSQL, database backups to S3 are not handled by Cocoon. Use `pg_dump` or your database provider's backup solution instead.
 
@@ -176,6 +176,8 @@ It also logs a warning for each reason at most every ten minutes, with the numbe
 An address that sends 30 wrong admin passwords within five minutes, or 300 within a day, gets a `429` until that time is over, even for the right password. Requests with the right password are never counted. The addresses are kept in memory, so a restart forgets them. If your proxy doesn't pass on client addresses, anyone can lock you out this way.
 
 Each request that the admin password was accepted for is logged as `admin password used`, with its `method`, the `accounts` it named, the client's `ip` and the response's `status`.
+
+Each request of an OAuth app carries a proof that is good for one use. Cocoon remembers used proofs for up to three minutes, in at most a sixteenth of the memory that is free when it starts (never less than 16 MB or more than 96, and only as much as it needs; after a busy time it gives that memory back with the next such request). Of 1 GB that is enough for about 16,000 such requests a second. Beyond that they get a `503`, and a line in the log says so once a minute. Used proofs are only kept in memory, so after a restart no proof from before is accepted: each app is told so once and repeats its request.
 
 > **Upgrading with `unix:` from v0.16.0 or later**: those versions gave every request on the socket the same, empty client IP, so the per-IP limits applied to the whole server whatever the proxy sent. Cocoon now trusts the proxy's `X-Forwarded-For`, so check the proxy configuration before upgrading. A proxy that passes a client's header through unchanged now lets each request choose its own client IP.
 
@@ -239,9 +241,11 @@ An import that has begun to change the repository goes on if its client leaves. 
 it fails or the server stops, the old repository is put back, after a stop when
 the server starts again. Until then requests for that repository get HTTP 503
 `RepoUnavailable`. Importing again also ends this state, and is the only way out of
-it if the old repository had lost blocks before. The table `unfinished_imports`
-lists these accounts. It should be empty before an older build is started, which
-would serve a mix of both repositories.
+it if the old repository had lost blocks before. If the server stops when the new
+repository is in place already, the next start only removes what is left of the old
+one. Until then `getRepo` and `getBlocks` wait, and everything else works. The table
+`unfinished_imports` lists these accounts too. It should be empty before an older
+build is started, which would serve a mix of both repositories.
 
 #### Signing Key Reservations
 

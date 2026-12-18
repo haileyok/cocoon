@@ -3,6 +3,7 @@ package lexicon
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -244,12 +245,23 @@ func (p *Params) String(name string) string { return p.value(name, typeString, f
 
 // Int returns an integer parameter. If it was absent this is the lexicon's
 // default, or 0.
-func (p *Params) Int(name string) int { return int(p.value(name, typeInteger, false).n) }
+func (p *Params) Int(name string) int { return toInt(p.value(name, typeInteger, false).n) }
 
 // LookupInt is Int for a parameter whose 0 and absence differ.
 func (p *Params) LookupInt(name string) (int, bool) {
 	v := p.value(name, typeInteger, false)
-	return int(v.n), v.count > 0
+	return toInt(v.n), v.count > 0
+}
+
+// toInt returns the nearest int. It may have 32 bits.
+func toInt(n float64) int {
+	switch {
+	case n >= math.MaxInt:
+		return math.MaxInt
+	case n <= math.MinInt:
+		return math.MinInt
+	}
+	return int(n)
 }
 
 // Bool returns a boolean parameter. If it was absent this is the lexicon's

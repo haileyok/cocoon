@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -38,9 +37,13 @@ const (
 )
 
 type ManagerArgs struct {
-	NonceSecret           []byte
 	NonceRotationInterval time.Duration
-	// Replay cache limits; a zero value means the default from constants.
+	// ProofMemory is how many bytes the proofs that are remembered may take
+	// in all; 0 means constants.ProofMemoryDefault. Nothing is taken before it is
+	// needed.
+	ProofMemory int
+	// Replay cache limits; a zero value means a part of ProofMemory, and the
+	// share from constants.
 	ParProofLimits      ReplayLimits
 	TokenProofLimits    ReplayLimits
 	ResourceProofLimits ReplayLimits
@@ -58,6 +61,8 @@ func useNonce(description string) error {
 
 // ErrNonceRequired asks for a proof with a nonce. It wraps ErrUseDpopNonce.
 var ErrNonceRequired = useNonce("Authorization server requires nonce in DPoP proof")
+
+var errNonceMismatch = useNonce(`DPoP "nonce" mismatch`)
 
 // invalidProof is the 401 the reference gives for a proof it refuses.
 func invalidProof(description string, cause error) error {
@@ -101,11 +106,11 @@ var ErrInvalidKeyBinding = &oautherr.Error{
 // ErrProofRequired refuses a request that needs a proof and has none.
 var ErrProofRequired = invalidProof("DPoP proof required", nil)
 
-func orReplayLimits(l ReplayLimits, max, perNamespace int) ReplayLimits {
+func proofPool(name string, l, def ReplayLimits) ReplayPool {
 	if l == (ReplayLimits{}) {
-		return ReplayLimits{Max: max, MaxPerNamespace: perNamespace}
+		l = def
 	}
-	return l
+	return ReplayPool{Name: name, ReplayLimits: l}
 }
 
 func NewManager(args ManagerArgs) *Manager {
@@ -113,31 +118,27 @@ func NewManager(args ManagerArgs) *Manager {
 		args.Logger = slog.Default()
 	}
 
-	if args.NonceSecret == nil {
-		args.Logger.Warn("nonce secret passed to dpop manager was nil. existing sessions may break. consider saving and restoring your nonce.")
+	memory := args.ProofMemory
+	if memory == 0 {
+		memory = constants.ProofMemoryDefault
 	}
-
-	dm := &Manager{
-		nonce: NewNonce(NonceArgs{
-			RotationInterval: args.NonceRotationInterval,
-			Secret:           args.NonceSecret,
-		}),
-		oauthJTIs: NewReplayCache(
-			orReplayLimits(args.ParProofLimits, constants.ParProofReplayMax, constants.ParProofReplayPerClient),
-			orReplayLimits(args.TokenProofLimits, constants.TokenProofReplayMax, constants.TokenProofReplayPerAccount),
+	// With a secret of its own. The proofs that were used are only known in
+	// memory, so a nonce from before the start mustn't be accepted. A client that has
+	// one is told the next, as for any that is too old.
+	nonce := NewNonce(NonceArgs{RotationInterval: args.NonceRotationInterval})
+	return &Manager{
+		nonce: nonce,
+		oauthJTIs: NewReplayCache(nonce.oldest, args.Logger,
+			proofPool("DPoP proofs at PAR", args.ParProofLimits, ReplayLimits{Bytes: memory / 8, FreeShare: constants.ReplayClientShare}),
+			proofPool("DPoP proofs of token requests", args.TokenProofLimits, ReplayLimits{Bytes: memory / 4, FreeShare: constants.ReplayAccountShare, MaxPerNamespace: constants.TokenProofReplayPerAccount}),
 		),
-		resourceJTIs: NewReplayCache(
-			orReplayLimits(args.ResourceProofLimits, constants.ResourceProofReplayMax, constants.ResourceProofReplayPerAccount),
+		resourceJTIs: NewReplayCache(nonce.oldest, args.Logger,
+			proofPool("DPoP proofs of requests", args.ResourceProofLimits, ReplayLimits{Bytes: memory / 8 * 5, FreeShare: constants.ReplayAccountShare, MaxPerNamespace: constants.ResourceProofReplayPerAccount}),
 		),
 		logger:   args.Logger,
 		hostname: args.Hostname,
 		now:      time.Now,
 	}
-	// The caches read the manager's clock, so tests can move both at once.
-	clock := func() time.Time { return dm.now() }
-	dm.oauthJTIs.now = clock
-	dm.resourceJTIs.now = clock
-	return dm
 }
 
 // ErrProofReplayed is returned when a DPoP proof's jti was already used.
@@ -146,10 +147,11 @@ var ErrProofReplayed = invalidProof("DPoP proof replayed", nil)
 // ConsumeParProof records the jti of a proof accepted at PAR, against
 // clientID's share. Call it once the request has passed client
 // authentication and its checks, so rejected requests do not fill the cache.
-// It returns ErrProofReplayed for a reused jti and ErrReplayCacheFull when
-// the PAR pool or the client's share is full.
+// It returns ErrProofReplayed for a reused jti, ErrReplayCacheFull when the PAR
+// pool or the client's share is full, and an error that wraps ErrUseDpopNonce when
+// the proof's nonce has stopped being accepted since the check.
 func (dm *Manager) ConsumeParProof(p *Proof, clientID string) error {
-	return consumeProof(dm.oauthJTIs, parProofPool, clientID, p)
+	return dm.consumeProof(dm.oauthJTIs, parProofPool, clientID, p)
 }
 
 // ConsumeTokenProof records the jti of a proof accepted at the token
@@ -157,14 +159,14 @@ func (dm *Manager) ConsumeParProof(p *Proof, clientID string) error {
 // refresh token has been validated, before issuing. A jti used at PAR is
 // refused here too.
 func (dm *Manager) ConsumeTokenProof(p *Proof, sub string) error {
-	return consumeProof(dm.oauthJTIs, tokenProofPool, sub, p)
+	return dm.consumeProof(dm.oauthJTIs, tokenProofPool, sub, p)
 }
 
 // ConsumeResourceProof records the jti of a resource request's proof, against
 // the account's (sub's) share, once the access token has been found and
 // bound to the proof's key.
 func (dm *Manager) ConsumeResourceProof(p *Proof, sub string) error {
-	return consumeProof(dm.resourceJTIs, 0, sub, p)
+	return dm.consumeProof(dm.resourceJTIs, 0, sub, p)
 }
 
 // RecordedProofs returns how many proof jtis are held across all pools.
@@ -172,13 +174,15 @@ func (dm *Manager) RecordedProofs() int {
 	return dm.oauthJTIs.Len(parProofPool) + dm.oauthJTIs.Len(tokenProofPool) + dm.resourceJTIs.Len(0)
 }
 
-func consumeProof(c *ReplayCache, pool int, namespace string, p *Proof) error {
-	ttl := constants.DpopReplayTTL
-	if !p.acceptedUntil.IsZero() {
-		// The extra second covers the boundary.
-		ttl = p.acceptedUntil.Sub(c.now()) + time.Second
+func (dm *Manager) consumeProof(c *ReplayCache, pool int, namespace string, p *Proof) error {
+	gen := p.nonceGen
+	if gen == 0 {
+		gen = dm.nonce.oldest() + 2 // the newest
 	}
-	unique, err := c.Unique(pool, namespace, p.JTI, ttl)
+	unique, err := c.Unique(pool, namespace, p.JTI, gen)
+	if errors.Is(err, ErrCredentialEnded) {
+		return errNonceMismatch
+	}
 	if err != nil {
 		return err
 	}
@@ -221,8 +225,7 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 	}
 	claims := proof.claims
 
-	iat, err := dm.checkTimes(claims)
-	if err != nil {
+	if err := dm.checkTimes(claims); err != nil {
 		return nil, err
 	}
 
@@ -252,8 +255,9 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 	if nonce == "" {
 		return nil, ErrNonceRequired
 	}
-	if !dm.nonce.Check(nonce) {
-		return nil, useNonce(`DPoP "nonce" mismatch`)
+	gen, ok := dm.nonce.Check(nonce)
+	if !ok {
+		return nil, errNonceMismatch
 	}
 
 	ath, hasAth := claims["ath"]
@@ -272,12 +276,11 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 	}
 
 	return &Proof{
-		JTI: jti,
-		JKT: jkt,
-		HTM: htm,
-		HTU: htu,
-		// Ages are whole seconds, so it passes until the next one.
-		acceptedUntil: time.Unix(int64(math.Floor(iat+maxProofAge.Seconds()))+1, 0),
+		JTI:      jti,
+		JKT:      jkt,
+		HTM:      htm,
+		HTU:      htu,
+		nonceGen: gen,
 	}, nil
 }
 
@@ -285,44 +288,43 @@ func (dm *Manager) CheckProof(reqMethod, reqUrl string, headers http.Header, acc
 const maxProofAge = constants.DpopProofMaxAge + constants.DpopClockTolerance
 
 // checkTimes checks iat, and exp and nbf if the proof has them, with the
-// reference's tolerance, and returns iat. It works in whole seconds, as the
-// reference does.
-func (dm *Manager) checkTimes(claims map[string]any) (iat float64, err error) {
+// reference's tolerance. It works in whole seconds, as the reference does.
+func (dm *Manager) checkTimes(claims map[string]any) error {
 	now := float64(dm.now().Unix())
 	tolerance := constants.DpopClockTolerance.Seconds()
 
 	if _, ok := claims["iat"]; !ok {
-		return 0, unverifiable(`missing required "iat" claim`, nil)
+		return unverifiable(`missing required "iat" claim`, nil)
 	}
 	iat, ok := claims["iat"].(float64)
 	if !ok {
-		return 0, unverifiable(`"iat" claim must be a number`, nil)
+		return unverifiable(`"iat" claim must be a number`, nil)
 	}
 	if v, ok := claims["nbf"]; ok {
 		nbf, ok := v.(float64)
 		if !ok {
-			return 0, unverifiable(`"nbf" claim must be a number`, nil)
+			return unverifiable(`"nbf" claim must be a number`, nil)
 		}
 		if nbf > now+tolerance {
-			return 0, unverifiable(`"nbf" claim timestamp check failed`, nil)
+			return unverifiable(`"nbf" claim timestamp check failed`, nil)
 		}
 	}
 	if v, ok := claims["exp"]; ok {
 		exp, ok := v.(float64)
 		if !ok {
-			return 0, unverifiable(`"exp" claim must be a number`, nil)
+			return unverifiable(`"exp" claim must be a number`, nil)
 		}
 		if exp <= now-tolerance {
-			return 0, unverifiable(`"exp" claim timestamp check failed`, nil)
+			return unverifiable(`"exp" claim timestamp check failed`, nil)
 		}
 	}
 	if now-iat > maxProofAge.Seconds() {
-		return 0, unverifiable(`"iat" claim timestamp check failed (too far in the past)`, nil)
+		return unverifiable(`"iat" claim timestamp check failed (too far in the past)`, nil)
 	}
 	if iat > now+tolerance {
-		return 0, unverifiable(`"iat" claim timestamp check failed (it should be in the past)`, nil)
+		return unverifiable(`"iat" claim timestamp check failed (it should be in the past)`, nil)
 	}
-	return iat, nil
+	return nil
 }
 
 func (dm *Manager) NextNonce() string {

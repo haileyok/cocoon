@@ -3,30 +3,59 @@ package dpop
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
-// fakeClock lets tests move a ReplayCache through time.
+// fakeClock lets tests move a ReplayCache or a Manager through time.
 type fakeClock struct{ t time.Time }
 
 func (c *fakeClock) now() time.Time          { return c.t }
 func (c *fakeClock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
-func newTestReplayCache(max int) (*ReplayCache, *fakeClock) {
+// drive makes dm go by c: the times of its proofs, and its nonces.
+func (c *fakeClock) drive(dm *Manager) {
+	dm.now = c.now
+	start := c.t
+	dm.nonce.start = start
+	dm.nonce.elapsed = func() time.Duration { return c.t.Sub(start) }
+}
+
+// testGeneration is how long a generation of a test's cache is.
+const testGeneration = 10 * time.Second
+
+func (c *fakeClock) generation(ahead time.Duration) int64 {
+	return c.t.Add(ahead).UnixNano() / int64(testGeneration)
+}
+
+// testCache takes how long an entry must be remembered.
+type testCache struct {
+	*ReplayCache
+	clock *fakeClock
+}
+
+func (c *testCache) Unique(pool int, namespace, key string, ttl time.Duration) (bool, error) {
+	return c.ReplayCache.Unique(pool, namespace, key, c.clock.generation(ttl))
+}
+
+func newTestReplayCache(max int) (*testCache, *fakeClock) {
 	return newTestReplayCachePools(ReplayLimits{Max: max, MaxPerNamespace: max})
 }
 
-func newTestReplayCachePools(pools ...ReplayLimits) (*ReplayCache, *fakeClock) {
+func newTestReplayCachePools(limits ...ReplayLimits) (*testCache, *fakeClock) {
 	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
-	c := NewReplayCache(pools...)
-	c.now = clock.now
-	return c, clock
+	pools := make([]ReplayPool, len(limits))
+	for i, l := range limits {
+		pools[i] = ReplayPool{Name: fmt.Sprint("pool ", i), ReplayLimits: l}
+	}
+	c := NewReplayCache(func() int64 { return clock.generation(0) }, slog.New(slog.DiscardHandler), pools...)
+	return &testCache{c, clock}, clock
 }
 
-func mustUnique(t *testing.T, c *ReplayCache, key string, ttl time.Duration) bool {
+func mustUnique(t *testing.T, c *testCache, key string, ttl time.Duration) bool {
 	t.Helper()
 	unique, err := c.Unique(0, "", key, ttl)
 	if err != nil {
@@ -76,9 +105,9 @@ func TestReplayCacheNeverForgetsALiveEntry(t *testing.T) {
 	}
 }
 
-// A key is reusable exactly when its TTL has passed. Expired buckets are
-// dropped as Unique is called, which is all production does, so the cache
-// does not grow.
+// A key is reusable once its generation has ended, and not before. Ended
+// generations are dropped as Unique is called, which is all production does, so the
+// cache does not grow.
 func TestReplayCacheExpiresEntries(t *testing.T) {
 	c, clock := newTestReplayCache(1000)
 	for i := 0; i < 100; i++ {
@@ -88,21 +117,21 @@ func TestReplayCacheExpiresEntries(t *testing.T) {
 	if mustUnique(t, c, "old-0", 10*time.Second) {
 		t.Fatal("key reusable before its TTL")
 	}
-	clock.advance(time.Nanosecond)
+	clock.advance(time.Nanosecond + testGeneration)
 	if !mustUnique(t, c, "old-1", 10*time.Second) {
-		t.Fatal("key still refused once its TTL passed")
+		t.Fatal("key still refused once its generation has ended")
 	}
-	clock.advance(replayBucketWidth)
+	clock.advance(testGeneration)
 	mustUnique(t, c, "new", 10*time.Second)
 	if n := c.Len(0); n != 2 {
-		t.Fatalf("expired entries not dropped: %d entries remain, want 2", n)
+		t.Fatalf("ended entries not dropped: %d entries remain, want 2", n)
 	}
-	if n := len(c.buckets); n > 2 {
-		t.Fatalf("expired buckets not dropped: %d remain", n)
+	if n := len(c.sets); n > 2 {
+		t.Fatalf("ended generations not dropped: %d remain", n)
 	}
 }
 
-// At the cap, expired buckets make room before anything is refused.
+// At the cap, ended generations make room before anything is refused.
 func TestReplayCacheFullDropsExpiredFirst(t *testing.T) {
 	c, clock := newTestReplayCache(3)
 	for _, k := range []string{"a", "b", "c"} {
@@ -111,7 +140,7 @@ func TestReplayCacheFullDropsExpiredFirst(t *testing.T) {
 	if _, err := c.Unique(0, "", "d", 5*time.Second); !errors.Is(err, ErrReplayCacheFull) {
 		t.Fatalf("full cache: err = %v, want ErrReplayCacheFull", err)
 	}
-	clock.advance(5*time.Second + replayBucketWidth)
+	clock.advance(5*time.Second + testGeneration)
 	if !mustUnique(t, c, "d", 5*time.Second) {
 		t.Fatal("expired entries did not make room")
 	}
@@ -142,7 +171,7 @@ func TestReplayCacheFullRefusalDoesNoScan(t *testing.T) {
 	}
 }
 
-// Expired buckets give their memory back: a flood does not leave the cache
+// Ended generations give their memory back: a flood does not leave the cache
 // holding its peak size.
 func TestReplayCacheReturnsMemory(t *testing.T) {
 	heap := func() uint64 {
@@ -157,7 +186,7 @@ func TestReplayCacheReturnsMemory(t *testing.T) {
 		mustUnique(t, c, fmt.Sprintf("flood-%d", i), time.Minute)
 	}
 	peak := heap()
-	clock.advance(time.Minute + replayBucketWidth)
+	clock.advance(time.Minute + testGeneration)
 	mustUnique(t, c, "after", time.Minute)
 	after := heap()
 	if peak <= base {
@@ -184,12 +213,12 @@ func TestReplayCacheNamespaceQuota(t *testing.T) {
 	if ok, err := c.Unique(0, "bob", "b-0", time.Minute); !ok || err != nil {
 		t.Fatalf("bob blocked by alice's quota: %v %v", ok, err)
 	}
-	clock.advance(time.Minute + replayBucketWidth)
+	clock.advance(time.Minute + testGeneration)
 	if ok, err := c.Unique(0, "alice", "a-later", time.Minute); !ok || err != nil {
 		t.Fatalf("alice after expiry: %v %v", ok, err)
 	}
-	if n := len(c.namespaces); n != 1 {
-		t.Fatalf("%d namespaces tracked after expiry, want 1", n)
+	if len(c.sets) != 1 || c.sets[0].held[0].holders() != 1 {
+		t.Fatalf("alice's and bob's entries are still counted: %d generations", len(c.sets))
 	}
 }
 
@@ -229,8 +258,8 @@ func TestReplayCacheKeepsNoLongNames(t *testing.T) {
 	if each := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) / n; each > 1000 {
 		t.Errorf("an entry takes %d bytes", each)
 	}
-	if len(c.namespaces) != n {
-		t.Errorf("%d names are counted, want %d", len(c.namespaces), n)
+	if c.Len(0) != n {
+		t.Errorf("%d are remembered, want %d", c.Len(0), n)
 	}
 }
 

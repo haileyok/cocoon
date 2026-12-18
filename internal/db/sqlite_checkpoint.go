@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -22,6 +23,10 @@ const checkpointPause = 50 * time.Millisecond
 // long WAL, as estimated; it may take a twentieth longer. An SSD is done much sooner.
 // On a spinning disk one such stop is better than having to write slowly for a while
 // before a shorter one: fewer writers wait, and for less time.
+//
+// If it still isn't done after a third more, or if nothing was estimated, they go on
+// beside it. Else they would give up after maxWriteWait: a spinning disk can need half a
+// minute for 10,000 pages of the WAL when many accounts write.
 const longestStop = 1900 * time.Millisecond
 
 // shortRead is how long writers may wait for open reads on top of that.
@@ -39,13 +44,25 @@ const shortRead = 20 * time.Millisecond
 // pages of the WAL are few different ones of the database, and a simulated one copied
 // them in 350 ms. Beside the commits it went back and forth between the two files, needed
 // 12 s, and stored a third as much. But there each commit waits until the platter has
-// turned, for 8 ms. A cheap SSD needs 3. So all but one in ten commits have to be shorter
-// than shortSync too. That SSD needs up to 2 s beside the commits.
+// turned, for 8 ms. A cheap SSD needs 3. So three in four commits have to be shorter than
+// shortSync too: more than on a disk that is mostly idle, where the platter needs half a
+// turn on average. That SSD needs up to 2 s beside the commits.
+//
+// slowFor is how many times a disk that needed far longer than longestStop does it beside
+// the commits before writers wait for it again. By then fewer accounts may write. The
+// first time it does too, as nothing is known about it yet.
+//
+// shortSync is without the time for a commit's data, as many changes stored at once can have
+// hundreds of pages: pageTime for each. The SSDs need about that, a spinning disk twice
+// as long. A fast one may need less, so commits of more than maxPages don't count.
 const (
 	besideFrom  = 700 * time.Millisecond
 	besideUntil = 4 * time.Second
 	besideAfter = 3
+	slowFor     = 10
 	shortSync   = 5 * time.Millisecond
+	pageTime    = 20 * time.Microsecond
+	maxPages    = 600
 )
 
 // brakeReport is how long KeepCheckpointed waits before it reports again that
@@ -67,7 +84,9 @@ const brakeReport = time.Minute
 // With synchronous=FULL each commit has the disk write its part of the WAL. A disk that
 // does one thing at a time makes them wait for a checkpoint then. So there this lets
 // the WAL grow to where a commit would copy it, and copies all of it while writers
-// wait: until it knows that the disk is fast (see besideFrom). Commits never do it.
+// wait: until it knows that the disk is fast (see besideFrom), or that it is so slow that
+// this takes too long (see longestStop). Then they only wait for the rest. Commits never
+// do it.
 //
 // If the disk doesn't answer at all, this waits for it without an error, and nobody
 // copies the WAL. A commit that tried would wait just as long.
@@ -97,12 +116,12 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 		}
 		p.commitPages.Store(pages)
 	}
-	var sync int
-	if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&sync); err != nil {
+	var synchronous int
+	if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&synchronous); err != nil {
 		return err
 	}
-	p.full.Store(sync >= 2)
-	beside := newBesideCommits(sync >= 2, int(p.commitPages.Load()), &p.commits)
+	p.full.Store(synchronous >= 2)
+	beside := newBesideCommits(synchronous >= 2, int(p.commitPages.Load()), &p.commits)
 	beside.until = p.besideUntil
 	p.beside = beside
 	p.synced = 0 // what others copied since the last time isn't known
@@ -144,13 +163,14 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 				shrinks := total-copied < left/2 && !p.brake.on.Load()
 				left = total - copied
 				was, before := total, copied
-				if end && !shrinks && unsynced < 2*p.brake.newest.pages && p.brake.takes(unsynced) < longestStop {
+				if end && !shrinks && unsynced < 2*p.brake.newest.pages && p.brake.takes(unsynced) < p.longestStop {
 					err = p.lastPass(ctx, conn, total, copied)
-				} else if !beside.on && !stuck && unsynced <= 2*beside.pages {
+				} else if !beside.on && !stuck && unsynced <= 2*beside.pages &&
+					(beside.slow == 0 || p.brake.takes(unsynced) < p.longestStop) {
 					err = p.lastPass(ctx, conn, total, copied)
 				} else {
 					sync := end || !beside.on || unsynced >= p.longWAL/2 || p.brake.newest.pages == 0
-					err = p.pass(ctx, p.DB, "PASSIVE", total, copied, sync)
+					err = p.pass(ctx, p.DB, total, copied, sync)
 				}
 				if err == nil {
 					total, copied, err = p.look(ctx)
@@ -192,7 +212,7 @@ func (p *SQLitePool) KeepCheckpointed(ctx context.Context, pages int) error {
 // writes it here, where no writer waits for it. That is for a long WAL, once before,
 // and for the first one, to know how fast the disk is: with every pass it would write
 // the pages that nearly every write changes again.
-func (p *SQLitePool) pass(ctx context.Context, conn rowQuerier, mode string, total, copied int, sync bool) error {
+func (p *SQLitePool) pass(ctx context.Context, conn rowQuerier, total, copied int, sync bool) error {
 	p.brake.copies(total, copied)
 	start, reached, pages, synced := time.Now(), copied, 0, false
 	defer func() {
@@ -202,7 +222,7 @@ func (p *SQLitePool) pass(ctx context.Context, conn rowQuerier, mode string, tot
 			p.beside.see(reached-copied, took)
 		}
 	}()
-	_, now, err := p.copyWAL(ctx, conn, mode)
+	_, now, err := p.copyWAL(ctx, conn, "PASSIVE")
 	if err != nil {
 		return err
 	}
@@ -230,20 +250,58 @@ func (p *SQLitePool) pass(ctx context.Context, conn rowQuerier, mode string, tot
 	return nil
 }
 
-// lastPass is pass without writers, so that the WAL can start over. RESTART also
-// waits for reads that began before the last page was copied: while one is open,
-// the next writer can't start it over. conn has to give up on them soon.
+// lastPass is pass without writers, so that the WAL can start over. If that takes far
+// longer than longestStop, they go on beside it: only their turn kept them from that, as
+// a PASSIVE checkpoint doesn't take SQLite's write lock.
+//
+// RESTART does, so it comes when nothing is left to copy. It waits for reads that began
+// before the last page was copied: while one is open, the next writer can't start the WAL
+// over. conn has to give up on them soon.
 func (p *SQLitePool) lastPass(ctx context.Context, conn rowQuerier, total, copied int) error {
 	if err := p.takeTurn(ctx); err == ErrWriteWait {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	defer p.end()
-	if total >= p.longWAL {
-		defer func(start time.Time) { p.brake.held.Add(int64(time.Since(start))) }(time.Now())
+	start := time.Now()
+	var once sync.Once
+	end := func() {
+		once.Do(func() {
+			if total >= p.longWAL {
+				p.brake.held.Add(int64(time.Since(start)))
+			}
+			p.end()
+		})
 	}
-	return p.pass(ctx, conn, "RESTART", total, copied, true)
+	defer end()
+	late := make(chan struct{})
+	limit := time.AfterFunc(p.longestStop*4/3, func() { end(); close(late) })
+	defer limit.Stop()
+
+	err := p.pass(ctx, conn, total, copied, true)
+	for tries := time.Now(); err == nil; {
+		select {
+		case <-late:
+			p.beside.slow = slowFor
+			return nil
+		default:
+		}
+		all, now, err := p.checkpoint(ctx, "NOOP")
+		if err != nil {
+			return err
+		} else if all == now {
+			p.synced = now
+			_, _, err = p.copyWAL(ctx, conn, "RESTART")
+			return err
+		} else if time.Since(tries) > shortRead {
+			return nil
+		}
+		time.Sleep(time.Millisecond)
+		if _, _, err := p.copyWAL(ctx, conn, "PASSIVE"); err != nil {
+			return err
+		}
+	}
+	return err
 }
 
 // besideCommits says if checkpoints run beside the commits, or while they wait.
@@ -251,6 +309,7 @@ type besideCommits struct {
 	on      bool
 	fixed   bool // on stays as it is
 	pages   int  // if it's off: from which length of the WAL on they wait for one
+	slow    int  // if it's off: how many times they still don't, as that takes too long
 	until   time.Duration
 	commits *commitTimes
 
@@ -264,7 +323,8 @@ type besideCommits struct {
 // WAL at pages where KeepCheckpointed doesn't run, or never if that is 0.
 func newBesideCommits(full bool, pages int, commits *commitTimes) *besideCommits {
 	always := !full || pages == 0
-	return &besideCommits{on: always, fixed: always, pages: pages, until: besideUntil, commits: commits, after: besideAfter}
+	commits.wanted.Store(!always)
+	return &besideCommits{on: always, fixed: always, pages: pages, until: besideUntil, commits: commits, after: besideAfter, slow: 1}
 }
 
 // see takes note of a checkpoint, and judges once b.pages are copied. A single small
@@ -275,15 +335,19 @@ func (b *besideCommits) see(copied int, took time.Duration) {
 	}
 	b.copied += copied
 	b.took += took
+	if b.slow > 0 && copied >= b.pages {
+		b.slow--
+	}
 	if b.copied < b.pages {
 		return
 	}
 	takes := b.took * time.Duration(b.pages) / time.Duration(b.copied)
 	b.copied, b.took = 0, 0
-	short := b.commits.short()
-	if b.on && takes > b.until || !b.on && takes < besideFrom && short {
+	short, known := b.commits.short()
+	switch {
+	case b.on && takes > b.until, !b.on && takes < besideFrom && short:
 		b.against++
-	} else {
+	case b.on, known, takes >= besideFrom:
 		b.against = 0
 	}
 	switch {
@@ -293,22 +357,49 @@ func (b *besideCommits) see(copied int, took time.Duration) {
 	case !b.on && b.against == b.after:
 		b.on, b.against = true, 0
 	}
+	b.commits.wanted.Store(!b.on)
 }
 
-// commitTimes counts commits, and those that took longer than shortSync.
-type commitTimes struct{ all, long atomic.Int64 }
+// commitTimes counts commits, and those that took longer than shortSync and pageTime
+// allow.
+type commitTimes struct {
+	wanted    atomic.Bool // besideCommits needs them
+	all, long atomic.Int64
+	total     int // the length of the WAL after the last one, for whoever has the turn
+}
 
-func (c *commitTimes) add(took time.Duration) {
+func (c *commitTimes) add(took time.Duration, pages int) {
+	if pages > maxPages {
+		return
+	}
 	c.all.Add(1)
-	if took > shortSync {
+	if took > shortSync+time.Duration(pages)*pageTime {
 		c.long.Add(1)
 	}
 }
 
-// short tells if nearly all commits since the last call were short.
-func (c *commitTimes) short() bool {
+// short tells if three in four commits since the last call were short, if there were any.
+func (c *commitTimes) short() (short, known bool) {
 	all, long := c.all.Swap(0), c.long.Swap(0)
-	return all > 0 && long*10 <= all
+	return all > 0 && long*4 <= all, all > 0
+}
+
+// timed adds a commit to p.commits. The caller made it and still has the turn.
+func (p *SQLitePool) timed(took time.Duration) {
+	if !p.commits.wanted.Load() {
+		return
+	}
+	ctx := context.Background() // it's stored, whatever became of the request
+	total, _, err := checkpoint(ctx, p.writeDB(ctx), "NOOP")
+	if err != nil {
+		return
+	}
+	pages := total - p.commits.total
+	if pages < 0 { // the WAL started over
+		pages = total
+	}
+	p.commits.total = total
+	p.commits.add(took, pages)
 }
 
 // look is checkpoint with NOOP, and tells the brake.

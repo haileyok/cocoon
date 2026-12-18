@@ -155,7 +155,7 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			return refuseOauthRequest(e, "invalid_token", "Token expired at "+oauthToken.ExpiresAt.UTC().Format("2006-01-02T15:04:05.000Z"))
 		}
 
-		repo, err := s.getRepoActorByDid(ctx, oauthToken.Sub)
+		repo, version, err := s.accountFor(e, oauthToken.Sub)
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return xrpc.InternalError(e, fmt.Errorf("looking up the account of an access token: %w", err))
 		}
@@ -163,7 +163,7 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 		// cocoon compares versions the reference deletes the token, and so has
 		// to say what it says of an unknown one: it is this answer that makes
 		// the official client refresh, or sign out if that fails.
-		if err != nil || oauthToken.SessionVersion != repo.SessionVersion {
+		if err != nil || oauthToken.SessionVersion != version {
 			return refuseOauthRequest(e, "invalid_token", "Invalid token")
 		}
 
@@ -175,11 +175,14 @@ func (s *Server) handleOauthSessionMiddleware(next echo.HandlerFunc) echo.Handle
 			if errors.Is(err, dpop.ErrReplayCacheFull) {
 				return replayCacheFull(e)
 			}
+			if errors.Is(err, dpop.ErrUseDpopNonce) {
+				return refuseProof(e, err)
+			}
 			return refuseOauthRequest(e, "invalid_dpop_proof", "DPoP proof replayed")
 		}
 
 		e.Set("repo", repo)
-		e.Set("did", repo.Repo.Did)
+		e.Set("did", oauthToken.Sub)
 		e.Set("token", accessToken)
 		e.Set("scopes", strings.Split(oauthToken.Parameters.Scope, " "))
 		e.Set("credentialKind", credentialOAuth)
