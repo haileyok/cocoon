@@ -426,13 +426,13 @@ func TestReadsWhatWasCommitted(t *testing.T) {
 
 func TestBuilder(t *testing.T) {
 	b := NewBuilder()
-	for _, row := range [][]any{{nil, true, false}, {"a", []byte("b"), 1.5}, {[]byte(nil), []byte{}, int64(3)}} {
+	for _, row := range [][]any{{nil, true, false}, {"a", []byte("b"), 1.5}, {[]byte(nil), []byte{}, time.Date(2026, 1, 2, 3, 4, 5, 6000, time.UTC)}} {
 		if err := b.Add(row); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := b.Add([]any{time.Now()}); err == nil {
-		t.Error("took a time")
+	if err := b.Add([]any{struct{}{}}); err == nil {
+		t.Error("took a struct")
 	}
 	r := b.Rows()
 	var got []string
@@ -442,7 +442,7 @@ func TestBuilder(t *testing.T) {
 			got = append(got, fmt.Sprintf("%q %v", v, v == nil))
 		}
 	}
-	want := `"" true|"1" false|"0" false|"a" false|"b" false|"1.5" false|"" true|"" false|"3" false`
+	want := `"" true|"1" false|"0" false|"a" false|"b" false|"1.5" false|"" true|"" false|"2026-01-02 03:04:05.000006+00:00" false`
 	if s := strings.Join(got, "|"); s != want {
 		t.Errorf("got  %s\nwant %s", s, want)
 	}
