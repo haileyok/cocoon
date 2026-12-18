@@ -33,7 +33,7 @@ import (
 // Once the first is done the account doesn't exist. Only a request that began
 // before can still come upon what is left, so getRepo looks for the account in
 // the statement that reads its blocks. The second makes way for all other writers
-// (see deleteInSteps), and can take long: minutes, or hours for a large account whose
+// (see deleteInSteps), and can take long: minutes, or more than an hour for a large account whose
 // blocks aren't in memory. It is done for one account after the other. If it is
 // interrupted, accountDeletionRoutine does it again. createAccount does it if the DID
 // comes back first, and so never stores a new account beside what the old one left.

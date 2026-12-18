@@ -163,6 +163,68 @@ func TestAccountReturnsDuringItsDeletion(t *testing.T) {
 	}
 }
 
+// TestAccountReturnsTooSoon: what an account left can take longer to remove than any client
+// waits. Then it hears that, and can come back later with all it had: the invite code, the
+// keys reserved for it, and its handle.
+func TestAccountReturnsTooSoon(t *testing.T) {
+	old := returnWait
+	returnWait = 200 * time.Millisecond
+	t.Cleanup(func() { returnWait = old })
+	for _, how := range []string{"while it goes on", "before its turn", "after a restart"} {
+		t.Run(how, func(t *testing.T) {
+			w := newDeletionWorld(t)
+			ctx := context.Background()
+			leaveMuch(t, w.s, broughtDid)
+			end := longWAL(t, w.s)
+			release := func() {}
+			switch how {
+			case "before its turn":
+				release, _ = w.s.accountDeletions.lock(ctx, "")
+				fallthrough
+			case "while it goes on":
+				if err := w.s.deleteAccount(ctx, broughtDid, nil); err != nil {
+					t.Fatal(err)
+				}
+				w.reserveBroughtKeys() // a deletion takes them too
+			case "after a restart":
+				if err := w.s.db.Create(ctx, &models.AccountDeletion{Did: broughtDid}, nil).Error; err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				start := time.Now()
+				_, failure := w.signUp(ctx, nil)
+				if want := "503 This account's old data on this server is still being removed. Try again in a few minutes."; failure != want {
+					t.Errorf("%q, want %q", failure, want)
+				}
+				if took := time.Since(start); took < returnWait || took > returnWait+5*time.Second {
+					t.Errorf("answered after %v, want %v", took, returnWait)
+				}
+			}
+			if n := w.s.inviteRemaining(t, signupInvite); n != 3 {
+				t.Errorf("%d uses of the invite code are left, want all 3", n)
+			}
+			if n := w.count("reserved_keys", "true") + w.count("reserved_kem_keys", "true"); n != 2 {
+				t.Errorf("%d of the 2 reserved keys are left", n)
+			}
+			if a, b := w.count("repos", "true"), w.count("actors", "true"); a+b != 0 {
+				t.Errorf("%d accounts and %d handles are stored", a, b)
+			}
+			release()
+			end()
+			returnWait = 30 * time.Second
+			defer func() { returnWait = 200 * time.Millisecond }()
+			if _, failure := w.signUp(ctx, nil); failure != "" {
+				t.Errorf("coming back later: %s", failure)
+			}
+			deletionsDone(t, w.s)
+			if n := w.count("blocks", "did = ?", broughtDid); n != 2 {
+				t.Errorf("the new account has %d blocks, want its commit and tree", n)
+			}
+		})
+	}
+}
+
 // TestDeletionDuringASignup: createAccount removes what the DID's last account left, and
 // stores the new one later. If the DID is deleted in between, which an operator can do
 // without an account, the new one is there whole or not at all. It lost its blocks, with
