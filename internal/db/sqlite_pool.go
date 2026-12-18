@@ -38,9 +38,16 @@ type SQLitePool struct {
 
 	commitPages atomic.Int64 // from which length of the WAL on commits copy it without KeepCheckpointed; 0 if they never do, or it never ran
 
+	// The connection for writers, used by whoever has the turn; nil unless the
+	// database is a file. See writeDB.
+	writes      *sql.DB
+	writesKnown bool         // writes is what it will be
+	writeLimit  atomic.Int64 // the connection's wal_autocheckpoint, if it isn't what it was opened with: then ownLimit
+
 	readerMu     sync.RWMutex
 	readers      *sqliteread.Pool // for DB.ReadAll; nil unless the database is a file
 	readersKnown bool             // readers is what it will be
+	watched      atomic.Bool      // everything goes through gorm: see ReadThroughDriver
 
 	brake walBrake
 
@@ -80,6 +87,10 @@ func OpenSQLitePool(driverName, dsn string) (*SQLitePool, error) {
 		return nil, err
 	}
 	c.pool = NewSQLitePool(sql.OpenDB(c))
+	c.writes = sql.OpenDB(writeConnector{c})
+	c.writes.SetMaxOpenConns(1)
+	c.writes.SetConnMaxIdleTime(keepWriteConn)
+	c.pool.writes = c.writes
 	return c.pool, nil
 }
 
@@ -87,6 +98,7 @@ type sqliteConnector struct {
 	driver driver.Driver
 	dsn    string
 	pool   *SQLitePool
+	writes *sql.DB
 }
 
 func (c *sqliteConnector) Connect(context.Context) (driver.Conn, error) { return c.driver.Open(c.dsn) }
@@ -95,7 +107,57 @@ func (c *sqliteConnector) Driver() driver.Driver                        { return
 // Close is called by sql.DB.Close.
 func (c *sqliteConnector) Close() error {
 	c.pool.closeReaders()
-	return nil
+	return c.writes.Close()
+}
+
+// SQLite keeps the pages that a connection has read, until another connection writes:
+// then it drops them all. With one connection for all writes the upper pages of each
+// index stay, and those of the accounts that write often.
+const (
+	writeCacheKB  = 32000
+	keepWriteConn = time.Minute // without a write; then it's closed, and its memory given back
+	ownLimit      = -1
+)
+
+// writeConnector opens the connection for writers.
+type writeConnector struct{ *sqliteConnector }
+
+func (c writeConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.sqliteConnector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.pool.writeLimit.Store(ownLimit)
+	if _, err := conn.(driver.ExecerContext).ExecContext(ctx, "PRAGMA cache_size=-"+strconv.Itoa(writeCacheKB), nil); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// Close does nothing: sqliteConnector's closes the pool that this one is for.
+func (c writeConnector) Close() error { return nil }
+
+// writeDB returns the pool that a writer takes its connection from. Its caller has
+// the turn. It is DB for a database in memory, where another connection may have
+// another database, and where the number of connections is limited: that holds for
+// writers too then.
+func (p *SQLitePool) writeDB(ctx context.Context) *sql.DB {
+	if p.writes == nil || p.DB.Stats().MaxOpenConnections > 0 {
+		return p.DB
+	}
+	if !p.writesKnown {
+		file, err := databaseFile(ctx, p.writes)
+		if err != nil {
+			return p.DB // ask again next time
+		}
+		p.writesKnown = true
+		if file == "" {
+			p.writes = nil
+			return p.DB
+		}
+	}
+	return p.writes
 }
 
 // take waits for the turn. Whoever asks first gets it first. If the disk doesn't
@@ -146,6 +208,11 @@ func (p *SQLitePool) wake() {
 // a checkpoint that do need the lock wait for it as another process would.
 var withoutTurn = regexp.MustCompile(`(?i)^\s*(VACUUM\s+INTO|PRAGMA\s+(\w+\.)?wal_checkpoint)\b`)
 
+// journalMode matches what turns the WAL on. The connection that does it knows of the
+// WAL at once, and others that are open when they read next. A checkpoint isn't a read.
+// So one of DB does it, which has only one then.
+var journalMode = regexp.MustCompile(`(?i)^\s*PRAGMA\s+journal_mode\b`)
+
 // GetDBConn is what gorm.DB.DB returns.
 func (p *SQLitePool) GetDBConn() (*sql.DB, error) { return p.DB, nil }
 
@@ -157,23 +224,29 @@ func (p *SQLitePool) ExecContext(ctx context.Context, query string, args ...any)
 		return nil, err
 	}
 	defer p.end()
-	setting := p.autocheckpoint()
-	if setting == "" {
-		return p.DB.ExecContext(ctx, query, args...)
+	on := p.DB
+	if !journalMode.MatchString(query) {
+		on = p.writeDB(ctx)
 	}
-	conn, err := p.DB.Conn(ctx)
+	conn, err := on.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, setting); err != nil {
+	if err := p.limitCommit(ctx, conn); err != nil {
 		return nil, err
 	}
 	return conn.ExecContext(ctx, query, args...)
 }
 
-// autocheckpoint is what a writer has to run on its connection before it commits, if
-// anything. Commits leave a long WAL to KeepCheckpointed. It can still get past their
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// limitCommit sets from which length of the WAL on the commit of a writer copies it. Each
+// writer has to call it before it commits, on its connection.
+//
+// Commits leave a long WAL to KeepCheckpointed. It can still get past their
 // limit, when a read was open for long. Once that ends, the next commit would copy all
 // of it, and every writer wait for that.
 //
@@ -181,34 +254,42 @@ func (p *SQLitePool) ExecContext(ctx context.Context, query string, args ...any)
 //
 // The connection keeps the setting. So once KeepCheckpointed has stopped, each writer
 // puts the limit back: nobody else copies the WAL then.
-func (p *SQLitePool) autocheckpoint() string {
+func (p *SQLitePool) limitCommit(ctx context.Context, conn execer) error {
 	pages := p.commitPages.Load()
 	if p.kept.Load() {
 		if !p.brake.long.Load() && !p.full.Load() {
-			return ""
+			return nil
 		}
 		pages = 0
 	} else if pages == 0 {
-		return ""
+		return nil
 	}
-	return "PRAGMA wal_autocheckpoint=" + strconv.FormatInt(pages, 10)
+	own := p.writesKnown && p.writeDB(ctx) == p.writes
+	if own && p.writeLimit.Load() == pages {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA wal_autocheckpoint="+strconv.FormatInt(pages, 10)); err != nil {
+		return err
+	}
+	if own {
+		p.writeLimit.Store(pages)
+	}
+	return nil
 }
 
 func (p *SQLitePool) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
 	if err := p.take(ctx); err != nil {
 		return nil, err
 	}
-	tx, err := p.DB.BeginTx(ctx, opts)
+	tx, err := p.writeDB(ctx).BeginTx(ctx, opts)
 	if err != nil {
 		p.end()
 		return nil, err
 	}
-	if setting := p.autocheckpoint(); setting != "" {
-		if _, err := tx.ExecContext(ctx, setting); err != nil {
-			_ = tx.Rollback()
-			p.end()
-			return nil, err
-		}
+	if err := p.limitCommit(ctx, tx); err != nil {
+		_ = tx.Rollback()
+		p.end()
+		return nil, err
 	}
 	return &sqliteTx{Tx: tx, pool: p}, nil
 }
