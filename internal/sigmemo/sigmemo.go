@@ -79,6 +79,22 @@ func (s *Set) Add(k Key) {
 	row[0] = k
 }
 
+// Len counts the signatures remembered, going through the whole table.
+func (s *Set) Len() int {
+	n := 0
+	for i := range s.rows {
+		mu := &s.mu[i%locks].Mutex
+		mu.Lock()
+		for _, k := range s.rows[i] {
+			if k != (Key{}) {
+				n++
+			}
+		}
+		mu.Unlock()
+	}
+	return n
+}
+
 // row returns k's row, with its lock held.
 func (s *Set) row(k Key) (*[rowLen]Key, *sync.Mutex) {
 	i := binary.LittleEndian.Uint64(k[:]) % uint64(len(s.rows))

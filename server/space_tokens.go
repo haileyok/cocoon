@@ -114,8 +114,8 @@ func (s *Server) verifySpaceToken(ctx context.Context, typ space.TokenType, jwt 
 
 // verifyRequestSignature checks the signature on a request presenting a
 // space credential, by the credential's bound key.
-func verifyRequestSignature(e echo.Context, keyID string) error {
-	if err := space.VerifyCredentialSig(e.Request().Header, keyID); err != nil {
+func (s *Server) verifyRequestSignature(e echo.Context, keyID string) error {
+	if err := space.VerifyCredentialSig(e.Request().Header, keyID, s.requestSigs); err != nil {
 		return errAuthRequired("BadSpaceSignature", "%s", err.Error())
 	}
 	return nil
@@ -149,7 +149,7 @@ func (s *Server) verifySpaceCredentialRequest(e echo.Context) (*spaceCredentialA
 	if _, err := atmos.ParseDID(audience); err != nil {
 		return nil, errAuthRequired("BadSpaceSignature", "missing or invalid space audience DID")
 	}
-	if err := verifyRequestSignature(e, tok.Payload.Cnf.Kid); err != nil {
+	if err := s.verifyRequestSignature(e, tok.Payload.Cnf.Kid); err != nil {
 		return nil, err
 	}
 	revoked, err := s.isSpaceCredentialRevoked(ctx, ref.String(), tok.Payload.Jti)

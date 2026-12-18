@@ -2,6 +2,7 @@ package space
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"encoding/hex"
 	"errors"
 	"testing"
@@ -20,7 +21,7 @@ func TestKem(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := Decapsulate(author, enc.KeyShare)
+		got, err := Decapsulate(ecdhOf(t, author), enc.KeyShare)
 		if err != nil || !bytes.Equal(got, enc.SharedSecret) || len(got) != 32 {
 			t.Fatalf("%v %x %x", err, got, enc.SharedSecret)
 		}
@@ -34,7 +35,7 @@ func TestKem(t *testing.T) {
 	})
 	t.Run("derives a different secret under a different author key", func(t *testing.T) {
 		enc, _ := Encapsulate(authorKey)
-		got, err := Decapsulate(newP256(t), enc.KeyShare)
+		got, err := Decapsulate(ecdhOf(t, newP256(t)), enc.KeyShare)
 		if err != nil || bytes.Equal(got, enc.SharedSecret) {
 			t.Fatal(err)
 		}
@@ -44,10 +45,10 @@ func TestKem(t *testing.T) {
 		if _, err := Encapsulate(didKeyOf(t, newK256(t))); !errors.As(err, &ke) {
 			t.Fatal(err)
 		}
-		if _, err := Decapsulate(author, didKeyOf(t, newK256(t))); !errors.As(err, &ke) {
+		if _, err := Decapsulate(ecdhOf(t, author), didKeyOf(t, newK256(t))); !errors.As(err, &ke) {
 			t.Fatal(err)
 		}
-		if _, err := Decapsulate(author, "did:key:nope"); !errors.As(err, &ke) {
+		if _, err := Decapsulate(ecdhOf(t, author), "did:key:nope"); !errors.As(err, &ke) {
 			t.Fatal(err)
 		}
 	})
@@ -66,11 +67,20 @@ func TestKem(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := Decapsulate(skRm, pub.DIDKey())
+		got, err := Decapsulate(ecdhOf(t, skRm), pub.DIDKey())
 		if err != nil || hex.EncodeToString(got) != "2060e0558d1b34c10086bc137f849bb79ba59fcdc30544418e35c9cd301f0d0d" {
 			t.Fatalf("%v %x", err, got)
 		}
 	})
+}
+
+func ecdhOf(t *testing.T, k *atcrypto.P256PrivateKey) *ecdh.PrivateKey {
+	t.Helper()
+	key, err := k.ECDH()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
 }
 
 func TestKemVectors(t *testing.T) {
@@ -82,7 +92,7 @@ func TestKemVectors(t *testing.T) {
 		if didKeyOf(t, kem) != v.KemKey {
 			t.Errorf("vector %d kem key", i)
 		}
-		got, err := Decapsulate(kem, v.KeyShare)
+		got, err := Decapsulate(ecdhOf(t, kem), v.KeyShare)
 		if err != nil || hex.EncodeToString(got) != v.SharedSecret {
 			t.Errorf("vector %d: %v %x", i, err, got)
 		}
