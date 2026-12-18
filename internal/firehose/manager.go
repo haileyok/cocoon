@@ -194,10 +194,29 @@ func (em *EventManager) AddEvent(ctx context.Context, ev *Event) error {
 	return nil
 }
 
+// A batch ends with the event that reaches one of these.
+const (
+	maxBatch      = 64
+	maxBatchBytes = 256 << 10
+)
+
 // Subscribe returns a channel of events and a cleanup function. With a nil
 // since, the channel carries live events only; otherwise it replays every
 // stored event after since first.
 func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func(*Event) bool, since *int64) (<-chan *Event, func(), error) {
+	return subscribe(ctx, em, ident, filter, since, 1, func(batch []*Event) *Event { return batch[0] })
+}
+
+// SubscribeBatches is Subscribe for a consumer that can take several events at
+// once: with each it gets the live ones that wait behind it. None waits for
+// others to come. Stored events and an error come alone.
+func (em *EventManager) SubscribeBatches(ctx context.Context, ident string, filter func(*Event) bool, since *int64) (<-chan []*Event, func(), error) {
+	return subscribe(ctx, em, ident, filter, since, maxBatch, func(batch []*Event) []*Event { return batch })
+}
+
+// subscribe hands out batches of at most the given number of events, in the form
+// that pack gives them.
+func subscribe[T any](ctx context.Context, em *EventManager, ident string, filter func(*Event) bool, since *int64, most int, pack func([]*Event) T) (<-chan T, func(), error) {
 	if filter == nil {
 		filter = func(*Event) bool { return true }
 	}
@@ -218,13 +237,13 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 		em.rmSubscriber(sub)
 	})
 
-	out := make(chan *Event, em.crossoverBufferSize)
+	out := make(chan T, em.crossoverBufferSize)
 
 	if since == nil {
 		em.addSubscriber(sub)
 		go func() {
 			defer close(out)
-			sub.forward(out, done, 0)
+			forward(sub, out, done, 0, most, pack)
 		}()
 		return out, cleanup, nil
 	}
@@ -245,7 +264,7 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 					return ErrPlaybackShutdown
 				case <-sub.tooSlow:
 					return ErrCaughtUp // what is left out here, forward must not go past
-				case out <- e:
+				case out <- pack([]*Event{e}):
 					lastSeq = e.Sequence()
 					return nil
 				}
@@ -281,7 +300,7 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 		if missed > lastSeq && !replay(missed) {
 			return
 		}
-		sub.forward(out, done, lastSeq)
+		forward(sub, out, done, lastSeq, most, pack)
 	}()
 
 	return out, cleanup, nil
@@ -306,15 +325,16 @@ func (s *Subscriber) isTooSlow() bool {
 // Nothing may follow a gap: the consumer would take it for its new cursor, and
 // never get what is missing. So after the first event that wasn't sent, only the
 // error is.
-func (s *Subscriber) forward(out chan<- *Event, done <-chan struct{}, lastSeq int64) {
+func forward[T any](s *Subscriber, out chan<- T, done <-chan struct{}, lastSeq int64, most int, pack func([]*Event) T) {
 	for !s.isTooSlow() {
 		select {
 		case evt := <-s.outgoing:
-			if seq := evt.Sequence(); seq > 0 && seq <= lastSeq {
+			batch := s.batch(evt, lastSeq, most)
+			if len(batch) == 0 {
 				continue
 			}
 			select {
-			case out <- evt:
+			case out <- pack(batch):
 			case <-done:
 				return
 			case <-s.tooSlow:
@@ -331,13 +351,32 @@ func (s *Subscriber) forward(out chan<- *Event, done <-chan struct{}, lastSeq in
 		<-s.outgoing
 	}
 	select {
-	case out <- &Event{
+	case out <- pack([]*Event{{
 		Error: &ErrorFrame{
 			Error:   ErrConsumerTooSlow,
 			Message: "Stream consumer too slow",
 		},
-	}:
+	}}):
 	case <-done:
+	}
+}
+
+// batch returns evt and what waits behind it, without those up to lastSeq.
+func (s *Subscriber) batch(evt *Event, lastSeq int64, most int) []*Event {
+	batch := make([]*Event, 0, min(most, len(s.outgoing)+1))
+	for size := 0; ; {
+		if seq := evt.Sequence(); seq <= 0 || seq > lastSeq {
+			batch = append(batch, evt)
+			size += len(evt.Preserialized)
+		}
+		if len(batch) == most || size >= maxBatchBytes {
+			return batch
+		}
+		select {
+		case evt = <-s.outgoing:
+		default:
+			return batch
+		}
 	}
 }
 

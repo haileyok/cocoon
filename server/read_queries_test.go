@@ -47,7 +47,7 @@ func TestReadQueriesUseIndexes(t *testing.T) {
 }
 
 // An upload's checks cost the same for an account with any number of blobs, also
-// in spaces: SQLite would rather look for all of the account's there.
+// in spaces.
 func TestUploadChecksDoNotGrow(t *testing.T) {
 	s := newTestServer(t)
 	var plan []struct{ Detail string }
@@ -56,7 +56,7 @@ func TestUploadChecksDoNotGrow(t *testing.T) {
 	}
 	for table, columns := range map[string]string{
 		"r": "(did=?)", "takedowns": "(did=? AND subject=?)", "public_blob_indices": "(did=?)",
-		"public_blob_refs": "(did=? AND blob_cid=?)", "space_record_blobs": "(blob_cid=?)", "blobs": "(did=? AND cid=?)",
+		"public_blob_refs": "(did=? AND blob_cid=?)", "space_record_blobs": "(did=? AND blob_cid=?)", "blobs": "(did=? AND cid=?)",
 	} {
 		if !slices.ContainsFunc(plan, func(step struct{ Detail string }) bool {
 			return strings.HasPrefix(step.Detail, "SEARCH "+table+" ") && strings.HasSuffix(step.Detail, columns)

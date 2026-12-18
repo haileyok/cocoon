@@ -11,6 +11,7 @@ import (
 	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
 // Space blobs, following the reference PDS's space/getBlob.ts and
@@ -174,18 +175,16 @@ func (st *spaceStore) gcBlobs(cids []string) error {
 		if err != nil {
 			continue
 		}
-		var inPublic int64
-		if err := st.db.Model(&models.PublicBlobRef{}).Where("did = ? AND blob_cid = ?", st.did, cs).Count(&inPublic).Error; err != nil {
+		var public bool
+		if err := st.db.Raw("SELECT EXISTS (SELECT 1 FROM public_blob_refs WHERE did = ? AND blob_cid = ?)", st.did, cs).Scan(&public).Error; err != nil {
 			return err
 		}
-		if inPublic > 0 {
+		if public {
 			continue
 		}
-		var inSpaces int64
-		if err := st.db.Model(&models.SpaceRecordBlob{}).Where("did = ? AND blob_cid = ?", st.did, cs).Count(&inSpaces).Error; err != nil {
+		if inSpaces, err := blobInSpaces(st.db, st.did, cs); err != nil {
 			return err
-		}
-		if inSpaces > 0 {
+		} else if inSpaces {
 			continue
 		}
 		inS3, err := deleteUnreferencedBlob(st.db, st.did, c)
@@ -197,6 +196,12 @@ func (st *spaceStore) gcBlobs(cids []string) error {
 		}
 	}
 	return nil
+}
+
+// blobInSpaces reports whether any of the account's space records names the blob.
+func blobInSpaces(tx *gorm.DB, did, blobCid string) (in bool, err error) {
+	err = tx.Raw("SELECT EXISTS (SELECT 1 FROM space_record_blobs WHERE did = ? AND blob_cid = ?)", did, blobCid).Scan(&in).Error
+	return in, err
 }
 
 func (st *spaceStore) listBlobs(uri string, limit int, cursor string) ([]string, error) {
@@ -212,12 +217,12 @@ func (st *spaceStore) listBlobs(uri string, limit int, cursor string) ([]string,
 	return cids, qerr
 }
 
-func (st *spaceStore) isBlobInSpace(uri, blobCid string) (bool, error) {
-	var n int64
-	err := st.db.Table("space_record_blobs AS b").
-		Joins("JOIN space_records r ON r.uri = b.record_uri").
-		Where("r.did = ? AND r.space = ? AND b.blob_cid = ?", st.did, uri, blobCid).Count(&n).Error
-	return n > 0, err
+// It goes from the records that name the blob to their space. As a join SQLite
+// would do it the other way round, and go through all the records there.
+func (st *spaceStore) isBlobInSpace(uri, blobCid string) (in bool, err error) {
+	err = st.db.Raw(`SELECT EXISTS (SELECT 1 FROM space_record_blobs b WHERE b.did = ? AND b.blob_cid = ? AND EXISTS (
+		SELECT 1 FROM space_records r WHERE r.did = b.did AND r.space = ? AND r.uri = b.record_uri))`, st.did, blobCid, uri).Scan(&in).Error
+	return in, err
 }
 
 func (s *Server) handleSpaceGetBlob(e echo.Context) error {

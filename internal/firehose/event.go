@@ -11,6 +11,7 @@ package firehose
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"log/slog"
 
@@ -37,6 +38,8 @@ type Event struct {
 	// Preserialized caches the complete wire frame once the broadcaster has
 	// encoded it, so every subscriber writes the same bytes.
 	Preserialized []byte
+	// message is Preserialized and the WebSocket header before it.
+	message []byte
 }
 
 // ErrorFrame is the body of an op -1 frame. Message is always written, even
@@ -114,12 +117,47 @@ func (e *Event) Preserialize() error {
 	if e.Preserialized != nil {
 		return nil
 	}
-	b, err := e.AppendFrame(nil)
+	b, err := e.AppendFrame(make([]byte, maxMessageHeader))
 	if err != nil {
 		return err
 	}
-	e.Preserialized = b
+	e.message, e.Preserialized = asMessage(b), b[maxMessageHeader:]
 	return nil
+}
+
+// Message returns the event's frame as a WebSocket message: a binary one in one
+// piece, not masked, as it comes from a server.
+func (e *Event) Message() ([]byte, error) {
+	if e.message != nil {
+		return e.message, nil
+	}
+	b, err := e.AppendFrame(make([]byte, maxMessageHeader))
+	if err != nil {
+		return nil, err
+	}
+	return asMessage(b), nil
+}
+
+const maxMessageHeader = 10
+
+// asMessage writes the header before the payload in b, which starts at
+// maxMessageHeader, and returns the message (RFC 6455, section 5.2).
+func asMessage(b []byte) []byte {
+	const finalBinary = 0x82
+	n := len(b) - maxMessageHeader
+	switch {
+	case n < 126:
+		b = b[8:]
+		b[0], b[1] = finalBinary, byte(n)
+	case n < 1<<16:
+		b = b[6:]
+		b[0], b[1] = finalBinary, 126
+		binary.BigEndian.PutUint16(b[2:], uint16(n))
+	default:
+		b[0], b[1] = finalBinary, 127
+		binary.BigEndian.PutUint64(b[2:], uint64(n))
+	}
+	return b
 }
 
 // withBlocksOnce returns the preserialized event with its blocks, most of a
@@ -136,7 +174,7 @@ func (e *Event) withBlocksOnce() *Event {
 	}
 	commit := *e.RepoCommit
 	commit.Blocks = e.Preserialized[at : at+len(blocks) : at+len(blocks)]
-	return &Event{RepoCommit: &commit, Preserialized: e.Preserialized}
+	return &Event{RepoCommit: &commit, Preserialized: e.Preserialized, message: e.message}
 }
 
 // AppendHeader appends a frame header in the byte layout indigo's cbor-gen
