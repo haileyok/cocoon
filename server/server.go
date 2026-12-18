@@ -12,12 +12,14 @@ import (
 	"html/template"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/smtp"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -1088,10 +1090,13 @@ func listenUnix(ctx context.Context, path string, probe func(path string) error)
 func (s *Server) Serve(ctx context.Context) error {
 	logger := s.logger.With("name", "Serve")
 	// The server keeps so little in memory that the garbage collector would run
-	// after every 4 MB of requests. These bytes are never touched and so take no
-	// memory, but they count: it lets 32 MB more pile up first.
-	gcFloor := make([]byte, 32<<20)
-	defer runtime.KeepAlive(gcFloor)
+	// after every few MB of requests. These bytes are never touched and so take no
+	// memory, but they count: it lets as much more pile up first. GOMEMLIMIT
+	// counts them too, so not with one.
+	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
+		gcFloor := make([]byte, 16<<20)
+		defer runtime.KeepAlive(gcFloor)
+	}
 
 	s.addRoutes()
 
