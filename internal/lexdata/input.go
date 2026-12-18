@@ -2,6 +2,7 @@ package lexdata
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -648,7 +649,7 @@ func compareIndexes(a, b Field) int {
 	y, yok := arrayIndex(b.Key)
 	switch {
 	case xok && yok:
-		return int(int64(x) - int64(y))
+		return cmp.Compare(x, y)
 	case xok:
 		return -1
 	case yok:

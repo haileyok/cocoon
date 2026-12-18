@@ -44,6 +44,8 @@ type RepoMan struct {
 	db    *db.DB
 	s     *Server
 	clock *atmos.TIDClock
+
+	prefetching chan struct{} // holds the one write that prefetches
 }
 
 func NewRepoMan(s *Server) *RepoMan {
@@ -53,6 +55,8 @@ func NewRepoMan(s *Server) *RepoMan {
 		s:     s,
 		db:    s.db,
 		clock: clock,
+
+		prefetching: make(chan struct{}, 1),
 	}
 }
 
@@ -577,16 +581,18 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			rm.s.logger.Warn("could not store that a repo was checked", "did", urepo.Did, "error", err)
 		}
 	}()
-	for whole := urepo.CheckedRev == "" || urepo.CheckedRev != urepo.Rev; ; whole = true {
-		w, err = rm.openForWrite(ctx, urepo, rootcid, whole, keys)
-		if err == nil {
-			err = stage(w)
+	cold, err := readsDisk(func() (err error) {
+		for whole := urepo.CheckedRev == "" || urepo.CheckedRev != urepo.Rev; ; whole = true {
+			w, err = rm.openForWrite(ctx, urepo, rootcid, whole, keys)
+			if err == nil {
+				err = stage(w)
+			}
+			if err == nil || whole || !treeUnlike(err) {
+				return err
+			}
+			rm.s.logger.Warn("a write found a part of its repo damaged and reads all of it", "did", urepo.Did, "rev", urepo.Rev, "error", err)
 		}
-		if err == nil || whole || !treeUnlike(err) {
-			break
-		}
-		rm.s.logger.Warn("a write found a part of its repo damaged and reads all of it", "did", urepo.Did, "rev", urepo.Rev, "error", err)
-	}
+	})
 	if err != nil {
 		if errors.Is(err, mst.ErrBlockNotFound) {
 			rm.s.logger.Error("a write failed, as its repo lacks a block", "did", urepo.Did, "rev", urepo.Rev, "error", err)
@@ -677,6 +683,9 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 			return err
 		}
 		return change.deleteBlocks(execIn(ctx, tx), tx.Client().Dialector.Name() != "sqlite")
+	}
+	if cold {
+		rm.prefetch(ctx, &change, w)
 	}
 	switch {
 	case !urepo.Active():

@@ -47,6 +47,7 @@ func TestNumbers(t *testing.T) {
 	for raw, want := range map[string]string{
 		"0": "0", "-0": "0", "-12": "-12", "1.50": "1.5", "1e3": "1000", "1e21": "1e+21", "123456789012345680000": "123456789012345680000",
 		"1e-7": "1e-7", "0.000001": "0.000001", "9007199254740993": "9007199254740992", "1e999": "Infinity", "-1e999": "-Infinity",
+		"4294967296": "4294967296", "-1800000000000": "-1800000000000", // more than an int of 32 bits
 	} {
 		if got := FormatNumber(Number([]byte(raw))); got != want {
 			t.Errorf("%s: got %s, want %s", raw, got, want)

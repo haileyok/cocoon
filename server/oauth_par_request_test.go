@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/provider"
@@ -178,6 +180,67 @@ func TestParBodies(t *testing.T) {
 	} else if state := latestAuthRequest(t, s).State; state == nil || *state != "last" {
 		t.Errorf("state = %v, want the last one sent", state)
 	}
+}
+
+// PAR writes its row itself. Every column holds what gorm would have stored, also one
+// that is added to the model later.
+func TestParRowAsGormStoresIt(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, backend string, newServer func(*testing.T) *Server) {
+		s := newServer(t)
+		attachOauthProvider(t, s)
+		before := time.Now()
+		if rec := pushParJSON(t, s, parParams()); rec.Code != 201 {
+			t.Fatalf("%d %s", rec.Code, rec.Body.String())
+		}
+		var req provider.OauthAuthorizationRequest
+		if err := s.db.Client().First(&req).Error; err != nil {
+			t.Fatal(err)
+		}
+		if req.CreatedAt.Before(before.Add(-time.Millisecond)) || req.CreatedAt.After(time.Now()) || !req.UpdatedAt.Equal(req.CreatedAt) {
+			t.Errorf("created %s, updated %s, asked for at %s", req.CreatedAt, req.UpdatedAt, before)
+		}
+		id := req.ID
+		// Only what PAR sets. The rest is up to gorm.
+		req = provider.OauthAuthorizationRequest{
+			CreatedAt: req.CreatedAt, UpdatedAt: req.UpdatedAt, ClientId: "http://localhost",
+			ClientAuth: req.ClientAuth, Parameters: req.Parameters, ExpiresAt: req.ExpiresAt, RequestId: "by-gorm",
+		}
+		if err := s.db.Create(t.Context(), &req, nil).Error; err != nil {
+			t.Fatal(err)
+		}
+		columns, err := s.db.Client().Migrator().ColumnTypes(&req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range columns {
+			if c.Name() == "id" || c.Name() == "request_id" {
+				continue
+			}
+			value := c.Name() + "::text"
+			if backend == "sqlite" {
+				value = "typeof(" + c.Name() + ") || ' ' || CAST(" + c.Name() + " AS TEXT)"
+			}
+			var stored [2]*string
+			for i, id := range []uint{id, req.ID} {
+				if err := s.db.Client().Raw("SELECT "+value+" FROM oauth_authorization_requests WHERE id = ?", id).Row().Scan(&stored[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !reflect.DeepEqual(stored[0], stored[1]) {
+				t.Errorf("%s: PAR stored %s, gorm %s", c.Name(), strings.TrimSpace(deref(stored[0])), strings.TrimSpace(deref(stored[1])))
+			}
+		}
+		if len(columns) < 15 {
+			t.Errorf("compared only %d columns", len(columns))
+		}
+	})
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return "NULL"
+	}
+	return *s
 }
 
 // state, and redirect_uri for a client with only one, may be left out. What

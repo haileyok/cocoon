@@ -25,6 +25,8 @@ import (
 var authorizationRequestStatementsNotRun = map[string]string{
 	pruneAuthorizationRequestsBatchSQL:                       "the prune on Postgres; TestAuthorizationRequestIndexesPostgres plans and runs it",
 	"DELETE FROM oauth_authorization_requests WHERE sub = ?": "account deletion, takedown and password reset, which find an account's requests by sub, not by code or request_id",
+	"idx_oauth_authorization_requests_client_id":             "an index that goes at the start",
+	"idx_oauth_authorization_requests_deleted_at":            "an index that goes at the start",
 }
 
 // capturedStatement is a statement on oauth_authorization_requests that
@@ -207,6 +209,7 @@ func TestAuthorizationRequestStatementsChecked(t *testing.T) {
 		name string
 		test func(*testing.T)
 	}{
+		{"pushed request", TestParStoredRequest},
 		{"authorize page and account actions", TestAuthorizeAccountActionsKeepOAuthRequest},
 		{"sign-in page", TestSigninWithSecondFactorKeepsOAuthRequest},
 		{"reject", TestAuthorizeRejectRedirectsToAppWithAccessDenied},
@@ -230,8 +233,8 @@ func TestAuthorizationRequestStatementsChecked(t *testing.T) {
 		c := rec.stmts[sql]
 		where := strings.Join(c.callers, ", ")
 		t.Logf("%s: %s", where, sql)
-		if strings.HasPrefix(sql, "INSERT INTO `oauth_authorization_requests`") && !strings.Contains(strings.ToUpper(sql), "SELECT") {
-			continue // PAR adds a request and finds none.
+		if sql == addAuthorizationRequestSQL {
+			continue // It finds none.
 		}
 		if !known[sql] {
 			t.Errorf("%s ran %q, which is not in authorizationRequestLookups", where, sql)
