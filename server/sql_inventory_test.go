@@ -1352,7 +1352,6 @@ func checkReferencePlans(t *testing.T, s *Server, results []inventoryResult) {
 		"FROM public_blob_refs WHERE did = ? LIMIT ?",           // an import
 		"FROM space_record_blobs WHERE did = ? LIMIT ?",         // a deletion of the account
 		"WHERE record_uri IN (SELECT uri FROM space_records",    // or of a space
-		"GROUP BY `b`.`blob_cid`",                               // listBlobs of a space
 	}
 	seen := map[string]bool{}
 	for _, r := range results {
@@ -1378,7 +1377,7 @@ func checkReferencePlans(t *testing.T, s *Server, results []inventoryResult) {
 			for _, step := range plan {
 				words := strings.Fields(step.Detail)
 				refs := len(words) > 1 && slices.Contains([]string{"public_blob_refs", "space_record_blobs", "b"}, words[1])
-				if refs && (words[0] == "SCAN" || strings.HasSuffix(step.Detail, "(did=?)")) || strings.HasSuffix(step.Detail, "(did=? AND space=?)") {
+				if strings.Contains(step.Detail, "TEMP B-TREE") || refs && (words[0] == "SCAN" || strings.HasSuffix(step.Detail, "(did=?)")) || strings.HasSuffix(step.Detail, "(did=? AND space=?)") {
 					t.Errorf("%s goes through too much: %s\n%v", r.Name, sql, plan)
 				}
 			}
