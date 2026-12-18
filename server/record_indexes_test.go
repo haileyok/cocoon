@@ -32,11 +32,11 @@ func TestDropUnusedRecordIndexes(t *testing.T) {
 		}
 	}
 
-	if err := dropUnusedRecordIndexes(gdb); err != nil {
+	if err := dropUnusedIndexes(gdb); err != nil {
 		t.Fatal(err)
 	}
 	// A second run finds nothing to drop.
-	if err := dropUnusedRecordIndexes(gdb); err != nil {
+	if err := dropUnusedIndexes(gdb); err != nil {
 		t.Fatal(err)
 	}
 	var left []string

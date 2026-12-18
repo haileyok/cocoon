@@ -697,7 +697,7 @@ func hex4(b []byte) uint16 {
 // Number is the number JSON.parse makes of a raw number.
 func Number(raw []byte) float64 {
 	if len(raw) < 16 {
-		n, neg := 0, false
+		n, neg := int64(0), false
 		for i, c := range raw {
 			if i == 0 && c == '-' {
 				neg = true
@@ -707,7 +707,7 @@ func Number(raw []byte) float64 {
 				n = -1
 				break
 			}
-			n = n*10 + int(c-'0')
+			n = n*10 + int64(c-'0')
 		}
 		if n > 0 || n == 0 && !neg {
 			if neg {
