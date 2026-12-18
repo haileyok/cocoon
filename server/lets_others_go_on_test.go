@@ -1,3 +1,5 @@
+//go:build unix
+
 package server
 
 import (
@@ -7,9 +9,9 @@ import (
 	"io"
 	"net/http"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -23,6 +25,9 @@ import (
 
 // Others don't wait long for a processor while two do long work on the only one, over and
 // over. Go takes it from them only every 10 ms, so without yield.Work it's 15 to 20.
+//
+// The wait is counted in CPU time of this process. On a busy machine others wait longer by
+// the clock, as this process has to wait too, but the work does no more until their turn.
 func TestLongWorkLetsOthersGoOn(t *testing.T) {
 	s, acct := endpointTestServer(t)
 	s.repoman = NewRepoMan(s)
@@ -47,7 +52,7 @@ func TestLongWorkLetsOthersGoOn(t *testing.T) {
 	for i := range 1000 {
 		mustApply(t, s, acct.Did, Op{Type: OpTypeCreate, Collection: small, Rkey: strPtr(fmt.Sprintf("e%06d", i)), Record: rmPostRecord(fmt.Sprint(i))})
 	}
-	const limit = 8 * time.Millisecond
+	const limit, enough = 8 * time.Millisecond, 200 * time.Millisecond
 	for _, work := range []struct {
 		name string
 		do   func(context.Context) error
@@ -94,29 +99,33 @@ func TestLongWorkLetsOthersGoOn(t *testing.T) {
 					}
 				})
 			}
-			// Other programs may keep the processor for a while, but not each time.
-			var p90 time.Duration
-			for range 3 {
-				var waits []time.Duration
-				for range 100 {
-					start := time.Now()
-					time.Sleep(time.Millisecond)
-					waits = append(waits, time.Since(start)-time.Millisecond)
-				}
-				slices.Sort(waits)
-				t.Logf("p50 %s, p90 %s, p99 %s", waits[50], waits[90], waits[98])
-				if p90 = waits[90]; p90 <= limit {
-					break
-				}
+			// This one can always go on, so its turns are those that others get. late is the
+			// part of the time in which someone who came would have waited longer than limit.
+			var total, late, longest time.Duration
+			for last := cpuTime(t); total < enough; {
+				runtime.Gosched()
+				now := cpuTime(t)
+				turn := now - last
+				total, late, longest, last = total+turn, late+max(0, turn-limit), max(longest, turn), now
 			}
 			cancel()
 			all.Wait()
-			if p90 > limit {
-				t.Errorf("others waited for %s, a tenth of them longer", p90)
+			t.Logf("the longest turn took %s; %d%% of the time was late", longest, 100*late/total)
+			if late > total/3 { // it is a tenth at most, and without yield.Work half or more
+				t.Errorf("a turn took up to %s, and in %d%% of the time others would have waited longer than %s", longest, 100*late/total, limit)
 			}
 			if n := yield.Working(); n != 0 {
 				t.Errorf("%d still work", n)
 			}
 		})
 	}
+}
+
+// cpuTime is how much of the processors this process has had.
+func cpuTime(t *testing.T) time.Duration {
+	var u syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
+		t.Fatal(err)
+	}
+	return time.Duration(u.Utime.Nano() + u.Stime.Nano())
 }
