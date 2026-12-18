@@ -346,7 +346,7 @@ func TestRevokeAppPasswordBeatsConcurrentSignIn(t *testing.T) {
 		for round := range 20 {
 			name := fmt.Sprint(round)
 			secret := addAppPassword(t, s, acct.Did, name, false)
-			app, err := s.findAppPassword(ctx, acct.Did, secret)
+			app, err := s.findAppPassword(ctx, "", acct.Did, secret)
 			if err != nil || app == nil {
 				t.Fatal(app, err)
 			}
