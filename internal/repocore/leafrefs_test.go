@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/haileyok/cocoon/internal/yield"
 	"github.com/haileyok/cocoon/recording_blockstore"
 	"github.com/jcalabro/atmos/cbor"
 	"github.com/jcalabro/atmos/mst"
@@ -48,7 +49,7 @@ func TestLeafRefsMatchTreeWalk(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			refs, err := BuildLeafRefs(tree)
+			refs, err := BuildLeafRefs(tree, new(yield.Work))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -109,7 +110,7 @@ func TestLeafRefsMatchTreeWalk(t *testing.T) {
 				newCommit := cbor.ComputeCID(cbor.CodecDagCBOR, []byte(fmt.Sprintf("commit-%d", batch)))
 
 				refs.Apply(ops)
-				want, err := BuildLeafRefs(tree)
+				want, err := BuildLeafRefs(tree, new(yield.Work))
 				if err != nil {
 					t.Fatal(err)
 				}

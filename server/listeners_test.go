@@ -294,7 +294,7 @@ func TestServeReturnsHTTPServerFailure(t *testing.T) {
 	// this test's server, since others may be serving at the same time.
 	stacks := make([]byte, 1<<20)
 	stacks = stacks[:runtime.Stack(stacks, true)]
-	for _, routine := range []string{"backupRoutine", "oauthTokenCleanupRoutine", "accountCleanupRoutine"} {
+	for _, routine := range []string{"backupRoutine", "oauthTokenCleanupRoutine", "accountCleanupRoutine", "accountDeletionRoutine"} {
 		if running := fmt.Sprintf("(*Server).%s(%p", routine, s); bytes.Contains(stacks, []byte(running)) {
 			t.Errorf("Serve returned while %s was running", routine)
 		}

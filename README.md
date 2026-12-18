@@ -307,8 +307,15 @@ Do not import repositories on an older build after upgrading: those imports can
 move revisions backwards and invalidate incremental listing boundaries. Plan
 rollback with matching database and blob backups before accepting new writes;
 account for later writes before restoring backups. Older builds may recreate two
-redundant blob indexes that this version removes on startup, so allow extra
-startup time when moving between versions on a large database.
+redundant blob indexes that this version removes on startup, and an index of the
+events by DID that it removes while it serves, so allow extra startup time when
+moving between versions on a large database.
+
+After an account is deleted, its data is removed in the background (see "Deleting an
+account"), and then its past events. Before you start an older version, wait until the
+log says "removed the past events of deleted accounts". Otherwise, if an account with
+the same DID has been created again meanwhile, the older version replays the old
+account's events.
 
 The first startup builds a persistent public-reference index before accepting
 traffic. Allow extra startup time and database space for large accounts. Progress
@@ -321,6 +328,17 @@ if one runs after this version and changes an account's records, the next startu
 of this version finds the revision mismatch and rebuilds that account's index
 before serving. Normal listings do not take a repository write lock, and uploads
 no longer rescan all public records.
+
+#### Deleting an account
+
+A deleted account is gone at once: nobody can read or sign in to it, and its past events
+are no longer replayed. Its rows are removed after that, in small steps that let other
+requests through. The request is answered after 10 seconds at the latest, and the rest
+goes on in the background. A restart continues it. For a small account that takes a
+moment, but for a very large one on a slow, busy disk it can take hours. Until then, an account
+with the same DID can't be created on this server again, for example to move it back:
+`createAccount` answers 503. The log says "removed what a deleted account left" once that
+works.
 
 #### S3 Storage
 

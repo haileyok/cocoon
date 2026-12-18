@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	comatproto "github.com/jcalabro/atmos/api/comatproto"
 	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/jcalabro/gt"
+	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
 
@@ -390,8 +393,14 @@ func TestDeleteAccountEventsAreWhole(t *testing.T) {
 
 			deleteTestAccount(t, s, &testAccount{Did: did, Password: "correct-horse-battery-staple"}, code)
 
-			if got := fmt.Sprint(eventTypesFor(t, s, did)); got != want {
+			if got := fmt.Sprint(replayedTypesFor(t, s, did)); got != want {
 				t.Errorf("replay for the deleted account = %s, want %s", got, want)
+			}
+			if err := s.removeDeletedEvents(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprint(eventTypesFor(t, s, did)); got != want {
+				t.Errorf("stored for the deleted account is %s, want %s", got, want)
 			}
 			if n := countWhere(t, s, "records", "did = ?", did); (n == 1) != persistFails {
 				t.Errorf("%d records are left", n)
@@ -526,7 +535,14 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 
 				// An account that comes back has no more events until it is
 				// activated.
-				if got, want := eventTypesFor(t, w.s, did), []string{firehose.TypeAccount, firehose.TypeIdentity}; !slices.Equal(got, want) {
+				want := []string{firehose.TypeAccount, firehose.TypeIdentity}
+				if got := replayedTypesFor(t, w.s, did); !slices.Equal(got, want) {
+					t.Errorf("a replay has the account's events %v, want the deletion and what came after it", got)
+				}
+				if err := w.s.removeDeletedEvents(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if got := eventTypesFor(t, w.s, did); !slices.Equal(got, want) {
 					t.Errorf("the account's events are %v, want the deletion and what came after it", got)
 				}
 				if n := countWhere(t, w.s, "event_records", "did = ?", other); n != 1 {
@@ -551,4 +567,265 @@ func TestInterruptedDeletionIsFinished(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestRemoveDeletedEvents: the events of deleted accounts from before their deletion
+// aren't replayed from then on, and go in the background, wherever they are among the
+// others. That can stop at any time, and leaves the events of an account that has come
+// back since.
+func TestRemoveDeletedEvents(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		w, _, _ := signedUp(t, signupDBs(t, backend)())
+		defer w.stopRelay()
+		s, ctx := w.s, t.Context()
+		page, batch := deletedEventsPage, accountDeletionBatch
+		deletedEventsPage, accountDeletionBatch = 7, 3
+		t.Cleanup(func() { deletedEventsPage, accountDeletionBatch = page, batch })
+
+		const gone, older, stays = "did:plc:goneaccountgoneaccount22", "did:plc:olderversionolderversion", "did:plc:staysaccountstaysaccount"
+		store := func(did string, n int) {
+			t.Helper()
+			for range n {
+				if err := s.evtpersister.Persist(ctx, &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		check := func(what string, types func(*testing.T, *Server, string) []string, want map[string]string) {
+			t.Helper()
+			for did, want := range want {
+				var got string
+				for _, typ := range types(t, s, did) {
+					got += typ[:1]
+				}
+				if got != want {
+					t.Errorf("%s of %s are %s, want %s", what, did, got, want)
+				}
+			}
+		}
+		for range 4 {
+			store(gone, 3)
+			store(stays, 2)
+			store(older, 1)
+		}
+		unlink := func(did string) {
+			t.Helper()
+			if err := s.unlinkAccount(ctx, did, &models.Repo{}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		unlink(gone)
+		unlink(older)
+		// An older version doesn't say from where on the events count.
+		if err := s.db.Exec(ctx, "UPDATE account_deletions SET events_before = NULL WHERE did = ?", nil, older).Error; err != nil {
+			t.Fatal(err)
+		}
+		check("the replayed events", replayedTypesFor, map[string]string{gone: "a", stays: "iiiiiiii", older: "iiiia"})
+		if err := s.removeDeletedEvents(ctx); err != nil {
+			t.Fatal(err)
+		}
+		check("before the rest is gone, the stored events", eventTypesFor, map[string]string{gone: "iiiiiiiiiiiia", older: "iiiia"})
+		if err := s.finishAccountDeletions(ctx); err != nil {
+			t.Fatal(err)
+		}
+		store(gone, 2)
+		want := map[string]string{gone: "aii", stays: "iiiiiiii", older: "a"}
+		check("the replayed events", replayedTypesFor, want)
+
+		// It stops after its first page, and goes on the next time.
+		stopped, stop := context.WithCancel(ctx)
+		if err := s.db.Client().Callback().Raw().After("gorm:raw").Register("test:stop", func(tx *gorm.DB) {
+			if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM event_records") {
+				stop()
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.removeDeletedEvents(stopped); !errors.Is(err, context.Canceled) {
+			t.Fatalf("stopped, it returned %v", err)
+		}
+		if err := s.db.Client().Callback().Raw().Remove("test:stop"); err != nil {
+			t.Fatal(err)
+		}
+		if n := countWhere(t, s, "account_deletions", "events_only"); n != 2 {
+			t.Fatalf("%d deletions are open after a stop, want 2", n)
+		}
+		check("after a stop, the replayed events", replayedTypesFor, want)
+		if err := s.removeDeletedEvents(ctx); err != nil {
+			t.Fatal(err)
+		}
+		check("the stored events", eventTypesFor, want)
+		if n := countWhere(t, s, "account_deletions", "true"); n != 0 {
+			t.Errorf("%d deletions are left", n)
+		}
+
+		// Deleted once more, after it came back.
+		unlink(gone)
+		check("the replayed events", replayedTypesFor, map[string]string{gone: "a", stays: "iiiiiiii"})
+	})
+}
+
+// TestDropDidIndex: the index that older versions have on the events goes, and
+// without it a start has nothing to do.
+func TestDropDidIndex(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		w, _, _ := signedUp(t, signupDBs(t, backend)())
+		defer w.stopRelay()
+		conn := w.s.db.Client()
+		has := func() bool { return conn.Migrator().HasIndex(&models.EventRecord{}, "idx_event_records_did") }
+		if has() {
+			t.Fatal("a new database has the index")
+		}
+		if err := conn.Exec("CREATE INDEX idx_event_records_did ON event_records (did)").Error; err != nil {
+			t.Fatal(err)
+		}
+		if !has() {
+			t.Fatal("setup: no index")
+		}
+		for range 2 {
+			if err := w.s.evtpersister.dropDidIndex(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if has() {
+				t.Error("the index is still there")
+			}
+		}
+	})
+}
+
+// TestEventsOfDeletionsThatAnOlderVersionBegan: an older version doesn't say which events
+// of an account that it deletes are past, and lets a DID come back before what was left of
+// it is gone. This version can take hours for the rest, and hides those events first.
+func TestEventsOfDeletionsThatAnOlderVersionBegan(t *testing.T) {
+	eachBackend(t, func(t *testing.T, backend string) {
+		w, large, _ := signedUp(t, signupDBs(t, backend)())
+		defer w.stopRelay()
+		s, ctx := w.s, context.Background()
+		const back, backUnknown = "did:plc:cameback", "did:plc:camebackinolder"
+		store := func(did string) {
+			t.Helper()
+			for range 3 {
+				if err := s.evtpersister.Persist(ctx, &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, did := range []string{large, back, backUnknown} {
+			store(did)
+			if err := s.unlinkAccount(ctx, did, &models.Repo{}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if did == large {
+				continue
+			}
+			if err := s.db.Create(ctx, &models.Repo{Did: did, CreatedAt: time.Now(), Email: did + "@test.invalid"}, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+			store(did)
+		}
+		if err := s.db.Exec(ctx, "UPDATE account_deletions SET events_before = NULL WHERE did IN (?, ?)", nil, large, backUnknown).Error; err != nil {
+			t.Fatal(err)
+		}
+		check := func(when string, want map[string]string) {
+			t.Helper()
+			for did, want := range want {
+				got := ""
+				for _, typ := range replayedTypesFor(t, s, did) {
+					got += typ[:1]
+				}
+				if got != want {
+					t.Errorf("%s, the replayed events of %s are %s, want %s", when, did, got, want)
+				}
+			}
+		}
+
+		// The first statement that removes something fails.
+		failed := errors.New("no")
+		raw := s.db.Client().Callback().Raw()
+		if err := raw.Before("gorm:raw").Register("test:fail", func(tx *gorm.DB) {
+			if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") {
+				_ = tx.AddError(failed)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.finishAccountDeletions(ctx); !errors.Is(err, failed) {
+			t.Fatalf("setup: the deletions returned %v", err)
+		}
+		want := map[string]string{large: "a", back: "aiii", backUnknown: "aiii"}
+		check("before anything is removed", want)
+		if err := raw.Remove("test:fail"); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(s.finishAccountDeletions(ctx), s.removeDeletedEvents(ctx)); err != nil {
+			t.Fatal(err)
+		}
+		check("in the end", want)
+		if n := countWhere(t, s, "account_deletions", "true"); n != 0 {
+			t.Errorf("%d deletions are left", n)
+		}
+		if a, b := len(eventTypesFor(t, s, large)), len(eventTypesFor(t, s, back)); a != 1 || b != 4 {
+			t.Errorf("%d and %d events are stored, want 1 and 4", a, b)
+		}
+	})
+}
+
+// TestServeHidesEventsOfAnUnfinishedDeletion: the database is as an older version leaves it
+// if it stops during a deletion.
+func TestServeHidesEventsOfAnUnfinishedDeletion(t *testing.T) {
+	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
+	const did = "did:plc:unfinished"
+	for range 3 {
+		if err := s.evtpersister.Persist(t.Context(), &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.unlinkAccount(t.Context(), did, &models.Repo{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"DROP TABLE account_deletions",
+		"CREATE TABLE account_deletions (did text, created_at datetime, PRIMARY KEY (did))",
+		"CREATE INDEX idx_account_deletions_created_at ON account_deletions(created_at)",
+		"INSERT INTO account_deletions VALUES ('" + did + "', '2026-12-18 12:00:00+00:00')",
+		"CREATE INDEX idx_event_records_did ON event_records (did)",
+	} {
+		if err := s.db.Exec(t.Context(), q, nil).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Nothing is removed while this looks.
+	if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("test:fail", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "DELETE FROM blocks") {
+			_ = tx.AddError(errors.New("not yet"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.echo = echo.New()
+	s.httpd = &http.Server{Addr: reserveTCPAddr(t), Handler: s.echo}
+	atListen := make(chan []string, 1)
+	s.listen = func(ctx context.Context, addr string) (net.Listener, error) {
+		atListen <- replayedTypesFor(t, s, did)
+		return serveListener(ctx, addr)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(ctx) }()
+	select {
+	case got := <-atListen:
+		if len(got) != 1 || got[0] != firehose.TypeAccount {
+			t.Errorf("when the server begins to listen, a replay has %v, want the deletion alone", got)
+		}
+	case err := <-served:
+		t.Fatalf("Serve: %v", err)
+	}
+	stop()
+	if err := <-served; err != nil {
+		t.Error(err)
+	}
+	if n := len(eventTypesFor(t, s, did)); n != 4 {
+		t.Errorf("setup: %d events are stored, want all 4", n)
+	}
 }

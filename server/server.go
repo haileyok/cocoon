@@ -167,6 +167,8 @@ type Server struct {
 	// handleLocks: one signup or update at a time that claims a handle, so
 	// that none publishes in PLC a handle another is about to take.
 	handleLocks keyedLocks
+
+	accountDeletions accountDeletions
 	// imports lets one importRepo at a time be parsed and stored.
 	imports      importQueue
 	relayStreams relayStreams
@@ -1222,6 +1224,8 @@ func (s *Server) Serve(ctx context.Context) error {
 		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
 	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
 		err = fmt.Errorf("public blob indexing failed: %w", err)
+	} else if err = s.hidePastEvents(ctx); err != nil { // a consumer could come at once
+		err = fmt.Errorf("hiding the events of accounts that an older version deleted failed: %w", err)
 	}
 	if err != nil {
 		// Cancellation may roll back a transaction before Commit sees it,
@@ -1262,10 +1266,16 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
 	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
 	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.accountDeletionRoutine(routinesCtx) })
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
 	routines.Go(func() { s.walSyncRoutine(routinesCtx) })
+	routines.Go(func() {
+		if err := s.evtpersister.dropDidIndex(routinesCtx); err != nil && routinesCtx.Err() == nil {
+			logger.Error("dropping the index of events by DID; will try again at the next start", "error", err)
+		}
+	})
 	routines.Go(func() {
 		select {
 		case <-preloaded:
@@ -1290,6 +1300,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	// live.
 	stopRoutines()
 	s.imports.stop()
+	s.accountDeletions.stop()
 	// Drain HTTP and hijacked relay streams within the same budget. Leave the
 	// database open for handlers that outlive the deadline.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)
@@ -1315,6 +1326,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	// SQLite can finish a disk sync after cancellation. Let it release the
 	// snapshot and journal before the process exits, even after HTTP drains.
 	routines.Wait()
+	s.accountDeletions.wait()
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}

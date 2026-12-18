@@ -387,7 +387,13 @@ func TestS3CleanupDeleteAccountAfterBatchTimeout(t *testing.T) {
 			}
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
 		})
+		start := time.Now()
 		deleteTestAccount(t, s, a, http.StatusOK)
+		if took := time.Since(start); took != deletionAnswerWait {
+			t.Errorf("answered after %v although S3 hangs, want %v", took, deletionAnswerWait)
+		}
+		time.Sleep(time.Hour) // the rest goes on without the client
+		synctest.Wait()
 		if !slices.Equal(sizes, []int{500, 1}) {
 			t.Fatalf("delete batches after timeout = %v, want [500 1]", sizes)
 		}

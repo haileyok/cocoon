@@ -180,13 +180,14 @@ func (s *Server) createAccount(e echo.Context) (*ComAtprotoServerCreateAccountRe
 		} else if exists {
 			return nil, errDidHasAccount()
 		}
-		// The DID may have had an account here, whose deletion didn't finish.
-		unlockRepo := s.lockRepoWrite(request.Did)
-		err := s.finishAccountDeletion(ctx, request.Did)
-		unlockRepo()
+		// The DID may have had an account here, whose deletion isn't finished.
+		// Another one can't begin until the new account is stored: it would
+		// take the new one's rows for old ones.
+		unlockRepo, err := s.lockReturningDid(ctx, request.Did)
 		if err != nil {
-			return nil, fmt.Errorf("finishing the deletion of %s's last account: %w", request.Did, err)
+			return nil, err
 		}
+		defer unlockRepo()
 	}
 	if _, err := s.getActorByHandle(ctx, handle); err == nil {
 		return nil, errHandleAlreadyTaken(handle)
@@ -382,4 +383,31 @@ func (s *Server) didDocForThisPDS(ctx context.Context, did string) (bool, string
 		return true, "", nil
 	}
 	return true, key.DIDKey(), nil
+}
+
+// returnWait is how long createAccount waits for what the DID's last account left to be
+// removed. That can take far longer than any client waits. A variable, so that tests can
+// make it short.
+var returnWait = 30 * time.Second
+
+var errOldAccountLeft = xrpc.NewError(http.StatusServiceUnavailable, "ServiceUnavailable",
+	"This account's old data on this server is still being removed. Try again in a few minutes.")
+
+// lockReturningDid takes the lock of a DID that comes to this server, once nothing is left
+// of an account that it had here. If that takes too long, whatever is still left is
+// removed as before, by the deletion that is going on or by accountDeletionRoutine.
+func (s *Server) lockReturningDid(ctx context.Context, did string) (unlock func(), err error) {
+	waitCtx, cancel := context.WithTimeout(ctx, returnWait)
+	defer cancel()
+	unlock, err = s.waitForRepoWrite(waitCtx, did)
+	if err == nil {
+		if err = s.finishAccountDeletion(waitCtx, did); err == nil {
+			return unlock, nil
+		}
+		unlock()
+	}
+	if waitCtx.Err() != nil && ctx.Err() == nil {
+		return nil, errOldAccountLeft
+	}
+	return nil, fmt.Errorf("finishing the deletion of %s's last account: %w", did, err)
 }
