@@ -336,10 +336,13 @@ COCOON_S3_SECRET_KEY="your-secret-key"
 ```
 
 Hourly SQLite backups stream from a private temporary file. Leave enough space
-in the system temporary directory for one database snapshot. Cocoon runs one
-backup at a time. Slow uploads can run longer than an hour. Cocoon cancels an
-upload if it makes no progress for an hour. Only a successful upload updates
-the last backup time.
+in the system temporary directory for one database snapshot, and next to the
+database for what is written meanwhile: at 46 GB on an NVMe disk the snapshot
+took 8.5 minutes, and with 50 new posts a second the log (`cocoon.db-wal`) grew
+to 3 GB. Cocoon runs one backup at a time, and after it a break at least as long
+as it took, so backups that take more than half an hour come less often. Cocoon
+cancels an upload if it makes no progress for an hour. Only a successful upload
+updates the last backup time.
 
 Each backup is one object, `cocoon-backup-<time>.db`, and a complete SQLite
 database. Above 5 GB, which is the most that S3 takes at once, Cocoon uploads it
