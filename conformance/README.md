@@ -37,6 +37,8 @@ cp ~/cocoon-perf/conformance/state/<pair>/report.json /tmp/before.json
 after the worktree (`CONF_NAME`), and one run uses it at a time. If someone else
 has the ports, set `CONF_PORT` to the first of four free ones. `COCOON_SRC` tests
 another worktree. `pair.sh` starts, stops and inspects a pair; see its header.
+With `S3STUB=<program>` both servers keep their blobs in an S3 server that runs beside
+them, instead of on the disk and in SQLite.
 
 ## How it works
 

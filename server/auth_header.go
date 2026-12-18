@@ -39,20 +39,27 @@ func parseAuthorization(r *http.Request) (scheme, token string, err error) {
 	return "", "", xrpc.ErrInvalidToken("Unsupported authorization type: " + scheme)
 }
 
+// unverifiedToken is a JWT whose signature hasn't been checked.
+type unverifiedToken struct {
+	text           string
+	header, claims map[string]any // as text has them
+}
+
 // decodeToken reads a JWT's header and claims without checking its signature, to
 // tell what kind of token it is.
-func decodeToken(token string) (header, claims map[string]any, ok bool) {
+func decodeToken(token string) (t unverifiedToken, ok bool) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return nil, nil, false
+		return unverifiedToken{}, false
 	}
-	for i, dst := range []*map[string]any{&header, &claims} {
+	t.text = token
+	for i, dst := range []*map[string]any{&t.header, &t.claims} {
 		b, err := jwt.DecodeSegment(parts[i])
 		if err != nil || json.Unmarshal(b, dst) != nil || *dst == nil {
-			return nil, nil, false
+			return unverifiedToken{}, false
 		}
 	}
-	return header, claims, true
+	return t, true
 }
 
 // setAuthHeaders keeps shared caches from storing an answer that depends on who

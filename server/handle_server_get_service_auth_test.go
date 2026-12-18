@@ -287,7 +287,8 @@ func TestServiceTokenContents(t *testing.T) {
 		{"with an expiry", ask(fmt.Sprintf("&exp=%.0f", soon)), nil, soon},
 		{"with none", ask("&exp=0"), nil, -1},
 	} {
-		header, claims, ok := decodeToken(tc.token)
+		read, ok := decodeToken(tc.token)
+		header, claims := read.header, read.claims
 		if !ok {
 			t.Fatalf("%s: %s", tc.name, tc.token)
 		}

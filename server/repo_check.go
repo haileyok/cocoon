@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"time"
 
@@ -29,9 +30,16 @@ const uncheckedReposQuery = "SELECT did FROM repos WHERE " + uncheckedRepo + " A
 // commit changes would keep those updates from being made in place (HOT). The
 // index says IS NOT, which is the same: SQLite before 3.39 can't open a database
 // whose schema says IS DISTINCT FROM.
-func indexUncheckedRepos(gdb *gorm.DB) error {
-	if gdb.Name() != "sqlite" {
+func indexUncheckedRepos(gdb *gorm.DB, logger *slog.Logger) error {
+	if gdb.Name() != "sqlite" || gdb.Migrator().HasIndex(&models.Repo{}, "idx_repos_unchecked") {
 		return nil
+	}
+	var some []string
+	if err := gdb.Model(&models.Repo{}).Limit(1).Pluck("did", &some).Error; err != nil {
+		return err
+	}
+	if len(some) > 0 {
+		logger.Info("listing the repos that are unchecked; this happens once and can take minutes on a slow disk")
 	}
 	return gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_unchecked ON repos (rev, did) WHERE checked_rev IS NOT rev").Error
 }

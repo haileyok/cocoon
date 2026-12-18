@@ -8,6 +8,7 @@ import (
 
 	"github.com/haileyok/cocoon/internal/backlinks"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/models"
 	"gorm.io/gorm"
 )
@@ -17,28 +18,33 @@ import (
 // must not count towards the limit. The index on the key is the one to use: the
 // primary key would do for did and nsid, but reads all of the account's likes.
 // Neither SQLite nor PostgreSQL uses an index for an expression like did || ”.
-const sameSubjectQuery = "SELECT did, nsid, rkey, value FROM records WHERE backlink = ? AND did || '' = ? AND nsid || '' = ? LIMIT ?"
+var sameSubjectQuery = sqliteread.NewQuery("SELECT rkey, value FROM records WHERE backlink = ? AND did || '' = ? AND nsid || '' = ? LIMIT ?")
 
 // sameSubject returns deletes for the account's records that point at what
 // create's record does: the reference PDS's getBacklinkConflicts. Call it
 // under the repository's write lock. A batch holds maxWrites ops, so it leaves
-// any more duplicates to the next create.
+// any more duplicates to the next create, as it does with those too large to
+// read at once.
 func sameSubject(ctx context.Context, database *db.DB, did string, create Op) ([]Op, error) {
 	subject := backlinks.Subject(create.Collection, create.prepared.cbor)
 	if subject == "" {
 		return nil, nil
 	}
-	var rows []models.Record
-	if err := database.Raw(ctx, sameSubjectQuery, nil,
-		*backlinks.Key(did, create.Collection, create.prepared.cbor), did, create.Collection, maxWrites-1).Scan(&rows).Error; err != nil {
+	key := backlinks.KeyOf(did, create.Collection, subject)
+	rows, _, err := readPage(maxWrites-1, func(limit int) (*sqliteread.Rows, error) {
+		return database.ReadAll(ctx, sameSubjectQuery, key, did, create.Collection, limit)
+	})
+	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	var deletes []Op
-	for _, row := range rows {
+	for rows.Next() {
+		rkey := rows.String()
 		// The key is a hash, and a version of cocoon without it may have
 		// changed the record since.
-		if backlinks.Subject(row.Nsid, row.Value) == subject {
-			deletes = append(deletes, Op{Type: OpTypeDelete, Collection: row.Nsid, Rkey: &row.Rkey, implied: true})
+		if backlinks.Subject(create.Collection, rows.Bytes()) == subject {
+			deletes = append(deletes, Op{Type: OpTypeDelete, Collection: create.Collection, Rkey: &rkey, implied: true})
 		}
 	}
 	return deletes, nil

@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/totp"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/internal/yubicloud"
@@ -58,12 +59,15 @@ func (s *Server) hasSecondFactor(ctx context.Context, repo *models.Repo) (bool, 
 	if repo.TwoFactorType != models.TwoFactorTypeNone {
 		return true, nil
 	}
-	var n int64
-	if err := s.db.Raw(ctx, "SELECT COUNT(*) FROM two_factor_credentials WHERE did = ?", nil, repo.Did).Scan(&n).Error; err != nil {
+	rows, err := s.db.ReadAll(ctx, authenticatorQuery, repo.Did)
+	if err != nil {
 		return false, err
 	}
-	return n > 0, nil
+	defer rows.Close()
+	return rows.Next(), nil
 }
+
+var authenticatorQuery = sqliteread.NewQuery("SELECT id FROM two_factor_credentials WHERE did = ? LIMIT 1")
 
 // checkSecondFactor is the single second-factor check behind both
 // com.atproto.server.createSession and the browser signin page (which the

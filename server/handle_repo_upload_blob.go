@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -61,18 +63,23 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		return xrpc.Write(e, err)
 	}
 
-	// All of it has to be here before any row is written. What goes to S3 can't
-	// stay in memory: net/http may still read the body of a PUT that has failed.
+	// All of it has to be here before any row is written.
 	s3Upload := s.s3Config != nil && s.s3Config.BlobstoreEnabled
-	spool := uploadSpool{room: &s.readAheads}
+	spool := uploadSpool{room: &s.readAheads, limit: s.readAheads.usual()}
 	defer spool.close()
-	if s3Upload || e.Request().ContentLength > uploadMemory {
+	if e.Request().ContentLength > uploadMemory {
 		if err := spool.toFile(); err != nil {
 			return xrpc.InternalError(e, err)
 		}
 	}
-	hash := sha256.New()
-	read, err := copyUpload(io.MultiWriter(&spool, hash), e, s.blobUploadLimit())
+	hash, md5Hash := sha256.New(), md5.New()
+	var sum io.Writer = hash
+	if s3Upload {
+		sum = io.MultiWriter(hash, md5Hash)
+		// A slow S3 has uploads wait for it. The other half stays for downloads.
+		spool.limit /= 2
+	}
+	read, err := copyUpload(&spool, sum, e, s.blobUploadLimit())
 	if err != nil {
 		return xrpc.Write(e, err)
 	}
@@ -83,7 +90,8 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 	if mime == "" {
 		mime = declared
 	}
-	c, err := cidutil.FromSHA256(cbor.CodecRaw, hash.Sum(nil))
+	digest := hash.Sum(nil)
+	c, err := cidutil.FromSHA256(cbor.CodecRaw, digest)
 	if err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("encoding a blob's digest: %w", err))
 	}
@@ -145,18 +153,17 @@ func (s *Server) handleRepoUploadBlob(e echo.Context) error {
 		key := s3BlobKey(blob.Did, cidutil.KeyOf(c))
 		// Do not delete on failure: a lost PUT/COMMIT acknowledgment or a
 		// concurrent publisher may leave a successful upload using this key.
-		if _, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key), Body: io.NewSectionReader(spool.file, 0, read)}, s3PutObjectOptions); err != nil {
+		if _, err := svc.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key), Body: io.NewSectionReader(&spool, 0, read)}, s3PutHashed(md5Hash.Sum(nil), digest)); err != nil {
 			return xrpc.InternalError(e, fmt.Errorf("uploading a blob to S3: %w", err))
 		}
+		spool.close()
 	}
 	if err := s.db.Transaction(ctx, func(tx *db.DB) error {
-		if err := tx.Create(ctx, &blob, nil).Error; err != nil {
+		id, err := storeBlob(ctx, tx, &blob)
+		if err != nil || s3Upload {
 			return err
 		}
-		if s3Upload {
-			return nil
-		}
-		return storeBlobParts(ctx, tx, blob.ID, &spool)
+		return storeBlobParts(ctx, tx, id, &spool)
 	}); err != nil {
 		return xrpc.InternalError(e, fmt.Errorf("storing a blob: %w", err))
 	}
@@ -197,17 +204,27 @@ func (s *Server) readUploadState(ctx context.Context, did string, c cbor.CID) (u
 	}, nil
 }
 
+// storeBlob inserts the row of a new blob, and returns its id.
+func storeBlob(ctx context.Context, tx *db.DB, b *models.Blob) (int64, error) {
+	ids, err := tx.Strings(ctx, `INSERT INTO blobs (created_at, did, cid, ref_count, storage, mime_type, size, untethered)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, b.CreatedAt, b.Did, b.Cid, b.RefCount, b.Storage, *b.MimeType, *b.Size, b.Untethered)
+	if err != nil {
+		return 0, err
+	}
+	if len(ids) != 1 {
+		return 0, fmt.Errorf("%d rows for a new blob", len(ids))
+	}
+	return strconv.ParseInt(ids[0], 10, 64)
+}
+
 // uploadStatementParts is how many parts of a blob one statement stores: a
 // megabyte.
 const uploadStatementParts = 16
 
 var uploadBuffers = sync.Pool{New: func() any { return new([uploadStatementParts * blockSize]byte) }}
 
-func storeBlobParts(ctx context.Context, tx *db.DB, id uint, spool *uploadSpool) error {
-	exec := func(query string, args ...any) (int64, error) {
-		res := tx.Exec(ctx, query, nil, args...)
-		return res.RowsAffected, res.Error
-	}
+func storeBlobParts(ctx context.Context, tx *db.DB, id int64, spool *uploadSpool) error {
+	exec := func(query string, args ...any) (int64, error) { return tx.Do(ctx, query, args...) }
 	parts := make([][]byte, 0, uploadStatementParts)
 	var buf []byte
 	if spool.file != nil {
@@ -242,10 +259,10 @@ func uploadTakenDown(e echo.Context) error {
 	return xrpc.Fail(e, http.StatusUnauthorized, "AccountTakedown", "Account has been taken down")
 }
 
-// copyUpload copies the request's body to w, decoded, and returns its size. The
-// error is the one to answer with. More than limit bytes are refused, before
+// copyUpload copies the request's body to spool and sum, decoded, and returns its size.
+// The error is the one to answer with. More than limit bytes are refused, before
 // decoding or after.
-func copyUpload(w io.Writer, e echo.Context, limit int64) (int64, error) {
+func copyUpload(spool *uploadSpool, sum io.Writer, e echo.Context, limit int64) (int64, error) {
 	r := e.Request()
 	tooLarge := func() error {
 		// Wrapped response writers hide net/http's requestTooLarge hook.
@@ -264,7 +281,7 @@ func copyUpload(w io.Writer, e echo.Context, limit int64) (int64, error) {
 	var n int64
 	body, err := decodeUpload(raw, r.Header.Values("Content-Encoding"))
 	if err == nil {
-		n, err = io.Copy(w, io.LimitReader(body, limit+1))
+		n, err = spool.fill(io.LimitReader(body, limit+1), sum)
 	}
 	var known *xrpc.Error
 	var tooLong *http.MaxBytesError

@@ -347,9 +347,6 @@ func TestUploadBlobS3Publication(t *testing.T) {
 				}
 				switch r.Method {
 				case http.MethodPut:
-					if s.readAheads.memory.Load() != 0 {
-						t.Error("the PUT reads from memory that others will use")
-					}
 					data, err := io.ReadAll(r.Body)
 					if err != nil {
 						t.Error(err)

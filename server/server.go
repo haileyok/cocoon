@@ -39,6 +39,7 @@ import (
 	"github.com/haileyok/cocoon/internal/outbound"
 	"github.com/haileyok/cocoon/internal/password"
 	"github.com/haileyok/cocoon/internal/sigmemo"
+	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
@@ -83,7 +84,12 @@ type S3Config struct {
 // have a table of their own, since anyone can make good ones, for a space of
 // their own, and push out others.
 const (
-	sessionSignatureMemory    = 8 << 20
+	sessionSignatureMemory = 8 << 20
+	// Refresh tokens are remembered when they are issued, and come back two hours later.
+	// With 100,000 in that time 93% are still here then, with 200,000 half, and with
+	// 500,000 hardly any. They have a table of their own so as not to push out access
+	// tokens in use.
+	refreshSignatureMemory    = 8 << 20
 	credentialSignatureMemory = 4 << 20
 	// A client that signs each request anew fills this one, so credentials have
 	// theirs apart.
@@ -147,6 +153,7 @@ type Server struct {
 	publicJwk        jwk.Key
 	publicKid        string
 	sessionSigs      *sigmemo.Set // of access tokens
+	refreshSigs      *sigmemo.Set // of refresh tokens
 	credentialSigs   *sigmemo.Set // of space credentials
 	requestSigs      *sigmemo.Set // of requests with a space credential
 	signingKeys      signingKeys  // of accounts
@@ -612,6 +619,7 @@ func New(args *Args) (*Server, error) {
 		configureSQLitePool(sqlDB)
 
 		logger.Info("connected to SQLite database", "path", args.DbName, "fdatasync", db.Fdatasync)
+		logWALWriter(args.Logger, sqliteread.WALWriter())
 	}
 	dbw := db.NewDB(gdb)
 
@@ -671,6 +679,7 @@ func New(args *Args) (*Server, error) {
 		publicJwk:      publicJwk,
 		publicKid:      publicKid,
 		sessionSigs:    sigmemo.New(sessionSignatureMemory),
+		refreshSigs:    sigmemo.New(refreshSignatureMemory),
 		credentialSigs: sigmemo.New(credentialSignatureMemory),
 		requestSigs:    sigmemo.New(requestSignatureMemory),
 		config: &config{
@@ -991,7 +1000,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := migrateBacklinks(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
 	}
-	if err := indexUncheckedRepos(gdb); err != nil {
+	if err := indexUncheckedRepos(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("listing the repos that are unchecked: %w", err))
 	}
 	if err := gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_outdated ON repos (created_at, did) WHERE " + outdatedAccount).Error; err != nil {
@@ -1233,8 +1242,6 @@ func (s *Server) Serve(ctx context.Context) error {
 	// account.
 	if err = s.indexOlderWrites(ctx); err != nil {
 		err = fmt.Errorf("listing the accounts that an older version wrote to failed: %w", err)
-	} else if err = s.migrateSinceFloor(ctx); err != nil {
-		err = fmt.Errorf("checking the stored blocks' revs failed: %w", err)
 	} else if err = s.closeUnfinishedImports(ctx); err != nil {
 		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
 	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
@@ -1246,7 +1253,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		// Cancellation may roll back a transaction before Commit sees it,
 		// producing ErrTxDone rather than the context error.
 		if ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone)) {
-			logger.Info("startup stopped; public blob indexing will resume on next start")
+			logger.Info("startup stopped; what an older version wrote will be checked on next start")
 			return nil
 		}
 		return err
@@ -1559,6 +1566,13 @@ func logWALSync(logger *slog.Logger, beside bool) {
 	logger.Info("the system decides when the disk stores new writes, on Linux after about half a minute: a power loss can cost those. On ext4 and XFS it would be about a second. On this file system writes might have to wait for that")
 }
 
+// logWALWriter says so if there is no VFS that writes the pages of a transaction together.
+func logWALWriter(logger *slog.Logger, vfs string) {
+	if vfs == "" {
+		logger.Info("writing each page to SQLite's write-ahead log (WAL) with system calls of its own, as SQLite doesn't take the layer that puts them together: that works too, but takes more of the CPU")
+	}
+}
+
 // logHeldUpWrites says why writes are slow.
 func logHeldUpWrites(logger *slog.Logger, held time.Duration, total, copied int) {
 	logger.Warn("writes had to wait because the disk is slower in copying SQLite's write-ahead log (WAL) into the database file than they fill it, or because a long read, like a backup, keeps it from being copied",
@@ -1675,6 +1689,8 @@ func SQLiteDialector(name string, syncFull bool) gorm.Dialector {
 //   - synchronous is NORMAL, the driver's default and what the reference PDS
 //     runs in WAL mode, unless syncFull asks for FULL (the reference PDS's
 //     PDS_SQLITE_SYNCHRONOUS_FULL).
+//   - The pages of a transaction go to the WAL together: see
+//     sqliteread.WALWriter.
 func sqliteDSN(name string, syncFull bool) string {
 	sync := "NORMAL"
 	if syncFull {
@@ -1684,6 +1700,10 @@ func sqliteDSN(name string, syncFull bool) string {
 	if strings.Contains(name, "?") {
 		sep = "&"
 	}
-	return name + sep + "_busy_timeout=10000&_txlock=immediate&_synchronous=" + sync +
+	dsn := name + sep + "_busy_timeout=10000&_txlock=immediate&_synchronous=" + sync +
 		"&_stmt_cache_size=" + strconv.Itoa(sqliteStmtCacheSize)
+	if vfs := sqliteread.WALWriter(); vfs != "" && !strings.Contains(name, "vfs=") {
+		dsn += "&vfs=" + vfs
+	}
+	return dsn
 }

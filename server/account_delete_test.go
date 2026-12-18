@@ -645,8 +645,9 @@ func TestRemoveDeletedEvents(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.removeDeletedEvents(stopped); !errors.Is(err, context.Canceled) {
-			t.Fatalf("stopped, it returned %v", err)
+		// This may be sql.ErrTxDone, if the rollback came first.
+		if err := s.removeDeletedEvents(stopped); err == nil || stopped.Err() == nil {
+			t.Fatalf("stopped (%v), it returned %v", stopped.Err(), err)
 		}
 		if err := s.db.Client().Callback().Raw().Remove("test:stop"); err != nil {
 			t.Fatal(err)
