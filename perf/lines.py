@@ -3,7 +3,11 @@
 
 If a build ran twice, the second time as same or LABELagain, the table has only the rounds in
 which the two agree: over all lines their rates differ by at most 5%, and by at most 10% in
-the line in the middle. If they never do, it has every round and says so."""
+the line in the middle. If they never do, it has every round and says so.
+
+A line with a fixed number of requests that has to read from the disk counts only in rounds in
+which every build read what it does in its other rounds, within 5%. Otherwise the kernel took
+pages back in between, and the runs didn't do the same work."""
 import collections, glob, json, math, os, statistics, sys
 
 d, ref = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "ref"
@@ -33,14 +37,24 @@ for rep, js in sorted(rounds.items()):
     good = bool(off) and abs(mean) <= math.log(1.05) and middle <= math.log(1.1)
     if good:
         steady.append(rep)
-    of = lambda i: [m[i] for m in machine.get(rep, [])]
-    shown = [f"{statistics.median(of(i)):.{n}f} ({max(of(i)):.{n}f})" if of(i) else "" for i, n in ((1, 0), (3, 0), (5, 2))]
+    of = lambda i: [m[i] for m in machine.get(rep, []) if i < len(m)]
+    shown = [f"{statistics.median(of(i)):.{n}f} ({max(of(i)):.{n}f})" if of(i) else "" for i, n in ((1, 0), (3, 0), (5, 2), (6, 0))]
     clock = f"{statistics.median(of(2)):.0f} ({min(of(2)):.0f})" if of(2) else ""
-    about.append(f"| {rep} | {shown[0]} | {clock} | {shown[1]} | {shown[2]} | " + (f"{math.exp(mean):.2f} | {math.expm1(middle) * 100:.0f} | {'yes' if good else 'no'} |" if off else "| | |"))
+    about.append(f"| {rep} | {shown[0]} | {clock} | {shown[1]} | {shown[2]} | {shown[3]} | " + (f"{math.exp(mean):.2f} | {math.expm1(middle) * 100:.0f} | {'yes' if good else 'no'} |" if off else "| | |"))
 counted = steady or sorted(rounds)
+uneven = {}
+for name, clients, label in {k for js in rounds.values() for k in js}:
+    js = {rep: rounds[rep][name, clients, label] for rep in rounds if (name, clients, label) in rounds[rep]}
+    if len({j["totalOk"] for j in js.values()}) > 1:
+        continue
+    usual = statistics.median(j["server"].get("diskReadMB", 0) for j in js.values())
+    for rep, j in js.items():
+        if usual > 20 and abs(j["server"]["diskReadMB"] / usual - 1) > 0.05:
+            uneven.setdefault((rep, name, clients), []).append(f"{label} read {j['server']['diskReadMB']:.0f} MB, usually {usual:.0f}")
 for rep in counted:
     for k, j in rounds[rep].items():
-        runs[k].append(j)
+        if (rep, *k[:2]) not in uneven:
+            runs[k].append(j)
 
 
 def figures(js):
@@ -106,9 +120,11 @@ for name, clients in fans:
 print()
 print("\n".join(errors) or "0 errors")
 print("\nThe machine in each round: the median of all lines, and the worst.\n")
-print("| round | load | clock MHz | all disks write MB/s | ms a flush | same build, rate | differs by % in the line in the middle | counts |")
-print("|---|---|---|---|---|---|---|---|")
+print("| round | load | clock MHz | all disks write MB/s | ms a flush | MB read twice | same build, rate | differs by % in the line in the middle | counts |")
+print("|---|---|---|---|---|---|---|---|---|")
 print("\n".join(about))
+for (rep, name, clients), what in sorted(uneven.items()):
+    print(f"\nNot counted: {name} with {clients} clients in round {rep}, {'; '.join(what)}.")
 if pairs and not steady:
     print("\nNO ROUND WAS STEADY. The table has them all, and shows only large differences.")
 if not pairs:
