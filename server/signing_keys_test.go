@@ -321,7 +321,7 @@ func TestServiceTokensSignedAtOnce(t *testing.T) {
 	for range 16 {
 		wg.Go(func() {
 			for range 25 {
-				token, err := s.mintServiceToken(repo, "did:web:api.example.com", "app.bsky.feed.getTimeline")
+				token, err := s.mintServiceToken(signerOf(repo), "did:web:api.example.com", "app.bsky.feed.getTimeline")
 				if err != nil {
 					t.Error(err)
 					return
@@ -449,7 +449,7 @@ func TestNothingIsSignedWithAChangedKey(t *testing.T) {
 func TestCommitOfRequestFromBeforeAKeyChange(t *testing.T) {
 	s, acct := signingTestServer(t)
 	request := mustRepoActor(t, s, acct.Did)
-	if _, err := s.mintServiceToken(request, "did:web:api.example.com", "app.bsky.feed.getTimeline"); err != nil {
+	if _, err := s.mintServiceToken(signerOf(request), "did:web:api.example.com", "app.bsky.feed.getTimeline"); err != nil {
 		t.Fatal(err) // which remembers the old key
 	}
 	after := newSigningKey(t)
@@ -549,7 +549,7 @@ func TestDeletedAccountsKeyIsForgotten(t *testing.T) {
 						if deleted.Load() {
 							after++
 						}
-						if _, err := s.mintServiceToken(repo, "did:web:api.example.com", "app.bsky.feed.getTimeline"); err != nil {
+						if _, err := s.mintServiceToken(signerOf(repo), "did:web:api.example.com", "app.bsky.feed.getTimeline"); err != nil {
 							t.Error(err)
 							return
 						}
@@ -573,7 +573,7 @@ func TestDeletedAccountsKeyIsForgotten(t *testing.T) {
 	t.Run("not if it was refused", func(t *testing.T) {
 		s, acct := signingTestServer(t)
 		repo := mustRepoActor(t, s, acct.Did)
-		if _, err := s.mintServiceToken(repo, "did:web:api.example.com", "app.bsky.feed.getTimeline"); err != nil {
+		if _, err := s.mintServiceToken(signerOf(repo), "did:web:api.example.com", "app.bsky.feed.getTimeline"); err != nil {
 			t.Fatal(err)
 		}
 		no := errors.New("no")
@@ -595,7 +595,7 @@ func BenchmarkServiceToken(b *testing.B) {
 	s := &Server{}
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err := s.mintServiceToken(repo, "did:web:api.bsky.app", "app.bsky.feed.getTimeline"); err != nil {
+		if _, err := s.mintServiceToken(signerOf(repo), "did:web:api.bsky.app", "app.bsky.feed.getTimeline"); err != nil {
 			b.Fatal(err)
 		}
 	}

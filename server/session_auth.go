@@ -84,7 +84,7 @@ func (s *Server) authenticateSession(e echo.Context, next echo.HandlerFunc, toke
 		return xrpc.InvalidToken(e, "Bad token scope")
 	}
 
-	repo, err := s.sessionAccount(ctx, claims)
+	repo, err := s.sessionAccountFor(e, claims)
 	if errors.Is(err, errSessionEnded) {
 		return s.refuseEndedSession(e, claims)
 	} else if err != nil {
