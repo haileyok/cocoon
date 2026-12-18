@@ -382,9 +382,13 @@ type Block struct {
 // RecentBlocks holds the blocks that an account's last commits wrote and that are still
 // in its repo, together in one value: see internal/recentblocks. Root is the repo's head
 // when that was written. A row with another head than the repo's counts as none: a version
-// that doesn't know these rows has replaced the repo. A block that is here isn't in blocks,
-// unless it is a tree node, which may be there too: as a record with the same bytes, or
-// because an older version left it behind.
+// that doesn't know these rows has replaced the repo.
+//
+// A block can be here and in blocks. The version that writes these rows doesn't look
+// whether blocks has a new one already, as that would be a read at another place on the
+// disk. So each place has its own link to it, and repeated_records doesn't count the one of
+// the row, until its blocks move to blocks. A tree node can also be there because an older
+// version left it behind. A record that only the row has is counted with all its links.
 //
 // This version writes none. It reads those that a later one has left, and moves them to
 // blocks: see server/recent_blocks.go.
