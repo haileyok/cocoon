@@ -54,16 +54,18 @@ func (lg *loadgen) peekCreated(r *rand.Rand, did string) (string, bool) {
 	return xs[r.IntN(len(xs))], true
 }
 
-func (lg *loadgen) createRecord(ctx context.Context, r *rand.Rand, a *pclient.Account) {
+func (lg *loadgen) createRecord(ctx context.Context, r *rand.Rand, a *pclient.Account) error {
 	col, rec := records.Random(r, nil)
 	rkey := lg.tids.Next()
-	if lg.timed(ctx, "repo.createRecord", func() (int64, error) {
+	err := lg.timed(ctx, "repo.createRecord", func() (int64, error) {
 		return lg.c.Do(ctx, pclient.Req{NSID: "com.atproto.repo.createRecord", Token: a.Token, Body: map[string]any{
 			"repo": a.DID, "collection": col, "rkey": rkey, "record": rec,
 		}}, nil)
-	}) == nil {
+	})
+	if err == nil {
 		lg.remember(a.DID, col+"/"+rkey)
 	}
+	return err
 }
 
 func (lg *loadgen) writeOp(ctx context.Context, r *rand.Rand) {

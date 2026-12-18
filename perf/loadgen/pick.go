@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"sync/atomic"
+	"time"
 
 	"github.com/haileyok/cocoon/perf/internal/pclient"
 )
@@ -65,6 +66,17 @@ func (p *picker) shuffled() []*pclient.Account {
 	return out
 }
 
+// sizeClass tells whether a first write is slow because the repo is large.
+func sizeClass(records int) string {
+	switch {
+	case records <= 100:
+		return "to100records"
+	case records <= 10_000:
+		return "to10000records"
+	}
+	return "over10000records"
+}
+
 // runColdCreates sends one createRecord to each of cfg.n accounts (0: all), in
 // random order, and then ends the run. After a fresh start it is the first
 // write of each, so it costs what a server needs to open a repo.
@@ -84,6 +96,9 @@ func (lg *loadgen) runColdCreates(ctx context.Context) {
 			return
 		}
 		// Not ctx: the last requests of the others must not be cut off.
-		lg.createRecord(context.WithoutCancel(ctx), r, order[i])
+		start := time.Now()
+		if lg.createRecord(context.WithoutCancel(ctx), r, order[i]) == nil {
+			lg.stats.recordPart("cold."+sizeClass(order[i].Records), time.Since(start))
+		}
 	})
 }
