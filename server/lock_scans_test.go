@@ -165,6 +165,8 @@ func TestSessionIndexesReplaced(t *testing.T) {
 			for _, setup := range []string{
 				"CREATE INDEX idx_sessions_did ON sessions (did)",
 				"CREATE INDEX idx_session_refresh_tokens_did ON session_refresh_tokens (did)",
+				"CREATE INDEX idx_session_refresh_tokens_expires_at ON session_refresh_tokens (expires_at)",
+				"DROP INDEX idx_session_refresh_tokens_used",
 				"DROP INDEX idx_sessions_did_app_password",
 			} {
 				if err := gdb.Exec(setup).Error; err != nil {
