@@ -414,6 +414,14 @@ func TestLongCheckpointDoesNotSlowFewWrites(t *testing.T) {
 func TestFewWritesFindNoStop(t *testing.T) {
 	p := openWAL(t, "0")
 	slowDisk(t, p, 5*time.Millisecond)
+	var stops atomic.Int32
+	copyWAL := p.copyWAL
+	p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {
+		if mode != "PASSIVE" {
+			stops.Add(1)
+		}
+		return copyWAL(ctx, conn, mode)
+	}
 	writePages(t, p, 150) // more than two seconds for the disk
 	imported, _, err := p.checkpoint(t.Context(), "NOOP")
 	if err != nil {
@@ -433,8 +441,8 @@ func TestFewWritesFindNoStop(t *testing.T) {
 	}
 	total, copied, err := p.checkpoint(t.Context(), "NOOP")
 	t.Logf("%d pages, then %d writes, the longest took %v; %d pages in the WAL, %d copied: %v", imported, writes, longest, total, copied, err)
-	if longest > 100*time.Millisecond {
-		t.Errorf("a write took %v", longest)
+	if n := stops.Load(); n > 0 {
+		t.Errorf("writers had to stop for %d checkpoints", n)
 	}
 	if total >= p.longWAL {
 		t.Errorf("the WAL still has %d pages", total)
@@ -600,7 +608,8 @@ func TestWithoutRoutineCommitsCopy(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("an import still waits for the routine, which has stopped")
 	}
-	if err := p.KeepCheckpointed(t.Context(), 50); !errors.Is(err, broken) { // nor a retry
+	p.wake() // it waits for a write, and nobody writes now
+	if err := p.KeepCheckpointed(t.Context(), 50); !errors.Is(err, broken) {
 		t.Fatalf("the routine ended with: %v", err)
 	}
 	// Such a commit copies everything, and the next one starts the WAL over.
