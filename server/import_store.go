@@ -132,7 +132,7 @@ func (s *Server) storeImport(ctx context.Context, did, oldRev string, im *repoco
 	if err != nil {
 		s.logger.Warn("the blocks of an imported repo's predecessor are left; will try again", "did", did, "error", err)
 	}
-	s.repoGates.settle(did, nil)
+	s.openRepo(did)
 	return nil
 }
 
@@ -146,7 +146,7 @@ func (s *Server) settleImport(ctx context.Context, did string) (switched bool, e
 		return false, fmt.Errorf("looking for an unfinished import: %w", err)
 	}
 	if note.Did == "" {
-		s.repoGates.settle(did, nil)
+		s.openRepo(did)
 		return false, nil
 	}
 	if !note.Switched {
@@ -157,7 +157,7 @@ func (s *Server) settleImport(ctx context.Context, did string) (switched bool, e
 		s.repoGates.settle(did, errRepoUnsettled)
 		return false, fmt.Errorf("undoing an import of %s: %w", did, err)
 	}
-	s.repoGates.settle(did, nil)
+	s.openRepo(did)
 	if err != nil {
 		return true, fmt.Errorf("removing what an import of %s replaced: %w", did, err)
 	}
@@ -282,22 +282,34 @@ func (h *headTree) Record(c cbor.CID) ([]byte, string, error) {
 // closeUnfinishedImports closes each repo whose import was interrupted to readers
 // and writers, until settleImport has gone back. It runs before the server takes
 // requests. Going back can take as long as the import did, so the other accounts
-// don't wait for that: accountCleanupRoutine does it.
+// don't wait for that: accountCleanupRoutine does it. If the import has happened and
+// only blocks of the old repo are left, whoever would be sent those waits.
 func (s *Server) closeUnfinishedImports(ctx context.Context) error {
-	var dids []string
-	if err := s.db.Raw(ctx, "SELECT did FROM unfinished_imports WHERE NOT switched", nil).Scan(&dids).Error; err != nil {
+	var notes []models.UnfinishedImport
+	if err := s.db.Raw(ctx, "SELECT did, switched FROM unfinished_imports", nil).Scan(&notes).Error; err != nil {
 		return err
 	}
-	for _, did := range dids {
-		s.repoGates.settle(did, errRepoUnsettled)
+	for _, note := range notes {
+		if note.Switched {
+			s.oldBlocks.shut(note.Did)
+		} else {
+			s.repoGates.settle(note.Did, errRepoUnsettled)
+		}
 	}
 	return nil
 }
 
-// settleImports finishes or undoes what is left of imports, as far as possible.
+// openRepo lets readers in, whatever kept them out.
+func (s *Server) openRepo(did string) {
+	s.repoGates.settle(did, nil)
+	s.oldBlocks.settle(did, nil)
+}
+
+// settleImports finishes or undoes what is left of imports, as far as possible. It
+// begins with those that readers wait for.
 func (s *Server) settleImports(ctx context.Context) error {
 	var dids []string
-	if err := s.db.Raw(ctx, "SELECT did FROM unfinished_imports ORDER BY did", nil).Scan(&dids).Error; err != nil {
+	if err := s.db.Raw(ctx, "SELECT did FROM unfinished_imports ORDER BY switched DESC, did", nil).Scan(&dids).Error; err != nil {
 		return err
 	}
 	// A repo may also be closed because its note could not be read.

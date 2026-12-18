@@ -156,6 +156,7 @@ type Server struct {
 
 	repoWriteLocks keyedMutexes // by DID; shared by writes and imports
 	repoGates      repoGates
+	oldBlocks      repoGates // shut for repos that still have blocks of the one before an import
 	// handleUpdateLocks, by DID: one handle update per account.
 	handleUpdateLocks keyedMutexes
 	// handleLocks: one signup or update at a time that claims a handle, so
