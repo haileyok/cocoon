@@ -30,6 +30,9 @@ var readsMix = map[string][]string{
 	"(*Server).setAccountStatus":    {"blocks"},
 	// There is no row during an import, and without one it frees no blob.
 	"(*spaceStore).gcBlobs": {"public_blob_indices"},
+	// The migrations of a start, which serves nobody yet. They leave the blob index of
+	// such a repo to settleImport.
+	"(*Server).Serve": repoTables,
 }
 
 // readsMixRightly tells whether s is by one of those.
