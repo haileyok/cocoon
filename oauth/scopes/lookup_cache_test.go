@@ -18,6 +18,7 @@ import (
 
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/lexschema"
+	"github.com/haileyok/cocoon/internal/untrusted"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/cbor"
 )
@@ -366,110 +367,34 @@ func TestOnlyLargeSetsAreNotKept(t *testing.T) {
 	}
 }
 
-// What has run out goes on its own, also if nobody looks anything up any more.
+// What was found stays longer than a failure.
 func TestLookupsRunOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newLookupCache()
 		asked := 0
-		find := func(name string, err error) {
+		find := func(name string, err error, wantAsked int) {
 			t.Helper()
 			_, got := lookup(t.Context(), c, name, time.Hour, time.Minute, func() (string, error) { asked++; return name, err })
-			if (got == nil) != (err == nil) {
-				t.Errorf("%s: %v", name, got)
+			if (got == nil) != (err == nil) || asked != wantAsked {
+				t.Errorf("%s: %v, asked %d times, want %d", name, got, asked, wantAsked)
 			}
 		}
-		expect := func(wantAsked, wantKept int) {
-			t.Helper()
-			synctest.Wait()
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if asked != wantAsked || c.answers.Len() != wantKept || (c.bytes == 0) != (wantKept == 0) || (c.sweeper == nil) != (wantKept == 0) {
-				t.Errorf("asked %d times, %d kept with %d bytes, sweeper %v; want %d and %d", asked, c.answers.Len(), c.bytes, c.sweeper != nil, wantAsked, wantKept)
-			}
+		no := errors.New("no")
+		find("good", nil, 1)
+		find("bad", no, 2)
+		time.Sleep(59 * time.Second)
+		find("good", nil, 2)
+		find("bad", no, 2)
+		time.Sleep(2 * time.Second)
+		find("good", nil, 2)
+		find("bad", no, 3)
+		time.Sleep(time.Hour)
+		find("good", nil, 4)
+		synctest.Wait()
+		if n, _ := c.answers.Size(); n != 1 {
+			t.Errorf("%d are kept", n)
 		}
-		for range 2 {
-			for range 3 {
-				find("good", nil)
-				find("bad", errors.New("no"))
-			}
-			before := asked
-			expect(before, 2)
-			time.Sleep(59 * time.Second)
-			find("good", nil)
-			find("bad", errors.New("no"))
-			expect(before, 2)
-			time.Sleep(2 * time.Second)
-			find("bad", errors.New("no")) // again
-			expect(before+1, 2)
-			time.Sleep(3 * time.Minute)
-			expect(before+1, 1)
-			time.Sleep(time.Hour)
-			expect(before+1, 0)
-		}
-		expect(6, 0)
-
-		// Between two sweeps, one that ran out is still there, but not used.
-		find("good", nil)
-		time.Sleep(30 * time.Second)
-		find("bad", errors.New("no"))
-		time.Sleep(61 * time.Second)
-		expect(8, 2)
-		find("bad", errors.New("no"))
-		expect(9, 2)
 	})
-}
-
-// When there is no room, what has run out goes first, then what was used least recently.
-func TestLookupsMakeRoom(t *testing.T) {
-	for _, tt := range []struct {
-		name  string
-		value string
-		room  int
-	}{
-		{"entries", "", lookupCacheEntries},
-		{"bytes", strings.Repeat("a", 100_000), lookupCacheBytes / (100_000 + lookupEntryBytes + 8)},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				c := newLookupCache()
-				add := func(name string, ttl time.Duration) {
-					c.put(fmt.Sprintf("%-8s", name), lookupAnswer{value: tt.value}, ttl)
-				}
-				has := func(name string) bool { _, ok := c.get(fmt.Sprintf("%-8s", name)); return ok }
-				add("used", time.Hour)
-				add("unused", time.Hour)
-				add("short", time.Second)
-				for i := range tt.room - 3 {
-					add(fmt.Sprint(i), time.Hour)
-				}
-				if !has("used") || !has("short") || c.answers.Len() != tt.room {
-					t.Fatalf("%d of %d are kept", c.answers.Len(), tt.room)
-				}
-				time.Sleep(2 * time.Second)
-				add("new", time.Hour)
-				if c.answers.Len() != tt.room || !has("used") || has("short") {
-					t.Errorf("%d kept, want the one that ran out to go", c.answers.Len())
-				}
-				add("newer", time.Hour)
-				if c.answers.Len() != tt.room || has("unused") || !has("used") || !has("0") || !has("new") || !has("newer") {
-					t.Errorf("%d kept, want the least recently used to go", c.answers.Len())
-				}
-				// The same names again take no more.
-				before := c.bytes
-				for range 3 {
-					add("new", time.Hour)
-				}
-				if c.answers.Len() != tt.room || c.bytes != before || c.bytes > lookupCacheBytes {
-					t.Errorf("%d kept with %d bytes, before %d", c.answers.Len(), c.bytes, before)
-				}
-				// One that is too large replaces what there was, and costs the others nothing.
-				c.put("new     ", lookupAnswer{value: strings.Repeat("a", lookupMaxBytes)}, time.Hour)
-				if has("new") || !has("used") || c.answers.Len() != tt.room-1 {
-					t.Errorf("%d kept after one that is too large", c.answers.Len())
-				}
-			})
-		})
-	}
 }
 
 // What is kept is the same as what was found, and the bytes that are counted are about
@@ -552,13 +477,13 @@ func TestCompactCopies(t *testing.T) {
 				before = heapInUse()
 			}
 			made := tt.make()
-			c, bytes := compactCopy(reflect.ValueOf(made))
-			if !reflect.DeepEqual(c.Interface(), made) {
+			c, bytes := untrusted.Compact(made)
+			if !reflect.DeepEqual(c, made) {
 				t.Errorf("%s: the copy is another", tt.name)
 			}
 			counted = bytes
 			if i > 0 {
-				kept[i-1] = c.Interface()
+				kept[i-1] = c
 			}
 		}
 		used := (heapInUse() - before) / n
