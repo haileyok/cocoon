@@ -3,25 +3,54 @@
 package yield
 
 import (
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
 // A request that arrives while all processors are taken by long work is answered soon. The
-// client is another process, or it would wait for a processor itself. With runtime.Gosched
-// alone an answer takes 8 ms, and without any yield over 100.
+// client is another process, or it would wait for a processor itself. How soon depends on
+// what else the machine does, so this is compared to the same work with runtime.Gosched
+// alone, which takes 8 ms where this takes 0.2, and the best of a few times counts. Without
+// any yield an answer takes about 40 ms.
 func TestRequestsAreAnsweredBesideLongWork(t *testing.T) {
 	if addr := os.Getenv("YIELD_TEST_ADDR"); addr != "" {
 		ask(t, addr)
 		return
 	}
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	ours, gosched := time.Hour, time.Hour
+	for range 5 {
+		ours = min(ours, answerBeside(t, (*Work).Often))
+		gosched = min(gosched, answerBeside(t, func(w *Work) {
+			if w.due() {
+				runtime.Gosched()
+				w.turn = time.Now()
+			}
+		}))
+		if ours < gosched/2 {
+			break
+		}
+	}
+	if ours >= gosched/2 {
+		t.Errorf("half of the answers took longer than %s, and %s with runtime.Gosched alone", ours, gosched)
+	}
+	if Working() != 0 {
+		t.Errorf("%d still work", Working())
+	}
+}
+
+// answerBeside returns what half of the answers to another process take at least, while two
+// goroutines work and call often all the time.
+func answerBeside(t *testing.T, often func(*Work)) time.Duration {
+	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +82,7 @@ func TestRequestsAreAnsweredBesideLongWork(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					w.Often()
+					often(&w)
 				}
 			}
 		})
@@ -64,11 +93,15 @@ func TestRequestsAreAnsweredBesideLongWork(t *testing.T) {
 	close(stop)
 	work.Wait()
 	if err != nil {
-		t.Errorf("%v\n%s", err, out)
+		t.Fatalf("%v\n%s", err, out)
 	}
-	if Working() != 0 {
-		t.Errorf("%d still work", Working())
+	_, after, _ := strings.Cut(string(out), "half took ")
+	line, _, _ := strings.Cut(after, "\n")
+	took, err := time.ParseDuration(line)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
 	}
+	return took
 }
 
 func ask(t *testing.T, addr string) {
@@ -90,9 +123,7 @@ func ask(t *testing.T, addr string) {
 		took = append(took, time.Since(start))
 	}
 	slices.Sort(took)
-	if p50 := took[len(took)/2]; p50 > 4*time.Millisecond {
-		t.Errorf("half of the answers took longer than %s", p50)
-	}
+	fmt.Println("half took", took[len(took)/2])
 }
 
 func TestNow(t *testing.T) {
