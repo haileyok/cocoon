@@ -122,6 +122,23 @@ func (e *Event) Preserialize() error {
 	return nil
 }
 
+// withBlocksOnce returns the preserialized event with its blocks, most of a
+// commit, as a part of the frame. So they are in memory once while it waits for
+// consumers. e isn't changed: others may be reading it.
+func (e *Event) withBlocksOnce() *Event {
+	if e.RepoCommit == nil || len(e.RepoCommit.Blocks) == 0 {
+		return e
+	}
+	blocks := e.RepoCommit.Blocks
+	at := bytes.Index(e.Preserialized, blocks)
+	if at < 0 {
+		return e
+	}
+	commit := *e.RepoCommit
+	commit.Blocks = e.Preserialized[at : at+len(blocks) : at+len(blocks)]
+	return &Event{RepoCommit: &commit, Preserialized: e.Preserialized}
+}
+
 // AppendHeader appends a frame header in the byte layout indigo's cbor-gen
 // EventHeader produces: DAG-CBOR key order puts "t" before "op", and an empty
 // message type is omitted entirely.

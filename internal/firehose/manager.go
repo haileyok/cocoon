@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sync"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -38,6 +38,12 @@ var (
 	})
 )
 
+// DefaultMaxWaiting is how many bytes of events may wait for one consumer. It is
+// for all of them together, too: they wait for the same events, which are in
+// memory once. DefaultBufferSize events of 8 KB fit, and an average commit has 5,
+// so it takes unusual ones, of up to 2 MB, for this limit to come first.
+const DefaultMaxWaiting = 128 << 20
+
 // Default buffer sizes. The first is as in indigo's EventManager. The second,
 // for events on their way from a replay to its consumer, is 512 there. A replay
 // can wait in the store instead: anybody can ask for one, and an event can have
@@ -57,32 +63,39 @@ var (
 // ErrConsumerTooSlow is the error frame name sent to a dropped subscriber.
 const ErrConsumerTooSlow = "ConsumerTooSlow"
 
-// slowConsumerErrorTimeout bounds how long the broadcaster waits to queue the
-// ConsumerTooSlow frame to a subscriber it is dropping.
-var slowConsumerErrorTimeout = 5 * time.Second
-
 // EventManager fans persisted events out to subscribers. Its semantics are
 // copied from indigo's events.EventManager:
 //
-//   - each subscriber has a bufferSize live queue; a subscriber whose queue is
-//     full is sent a ConsumerTooSlow error frame (best effort, 5s) and removed;
+//   - each subscriber has a live queue of bufferSize events and maxWaiting bytes;
+//     a subscriber whose queue is full is removed, and gets a ConsumerTooSlow
+//     error frame instead of what is in it;
 //   - a subscription with a cursor replays from the store, then joins the live
 //     stream, then replays again so nothing between the two is lost, and live
 //     events already replayed are not sent twice.
+//
+// With the error, indigo sends what was in the queue first. The reference PDS
+// doesn't, and a consumer gets that again when it comes back with its cursor.
 //
 // The second replay differs from indigo's. That one starts with the first live
 // event, and so what it has to send waits for one. This one starts at once, as
 // in the reference PDS, and ends with the last event broadcast before the
 // subscription joined.
 type EventManager struct {
-	// subsLk guards subs and lastSeq, the newest event that was broadcast to
-	// them.
+	// subsLk guards subs, the sending side of their queues, and lastSeq, the
+	// newest event that was broadcast to them.
 	subsLk  sync.Mutex
 	subs    []*Subscriber
 	lastSeq int64
 
+	// The number of events broadcast so far, and ends[n%len(ends)] for the last
+	// of them: how many bytes the first n had. Every queue holds the newest
+	// events, so that tells how large it is.
+	broadcast int
+	ends      []int64
+
 	bufferSize          int
 	crossoverBufferSize int
+	maxWaiting          int64
 
 	persister Persister
 
@@ -99,6 +112,8 @@ func NewEventManagerSized(persister Persister, bufferSize, crossoverBufferSize i
 	em := &EventManager{
 		bufferSize:          bufferSize,
 		crossoverBufferSize: crossoverBufferSize,
+		maxWaiting:          DefaultMaxWaiting,
+		ends:                make([]int64, bufferSize+2),
 		persister:           persister,
 		log:                 slog.Default().With("system", "events"),
 	}
@@ -108,16 +123,15 @@ func NewEventManagerSized(persister Persister, bufferSize, crossoverBufferSize i
 
 // Subscriber is one live subscription.
 type Subscriber struct {
+	// outgoing is read only by the subscription's own goroutine, so that nothing
+	// comes after a gap when the queue is given up.
 	outgoing chan *Event
+
+	tooSlow chan struct{} // closed when the subscriber is dropped
 
 	filter func(*Event) bool
 
-	done chan struct{}
-
-	cleanup func()
-
-	lk        sync.Mutex
-	cleanedUp bool
+	gone bool // the consumer left; guarded by subsLk
 
 	ident            string
 	enqueuedCounter  prometheus.Counter
@@ -137,6 +151,7 @@ func (em *EventManager) broadcastEvent(evt *Event) {
 		// serialize isn't going to go better later, this event is cursed
 		return
 	}
+	evt = evt.withBlocksOnce()
 
 	em.subsLk.Lock()
 	defer em.subsLk.Unlock()
@@ -144,39 +159,27 @@ func (em *EventManager) broadcastEvent(evt *Event) {
 	if seq := evt.Sequence(); seq > 0 {
 		em.lastSeq = seq
 	}
-	for _, s := range em.subs {
-		if s.filter(evt) {
-			s.enqueuedCounter.Inc()
-			select {
-			case s.outgoing <- evt:
-			case <-s.done:
-			default:
-				// filter out all future messages that would be sent to this
-				// subscriber, but wait for it to actually be removed by the
-				// correct bit of code
-				s.filter = func(*Event) bool { return false }
+	end := em.ends[em.broadcast%len(em.ends)] + int64(len(evt.Preserialized))
+	em.broadcast++
+	em.ends[em.broadcast%len(em.ends)] = end
 
-				em.log.Warn("dropping slow consumer due to event overflow", "bufferSize", len(s.outgoing), "ident", s.ident)
-				go func(torem *Subscriber) {
-					torem.lk.Lock()
-					if !torem.cleanedUp {
-						select {
-						case torem.outgoing <- &Event{
-							Error: &ErrorFrame{
-								Error:   ErrConsumerTooSlow,
-								Message: "Stream consumer too slow",
-							},
-						}:
-						case <-time.After(slowConsumerErrorTimeout):
-							em.log.Warn("failed to send error frame to backed up consumer", "ident", torem.ident)
-						}
-					}
-					torem.lk.Unlock()
-					torem.cleanup()
-				}(s)
-			}
-			s.broadcastCounter.Inc()
+	for i := len(em.subs) - 1; i >= 0; i-- {
+		s := em.subs[i]
+		if !s.filter(evt) {
+			continue
 		}
+		s.enqueuedCounter.Inc()
+		s.broadcastCounter.Inc()
+		// Nothing else sends to the queue, so it doesn't grow meanwhile.
+		waiting := len(s.outgoing)
+		bytes := end - em.ends[(em.broadcast-1-waiting)%len(em.ends)]
+		if waiting < em.bufferSize && (bytes <= em.maxWaiting || waiting == 0) {
+			s.outgoing <- evt
+			continue
+		}
+		em.log.Warn("dropping slow consumer due to event overflow", "bufferSize", waiting, "bytes", bytes, "ident", s.ident)
+		close(s.tooSlow)
+		em.removeLocked(s)
 	}
 }
 
@@ -197,33 +200,36 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 		filter = func(*Event) bool { return true }
 	}
 
-	done := make(chan struct{})
 	sub := &Subscriber{
 		ident:            ident,
 		outgoing:         make(chan *Event, em.bufferSize),
+		tooSlow:          make(chan struct{}),
 		filter:           filter,
-		done:             done,
 		enqueuedCounter:  eventsEnqueued,
 		broadcastCounter: eventsBroadcast,
 	}
 
-	sub.cleanup = sync.OnceFunc(func() {
-		sub.lk.Lock()
-		defer sub.lk.Unlock()
+	// done is closed when the consumer leaves.
+	done := make(chan struct{})
+	cleanup := sync.OnceFunc(func() {
 		close(done)
 		em.rmSubscriber(sub)
-		close(sub.outgoing)
-		sub.cleanedUp = true
 	})
-
-	if since == nil {
-		em.addSubscriber(sub)
-		return sub.outgoing, sub.cleanup, nil
-	}
 
 	out := make(chan *Event, em.crossoverBufferSize)
 
+	if since == nil {
+		em.addSubscriber(sub)
+		go func() {
+			defer close(out)
+			sub.forward(out, done, 0)
+		}()
+		return out, cleanup, nil
+	}
+
 	go func() {
+		defer close(out)
+
 		lastSeq := *since
 		// replay sends the stored events after lastSeq up to the one with the
 		// number last. It reports whether it could.
@@ -235,6 +241,8 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 				select {
 				case <-done:
 					return ErrPlaybackShutdown
+				case <-sub.tooSlow:
+					return ErrCaughtUp // what is left out here, forward must not go past
 				case out <- e:
 					lastSeq = e.Sequence()
 					return nil
@@ -254,34 +262,16 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 		// run playback to get through *most* of the events, getting our
 		// current cursor close to realtime
 		if !replay(math.MaxInt64) {
-			// NOTE: not doing em.rmSubscriber(sub) here because it hasn't
-			// been added yet
-			close(out)
 			return
 		}
 
 		// now, start buffering events from the live stream, unless the
-		// consumer is gone: its queue is closed then, and a send on it would
-		// panic and cut the broadcast short for the subscribers after it
-		sub.lk.Lock()
-		gone := sub.cleanedUp
-		var missed int64
-		if !gone {
-			missed = em.addSubscriber(sub)
-		}
-		sub.lk.Unlock()
-		if gone {
-			close(out)
+		// consumer is gone
+		missed, ok := em.addSubscriber(sub)
+		if !ok {
 			return
 		}
-
-		// ensure that we clean up any return paths from here out, after
-		// having added the subscriber. Note that `out` is not
-		// `sub.outgoing`, so needs to be closed separately.
-		defer func() {
-			close(out)
-			em.rmSubscriber(sub)
-		}()
+		defer em.rmSubscriber(sub)
 
 		// What was broadcast between the replay and joining is only in the
 		// store. All later events come live, so don't follow the store any
@@ -289,14 +279,35 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 		if missed > lastSeq && !replay(missed) {
 			return
 		}
+		sub.forward(out, done, lastSeq)
+	}()
 
-		// now that we are caught up, just copy events from the channel over,
-		// except those at or below its cursor or replayed already: events
-		// stored in one transaction are all in the store, and can be replayed,
-		// before the first of them is broadcast. So a cursor above every event
-		// there is gets nothing until the stream passes it; subscribeRepos
-		// moves such a cursor to the newest event first.
-		for evt := range sub.outgoing {
+	return out, cleanup, nil
+}
+
+func (s *Subscriber) isTooSlow() bool {
+	select {
+	case <-s.tooSlow:
+		return true
+	default:
+		return false
+	}
+}
+
+// forward sends live events until the consumer leaves or falls behind. It leaves
+// out those at or below the consumer's cursor or replayed already: events stored
+// in one transaction are all in the store, and can be replayed, before the first
+// of them is broadcast. So a cursor above every event there is gets nothing until
+// the stream passes it; subscribeRepos moves such a cursor to the newest event
+// first.
+//
+// Nothing may follow a gap: the consumer would take it for its new cursor, and
+// never get what is missing. So after the first event that wasn't sent, only the
+// error is.
+func (s *Subscriber) forward(out chan<- *Event, done <-chan struct{}, lastSeq int64) {
+	for !s.isTooSlow() {
+		select {
+		case evt := <-s.outgoing:
 			if seq := evt.Sequence(); seq > 0 && seq <= lastSeq {
 				continue
 			}
@@ -304,32 +315,58 @@ func (em *EventManager) Subscribe(ctx context.Context, ident string, filter func
 			case out <- evt:
 			case <-done:
 				return
+			case <-s.tooSlow:
 			}
+		case <-done:
+			return
+		case <-s.tooSlow:
 		}
-	}()
+	}
 
-	return out, sub.cleanup, nil
+	// It may be a while until the consumer takes the error. Until then, the
+	// events shouldn't be kept for it.
+	for len(s.outgoing) > 0 {
+		<-s.outgoing
+	}
+	select {
+	case out <- &Event{
+		Error: &ErrorFrame{
+			Error:   ErrConsumerTooSlow,
+			Message: "Stream consumer too slow",
+		},
+	}:
+	case <-done:
+	}
 }
 
+// rmSubscriber is for a consumer that leaves.
 func (em *EventManager) rmSubscriber(sub *Subscriber) {
 	em.subsLk.Lock()
 	defer em.subsLk.Unlock()
 
-	for i, s := range em.subs {
-		if s == sub {
-			em.subs[i] = em.subs[len(em.subs)-1]
-			em.subs = em.subs[:len(em.subs)-1]
-			break
-		}
+	sub.gone = true
+	em.removeLocked(sub)
+}
+
+// removeLocked takes sub off the live stream, unless that has been done. subsLk
+// is held.
+func (em *EventManager) removeLocked(sub *Subscriber) {
+	if i := slices.Index(em.subs, sub); i >= 0 {
+		em.subs[i] = em.subs[len(em.subs)-1]
+		em.subs[len(em.subs)-1] = nil
+		em.subs = em.subs[:len(em.subs)-1]
 	}
 }
 
-// addSubscriber puts sub on the live stream. It returns the number of the
-// newest event broadcast before: sub gets all after it.
-func (em *EventManager) addSubscriber(sub *Subscriber) int64 {
+// addSubscriber puts sub on the live stream, unless its consumer is gone. It
+// returns the number of the newest event broadcast before: sub gets all after it.
+func (em *EventManager) addSubscriber(sub *Subscriber) (missed int64, ok bool) {
 	em.subsLk.Lock()
 	defer em.subsLk.Unlock()
 
+	if sub.gone {
+		return 0, false
+	}
 	em.subs = append(em.subs, sub)
-	return em.lastSeq
+	return em.lastSeq, true
 }

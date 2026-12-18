@@ -136,25 +136,57 @@ func TestSubscribeReposErrorFrames(t *testing.T) {
 			"Invalid com.atproto.sync.subscribeRepos params: Expected integer value type (got \"abc\")")
 	})
 
-	t.Run("slow consumer", func(t *testing.T) {
-		s := newSubscribeTestServer(t)
-		s.evtman = firehose.NewEventManagerSized(s.evtpersister, 8, 8)
-		c := serveSubscribeRepos(t, s)("slow")
-		defer c.Close()
-		awaitFirstEvent(t, s, c)
-		// More than the socket's buffers and the queue hold together.
-		for i := range 256 {
-			s.evtpersister.Broadcast(&firehose.Event{RepoSync: &comatproto.SyncSubscribeRepos_Sync{
-				DID: "did:plc:x", Seq: int64(i), Blocks: make([]byte, 1<<17), Time: "2026-01-01T00:00:00.000Z",
-			}})
-		}
-		for {
-			if f := readWSFrame(t, c); f.header.MsgType != "#sync" && f.header.MsgType != "#account" {
-				expectError(t, c, f, "ConsumerTooSlow", "Stream consumer too slow")
-				return
+	// A relay always has a cursor.
+	for name, cursor := range map[string]*int64{"slow consumer": nil, "slow consumer with a cursor": new(int64)} {
+		t.Run(name, func(t *testing.T) {
+			s := newSubscribeTestServer(t)
+			s.evtman = firehose.NewEventManagerSized(s.evtpersister, 8, 8)
+			c := dialSubscribeRepos(t, startSubscribeReposServer(t, s), cursor)
+			defer c.Close()
+			// These events aren't stored, so wait until it has joined the live stream.
+			const probe, first = 500, 1000
+			send := func(seq int64, blocks int) {
+				s.evtpersister.Broadcast(&firehose.Event{RepoSync: &comatproto.SyncSubscribeRepos_Sync{
+					DID: "did:plc:x", Seq: seq, Blocks: make([]byte, blocks), Time: "2026-01-01T00:00:00.000Z",
+				}})
 			}
-		}
-	})
+			joined, stopped := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(stopped)
+				for seq := int64(probe); ; seq++ {
+					send(seq, 1)
+					select {
+					case <-joined:
+						return
+					case <-time.After(50 * time.Millisecond):
+					}
+				}
+			}()
+			readWSFrame(t, c)
+			close(joined)
+			<-stopped
+			// More than the socket's buffers and the queue hold together.
+			for i := range int64(256) {
+				send(first+i, 1<<17)
+			}
+			for next := int64(first); ; {
+				f := readWSFrame(t, c)
+				switch f.header.MsgType {
+				case "#sync":
+					var evt comatproto.SyncSubscribeRepos_Sync
+					if err := evt.UnmarshalCBOR(f.body); err != nil || evt.Seq >= first && evt.Seq != next {
+						t.Fatalf("event %d, want %d (%v)", evt.Seq, next, err)
+					}
+					if evt.Seq >= first {
+						next++
+					}
+				default:
+					expectError(t, c, f, "ConsumerTooSlow", "Stream consumer too slow")
+					return
+				}
+			}
+		})
+	}
 }
 
 func TestSubscribeReposNeedsAWebsocket(t *testing.T) {

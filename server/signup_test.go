@@ -292,7 +292,7 @@ func (w *signupWorld) start(replay bool) {
 		t.Fatal(err)
 	}
 	w.stopRelay = stop
-	w.relay = &relayView{t, evts, repomodel.NewConsumer(func(did string) *secec.PublicKey {
+	w.relay = &relayView{t, s, evts, repomodel.NewConsumer(func(did string) *secec.PublicKey {
 		key, err := secec.NewPrivateKey(mustRepoActor(t, s, did).SigningKey)
 		if err != nil {
 			t.Fatal(err)
