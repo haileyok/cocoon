@@ -45,6 +45,8 @@ type RepoMan struct {
 	db    *db.DB
 	s     *Server
 	clock *atmos.TIDClock
+
+	prefetching chan struct{} // holds the one write that prefetches
 }
 
 func NewRepoMan(s *Server) *RepoMan {
@@ -54,6 +56,8 @@ func NewRepoMan(s *Server) *RepoMan {
 		s:     s,
 		db:    s.db,
 		clock: clock,
+
+		prefetching: make(chan struct{}, 1),
 	}
 }
 
@@ -682,7 +686,7 @@ func (rm *RepoMan) applyWritesMode(ctx context.Context, urepo models.Repo, write
 		return change.deleteBlocks(execIn(ctx, tx), tx.Client().Dialector.Name() != "sqlite")
 	}
 	if cold {
-		change.prefetch(ctx, w)
+		rm.prefetch(ctx, &change, w)
 	}
 	switch {
 	case !urepo.Active():

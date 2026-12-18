@@ -27,8 +27,18 @@ var (
 // memory. While a commit is stored all other writers wait for the disk too, and here
 // only this one does. Nothing that is read here is used, so it may fail or be out of
 // date.
-func (c *repoChange) prefetch(ctx context.Context, w *repoWrite) {
+//
+// One write at a time prefetches. The one that stores its commit has reads left, as
+// not all can be known before, and on a slow disk they would queue behind those of
+// every other write that prefetches.
+func (rm *RepoMan) prefetch(ctx context.Context, c *repoChange, w *repoWrite) {
 	if w.reader == nil || !w.reader.sqlite() {
+		return
+	}
+	select {
+	case rm.prefetching <- struct{}{}:
+		defer func() { <-rm.prefetching }()
+	case <-ctx.Done():
 		return
 	}
 	read := func(q *sqliteread.Query, args ...any) {
