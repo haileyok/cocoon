@@ -103,6 +103,8 @@ func (lg *loadgen) passthroughWorkload(name string) func(context.Context) {
 		}))
 	case "pt:refresh":
 		return workers(lg.refreshOp)
+	case "pt:signout":
+		return lg.runSignOuts
 	case "pt:oauth.par":
 		return workers(lg.parOp)
 	case "pt:oauth.refresh":
@@ -192,6 +194,8 @@ func (lg *loadgen) passthroughSetup(ctx context.Context, name string) error {
 		return lg.makeAppPasswords(ctx)
 	case "pt:refresh":
 		return lg.openSessions()
+	case "pt:signout":
+		return lg.prepareSignOuts(ctx)
 	case "pt:oauth.timeline":
 		if err := lg.plainStub(ctx); err != nil {
 			return err

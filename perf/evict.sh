@@ -12,3 +12,4 @@ for f in sys.argv[2:]:
     os.close(d)
 print(f"the start read {read / 1e6:,.0f} MB from the disk")
 P
+! command -v fincore >/dev/null || (cd "$PERF_DIR/state/data" && echo "still in memory: $(fincore -n -o RES,FILE $files | tr -s ' \n' ' ')")

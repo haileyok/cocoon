@@ -10,7 +10,7 @@
 # Environment: CORES, NOREF, FROM, LINES_ as in onecore.sh, and
 #   GETS, LISTS, CREATES   how many requests of each (default 15000, 4000, 4000)
 #   WARM=1   creates only, once 9,000 of them have brought in what is needed often: 10,000
-#            with 32 clients, 5,000 with one
+#            with 32 clients, 5,000 with one. WARM="3000 3000 500" for other numbers
 #   SYNCS=1  count the syncs of each run and their time, see syncs.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -31,7 +31,11 @@ for l in "getRecord-cold|cold-gets|32|-keys=$K/run/keys-100k.txt|-n=${GETS:-1500
 	"createRecord-cold|same-creates|32|-n=${CREATES:-4000}"; do
 	[[ ${l%%|*} =~ ${LINES_:-.} ]] && lines+=" $l"
 done
-[[ -z ${WARM:-} ]] || lines=' first|same-creates|32|-n=9000 createRecord|same-creates|32|-from=9000|-n=10000 createRecord|same-creates|1|-from=19000|-n=5000'
+if [[ ${WARM:-} ]]; then
+	[[ $WARM != 1 ]] || WARM='9000 10000 5000'
+	read -r first many one <<<"$WARM"
+	lines=" first|same-creates|32|-n=$first createRecord|same-creates|32|-from=$first|-n=$many createRecord|same-creates|1|-from=$((first + many))|-n=$one"
+fi
 args=() out=$RUN_DIR/results/$tag
 [[ ${NOREF:-} ]] || args+=(ref=ref@ref-100k)
 first=ENV_${1%%=*}

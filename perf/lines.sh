@@ -29,11 +29,14 @@ mkdir -p "$OUT"
 pin=()
 [[ -n ${LOAD_CPUS:-} ]] && pin=(taskset -c "$LOAD_CPUS")
 
-# machine prints the time, the load, and the disks' sectors read and written, flushes and
-# milliseconds spent in them, all since the machine started.
+# machine prints the load, the disks' sectors read and written, flushes and milliseconds spent
+# in them, pages that the server under a MEM_LIMIT had to read again as the kernel had taken
+# them back, pages taken back on the whole machine, all since the start, and the time.
 machine() {
 	awk '{ load = $1 } END { printf "%s ", load }' /proc/loadavg
 	awk '$3 ~ /^nvme[0-9]+n[0-9]+$/ { r += $6; w += $10; f += $19; ms += $20 } END { printf "%d %d %d %d ", r, w, f, ms }' /proc/diskstats
+	awk '$1 == "workingset_refault_file" { n = $2 } END { printf "%d ", n }' "/cgroup/perf-$(hostname)/memory.stat" 2>/dev/null || printf '0 '
+	awk '$1 == "pgsteal_kswapd" || $1 == "pgsteal_direct" { n += $2 } END { printf "%d ", n }' /proc/vmstat
 	date +%s.%N
 }
 
@@ -76,7 +79,7 @@ run() {
 			{ echo "[$label #$rep] ${part[0]} ${part[2]}: NOT MEASURED"; tail -2 "$RUN_DIR/line.log" | cut -c1-300; continue; }
 		wait "$clock"
 		awk -v OFS='\t' -v line="$label,${part[0]},${part[2]},$rep" -v clock="$(cat "$RUN_DIR/clock")" \
-			'{ s = $12 - $6; f = $10 - $4; print line, s, $7, clock, ($9 - $3) / 2048 / s, f / s, f ? ($11 - $5) / f : 0 }' \
+			'{ s = $16 - $8; f = $12 - $4; print line, s, $9, clock, ($11 - $3) / 2048 / s, f / s, f ? ($13 - $5) / f : 0, ($14 - $6) / 256, ($15 - $7) / 256 / s }' \
 			<<<"$before $(machine)" >>"$OUT/machine.tsv"
 		grep '^==' "$RUN_DIR/line.log" | sed "s/^/[$label #$rep] ${part[0]} /" | cut -c1-200
 	done

@@ -7,22 +7,24 @@
 #   perf/onecore.sh one-dd8e 2 new=$B/next-dd8e full=$B/next-dd8e
 #
 # The first build runs twice in every round, the second time as LABELagain, so that lines.py
-# can tell which rounds were steady enough to count. A build named same is taken for that instead.
+# can tell which rounds were steady enough to count. Builds named same or LABELagain are taken for that instead.
 #
 # Environment:
 #   CORES    1 (default), 2 or 4
-#   LINES_   which lines of the list below, by a regular expression on NAME (default all)
+#   LINES_   which lines of the list below, by a regular expression on NAME or NAME,CLIENTS (default all)
 #   CLIENTS  default "1 32"
 #   NOREF    1 to leave the reference out
 #   REFGC    1 to run the reference a second time, as refgc, and count its collector's time
 #   ENV_<LABEL>  more environment for that build, e.g. ENV_new="GOMAXPROCS=2"
-#   DUR, WARMUP, FROM   as in lines.sh
+#   SNAP     another snapshot for cocoon. signOut needs one with cheap password hashes, or it
+#            signs in for minutes first
+#   DUR, WARMUP, FROM, ONLY_<LABEL>   as in lines.sh
 #   SYNCS    1 to count the syncs of each run and their time, see syncs.sh
 #   ANSWERS  1 to ask each server the same things first and compare the answers (answers.py)
 #   TRIAL    1 for a try outside the queue, in memory on the shared cores: its figures mean nothing
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ $# -ge 3 ]] || { sed -n 2,25p "$0"; exit 2; }
+[[ $# -ge 3 ]] || { sed -n 2,27p "$0"; exit 2; }
 tag=$1 rounds=$2; shift 2
 cores=${CORES:-1}
 export PERF_DIR=${ONE_DIR:-$HOME/cocoon-perf/passthrough/one}
@@ -36,11 +38,13 @@ fi
 export RUN_DIR=$PERF_DIR/run DUR=${DUR:-4s} WARMUP=${WARMUP:-1s} FROM=${FROM:-1}
 mkdir -p "$PERF_DIR/bin" "$PERF_DIR/snapshots"
 for x in abstat appviewstub loadgen plcstub s3stub snapsync; do go build -o "$PERF_DIR/bin/$x" "./perf/$x"; done
-for s in cocoon-2kc ref-2kc; do ln -sfn "$HOME/cocoon-perf/scale/snapshots/$s" "$PERF_DIR/snapshots/$s"; done
+snap=${SNAP:-$HOME/cocoon-perf/scale/snapshots/cocoon-2kc}
+for s in "$snap" "$HOME/cocoon-perf/scale/snapshots/ref-2kc"; do ln -sfn "$s" "$PERF_DIR/snapshots/"; done
 
 # NAME WORKLOAD CLIENTS FLAGS; * marks what writes, which the FULL builds run too; - for $CLIENTS.
 list='getRecord        op:repo.getRecord   -
 listRecords50    op:repo.listRecords -
+getSession       op:getSession       -
 OAuth-getSession pt:oauth.getSession - |-sessions=32
 timeline         pt:timeline         -
 unreadCount      pt:unread           -
@@ -51,6 +55,8 @@ getRecord-beside-export op:repo.getRecord 1 |-beside-exports=1
 *createRecord-beside-export creates  1 |-beside-exports=1
 *refreshSession  pt:refresh          -
 *OAuth-refresh   pt:oauth.refresh    - |-sessions=32
+*signOut         pt:signout          32 |-warmup=0s|-duration=60s
+*putPreferences  pt:prefs.put        -
 *upload100       pt:upload           - |-blob-bytes=100000
 *upload500       pt:upload           - |-blob-bytes=500000
 *day             pt:day              -
@@ -62,13 +68,14 @@ lines='' writes=''
 while read -r name workload clients flags; do
 	[[ $name != \** ]] || writes+="|${name#\*}"
 	name=${name#\*}
-	[[ $name =~ ${LINES_:-.} ]] || continue
 	[[ $clients != - ]] || clients=${CLIENTS:-1 32}
-	for c in $clients; do lines+=" $name|$workload|$c$flags"; done
+	for c in $clients; do
+		[[ $name =~ ${LINES_:-.} || $name,$c =~ ${LINES_:-.} ]] && lines+=" $name|$workload|$c$flags"
+	done
 done <<<"$list"
 
 args=() out=$RUN_DIR/results/$tag
-if [[ " $*" != *" same="* ]]; then
+if [[ " $*" != *" same="* && " $*" != *again=* ]]; then
 	first=ENV_${1%%=*}
 	[[ -z ${!first:-} ]] || declare -x "${first}again=${!first}"
 	set -- "$@" "${1%%=*}again=${1#*=}"
@@ -80,8 +87,8 @@ if [[ ${REFGC:-} ]]; then
 fi
 for b in "$@"; do
 	[[ -x ${b#*=} ]] || { echo "no build ${b#*=}" >&2; exit 1; }
-	args+=("$b@cocoon-2kc")
-	[[ $b != full* ]] || declare -x "ENV_${b%%=*}=COCOON_SQLITE_SYNCHRONOUS_FULL=true $(v=ENV_${b%%=*}; echo "${!v:-}")" "ONLY_${b%%=*}=^(${writes#|})\$"
+	args+=("$b@$(basename "$snap")")
+	[[ $b != full* ]] || declare -x "ENV_${b%%=*}=COCOON_SQLITE_SYNCHRONOUS_FULL=true $(v=ENV_${b%%=*}; echo "${!v:-}")" "ONLY_${b%%=*}=$(v=ONLY_${b%%=*}; echo "${!v:-^(${writes#|})\$}")"
 done
 only=(); for v in $(compgen -v ONLY_ || true); do only+=("$v=${!v}"); done
 perf/net.sh stop
