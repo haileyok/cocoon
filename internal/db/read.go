@@ -37,6 +37,28 @@ func (db *DB) ReadAll(ctx context.Context, q *sqliteread.Query, args ...any) (*s
 	return readAll(db.cli.WithContext(ctx), q, args)
 }
 
+// AheadConns is how many queries ReadAhead runs at once.
+const AheadConns = 32
+
+// ReadAhead runs q for the pages that it reads: they are in the system's page cache
+// afterwards, for a query that comes to them soon. It has connections of its own, so it
+// keeps none from ReadAll, and doesn't log what is slow. It returns nil where that can't
+// help: on PostgreSQL and for a SQLite database that isn't a file. The caller has to
+// close the rows.
+func (db *DB) ReadAhead(ctx context.Context, q *sqliteread.Query, args ...any) (*sqliteread.Rows, error) {
+	pool, ok := db.cli.Statement.ConnPool.(*SQLitePool)
+	if !ok || pool.reader(ctx) == nil {
+		return nil, nil
+	}
+	pool.readerMu.RLock()
+	ahead := pool.ahead
+	pool.readerMu.RUnlock()
+	if ahead == nil {
+		return nil, nil // closed just now
+	}
+	return ahead.Query(ctx, q, args...)
+}
+
 // readAll is ReadAll by way of the driver: for PostgreSQL, in a transaction, and
 // for a SQLite database that isn't a file.
 func readAll(cli *gorm.DB, q *sqliteread.Query, args []any) (*sqliteread.Rows, error) {
@@ -94,6 +116,7 @@ func (p *SQLitePool) reader(ctx context.Context) *sqliteread.Pool {
 	}
 	if file != "" {
 		p.readers = sqliteread.NewPool(file)
+		p.ahead = sqliteread.NewAheadPool(file, AheadConns)
 	}
 	p.readersKnown = true
 	return p.readers
@@ -111,12 +134,13 @@ func (p *SQLitePool) HasReader() bool {
 	return p.readers != nil
 }
 
-// closeReaders closes the connections for ReadAll, for good.
+// closeReaders closes the connections for ReadAll and ReadAhead, for good.
 func (p *SQLitePool) closeReaders() {
 	p.readerMu.Lock()
 	defer p.readerMu.Unlock()
 	if p.readers != nil {
 		p.readers.Close()
+		p.ahead.Close()
 	}
-	p.readers, p.readersKnown = nil, true
+	p.readers, p.ahead, p.readersKnown = nil, nil, true
 }

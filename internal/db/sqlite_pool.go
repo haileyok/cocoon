@@ -38,6 +38,7 @@ type SQLitePool struct {
 
 	readerMu     sync.RWMutex
 	readers      *sqliteread.Pool // for DB.ReadAll; nil unless the database is a file
+	ahead        *sqliteread.Pool // for DB.ReadAhead; nil if readers is
 	readersKnown bool             // readers is what it will be
 
 	brake walBrake
