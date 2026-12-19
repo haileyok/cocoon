@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 )
@@ -16,12 +17,14 @@ import (
 //
 // Without one a connection copies each page with a system call, and keeps it only until
 // another connection commits. A Mapping needs the whole file in the system's page cache.
-// It ends for good when that no longer holds, or when the disk can't read a page of it: a
-// query that got no page then runs again. From then on all is as without one.
+// It is over when that no longer holds, or when the disk can't read a page of it: a query
+// that got no page then runs again. From then on all is as without one, until Again.
 type Mapping struct {
 	m     *C.cocoon_mapping
 	ended func(error)
-	told  atomic.Bool
+
+	mu   sync.Mutex  // for changes of told
+	told atomic.Bool // ended was called since the last Again
 }
 
 var (
@@ -38,7 +41,7 @@ var (
 // takes about 20 ms of the CPU for each GB.
 //
 // ended is called, if it isn't nil, by the query that notices that the mapping is over,
-// with one of the two errors.
+// with one of the two errors: each time that it's over. It mustn't call Again.
 func Map(f *os.File, ended func(error)) (*Mapping, error) {
 	m := &Mapping{ended: ended}
 	switch errno := C.cocoon_map(C.int(f.Fd()), &m.m); errno {
@@ -48,6 +51,24 @@ func Map(f *os.File, ended func(error)) (*Mapping, error) {
 		return nil, ErrNotInMemory
 	default:
 		return nil, fmt.Errorf("mapping %s: %w", f.Name(), syscall.Errno(errno))
+	}
+}
+
+// Again has connections read from m again after it ended with ErrNotInMemory, if the
+// whole file is in memory now: those that are open too, whatever they are doing. It
+// returns ErrNotInMemory if it isn't, and ErrPage for good if a page couldn't be read. It
+// does nothing if m isn't over.
+func (m *Mapping) Again() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch C.cocoon_map_again(m.m) {
+	case 0:
+		m.told.Store(false)
+		return nil
+	case C.COCOON_NOT_IN_MEMORY:
+		return ErrNotInMemory
+	default:
+		return ErrPage
 	}
 }
 
@@ -63,9 +84,17 @@ func (m *Mapping) failed() bool {
 	return m != nil && atomic.LoadUint32((*uint32)(&m.m.failed)) != 0
 }
 
-// tell reports once that m is over.
+// tell reports that m is over, once each time.
 func (m *Mapping) tell() {
-	if m == nil || atomic.LoadUint32((*uint32)(&m.m.over)) == 0 || !m.told.CompareAndSwap(false, true) || m.ended == nil {
+	over := func() bool { return atomic.LoadUint32((*uint32)(&m.m.over)) != 0 }
+	if m == nil || !over() || m.told.Load() {
+		return
+	}
+	m.mu.Lock()
+	news := over() && !m.told.Load() // or it's back already
+	m.told.Store(m.told.Load() || news)
+	m.mu.Unlock()
+	if !news || m.ended == nil {
 		return
 	}
 	if m.failed() {

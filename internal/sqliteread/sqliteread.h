@@ -73,7 +73,7 @@ const char *cocoon_read_missing(void);
 // others.
 typedef struct cocoon_mapping {
 	uint32_t failed; // a page of it couldn't be read
-	uint32_t over;   // nobody gets a page of it any more
+	uint32_t over;   // why nobody gets a page of it now, or 0
 	int64_t looked, faults; // when, in s, and how many faults of the process had read from the disk by then
 	unsigned char *base;
 	int64_t len;
@@ -87,6 +87,7 @@ typedef struct cocoon_mapping {
 
 // It returns an errno, or COCOON_NOT_IN_MEMORY.
 int cocoon_map(int fd, cocoon_mapping **out);
+int cocoon_map_again(cocoon_mapping *m);
 void cocoon_map_opening(cocoon_mapping *m);
 
 // A connection. Only one thread uses it at a time, but stop may be set by any.

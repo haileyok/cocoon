@@ -18,7 +18,8 @@
 // That is only good while all of the file is in the system's page cache. A page that isn't
 // is a fault that reads from the disk, and the kernel can't tell from faults who reads in
 // order, so it wouldn't read ahead. The mapping therefore needs the whole file in memory
-// to begin with, and is given up for good when that no longer holds.
+// to begin with, and is given up when that no longer holds, until cocoon_map_again finds
+// all of it there again. If a page couldn't be read, it is over for good.
 //
 // SQLite can map the file itself, but it does so for each connection, and has to drop the
 // mapping whenever another connection has committed. After that each page is a fault
@@ -34,6 +35,9 @@ static int ready; // an errno, or 0
 
 static cocoon_mapping *all; // none is ever removed
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+
+// Why a mapping is over, in m->over. Only the first can end.
+enum { NOT_IN_MEMORY = 1, NOT_READ = 2 };
 
 // The mapping for the database file that this thread is opening.
 static __thread cocoon_mapping *opening;
@@ -51,7 +55,7 @@ static void on_bus(int sig, siginfo_t *si, void *ctx) {
 	uintptr_t at = (uintptr_t)si->si_addr;
 	for (cocoon_mapping *m = __atomic_load_n(&all, __ATOMIC_ACQUIRE); m && si->si_code > 0; m = m->next) {
 		if (at - (uintptr_t)m->base >= (uint64_t)m->len) continue;
-		__atomic_store_n(&m->over, 1, __ATOMIC_SEQ_CST);
+		__atomic_fetch_or(&m->over, NOT_READ, __ATOMIC_SEQ_CST);
 		__atomic_store_n(&m->failed, 1, __ATOMIC_SEQ_CST);
 		void *p = mmap((void *)(at & ~(page_size - 1)), page_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 		if (p == MAP_FAILED) break;
@@ -97,7 +101,7 @@ static void look(cocoon_mapping *m) {
 	struct rusage r;
 	getrusage(RUSAGE_SELF, &r);
 	int64_t faults = r.ru_majflt - __atomic_exchange_n(&m->faults, r.ru_majflt, __ATOMIC_RELAXED);
-	if (faults > 20 * (t.tv_sec - last) && !in_memory(m, 256)) __atomic_store_n(&m->over, 1, __ATOMIC_SEQ_CST);
+	if (faults > 20 * (t.tv_sec - last) && !in_memory(m, 256)) __atomic_fetch_or(&m->over, NOT_IN_MEMORY, __ATOMIC_SEQ_CST);
 }
 
 static int fetch(sqlite3_file *f, sqlite3_int64 off, int n, void **pp) {
@@ -190,11 +194,31 @@ int cocoon_map(int fd, cocoon_mapping **out) {
 	return 0;
 }
 
+// cocoon_map_again takes back that m was given up, if the whole file is in memory again.
+// The mapping was there all the time, and it always shows the file as it is now. So
+// connections that are open already may get pages of it again, also in the middle of a
+// query: that its pages don't change is up to the WAL's locks, wherever they come from.
+int cocoon_map_again(cocoon_mapping *m) {
+	uint32_t over = __atomic_load_n(&m->over, __ATOMIC_SEQ_CST);
+	if (!over) return 0;
+	if (over & NOT_READ) return EIO;
+	if (!in_memory(m, 0)) return COCOON_NOT_IN_MEMORY;
+	struct rusage r;
+	getrusage(RUSAGE_SELF, &r);
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
+	__atomic_store_n(&m->faults, r.ru_majflt, __ATOMIC_RELAXED);
+	__atomic_store_n(&m->looked, t.tv_sec, __ATOMIC_RELAXED);
+	// Only this reason: on_bus may set the other one at any moment.
+	return __atomic_and_fetch(&m->over, ~NOT_IN_MEMORY, __ATOMIC_SEQ_CST) ? EIO : 0;
+}
+
 void cocoon_map_opening(cocoon_mapping *m) { opening = m; }
 
 #else // A 32-bit process has no room for a large file. Elsewhere nobody has tried it.
 
 int cocoon_map(int fd, cocoon_mapping **out) { return ENOTSUP; }
+int cocoon_map_again(cocoon_mapping *m) { return ENOTSUP; }
 void cocoon_map_opening(cocoon_mapping *m) {}
 
 #endif

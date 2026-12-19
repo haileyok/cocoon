@@ -84,6 +84,14 @@ func (r *reasons) check(t testing.TB, want ...error) {
 
 func (m *Mapping) over() bool { return atomic.LoadUint32((*uint32)(&m.m.over)) != 0 }
 
+// giveUp ends m as if the file weren't in memory any more.
+func (m *Mapping) giveUp() { atomic.OrUint32((*uint32)(&m.m.over), 1) }
+
+// touch reads a byte of the mapping, as SQLite would.
+func (m *Mapping) touch(at int) { touched = *(*byte)(unsafe.Add(unsafe.Pointer(m.m.base), at)) }
+
+var touched byte // or the compiler leaves the read out
+
 // dropCaches has all connections read their pages again, as any commit does.
 func dropCaches(t testing.TB, w *sql.DB) {
 	t.Helper()
@@ -432,6 +440,218 @@ func TestMappingGivesWay(t *testing.T) {
 	t.Logf("%d rows read beside", read.Load())
 }
 
+// TestMappingAgain: a mapping that is over because the file wasn't in memory comes back
+// when all of it is, for connections that are open too. It says each time that it's over.
+func TestMappingAgain(t *testing.T) {
+	t.Setenv("TMPDIR", "/var/tmp") // /tmp can be in memory, where nothing drops the cache
+	path, w, p := newDB(t)
+	mapDB(t, p) // or skip
+	const last = 30000
+	fill(t, w, 1, last, 1)
+	checkpoint(t, w)
+	f := onDisk(t, path)
+	m, ends := mapDB(t, p)
+	all := NewQuery("SELECT count(v) FROM t")
+	calls := func() int {
+		t.Helper()
+		dropCaches(t, w)
+		before := readCalls(t)
+		mustQuery(t, p, all).Close()
+		return readCalls(t) - before
+	}
+	if n := calls(); n > last/60 {
+		t.Fatalf("%d system calls to read the file through the mapping", n)
+	}
+	var want []error
+	for range 3 {
+		if err := m.Again(); err != nil {
+			t.Errorf("Again before it was over: %v", err)
+		}
+		for start := time.Now(); !m.over(); m.dropPages(t, f) {
+			if time.Since(start) > 10*time.Second {
+				t.Fatal("the mapping isn't over")
+			}
+			for range 200 {
+				checkRow(t, p, 1+rand.IntN(last), 1)
+			}
+		}
+		want = append(want, ErrNotInMemory)
+		ends.check(t, want...)
+		m.dropPages(t, f)
+		if err := m.Again(); err != ErrNotInMemory || !m.over() {
+			t.Errorf("without the file in memory Again returned %v, and over is %v", err, m.over())
+		}
+		if n := calls(); n < last/6 {
+			t.Errorf("only %d system calls to read the file without the mapping", n)
+		}
+		ends.check(t, want...)
+		if _, err := io.Copy(io.Discard, io.NewSectionReader(f, 0, 1<<40)); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Again(); err != nil {
+			t.Fatalf("with the file in memory Again returned %v", err)
+		}
+		if n := calls(); n > last/60 {
+			t.Errorf("%d system calls to read the file through the mapping again", n)
+		}
+	}
+	ends.check(t, want...)
+}
+
+// TestMappingAgainNotAfterFailure: once a page couldn't be read, the mapping has an empty
+// one there, so it never comes back, even if it was given up for another reason before.
+func TestMappingAgainNotAfterFailure(t *testing.T) {
+	t.Setenv("TMPDIR", "/var/tmp")
+	for _, before := range []bool{false, true} {
+		path, w, p := newDB(t)
+		m, _ := mapDB(t, p)
+		fill(t, w, 1, 3000, 1)
+		checkpoint(t, w)
+		whole, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := p.Stream(t.Context(), NewQuery("SELECT v FROM t"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.Next(100) // of the mapping, which the rest of this page comes from as well
+		if before {
+			m.giveUp()
+		}
+		if err := os.Truncate(path, 4096); err != nil {
+			t.Fatal(err)
+		}
+		m.touch(1 << 20)
+		if !m.failed() {
+			t.Fatal("no failure")
+		}
+		st.Close()
+		if err := os.WriteFile(path, whole, 0o600); err != nil { // in place: the same file is whole again, and in memory
+			t.Fatal(err)
+		}
+		if err := m.Again(); err != ErrPage || !m.over() {
+			t.Errorf("Again after a failure returned %v, and over is %v", err, m.over())
+		}
+		m.dropPages(t, onDisk(t, path))
+		if err := m.Again(); err != ErrPage {
+			t.Errorf("Again after a failure returned %v without the file in memory", err)
+		}
+	}
+}
+
+// TestMappingComesAndGoes: a statement sees one version of all rows, even if each of its
+// pages comes from the mapping or from a system call as it happens, and others write and
+// checkpoint meanwhile.
+func TestMappingComesAndGoes(t *testing.T) {
+	path, w, p := newDB(t)
+	m, _ := mapDB(t, p)
+	const last = 1500
+	fill(t, w, 1, last, 1)
+	checkpoint(t, w)
+	version := 1
+	write := func() {
+		t.Helper()
+		version++
+		fill(t, w, 1, last, version)
+		mustExec(t, w, "PRAGMA wal_checkpoint(PASSIVE)")
+	}
+	all := NewQuery("SELECT k, v FROM t ORDER BY k")
+	streams := NewStreamPool(path, 1)
+	t.Cleanup(streams.Close)
+	streams.ReadFrom(m)
+	for range 5 { // step by step
+		checkpoint(t, w) // so that the pages come from the file
+		at := version
+		st, err := streams.Stream(t.Context(), all)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := 0
+		for step := 0; ; step++ {
+			r := st.Next(50)
+			if r == nil {
+				break
+			}
+			for r.Next() {
+				if k++; r.Int() != int64(k) || r.String() != rowOf(k, at) {
+					t.Fatalf("row %d isn't of version %d", k, at)
+				}
+			}
+			switch step % 4 {
+			case 0:
+				m.giveUp()
+			case 1, 3:
+				write()
+			case 2:
+				if err := m.Again(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if st.Err() != nil || k != last {
+			t.Fatalf("%d rows, %v", k, st.Err())
+		}
+		st.Close()
+		if err := m.Again(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second) // all at once
+	defer stop()
+	var wg sync.WaitGroup
+	var lists, changes atomic.Int64
+	for range 4 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				r, err := p.Query(t.Context(), all)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				k, first := 0, ""
+				for r.Next() {
+					k++
+					num, v := r.Int(), r.String()
+					if k == 1 {
+						first = v[9:15]
+					}
+					if num != int64(k) || v[9:15] != first {
+						t.Errorf("row %d is of version %s, the first of %s", k, v[9:15], first)
+						break
+					}
+				}
+				r.Close()
+				if k != last {
+					t.Errorf("%d rows", k)
+				}
+				lists.Add(1)
+			}
+		})
+	}
+	wg.Go(func() {
+		for ctx.Err() == nil {
+			m.giveUp()
+			time.Sleep(50 * time.Microsecond)
+			if err := m.Again(); err != nil {
+				t.Error(err)
+				return
+			}
+			changes.Add(1)
+			time.Sleep(50 * time.Microsecond)
+		}
+	})
+	for ctx.Err() == nil {
+		write()
+	}
+	wg.Wait()
+	t.Logf("%d lists, %d versions, gone and back %d times", lists.Load(), version, changes.Load())
+	if lists.Load() < 20 || changes.Load() < 100 {
+		t.Error("too little happened")
+	}
+}
+
 // TestMappingTooShort: what the file has beyond the mapping's end comes from system calls.
 func TestMappingTooShort(t *testing.T) {
 	_, w, p := newDB(t)
@@ -608,7 +828,8 @@ func TestStreamEndsMapping(t *testing.T) {
 //
 // It notices some mistakes only by luck, so mind the order of steps in two places. on_bus
 // ends the mapping, then notes the failure, and then puts the empty page there. And open
-// asks for the failure before it opens the connection.
+// asks for the failure before it opens the connection. The same goes for a page that can't
+// be read just when cocoon_map_again takes the mapping back.
 func TestMappingNeverLies(t *testing.T) {
 	path, w, p := newDB(t)
 	mapDB(t, p)         // or skip
@@ -680,6 +901,19 @@ func TestMappingNeverLies(t *testing.T) {
 			}
 		})
 	}
+	var now atomic.Pointer[Mapping]
+	var back atomic.Int64
+	wg.Go(func() { // it also goes and comes back while pages can't be read
+		for ctx.Err() == nil {
+			if m := now.Load(); m != nil {
+				m.giveUp()
+				if m.Again() == nil {
+					back.Add(1)
+				}
+			}
+			time.Sleep(20 * time.Microsecond)
+		}
+	})
 	var m *Mapping
 	mappings, failed := 0, 0
 	for ctx.Err() == nil {
@@ -689,6 +923,7 @@ func TestMappingNeverLies(t *testing.T) {
 			}
 			m, _ = mapDB(t, p)
 			streams.ReadFrom(m)
+			now.Store(m)
 			mappings++
 			time.Sleep(time.Millisecond) // for queries that read from it
 		}
@@ -702,11 +937,11 @@ func TestMappingNeverLies(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	wg.Wait()
-	t.Logf("%d bytes, %d right, %d refused, %d streams whole, %d broken off, %d of %d mappings failed", len(whole), right.Load(), refused.Load(), ended.Load(), broken.Load(), failed, mappings)
+	t.Logf("%d bytes, %d right, %d refused, %d streams whole, %d broken off, %d of %d mappings failed, back %d times", len(whole), right.Load(), refused.Load(), ended.Load(), broken.Load(), failed, mappings, back.Load())
 	if wrong.Load() > 0 {
 		t.Errorf("%d answers were wrong", wrong.Load())
 	}
-	if right.Load() == 0 || ended.Load() == 0 || broken.Load() == 0 || failed < 10 {
+	if right.Load() == 0 || ended.Load() == 0 || broken.Load() == 0 || failed < 10 || back.Load() < 100 {
 		t.Error("too little happened")
 	}
 }
