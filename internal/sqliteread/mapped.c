@@ -17,7 +17,7 @@
 //
 // That is only good while all of the file is in the system's page cache. A page that isn't
 // is a fault that reads from the disk, and the kernel can't tell from faults who reads in
-// order, so it wouldn't read ahead. The mapping therefore needs the whole file in memory
+// order: it reads the pages around each, and none ahead. The mapping therefore needs the whole file in memory
 // to begin with, and is given up when that no longer holds, until cocoon_map_again finds
 // all of it there again. If a page couldn't be read, it is over for good.
 //
@@ -91,8 +91,13 @@ static int in_memory(cocoon_mapping *m, int64_t parts) {
 }
 
 // look gives up the mapping if many faults had to read from the disk since the last time,
-// and if parts of the file aren't in memory. The faults alone say too little: those of the
-// whole process count, and just after its start it reads itself from the disk.
+// and if parts of the file aren't in memory, twice in a row. The faults alone say too
+// little: those of the whole process count, and just after its start it reads itself from
+// the disk. And when memory is short for a moment, a few pages go that are back at once.
+//
+// It looks at most once a second, so a mapping that is of no use any more stays for one
+// second longer. At worst each query then waits for a slow disk, one fault after the other:
+// some 80 of them in that second on a spinning one, as with system calls.
 static void look(cocoon_mapping *m) {
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
@@ -101,7 +106,8 @@ static void look(cocoon_mapping *m) {
 	struct rusage r;
 	getrusage(RUSAGE_SELF, &r);
 	int64_t faults = r.ru_majflt - __atomic_exchange_n(&m->faults, r.ru_majflt, __ATOMIC_RELAXED);
-	if (faults > 20 * (t.tv_sec - last) && !in_memory(m, 256)) __atomic_fetch_or(&m->over, NOT_IN_MEMORY, __ATOMIC_SEQ_CST);
+	uint32_t bad = faults > 20 * (t.tv_sec - last) && !in_memory(m, 256);
+	if (__atomic_exchange_n(&m->bad, bad, __ATOMIC_RELAXED) && bad) __atomic_fetch_or(&m->over, NOT_IN_MEMORY, __ATOMIC_SEQ_CST);
 }
 
 static int fetch(sqlite3_file *f, sqlite3_int64 off, int n, void **pp) {
@@ -209,6 +215,7 @@ int cocoon_map_again(cocoon_mapping *m) {
 	clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
 	__atomic_store_n(&m->faults, r.ru_majflt, __ATOMIC_RELAXED);
 	__atomic_store_n(&m->looked, t.tv_sec, __ATOMIC_RELAXED);
+	__atomic_store_n(&m->bad, 0, __ATOMIC_RELAXED);
 	// Only this reason: on_bus may set the other one at any moment.
 	return __atomic_and_fetch(&m->over, ~NOT_IN_MEMORY, __ATOMIC_SEQ_CST) ? EIO : 0;
 }

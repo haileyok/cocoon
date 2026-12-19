@@ -332,9 +332,9 @@ func TestMappingCountsAsUse(t *testing.T) {
 }
 
 // TestMappingGivesWay: when the system has dropped much of the file, so that faults read
-// from the disk, the mapping is over. Queries that are at work then go on, with the right
-// rows, and later ones read with system calls. Faults alone change nothing, and neither do
-// missing parts that nobody needs.
+// from the disk for more than a moment, the mapping is over. Queries that are at work then
+// go on, with the right rows, and later ones read with system calls. Faults alone change
+// nothing, and neither do missing parts that nobody needs.
 func TestMappingGivesWay(t *testing.T) {
 	t.Setenv("TMPDIR", "/var/tmp") // /tmp can be in memory, where nothing drops the cache
 	path, w, p := newDB(t)
@@ -376,9 +376,16 @@ func TestMappingGivesWay(t *testing.T) {
 	if m.over() {
 		t.Error("the mapping is over because of a part of the file that nobody needs")
 	}
-	ends.check(t)
 	othersFaults()
 	wait(m)
+	if m.over() {
+		t.Error("the mapping is over because of one second with faults")
+	}
+	ends.check(t)
+	for start := time.Now(); !m.over() && time.Since(start) < 5*time.Second; {
+		othersFaults()
+		checkRow(t, p, 1, 1)
+	}
 	ends.check(t, ErrNotInMemory)
 
 	ctx, stop := context.WithCancel(t.Context())

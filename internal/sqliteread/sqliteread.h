@@ -74,6 +74,7 @@ const char *cocoon_read_missing(void);
 typedef struct cocoon_mapping {
 	uint32_t failed; // a page of it couldn't be read
 	uint32_t over;   // why nobody gets a page of it now, or 0
+	uint32_t bad;    // what the last look found
 	int64_t looked, faults; // when, in s, and how many faults of the process had read from the disk by then
 	unsigned char *base;
 	int64_t len;
