@@ -17,9 +17,10 @@
 //
 // That is only good while all of the file is in the system's page cache. A page that isn't
 // is a fault that reads from the disk, and the kernel can't tell from faults who reads in
-// order: it reads the pages around each, and none ahead. The mapping therefore needs the whole file in memory
-// to begin with, and is given up when that no longer holds, until cocoon_map_again finds
-// all of it there again. If a page couldn't be read, it is over for good.
+// order: it reads the pages around each, and none ahead. The mapping therefore needs the
+// whole file in memory to begin with, and is given up when that no longer holds, until
+// cocoon_map_again finds all of it there again. If a page couldn't be read, it is over for
+// good.
 //
 // SQLite can map the file itself, but it does so for each connection, and has to drop the
 // mapping whenever another connection has committed. After that each page is a fault

@@ -129,9 +129,17 @@ func TestBackupPreloads(t *testing.T) {
 		} else if info, err := os.Stat(tmp + "/" + dirs[0].Name() + "/snapshot.db"); err != nil || info.Size() != 0 {
 			t.Errorf("called after the snapshot: %v, %v", info, err)
 		}
+		if _, _, ok := s.wholeReads.giveWay(t.Context()); ok {
+			t.Error("others may read the whole file beside a backup")
+		}
 		return db.Preloaded{}, errors.New("disk trouble")
 	}
 	s.doBackup(t.Context())
+	if _, end, ok := s.wholeReads.giveWay(t.Context()); !ok {
+		t.Error("nobody else may read the whole file after a backup")
+	} else {
+		end()
+	}
 	if calls != 1 || uploads != 1 {
 		t.Fatalf("%d calls, %d uploads", calls, uploads)
 	}

@@ -320,3 +320,34 @@ func TestMapReadsInMemory(t *testing.T) {
 		t.Errorf("got %s", got)
 	}
 }
+
+// TestMapReadsAgain: once the file is mapped, later calls have that mapping back if it was
+// given up, and don't map the file again. After a page couldn't be read they never do.
+func TestMapReadsAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x.db")
+	d, pool := openDB(t, path+fileOptions, nil)
+	createT(t, d)
+	calls := 0
+	ended := func(error) { calls++ }
+	if err := pool.MapReads(t.Context(), ended); errors.Is(err, syscall.ENOTSUP) {
+		t.Skip(err)
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	m := pool.mapping
+	if err := pool.MapReads(t.Context(), nil); err != nil || pool.mapping != m {
+		t.Errorf("the second call returned %v, and it's the same mapping: %v", err, pool.mapping == m)
+	}
+	if err := d.Exec(t.Context(), "PRAGMA wal_checkpoint(TRUNCATE)", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ReadAll(t.Context(), readT, 1); err == nil {
+		t.Error("no error")
+	}
+	if err := pool.MapReads(t.Context(), nil); err != sqliteread.ErrPage || calls != 1 {
+		t.Errorf("after a failure it returned %v, and %d calls said that it's over", err, calls)
+	}
+}

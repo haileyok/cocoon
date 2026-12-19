@@ -136,8 +136,9 @@ type Server struct {
 	http   *http.Client
 	httpd  *http.Server
 	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
-	// mapDatabase: see mapReads.
+	// mapDatabase: see mappedReads.
 	mapDatabase bool
+	wholeReads  wholeReads
 	// preloadFile is db.Preload if nil; tests swap it.
 	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace db.Pace) (db.Preloaded, error)
 	// slowestPreload is the longest that reading the file took so far, without pauses.
@@ -1231,9 +1232,10 @@ func (s *Server) Serve(ctx context.Context) error {
 	// Nothing waits for this but the check of the repos.
 	preloadCtx, stopPreload := context.WithCancel(ctx)
 	listening, preloaded := make(chan struct{}), make(chan struct{})
+	var mapped *mappedReads // from then on
 	go func() {
 		defer close(preloaded)
-		s.preloadAtStart(preloadCtx, logger, listening)
+		mapped = s.preloadAtStart(preloadCtx, logger, listening)
 	}()
 	defer func() {
 		stopPreload()
@@ -1338,6 +1340,13 @@ func (s *Server) Serve(ctx context.Context) error {
 		select {
 		case <-preloaded:
 			s.checkReposRoutine(routinesCtx)
+		case <-routinesCtx.Done():
+		}
+	})
+	routines.Go(func() {
+		select {
+		case <-preloaded:
+			mapped.run(routinesCtx)
 		case <-routinesCtx.Done():
 		}
 	})
