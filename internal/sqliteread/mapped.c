@@ -87,6 +87,7 @@ static int in_memory(cocoon_mapping *m, int64_t parts) {
 		if (mincore(m->base + at * page_size, n * page_size, in)) return 0;
 		for (int64_t i = 0; i < n; i++) missing += !(in[i] & 1);
 		seen += n;
+		if (missing * 1000 > pages) return 0; // whatever the rest is
 	}
 	return missing * 1000 <= seen;
 }
