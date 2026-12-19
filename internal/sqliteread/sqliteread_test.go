@@ -105,6 +105,32 @@ func TestValues(t *testing.T) {
 }
 
 // TestTimes compares with what the driver makes of a column declared as a time.
+func TestJoin(t *testing.T) {
+	_, _, p := newDB(t)
+	for _, c := range []struct {
+		sql, value string
+		last       int64
+		all        bool
+	}{
+		{"SELECT 1, 2 WHERE 0", "", 0, true},
+		{"VALUES (3, x'616263')", "abc", 3, true},
+		{"VALUES (3, x'616263'), (4, ''), (6, 'd'), (-9, 'ef')", "abcdef", -9, true},
+		{"VALUES (NULL, NULL)", "", 0, false},
+		{"VALUES (3, 'abc'), (5, 'd'), (NULL, NULL)", "abcd", 5, false},
+		{"VALUES (3, NULL), (5, 'd')", "d", 5, true},
+	} {
+		r := mustQuery(t, p, NewQuery(c.sql))
+		value, last, all := r.Join()
+		if string(value) != c.value || last != c.last || all != c.all {
+			t.Errorf("%s: %q, %d, %v", c.sql, value, last, all)
+		}
+		if cap(value) != len(value) {
+			t.Errorf("%s: an append would write over the rest of the buffer", c.sql)
+		}
+		r.Close()
+	}
+}
+
 func TestTimes(t *testing.T) {
 	_, w, p := newDB(t)
 	mustExec(t, w, "CREATE TABLE times (k INTEGER PRIMARY KEY, v DATETIME)")
