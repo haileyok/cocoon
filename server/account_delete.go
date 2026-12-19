@@ -30,7 +30,9 @@ import (
 //     the records and members of spaces. Everyone else's writes would wait for
 //     this in the first step.
 //  3. The account's past events go in the background, and then the
-//     AccountDeletion. Replays leave them out from the first step on.
+//     AccountDeletion. Replays leave them out from the first step on. The
+//     reference removes them in the first step. Here that waits for the next
+//     pass over all events: see deletedEventsRest.
 //
 // Once the first is done the account doesn't exist. Only a request that began
 // before can still come upon what is left, so getRepo looks for the account in
@@ -357,13 +359,22 @@ func (s *Server) hidePastEvents(ctx context.Context) error {
 }
 
 // accountDeletionRoutine removes what deleted accounts left, if the server stopped or
-// something failed before that was done.
+// something failed before that was done, and now and then their past events.
 func (s *Server) accountDeletionRoutine(ctx context.Context) {
 	ticker := time.NewTicker(accountCleanupInterval)
 	defer ticker.Stop()
+	var due time.Time      // the next pass over the events
 	for ctx.Err() == nil { // both may be ready below
 		if err := s.finishAccountDeletions(ctx); err != nil && ctx.Err() == nil {
 			s.logger.Error("finishing interrupted account deletions", "error", err)
+		}
+		s.sayWhenDone(ctx)
+		if start := time.Now(); !start.Before(due) {
+			if err := s.removeDeletedEvents(ctx); err != nil && ctx.Err() == nil {
+				s.logger.Error("removing the past events of deleted accounts; will try again", "error", err)
+			}
+			due = time.Now().Add(deletedEventsRest * time.Since(start))
+			s.sayWhenDone(ctx)
 		}
 		select {
 		case <-ctx.Done():
@@ -378,6 +389,14 @@ func (s *Server) accountDeletionRoutine(ctx context.Context) {
 var deletedEventsPage = 2000
 
 const deletedEventsPause = 9 // times as long as a page took
+
+// deletedEventsRest is how many times as long as the last pass over the events took the
+// next one waits. Nobody sees these events meanwhile, but each pass reads the whole log,
+// for one deleted account as for a thousand. So on a server whose log takes 10 seconds
+// they are gone within 10 minutes (see accountCleanupInterval). If it takes an hour they
+// stay for up to two days, and never longer than the events of others, which expire. A
+// variable so tests can change it.
+var deletedEventsRest time.Duration = 50
 
 // removeDeletedEvents removes the past events of deleted accounts, which are no longer
 // replayed. It goes through all stored events, as they have no index by DID, for all

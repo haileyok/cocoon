@@ -30,15 +30,23 @@ func TestLogSaysWhenOlderVersionsCanStart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const gone = "did:plc:gone"
 	// A deleted account whose past events are left.
-	deletion := func(t *testing.T, s *Server, _ string) {
+	deleted := func(t *testing.T, s *Server, did string) {
 		for range 3 {
-			if err := s.evtpersister.Persist(t.Context(), &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: gone}}); err != nil {
+			if err := s.evtpersister.Persist(t.Context(), &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		exec(t, s, "INSERT INTO account_deletions (did, created_at, events_before, events_only) SELECT ?, ?, MAX(seq) + 1, TRUE FROM event_records", gone, time.Now())
+		exec(t, s, "INSERT INTO account_deletions (did, created_at, events_before, events_only) SELECT ?, ?, MAX(seq) + 1, TRUE FROM event_records", did, time.Now())
+	}
+	// Its DID has no account. An older version removes the events.
+	gone := func(t *testing.T, s *Server, _ string) { deleted(t, s, "did:plc:gone") }
+	// Its DID has one again.
+	back := deleted
+	// Its rows are not all gone, and older versions may not know of each of them.
+	cutOffDeletion := func(t *testing.T, s *Server, _ string) {
+		deleted(t, s, "did:plc:halfgone")
+		exec(t, s, "UPDATE account_deletions SET events_only = FALSE WHERE did = 'did:plc:halfgone'")
 	}
 	// An import that a stop cut off, after it had taken away some of the old records.
 	cutOff := func(t *testing.T, s *Server, did string) {
@@ -59,10 +67,14 @@ func TestLogSaysWhenOlderVersionsCanStart(t *testing.T) {
 		{name: "a damaged row that belongs to nobody", rows: 1, before: []func(*testing.T, *Server, string){func(t *testing.T, s *Server, _ string) {
 			exec(t, s, "INSERT INTO recent_blocks (did, root, data) VALUES ('did:plc:nobody', ?, ?)", []byte{1}, []byte{2})
 		}}},
-		{name: "past events", before: []func(*testing.T, *Server, string){deletion}},
-		{name: "all three", before: []func(*testing.T, *Server, string){rows, cutOff, deletion}},
+		{name: "past events", before: []func(*testing.T, *Server, string){gone}},
+		{name: "past events of an account that came back", before: []func(*testing.T, *Server, string){back}},
+		{name: "a deletion", before: []func(*testing.T, *Server, string){cutOffDeletion}},
+		{name: "all of it", before: []func(*testing.T, *Server, string){rows, cutOff, back, gone, cutOffDeletion}},
 		{name: "an import that the stop cuts off", while: []func(*testing.T, *Server, string){cutOff}, notYet: true},
-		{name: "a deletion shortly before the stop", while: []func(*testing.T, *Server, string){deletion}, notYet: true},
+		{name: "a deletion that the stop cuts off", while: []func(*testing.T, *Server, string){cutOffDeletion}, notYet: true},
+		{name: "a deletion before the stop", while: []func(*testing.T, *Server, string){gone}},
+		{name: "a deletion before the stop, and the account came back", while: []func(*testing.T, *Server, string){back}, notYet: true},
 		{name: "an import that can't be undone", before: []func(*testing.T, *Server, string){cutOff, func(t *testing.T, s *Server, did string) {
 			exec(t, s, "DELETE FROM blocks WHERE did = ?", did)
 		}}, never: true, notYet: true},
@@ -93,15 +105,19 @@ func TestLogSaysWhenOlderVersionsCanStart(t *testing.T) {
 				t.Errorf("it says it: %v\n%s", said(), log)
 			}
 			if !tt.never {
-				if n := countRows(t, s, "SELECT (SELECT COUNT(*) FROM unfinished_imports) + (SELECT COUNT(*) FROM recent_blocks) + (SELECT COUNT(*) FROM account_deletions)"); n != tt.rows {
+				if n := countRows(t, s, "SELECT (SELECT COUNT(*) FROM unfinished_imports) + (SELECT COUNT(*) FROM recent_blocks) + (SELECT COUNT(*) FROM account_deletions WHERE did = ? OR NOT events_only)", did); n != tt.rows {
 					t.Errorf("%d things are unfinished, want %d", n, tt.rows)
 				}
 				if n := countRows(t, s, "SELECT COUNT(*) FROM records WHERE did = ?", did); n != records {
 					t.Errorf("the repo has %d of its %d records", n, records)
 				}
-				if n := len(eventTypesFor(t, s, gone)); n != 0 {
-					t.Errorf("%d events of the deleted account are left", n)
+				if n := countRows(t, s, "SELECT COUNT(*) FROM event_records WHERE did = ? AND type = ?", did, firehose.TypeIdentity); n != 0 {
+					t.Errorf("%d events are left of the account that has come back", n)
 				}
+			}
+			// With many events that takes long, and an older version can do it.
+			if removed := strings.Index(log.String(), "removed the past events"); tt.name == "a deletion" && removed >= 0 && removed < strings.Index(log.String(), saysAnyVersion) {
+				t.Errorf("it waits for the events of the deleted account\n%s", log)
 			}
 			for _, f := range tt.while {
 				f(t, s, did)
@@ -152,8 +168,8 @@ func TestSayWhenDone(t *testing.T) {
 	want("nothing is done", 0)
 	exec("DELETE FROM unfinished_imports")
 	want("the import is done", 0)
-	exec("DELETE FROM account_deletions WHERE did = 'did:plc:b'")
-	want("the deletion is done too", 0)
+	exec("UPDATE account_deletions SET events_only = TRUE WHERE did = 'did:plc:b'")
+	want("the deletion is done too, but for the events", 0)
 	s.noRecentBlocks.Store(true)
 	want("all is done", 1)
 	want("once more", 1)
@@ -178,6 +194,8 @@ func TestReadUnfinished(t *testing.T) {
 		for _, row := range []any{
 			&models.UnfinishedImport{Did: "did:plc:a"}, &models.UnfinishedImport{Did: "did:plc:b", Switched: true},
 			&models.AccountDeletion{Did: "did:plc:c", CreatedAt: time.Now()},
+			&models.AccountDeletion{Did: "did:plc:events", CreatedAt: time.Now(), EventsOnly: true},
+			&models.AccountDeletion{Did: "did:plc:back", CreatedAt: time.Now(), EventsOnly: true}, &models.Repo{Did: "did:plc:back"},
 			&models.RecentBlocks{Did: "did:plc:d", Root: []byte{1}, Data: []byte{2}}, &models.RecentBlocks{Did: "did:plc:e", Root: []byte{1}, Data: []byte{2}},
 		} {
 			if err := mdb.gdb.Create(row).Error; err != nil {
@@ -186,8 +204,16 @@ func TestReadUnfinished(t *testing.T) {
 		}
 		u := read()
 		slices.Sort(u.Imports)
-		if !slices.Equal(u.Imports, []string{"did:plc:a", "did:plc:b"}) || !slices.Equal(u.Deletions, []string{"did:plc:c"}) || !u.Blocks {
+		slices.Sort(u.Deletions)
+		if !slices.Equal(u.Imports, []string{"did:plc:a", "did:plc:b"}) || !slices.Equal(u.Deletions, []string{"did:plc:back", "did:plc:c"}) || !u.Blocks {
 			t.Errorf("got %+v", u)
+		}
+		// Only older versions have used this one, and they finish their own deletions.
+		if err := mdb.gdb.Migrator().DropColumn(&models.AccountDeletion{}, "EventsOnly"); err != nil {
+			t.Fatal(err)
+		}
+		if u := read(); len(u.Deletions) != 0 || len(u.Imports) != 2 {
+			t.Errorf("without the column, got %+v", u)
 		}
 	})
 }

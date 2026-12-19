@@ -15,8 +15,9 @@ import (
 //
 //   - An import that was cut off: until settleImport has gone back, records can be a mix of
 //     the old repo's and the imported one's, and an older version serves that.
-//   - A deleted account whose past events are not gone yet: an older version replays them if
-//     the DID has an account again.
+//   - A deleted account whose rows are not all gone. An older version removes those that it
+//     knows of. The past events may be left, which it removes as well: but if the DID has an
+//     account again, it replays them.
 //   - Blocks in recent_blocks, where an older version doesn't look for them.
 //
 // This version does all of it in the background after each start. It says in the log when
@@ -33,7 +34,13 @@ func (u Unfinished) any() bool { return len(u.Imports) > 0 || len(u.Deletions) >
 // ReadUnfinished returns what is unfinished in a database that a server has stopped using,
 // of whatever version.
 func ReadUnfinished(ctx context.Context, gdb *gorm.DB) (Unfinished, error) {
-	return readUnfinished(ctx, gdb, func(model any) bool { return gdb.Migrator().HasTable(model) })
+	return readUnfinished(ctx, gdb, func(model any) bool {
+		m := gdb.Migrator()
+		if _, ok := model.(*models.AccountDeletion); ok && m.HasTable(model) {
+			return m.HasColumn(model, "EventsOnly") // or no version but older ones has used it
+		}
+		return m.HasTable(model)
+	})
 }
 
 func readUnfinished(ctx context.Context, gdb *gorm.DB, hasTable func(model any) bool) (u Unfinished, err error) {
@@ -43,7 +50,7 @@ func readUnfinished(ctx context.Context, gdb *gorm.DB, hasTable func(model any) 
 		query string
 	}{
 		{&models.UnfinishedImport{}, "SELECT 'import' AS work, did FROM unfinished_imports"},
-		{&models.AccountDeletion{}, "SELECT 'deletion' AS work, did FROM account_deletions"},
+		{&models.AccountDeletion{}, "SELECT 'deletion' AS work, did FROM account_deletions d WHERE NOT events_only OR EXISTS (SELECT 1 FROM repos r WHERE r.did = d.did)"},
 		{&models.RecentBlocks{}, "SELECT 'blocks' AS work, did FROM (SELECT did FROM recent_blocks LIMIT 1) one"},
 	} {
 		if hasTable(t.model) {
