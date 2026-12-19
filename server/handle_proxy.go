@@ -272,6 +272,9 @@ func (s *Server) openUpstream(e echo.Context, target proxyTarget, aud, lxm, acce
 	var body io.Reader
 	if in.Method == http.MethodPost && in.ContentLength != 0 {
 		body = in.Body
+		if in.ContentLength > 0 {
+			body = &sentOn{in.Body, in.ContentLength}
+		}
 	}
 	// The inbound context is carried over so a client that disconnects cancels
 	// the upstream call, rather than leaving it to run until the connection is
@@ -295,6 +298,29 @@ func (s *Server) openUpstream(e echo.Context, target proxyTarget, aud, lxm, acce
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	return s.doUpstream(req)
+}
+
+// sentOn is an incoming request's body on its way to a service. It ends by itself after
+// the bytes that the client announced.
+//
+// Over HTTP/1.1 net/http sends them and only then reads on, to see that there are no more.
+// A service may have answered by then, and once our answer has begun, the server has closed
+// the body. That read would fail, and net/http would give up the connection to the service
+// with the rest of the answer.
+type sentOn struct {
+	io.ReadCloser
+	left int64
+}
+
+func (b *sentOn) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		return 0, io.EOF
+	}
+	n, err := b.ReadCloser.Read(p[:min(int64(len(p)), b.left)])
+	if b.left -= int64(n); b.left == 0 && err == nil {
+		err = io.EOF
+	}
+	return n, err
 }
 
 // doUpstream sends a request to a service. Its error is as openUpstream's.
