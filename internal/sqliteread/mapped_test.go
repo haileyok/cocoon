@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -198,8 +199,8 @@ func TestMapping(t *testing.T) {
 	}
 	plain := NewPool(path)
 	t.Cleanup(plain.Close)
-	// The first page always takes one. Then there are the root of the table and a leaf.
-	if n, of := calls(p), calls(plain); n > 1100 || of < 2900 {
+	// Without, there are the first page, the root of the table and a leaf.
+	if n, of := calls(p), calls(plain); n > 100 || of < 2900 {
 		t.Errorf("1000 queries made %d system calls to read, and without a mapping %d", n, of)
 	}
 
@@ -220,6 +221,68 @@ func TestMapping(t *testing.T) {
 		t.Error("the mapping is over")
 	}
 	ends.check(t)
+}
+
+// longValue is a value of n bytes, none of whose pages is like another one, or like one of
+// another version.
+func longValue(k, version, n int) []byte {
+	b := make([]byte, n)
+	for i := 0; i+8 <= n; i += 8 {
+		binary.LittleEndian.PutUint64(b[i:], uint64(k)<<48|uint64(version)<<32|uint64(i))
+	}
+	return b
+}
+
+// TestMappingLongValues: SQLite reads what doesn't fit into one page past its cache. That
+// comes from the mapping, too, and it is as right from there as from the WAL.
+func TestMappingLongValues(t *testing.T) {
+	path, w, p := newDB(t)
+	m, ends := mapDB(t, p)
+	sizes := []int{0, 1, 4000, 4092, 4096, 4097, 8184, 65535, 65536, 500000, 3 << 20}
+	write := func(version int) {
+		t.Helper()
+		for i, n := range sizes {
+			mustExec(t, w, "INSERT OR REPLACE INTO t VALUES (?, ?)", i+1, longValue(i+1, version, n))
+		}
+	}
+	check := func(p *Pool, version int) (calls int) {
+		t.Helper()
+		counting := readCalls(t)
+		before := readCalls(t)
+		for i, n := range sizes {
+			r := mustQuery(t, p, oneRow, i+1)
+			if !r.Next() || !bytes.Equal(r.Bytes(), longValue(i+1, version, n)) {
+				t.Errorf("version %d of the value of %d bytes is wrong", version, n)
+			}
+			r.Close()
+		}
+		return readCalls(t) - before - (before - counting)
+	}
+	plain := NewPool(path)
+	t.Cleanup(plain.Close)
+	for version := 1; version <= 4; version++ {
+		write(version)
+		check(p, version) // from the WAL
+		checkpoint(t, w)
+		pages := 0
+		for _, n := range sizes {
+			pages += n / 4096
+		}
+		if n, of := check(p, version), check(plain, version); n > 20 || of < pages {
+			t.Errorf("%d pages took %d system calls to read, and without a mapping %d", pages, n, of)
+		}
+	}
+	mustExec(t, w, "DELETE FROM t WHERE k > 9")
+	mustExec(t, w, "VACUUM")
+	checkpoint(t, w)
+	sizes = sizes[:9]
+	check(p, 4)
+	if m.over() {
+		t.Error("the mapping is over")
+	}
+	m.giveUp()
+	check(p, 4)
+	ends.check(t, ErrNotInMemory)
 }
 
 // onDisk opens the file at path, which must be on a disk, once more, with nothing of it
@@ -868,9 +931,19 @@ func TestStreamEndsMapping(t *testing.T) {
 // be read just when cocoon_map_again takes the mapping back.
 func TestMappingNeverLies(t *testing.T) {
 	path, w, p := newDB(t)
-	mapDB(t, p)         // or skip
+	mapDB(t, p) // or skip
+	// These are copied out of the mapping. Half of them come behind the rows in the file.
+	const longs, size = 8, 100000
+	mustExec(t, w, "CREATE TABLE long (k INTEGER PRIMARY KEY, v BLOB)")
+	addLong := func(first, last int) {
+		for k := first; k <= last; k++ {
+			mustExec(t, w, "INSERT INTO long VALUES (?, ?)", k, longValue(k, 1, size))
+		}
+	}
+	addLong(1, longs/2)
 	const last = 100000 // more than 200 to a page
 	mustExec(t, w, "WITH RECURSIVE n(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM n WHERE k < ?) INSERT INTO t SELECT k, 7 * k FROM n", last)
+	addLong(longs/2+1, longs)
 	checkpoint(t, w)
 	whole, err := os.ReadFile(path)
 	if err != nil {
@@ -898,6 +971,26 @@ func TestMappingNeverLies(t *testing.T) {
 				}
 				if n == rows {
 					right.Add(1)
+				} else {
+					wrong.Add(1)
+				}
+				r.Close()
+			}
+		})
+	}
+	long := NewQuery("SELECT v FROM long WHERE k = ?")
+	var rightLongs, refusedLongs atomic.Int64
+	for range 4 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				k := 1 + rand.IntN(longs)
+				r, err := p.Query(t.Context(), long, k)
+				if err != nil {
+					refusedLongs.Add(1)
+					continue
+				}
+				if r.Next() && bytes.Equal(r.Bytes(), longValue(k, 1, size)) {
+					rightLongs.Add(1)
 				} else {
 					wrong.Add(1)
 				}
@@ -973,11 +1066,12 @@ func TestMappingNeverLies(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	wg.Wait()
+	t.Logf("%d long values right, %d refused", rightLongs.Load(), refusedLongs.Load())
 	t.Logf("%d bytes, %d right, %d refused, %d streams whole, %d broken off, %d of %d mappings failed, back %d times", len(whole), right.Load(), refused.Load(), ended.Load(), broken.Load(), failed, mappings, back.Load())
 	if wrong.Load() > 0 {
 		t.Errorf("%d answers were wrong", wrong.Load())
 	}
-	if right.Load() == 0 || ended.Load() == 0 || broken.Load() == 0 || failed < 10 || back.Load() < 100 {
+	if right.Load() == 0 || rightLongs.Load() == 0 || refusedLongs.Load() == 0 || ended.Load() == 0 || broken.Load() == 0 || failed < 10 || back.Load() < 100 {
 		t.Error("too little happened")
 	}
 }

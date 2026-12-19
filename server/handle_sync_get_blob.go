@@ -211,14 +211,14 @@ var blobPageQuery = sqliteread.NewQuery(`SELECT p.idx, p.data FROM blobs b LEFT 
 // which would keep SQLite from reusing its WAL, and a slow client holds one page.
 // The pages count as read ahead. While that has no room, a page is a single part.
 type storedBlob struct {
-	s     *Server
-	id    uint
-	size  *int64
-	room  bool
-	parts [][]byte // the next page
-	last  int64    // the number of its last part
-	end   bool     // there is none after it
-	rows  *sqliteread.Rows
+	s    *Server
+	id   uint
+	size *int64
+	room bool
+	page []byte // the next one
+	last int64  // the number of its last part
+	end  bool   // there is none after it
+	rows *sqliteread.Rows
 }
 
 // openStoredBlob reads the first page. The caller has to close the blob.
@@ -242,27 +242,16 @@ func (b *storedBlob) next(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("reading blob: %w", err)
 	}
-	b.parts, b.end, b.rows = b.parts[:0], rows.Len() < limit, rows
+	b.rows, b.end = rows, rows.Len() < limit
 	if rows.Len() == 0 {
 		return errBlobNotFound
 	}
-	for rows.Next() {
-		idx, data := rows.StringPtr(), rows.Bytes()
-		if idx == nil { // no parts, or none after the last
-			b.end = true
-			break
-		}
-		n, err := strconv.ParseInt(*idx, 10, 64)
-		if err != nil {
-			return err
-		}
-		b.last = n
-		b.parts = append(b.parts, data)
-	}
+	// As one piece it takes one system call to send, instead of one for each part, and the
+	// system makes fewer packets of it.
+	page, last, more := rows.Join()
+	b.page, b.last, b.end = page, last, b.end || !more
 	if !b.room { // keep the part and not the buffer, which is larger
-		for i := range b.parts {
-			b.parts[i] = bytes.Clone(b.parts[i])
-		}
+		b.page = bytes.Clone(page)
 		b.freePage()
 	}
 	return nil
@@ -290,12 +279,10 @@ func (b *storedBlob) send(e echo.Context) error {
 	res.WriteHeader(http.StatusOK)
 	var sent int64
 	for {
-		for _, data := range b.parts {
-			if _, err := res.Write(data); err != nil {
-				return nil // the client went away
-			}
-			sent += int64(len(data))
+		if _, err := res.Write(b.page); err != nil {
+			return nil // the client went away
 		}
+		sent += int64(len(b.page))
 		b.freePage()
 		if b.end {
 			break

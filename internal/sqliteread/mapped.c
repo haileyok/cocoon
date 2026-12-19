@@ -124,6 +124,16 @@ static int fetch(sqlite3_file *f, sqlite3_int64 off, int n, void **pp) {
 	return SQLITE_OK;
 }
 
+// SQLite asks for a copy of the first page, and of the pages with the rest of a value that
+// is longer than one: for those it goes past its page cache, 16 times for 64 KB.
+static int read_page(sqlite3_file *f, void *to, int n, sqlite3_int64 off) {
+	void *p;
+	fetch(f, off, n, &p);
+	if (!p) return cocoon_passing.xRead(f, to, n, off);
+	memcpy(to, p, n);
+	return SQLITE_OK;
+}
+
 // The mapping stays, whatever other connections have written: it shows the file as it is
 // now, like a system call. That the pages of a query don't change while it runs is up to
 // the WAL's locks, for both.
@@ -142,6 +152,7 @@ static int open_file(sqlite3_vfs *v, sqlite3_filename name, sqlite3_file *f, int
 static void get_ready(void) {
 	page_size = sysconf(_SC_PAGESIZE);
 	methods = cocoon_passing;
+	methods.xRead = read_page;
 	methods.xFetch = fetch;
 	methods.xUnfetch = unfetch;
 	if (cocoon_vfs_add(&vfs, COCOON_MAPPED_VFS, open_file)) {

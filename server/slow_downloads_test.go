@@ -13,12 +13,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/jcalabro/atmos/cbor"
 )
 
@@ -102,6 +104,55 @@ func TestGetBlobOfEverySize(t *testing.T) {
 		srv.Close() // waits for the handlers
 		if memory, _, _ := s.readAheads.holds(); memory != 0 {
 			t.Errorf("%d bytes are still held", memory)
+		}
+	})
+}
+
+type writeSizes struct {
+	http.ResponseWriter
+	sizes []int
+}
+
+func (w *writeSizes) Write(b []byte) (int, error) {
+	w.sizes = append(w.sizes, len(b))
+	return w.ResponseWriter.Write(b)
+}
+
+// Each write is a system call, and packets of its own. So a page goes out in one.
+func TestGetBlobWritesPages(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		const page = blobPageParts * blockSize
+		for size, want := range map[int][]int{500_000: {500_000}, page: {page}, 2*page + 1: {page, page, 1}} {
+			target := blobTarget(acct, publishBlob(t, s, acct, string(randomBytes(size)), "video/mp4"))
+			w := &writeSizes{ResponseWriter: httptest.NewRecorder()}
+			s.echo.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+			w.sizes = slices.DeleteFunc(w.sizes, func(n int) bool { return n == 0 })
+			if !slices.Equal(w.sizes, want) {
+				t.Errorf("%d bytes were written as %v, not %v", size, w.sizes, want)
+			}
+		}
+	})
+}
+
+// Without room a blob keeps its part, and not the buffer that the next query reads into.
+func TestGetBlobKeepsItsPart(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		s.readAheads.memoryUsual = 1
+		var bodies []*storedBlob
+		for _, text := range []string{"one ", "two "} {
+			blob, err := s.getPublicBlob(t.Context(), acct.Did, cidutil.KeyOf(publishBlob(t, s, acct, strings.Repeat(text, 1000), "text/plain")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := s.openStoredBlob(t.Context(), blob.ID, blob.Size)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer body.close()
+			bodies = append(bodies, body)
+		}
+		if got := string(bodies[0].page); got != strings.Repeat("one ", 1000) {
+			t.Errorf("the first blob is %.20q, after another was read", got)
 		}
 	})
 }

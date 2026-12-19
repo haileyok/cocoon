@@ -70,6 +70,22 @@ func (r *Rows) Next() bool {
 	return true
 }
 
+// Join is for rows of a number and a piece of a long value, up to a row of NULLs or the
+// last one. It puts the pieces one after the other, where they are, and returns them with
+// the number of the last one, and whether there was no row of NULLs. The rows can't be read
+// again.
+func (r *Rows) Join() (value []byte, last int64, all bool) {
+	n := 0
+	for r.Next() {
+		if r.buf[r.pos] == tagNull {
+			return r.buf[:n:n], last, false
+		}
+		last = r.Int()
+		n += copy(r.buf[n:], r.Bytes())
+	}
+	return r.buf[:n:n], last, true
+}
+
 // Rewind goes back to the start, before the first row.
 func (r *Rows) Rewind() { r.pos, r.next = 0, 0 }
 
