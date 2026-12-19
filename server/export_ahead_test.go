@@ -19,6 +19,10 @@ import (
 	"github.com/haileyok/cocoon/internal/yield"
 )
 
+// fastDisk is so many pages for pretendDisk that they look fast even if a busy machine lets
+// a test wait for seconds. An export asks nothing more of a slow disk.
+const fastDisk = 1000
+
 // pretendDisk says for each thread's reads that n pages of them came from the disk,
 // whatever they were, until the test ends. The number can be changed later.
 func pretendDisk(t *testing.T, n int64) *atomic.Int64 {
@@ -154,7 +158,7 @@ func TestColdExportReadsAhead(t *testing.T) {
 	}
 	seen.are(t, nil)
 
-	pages.Store(1)
+	pages.Store(fastDisk)
 	if err := s.writeRepoCAR(t.Context(), &eachBlock{w: &cold, row: func(i int) error {
 		// The head comes first and once, so a block has at most one place more here.
 		if i > exportFirstLook && i < len(rows) && !waitFor(t, "a block to be read ahead", func() bool { return seen.has(rows[i]) }) {
@@ -183,7 +187,7 @@ func TestColdExportReadsAhead(t *testing.T) {
 // or less.
 func TestColdExportReadsAheadSince(t *testing.T) {
 	s, did, rows := exportServer(t, 3000)
-	pretendDisk(t, 1)
+	pretendDisk(t, fastDisk)
 	for since, more := range map[string]bool{"3l3qo2vut0500": true, "3l3qo2vut0800": false} {
 		var newer int
 		if err := s.db.Raw(t.Context(), "SELECT COUNT(*) FROM blocks WHERE did = ? AND rev > ?", nil, did, since).Scan(&newer).Error; err != nil {
@@ -213,7 +217,7 @@ func TestExportStopsReadingAhead(t *testing.T) {
 		reads.Add(1)
 		time.Sleep(20 * time.Millisecond)
 	}
-	pretendDisk(t, 1)
+	pretendDisk(t, fastDisk)
 	gone := errors.New("the client has gone")
 	left := make(chan error, 1)
 	go func() {
@@ -249,7 +253,7 @@ func TestExportStopsReadingAhead(t *testing.T) {
 func TestExportReadsAheadOnlyWhatIsCold(t *testing.T) {
 	s, did, rows := exportServer(t, 6000)
 	seen := watchReads(s)
-	pages := pretendDisk(t, 1)
+	pages := pretendDisk(t, fastDisk)
 	s.exportReads.reading = func(ids []int64) {
 		pages.Store(0)
 		seen.add(ids)
@@ -269,7 +273,7 @@ func TestExportReadsAheadOnlyWhatIsCold(t *testing.T) {
 			seen.mu.Lock()
 			clear(seen.times)
 			seen.mu.Unlock()
-			pages.Store(1)
+			pages.Store(fastDisk)
 		case again + 2*exportLook:
 			waitFor(t, "the next window", func() bool { // whole, or the export's end can cut it short
 				seen.mu.Lock()
@@ -304,7 +308,7 @@ func TestExportOnSlowDiskReadsNothingAhead(t *testing.T) {
 func TestExportStopsWhenTheDiskSlowsDown(t *testing.T) {
 	s, did, rows := exportServer(t, 6000)
 	seen := watchReads(s)
-	pretendDisk(t, 1)
+	pretendDisk(t, fastDisk)
 	s.exportReads.reading = func(ids []int64) {
 		seen.add(ids)
 		s.exportReads.saw(1, 100*time.Second)
@@ -429,7 +433,7 @@ func TestExportGivesItsThreadBack(t *testing.T) {
 // clients that have gone end.
 func TestExportsShareTheirReads(t *testing.T) {
 	s, did, _ := exportServer(t, 3000)
-	pretendDisk(t, 1)
+	pretendDisk(t, fastDisk)
 	var busy, most, all atomic.Int64
 	hold := make(chan struct{})
 	s.exportReads.reading = func([]int64) {
