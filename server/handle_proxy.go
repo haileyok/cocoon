@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -223,6 +224,11 @@ func withCharset(contentType string) string {
 	return contentType
 }
 
+// passOnBuffers are larger than io.Copy's, so that more of what has arrived goes
+// out in one write. Nothing waits for the rest of an answer: over a slow
+// connection the client would get all of it later.
+var passOnBuffers = sync.Pool{New: func() any { return new([64 << 10]byte) }}
+
 // passThrough streams an upstream response to the client without looking at its
 // body.
 func passThrough(e echo.Context, resp *http.Response) error {
@@ -235,7 +241,9 @@ func passThrough(e echo.Context, resp *http.Response) error {
 		header.Set("Content-Type", withCharset(contentType)) // the reference's handlers answer through Express
 	}
 	e.Response().WriteHeader(resp.StatusCode)
-	_, err := io.Copy(e.Response(), resp.Body)
+	buf := passOnBuffers.Get().(*[64 << 10]byte)
+	_, err := io.CopyBuffer(e.Response(), resp.Body, buf[:])
+	passOnBuffers.Put(buf)
 	if err != nil {
 		// Part of the body may be out already. Make the connection fail, as a
 		// cleanly ended response would pass for a complete one. (A panic with
