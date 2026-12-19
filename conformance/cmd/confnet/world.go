@@ -91,6 +91,9 @@ func newWorld(ip, zone string, backends map[string]string) *world {
 				r.Out.URL.Scheme, r.Out.URL.Host = u.Scheme, u.Host
 				r.Out.Host = r.In.Host
 				r.SetXForwarded()
+				if r.In.ContentLength > 0 {
+					r.Out.Body = &sentOn{r.In.Body, r.In.ContentLength}
+				}
 			},
 		}
 	}
@@ -115,6 +118,26 @@ func newWorld(ip, zone string, backends map[string]string) *world {
 		})
 	}
 	return w
+}
+
+// sentOn is a request's body that ends by itself after the bytes that the client announced.
+// Otherwise net/http reads on once it has sent them. If the backend's answer is on its way
+// to the client by then, the server has closed the body, that read fails, and the answer is
+// cut off. It's a copy of cocoon's in server/handle_proxy.go, as this is another module.
+type sentOn struct {
+	io.ReadCloser
+	left int64
+}
+
+func (b *sentOn) Read(p []byte) (int, error) {
+	if b.left <= 0 {
+		return 0, io.EOF
+	}
+	n, err := b.ReadCloser.Read(p[:min(int64(len(p)), b.left)])
+	if b.left -= int64(n); b.left == 0 && err == nil {
+		err = io.EOF
+	}
+	return n, err
 }
 
 func (w *world) txt(name string) ([]string, bool) {
