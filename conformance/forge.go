@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,9 @@ import (
 
 // refSecret is the reference's PDS_JWT_SECRET in pair.sh.
 const refSecret = "conformance-jwt-secret-0123456789abcdef"
+
+// cocoonSecretInfo is what cocoon derives its secret for HS256 from jwk.key with.
+const cocoonSecretInfo = "cocoon session token HS256 v1"
 
 // otherKey makes Forge sign with a key the server doesn't know.
 var otherKey = &struct{}{}
@@ -53,12 +57,7 @@ func (s *Side) signSession(head, claims map[string]any, wrongKey bool) (string, 
 		if wrongKey {
 			secret = "another secret"
 		}
-		h, _ := json.Marshal(head)
-		c, _ := json.Marshal(claims)
-		input := base64.RawURLEncoding.EncodeToString(h) + "." + base64.RawURLEncoding.EncodeToString(c)
-		mac := hmac.New(sha256.New, []byte(secret))
-		mac.Write([]byte(input))
-		return input + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+		return signHS256(head, claims, []byte(secret)), nil
 	}
 	key := wire.NewKey()
 	if !wrongKey {
@@ -70,5 +69,21 @@ func (s *Side) signSession(head, claims map[string]any, wrongKey bool) (string, 
 			return "", err
 		}
 	}
-	return key.SignJWT(head, claims), nil
+	switch head["alg"] {
+	case "ES256":
+		return key.SignJWT(head, claims), nil
+	case "HS256": // with COCOON_SESSION_HS256
+		secret, err := key.Secret(cocoonSecretInfo)
+		return signHS256(head, claims, secret), err
+	}
+	return "", fmt.Errorf("cocoon signs session tokens with %v", head["alg"])
+}
+
+func signHS256(head, claims map[string]any, secret []byte) string {
+	h, _ := json.Marshal(head)
+	c, _ := json.Marshal(claims)
+	input := base64.RawURLEncoding.EncodeToString(h) + "." + base64.RawURLEncoding.EncodeToString(c)
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(input))
+	return input + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }

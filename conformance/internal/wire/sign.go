@@ -5,6 +5,7 @@ package wire
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -54,6 +55,11 @@ func (k *Key) Multikey() string {
 func (k *Key) JWK() map[string]any {
 	pad := func(n *big.Int) string { return base64.RawURLEncoding.EncodeToString(n.FillBytes(make([]byte, 32))) }
 	return map[string]any{"kty": "EC", "crv": "P-256", "x": pad(k.priv.X), "y": pad(k.priv.Y)}
+}
+
+// Secret derives 32 bytes from the private key with HKDF-SHA256.
+func (k *Key) Secret(info string) ([]byte, error) {
+	return hkdf.Key(sha256.New, k.priv.D.FillBytes(make([]byte, 32)), nil, info, 32)
 }
 
 // SignJWT signs with ES256, low-S as atproto requires.
