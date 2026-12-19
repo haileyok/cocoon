@@ -129,9 +129,17 @@ func TestBackupPreloads(t *testing.T) {
 		} else if info, err := os.Stat(tmp + "/" + dirs[0].Name() + "/snapshot.db"); err != nil || info.Size() != 0 {
 			t.Errorf("called after the snapshot: %v, %v", info, err)
 		}
+		if _, _, ok := s.wholeReads.giveWay(t.Context()); ok {
+			t.Error("others may read the whole file beside a backup")
+		}
 		return db.Preloaded{}, errors.New("disk trouble")
 	}
 	s.doBackup(t.Context())
+	if _, end, ok := s.wholeReads.giveWay(t.Context()); !ok {
+		t.Error("nobody else may read the whole file after a backup")
+	} else {
+		end()
+	}
 	if calls != 1 || uploads != 1 {
 		t.Fatalf("%d calls, %d uploads", calls, uploads)
 	}
@@ -284,7 +292,7 @@ func TestBackupRoutineReadsAhead(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go s.backupRoutine(ctx)
-		time.Sleep(150 * time.Minute)
+		time.Sleep(151 * time.Minute) // not when the third read begins
 		cancel()
 		synctest.Wait()
 		want := "rest 0s, upload 0s, ahead 55m0s, rest 1h0m0s, upload 1h0m0s, ahead 1h30m0s, rest 2h0m0s, upload 2h0m0s, ahead 2h30m0s"

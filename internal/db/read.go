@@ -154,9 +154,18 @@ func (p *SQLitePool) reader(ctx context.Context) *sqliteread.Pool {
 // as a whole, or can't be mapped, it returns an error, and all stays as it was. It does
 // nothing for a database in memory.
 //
-// ended is called once if the mapping is over later, with the reason. No query fails or
+// The first call maps the file, and later ones have the mapping back if it was given up:
+// see sqliteread.Mapping.Again. They keep the first one's ended.
+//
+// ended is called if the mapping is over later, with the reason. No query fails or
 // waits because of that, but a stream that has begun fails if the disk can't read a page.
 func (p *SQLitePool) MapReads(ctx context.Context, ended func(error)) error {
+	p.readerMu.RLock()
+	old := p.mapping
+	p.readerMu.RUnlock()
+	if old != nil {
+		return old.Again()
+	}
 	f, err := openForever(ctx, p.DB)
 	if f == nil {
 		return err

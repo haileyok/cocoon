@@ -135,7 +135,9 @@ COCOON_SQLITE_SYNCHRONOUS_FULL=true
 # default, which takes less of the CPU, if all of the file is in memory once the server
 # has read it after its start: see the second note below. It needs 64-bit Linux and a
 # file system that allows it. If the system needs the memory for other things later,
-# Cocoon goes back to system calls until its next start. The log says all of that. The
+# Cocoon goes back to system calls until all of the file is in memory again. It looks
+# after a minute, then less and less often, but at least once an hour, and reads the
+# file again if there is room for it. The log says all of that. The
 # process looks larger (RSS) with a mapping, by the parts of the database that it has
 # read, but that is the system's page cache. On ZFS it is a copy of what ZFS keeps
 # itself, so there false can be the better choice.

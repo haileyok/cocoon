@@ -60,6 +60,7 @@ func (s *Server) doBackup(ctx context.Context) {
 		return
 	}
 
+	defer s.wholeReads.begin()()
 	start := time.Now()
 	logger.Info("beginning backup to s3...")
 	key, size, err := s.backup(ctx, logger)

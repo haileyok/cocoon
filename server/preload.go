@@ -2,12 +2,11 @@ package server
 
 import (
 	"context"
-	"errors"
+	"database/sql"
 	"log/slog"
 	"time"
 
 	"github.com/haileyok/cocoon/internal/db"
-	"github.com/haileyok/cocoon/internal/sqliteread"
 )
 
 const (
@@ -22,14 +21,16 @@ const (
 // sooner than that would be, and would only wait for it. Those that take longer read
 // much and need it. Migrations and requests get half of the disk: with less they wait
 // for seconds, and with more, writes to large accounts wait for minutes.
-func (s *Server) preloadAtStart(ctx context.Context, logger *slog.Logger, listening <-chan struct{}) {
+//
+// It returns what has to run from then on, see mappedReads, or nil.
+func (s *Server) preloadAtStart(ctx context.Context, logger *slog.Logger, listening <-chan struct{}) *mappedReads {
 	select {
 	case <-listening:
 	case <-time.After(preloadLatest):
 	case <-ctx.Done():
-		return
+		return nil
 	}
-	s.preload(ctx, logger, true, db.Half)
+	return s.preload(ctx, logger, true, db.Half)
 }
 
 // preloadBefore reads SQLite's file again ahead of the backup at next, so that nobody
@@ -46,6 +47,7 @@ func (s *Server) preloadBefore(ctx context.Context, logger *slog.Logger, next ti
 	}
 	ctx, cancel := context.WithDeadline(ctx, next)
 	defer cancel()
+	defer s.wholeReads.begin()()
 	s.preload(ctx, logger, false, db.Tenth)
 	if ctx.Err() != nil {
 		s.slowestPreload.Store(int64(longest)) // the next time as early as possible
@@ -55,28 +57,28 @@ func (s *Server) preloadBefore(ctx context.Context, logger *slog.Logger, next ti
 // preload reads SQLite's file into the page cache: see db.Preload. The server works
 // without it, so it only logs errors. After the start it has less to say: usually all
 // of the file is still cached.
-func (s *Server) preload(ctx context.Context, logger *slog.Logger, atStart bool, pace db.Pace) {
+//
+// After the start it has queries read the file from memory, if all of it is there, and
+// returns what keeps that up. It is nil if that can't be or isn't wanted.
+func (s *Server) preload(ctx context.Context, logger *slog.Logger, atStart bool, pace db.Pace) *mappedReads {
 	if s.db.Client().Name() != "sqlite" {
-		return
+		return nil
 	}
 	sqlDB, err := s.db.Client().DB()
 	if err != nil {
 		logger.Error("reading the database file ahead failed", "error", err)
-		return
+		return nil
 	}
-	read := s.preloadFile
-	if read == nil {
-		read = db.Preload
-	}
-	p, err := read(ctx, sqlDB, pace)
+	p, err := s.readFileAhead(ctx, sqlDB, pace)
 	busy := p.Took - p.Paused
 	if p.Done && int64(busy) > s.slowestPreload.Load() {
 		s.slowestPreload.Store(int64(busy))
 	}
-	mapped := false
-	if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok && p.Done && atStart && s.mapDatabase {
-		mapped = mapReads(ctx, logger, pool)
+	var m *mappedReads
+	if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok && atStart && s.mapDatabase && err == nil && p.Size > 0 {
+		m = s.mapReads(ctx, logger, pool, p.Done)
 	}
+	mapped := m != nil && m.mapped
 	switch {
 	case ctx.Err() != nil:
 	case err != nil:
@@ -87,22 +89,12 @@ func (s *Server) preload(ctx context.Context, logger *slog.Logger, atStart bool,
 	case p.Size > 0:
 		logger.Info("the database file is larger than the available memory, so it isn't read ahead; on a slow disk the first requests to an account take longer", "bytes", p.Size, "available", p.Room)
 	}
+	return m
 }
 
-// mapReads has queries read the database file from memory that the server shares with the
-// system's page cache, if all of the file is there.
-func mapReads(ctx context.Context, logger *slog.Logger, pool interface {
-	MapReads(ctx context.Context, ended func(error)) error
-}) bool {
-	err := pool.MapReads(ctx, func(err error) {
-		if errors.Is(err, sqliteread.ErrPage) {
-			logger.Error("the disk couldn't read a part of the SQLite database file, or the file got shorter. The requests that need it fail. Check the disk's health, and have a backup ready")
-			return
-		}
-		logger.Info("the SQLite database file isn't in memory as a whole any more, so the server reads it with system calls until its next start: that works too, but takes more of the CPU")
-	})
-	if err != nil && !errors.Is(err, sqliteread.ErrNotInMemory) && ctx.Err() == nil {
-		logger.Info("reading the SQLite database file with system calls, as it can't be mapped into memory here: that works too, but takes more of the CPU", "error", err)
+func (s *Server) readFileAhead(ctx context.Context, sqlDB *sql.DB, pace db.Pace) (db.Preloaded, error) {
+	if s.preloadFile != nil {
+		return s.preloadFile(ctx, sqlDB, pace)
 	}
-	return err == nil
+	return db.Preload(ctx, sqlDB, pace)
 }
