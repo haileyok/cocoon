@@ -66,12 +66,15 @@ const (
 	// pendingSignupTTL is how long a signup that stopped halfway can be
 	// continued. It is far longer than signupTimeout, so nothing is retired
 	// while its operation is still on its way.
-	pendingSignupTTL       = time.Hour
-	accountCleanupInterval = 10 * time.Minute
+	pendingSignupTTL = time.Hour
 	// settledElsewhereInterval is how often a server that lost an import to another one
 	// looks whether that is done. Without such an import it looks at nothing.
 	settledElsewhereInterval = 5 * time.Second
 )
+
+// accountCleanupInterval is how often accountCleanupRoutine and accountDeletionRoutine look
+// for what stopped halfway. A variable so tests can make it short.
+var accountCleanupInterval = 10 * time.Minute
 
 // The reasons storing an account is refused, once its DID may exist.
 var (
@@ -499,9 +502,6 @@ func (s *Server) accountCleanupRoutine(ctx context.Context) {
 	for {
 		if err := s.settleImports(ctx); err != nil && ctx.Err() == nil {
 			s.logger.Error("finishing interrupted imports", "error", err)
-		}
-		if err := s.removeDeletedEvents(ctx); err != nil && ctx.Err() == nil {
-			s.logger.Error("removing the past events of deleted accounts; will try again", "error", err)
 		}
 		s.sayWhenDone(ctx)
 		if err := s.retirePendingSignups(ctx, time.Now()); err != nil && ctx.Err() == nil {

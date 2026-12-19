@@ -360,6 +360,12 @@ with the same DID can't be created on this server again, for example to move it 
 `createAccount` answers 503. The log says "removed what a deleted account left" once that
 works.
 
+The past events are hidden at once, but stay in the database for a while, and so do the
+records in them. To remove them, the server has to read the whole event log, so it does that
+for several deleted accounts together. If that takes less than a minute, they are gone after
+about 10 minutes. With a very long log it can be hours, but never more than the 72 hours
+after which all events expire. The log says "removed the past events of deleted accounts".
+
 #### Going back to an older version
 
 Some work that this version has left unfinished isn't known to older ones. So go back in
@@ -367,7 +373,7 @@ these steps:
 
 1. Start this version, or let it run on, and wait until its log says "Any version can be
    started now". It does so once after each start, mostly within seconds, but later if it
-   has a deleted account or many accounts' last blocks to finish.
+   has a large deleted account or many accounts' last blocks to finish.
 2. Stop it. If the log then says "don't start an older version now", something new was
    unfinished at that moment, for example an import. Go back to step 1. Do that too if the
    server was killed rather than stopped.
@@ -383,11 +389,11 @@ This is what the log waits for, and what an older version does otherwise:
   version again, which puts the records right. On the older version it helps to import
   the repository once more; what an import there does to incremental listings is the
   lesser harm.
-- **The past events of deleted accounts.** They are removed after the account's data (see
-  "Deleting an account"), and the log says "removed the past events of deleted accounts".
-  If the data wasn't all gone when the server stopped, that comes up to about 10 minutes
-  after the start. If an account with the same DID has been created again meanwhile, an
-  older version replays the old account's events.
+- **A deleted account whose data isn't all gone** (see "Deleting an account"). An older
+  version leaves what it doesn't know of. And if an account with the same DID has been
+  created again while the past events of the deleted one were still there, an older version
+  replays them. This one removes them soon after each start. All other past events of
+  deleted accounts are no reason to wait: an older version removes them itself.
 - **The last blocks of accounts, after a later version.** Later versions may keep them
   together in the table `recent_blocks`, where versions that don't know it don't find
   them: writes, exports and proofs of these accounts would fail there. This version reads

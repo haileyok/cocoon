@@ -670,6 +670,72 @@ func TestRemoveDeletedEvents(t *testing.T) {
 	})
 }
 
+// TestPassesOverTheEventsAreRare: accountDeletionRoutine goes over the events right after
+// its start, and then not before deletedEventsRest is over. Until then nobody sees those of
+// an account that was deleted meanwhile, and what else is unfinished doesn't wait.
+func TestPassesOverTheEventsAreRare(t *testing.T) {
+	interval, rest := accountCleanupInterval, deletedEventsRest
+	t.Cleanup(func() { accountCleanupInterval, deletedEventsRest = interval, rest })
+	accountCleanupInterval = 5 * time.Millisecond
+	for name, tt := range map[string]struct {
+		rest time.Duration
+		left string
+	}{"it waits": {rest: 1e6, left: "iiia"}, "it doesn't wait": {left: "a"}} {
+		t.Run(name, func(t *testing.T) {
+			deletedEventsRest = tt.rest
+			w, _, _ := signedUp(t, signupDBs(t, "sqlite")())
+			defer w.stopRelay()
+			s := w.s
+			deleted := func(did string) {
+				t.Helper()
+				for range 3 {
+					if err := s.evtpersister.Persist(t.Context(), &firehose.Event{RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{DID: did}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := s.unlinkAccount(t.Context(), did, &models.Repo{}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			initials := func(types []string) (got string) {
+				for _, typ := range types {
+					got += typ[:1]
+				}
+				return got
+			}
+			finished := func(did string) {
+				t.Helper()
+				eventually(t, did+" is finished", func() bool { return countWhere(t, s, "account_deletions", "did = ? AND NOT events_only", did) == 0 })
+			}
+			deleted("did:plc:first")
+			ctx, stop := context.WithCancel(t.Context())
+			ended := make(chan struct{})
+			go func() { defer close(ended); s.accountDeletionRoutine(ctx) }()
+			defer func() { stop(); <-ended }()
+			eventually(t, "the first pass", func() bool { return initials(eventTypesFor(t, s, "did:plc:first")) == "a" })
+
+			deleted("did:plc:second")
+			for _, did := range []string{"did:plc:second", "did:plc:third", "did:plc:fourth"} { // one round of the routine each
+				if did != "did:plc:second" {
+					deleted(did)
+				}
+				finished(did)
+			}
+			if tt.left == "a" {
+				eventually(t, "the next pass", func() bool { return countWhere(t, s, "account_deletions", "true") == 0 })
+			}
+			for _, did := range []string{"did:plc:second", "did:plc:third"} {
+				if got := initials(eventTypesFor(t, s, did)); got != tt.left {
+					t.Errorf("the stored events of %s are %s, want %s", did, got, tt.left)
+				}
+				if got := initials(replayedTypesFor(t, s, did)); got != "a" {
+					t.Errorf("the replayed events of %s are %s, want its deletion only", did, got)
+				}
+			}
+		})
+	}
+}
+
 // TestDropDidIndex: the index that older versions have on the events goes, and
 // without it a start has nothing to do.
 func TestDropDidIndex(t *testing.T) {
