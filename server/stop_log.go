@@ -56,18 +56,23 @@ func (h stopLogHandler) WithGroup(name string) slog.Handler {
 // isCancellation reports whether the error in gorm's record comes from a cancelled
 // context. database/sql can roll a transaction back before its next query sees that. gorm
 // hands on the error's text only.
-func isCancellation(r slog.Record) (is bool) {
+func isCancellation(r slog.Record) bool {
+	text := traced(r, "error")
+	return strings.Contains(text, context.Canceled.Error()) || strings.Contains(text, sql.ErrTxDone.Error())
+}
+
+// traced returns what gorm's record says about its statement under key, or "".
+func traced(r slog.Record, key string) (value string) {
 	r.Attrs(func(a slog.Attr) bool {
 		if a.Key != "trace" || a.Value.Kind() != slog.KindGroup {
 			return true
 		}
 		for _, f := range a.Value.Group() {
-			if f.Key == "error" {
-				text := f.Value.String()
-				is = strings.Contains(text, context.Canceled.Error()) || strings.Contains(text, sql.ErrTxDone.Error())
+			if f.Key == key {
+				value = f.Value.String()
 			}
 		}
 		return false
 	})
-	return is
+	return value
 }

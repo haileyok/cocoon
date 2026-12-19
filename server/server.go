@@ -453,7 +453,8 @@ func init() {
 
 // NewGormLogger returns a gorm logger that emits through the given slog logger,
 // so database logs are structured like the rest of the server's output. It
-// logs failed queries and queries slower than db.SlowQuery. Record not found is
+// logs failed queries and queries slower than db.SlowQuery, of which only the first
+// few of each minute have a line of their own: see slowLogHandler. Record not found is
 // left to callers, which treat it as an ordinary result. SQL is logged with
 // placeholders, never bound values: those can be DIDs, emails, tokens or codes.
 //
@@ -462,7 +463,7 @@ func init() {
 // Scan logs through a recorder of gorm's own, which ignores the logger's
 // ParameterizedQueries. See init.
 func NewGormLogger(logger *slog.Logger) gormlogger.Interface {
-	logger = slog.New(stopLogHandler{logger.With("component", "gorm").Handler()})
+	logger = slog.New(slowLogHandler{stopLogHandler{logger.With("component", "gorm").Handler()}, &slowStatements{}})
 	return gormlogger.NewSlogLogger(logger, gormlogger.Config{
 		SlowThreshold:             db.SlowQuery,
 		LogLevel:                  gormlogger.Warn,
