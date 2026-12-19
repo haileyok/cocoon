@@ -292,7 +292,7 @@ func TestBackupRoutineReadsAhead(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go s.backupRoutine(ctx)
-		time.Sleep(150 * time.Minute)
+		time.Sleep(151 * time.Minute) // not when the third read begins
 		cancel()
 		synctest.Wait()
 		want := "rest 0s, upload 0s, ahead 55m0s, rest 1h0m0s, upload 1h0m0s, ahead 1h30m0s, rest 2h0m0s, upload 2h0m0s, ahead 2h30m0s"

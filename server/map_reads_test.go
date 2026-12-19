@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -26,13 +27,16 @@ import (
 
 // fakeMapper maps a file that is in memory or not, as SQLitePool does.
 type fakeMapper struct {
-	inMemory bool
-	err      error // or why it can't be mapped
-	ended    func(error)
-	calls    []time.Time
+	sync.Mutex // for all of it, and what preloadFile notes
+	inMemory   bool
+	err        error // or why it can't be mapped
+	ended      func(error)
+	calls      []time.Time
 }
 
 func (f *fakeMapper) MapReads(_ context.Context, ended func(error)) error {
+	f.Lock()
+	defer f.Unlock()
 	f.calls = append(f.calls, time.Now())
 	if f.ended == nil {
 		f.ended = ended
@@ -46,13 +50,33 @@ func (f *fakeMapper) MapReads(_ context.Context, ended func(error)) error {
 	return nil
 }
 
+// after waits for d, and until everybody else waits too, and locks f for do.
+func (f *fakeMapper) after(d time.Duration, do func()) {
+	time.Sleep(d)
+	synctest.Wait()
+	f.Lock()
+	defer f.Unlock()
+	do()
+}
+
 // lines counts what was logged since the last call.
-type lines struct{ bytes.Buffer }
+type lines struct {
+	sync.Mutex
+	bytes.Buffer
+}
+
+func (l *lines) Write(b []byte) (int, error) {
+	l.Lock()
+	defer l.Unlock()
+	return l.Buffer.Write(b)
+}
 
 func (l *lines) check(t testing.TB, when string, want ...string) {
 	t.Helper()
+	l.Lock()
 	got := l.String()
 	l.Reset()
+	l.Unlock()
 	if n := strings.Count(got, "\n"); n != len(want) {
 		t.Errorf("%s: %d lines, want %d:\n%s", when, n, len(want), got)
 	}
@@ -80,12 +104,20 @@ func newMappedReads(s *Server, f *fakeMapper, l *lines) *mappedReads {
 func TestMappedReads(t *testing.T) {
 	s := newTestServer(t)
 	synctest.Test(t, func(t *testing.T) {
-		reads := 0
-		s.preloadFile = func(context.Context, *sql.DB, db.Pace) (db.Preloaded, error) {
-			reads++
-			return db.Preloaded{Size: 5, Room: 4}, nil
-		}
 		f, l := &fakeMapper{inMemory: true}, new(lines)
+		reads, room := 0, false
+		s.preloadFile = func(_ context.Context, _ *sql.DB, pace db.Pace) (db.Preloaded, error) {
+			f.Lock()
+			defer f.Unlock()
+			if reads++; pace != db.Tenth {
+				t.Errorf("pace %d", pace)
+			}
+			if !room {
+				return db.Preloaded{Size: 5, Room: 4}, nil
+			}
+			f.inMemory = true
+			return db.Preloaded{Done: true, Size: 5, Room: 6}, nil
+		}
 		m := newMappedReads(s, f, l)
 		if !m.try(t.Context()) || !m.mapped {
 			t.Fatal("not mapped")
@@ -97,56 +129,47 @@ func TestMappedReads(t *testing.T) {
 			m.run(ctx)
 		}()
 		l.check(t, "at the start")
-		time.Sleep(3 * time.Hour)
-		if len(f.calls) != 1 {
-			t.Errorf("%d calls while it's mapped", len(f.calls))
-		}
+		f.after(3*time.Hour, func() {
+			if len(f.calls) != 1 {
+				t.Errorf("%d calls while it's mapped", len(f.calls))
+			}
+		})
 
 		// It lasts for a moment only: waits of 1, 2, 4 ... 60, 60 minutes.
 		for i, want := range []time.Duration{1, 2, 4, 8, 16, 32, 60, 60} {
+			want *= time.Minute
 			from := time.Now()
 			f.ended(sqliteread.ErrNotInMemory)
-			time.Sleep(want*time.Minute - time.Second)
-			l.check(t, fmt.Sprint("gone ", i), gone)
-			time.Sleep(2 * time.Second)
-			l.check(t, fmt.Sprint("back ", i), back)
-			if got := f.calls[len(f.calls)-1].Sub(from); got != want*time.Minute || len(f.calls) != i+2 {
-				t.Errorf("back after %v and %d calls, want %v", got, len(f.calls), want*time.Minute)
-			}
-		}
-		if reads != 0 {
-			t.Error("read the file, which was in memory")
+			f.after(want-time.Second, func() { l.check(t, fmt.Sprint("gone ", i), gone) })
+			f.after(2*time.Second, func() {
+				l.check(t, fmt.Sprint("back ", i), back)
+				if got := f.calls[len(f.calls)-1].Sub(from); got != want || len(f.calls) != i+2 || reads != 0 {
+					t.Errorf("back after %v, %d calls and %d reads, want %v", got, len(f.calls), reads, want)
+				}
+			})
 		}
 
 		// It lasted for an hour, so it begins with a minute again. The file isn't in memory, and there's no room.
-		time.Sleep(time.Hour)
-		f.inMemory, f.calls = false, nil
-		from := time.Now()
+		var from time.Time
+		f.after(time.Hour, func() {
+			f.inMemory, f.calls, from = false, nil, time.Now()
+		})
 		f.ended(sqliteread.ErrNotInMemory)
-		time.Sleep(6 * time.Hour)
-		l.check(t, "no room", gone)
-		var after []string
-		for _, at := range f.calls {
-			after = append(after, fmt.Sprint(at.Sub(from).Minutes()))
-		}
-		if got := strings.Join(after, " "); got != "1 3 7 15 31 63 123 183 243 303" || reads != len(f.calls) {
-			t.Errorf("tried after %s minutes, and read %d times", got, reads)
-		}
-
-		// Room again: it reads the file, and then it's in memory.
-		s.preloadFile = func(_ context.Context, _ *sql.DB, pace db.Pace) (db.Preloaded, error) {
-			if pace != db.Tenth {
-				t.Errorf("pace %d", pace)
+		f.after(6*time.Hour, func() {
+			l.check(t, "no room", gone)
+			var tried []string
+			for _, at := range f.calls {
+				tried = append(tried, fmt.Sprint(at.Sub(from).Minutes()))
 			}
-			f.inMemory = true
-			return db.Preloaded{Done: true, Size: 5, Room: 6}, nil
-		}
-		time.Sleep(time.Hour)
-		l.check(t, "read", back)
+			if got := strings.Join(tried, " "); got != "1 3 7 15 31 63 123 183 243 303" || reads != len(f.calls) {
+				t.Errorf("tried after %s minutes, and read %d times", got, reads)
+			}
+			room = true
+		})
+		f.after(time.Hour, func() { l.check(t, "read", back) })
 
 		f.ended(sqliteread.ErrNotInMemory)
-		synctest.Wait()
-		l.check(t, "before the end", gone)
+		f.after(0, func() { l.check(t, "before the end", gone) })
 		stop()
 		synctest.Wait()
 		select {
@@ -198,14 +221,21 @@ func TestMappedReadsStops(t *testing.T) {
 func TestMappedReadsGivesWay(t *testing.T) {
 	s := newTestServer(t)
 	synctest.Test(t, func(t *testing.T) {
+		f, l := &fakeMapper{}, new(lines)
 		reading, reads := false, 0
 		s.preloadFile = func(ctx context.Context, _ *sql.DB, pace db.Pace) (db.Preloaded, error) {
+			f.Lock()
 			if reading {
 				t.Error("two read the file at once")
 			}
 			reading = true
 			reads++
-			defer func() { reading = false }()
+			f.Unlock()
+			defer func() {
+				f.Lock()
+				defer f.Unlock()
+				reading = false
+			}()
 			select {
 			case <-time.After(10 * time.Minute):
 				return db.Preloaded{Done: true, Size: 1}, nil
@@ -214,36 +244,39 @@ func TestMappedReadsGivesWay(t *testing.T) {
 				return db.Preloaded{Size: 1}, ctx.Err()
 			}
 		}
-		f, l := &fakeMapper{}, new(lines)
 		ctx, stop := context.WithCancel(t.Context())
 		stopped := make(chan struct{})
 		go func() {
 			defer close(stopped)
 			newMappedReads(s, f, l).run(ctx)
 		}()
-		time.Sleep(2 * time.Minute)
-		if !reading {
-			t.Fatal("it doesn't read the file")
-		}
+		f.after(2*time.Minute, func() {
+			if !reading {
+				t.Fatal("it doesn't read the file")
+			}
+		})
 		start := time.Now()
 		s.preloadBefore(t.Context(), s.logger, start.Add(minPreloadAhead)) // at once, until the backup
-		if took := time.Since(start); took != minPreloadAhead+time.Second || reads != 2 {
-			t.Errorf("read ahead for the backup for %v, in %d reads", took, reads)
-		}
+		tried := 0
+		f.after(0, func() {
+			if took := time.Since(start); took != minPreloadAhead+time.Second || reads != 2 {
+				t.Errorf("read ahead for the backup for %v, in %d reads", took, reads)
+			}
+			tried = len(f.calls)
+		})
 
 		end := s.wholeReads.begin() // a backup
-		tried := len(f.calls)
-		time.Sleep(2 * time.Hour)
-		if reads != 2 || len(f.calls) == tried {
-			t.Errorf("%d reads and %d tries while a backup runs", reads, len(f.calls)-tried)
-		}
+		f.after(2*time.Hour, func() {
+			if reads != 2 || len(f.calls) == tried {
+				t.Errorf("%d reads and %d tries while a backup runs", reads, len(f.calls)-tried)
+			}
+		})
 		end()
-		time.Sleep(time.Hour)
-		if reads == 2 {
-			t.Error("it doesn't read the file after the backup")
-		}
-		for !reading {
-			time.Sleep(time.Minute)
+		for again := false; !again; {
+			f.after(time.Minute, func() { again = reading })
+			if time.Since(start) > 4*time.Hour {
+				t.Fatal("it doesn't read the file after the backup")
+			}
 		}
 		start = time.Now()
 		stop()

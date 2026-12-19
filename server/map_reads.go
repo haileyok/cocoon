@@ -111,6 +111,9 @@ func (m *mappedReads) run(ctx context.Context) {
 
 // readAhead reads the whole file, if there's room for it. It leaves the disk to requests
 // most of the time, and to backups altogether.
+//
+// Until the mapping is back, only system calls count as use of the file's pages. Those keep
+// fewer of them in memory than the mapping does, so the next peak can take them again.
 func (m *mappedReads) readAhead(ctx context.Context) (done bool) {
 	ctx, end, ok := m.s.wholeReads.giveWay(ctx)
 	if !ok {
