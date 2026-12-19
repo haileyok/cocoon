@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
@@ -14,6 +16,17 @@ import (
 // What a pushed authorization request leaves in the replay caches doesn't grow with its
 // client_id, neither for its DPoP proof nor for a client assertion.
 func TestParLeavesLittleInMemory(t *testing.T) {
+	// In a process of its own. In this one servers of earlier tests go meanwhile, with 5 MB
+	// each. On a busy machine that was 32 MB once, as much as if every client_id was kept.
+	const own = "COCOON_TEST_PAR_MEMORY"
+	if os.Getenv(own) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestParLeavesLittleInMemory$", "-test.count=1")
+		cmd.Env = append(os.Environ(), own+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		return
+	}
 	setLimit(t, &parPublicLimit, 1000)
 	setLimit(t, &parBytesLimit, 1<<30)
 	s := newTestServer(t)
@@ -30,9 +43,7 @@ func TestParLeavesLittleInMemory(t *testing.T) {
 	clientID := func(i int) string {
 		return "http://localhost?scope=atproto&redirect_uri=" + redirect(i)
 	}
-	// Up to 10 MB of the tests before can go meanwhile. With the client_id it would be 30 MB
-	// or more.
-	const n, most = 600, 35_000
+	const n, most = 300, 10_000
 	for _, tt := range []struct {
 		name string
 		push func(t *testing.T, i int)
