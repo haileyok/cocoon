@@ -49,6 +49,9 @@ func TestSpaceGetRepoIsOneCommit(t *testing.T) {
 				if _, ordered := db.Statement.Clauses["ORDER BY"]; !ordered || db.Statement.Table != "space_records" || left.Add(-1) < 0 {
 					return
 				}
+				// The last try holds the account's lock, so there the write waits for
+				// the export. Asked before the write, which takes the lock as well.
+				last := p.s.repoWriteLocks.locked(alice.did)
 				written := make(chan struct{})
 				go func() {
 					defer close(written)
@@ -56,9 +59,7 @@ func TestSpaceGetRepoIsOneCommit(t *testing.T) {
 						t.Errorf("write: %d %s", r.status, r.raw)
 					}
 				}()
-				// The last try holds the account's lock, so there the write
-				// waits for the export.
-				if !p.s.repoWriteLocks.locked(alice.did) {
+				if !last {
 					<-written
 				} else {
 					t.Cleanup(func() { <-written })
