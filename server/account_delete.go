@@ -392,11 +392,12 @@ const deletedEventsPause = 9 // times as long as a page took
 
 // deletedEventsRest is how many times as long as the last pass over the events took the
 // next one waits. Nobody sees these events meanwhile, but each pass reads the whole log,
-// for one deleted account as for a thousand. So on a server whose log takes 10 seconds
-// they are gone within 10 minutes (see accountCleanupInterval). If it takes an hour they
-// stay for up to two days, and never longer than the events of others, which expire. A
-// variable so tests can change it.
-var deletedEventsRest time.Duration = 50
+// for one deleted account as for a thousand. With the pauses in a pass, less than 1% of the
+// time goes into this. If a pass takes up to a minute, the events are gone after about 10
+// minutes (see accountCleanupInterval), and if it takes an hour, after half a day. They
+// never stay longer than the events of others, which expire. A variable so tests can change
+// it.
+var deletedEventsRest time.Duration = 10
 
 // removeDeletedEvents removes the past events of deleted accounts, which are no longer
 // replayed. It goes through all stored events, as they have no index by DID, for all

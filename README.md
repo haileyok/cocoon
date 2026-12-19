@@ -362,8 +362,8 @@ works.
 
 The past events are hidden at once, but stay in the database for a while, and so do the
 records in them. To remove them, the server has to read the whole event log, so it does that
-for several deleted accounts together. If that takes seconds, they are gone after about 10
-minutes. With a very long log it can be hours or days, but never more than the 72 hours
+for several deleted accounts together. If that takes less than a minute, they are gone after
+about 10 minutes. With a very long log it can be hours, but never more than the 72 hours
 after which all events expire. The log says "removed the past events of deleted accounts".
 
 #### Going back to an older version
