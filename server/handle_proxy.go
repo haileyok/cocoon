@@ -331,6 +331,17 @@ func (s *Server) mintServiceToken(signer tokenSigner, aud, lxm string) (string, 
 	return s.signTokenAs(signer, aud, lxm, now, now+60)
 }
 
+var serviceTokenHeader = base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256K","typ":"JWT"}`))
+
+type serviceClaims struct {
+	Aud string `json:"aud"`
+	Exp int    `json:"exp"`
+	Iat int    `json:"iat"`
+	Iss string `json:"iss"`
+	Jti string `json:"jti"`
+	Lxm string `json:"lxm,omitempty"`
+}
+
 // signTokenAs signs a token as signer's account, with times in seconds. An
 // empty lxm leaves the claim out. The header has what the reference's has:
 // verifiers go by alg, and by the issuer's DID document for the curve.
@@ -338,25 +349,11 @@ func (s *Server) signTokenAs(signer tokenSigner, aud, lxm string, iat, exp int) 
 	// this is a little dumb. i should probably figure out a better way to do this, and use
 	// a single way of creating/signing jwts throughout the pds. kinda limited here because
 	// im using the atproto crypto lib for this though. will come back to it
-	header, err := json.Marshal(map[string]string{"alg": "ES256K", "typ": "JWT"})
+	payload, err := json.Marshal(serviceClaims{aud, exp, iat, signer.did, uuid.NewString(), lxm})
 	if err != nil {
 		return "", err
 	}
-	claims := map[string]any{
-		"iss": signer.did,
-		"aud": aud,
-		"jti": uuid.NewString(),
-		"iat": iat,
-		"exp": exp,
-	}
-	if lxm != "" {
-		claims["lxm"] = lxm
-	}
-	payload, err := json.Marshal(claims)
-	if err != nil {
-		return "", err
-	}
-	input := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(payload)
+	input := serviceTokenHeader + "." + base64.RawURLEncoding.EncodeToString(payload)
 	key, err := s.signingKeys.of(signer.did, signer.key)
 	if err != nil {
 		return "", fmt.Errorf("load signing key: %w", err)
