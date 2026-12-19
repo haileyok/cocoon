@@ -308,6 +308,35 @@ func diskFaults(t testing.TB) int64 {
 	return int64(r.Majflt)
 }
 
+// TestMapLargeFile: it's soon clear that a file isn't in memory if most of it isn't, however
+// large it is. The server asks again and again.
+func TestMapLargeFile(t *testing.T) {
+	_, _, p := newDB(t)
+	mapDB(t, p) // or skip
+	f, err := os.Create(filepath.Join(t.TempDir(), "large"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(1 << 40); err != nil {
+		t.Skip(err)
+	}
+	busy := func() time.Duration {
+		var r syscall.Rusage
+		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &r); err != nil {
+			t.Fatal(err)
+		}
+		return time.Duration(r.Utime.Nano() + r.Stime.Nano())
+	}
+	before := busy()
+	if _, err := Map(f, nil); err != ErrNotInMemory {
+		t.Errorf("mapping an empty file of 1 TB returned %v", err)
+	}
+	if took := busy() - before; took > time.Second {
+		t.Errorf("it took %v of the CPU", took)
+	}
+}
+
 // TestMappingCountsAsUse: the system mustn't be told how the mapping is read (MADV_RANDOM,
 // MADV_SEQUENTIAL). It then ignores that a page was used through it, and when memory is
 // short, it drops the pages that every query needs before any others.
