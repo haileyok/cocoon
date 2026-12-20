@@ -181,7 +181,11 @@ func readWSFrame(t *testing.T, c *websocket.Conn) wsFrame {
 	if err != nil {
 		t.Fatalf("read message: %v", err)
 	}
+	return decodeWSFrame(t, data)
+}
 
+func decodeWSFrame(t *testing.T, data []byte) wsFrame {
+	t.Helper()
 	r := bytes.NewReader(data)
 	var header events.EventHeader
 	if err := header.UnmarshalCBOR(r); err != nil {
@@ -229,12 +233,16 @@ func emitAccountEvent(s *Server) {
 // A timed-out read leaves a gorilla connection permanently failed (reading it
 // again panics), so this makes a single read under one deadline while events
 // keep being emitted until it returns.
-func awaitFirstEvent(t *testing.T, s *Server, c *websocket.Conn) {
+func awaitFirstEvent(t *testing.T, s *Server, c *websocket.Conn) wsFrame {
 	t.Helper()
-	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if err := c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	var data []byte
 	read := make(chan error, 1)
 	go func() {
-		_, _, err := c.ReadMessage()
+		var err error
+		_, data, err = c.ReadMessage()
 		read <- err
 	}()
 
@@ -245,9 +253,9 @@ func awaitFirstEvent(t *testing.T, s *Server, c *websocket.Conn) {
 		select {
 		case err := <-read:
 			if err != nil {
-				t.Fatalf("client never received an event; harness broken: %v", err)
+				t.Fatalf("read first subscription frame: %v", err)
 			}
-			return
+			return decodeWSFrame(t, data)
 		case <-tick.C:
 		}
 	}
@@ -771,9 +779,9 @@ func TestSubscribeReposNoCursorIsSilent(t *testing.T) {
 	c := dialSubscribeRepos(t, url, nil)
 	defer c.Close()
 
-	emitAccountEvent(s)
-
-	f := readWSFrame(t, c)
+	// The handshake can finish before the subscription starts. Without a
+	// cursor there's no replay, so a single early event can be missed.
+	f := awaitFirstEvent(t, s, c)
 	if f.header.Op == events.EvtKindErrorFrame {
 		t.Fatalf("cursorless consumer was refused: %+v", f.decodeError(t))
 	}
