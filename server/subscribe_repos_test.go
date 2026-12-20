@@ -804,11 +804,27 @@ func TestSubscribeReposEmptyStoreServesNoCursorNotice(t *testing.T) {
 	c := dialSubscribeRepos(t, url, &cursor)
 	defer c.Close()
 
+	// Emit only once the handler has checked the cursor against the store,
+	// which it does before counting the relay as connected. An event stored
+	// earlier would make the store non-empty, and the notice would be correct.
+	deadline := time.Now().Add(10 * time.Second)
+	for gaugeRelaysConnected(t) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("handler never started streaming")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	emitAccountEvent(s)
 
 	f := readWSFrame(t, c)
 	if f.header.Op == events.EvtKindErrorFrame {
 		t.Fatalf("first-ever consumer was refused on an empty store: %+v", f.decodeError(t))
+	}
+	if f.header.Op == events.EvtKindMessage && f.header.MsgType == "#info" {
+		t.Fatalf("first-ever consumer was sent #info %q on an empty store", f.decodeInfo(t).Name)
+	}
+	if f.header.Op != events.EvtKindMessage || f.header.MsgType != "#account" {
+		t.Fatalf("frame = {op:%d t:%q}, want the live #account event", f.header.Op, f.header.MsgType)
 	}
 }
 
