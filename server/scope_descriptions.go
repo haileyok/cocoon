@@ -30,15 +30,16 @@ func (s *Server) consentScopes(ctx context.Context, scope, userDid string) ([]st
 
 func describeScopes(scope string) []scopePermission {
 	var (
-		out     []scopePermission
-		repo    []string
-		repoAll bool
-		rpc     []string
-		blob    []string
-		account []string
-		ident   []string
-		include []string
-		other   []string
+		out          []scopePermission
+		repo         []string
+		repoAll      bool
+		rpc          []string
+		blob         []string
+		account      []string
+		ident        []string
+		include      []string
+		includeNames []string
+		other        []string
 		// space: grants
 		spaces      []string
 		spaceTypes  []string
@@ -83,6 +84,7 @@ func describeScopes(scope string) []scopePermission {
 			ident = append(ident, raw)
 		case scopes.ResourceInclude:
 			include = append(include, raw)
+			includeNames = append(includeNames, sc.Nsid)
 		case scopes.ResourceSpace:
 			spaces = append(spaces, raw)
 			if !slices.Contains(spaceTypes, sc.Space.Type) {
@@ -97,13 +99,9 @@ func describeScopes(scope string) []scopePermission {
 	}
 
 	if len(include) > 0 {
-		names := make([]string, 0, len(include))
-		for _, raw := range include {
-			names = append(names, strings.TrimPrefix(raw, "include:"))
-		}
 		add(scopePermission{
 			Title:  "Permissions defined by the app's publisher",
-			Detail: "The app asked for these sets of permissions: " + strings.Join(names, ", ") + ". What Cocoon could look up from them is listed below.",
+			Detail: "The app asked for these sets of permissions: " + strings.Join(includeNames, ", ") + ". What Cocoon could look up from them is listed below.",
 			Raw:    include,
 		})
 	}
