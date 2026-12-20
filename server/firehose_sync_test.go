@@ -337,7 +337,7 @@ func TestInactiveWritesStayLocalUntilActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	request("repo.applyWrites", ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
-		{Type: OpTypeCreate.String(), Collection: write.Collection, Rkey: "removed", Value: rmPostRecord("temporary")},
+		{Type: OpTypeCreate.String(), Collection: write.Collection, Rkey: json.RawMessage(`"removed"`), Value: rmPostRecord("temporary")},
 	}})
 	request("repo.deleteRecord", ComAtprotoRepoDeleteRecordInput{Repo: account.Did, Collection: write.Collection, Rkey: "removed"})
 	staged := mustRepoActor(t, s, account.Did)

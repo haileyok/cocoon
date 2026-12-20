@@ -128,6 +128,18 @@ space grants in plain language.
 Password sessions can also write and read the account's own space repos, as in
 the reference.
 
+## Takedowns
+
+After a takedown, the account can sign in with `allowTakendown` to list its
+spaces (`listSpaces`) and export its own records and blobs, including those
+in spaces someone else governs. It can export metadata only for spaces it
+governs. It can't browse records, write, manage spaces or mint delegation
+tokens. Other members can't read the account's space repos.
+
+A taken-down or deactivated space authority stops issuing credentials and
+listing writers (`RepoTakendown`, `RepoDeactivated`), but keeps accepting
+repo update notifications.
+
 ## Where Cocoon differs from the reference
 
 - **No app passwords.** Cocoon has none, so the reference's app-password
@@ -136,14 +148,8 @@ the reference.
   bundled schemas. Cocoon has no lexicon catalog, so a validated space write
   always reports `unknown`, and `validate: true` refuses it. Every space
   collection in the reference's tests behaves the same way.
-- **Takedowns.** A taken-down account's space repos aren't served and it
-  can't write, manage its spaces or mint delegation tokens, as in the
-  reference. A taken-down or deactivated space authority stops issuing
-  credentials and listing writers (`RepoTakendown`, `RepoDeactivated`), but
-  keeps accepting repo update notifications. A taken-down account exports its
-  own spaces with its usual session, since Cocoon has no `allowTakendown`
-  sessions. Cocoon does not accept its admin password on the space read
-  methods.
+- **Admin access.** Cocoon does not accept its admin password on the space
+  read methods.
 - **One retry worker.** The reference elects a notification retry worker and
   leases spaces migration rows to several publishers. Cocoon runs each once in
   process. The worker also resends syncer notices (deletion and registration
