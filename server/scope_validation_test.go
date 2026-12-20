@@ -66,27 +66,41 @@ func TestParRejectsMalformedScope(t *testing.T) {
 }
 
 func TestParRejectsUnresolvableInclude(t *testing.T) {
-	s := newTestServer(t)
-	attachOauthProvider(t, s)
-	s.scopeResolver = stubResolver{valid: map[string]bool{"site.standard.authFull": true}}
+	for _, scope := range []string{
+		"atproto include:earth.cirrus.check.invalidnonexistentpermissionset",
+		"atproto include?nsid=earth.cirrus.check.invalidnonexistentpermissionset",
+	} {
+		t.Run(scope, func(t *testing.T) {
+			s := newTestServer(t)
+			attachOauthProvider(t, s)
+			s.scopeResolver = stubResolver{valid: map[string]bool{"site.standard.authFull": true}}
 
-	code, body := postPar(t, s, "atproto include:earth.cirrus.check.invalidnonexistentpermissionset")
-	if code != 400 {
-		t.Fatalf("expected 400 for unresolvable include, got %d (%v)", code, body)
-	}
-	if body["error"] != "invalid_scope" {
-		t.Fatalf("expected error invalid_scope, got %q", body["error"])
+			code, body := postPar(t, s, scope)
+			if code != 400 {
+				t.Fatalf("expected 400 for unresolvable include %q, got %d (%v)", scope, code, body)
+			}
+			if body["error"] != "invalid_scope" {
+				t.Fatalf("expected error invalid_scope, got %q", body["error"])
+			}
+		})
 	}
 }
 
 func TestParAcceptsResolvableInclude(t *testing.T) {
-	s := newTestServer(t)
-	attachOauthProvider(t, s)
-	s.scopeResolver = stubResolver{valid: map[string]bool{"site.standard.authFull": true}}
+	for _, scope := range []string{
+		"atproto include:site.standard.authFull",
+		"atproto include?nsid=site.standard.authFull",
+	} {
+		t.Run(scope, func(t *testing.T) {
+			s := newTestServer(t)
+			attachOauthProvider(t, s)
+			s.scopeResolver = stubResolver{valid: map[string]bool{"site.standard.authFull": true}}
 
-	code, body := postPar(t, s, "atproto include:site.standard.authFull")
-	if code != 201 {
-		t.Fatalf("expected 201 for resolvable include, got %d (%v)", code, body)
+			code, body := postPar(t, s, scope)
+			if code != 201 {
+				t.Fatalf("expected 201 for resolvable include %q, got %d (%v)", scope, code, body)
+			}
+		})
 	}
 }
 
