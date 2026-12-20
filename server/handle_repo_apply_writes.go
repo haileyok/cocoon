@@ -6,11 +6,28 @@ import (
 	"fmt"
 	"github.com/Azure/go-autorest/autorest/to"
 
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 )
+
+// Only an omitted key asks the server to generate one. JSON null, like
+// an empty string, leaves key empty and fails record key validation.
+func parseRepoRecordKey(raw json.RawMessage) (*string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var key string
+	if err := json.Unmarshal(raw, &key); err != nil {
+		return nil, err
+	}
+	if _, err := syntax.ParseRecordKey(key); err != nil {
+		return nil, err
+	}
+	return &key, nil
+}
 
 func parseRepoSwap(raw json.RawMessage, nullable bool) (*cid.Cid, error) {
 	if len(raw) == 0 {
@@ -37,14 +54,14 @@ func parseRepoSwap(raw json.RawMessage, nullable bool) (*cid.Cid, error) {
 type ComAtprotoRepoApplyWritesInput struct {
 	Repo       string                          `json:"repo" validate:"required,atproto-did"`
 	Validate   *bool                           `json:"validate,omitempty"`
-	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes"`
+	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes" validate:"min=1"`
 	SwapCommit json.RawMessage                 `json:"swapCommit,omitempty"`
 }
 
 type ComAtprotoRepoApplyWritesItem struct {
 	Type       string          `json:"$type"`
 	Collection string          `json:"collection"`
-	Rkey       string          `json:"rkey"`
+	Rkey       json.RawMessage `json:"rkey,omitempty"`
 	Value      *MarshalableMap `json:"value,omitempty"`
 }
 
@@ -60,7 +77,7 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 	var req ComAtprotoRepoApplyWritesInput
 	if err := e.Bind(&req); err != nil {
 		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+		return helpers.InputError(e, nil)
 	}
 
 	if err := e.Validate(req); err != nil {
@@ -82,10 +99,28 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 
 	ops := make([]Op, 0, len(req.Writes))
 	for _, item := range req.Writes {
+		kind := OpType(item.Type)
+		rkey, err := parseRepoRecordKey(item.Rkey)
+		if err != nil || (rkey == nil && kind != OpTypeCreate) {
+			return helpers.InputError(e, nil)
+		}
+		switch kind {
+		case OpTypeCreate, OpTypeUpdate:
+			if _, err := syntax.ParseNSID(item.Collection); err != nil || item.Value == nil {
+				return helpers.InputError(e, nil)
+			}
+		case OpTypeDelete:
+			// Older repos may contain collections that aren't valid NSIDs.
+			if item.Collection == "" {
+				return helpers.InputError(e, nil)
+			}
+		default:
+			return helpers.InputError(e, nil)
+		}
 		ops = append(ops, Op{
-			Type:       OpType(item.Type),
+			Type:       kind,
 			Collection: item.Collection,
-			Rkey:       &item.Rkey,
+			Rkey:       rkey,
 			Record:     item.Value,
 		})
 	}
