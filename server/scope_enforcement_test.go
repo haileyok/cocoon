@@ -271,9 +271,9 @@ func TestRepoWriteBatchAuthorization(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := importState(t, s, account.Did)
-			body := ComAtprotoRepoApplyWritesInput{Repo: account.Did, Writes: []ComAtprotoRepoApplyWritesItem{
-				{Type: tc.first.String(), Collection: "app.bsky.feed.post", Rkey: tc.firstKey, Value: rmPostRecord("first")},
-				{Type: OpTypeCreate.String(), Collection: "app.bsky.feed.post", Rkey: tc.secondKey, Value: rmPostRecord("second")},
+			body := map[string]any{"repo": account.Did, "writes": []map[string]any{
+				{"$type": tc.first, "collection": "app.bsky.feed.post", "rkey": tc.firstKey, "value": rmPostRecord("first")},
+				{"$type": OpTypeCreate, "collection": "app.bsky.feed.post", "rkey": tc.secondKey, "value": rmPostRecord("second")},
 			}}
 			payload, err := json.Marshal(body)
 			if err != nil {

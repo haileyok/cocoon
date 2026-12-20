@@ -28,7 +28,7 @@ func (s *Server) handleDeleteRecord(e echo.Context) error {
 	var req ComAtprotoRepoDeleteRecordInput
 	if err := e.Bind(&req); err != nil {
 		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+		return helpers.InputError(e, nil)
 	}
 
 	if err := e.Validate(req); err != nil {
