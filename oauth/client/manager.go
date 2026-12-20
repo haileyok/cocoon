@@ -356,13 +356,9 @@ func validateAndParseMetadata(clientId string, b []byte) (*Metadata, error) {
 		switch true {
 		case u.Hostname() == "localhost":
 			return nil, errors.New("loopback redirect uri is not allowed (use explicit ips instead)")
-		case u.Hostname() == "127.0.0.1", u.Hostname() == "[::1]":
+		case u.Hostname() == "127.0.0.1", u.Hostname() == "::1":
 			if metadata.ApplicationType != "native" {
 				return nil, errors.New("loopback redirect uris are only allowed for native apps")
-			}
-
-			if u.Port() != "" {
-				// reference impl doesn't do anything with this?
 			}
 
 			if u.Scheme != "http" {
