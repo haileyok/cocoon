@@ -264,12 +264,9 @@ func TestFailedCheckKeepsAnswer(t *testing.T) {
 // An imported record can have the bytes of one of the repo's tree nodes, of now or
 // of later. Its block is still needed when one of the two goes.
 func TestRecordsThatAreTreeNodes(t *testing.T) {
-	eachDatabase(t, func(t *testing.T, backend string, newServer func(*testing.T) *Server) {
-		seeds := uint64(12)
-		if backend == "postgres" {
-			seeds = 4
-		}
-		recordsThatAreTreeNodes(t, seeds, newServer, nil)
+	eachDatabase(t, func(t *testing.T, _ string, newServer func(*testing.T) *Server) {
+		// The first four seeds alone can miss "both go".
+		recordsThatAreTreeNodes(t, 12, newServer, nil)
 	})
 }
 
