@@ -39,6 +39,7 @@ func verifyCommitEvent(t *testing.T, acct *testAccount, evt *comatproto.SyncSubs
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer verifier.Close()
 	if _, err := verifier.VerifyCommit(context.Background(), evt); err != nil {
 		t.Fatalf("atmos VerifyCommit: %v", err)
 	}

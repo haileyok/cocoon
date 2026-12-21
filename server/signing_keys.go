@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	atcrypto "github.com/jcalabro/atmos/crypto"
 )
@@ -106,8 +107,19 @@ func (k *signingKeys) put(did string, key *atcrypto.K256PrivateKey) {
 	k.recent[strings.Clone(did)] = key
 	if !k.timed {
 		k.timed = true
-		time.AfterFunc(signingKeyIdle, k.turn)
+		k.turnLater()
 	}
+}
+
+// turnLater doesn't keep k in memory, nor the server that it is part of: a test's
+// server would otherwise stay for minutes after the test.
+func (k *signingKeys) turnLater() {
+	later := weak.Make(k)
+	time.AfterFunc(signingKeyIdle, func() {
+		if k := later.Value(); k != nil {
+			k.turn()
+		}
+	})
 }
 
 // turn drops what wasn't used since the turn before.
@@ -116,7 +128,7 @@ func (k *signingKeys) turn() {
 	defer k.mu.Unlock()
 	k.older, k.recent = k.recent, nil
 	if k.timed = len(k.older) > 0; k.timed {
-		time.AfterFunc(signingKeyIdle, k.turn)
+		k.turnLater()
 	}
 }
 

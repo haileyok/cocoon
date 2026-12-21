@@ -1329,6 +1329,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	routines.Go(func() { s.accountDeletionRoutine(routinesCtx) })
 	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
 	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
+	routines.Go(func() { s.evtpersister.cleanupRoutine(routinesCtx) })
 	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
 	routines.Go(func() { s.unpackRoutine(routinesCtx) })
 	routines.Go(func() { s.walSyncRoutine(routinesCtx) })

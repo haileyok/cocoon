@@ -76,6 +76,7 @@ func TestFirehoseConsumersVerifyNewStream(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer verifier.Close()
 		client, err := streaming.NewClient(streaming.Options{URL: url, Cursor: gt.Some(cursor), Verifier: gt.Some(verifier), Parallelism: gt.Some(1)})
 		if err != nil {
 			t.Fatal(err)

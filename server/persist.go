@@ -16,6 +16,8 @@ import (
 	"github.com/haileyok/cocoon/models"
 )
 
+const eventCleanupInterval = time.Hour
+
 type DbPersister struct {
 	Db *gorm.DB
 
@@ -79,8 +81,6 @@ func NewDbPersister(db *gorm.DB, retention time.Duration) (*DbPersister, error) 
 		}
 		p.syncs = synchronous >= 2
 	}
-
-	go p.cleanupRoutine()
 
 	return p, nil
 }
@@ -421,12 +421,18 @@ func (p *DbPersister) dropDidIndex(ctx context.Context) error {
 	return nil
 }
 
-func (p *DbPersister) cleanupRoutine() {
-	ticker := time.NewTicker(time.Hour)
+// cleanupRoutine prunes old events every hour, until ctx ends.
+func (p *DbPersister) cleanupRoutine(ctx context.Context) {
+	ticker := time.NewTicker(eventCleanupInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		_ = p.pruneExpired(context.Background(), time.Now())
+	for {
+		select {
+		case <-ticker.C:
+			_ = p.pruneExpired(ctx, time.Now())
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 
