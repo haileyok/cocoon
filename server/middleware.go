@@ -227,7 +227,7 @@ func refuseOauthRequest(e echo.Context, code, description string) error {
 // takendownSessionAllowed lists what a taken-down account's restricted
 // session may call: the methods the reference PDS opens to its
 // com.atproto.takendown auth scope that cocoon serves. They cover leaving
-// (export the repo, space repos and blobs, sign a PLC operation, mint a
+// (export the repo, spaces and blobs, sign a PLC operation, mint a
 // createAccount token, deactivate), reading preferences, and reporting or
 // appealing.
 //
@@ -247,8 +247,8 @@ func takendownSessionAllowed(e echo.Context) bool {
 		"/xrpc/com.atproto.space.listSpaces",
 		"/xrpc/com.atproto.space.exportSpaceMeta",
 		"/xrpc/com.atproto.space.getRepo",
-		"/xrpc/com.atproto.space.listBlobs",
 		"/xrpc/com.atproto.space.getBlob",
+		"/xrpc/com.atproto.space.listBlobs",
 		"/xrpc/app.bsky.actor.getPreferences":
 		return true
 	case "/xrpc/*":

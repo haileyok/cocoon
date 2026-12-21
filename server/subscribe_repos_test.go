@@ -188,40 +188,6 @@ func readWSFrame(t *testing.T, c *websocket.Conn) wsFrame {
 	return decodeWSFrame(t, data)
 }
 
-// readWSFrameEmitting reads one frame while emitting account events until it
-// arrives. A consumer that live-tails (no cursor, or a cursor nothing is
-// replayed after) only sees events broadcast after the handler registers its
-// subscription, so a single event emitted right after the dial can be lost.
-func readWSFrameEmitting(t *testing.T, s *Server, c *websocket.Conn) wsFrame {
-	t.Helper()
-	if err := c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		t.Fatalf("set read deadline: %v", err)
-	}
-	type result struct {
-		data []byte
-		err  error
-	}
-	read := make(chan result, 1)
-	go func() {
-		_, data, err := c.ReadMessage()
-		read <- result{data, err}
-	}()
-
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		emitAccountEvent(s)
-		select {
-		case res := <-read:
-			if res.err != nil {
-				t.Fatalf("read message: %v", res.err)
-			}
-			return decodeWSFrame(t, res.data)
-		case <-tick.C:
-		}
-	}
-}
-
 func decodeWSFrame(t *testing.T, data []byte) wsFrame {
 	t.Helper()
 	r := bytes.NewReader(data)
@@ -271,12 +237,16 @@ func emitAccountEvent(s *Server) {
 // A timed-out read leaves a gorilla connection permanently failed (reading it
 // again panics), so this makes a single read under one deadline while events
 // keep being emitted until it returns.
-func awaitFirstEvent(t *testing.T, s *Server, c *websocket.Conn) {
+func awaitFirstEvent(t *testing.T, s *Server, c *websocket.Conn) wsFrame {
 	t.Helper()
-	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if err := c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	var data []byte
 	read := make(chan error, 1)
 	go func() {
-		_, _, err := c.ReadMessage()
+		var err error
+		_, data, err = c.ReadMessage()
 		read <- err
 	}()
 
@@ -287,9 +257,9 @@ func awaitFirstEvent(t *testing.T, s *Server, c *websocket.Conn) {
 		select {
 		case err := <-read:
 			if err != nil {
-				t.Fatalf("client never received an event; harness broken: %v", err)
+				t.Fatalf("read first subscription frame: %v", err)
 			}
-			return
+			return decodeWSFrame(t, data)
 		case <-tick.C:
 		}
 	}
@@ -840,7 +810,9 @@ func TestSubscribeReposNoCursorIsSilent(t *testing.T) {
 	c := dialSubscribeRepos(t, url, nil)
 	defer c.Close()
 
-	f := readWSFrameEmitting(t, s, c)
+	// The handshake can finish before the subscription starts. Without a
+	// cursor there's no replay, so a single early event can be missed.
+	f := awaitFirstEvent(t, s, c)
 	if f.header.Op == events.EvtKindErrorFrame {
 		t.Fatalf("cursorless consumer was refused: %+v", f.decodeError(t))
 	}
@@ -863,9 +835,27 @@ func TestSubscribeReposEmptyStoreServesNoCursorNotice(t *testing.T) {
 	c := dialSubscribeRepos(t, url, &cursor)
 	defer c.Close()
 
-	f := readWSFrameEmitting(t, s, c)
+	// Emit only once the handler has checked the cursor against the store,
+	// which it does before counting the relay as connected. An event stored
+	// earlier would make the store non-empty, and the notice would be correct.
+	deadline := time.Now().Add(10 * time.Second)
+	for gaugeRelaysConnected(t) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("handler never started streaming")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	emitAccountEvent(s)
+
+	f := readWSFrame(t, c)
 	if f.header.Op == events.EvtKindErrorFrame {
 		t.Fatalf("first-ever consumer was refused on an empty store: %+v", f.decodeError(t))
+	}
+	if f.header.Op == events.EvtKindMessage && f.header.MsgType == "#info" {
+		t.Fatalf("first-ever consumer was sent #info %q on an empty store", f.decodeInfo(t).Name)
+	}
+	if f.header.Op != events.EvtKindMessage || f.header.MsgType != "#account" {
+		t.Fatalf("frame = {op:%d t:%q}, want the live #account event", f.header.Op, f.header.MsgType)
 	}
 }
 
@@ -1014,7 +1004,7 @@ func TestSubscribeReposRejectsNonIntegerCursor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dial: %v", err)
 		}
-		f := readWSFrameEmitting(t, s, c)
+		f := awaitFirstEvent(t, s, c)
 		if f.header.Op != events.EvtKindErrorFrame {
 			t.Fatalf("cursor=%s: frame {op:%d t:%q}, want an error frame", cursor, f.header.Op, f.header.MsgType)
 		}

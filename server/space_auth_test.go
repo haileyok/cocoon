@@ -23,6 +23,7 @@ package server
 // 'lets an admin read a taken-down repo' is in space_admin_read_test.go.
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -637,7 +638,8 @@ func TestSpaceAuthTakedowns(t *testing.T) {
 		// A takedown covers everything the account holds, permissioned data
 		// included.
 		sp := createSpace(t, r.alice, spaceOpts{members: []*actor{r.dan, r.carol}})
-		mustOK(t, doWrite(r.dan, sp, writeOpts{text: "before takedown"}))
+		blob, cid := spaceBlobsUpload(t, r.dan, []byte{1, 2, 3})
+		mustOK(t, doWrite(r.dan, sp, writeOpts{record: spaceBlobsRecord("before takedown", blob)}))
 
 		cred := credentialFor(t, r.carol, r.pds1, sp)
 		readOps := func() xres {
@@ -647,8 +649,19 @@ func TestSpaceAuthTakedowns(t *testing.T) {
 			t.Fatal("expected one op")
 		}
 
+		exports := map[string]map[string]string{
+			"com.atproto.space.getRepo":   {"space": sp, "repo": r.dan.did},
+			"com.atproto.space.listBlobs": {"space": sp, "repo": r.dan.did},
+			"com.atproto.space.getBlob":   {"space": sp, "repo": r.dan.did, "cid": cid},
+		}
+		for method, params := range exports {
+			mustOK(t, cred.get(t, r.pds1, method, params))
+		}
 		takedown(t, r.dan, true)
 		expectErr(t, readOps(), 400, "RepoTakendown")
+		for method, params := range exports {
+			expectErr(t, cred.get(t, r.pds1, method, params), 400, "RepoTakendown")
+		}
 		takedown(t, r.dan, false)
 
 		// Gated, not deleted.
@@ -659,40 +672,64 @@ func TestSpaceAuthTakedowns(t *testing.T) {
 
 	t.Run("lets a taken-down account export its spaces", func(t *testing.T) {
 		josie := r.pds1.createActor("josie")
-		other := createSpace(t, r.alice, spaceOpts{skey: "josies", members: []*actor{josie, r.dan}})
-		mustOK(t, doWrite(r.dan, other, writeOpts{}))
 		sp := createSpace(t, josie, spaceOpts{})
-		blob, blobCid := spaceBlobsUpload(t, josie, []byte{4, 5, 6})
-		mustOK(t, doWrite(josie, sp, writeOpts{record: spaceBlobsRecord("hi", blob)}))
+		data := []byte{4, 5, 6}
+		blob, blobCid := spaceBlobsUpload(t, josie, data)
+		mustOK(t, doWrite(josie, sp, writeOpts{rkey: "note", record: spaceBlobsRecord("hi", blob)}))
+		other := createSpace(t, r.alice, spaceOpts{skey: "josies", members: []*actor{josie}})
+		mustOK(t, doWrite(r.alice, other, writeOpts{text: "private"}))
+		mustOK(t, doWrite(josie, other, writeOpts{text: "guest"}))
+
+		// A session that outlived the takedown reaches nothing.
+		params := map[string]string{"space": sp, "repo": josie.did}
+		takedown(t, josie, true)
+		expectErr(t, josie.get("com.atproto.space.listRecords", params), 400, "RepoTakendown")
+		authExpectMsg(t, doWrite(josie, sp, writeOpts{text: "no"}), 401, "AccountTakedown", "taken down")
+		takedown(t, josie, false)
 
 		// A takedown ends the account's sessions. It signs in again for one
 		// that may do little more than export what it holds.
-		takedown(t, josie, true)
-		defer takedown(t, josie, false)
-		before := *josie
-		josie.access = mustOK(t, r.pds1.post("com.atproto.server.createSession",
-			map[string]any{"identifier": "josie.test", "password": "correct-horse-battery-staple", "allowTakendown": true}, nil)).str("accessJwt")
-		params := map[string]string{"space": sp, "repo": josie.did}
-		if got := mustOK(t, josie.get("com.atproto.space.listSpaces", nil)).list("spaces"); len(got) != 1 || got[0]["space"] != sp {
-			t.Fatalf("listSpaces: %+v", got)
+		setTakedown(t, r.pds1.s, josie.did, true, "")
+		expectErr(t, josie.get("com.atproto.space.listSpaces", nil), 401, "AccountTakedown")
+		sess := mustOK(t, r.pds1.post("com.atproto.server.createSession", map[string]any{
+			"identifier": josie.did, "password": josie.password, "allowTakendown": true,
+		}, nil))
+		josie.access = sess.str("accessJwt")
+
+		listed := mustOK(t, josie.get("com.atproto.space.listSpaces", nil))
+		if len(listed.list("spaces")) != 2 || recordsListedSpace(listed, sp) == nil || recordsListedSpace(listed, other) == nil {
+			t.Fatalf("listSpaces: %s", listed.raw)
 		}
-		mustOK(t, josie.get("com.atproto.space.exportSpaceMeta", map[string]string{"space": sp}))
-		mustOK(t, josie.get("com.atproto.space.getRepo", params))
+		migrationExportSpaceMeta(t, josie, sp)
+		for uri, text := range map[string]string{sp: "hi", other: "guest"} {
+			archive, err := space.ReadRepoStar(bytes.NewReader(migrationGetRepo(t, josie, uri)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := archive.Next()
+			if err != nil || record.Record["text"] != text {
+				t.Fatalf("getRepo %s: got %v, %v", uri, record, err)
+			}
+			if _, err := archive.Next(); err != io.EOF {
+				t.Fatalf("expected one record in %s and a matching commit, got %v", uri, err)
+			}
+		}
 		if cids := mustOK(t, josie.get("com.atproto.space.listBlobs", params)).body["cids"]; fmt.Sprint(cids) != "["+blobCid+"]" {
 			t.Fatalf("listBlobs: %v", cids)
 		}
-		mustOK(t, josie.get("com.atproto.space.getBlob", map[string]string{"space": sp, "repo": josie.did, "cid": blobCid}))
+		got := mustOK(t, josie.get("com.atproto.space.getBlob", map[string]string{"space": sp, "repo": josie.did, "cid": blobCid}))
+		if !bytes.Equal(got.raw, data) {
+			t.Fatalf("getBlob: got %v, want %v", got.raw, data)
+		}
 
-		// Nothing beyond export, and nobody else's repo.
-		expectErr(t, josie.get("com.atproto.space.getRepo", map[string]string{"space": other, "repo": r.dan.did}), 400, "RepoNotFound")
+		// Nothing beyond exporting the account's own data.
+		expectErr(t, josie.get("com.atproto.space.getRepo", map[string]string{"space": other, "repo": r.alice.did}), 400, "RepoNotFound")
+		expectErr(t, josie.get("com.atproto.space.exportSpaceMeta", map[string]string{"space": other}), 400, "NotAuthorized")
+		expectErr(t, josie.get("com.atproto.space.getRecord", map[string]string{"space": sp, "repo": josie.did, "collection": testCollection, "rkey": "note"}), 400, "InvalidToken")
 		for _, nsid := range []string{"listRecords", "listRepoOps", "getLatestCommit", "getDelegationToken", "getSpace"} {
 			authExpectMsg(t, josie.get("com.atproto.space."+nsid, params), 400, "InvalidToken", "Bad token scope")
 		}
 		authExpectMsg(t, doWrite(josie, sp, writeOpts{text: "no"}), 400, "InvalidToken", "Bad token scope")
-
-		// A full session of a taken-down account reaches no further.
-		expectErr(t, before.get("com.atproto.space.listRecords", params), 400, "RepoTakendown")
-		authExpectMsg(t, doWrite(&before, sp, writeOpts{text: "no"}), 401, "AccountTakedown", "taken down")
 	})
 
 	t.Run("refuses a space record as a takedown subject", func(t *testing.T) {

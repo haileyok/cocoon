@@ -241,25 +241,28 @@ func normalizeMIMEPattern(pattern string) (string, error) {
 	return strings.ToLower(mediaType), nil
 }
 
-func resolveAttr(resource, raw, positional string, hasPositional bool, params url.Values) (string, error) {
-	named := params["attr"]
-	if hasPositional && positional != "" {
+func resolveSingleParam(resource, param, raw, positional string, hasPositional bool, params url.Values) (string, error) {
+	named := params[param]
+	if hasPositional {
 		if len(named) > 0 {
-			return "", fmt.Errorf("%s scope %q must not specify attr both positionally and as a parameter", resource, raw)
+			return "", fmt.Errorf("%s scope %q must not specify %s both positionally and as a parameter", resource, raw, param)
+		}
+		if positional == "" {
+			return "", fmt.Errorf("%s scope %q requires %s", resource, raw, param)
 		}
 		return positional, nil
 	}
 	if len(named) > 1 {
-		return "", fmt.Errorf("%s scope %q must specify a single attr", resource, raw)
+		return "", fmt.Errorf("%s scope %q must specify a single %s", resource, raw, param)
 	}
 	if len(named) == 0 || named[0] == "" {
-		return "", fmt.Errorf("%s scope %q requires an attribute", resource, raw)
+		return "", fmt.Errorf("%s scope %q requires %s", resource, raw, param)
 	}
 	return named[0], nil
 }
 
 func parseAccount(raw, positional string, hasPositional bool, params url.Values) (*Scope, error) {
-	attr, err := resolveAttr(ResourceAccount, raw, positional, hasPositional, params)
+	attr, err := resolveSingleParam(ResourceAccount, "attr", raw, positional, hasPositional, params)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +284,7 @@ func parseAccount(raw, positional string, hasPositional bool, params url.Values)
 }
 
 func parseIdentity(raw, positional string, hasPositional bool, params url.Values) (*Scope, error) {
-	attr, err := resolveAttr(ResourceIdentity, raw, positional, hasPositional, params)
+	attr, err := resolveSingleParam(ResourceIdentity, "attr", raw, positional, hasPositional, params)
 	if err != nil {
 		return nil, err
 	}
@@ -292,15 +295,9 @@ func parseIdentity(raw, positional string, hasPositional bool, params url.Values
 }
 
 func parseInclude(raw, positional string, hasPositional bool, params url.Values) (*Scope, error) {
-	nsid := positional
-	if named, ok := params["nsid"]; ok {
-		if hasPositional || len(named) != 1 {
-			return nil, fmt.Errorf("include scope %q must specify a single nsid", raw)
-		}
-		nsid = named[0]
-	}
-	if nsid == "" {
-		return nil, fmt.Errorf("include scope %q requires an nsid", raw)
+	nsid, err := resolveSingleParam(ResourceInclude, "nsid", raw, positional, hasPositional, params)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := atmos.ParseNSID(nsid); err != nil {
 		return nil, fmt.Errorf("include scope %q has invalid nsid %q: %w", raw, nsid, err)

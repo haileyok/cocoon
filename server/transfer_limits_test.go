@@ -197,7 +197,7 @@ func TestServedStack(t *testing.T) {
 		t.Fatalf("%v: %d %s", err, resp.StatusCode, answer)
 	}
 	defer c.Close()
-	if frame := readWSFrameEmitting(t, s, c); frame.header.MsgType != "#account" {
+	if frame := awaitFirstEvent(t, s, c); frame.header.MsgType != "#account" {
 		t.Fatalf("got %+v", frame.header)
 	}
 }

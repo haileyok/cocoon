@@ -137,16 +137,21 @@ space grants in plain language.
 Password sessions can also write and read the account's own space repos, as in
 the reference. Sessions begun with an app password can't use spaces at all.
 
+## Takedowns
+
+A takedown ends the account's sessions. The account can then sign in with
+`allowTakendown` to list its spaces (`listSpaces`) and export its own records
+and blobs, including those in spaces someone else governs. It can export
+metadata only for spaces it governs. It can't browse records, write, manage
+spaces or mint delegation tokens. Other members can't read the account's space
+repos.
+
+A taken-down or deactivated space authority stops issuing credentials and
+listing writers (`RepoTakendown`, `RepoDeactivated`), but keeps accepting
+repo update notifications.
+
 ## Where Cocoon differs from the reference
 
-- **Takedowns.** A taken-down account's space repos aren't served and it
-  can't write, manage its spaces or mint delegation tokens, as in the
-  reference. A taken-down or deactivated space authority stops issuing
-  credentials and listing writers (`RepoTakendown`, `RepoDeactivated`), but
-  keeps accepting repo update notifications. A takedown ends the account's
-  sessions. It can still export its spaces: a session created with
-  `allowTakendown` may call `listSpaces`, `exportSpaceMeta`, `getRepo`,
-  `listBlobs` and `getBlob` for its own repos.
 - **One retry worker.** The reference elects a notification retry worker and
   leases spaces migration rows to several publishers. Cocoon runs each once in
   process. The worker also resends syncer notices (deletion and registration
