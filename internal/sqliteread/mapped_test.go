@@ -950,7 +950,10 @@ func TestMappingNeverLies(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := openForever(t, path, os.O_RDWR)
-	ctx, stop := context.WithTimeout(t.Context(), 2*time.Second)
+	// It goes on for two seconds, and then until enough has happened: a busy
+	// machine with few cores needs longer.
+	start := time.Now()
+	ctx, stop := context.WithTimeout(t.Context(), time.Minute)
 	defer stop()
 	some := NewQuery("SELECT k, v FROM t WHERE k BETWEEN ? AND ? ORDER BY k")
 	const rows = 3000
@@ -1045,7 +1048,14 @@ func TestMappingNeverLies(t *testing.T) {
 	})
 	var m *Mapping
 	mappings, failed := 0, 0
+	enough := func() bool {
+		return right.Load() > 0 && rightLongs.Load() > 0 && refusedLongs.Load() > 0 && ended.Load() > 0 && broken.Load() > 0 && failed >= 10 && back.Load() >= 100
+	}
 	for ctx.Err() == nil {
+		if time.Since(start) > 2*time.Second && enough() {
+			stop()
+			break
+		}
 		if m == nil || m.failed() {
 			if m != nil {
 				failed++
@@ -1071,8 +1081,8 @@ func TestMappingNeverLies(t *testing.T) {
 	if wrong.Load() > 0 {
 		t.Errorf("%d answers were wrong", wrong.Load())
 	}
-	if right.Load() == 0 || rightLongs.Load() == 0 || refusedLongs.Load() == 0 || ended.Load() == 0 || broken.Load() == 0 || failed < 10 || back.Load() < 100 {
-		t.Error("too little happened")
+	if !enough() {
+		t.Errorf("too little happened in %s", time.Since(start).Round(time.Millisecond))
 	}
 }
 
