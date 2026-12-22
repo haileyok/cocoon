@@ -28,14 +28,21 @@ func unresolvedLexicon(code, nsid string, cause error) error {
 // When no resolver is configured there is nothing to check against. Scopes
 // must already have been filtered by scopes.FilterSupported.
 //
-// Every concrete space type a scope names, directly or through an include:
-// set, must resolve to a valid space type declaration, as the reference
-// requires before it shows the consent screen: the declaration's name is what
-// the user is asked to approve, and a bare grant takes its collections from it.
+// A bare space grant, one that names no collections, takes them from its
+// type's declaration when the token is issued. So every concrete space type
+// granted bare, directly or through an include: set, must resolve to a valid
+// declaration, as the reference requires before it shows the consent screen.
+//
+// A grant that names its collections takes nothing from the declaration. The
+// reference looks it up for the consent screen only and goes on without it
+// (getSpacesFromPermissions in bluesky-social/atproto
+// packages/oauth/oauth-provider/src/lexicon/lexicon-manager.ts), so it is not
+// looked up here: an app whose space type is not published can sign in by
+// naming what it writes.
 func (s *Server) validateRequestedScopes(ctx context.Context, scope string) error {
 	ctx, cancel := context.WithTimeout(ctx, scopeLookupTime)
 	defer cancel()
-	spaceTypes := map[string]bool{}
+	bareTypes := map[string]bool{}
 	for _, raw := range strings.Fields(scope) {
 		sc, err := scopes.Parse(raw)
 		if err != nil {
@@ -43,8 +50,8 @@ func (s *Server) validateRequestedScopes(ctx context.Context, scope string) erro
 		}
 		switch sc.Resource {
 		case scopes.ResourceSpace:
-			if sc.Space != nil {
-				spaceTypes[sc.Space.Type] = true
+			if sc.Space != nil && !sc.Space.HasCollections() {
+				bareTypes[sc.Space.Type] = true
 			}
 		case scopes.ResourceInclude:
 			if s.scopeResolver == nil {
@@ -67,7 +74,9 @@ func (s *Server) validateRequestedScopes(ctx context.Context, scope string) erro
 				// One set at a time, so that their types aren't all in memory at once.
 				setTypes := make(map[string]bool, len(perms))
 				for _, p := range perms {
-					setTypes[p.Type] = true
+					if !p.HasCollections() {
+						setTypes[p.Type] = true
+					}
 				}
 				if err := s.validateSpaceTypes(ctx, setTypes); err != nil {
 					return err
@@ -76,7 +85,7 @@ func (s *Server) validateRequestedScopes(ctx context.Context, scope string) erro
 		}
 	}
 
-	return s.validateSpaceTypes(ctx, spaceTypes)
+	return s.validateSpaceTypes(ctx, bareTypes)
 }
 
 // validateSpaceTypes checks that each concrete space type resolves to a valid

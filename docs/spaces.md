@@ -131,8 +131,10 @@ Apps reach space data through `space:` scopes, for example
 means the user's own spaces. A grant with no collection permits no writes,
 and `read` covers whole-space reads while `read_self` covers only the user's
 own repo. When a token is issued, a bare `space:<type>` grant gains the
-collections the type's lexicon declaration lists. The consent page describes
-space grants in plain language.
+collections the type's lexicon declaration lists, so a sign-in that asks for
+one is refused when that declaration can't be resolved. A grant that names its
+collections needs no published declaration. The consent page describes space
+grants in plain language.
 
 Password sessions can also write and read the account's own space repos, as in
 the reference. Sessions begun with an app password can't use spaces at all.
