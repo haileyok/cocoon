@@ -28,6 +28,7 @@ func newSpaceTypeServer(t *testing.T) *Server {
 	s.scopeResolver = fakeSpaceSets{
 		"my.bulletin.permissions": {scopes.ParseSpacePermission("space:my.bulletin.board?skey=self")},
 		"my.bulletin.unknown":     {scopes.ParseSpacePermission("space:my.bulletin.missing")},
+		"my.bulletin.named":       {scopes.ParseSpacePermission("space:my.bulletin.missing?collection=my.bulletin.post")},
 		"my.bulletin.anytype":     {scopes.ParseSpacePermission("space:*?authority=*")},
 	}
 	s.spaceTypes = declaredSpaceTypes{
@@ -37,16 +38,19 @@ func newSpaceTypeServer(t *testing.T) *Server {
 }
 
 // The reference answers invalid_scope ("Unable to retrieve space
-// declarations") when a requested space type has no usable declaration, rather
-// than letting the sign-in proceed with a grant that can't write anything.
+// declarations") when a bare grant's space type has no usable declaration,
+// rather than letting the sign-in proceed with a grant that can't write
+// anything. A type that is granted bare once needs its declaration, whatever
+// the other grants of it name.
 func TestParRejectsUnresolvableSpaceType(t *testing.T) {
 	t.Parallel()
 	s := newSpaceTypeServer(t)
 
 	for name, scope := range map[string]string{
 		"bare":                     "atproto space:my.bulletin.missing",
-		"names collections":        "atproto space:my.bulletin.missing?collection=my.bulletin.post",
+		"bare and named":           "atproto space:my.bulletin.missing?collection=my.bulletin.post space:my.bulletin.missing?skey=self",
 		"through a permission set": "atproto include:my.bulletin.unknown",
+		"bare beside a named set":  "atproto include:my.bulletin.named space:my.bulletin.missing",
 	} {
 		code, body := postPar(t, s, scope)
 		if code != 400 || body["error"] != "invalid_scope" {
@@ -69,6 +73,27 @@ func TestParAcceptsResolvableSpaceType(t *testing.T) {
 		"through a permission set": "atproto include:my.bulletin.permissions",
 		"wildcard type":            "atproto space:*?authority=*",
 		"wildcard in a set":        "atproto include:my.bulletin.anytype",
+	} {
+		if code, body := postPar(t, s, scope); code != 201 {
+			t.Errorf("%s: expected 201, got %d (%v)", name, code, body)
+		}
+	}
+}
+
+// A grant that names its collections takes nothing from the declaration: the
+// reference looks it up for the consent screen only and goes on without it
+// (getSpacesFromPermissions in bluesky-social/atproto
+// packages/oauth/oauth-provider/src/lexicon/lexicon-manager.ts). An app whose
+// space type is not published can still sign in by naming what it writes.
+func TestParAcceptsUnresolvableSpaceTypeWithCollections(t *testing.T) {
+	t.Parallel()
+	s := newSpaceTypeServer(t)
+
+	for name, scope := range map[string]string{
+		"names collections":        "atproto space:my.bulletin.missing?collection=my.bulletin.post",
+		"with other parameters":    "atproto space:my.bulletin.missing?authority=did:plc:group&skey=self&collection=my.bulletin.post&collection=my.bulletin.reply",
+		"through a permission set": "atproto include:my.bulletin.named",
+		"beside a resolvable type": "atproto space:my.bulletin.board space:my.bulletin.missing?collection=my.bulletin.post",
 	} {
 		if code, body := postPar(t, s, scope); code != 201 {
 			t.Errorf("%s: expected 201, got %d (%v)", name, code, body)
