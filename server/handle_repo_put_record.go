@@ -2,21 +2,20 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"github.com/Azure/go-autorest/autorest/to"
 
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
 
 type ComAtprotoRepoPutRecordInput struct {
-	Repo       string          `json:"repo" validate:"required,atproto-did"`
-	Collection string          `json:"collection" validate:"required,atproto-nsid"`
-	Rkey       string          `json:"rkey" validate:"required,atproto-rkey"`
+	Repo       string          `json:"repo"`
+	Collection string          `json:"collection"`
+	Rkey       string          `json:"rkey"`
 	Validate   *bool           `json:"validate,omitempty"`
-	Record     MarshalableMap  `json:"record" validate:"required"`
+	Record     json.RawMessage `json:"record"`
 	SwapRecord json.RawMessage `json:"swapRecord,omitempty"`
 	SwapCommit json.RawMessage `json:"swapCommit,omitempty"`
 }
@@ -28,19 +27,17 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 	repo := e.Get("repo").(*models.RepoActor)
 
 	var req ComAtprotoRepoPutRecordInput
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.InputError(e, nil)
+	if err := bindRecordWrite(e, "com.atproto.repo.putRecord", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
-	if err := e.Validate(req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
+	record, err := parseRecordInput(req.Record, "record")
+	if err != nil {
+		return recordWriteError(e, logger, err)
 	}
 
-	if repo.Repo.Did != req.Repo {
-		logger.Warn("mismatched repo/auth")
-		return helpers.InputError(e, nil)
+	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
+		return recordWriteError(e, logger, err)
 	}
 
 	swapCommit, err := parseRepoSwap(req.SwapCommit, false)
@@ -53,39 +50,41 @@ func (s *Server) handlePutRecord(e echo.Context) error {
 	}
 
 	optype := OpTypeCreate
-	if swapRecord != nil && swapRecord.Defined() {
+	if swapRecord != nil && swapRecord.defined() {
 		optype = OpTypeUpdate
 	}
 
-	action := actionForOpType(optype)
-	if !s.hasRepoScope(e, req.Collection, "create") && !s.hasRepoScope(e, req.Collection, "update") {
-		return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", req.Collection, action))
+	// A put may do either, so it needs both, whether or not the record exists:
+	// the answer would otherwise tell a client which records do.
+	for _, action := range []string{"create", "update"} {
+		if !s.hasRepoScope(e, req.Collection, action) {
+			return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", req.Collection, action))
+		}
 	}
 
-	results, err := s.repoman.applyWrites(ctx, repo.Repo, []Op{
+	in := recordInput{
+		collection: req.Collection, rkey: &req.Rkey, raw: req.Record, record: record, validate: req.Validate, path: ".record",
+	}
+	if err := s.upgradeProfileBlobs(ctx, repo.Repo.Did, &in); err != nil {
+		return recordWriteError(e, logger, err)
+	}
+	prepared, err := s.repoman.prepareRecord(in)
+	if err != nil {
+		return recordWriteError(e, logger, err)
+	}
+
+	results, err := s.repoman.applyWritesSkipNoop(ctx, repo.Repo, []Op{
 		{
 			Type:       optype,
 			Collection: req.Collection,
 			Rkey:       &req.Rkey,
-			Validate:   req.Validate,
-			Record:     &req.Record,
+			prepared:   prepared,
 			SwapRecord: swapRecord,
+			Upsert:     true,
 		},
 	}, swapCommit, s.repoWriteAuthorization(e))
 	if err != nil {
-		var scopeErr repoScopeError
-		if errors.As(err, &scopeErr) {
-			return helpers.InsufficientScopeError(e, scopeErr.Error())
-		}
-		var downErr errAccountTakenDown
-		if errors.As(err, &downErr) {
-			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
-		}
-		if errors.Is(err, errInvalidSwap) {
-			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
-		}
-		logger.Error("error applying writes", "error", err)
-		return helpers.ServerError(e, nil)
+		return recordWriteError(e, logger, err)
 	}
 
 	results[0].Type = nil

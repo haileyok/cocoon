@@ -1,84 +1,69 @@
 package server
 
 import (
+	"bytes"
 	"context"
-	"time"
+	"errors"
+	"net/http"
 
-	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
+	"gorm.io/gorm"
 )
 
-type ComAtprotoServerActivateAccountRequest struct {
-	// NOTE: this implementation will not pay attention to this value
-	DeleteAfter time.Time `json:"deleteAfter"`
-}
+var errAccountNotHere = xrpc.NewError(http.StatusBadRequest, "AccountNotFound", "user not found")
 
 func (s *Server) handleServerActivateAccount(e echo.Context) error {
-	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerActivateAccount")
-
-	var req ComAtprotoServerDeactivateAccountRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := s.activateAccount(e.Request().Context(), e.Get("repo").(*models.RepoActor).Repo.Did); err != nil {
+		return xrpc.Write(e, plcError(err))
 	}
+	return e.NoContent(http.StatusOK)
+}
 
-	urepo := e.Get("repo").(*models.RepoActor)
-	unlock := s.lockRepoWrite(urepo.Repo.Did)
-	defer unlock()
-	urepo, err := s.getRepoActorByDid(ctx, urepo.Repo.Did)
+// activateAccount makes an account active once its DID document says it lives
+// here.
+func (s *Server) activateAccount(ctx context.Context, did string) error {
+	// Check the DID document before taking the write lock: it is a network
+	// fetch, and the lock holds up the account's writes.
+	checked, err := s.accountToActivate(ctx, did)
 	if err != nil {
-		logger.Error("error loading account for activation", "error", err)
-		return helpers.ServerError(e, nil)
+		return err
+	}
+	if err := s.checkDIDDocument(ctx, checked); err != nil {
+		return err
 	}
 
-	if !s.validAccountDID(ctx, urepo) {
-		return helpers.InputError(e, to.StringPtr("DID configuration could not be verified for this server"))
+	unlock := s.lockRepoWrite(did)
+	defer unlock()
+	acct, err := s.accountToActivate(ctx, did)
+	if err != nil {
+		return err
 	}
-
-	if err := s.db.Exec(ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, false, urepo.Repo.Did).Error; err != nil {
-		logger.Error("error updating account status to deactivated", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := s.unparkSpacesMigration(ctx, urepo.Repo.Did); err != nil {
-		logger.Error("error unparking spaces migration", "error", err)
-	}
-
-	s.evtman.AddEvent(context.TODO(), &events.XRPCStreamEvent{
-		RepoAccount: &atproto.SyncSubscribeRepos_Account{
-			Active: true,
-			Did:    urepo.Repo.Did,
-			Status: nil,
-			Seq:    time.Now().UnixMicro(), // TODO: bad puppy
-			Time:   time.Now().Format(util.ISO8601),
-		},
-	})
-
-	s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
-			Did:    urepo.Repo.Did,
-			Handle: to.StringPtr(urepo.Handle),
-			Time:   time.Now().Format(util.ISO8601),
-		},
-	})
-
-	// Announce the repo's current head so relays learn the active account's
-	// authoritative state (Sync v1.1 #sync event).
-	if len(urepo.Repo.Root) > 0 {
-		root, err := cid.Cast(urepo.Repo.Root)
-		if err != nil {
-			logger.Error("error casting repo root for sync event", "error", err)
-		} else if err := s.emitRepoSync(context.TODO(), urepo.Repo.Did, urepo.Repo.Rev, root); err != nil {
-			logger.Error("error emitting repo sync event", "error", err)
+	// The check above used what the DID document must match. Should any of
+	// it have changed meanwhile, check again.
+	if !sameDIDConfig(checked, acct) {
+		if err := s.checkDIDDocument(ctx, acct); err != nil {
+			return err
 		}
 	}
+	return s.storeDeactivated(ctx, did, false)
+}
 
-	return e.NoContent(200)
+// accountToActivate loads an account, unless it is taken down: the reference
+// refuses to activate one.
+func (s *Server) accountToActivate(ctx context.Context, did string) (*models.RepoActor, error) {
+	acct, err := s.getRepoActorByDid(ctx, did)
+	if errors.Is(err, gorm.ErrRecordNotFound) || err == nil && acct.Repo.TakenDown() {
+		return nil, errAccountNotHere
+	}
+	return acct, err
+}
+
+// sameDIDConfig reports whether two loads of an account agree on everything
+// checkDIDDocument compares with the DID document.
+func sameDIDConfig(a, b *models.RepoActor) bool {
+	return a.Repo.Did == b.Repo.Did && a.Handle == b.Handle &&
+		bytes.Equal(a.Repo.SigningKey, b.Repo.SigningKey) &&
+		bytes.Equal(a.Repo.KemKey, b.Repo.KemKey)
 }

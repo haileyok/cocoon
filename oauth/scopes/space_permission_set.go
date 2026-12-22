@@ -5,58 +5,26 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"time"
-
-	"github.com/bluesky-social/indigo/atproto/atdata"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 )
 
 // SpacePermissionSetResolver resolves the space permissions an include:
 // permission set grants. Permission sets may hold space permissions
 // ({"resource": "space", "spaceType": ..., "authority", "skey", "collection",
-// "action", "manage"}), which indigo's permission-set schema doesn't model.
+// "action", "manage"}), which the lexschema permission-set type doesn't model.
 type SpacePermissionSetResolver interface {
 	ResolveSpacePermissions(ctx context.Context, nsid string) ([]*SpacePermission, error)
 }
 
 // ResolveSpacePermissions resolves a permission set's space permissions.
-func (r *IndigoResolver) ResolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
-	key := "set:" + nsidStr
-	r.mu.Lock()
-	if e, ok := r.spaceCache[key]; ok && time.Now().Before(e.expires) {
-		r.mu.Unlock()
-		return e.permissions, e.err
-	}
-	r.mu.Unlock()
-
-	perms, err := r.resolveSpacePermissions(ctx, nsidStr)
-	ttl := r.posTTL
+func (r *LexiconResolver) ResolveSpacePermissions(ctx context.Context, nsid string) ([]*SpacePermission, error) {
+	l, err := r.lexicon(ctx, nsid)
 	if err != nil {
-		ttl = r.negTTL
+		return nil, err
 	}
-	r.mu.Lock()
-	if r.spaceCache == nil {
-		r.spaceCache = map[string]spaceCacheEntry{}
+	if l.Set == nil {
+		return nil, fmt.Errorf("lexicon %q is not a permission set", nsid)
 	}
-	r.spaceCache[key] = spaceCacheEntry{permissions: perms, err: err, expires: time.Now().Add(ttl)}
-	r.mu.Unlock()
-	return perms, err
-}
-
-func (r *IndigoResolver) resolveSpacePermissions(ctx context.Context, nsidStr string) ([]*SpacePermission, error) {
-	nsid, err := syntax.ParseNSID(nsidStr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)
-	}
-	record, err := r.fetchLexicon(ctx, nsid)
-	if err != nil {
-		return nil, fmt.Errorf("could not resolve permission set %q: %w", nsidStr, err)
-	}
-	data, err := atdata.UnmarshalJSON(record)
-	if err != nil {
-		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
-	}
-	return SpacePermissionsFromLexicon(nsidStr, data)
+	return l.SetSpaces, nil
 }
 
 // SpacePermissionsFromLexicon reads the space permissions of a permission

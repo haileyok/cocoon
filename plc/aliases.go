@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 )
 
 // MaxExtraAlsoKnownAs bounds the alsoKnownAs entries an account may ask for
@@ -40,7 +40,7 @@ func ValidateExtraAlsoKnownAs(extra []string) ([]string, error) {
 			return nil, fmt.Errorf("alsoKnownAs entry %q is not an https URI", aka)
 		}
 		if rest, ok := strings.CutPrefix(aka, IdentLinkAgentOfPrefix); ok {
-			if _, err := syntax.ParseDID(rest); err != nil {
+			if _, err := atmos.ParseDID(rest); err != nil {
 				return nil, fmt.Errorf("alsoKnownAs entry %q does not name a valid DID: %w", aka, err)
 			}
 		}

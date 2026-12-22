@@ -17,6 +17,7 @@ func TestAdminAuth(t *testing.T) {
 	call := func(method, nsid, body string, auth func(r *http.Request)) (int, string) {
 		r := httptest.NewRequest(method, "/xrpc/"+nsid, strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
+		r.RemoteAddr = nsid + ":1" // an address may send only so many wrong passwords
 		auth(r)
 		w := httptest.NewRecorder()
 		s.echo.ServeHTTP(w, r)
@@ -39,6 +40,16 @@ func TestAdminAuth(t *testing.T) {
 	}{
 		{http.MethodPost, "com.atproto.server.createInviteCode", `{"useCount":1}`, false},
 		{http.MethodPost, "com.atproto.server.createInviteCodes", `{"codeCount":1,"useCount":1}`, false},
+		{http.MethodGet, "com.atproto.admin.getAccountInfo?did=" + account.Did, "", true},
+		{http.MethodGet, "com.atproto.admin.getAccountInfos?dids=" + account.Did, "", true},
+		{http.MethodGet, "com.atproto.admin.getInviteCodes", "", true},
+		{http.MethodPost, "com.atproto.admin.disableInviteCodes", `{}`, true},
+		{http.MethodPost, "com.atproto.admin.disableAccountInvites", `{"account":"` + account.Did + `"}`, true},
+		{http.MethodPost, "com.atproto.admin.enableAccountInvites", `{"account":"` + account.Did + `"}`, true},
+		{http.MethodPost, "com.atproto.admin.sendEmail", `{"recipientDid":"` + account.Did + `","senderDid":"` + account.Did + `","content":"x"}`, true},
+		{http.MethodPost, "com.atproto.admin.updateAccountEmail", `{"account":"` + account.Did + `","email":"new@example.com"}`, false},
+		{http.MethodPost, "com.atproto.admin.updateAccountPassword", `{"did":"` + account.Did + `","password":"new"}`, false},
+		{http.MethodPost, "com.atproto.admin.deleteAccount", `{"did":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}`, false},
 		{http.MethodGet, "com.atproto.admin.getSubjectStatus?did=" + account.Did, "", true},
 		{http.MethodPost, "com.atproto.admin.updateSubjectStatus", `{"subject":{"$type":"com.atproto.admin.defs#repoRef","did":"` + account.Did + `"},"takedown":{"applied":false}}`, true},
 	}
@@ -50,7 +61,7 @@ func TestAdminAuth(t *testing.T) {
 		}
 		want := "AuthenticationRequired"
 		if m.moderator {
-			want = "UntrustedIss"
+			want = "BadJwt"
 		}
 		if code, name := call(m.method, m.nsid, m.body, bearer); code != http.StatusUnauthorized || name != want {
 			t.Fatalf("%s with a bearer token: got %d %s, want 401 %s", m.nsid, code, name, want)

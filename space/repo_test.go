@@ -7,13 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"iter"
 	"os"
 	"strings"
 	"testing"
 	"testing/iotest"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // Ported from packages/space/src/star.test.ts and packages/space/tests/sync.test.ts.
@@ -29,7 +30,7 @@ func starFrame(b []byte) []byte { return append(binary.AppendUvarint(nil, uint64
 
 func mustCBOR(t *testing.T, v map[string]any) []byte {
 	t.Helper()
-	b, err := atdata.MarshalCBOR(v)
+	b, err := lexdata.EncodeCBOR(v)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,10 +183,20 @@ func repoParams(t *testing.T, c Commit) VerifyRepoParams {
 	return VerifyRepoParams{Space: repoSpace, Repo: repoDid, VerifyMacParams: commitMacParams(t, c, repoSecret, repoSecret)}
 }
 
+func each(recs ...SerializedRecord) iter.Seq2[SerializedRecord, error] {
+	return func(yield func(SerializedRecord, error) bool) {
+		for _, r := range recs {
+			if !yield(r, nil) {
+				return
+			}
+		}
+	}
+}
+
 func writeRepo(t *testing.T, c Commit, recs []SerializedRecord) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	if err := SerializeRepo(&buf, c, recs); err != nil {
+	if err := SerializeRepo(&buf, c, each(recs...)); err != nil {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
@@ -253,7 +264,7 @@ func TestRepoStar(t *testing.T) {
 	})
 	t.Run("round-trips through verification, chunked arbitrarily", func(t *testing.T) {
 		v, err := VerifyRepoStarFull(iotest.OneByteReader(bytes.NewReader(archive)), repoParams(t, commit))
-		if err != nil || len(v.Records) != 3 || v.Records[1].Record["text"] != "one" || !v.Records[1].Cid.Equals(recs[1].Cid) {
+		if err != nil || len(v.Records) != 3 || v.Records[1].Record["text"] != "one" || !v.Records[1].Cid.Equal(recs[1].Cid) {
 			t.Fatalf("%v %+v", err, v)
 		}
 	})
@@ -266,10 +277,10 @@ func TestRepoStar(t *testing.T) {
 	})
 	t.Run("refuses to serialize records out of path order", func(t *testing.T) {
 		var buf bytes.Buffer
-		if err := SerializeRepo(&buf, commit, []SerializedRecord{recs[1], recs[0]}); err == nil {
+		if err := SerializeRepo(&buf, commit, each(recs[1], recs[0])); err == nil {
 			t.Fatal("serialized out of order")
 		}
-		if err := SerializeRepo(&buf, commit, []SerializedRecord{recs[0], recs[0]}); err == nil {
+		if err := SerializeRepo(&buf, commit, each(recs[0], recs[0])); err == nil {
 			t.Fatal("serialized a duplicate")
 		}
 	})
@@ -421,11 +432,11 @@ func TestReferenceExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kem, err := atcrypto.ParsePrivateBytesP256(unhex(t, exp.KemPrivateKey))
+	kem, err := atcrypto.ParsePrivateP256(unhex(t, exp.KemPrivateKey))
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret, err := Decapsulate(kem, exp.KeyShare)
+	secret, err := Decapsulate(ecdhOf(t, kem), exp.KeyShare)
 	if err != nil || hex.EncodeToString(secret) != exp.SharedSecret {
 		t.Fatalf("decapsulate: %v", err)
 	}
@@ -444,14 +455,14 @@ func TestReferenceExport(t *testing.T) {
 			t.Fatalf("record %d", i)
 		}
 		s, err := SerializeRecord(r.Collection, r.Rkey, r.Record)
-		if err != nil || !s.Cid.Equals(r.Cid) {
+		if err != nil || !s.Cid.Equal(r.Cid) {
 			t.Fatalf("record %d does not re-encode: %v", i, err)
 		}
 		recs = append(recs, s)
 	}
 	// Serializing the same repo here gives the same bytes.
 	var buf bytes.Buffer
-	if err := SerializeRepo(&buf, v.Commit, recs); err != nil || !bytes.Equal(buf.Bytes(), star) {
+	if err := SerializeRepo(&buf, v.Commit, each(recs...)); err != nil || !bytes.Equal(buf.Bytes(), star) {
 		t.Fatalf("re-serialization differs: %v", err)
 	}
 }

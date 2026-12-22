@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -201,8 +203,8 @@ func TestServeIndexingTransactionFailure(t *testing.T) {
 			defer cancel()
 			// database/sql may report ErrTxDone instead of context.Canceled
 			// when cancellation rolls back a transaction before its commit.
-			if err := s.db.Client().Callback().Query().After("gorm:query").Register("test_index_transaction_failure", func(tx *gorm.DB) {
-				if tx.Statement.Table == "repos" {
+			if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("test_index_transaction_failure", func(tx *gorm.DB) {
+				if tx.Statement.SQL.String() == olderWritesQuery {
 					if cancelled {
 						cancel()
 					}
@@ -286,6 +288,16 @@ func TestServeReturnsHTTPServerFailure(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve kept running after the HTTP server failed")
+	}
+
+	// What it started must not use the database any more. The stack names
+	// this test's server, since others may be serving at the same time.
+	stacks := make([]byte, 1<<20)
+	stacks = stacks[:runtime.Stack(stacks, true)]
+	for _, routine := range []string{"backupRoutine", "oauthTokenCleanupRoutine", "authorizationRequestCleanupRoutine", "accountCleanupRoutine", "accountDeletionRoutine"} {
+		if running := fmt.Sprintf("(*Server).%s(%p", routine, s); bytes.Contains(stacks, []byte(running)) {
+			t.Errorf("Serve returned while %s was running", routine)
+		}
 	}
 }
 

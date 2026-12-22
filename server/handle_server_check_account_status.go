@@ -1,14 +1,10 @@
 package server
 
 import (
-	"context"
-	"slices"
-	"strings"
+	"fmt"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
 )
 
@@ -26,122 +22,58 @@ type ComAtprotoServerCheckAccountStatusResponse struct {
 
 func (s *Server) handleServerCheckAccountStatus(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerCheckAccountStatus")
-
 	urepo := e.Get("repo").(*models.RepoActor)
+	did := urepo.Repo.Did
 
-	resp := ComAtprotoServerCheckAccountStatusResponse{
-		Activated: urepo.Repo.Active(),
-		ValidDid:  s.validAccountDID(ctx, urepo),
-		RepoRev:   urepo.Rev,
+	if err := s.indexPublicBlobs(ctx, did); err != nil {
+		return xrpc.Write(e, err)
 	}
-
-	rootcid, err := cid.Cast(urepo.Root)
+	type counts struct {
+		Root           []byte
+		Rev            string
+		RepoBlocks     int64
+		Recent         []byte
+		IndexedRecords int64
+		ExpectedBlobs  int64
+		ImportedBlobs  int64
+	}
+	repo, err := readRepo(ctx, s, did, func() (repo counts, err error) {
+		// One statement, so that the counts are those of the commit.
+		err = s.db.Raw(ctx, `SELECT root, rev,
+		(SELECT COUNT(*) FROM blocks WHERE blocks.did = repos.did) AS repo_blocks,
+		(SELECT data FROM recent_blocks WHERE recent_blocks.did = repos.did AND recent_blocks.root = repos.root) AS recent,
+		(SELECT COUNT(*) FROM records WHERE records.did = repos.did) AS indexed_records,
+		(SELECT COUNT(DISTINCT blob_cid) FROM public_blob_refs WHERE public_blob_refs.did = repos.did) AS expected_blobs,
+		(SELECT COUNT(DISTINCT cid) FROM blobs WHERE blobs.did = repos.did AND LENGTH(cid) > 0) AS imported_blobs
+		FROM repos WHERE did = ?`, nil, did).Scan(&repo).Error
+		return repo, err
+	})
 	if err != nil {
-		logger.Error("error casting cid", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.Write(e, fmt.Errorf("counting what %s has: %w", did, err))
 	}
-	resp.RepoCommit = rootcid.String()
-
-	type CountResp struct {
-		Ct int64
-	}
-
-	var blockCtResp CountResp
-	if err := s.db.Raw(ctx, "SELECT COUNT(*) AS ct FROM blocks WHERE did = ?", nil, urepo.Repo.Did).Scan(&blockCtResp).Error; err != nil {
-		logger.Error("error getting block count", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	resp.RepoBlocks = blockCtResp.Ct
-
-	var records []models.Record
-	if err := s.db.Raw(ctx, "SELECT value FROM records WHERE did = ?", nil, urepo.Repo.Did).Scan(&records).Error; err != nil {
-		logger.Error("error getting records", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	refs, err := countBlobRefs(records)
-	if err != nil {
-		logger.Error("error counting blob references", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	resp.IndexedRecords = int64(len(records))
-	resp.ExpectedBlobs = int64(len(refs))
-
-	var blobCtResp CountResp
-	// Uploads publish their CID only once complete; retries may create duplicate rows.
-	if err := s.db.Raw(ctx, "SELECT COUNT(DISTINCT cid) AS ct FROM blobs WHERE did = ? AND LENGTH(cid) > 0", nil, urepo.Repo.Did).Scan(&blobCtResp).Error; err != nil {
-		logger.Error("error getting blob count", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	resp.ImportedBlobs = blobCtResp.Ct
-
-	return e.JSON(200, resp)
-}
-
-func (s *Server) validAccountDID(ctx context.Context, repo *models.RepoActor) bool {
-	key, err := atcrypto.ParsePrivateBytesK256(repo.SigningKey)
-	if err != nil {
-		return false
-	}
-	creds, err := s.plcClient.CreateDidCredentials(key, "", "", repo.Handle)
-	if err != nil {
-		return false
-	}
-	did := repo.Repo.Did
-	if strings.HasPrefix(did, "did:plc:") {
-		data, err := s.plcClient.GetData(ctx, did)
-		return err == nil && data.Did == did &&
-			data.Services["atproto_pds"] == creds.Services["atproto_pds"] &&
-			data.VerificationMethods["atproto"] == creds.VerificationMethods["atproto"] &&
-			slices.Contains(data.RotationKeys, creds.RotationKeys[0]) &&
-			s.validDocKemKey(repo, data.VerificationMethods["atproto_kem"], false)
-	}
-	if !strings.HasPrefix(did, "did:web:") {
-		return false
-	}
-	// Migration checks must not use the pre-cutover document from cache.
-	doc, err := s.passport.FetchDoc(context.WithValue(ctx, "skip-cache", true), did)
-	if err != nil || doc.Id != did {
-		return false
-	}
-	var endpoint, signingKey, kemKey string
-	hasKemKey := false
-	for _, method := range doc.VerificationMethods {
-		if method.Id == "#atproto_kem" || method.Id == did+"#atproto_kem" {
-			kemKey = "did:key:" + method.PublicKeyMultibase
-			hasKemKey = true
-			break
+	if len(repo.Recent) == 0 {
+		if err := headStored(ctx, s.db, did); err != nil {
+			return xrpc.Write(e, fmt.Errorf("counting the blocks of %s: %w", did, err))
 		}
-	}
-	// A did:web's owner publishes its KEM key, so it may omit one.
-	if !s.validDocKemKey(repo, kemKey, !hasKemKey) {
-		return false
-	}
-	for _, service := range doc.Service {
-		if (service.Id == "#atproto_pds" || service.Id == did+"#atproto_pds") && service.Type == "AtprotoPersonalDataServer" {
-			endpoint = service.ServiceEndpoint
-			break
+	} else {
+		n, err := s.countRecentBlocks(ctx, did, repo.Root, repo.Recent)
+		if err != nil {
+			return xrpc.Write(e, fmt.Errorf("counting the recent blocks of %s: %w", did, err))
 		}
+		repo.RepoBlocks += n
 	}
-	for _, method := range doc.VerificationMethods {
-		if method.Id == "#atproto" || method.Id == did+"#atproto" {
-			signingKey = "did:key:" + method.PublicKeyMultibase
-			break
-		}
-	}
-	return endpoint == creds.Services["atproto_pds"].Endpoint && signingKey == creds.VerificationMethods["atproto"]
-}
-
-// validDocKemKey checks the DID document's #atproto_kem key once the spaces
-// migration is complete. Until then, a key this PDS holds may not be published
-// yet: a deactivated account's waits for its activation.
-func (s *Server) validDocKemKey(repo *models.RepoActor, docKemKey string, allowMissing bool) bool {
-	if s.config.SpacesMigration.State != spacesMigrationComplete || allowMissing {
-		return true
-	}
-	ours, err := accountKemDIDKey(repo.Repo)
+	root, err := repoRootCID(repo.Root)
 	if err != nil {
-		return false
+		return xrpc.InternalError(e, fmt.Errorf("reading the root of %s: %w", did, err))
 	}
-	return ours == "" || docKemKey == ours
+	return e.JSON(200, ComAtprotoServerCheckAccountStatusResponse{
+		Activated:      urepo.Repo.Active(),
+		ValidDid:       s.validAccountDID(ctx, urepo),
+		RepoCommit:     root.String(),
+		RepoRev:        repo.Rev,
+		RepoBlocks:     repo.RepoBlocks,
+		IndexedRecords: repo.IndexedRecords,
+		ExpectedBlobs:  repo.ExpectedBlobs,
+		ImportedBlobs:  repo.ImportedBlobs,
+	})
 }

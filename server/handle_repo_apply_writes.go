@@ -2,34 +2,44 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"github.com/Azure/go-autorest/autorest/to"
+	"slices"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
+	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/labstack/echo/v4"
 )
 
-// Only an omitted key asks the server to generate one. JSON null, like
-// an empty string, leaves key empty and fails record key validation.
-func parseRepoRecordKey(raw json.RawMessage) (*string, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	var key string
-	if err := json.Unmarshal(raw, &key); err != nil {
-		return nil, err
-	}
-	if _, err := syntax.ParseRecordKey(key); err != nil {
-		return nil, err
-	}
-	return &key, nil
+// repoSwap is a swapRecord or swapCommit value. A nil *repoSwap means
+// unchecked.
+type repoSwap struct {
+	// key is the CID as parsed. It may be one atmos cannot represent (a
+	// CIDv0, another codec or hash); it then simply matches nothing cocoon
+	// stores, as with go-cid.
+	key cidutil.Key
+	// absent: a null swapRecord, the record must not exist.
+	absent bool
 }
 
-func parseRepoSwap(raw json.RawMessage, nullable bool) (*cid.Cid, error) {
+// matches reports whether the swap holds for the current value, nil when
+// there is none. It is go-cid's comparison: (current == nil && !defined) or
+// equal bytes.
+func (s *repoSwap) matches(current *cidutil.Key) bool {
+	if s.absent {
+		return current == nil
+	}
+	return current != nil && !current.IsZero() && *current == s.key
+}
+
+// defined reports whether the swap names a CID, as go-cid's Defined did:
+// true for every non-null swap.
+func (s *repoSwap) defined() bool { return !s.absent }
+
+func parseRepoSwap(raw json.RawMessage, nullable bool) (*repoSwap, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -41,28 +51,27 @@ func parseRepoSwap(raw json.RawMessage, nullable bool) (*cid.Cid, error) {
 		if !nullable {
 			return nil, fmt.Errorf("swap CID cannot be null")
 		}
-		absent := cid.Undef
-		return &absent, nil
+		return &repoSwap{absent: true}, nil
 	}
-	parsed, err := cid.Decode(*value)
+	key, err := cidutil.DecodeKey(*value)
 	if err != nil {
 		return nil, err
 	}
-	return &parsed, nil
+	return &repoSwap{key: key}, nil
 }
 
 type ComAtprotoRepoApplyWritesInput struct {
-	Repo       string                          `json:"repo" validate:"required,atproto-did"`
+	Repo       string                          `json:"repo"`
 	Validate   *bool                           `json:"validate,omitempty"`
-	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes" validate:"min=1"`
+	Writes     []ComAtprotoRepoApplyWritesItem `json:"writes"`
 	SwapCommit json.RawMessage                 `json:"swapCommit,omitempty"`
 }
 
 type ComAtprotoRepoApplyWritesItem struct {
 	Type       string          `json:"$type"`
 	Collection string          `json:"collection"`
-	Rkey       json.RawMessage `json:"rkey,omitempty"`
-	Value      *MarshalableMap `json:"value,omitempty"`
+	Rkey       *string         `json:"rkey,omitempty"`
+	Value      json.RawMessage `json:"value,omitempty"`
 }
 
 type ComAtprotoRepoApplyWritesOutput struct {
@@ -75,21 +84,57 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 	logger := s.logger.With("name", "handleRepoApplyWrites")
 
 	var req ComAtprotoRepoApplyWritesInput
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.InputError(e, nil)
-	}
-
-	if err := e.Validate(req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
+	if err := bindRecordWrite(e, "com.atproto.repo.applyWrites", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
 
 	repo := e.Get("repo").(*models.RepoActor)
 
-	if repo.Repo.Did != req.Repo {
-		logger.Warn("mismatched repo/auth")
-		return helpers.InputError(e, nil)
+	// The order of the checks is the reference's.
+	records := make([]*lexdata.Object, len(req.Writes))
+	for i, w := range req.Writes {
+		if OpType(w.Type) == OpTypeDelete {
+			continue
+		}
+		var err error
+		if records[i], err = parseRecordInput(w.Value, fmt.Sprintf("writes[%d].value", i)); err != nil {
+			return recordWriteError(e, logger, err)
+		}
+	}
+
+	if err := s.checkWriteRepo(ctx, req.Repo, repo); err != nil {
+		return recordWriteError(e, logger, err)
+	}
+
+	if len(req.Writes) > maxWrites {
+		return recordWriteError(e, logger, errTooManyWrites)
+	}
+
+	// An empty batch still makes a commit, but no write asks for a scope. The
+	// reference lets any client do that; here it takes some repo permission.
+	if len(req.Writes) == 0 && !s.hasAnyRepoScope(e) {
+		return helpers.InsufficientScopeError(e, "repo:*")
+	}
+	for _, w := range req.Writes {
+		if action := actionForOpType(OpType(w.Type)); !s.hasRepoScope(e, w.Collection, action) {
+			return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", w.Collection, action))
+		}
+	}
+
+	ops := make([]Op, len(req.Writes))
+	for i, w := range req.Writes {
+		ops[i] = Op{Type: OpType(w.Type), Collection: w.Collection, Rkey: w.Rkey}
+		if ops[i].Type == OpTypeDelete {
+			continue
+		}
+		prepared, err := s.repoman.prepareRecord(recordInput{
+			collection: w.Collection, rkey: w.Rkey, raw: w.Value, record: records[i],
+			validate: req.Validate, path: fmt.Sprintf(".writes[%d].record", i),
+		})
+		if err != nil {
+			return recordWriteError(e, logger, err)
+		}
+		ops[i].Rkey, ops[i].prepared = &prepared.rkey, prepared
 	}
 
 	swapCommit, err := parseRepoSwap(req.SwapCommit, false)
@@ -97,70 +142,33 @@ func (s *Server) handleApplyWrites(e echo.Context) error {
 		return helpers.InputError(e, nil)
 	}
 
-	ops := make([]Op, 0, len(req.Writes))
-	for _, item := range req.Writes {
-		kind := OpType(item.Type)
-		rkey, err := parseRepoRecordKey(item.Rkey)
-		if err != nil || (rkey == nil && kind != OpTypeCreate) {
-			return helpers.InputError(e, nil)
-		}
-		switch kind {
-		case OpTypeCreate, OpTypeUpdate:
-			if _, err := syntax.ParseNSID(item.Collection); err != nil || item.Value == nil {
-				return helpers.InputError(e, nil)
-			}
-		case OpTypeDelete:
-			// Older repos may contain collections that aren't valid NSIDs.
-			if item.Collection == "" {
-				return helpers.InputError(e, nil)
-			}
-		default:
-			return helpers.InputError(e, nil)
-		}
-		ops = append(ops, Op{
-			Type:       kind,
-			Collection: item.Collection,
-			Rkey:       rkey,
-			Record:     item.Value,
-		})
-	}
-
-	for _, op := range ops {
-		action := actionForOpType(op.Type)
-		allowed := s.hasRepoScope(e, op.Collection, action)
-		if op.Type == OpTypeCreate || op.Type == OpTypeUpdate {
-			allowed = s.hasRepoScope(e, op.Collection, "create") || s.hasRepoScope(e, op.Collection, "update")
-		}
-		if !allowed {
-			return helpers.InsufficientScopeError(e, fmt.Sprintf("repo:%s?action=%s", op.Collection, action))
-		}
-	}
-
-	results, err := s.repoman.applyWrites(ctx, repo.Repo, ops, swapCommit, s.repoWriteAuthorization(e))
+	results, commit, err := s.repoman.applyWritesMode(ctx, repo.Repo, ops, swapCommit, s.repoWriteAuthorization(e), false)
 	if err != nil {
-		var scopeErr repoScopeError
-		if errors.As(err, &scopeErr) {
-			return helpers.InsufficientScopeError(e, scopeErr.Error())
-		}
-		var downErr errAccountTakenDown
-		if errors.As(err, &downErr) {
-			return helpers.InputError(e, to.StringPtr("AccountTakedown"))
-		}
-		if errors.Is(err, errInvalidSwap) {
-			return e.JSON(400, map[string]string{"error": "InvalidSwap"})
-		}
-		logger.Error("error applying writes", "error", err)
-		return helpers.ServerError(e, nil)
+		return recordWriteError(e, logger, err)
 	}
-
-	commit := *results[0].Commit
 
 	for i := range results {
 		results[i].Commit = nil
 	}
 
 	return e.JSON(200, ComAtprotoRepoApplyWritesOutput{
-		Commit:  commit,
+		Commit:  *commit,
 		Results: results,
+	})
+}
+
+// hasAnyRepoScope reports whether the caller may make some write to some
+// collection.
+func (s *Server) hasAnyRepoScope(e echo.Context) bool {
+	if s.hasRepoScope(e, "*", "create") {
+		return true
+	}
+	if e.Get("credentialKind") != credentialOAuth {
+		return false
+	}
+	granted, _ := e.Get("scopes").([]string)
+	return slices.ContainsFunc(granted, func(tok string) bool {
+		sc, err := scopes.Parse(tok)
+		return err == nil && sc.Resource == scopes.ResourceRepo
 	})
 }

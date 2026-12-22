@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 )
 
 // SpaceURIPrefix starts every space URI.
@@ -28,13 +28,13 @@ func ParseRef(s string) (Ref, error) {
 		return Ref{}, fmt.Errorf("not a space uri: %s", s)
 	}
 	r := Ref{Authority: parts[0], Type: parts[1], Skey: parts[2]}
-	if _, err := syntax.ParseDID(r.Authority); err != nil {
+	if _, err := atmos.ParseDID(r.Authority); err != nil {
 		return Ref{}, fmt.Errorf("not a space uri: %s", s)
 	}
-	if _, err := syntax.ParseNSID(r.Type); err != nil {
+	if _, err := atmos.ParseNSID(r.Type); err != nil {
 		return Ref{}, fmt.Errorf("not a space uri: %s", s)
 	}
-	if _, err := syntax.ParseRecordKey(r.Skey); err != nil {
+	if _, err := atmos.ParseRecordKey(r.Skey); err != nil {
 		return Ref{}, fmt.Errorf("not a space uri: %s", s)
 	}
 	return r, nil

@@ -2,206 +2,94 @@ package server
 
 import (
 	"context"
-	"time"
+	"errors"
+	"fmt"
+	"net/http"
 
-	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 	"github.com/labstack/echo/v4"
-	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
 type ComAtprotoServerDeleteAccountRequest struct {
-	Did      string `json:"did" validate:"required"`
-	Password string `json:"password" validate:"required"`
-	Token    string `json:"token" validate:"required"`
+	Did      string `json:"did"`
+	Password string `json:"password"`
+	Token    string `json:"token"`
 }
 
+// The reference's refusals (deleteAccount.ts).
+var (
+	errNoSuchAccount    = xrpc.ErrInvalidRequest("account not found")
+	errBadDidOrPassword = xrpc.NewError(http.StatusUnauthorized, "", "Invalid did or password")
+	errAccountTakedown  = xrpc.NewError(http.StatusUnauthorized, "AccountTakedown", "Account has been taken down")
+)
+
 func (s *Server) handleServerDeleteAccount(e echo.Context) error {
-	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerDeleteAccount")
-
+	// Unauthenticated and password-checking, so limited per client IP as in
+	// the reference PDS.
+	if !s.allowDeleteAccount(e) {
+		return rateLimitExceeded(e)
+	}
 	var req ComAtprotoServerDeleteAccountRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := xrpc.Bind(e, "com.atproto.server.deleteAccount", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
-
-	if err := e.Validate(&req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.ServerError(e, nil)
+	if password.Length(req.Password) > password.MaxLength {
+		return xrpc.Fail(e, http.StatusUnauthorized, "", "Password too long. Consider resetting your password.")
 	}
-
-	// This endpoint is unauthenticated. Do not retain a repository mutex for
-	// arbitrary nonexistent DIDs; the lookup under the lock is authoritative.
-	if _, err := s.getRepoActorByDid(ctx, req.Did); err != nil {
-		logger.Error("error getting repo", "error", err)
-		return echo.NewHTTPError(400, "account not found")
+	// No account has a longer DID, so don't count one against the limits
+	// (or look it up).
+	if len(req.Did) > maxLoginIdentifierBytes {
+		return xrpc.Write(e, errNoSuchAccount)
 	}
+	// This checks the account's password, so it shares createSession's
+	// per-identifier limit: guessing here must not get around it.
+	if !s.loginLimits.allow(e, req.Did, s.limitNow()) {
+		return rateLimitExceeded(e)
+	}
+	if err := s.deleteOwnAccount(e.Request().Context(), clientAddressKey(e.RealIP()), &req); err != nil {
+		return xrpc.Write(e, err)
+	}
+	return e.NoContent(http.StatusOK)
+}
 
-	// Deletion must serialize with lazy index backfill and blob publication,
-	// not just ordinary repository writes. Keep the lock through COMMIT.
-	unlock := s.lockRepoWrite(req.Did)
-	defer unlock()
-
-	urepo, err := s.getRepoActorByDid(ctx, req.Did)
+// deleteOwnAccount deletes an account for someone with its password and the
+// code mailed to it.
+func (s *Server) deleteOwnAccount(ctx context.Context, client string, req *ComAtprotoServerDeleteAccountRequest) error {
+	// Verify the password and token before taking the repository lock, so a
+	// guess (and its bcrypt) never holds up the account's own writes.
+	acct, err := s.getRepoActorByDid(ctx, req.Did)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return errNoSuchAccount
+	}
 	if err != nil {
-		logger.Error("error getting repo", "error", err)
-		return echo.NewHTTPError(400, "account not found")
+		return fmt.Errorf("looking up the account: %w", err)
 	}
-
-	if err := bcrypt.CompareHashAndPassword([]byte(urepo.Repo.Password), []byte(req.Password)); err != nil {
-		logger.Error("password mismatch", "error", err)
-		return echo.NewHTTPError(401, "Invalid did or password")
+	if right, err := s.passwords.Matches(ctx, client, acct.Repo.Password, req.Password); err != nil {
+		return fmt.Errorf("comparing the password: %w", err)
+	} else if !right {
+		return errBadDidOrPassword
 	}
-
-	if urepo.Repo.AccountDeleteCode == nil || urepo.Repo.AccountDeleteCodeExpiresAt == nil {
-		logger.Error("no deletion token found for account")
-		return echo.NewHTTPError(400, map[string]interface{}{
-			"error":   "InvalidToken",
-			"message": "Token is invalid",
-		})
-	}
-
-	if *urepo.Repo.AccountDeleteCode != req.Token {
-		logger.Error("deletion token mismatch")
-		return echo.NewHTTPError(400, map[string]interface{}{
-			"error":   "InvalidToken",
-			"message": "Token is invalid",
-		})
-	}
-
-	if time.Now().UTC().After(*urepo.Repo.AccountDeleteCodeExpiresAt) {
-		logger.Error("deletion token expired")
-		return echo.NewHTTPError(400, map[string]interface{}{
-			"error":   "ExpiredToken",
-			"message": "Token is expired",
-		})
-	}
-
-	tx := s.db.Begin(ctx)
-	if tx.Error != nil {
-		logger.Error("error starting transaction", "error", tx.Error)
-		return helpers.ServerError(e, nil)
-	}
-
-	status := "error"
-	defer func() {
-		if status == "error" {
-			if err := tx.Rollback().Error; err != nil {
-				logger.Error("error rolling back after delete failure", "error", err)
-			}
+	// Any of this may have changed by the time the account is deleted. It is
+	// checked again then, without another bcrypt.
+	allowed := func(now *models.Repo) error {
+		if now.Password != acct.Repo.Password {
+			return errBadDidOrPassword
 		}
-	}()
-
-	if err := tx.Exec("DELETE FROM blocks WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting blocks", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := tx.Exec("DELETE FROM records WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting records", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	for _, model := range []any{&models.PublicBlobRef{}, &models.PublicBlobIndex{}} {
-		if err := tx.Where("did = ?", req.Did).Delete(model).Error; err != nil {
-			logger.Error("error deleting public blob index", "error", err)
-			return helpers.ServerError(e, nil)
+		if err := checkEmailCode(now.AccountDeleteCode, now.AccountDeleteCodeExpiresAt, req.Token); err != nil {
+			return err
 		}
-	}
-
-	var s3Deletes []cid.Cid
-	if s.s3Config != nil && s.s3Config.BlobstoreEnabled {
-		var stored [][]byte
-		if err := tx.Raw("SELECT DISTINCT cid FROM blobs WHERE did = ? AND storage = 's3'", req.Did).Scan(&stored).Error; err != nil {
-			logger.Error("error listing account blobs", "error", err)
-			return helpers.ServerError(e, nil)
+		// As in the reference PDS, a taken-down account can't be deleted by
+		// its owner.
+		if now.TakenDown() {
+			return errAccountTakedown
 		}
-		for _, raw := range stored {
-			c, err := cid.Cast(raw)
-			if err != nil {
-				logger.Warn("skipping invalid S3 blob CID", "error", err)
-				continue
-			}
-			s3Deletes = append(s3Deletes, c)
-		}
+		return nil
 	}
-	// Accounts can still have database-backed files after switching to S3.
-	if err := tx.Exec("DELETE FROM blob_parts WHERE blob_id IN (SELECT id FROM blobs WHERE did = ?)", req.Did).Error; err != nil {
-		logger.Error("error deleting blob parts", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := allowed(&acct.Repo); err != nil {
+		return err
 	}
-	if err := tx.Exec("DELETE FROM blobs WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting blobs", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := tx.Exec("DELETE FROM tokens WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting tokens", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := tx.Exec("DELETE FROM refresh_tokens WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting refresh tokens", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := tx.Exec("DELETE FROM reserved_keys WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting reserved keys", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := tx.Exec("DELETE FROM invite_codes WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting invite codes", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := tx.Exec("DELETE FROM two_factor_credentials WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting two factor credentials", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := tx.Exec("DELETE FROM two_factor_backup_codes WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting two factor backup codes", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := tx.Exec("DELETE FROM actors WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting actor", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	if err := tx.Exec("DELETE FROM repos WHERE did = ?", req.Did).Error; err != nil {
-		logger.Error("error deleting repo", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	status = "ok"
-
-	if err := tx.Commit().Error; err != nil {
-		logger.Error("error committing transaction", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	s.evtman.AddEvent(context.TODO(), &events.XRPCStreamEvent{
-		RepoAccount: &atproto.SyncSubscribeRepos_Account{
-			Active: false,
-			Did:    req.Did,
-			Status: to.StringPtr("deleted"),
-			Seq:    time.Now().UnixMicro(),
-			Time:   time.Now().Format(util.ISO8601),
-		},
-	})
-
-	if len(s3Deletes) > 0 {
-		// The account is gone. Give each batch its own deadline even if
-		// the client disconnects or an earlier batch times out.
-		s.deleteS3Blobs(context.WithoutCancel(ctx), req.Did, s3Deletes)
-	}
-	return e.NoContent(200)
+	return s.deleteAccount(ctx, req.Did, allowed)
 }

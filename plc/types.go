@@ -3,15 +3,15 @@ package plc
 import (
 	"encoding/json"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
 	"github.com/haileyok/cocoon/identity"
-	cbg "github.com/whyrusleeping/cbor-gen"
+	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 type DidCredentials struct {
 	VerificationMethods map[string]string                    `json:"verificationMethods"`
-	RotationKeys        []string                             `json:"rotationKeys"`
-	AlsoKnownAs         []string                             `json:"alsoKnownAs"`
+	RotationKeys        []string                             `json:"rotationKeys,omitempty"`
+	AlsoKnownAs         []string                             `json:"alsoKnownAs,omitempty"`
 	Services            map[string]identity.OperationService `json:"services"`
 }
 
@@ -32,7 +32,8 @@ type OperationService struct {
 
 func (po *Operation) MarshalCBOR() ([]byte, error) {
 	if po == nil {
-		return cbg.CborNull, nil
+		// DAG-CBOR null, the bytes cbor-gen's CborNull held.
+		return []byte{0xf6}, nil
 	}
 
 	b, err := json.Marshal(po)
@@ -45,10 +46,19 @@ func (po *Operation) MarshalCBOR() ([]byte, error) {
 		return nil, err
 	}
 
-	b, err = atdata.MarshalCBOR(m)
+	b, err = lexdata.EncodeCBOR(m)
 	if err != nil {
 		return nil, err
 	}
 
 	return b, nil
+}
+
+// CID is the operation's CID in the DID's log, which covers its signature.
+func (po *Operation) CID() (string, error) {
+	b, err := po.MarshalCBOR()
+	if err != nil {
+		return "", err
+	}
+	return cbor.ComputeCID(cbor.CodecDagCBOR, b).String(), nil
 }

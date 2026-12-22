@@ -4,7 +4,7 @@ import (
 	"crypto/ecdh"
 	"crypto/hpke"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // The shared secret a syncer and repo host use to MAC a response comes from
@@ -60,7 +60,7 @@ func Encapsulate(authorKemKey string) (*Encapsulation, error) {
 		return nil, err
 	}
 	// HPKE encodes enc uncompressed, did:key compressed.
-	encPub, err := atcrypto.ParsePublicUncompressedBytesP256(enc)
+	encPub, err := atcrypto.ParsePublicUncompressedP256(enc)
 	if err != nil {
 		return nil, err
 	}
@@ -69,16 +69,12 @@ func Encapsulate(authorKemKey string) (*Encapsulation, error) {
 
 // Decapsulate derives, on the repo host, the shared secret for a syncer's
 // key share using the author's KEM private key.
-func Decapsulate(authorKem *atcrypto.PrivateKeyP256, keyShare string) ([]byte, error) {
+func Decapsulate(authorKem *ecdh.PrivateKey, keyShare string) ([]byte, error) {
 	encPub, err := p256DIDKey(keyShare)
 	if err != nil {
 		return nil, err
 	}
-	priv, err := ecdh.P256().NewPrivateKey(authorKem.Bytes())
-	if err != nil {
-		return nil, &KemError{Message: "invalid KEM key", Cause: err}
-	}
-	sk, err := hpke.NewDHKEMPrivateKey(priv)
+	sk, err := hpke.NewDHKEMPrivateKey(authorKem)
 	if err != nil {
 		return nil, &KemError{Message: "invalid KEM key", Cause: err}
 	}
@@ -91,11 +87,11 @@ func Decapsulate(authorKem *atcrypto.PrivateKeyP256, keyShare string) ([]byte, e
 
 // p256DIDKey parses a P-256 did:key as an ECDH public key.
 func p256DIDKey(didKey string) (*ecdh.PublicKey, error) {
-	pub, err := atcrypto.ParsePublicDIDKey(didKey)
+	pub, err := ParseDIDKey(didKey)
 	if err != nil {
 		return nil, &KemError{Message: "invalid KEM key", Cause: err}
 	}
-	p, ok := pub.(*atcrypto.PublicKeyP256)
+	p, ok := pub.(*atcrypto.P256PublicKey)
 	if !ok {
 		return nil, &KemError{Message: "KEM key must be a P-256 did:key"}
 	}

@@ -1,14 +1,14 @@
 package server
 
 import (
-	"github.com/google/uuid"
-	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/models"
+	"net/http"
+
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
 
 type ComAtprotoServerCreateInviteCodeRequest struct {
-	UseCount   int     `json:"useCount" validate:"required"`
+	UseCount   int     `json:"useCount"`
 	ForAccount *string `json:"forAccount,omitempty"`
 }
 
@@ -17,39 +17,17 @@ type ComAtprotoServerCreateInviteCodeResponse struct {
 }
 
 func (s *Server) handleCreateInviteCode(e echo.Context) error {
-	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleServerCreateInviteCode")
-
 	var req ComAtprotoServerCreateInviteCodeRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("error binding", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := xrpc.Bind(e, "com.atproto.server.createInviteCode", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
-
-	if err := e.Validate(req); err != nil {
-		logger.Error("error validating", "error", err)
-		return helpers.InputError(e, nil)
+	account := adminInviteOwner
+	if req.ForAccount != nil {
+		account = *req.ForAccount
 	}
-
-	ic := uuid.NewString()
-
-	var acc string
-	if req.ForAccount == nil {
-		acc = "admin"
-	} else {
-		acc = *req.ForAccount
+	made, err := s.storeInviteCodes(e.Request().Context(), []string{account}, 1, req.UseCount)
+	if err != nil {
+		return xrpc.InternalError(e, err)
 	}
-
-	if err := s.db.Create(ctx, &models.InviteCode{
-		Code:              ic,
-		Did:               acc,
-		RemainingUseCount: req.UseCount,
-	}, nil).Error; err != nil {
-		logger.Error("error creating invite code", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	return e.JSON(200, ComAtprotoServerCreateInviteCodeResponse{
-		Code: ic,
-	})
+	return e.JSON(http.StatusOK, ComAtprotoServerCreateInviteCodeResponse{Code: made[0].Codes[0]})
 }

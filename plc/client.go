@@ -13,16 +13,17 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/lexdata"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 type Client struct {
 	h           *http.Client
 	service     string
 	pdsHostname string
-	rotationKey *atcrypto.PrivateKeyK256
+	rotationKey *atcrypto.K256PrivateKey
 }
 
 type ClientArgs struct {
@@ -38,10 +39,10 @@ func NewClient(args *ClientArgs) (*Client, error) {
 	}
 
 	if args.H == nil {
-		args.H = util.RobustHTTPClient()
+		args.H = httpclient.Robust()
 	}
 
-	rk, err := atcrypto.ParsePrivateBytesK256([]byte(args.RotationKey))
+	rk, err := atcrypto.ParsePrivateK256([]byte(args.RotationKey))
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +66,7 @@ func (c *Client) GetData(ctx context.Context, did string) (*identity.DidData, er
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetching PLC data: status %d", resp.StatusCode)
+		return nil, newStatusError("fetching PLC data", resp)
 	}
 	var data identity.DidData
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
@@ -79,7 +80,7 @@ func (c *Client) GetData(ctx context.Context, did string) (*identity.DidData, er
 // extraAka are alsoKnownAs entries published after the at:// handle (such as
 // an ident.link agent-of declaration); callers validate them with
 // ValidateExtraAlsoKnownAs.
-func (c *Client) CreateDID(sigkey *atcrypto.PrivateKeyK256, kemKey string, recovery string, handle string, extraAka ...string) (string, *Operation, error) {
+func (c *Client) CreateDID(sigkey *atcrypto.K256PrivateKey, kemKey string, recovery string, handle string, extraAka ...string) (string, *Operation, error) {
 	creds, err := c.CreateDidCredentials(sigkey, kemKey, recovery, handle)
 	if err != nil {
 		return "", nil, err
@@ -110,16 +111,10 @@ func (c *Client) CreateDID(sigkey *atcrypto.PrivateKeyK256, kemKey string, recov
 // CreateDidCredentials is the DID document an account on this PDS should
 // have. kemKey, if set, is its #atproto_kem did:key, which syncers use to
 // establish shared secrets for space repo MACs.
-func (c *Client) CreateDidCredentials(sigkey *atcrypto.PrivateKeyK256, kemKey string, recovery string, handle string) (*DidCredentials, error) {
-	pubsigkey, err := sigkey.PublicKey()
-	if err != nil {
-		return nil, err
-	}
+func (c *Client) CreateDidCredentials(sigkey *atcrypto.K256PrivateKey, kemKey string, recovery string, handle string) (*DidCredentials, error) {
+	pubsigkey := sigkey.PublicKey()
 
-	pubrotkey, err := c.rotationKey.PublicKey()
-	if err != nil {
-		return nil, err
-	}
+	pubrotkey := c.rotationKey.PublicKey()
 
 	// todo
 	rotationKeys := []string{pubrotkey.DIDKey()}
@@ -156,7 +151,7 @@ func (c *Client) CreateDidCredentials(sigkey *atcrypto.PrivateKeyK256, kemKey st
 	return &creds, nil
 }
 
-func (c *Client) SignOp(sigkey *atcrypto.PrivateKeyK256, op *Operation) error {
+func (c *Client) SignOp(sigkey *atcrypto.K256PrivateKey, op *Operation) error {
 	b, err := op.MarshalCBOR()
 	if err != nil {
 		return err
@@ -173,6 +168,26 @@ func (c *Client) SignOp(sigkey *atcrypto.PrivateKeyK256, op *Operation) error {
 }
 
 func (c *Client) SendOperation(ctx context.Context, did string, op *Operation) error {
+	return c.send(ctx, did, op)
+}
+
+// Tombstone retires did for good. prev is the CID of its latest operation.
+// Only a DID this server created and never gave to anyone may be retired.
+func (c *Client) Tombstone(ctx context.Context, did, prev string) error {
+	op := map[string]any{"type": "plc_tombstone", "prev": prev}
+	b, err := lexdata.EncodeCBOR(op)
+	if err != nil {
+		return err
+	}
+	sig, err := c.rotationKey.HashAndSign(b)
+	if err != nil {
+		return err
+	}
+	op["sig"] = base64.RawURLEncoding.EncodeToString(sig)
+	return c.send(ctx, did, op)
+}
+
+func (c *Client) send(ctx context.Context, did string, op any) error {
 	b, err := json.Marshal(op)
 	if err != nil {
 		return err
@@ -191,19 +206,17 @@ func (c *Client) SendOperation(ctx context.Context, did string, op *Operation) e
 	}
 	defer resp.Body.Close()
 
-	b, err = io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("error sending operation. status code: %d, response: %s", resp.StatusCode, string(b))
-	}
-
 	// Match the reference did-plc client, which throws PlcClientError for any
 	// non-2xx response. Without this, a PLC-side rejection (bad signature,
 	// wrong prev, tombstoned DID, ...) is reported as success and callers
 	// mutate local state while PLC state is unchanged.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return &StatusError{StatusCode: resp.StatusCode, msg: fmt.Sprintf("error sending operation: status code %d, response: %s", resp.StatusCode, string(b))}
+		return newStatusError("sending a PLC operation", resp)
 	}
 
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBody)); err != nil {
+		return fmt.Errorf("reading the answer to a PLC operation: %w", err)
+	}
 	return nil
 }
 
@@ -227,8 +240,7 @@ func (c *Client) GetLastOp(ctx context.Context, did string) (*identity.DidLogEnt
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		io.Copy(io.Discard, resp.Body)
-		return nil, "", &StatusError{StatusCode: resp.StatusCode, msg: "could not find identity in plc registry"}
+		return nil, "", newStatusError("fetching the PLC log", resp)
 	}
 
 	var log identity.DidAuditLog
@@ -290,10 +302,28 @@ func normalizeDidLogEntry(op identity.DidLogEntry) identity.DidLogEntry {
 // StatusError is a PLC response with an unexpected status code.
 type StatusError struct {
 	StatusCode int
-	msg        string
+	// Message is what the directory says is wrong, if it does.
+	Message string
+	msg     string
 }
 
 func (e *StatusError) Error() string { return e.msg }
+
+const maxErrorBody = 64 << 10
+
+// newStatusError reads what resp says is wrong.
+func newStatusError(doing string, resp *http.Response) *StatusError {
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	var body struct {
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(b, &body) // no message then
+	return &StatusError{
+		StatusCode: resp.StatusCode,
+		Message:    body.Message,
+		msg:        fmt.Sprintf("%s: status %d, response: %s", doing, resp.StatusCode, b),
+	}
+}
 
 func DidFromOp(op *Operation) (string, error) {
 	b, err := op.MarshalCBOR()
@@ -307,10 +337,7 @@ func DidFromOp(op *Operation) (string, error) {
 
 // RotationKeyDID is the did:key of this PDS's PLC rotation key.
 func (c *Client) RotationKeyDID() (string, error) {
-	pub, err := c.rotationKey.PublicKey()
-	if err != nil {
-		return "", err
-	}
+	pub := c.rotationKey.PublicKey()
 	return pub.DIDKey(), nil
 }
 

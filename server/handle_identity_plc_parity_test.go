@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // These tests pin cocoon to the REFERENCE PDS behavior for PLC operations
@@ -102,7 +102,7 @@ func newPlcTestServer(t *testing.T) *plcTestServer {
 // bust the DID doc cache and emit identity events.
 func (s *Server) attachPlcClient(t *testing.T, p *plcTestServer) *plc.Client {
 	t.Helper()
-	rk, err := atcrypto.GeneratePrivateKeyK256()
+	rk, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatalf("generate rotation key: %v", err)
 	}
@@ -121,7 +121,8 @@ func (s *Server) attachPlcClient(t *testing.T, p *plcTestServer) *plc.Client {
 	if err != nil {
 		t.Fatalf("new persister: %v", err)
 	}
-	s.evtman = events.NewEventManager(persister)
+	s.evtpersister = persister
+	s.evtman = firehose.NewEventManager(persister)
 	s.passport = identity.NewPassport(nil, identity.NewMemCache(10))
 	return c
 }
@@ -146,15 +147,15 @@ func mustRepoActor(t *testing.T, s *Server, did string) *models.RepoActor {
 // requiredCreds builds the credentials the submit handler derives itself.
 func (s *Server) requiredCreds(t *testing.T, acct *testAccount) *plc.DidCredentials {
 	t.Helper()
-	k, err := atcrypto.ParsePrivateBytesK256(acct.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatalf("parse signing key: %v", err)
 	}
-	kem, err := atcrypto.ParsePrivateBytesP256(acct.KemKey)
+	kem, err := atcrypto.ParsePrivateP256(acct.KemKey)
 	if err != nil {
 		t.Fatalf("parse kem key: %v", err)
 	}
-	kemPub, _ := kem.PublicKey()
+	kemPub := kem.PublicKey()
 	required, err := s.plcClient.CreateDidCredentials(k, kemPub.DIDKey(), "", acct.Handle)
 	if err != nil {
 		t.Fatalf("create did credentials: %v", err)
@@ -257,11 +258,68 @@ func TestSubmitPlcOpRejectsPlcError(t *testing.T) {
 	if code == http.StatusOK {
 		t.Fatal("PLC rejection (401) must not be reported as success")
 	}
-	if code != http.StatusInternalServerError {
-		t.Fatalf("expected 500 on PLC rejection, got %d (%s)", code, body)
+	if want := `{"error":"InvalidRequest","message":"Unable to perform PLC operation"}`; code != http.StatusBadRequest || body != want {
+		t.Fatalf("expected 400 %s on PLC rejection, got %d (%s)", want, code, body)
+	}
+	if types := eventTypesFor(t, s, acct.Did); len(types) != 0 {
+		t.Fatalf("a rejected operation was announced: %v", types)
 	}
 	if len(p.ops) != 1 {
 		t.Fatalf("op should have been attempted at PLC exactly once, got %d", len(p.ops))
+	}
+}
+
+// TestSubmitPlcOpSaysWhatIsWrong pins the reference's answers, which is how
+// people find out why their migration is refused.
+func TestSubmitPlcOpSaysWhatIsWrong(t *testing.T) {
+	s := newTestServer(t)
+	acct := s.createTestAccount(t, "alice.pds.test")
+	p := newPlcTestServer(t)
+	s.attachPlcClient(t, p)
+	required := s.requiredCreds(t, acct)
+	for _, tc := range []struct {
+		name   string
+		change func(op map[string]any)
+		want   string
+	}{
+		{"empty", func(op map[string]any) { clear(op) }, "Invalid operation"},
+		{"tombstone", func(op map[string]any) { op["type"] = "plc_tombstone" }, "Invalid operation"},
+		{"unsigned", func(op map[string]any) { delete(op, "sig") }, "Invalid operation"},
+		{"no prev", func(op map[string]any) { delete(op, "prev") }, "Invalid operation"},
+		{"unknown field", func(op map[string]any) { op["extra"] = 1 }, "Invalid operation"},
+		{"null key", func(op map[string]any) { op["rotationKeys"] = []any{required.RotationKeys[0], nil} }, "Invalid operation"},
+		{"service without endpoint", func(op map[string]any) {
+			op["services"] = map[string]any{"atproto_pds": map[string]any{"type": "AtprotoPersonalDataServer"}}
+		}, "Invalid operation"},
+		{"rotation key", func(op map[string]any) { op["rotationKeys"] = []string{sampleUserKey} }, "Rotation keys do not include server's rotation key"},
+		{"no service", func(op map[string]any) { op["services"] = map[string]any{} }, "Incorrect type on atproto_pds service"},
+		{"service type", func(op map[string]any) {
+			op["services"] = map[string]any{"atproto_pds": map[string]any{"type": "Other", "endpoint": "https://" + testHostname}}
+		}, "Incorrect type on atproto_pds service"},
+		{"endpoint", func(op map[string]any) {
+			op["services"] = map[string]any{"atproto_pds": map[string]any{"type": "AtprotoPersonalDataServer", "endpoint": "https://old.test"}}
+		}, "Incorrect endpoint on atproto_pds service"},
+		{"signing key", func(op map[string]any) { op["verificationMethods"] = map[string]any{"atproto": sampleUserKey} }, "Incorrect signing key"},
+		{"handle", func(op map[string]any) { op["alsoKnownAs"] = []string{"at://other.test", "at://" + acct.Handle} }, "Incorrect handle in alsoKnownAs"},
+	} {
+		op := map[string]any{
+			"type": "plc_operation", "verificationMethods": required.VerificationMethods, "rotationKeys": required.RotationKeys,
+			"alsoKnownAs": required.AlsoKnownAs, "services": required.Services, "prev": nil, "sig": "test-sig",
+		}
+		tc.change(op)
+		body, _ := json.Marshal(map[string]any{"operation": op})
+		c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.identity.submitPlcOperation", string(body), nil)
+		c.Set("repo", mustRepoActor(t, s, acct.Did))
+		if err := s.handleSubmitPlcOperation(c); err != nil {
+			t.Fatal(err)
+		}
+		want, _ := json.Marshal(map[string]string{"error": "InvalidRequest", "message": tc.want})
+		if rec.Code != http.StatusBadRequest || rec.Body.String() != string(want) {
+			t.Errorf("%s: %d %s, want 400 %s", tc.name, rec.Code, rec.Body.String(), want)
+		}
+	}
+	if len(p.ops) != 0 {
+		t.Errorf("%d refused operations reached PLC", len(p.ops))
 	}
 }
 
@@ -389,10 +447,10 @@ func TestSignPlcOpTokenSingleUseUnderRace(t *testing.T) {
 	p := newPlcTestServer(t)
 	s.attachPlcClient(t, p)
 
-	s.setPlcOperationCode(t, acct.Did, "tok123")
+	s.setPlcOperationCode(t, acct.Did, updateEmailTestToken)
 	p.log = identity.DidAuditLog{auditEntry(acct, "plc_operation")}
 	body, _ := json.Marshal(map[string]any{
-		"token":        "tok123",
+		"token":        updateEmailTestToken,
 		"rotationKeys": []string{sampleUserKey, "did:key:zQ3shtCGgexistingRotation"},
 	})
 

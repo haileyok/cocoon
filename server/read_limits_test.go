@@ -31,7 +31,7 @@ func TestGetHandlersIgnoreBodyParams(t *testing.T) {
 	}
 
 	// Control: naming the taken-down repo in the query is refused.
-	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.listRecords?repo="+victim.Did+"&collection=app.bsky.feed.post", "", nil); errorName(w) != "RepoTakedown" {
+	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.listRecords?repo="+victim.Did+"&collection=app.bsky.feed.post", "", nil); w.Code != 400 || !strings.Contains(w.Body.String(), "Could not find repo") {
 		t.Fatalf("control: %d %s", w.Code, w.Body.String())
 	}
 
@@ -128,7 +128,7 @@ func TestRequestBodyLimit(t *testing.T) {
 		t.Fatalf("small body refused: %d", w.Code)
 	}
 	w, body := post("/xrpc/com.atproto.server.createSession", 8<<20, false)
-	if w.Code != http.StatusRequestEntityTooLarge || errorName(w) != "PayloadTooLarge" || body.read != 0 {
+	if w.Code != http.StatusRequestEntityTooLarge || errorName(w) != "PayloadTooLargeError" || body.read != 0 {
 		t.Fatalf("declared 8 MiB body: %d %s, read %d bytes", w.Code, w.Body.String(), body.read)
 	}
 	w, body = post("/xrpc/com.atproto.server.createSession", 8<<20, true)
@@ -137,6 +137,14 @@ func TestRequestBodyLimit(t *testing.T) {
 	}
 	if w, _ := post("/xrpc/com.atproto.server.createSession", 10, true); w.Code == http.StatusRequestEntityTooLarge {
 		t.Fatal("small chunked body refused")
+	}
+	// Who is asking comes first, as in the reference, and nothing is read from
+	// someone who may not.
+	for _, chunked := range []bool{false, true} {
+		w, body = post("/xrpc/com.atproto.repo.createRecord", 8<<20, chunked)
+		if w.Code != http.StatusUnauthorized || body.read != 0 {
+			t.Fatalf("8 MiB body without a session (chunked %v): %d %s, read %d bytes", chunked, w.Code, w.Body.String(), body.read)
+		}
 	}
 
 	// Routes with their own limits, and the proxy, are not cut to 150 KiB.
@@ -151,11 +159,8 @@ func TestRequestBodyLimit(t *testing.T) {
 			t.Fatalf("%s: 2 MiB body refused by the global limit", path)
 		}
 	}
-	if w, _ := post("/xrpc/com.atproto.space.createRecord", 500<<10, false); w.Code == http.StatusRequestEntityTooLarge {
-		t.Fatal("space.createRecord: 500 KiB body refused under its 1 MB limit")
-	}
-	if w, _ := post("/xrpc/com.atproto.space.createRecord", 2<<20, false); w.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("space.createRecord: 2 MiB body got %d, want 413", w.Code)
+	if w, body := post("/xrpc/com.atproto.space.createRecord", 2<<20, false); w.Code != http.StatusUnauthorized || body.read != 0 {
+		t.Fatalf("space.createRecord: 2 MiB body without a session: %d, read %d bytes", w.Code, body.read)
 	}
 }
 
@@ -180,7 +185,7 @@ func TestRaisedBodyLimitsAcceptLargeWrites(t *testing.T) {
 		"createRecord":   {"/xrpc/com.atproto.repo.createRecord", `{"repo":"` + acct.Did + `","collection":"app.bsky.feed.post","rkey":"big1","validate":false,"record":` + record + `}`},
 		"putRecord":      {"/xrpc/com.atproto.repo.putRecord", `{"repo":"` + acct.Did + `","collection":"app.bsky.feed.post","rkey":"big2","validate":false,"record":` + record + `}`},
 		"applyWrites":    {"/xrpc/com.atproto.repo.applyWrites", `{"repo":"` + acct.Did + `","validate":false,"writes":[{"$type":"com.atproto.repo.applyWrites#create","collection":"app.bsky.feed.post","rkey":"big3","value":` + record + `}]}`},
-		"putPreferences": {"/xrpc/app.bsky.actor.putPreferences", `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","note":"` + text + `"}]}`},
+		"putPreferences": {"/xrpc/app.bsky.actor.putPreferences", `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","items":[],"note":"` + text + `"}]}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if w := serve(s, http.MethodPost, tc.path, tc.body, auth); w.Code != 200 {
@@ -189,7 +194,7 @@ func TestRaisedBodyLimitsAcceptLargeWrites(t *testing.T) {
 		})
 	}
 
-	big := `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","note":"` + strings.Repeat("a", 400<<10) + `"}]}`
+	big := `{"preferences":[{"$type":"app.bsky.actor.defs#savedFeedsPrefV2","items":[],"note":"` + strings.Repeat("a", 400<<10) + `"}]}`
 	if w := serve(s, http.MethodPost, "/xrpc/app.bsky.actor.putPreferences", big, auth); w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("400 KiB preferences: %d, want 413", w.Code)
 	}

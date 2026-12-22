@@ -39,7 +39,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
 )
@@ -230,7 +230,7 @@ func migrationSpaceMetaMeta(spaceURI string) map[string]any {
 // migrationCBOR encodes a map as a STAR pair value.
 func migrationCBOR(t *testing.T, v map[string]any) []byte {
 	t.Helper()
-	b, err := atdata.MarshalCBOR(v)
+	b, err := lexdata.EncodeCBOR(v)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,15 +537,17 @@ func TestSpaceMigrationRejectsNonCanonicalRecord(t *testing.T) {
 		ToCommit(space.CommitCtx{Space: spaceURI, Repo: alice.did, Rev: nextTID("")})
 
 	var buf bytes.Buffer
-	if err := space.SerializeRepo(&buf, commit, []space.SerializedRecord{{
-		Collection: testCollection, Rkey: rkey, Cid: space.CidForCBOR(rec), Bytes: rec,
-	}}); err != nil {
+	if err := space.SerializeRepo(&buf, commit, func(yield func(space.SerializedRecord, error) bool) {
+		yield(space.SerializedRecord{Collection: testCollection, Rkey: rkey, Bytes: rec}, nil)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	res := migrationImportRepo(t, newAlice, buf.Bytes())
 	expectErr(t, res, 400, "InvalidRepoFile")
-	if !bytes.Contains([]byte(res.message()), []byte("not canonical DRISL")) {
-		t.Fatalf("message = %q, want it to name canonical DRISL", res.message())
+	// The strict DRISL decoder refuses the record before the re-encode check
+	// in the store can (that check now covers what decoding lets through).
+	if !bytes.Contains([]byte(res.message()), []byte("invalid record cbor")) || !bytes.Contains([]byte(res.message()), []byte("sorted")) {
+		t.Fatalf("message = %q, want the decoder's key-order refusal", res.message())
 	}
 }
 
@@ -553,7 +555,7 @@ func TestSpaceMigrationRejectsNonCanonicalRecord(t *testing.T) {
 func migrationStarWriter(t *testing.T) []byte {
 	t.Helper()
 	rev := nextTID("")
-	return migrationCBOR(t, map[string]any{"repoRev": rev, "data": atdata.Bytes{1}, "spaceRev": rev})
+	return migrationCBOR(t, map[string]any{"repoRev": rev, "data": lexdata.Bytes{1}, "spaceRev": rev})
 }
 
 // minMax returns two strings in sorted order.
@@ -665,7 +667,7 @@ func TestSpaceMigrationRejectsArchive(t *testing.T) {
 		meta := migrationSpaceMetaMeta(archiveFor("old-rev-key"))
 		archive := migrationStar(t, meta, [][2][]byte{
 			{[]byte("policy"), migrationCBOR(t, memberPolicy(nil))},
-			{[]byte("writer/" + bob.did), migrationCBOR(t, map[string]any{"rev": rev, "data": atdata.Bytes{1}, "spaceRev": rev})},
+			{[]byte("writer/" + bob.did), migrationCBOR(t, map[string]any{"rev": rev, "data": lexdata.Bytes{1}, "spaceRev": rev})},
 		})
 		res := migrationImportSpaceMeta(t, newAlice, archive)
 		expectErr(t, res, 400, "InvalidSpaceMeta")
@@ -716,7 +718,7 @@ func TestSpaceMigrationImportScopes(t *testing.T) {
 	// creates the space here and sets its configuration.
 	onlyCreate := scoped(grant(collections + "&manage=create"))
 	res := migrationImportSpaceMeta(t, onlyCreate, meta)
-	expectErr(t, res, 403, "InsufficientScope")
+	expectErr(t, res, 403, "ScopeMissingError")
 	if !bytes.Contains([]byte(res.message()), []byte("manage=update")) {
 		t.Fatalf("message = %q, want it to name manage=update", res.message())
 	}
@@ -729,7 +731,7 @@ func TestSpaceMigrationImportScopes(t *testing.T) {
 	// every collection.
 	expectMsg := func(res xres, want string) {
 		t.Helper()
-		expectErr(t, res, 403, "InsufficientScope")
+		expectErr(t, res, 403, "ScopeMissingError")
 		if !bytes.Contains([]byte(res.message()), []byte(want)) {
 			t.Fatalf("message = %q, want it to name %s", res.message(), want)
 		}

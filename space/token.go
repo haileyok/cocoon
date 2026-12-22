@@ -10,8 +10,9 @@ import (
 	"math"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/sigmemo"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // TokenType is one of the three space JWT kinds.
@@ -106,6 +107,10 @@ type Token struct {
 // signature check.
 type ParsedToken struct {
 	Token
+	// Audience lists the token's audiences. Payload.Aud is set only if "aud" is
+	// a single string, which is all that a token other than a client
+	// attestation may have.
+	Audience     []string
 	SigningInput []byte
 	Sig          []byte
 }
@@ -128,9 +133,9 @@ type CreateTokenOpts struct {
 // JWTAlg is the JWT alg for a key: ES256 for P-256, ES256K for secp256k1.
 func JWTAlg(key any) (string, error) {
 	switch key.(type) {
-	case *atcrypto.PrivateKeyP256, atcrypto.PrivateKeyP256, *atcrypto.PublicKeyP256:
+	case *atcrypto.P256PrivateKey, atcrypto.P256PrivateKey, *atcrypto.P256PublicKey:
 		return "ES256", nil
-	case *atcrypto.PrivateKeyK256, atcrypto.PrivateKeyK256, *atcrypto.PublicKeyK256:
+	case *atcrypto.K256PrivateKey, atcrypto.K256PrivateKey, *atcrypto.K256PublicKey:
 		return "ES256K", nil
 	}
 	return "", fmt.Errorf("unsupported key type %T", key)
@@ -293,8 +298,12 @@ func ParseSpaceToken(typ TokenType, jwt string) (*ParsedToken, error) {
 		return nil, tokErr("BadJwt", `missing token "exp"`)
 	}
 	p.Exp = int64(exp)
-	p.Aud, _ = strField(pm, "aud")
-	if spec.RequireAud && p.Aud == "" {
+	if p.Aud, _ = strField(pm, "aud"); p.Aud != "" {
+		t.Audience = []string{p.Aud}
+	} else if json.Unmarshal(pm["aud"], &t.Audience) != nil {
+		t.Audience = nil
+	}
+	if spec.RequireAud && len(t.Audience) == 0 {
 		return nil, tokErr("BadJwtAudience", `missing token "aud"`)
 	}
 	if raw, ok := pm["cnf"]; ok {
@@ -309,7 +318,7 @@ func ParseSpaceToken(typ TokenType, jwt string) (*ParsedToken, error) {
 		if p.Cnf == nil {
 			return nil, tokErr("BadJwtCnf", `missing token "cnf.kid"`)
 		}
-		if _, err := syntax.ParseDID(p.Cnf.Kid); err != nil {
+		if _, err := atmos.ParseDID(p.Cnf.Kid); err != nil {
 			return nil, tokErr("BadJwtCnf", `missing token "cnf.kid"`)
 		}
 	}
@@ -344,6 +353,9 @@ type VerifyTokenOpts struct {
 	Sub string
 	// Now overrides the clock.
 	Now time.Time
+	// Good remembers good signatures. Tokens that are used once have no use for
+	// it.
+	Good *sigmemo.Set
 }
 
 // VerifySpaceToken parses a token, checks its timing, audience and subject,
@@ -376,7 +388,7 @@ func VerifySpaceToken(typ TokenType, jwt string, opts VerifyTokenOpts) (*Token, 
 		// Resolver errors propagate as they are, as in the reference.
 		return nil, err
 	}
-	ok, err := matchesSignature(didKey, t)
+	ok, err := matchesSignature(didKey, t, opts.Good)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +401,7 @@ func VerifySpaceToken(typ TokenType, jwt string, opts VerifyTokenOpts) (*Token, 
 		return nil, err
 	}
 	if fresh != didKey {
-		ok, err := matchesSignature(fresh, t)
+		ok, err := matchesSignature(fresh, t, opts.Good)
 		if err != nil {
 			return nil, err
 		}
@@ -400,12 +412,27 @@ func VerifySpaceToken(typ TokenType, jwt string, opts VerifyTokenOpts) (*Token, 
 	return nil, tokErr("BadJwtSignature", "invalid token signature")
 }
 
-func matchesSignature(didKey string, t *ParsedToken) (bool, error) {
-	pub, err := atcrypto.ParsePublicDIDKey(didKey)
+// Signature stands for the token's signature by this key.
+func (t *ParsedToken) Signature(didKey string) sigmemo.Key {
+	return sigmemo.KeyOf("space token", didKey, t.Header.Alg, string(t.SigningInput), string(t.Sig))
+}
+
+func matchesSignature(didKey string, t *ParsedToken, good *sigmemo.Set) (bool, error) {
+	var k sigmemo.Key
+	if good != nil {
+		if k = t.Signature(didKey); good.Has(k) {
+			return true, nil
+		}
+	}
+	pub, err := ParseDIDKey(didKey)
 	if err != nil {
 		return false, tokErr("BadJwtSignature", "could not verify token signature: %v", err)
 	}
-	return VerifyJWTSignature(pub, t.Header.Alg, t.SigningInput, t.Sig)
+	ok, err := VerifyJWTSignature(pub, t.Header.Alg, t.SigningInput, t.Sig)
+	if ok && err == nil {
+		good.Add(k)
+	}
+	return ok, err
 }
 
 // VerifyJWTSignature checks a compact, low-S JWT signature, refusing an alg

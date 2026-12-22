@@ -12,16 +12,18 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/mr-tron/base58"
+	secp256k1secec "gitlab.com/yawning/secp256k1-voi/secec"
 )
 
 func TestUpdateHandleRefusesATakenHandle(t *testing.T) {
@@ -204,7 +206,7 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	subCtx, cancelSub := context.WithCancel(context.Background())
 	defer cancelSub()
 	var handleInDBAtEvent string
-	evts, cancelEvt, err := s.evtman.Subscribe(subCtx, "update-handle-test", func(e *events.XRPCStreamEvent) bool {
+	evts, cancelEvt, err := s.evtman.Subscribe(subCtx, "update-handle-test", func(e *firehose.Event) bool {
 		if e.RepoIdentity != nil {
 			if a, err := s.getActorByHandle(context.Background(), newHandle); err == nil {
 				handleInDBAtEvent = a.Handle
@@ -251,7 +253,7 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 
 	select {
 	case evt := <-evts:
-		if evt.RepoIdentity.Did != alice.Did || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != newHandle {
+		if evt.RepoIdentity.DID != alice.Did || !evt.RepoIdentity.Handle.HasVal() || evt.RepoIdentity.Handle.Val() != newHandle {
 			t.Fatalf("unexpected identity event: %+v", evt.RepoIdentity)
 		}
 	case <-time.After(2 * time.Second):
@@ -287,7 +289,7 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	}
 	select {
 	case evt := <-evts:
-		if evt.RepoIdentity.Did != alice.Did || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != newHandle {
+		if evt.RepoIdentity.DID != alice.Did || !evt.RepoIdentity.Handle.HasVal() || evt.RepoIdentity.Handle.Val() != newHandle {
 			t.Fatalf("unexpected replay identity event: %+v", evt.RepoIdentity)
 		}
 	case <-time.After(2 * time.Second):
@@ -329,10 +331,8 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	if _, ok := cache.GetDoc(alice.Did); ok {
 		t.Fatalf("expected DID doc cache to be busted after PLC succeeded and SQL failed")
 	}
-	select {
-	case evt := <-evts:
-		t.Fatalf("unexpected RepoIdentity event emitted on SQL failure: %+v", evt.RepoIdentity)
-	default:
+	if sent, err := eventsSoFar(s, evts); err != nil || len(sent) > 0 {
+		t.Fatalf("unexpected RepoIdentity event emitted on SQL failure: %+v, %v", sent, err)
 	}
 
 	// Drop trigger, advance PLC log to reflect the accepted op, and retry: 0 PLC POSTs.
@@ -363,14 +363,14 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	}
 	select {
 	case evt := <-evts:
-		if evt.RepoIdentity.Did != alice.Did || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != retryHandle {
+		if evt.RepoIdentity.DID != alice.Did || !evt.RepoIdentity.Handle.HasVal() || evt.RepoIdentity.Handle.Val() != retryHandle {
 			t.Fatalf("unexpected retry identity event: %+v", evt.RepoIdentity)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for retry RepoIdentity event")
 	}
 
-	// PLC rejection on SendOperation returns 500 without touching DB, cache, or firehose.
+	// PLC rejection on SendOperation is passed on without touching DB, cache, or firehose.
 	rejectedHandle := "alice4." + testHostname
 	p.status = http.StatusBadRequest
 	p.ops = nil
@@ -386,8 +386,8 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	if err := s.handleIdentityUpdateHandle(e); err != nil {
 		t.Fatal(err)
 	}
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("PLC rejection got %d %s, want 500", rec.Code, rec.Body.String())
+	if want := `{"error":"InvalidRequest","message":"Unable to perform PLC operation"}`; rec.Code != http.StatusBadRequest || rec.Body.String() != want {
+		t.Fatalf("PLC rejection got %d %s, want 400 %s", rec.Code, rec.Body.String(), want)
 	}
 	if actor, err := s.getActorByHandle(context.Background(), retryHandle); err != nil || actor.Did != alice.Did {
 		t.Fatalf("DB handle changed on PLC rejection: %v %v", actor, err)
@@ -395,10 +395,8 @@ func TestUpdateHandlePreservesAliasOrderBustsCacheAndOrdersDBBeforeEvent(t *test
 	if _, ok := cache.GetDid(retryHandle); !ok {
 		t.Fatalf("handle cache should not be evicted on PLC rejection")
 	}
-	select {
-	case evt := <-evts:
-		t.Fatalf("unexpected RepoIdentity event emitted on PLC rejection: %+v", evt.RepoIdentity)
-	default:
+	if sent, err := eventsSoFar(s, evts); err != nil || len(sent) > 0 {
+		t.Fatalf("unexpected RepoIdentity event emitted on PLC rejection: %+v, %v", sent, err)
 	}
 }
 
@@ -427,7 +425,7 @@ func TestUpdateHandleRawPLCAuditTombstoneAndLegacyCreate(t *testing.T) {
 		t.Cleanup(srv.Close)
 
 		s := newTestServer(t)
-		rk, err := atcrypto.GeneratePrivateKeyK256()
+		rk, err := atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -543,14 +541,11 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		newHandle = "new.example.com"
 	)
 
-	validKey, err := atcrypto.GeneratePrivateKeyK256()
+	validKey, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
-	validPub, err := validKey.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	validPub := validKey.PublicKey()
 	validMethods := []identity.DidDocVerificationMethod{{
 		Id:                 webDid + "#atproto",
 		Type:               "Multikey",
@@ -563,12 +558,12 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		ServiceEndpoint: "https://" + testHostname,
 	}}
 
-	newDidWebServer := func(t *testing.T, status int, doc *identity.DidDoc) (*Server, *identity.MemCache, <-chan *events.XRPCStreamEvent) {
+	newDidWebServer := func(t *testing.T, status int, doc *identity.DidDoc) (*Server, *identity.MemCache, <-chan *firehose.Event) {
 		t.Helper()
 		s := newTestServer(t)
 		s.evtman = s.newTestEvtman(t)
 
-		k, err := atcrypto.GeneratePrivateKeyK256()
+		k, err := atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -614,7 +609,7 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 
 		subCtx, cancelSub := context.WithCancel(context.Background())
 		t.Cleanup(cancelSub)
-		evts, cancelEvt, err := s.evtman.Subscribe(subCtx, "did-web-test", func(e *events.XRPCStreamEvent) bool {
+		evts, cancelEvt, err := s.evtman.Subscribe(subCtx, "did-web-test", func(e *firehose.Event) bool {
 			return e.RepoIdentity != nil
 		}, nil)
 		if err != nil {
@@ -813,13 +808,13 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			name:       "transient 429 returns 500 instead of 400",
 			status:     http.StatusTooManyRequests,
 			wantCode:   http.StatusInternalServerError,
-			wantSubstr: "Internal server error",
+			wantSubstr: "InternalServerError",
 		},
 		{
 			name:       "transient 503 returns 500 instead of 400",
 			status:     http.StatusServiceUnavailable,
 			wantCode:   http.StatusInternalServerError,
-			wantSubstr: "Internal server error",
+			wantSubstr: "InternalServerError",
 		},
 	}
 
@@ -848,10 +843,8 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			if err != nil || actor.Did != webDid {
 				t.Fatalf("old handle should remain in DB: %v %v", actor, err)
 			}
-			select {
-			case evt := <-evts:
-				t.Fatalf("unexpected identity event emitted on rejection: %+v", evt.RepoIdentity)
-			default:
+			if sent, err := eventsSoFar(s, evts); err != nil || len(sent) > 0 {
+				t.Fatalf("unexpected identity event emitted on rejection: %+v, %v", sent, err)
 			}
 		})
 	}
@@ -892,7 +885,7 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		}
 		select {
 		case evt := <-evts:
-			if evt.RepoIdentity.Did != webDid || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != newHandle {
+			if evt.RepoIdentity.DID != webDid || !evt.RepoIdentity.Handle.HasVal() || evt.RepoIdentity.Handle.Val() != newHandle {
 				t.Fatalf("unexpected identity event: %+v", evt.RepoIdentity)
 			}
 		case <-time.After(2 * time.Second):
@@ -900,16 +893,17 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 		}
 	})
 
-	legacyK256Multibase := "z" + base58.Encode(validPub.(*atcrypto.PublicKeyK256).UncompressedBytes())
-	p256Priv, err := atcrypto.GeneratePrivateKeyP256()
+	validPoint, err := secp256k1secec.NewPublicKey(validPub.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p256Pub, err := p256Priv.PublicKey()
+	legacyK256Multibase := "z" + base58.Encode(validPoint.Point().UncompressedBytes())
+	p256Priv, err := atcrypto.GenerateP256()
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyP256Multibase := "z" + base58.Encode(p256Pub.(*atcrypto.PublicKeyP256).UncompressedBytes())
+	p256Pub := p256Priv.PublicKey().(*atcrypto.P256PublicKey)
+	legacyP256Multibase := "z" + base58.Encode(p256Pub.UncompressedBytes())
 
 	rawAcceptCases := []struct {
 		name           string
@@ -1116,7 +1110,7 @@ func TestUpdateHandleDidWebVerifiesDidDocument(t *testing.T) {
 			}
 			select {
 			case evt := <-evts:
-				if evt.RepoIdentity.Did != webDid || evt.RepoIdentity.Handle == nil || *evt.RepoIdentity.Handle != newHandle {
+				if evt.RepoIdentity.DID != webDid || !evt.RepoIdentity.Handle.HasVal() || evt.RepoIdentity.Handle.Val() != newHandle {
 					t.Fatalf("unexpected identity event: %+v", evt.RepoIdentity)
 				}
 			case <-time.After(2 * time.Second):
@@ -1214,7 +1208,7 @@ func TestUpdateHandleHoldsOnlyTheHandleLockAcrossPLC(t *testing.T) {
 	finish := sync.OnceFunc(func() { close(release) })
 	defer finish()
 	var first sync.Once
-	rk, err := atcrypto.GeneratePrivateKeyK256()
+	rk, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1299,6 +1293,7 @@ func TestUpdateHandleHoldsOnlyTheHandleLockAcrossPLC(t *testing.T) {
 
 func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) {
 	s := newTestServer(t)
+	s.evtman = s.newTestEvtman(t)
 	sqlDB, err := s.db.Client().DB()
 	if err != nil {
 		t.Fatal(err)
@@ -1309,13 +1304,10 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	bob := s.createTestAccount(t, "bob."+testHostname)
 	target := "contested." + testHostname
 
-	// Synchronize both accounts inside PLC SendOperation so both pass the
-	// pre-PLC availability check and race at the DB UPDATE.
-	var (
-		mu       sync.Mutex
-		arrived  int
-		bothHere = make(chan struct{})
-	)
+	// Hold the first account inside PLC's SendOperation, with the target not
+	// yet its own here, while the second asks for the same handle.
+	var arrived atomic.Int32
+	secondAsked := make(chan struct{})
 	plcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/log/audit"):
@@ -1333,15 +1325,9 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 				},
 			}})
 		case r.Method == http.MethodPost:
-			mu.Lock()
-			arrived++
-			if arrived == 2 {
-				close(bothHere)
-			}
-			mu.Unlock()
-			select {
-			case <-bothHere:
-			case <-time.After(3 * time.Second):
+			if arrived.Add(1) == 1 {
+				<-secondAsked
+				time.Sleep(200 * time.Millisecond)
 			}
 			w.WriteHeader(http.StatusOK)
 		default:
@@ -1350,7 +1336,7 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	}))
 	t.Cleanup(plcSrv.Close)
 
-	rk, err := atcrypto.GeneratePrivateKeyK256()
+	rk, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1369,11 +1355,7 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	_ = cache.PutDoc(alice.Did, &identity.DidDoc{Id: alice.Did})
 	_ = cache.PutDoc(bob.Did, &identity.DidDoc{Id: bob.Did})
 
-	// Both accounts can still submit PLC operations when racing concurrently
-	// under separate per-DID locks. The database UNIQUE index enforces
-	// exclusive local ownership and returns HandleNotAvailable to the loser,
-	// whose cached DID doc is busted; the losing account may need to reassert
-	// its previous handle on PLC.
+	// The loser is told so before it has put the handle in its own document.
 	aliceRepo := mustRepoActor(t, s, alice.Did)
 	bobRepo := mustRepoActor(t, s, bob.Did)
 
@@ -1393,7 +1375,11 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	}
 
 	go run(aliceRepo)
+	for arrived.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
 	go run(bobRepo)
+	close(secondAsked)
 
 	r1, r2 := <-results, <-results
 	var winner, loser outcome
@@ -1413,12 +1399,11 @@ func TestUpdateHandleConcurrentCollisionReturnsHandleNotAvailable(t *testing.T) 
 	if err != nil || actor.Did != winner.did {
 		t.Fatalf("target handle owner = %+v (%v), want %s", actor, err, winner.did)
 	}
-	// Both accounts posted to PLC, so both cached DID docs must have been busted.
+	if n := arrived.Load(); n != 1 {
+		t.Fatalf("%d PLC operations were sent for one handle", n)
+	}
 	if _, ok := cache.GetDoc(alice.Did); ok {
 		t.Fatalf("expected alice cached DID doc to be evicted")
-	}
-	if _, ok := cache.GetDoc(bob.Did); ok {
-		t.Fatalf("expected bob cached DID doc to be evicted")
 	}
 }
 
@@ -1470,6 +1455,7 @@ func TestIsDidDocMisconfiguredError(t *testing.T) {
 func TestUpdateHandlePostPLCCancellationAndMissingRow(t *testing.T) {
 	t.Run("commits local DB update even if client cancels right after PLC accepts", func(t *testing.T) {
 		s := newTestServer(t)
+		s.evtman = s.newTestEvtman(t)
 		alice := s.createTestAccount(t, "alice."+testHostname)
 		newHandle := "alice2." + testHostname
 
@@ -1512,7 +1498,7 @@ func TestUpdateHandlePostPLCCancellationAndMissingRow(t *testing.T) {
 			}
 		})}
 
-		rk, err := atcrypto.GeneratePrivateKeyK256()
+		rk, err := atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1544,6 +1530,7 @@ func TestUpdateHandlePostPLCCancellationAndMissingRow(t *testing.T) {
 
 	t.Run("busts cached DID doc when RowsAffected is not 1 after PLC commit", func(t *testing.T) {
 		s := newTestServer(t)
+		s.evtman = s.newTestEvtman(t)
 		alice := s.createTestAccount(t, "alice."+testHostname)
 		newHandle := "alice2." + testHostname
 
@@ -1568,7 +1555,7 @@ func TestUpdateHandlePostPLCCancellationAndMissingRow(t *testing.T) {
 		}))
 		t.Cleanup(plcSrv.Close)
 
-		rk, err := atcrypto.GeneratePrivateKeyK256()
+		rk, err := atcrypto.GenerateK256()
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -9,14 +9,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/plc"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -109,6 +110,9 @@ func (s *Server) spacesMigrationRoutine(ctx context.Context) {
 		if startAt, err = s.spacesMigrationStart(ctx, time.Now()); err == nil {
 			break
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		s.logger.Error("spaces migration could not start, will retry", "error", err)
 		if !s.spacesMigrationSleep(ctx, spacesMigrationPollInterval) {
 			return
@@ -127,6 +131,8 @@ func (s *Server) spacesMigrationRoutine(ctx context.Context) {
 			var err error
 			delay, err = s.spacesMigrationStep(ctx, startAt, now)
 			switch {
+			case err != nil && ctx.Err() != nil:
+				return
 			case isPlcPushback(err):
 				backoffs++
 				delay = spacesMigrationBackoff(backoffs, spacesMigrationBackoffBase, spacesMigrationBackoffCap)
@@ -297,14 +303,11 @@ func (s *Server) publishAccountKemKey(ctx context.Context, repo *models.Repo) (s
 	if err != nil {
 		return "", err
 	}
-	signingKey, err := atcrypto.ParsePrivateBytesK256(repo.SigningKey)
+	signingKey, err := atcrypto.ParsePrivateK256(repo.SigningKey)
 	if err != nil {
 		return "", err
 	}
-	signingPub, err := signingKey.PublicKey()
-	if err != nil {
-		return "", err
-	}
+	signingPub := signingKey.PublicKey()
 
 	if strings.HasPrefix(repo.Did, "did:plc:") {
 		reason, err := s.publishPlcKemKey(ctx, repo.Did, kemDidKey, signingPub.DIDKey())
@@ -326,11 +329,11 @@ func (s *Server) publishAccountKemKey(ctx context.Context, repo *models.Repo) (s
 	if err := s.passport.BustDoc(ctx, repo.Did); err != nil {
 		s.logger.Warn("error busting did doc", "did", repo.Did, "error", err)
 	}
-	s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
-			Did:  repo.Did,
+	s.evtman.AddEvent(ctx, &firehose.Event{
+		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+			DID:  repo.Did,
 			Seq:  time.Now().UnixMicro(), // TODO: no
-			Time: time.Now().Format(util.ISO8601),
+			Time: httpclient.FormatISO8601(time.Now()),
 		},
 	})
 	return "", nil
@@ -378,7 +381,7 @@ func (s *Server) publishPlcKemKey(ctx context.Context, did, kemDidKey, signingDi
 		Prev:                &lastCid,
 	}
 	// SignOp signs with the PDS rotation key; its key argument is unused.
-	if err := s.plcClient.SignOp((*atcrypto.PrivateKeyK256)(nil), &op); err != nil {
+	if err := s.plcClient.SignOp((*atcrypto.K256PrivateKey)(nil), &op); err != nil {
 		return "", err
 	}
 	return "", s.plcClient.SendOperation(ctx, did, &op)
@@ -387,23 +390,27 @@ func (s *Server) publishPlcKemKey(ctx context.Context, did, kemDidKey, signingDi
 // registerSpacesMigration records a new account. One whose genesis operation
 // published its key needs nothing. One that brought its DID is published once
 // activated.
-func (s *Server) registerSpacesMigration(ctx context.Context, did string, deactivated bool) error {
+func registerSpacesMigration(ctx context.Context, tx *db.DB, did string, deactivated bool) error {
 	var next *time.Time
 	if !deactivated {
 		now := time.Now()
 		next = &now
 	}
 	row := models.SpacesMigration{Did: did, NextAttemptAt: next}
-	return s.db.Client().WithContext(ctx).Clauses(clause.OnConflict{UpdateAll: true}).Create(&row).Error
+	return tx.Create(ctx, &row, []clause.Expression{clause.OnConflict{UpdateAll: true}}).Error
 }
 
-// unparkSpacesMigration makes an activated account's key due.
-func (s *Server) unparkSpacesMigration(ctx context.Context, did string) error {
-	err := s.db.Client().WithContext(ctx).Model(&models.SpacesMigration{}).
+// unparkSpacesMigration makes an activated account's key due. The caller wakes
+// the publisher once tx has committed.
+func unparkSpacesMigration(ctx context.Context, tx *db.DB, did string) error {
+	// As in deleteAccountSpaces: the server runs without the space tables if
+	// it couldn't make them.
+	if exists, err := tx.HasTable(ctx, &models.SpacesMigration{}); err != nil || !exists {
+		return err
+	}
+	return tx.Client().WithContext(ctx).Model(&models.SpacesMigration{}).
 		Where("did = ? AND next_attempt_at IS NULL", did).
 		Update("next_attempt_at", time.Now()).Error
-	s.wakeSpacesMigration()
-	return err
 }
 
 // bumpSpacesMigration publishes an account's key ahead of others and before
@@ -428,20 +435,80 @@ func (s *Server) wakeSpacesMigration() {
 	}
 }
 
-// spacesMigrationSummary is the migration's progress for _health.
-type spacesMigrationSummary struct {
-	Publisher      string `json:"publisher"`
-	Total          int64  `json:"total"`
-	StoresMigrated int64  `json:"storesMigrated"`
-	KeysPublished  int64  `json:"keysPublished"`
-	Unpublishable  int64  `json:"unpublishable"`
-	Deactivated    int64  `json:"deactivated"`
-	Failing        int64  `json:"failing"`
-	SweepFailing   int64  `json:"sweepFailing"`
+// spacesMigrationProgress is what _health says about the migration. Without a summary
+// the accounts haven't been counted yet.
+type spacesMigrationProgress struct {
+	Publisher string `json:"publisher"`
+	*spacesMigrationSummary
 }
 
-func (s *Server) spacesMigrationSummary(ctx context.Context) (*spacesMigrationSummary, error) {
-	sum := spacesMigrationSummary{Publisher: s.spacesMigration.State()}
+type spacesMigrationSummary struct {
+	Total          int64 `json:"total"`
+	StoresMigrated int64 `json:"storesMigrated"`
+	KeysPublished  int64 `json:"keysPublished"`
+	Unpublishable  int64 `json:"unpublishable"`
+	Deactivated    int64 `json:"deactivated"`
+	Failing        int64 `json:"failing"`
+	SweepFailing   int64 `json:"sweepFailing"`
+}
+
+const (
+	// healthCountsAge is how old the numbers in _health can be. Counting goes
+	// through all accounts, and anybody can ask.
+	healthCountsAge = 5 * time.Second
+	// healthCountsWait is how long _health waits for new ones. A disk may need far
+	// longer after a start, and whoever checks the server's health doesn't wait for that.
+	healthCountsWait = time.Second
+)
+
+// healthCounts keeps the last numbers for _health.
+type healthCounts struct {
+	mu       sync.Mutex
+	at       time.Time
+	sum      *spacesMigrationSummary // nil if there are none
+	err      error                   // why, if counting failed
+	counting chan struct{}           // closed after the count under way; nil without one. There is one however many ask.
+}
+
+// spacesMigrationProgress returns the last numbers if counting takes longer than
+// healthCountsWait, and none if there are no last ones.
+func (s *Server) spacesMigrationProgress(ctx context.Context) (*spacesMigrationProgress, error) {
+	c := &s.healthCounts
+	c.mu.Lock()
+	if c.counting == nil && time.Since(c.at) >= healthCountsAge {
+		done := make(chan struct{})
+		c.counting = done
+		go func() { // it goes on when the request ends, or no count would ever get done
+			sum, err := s.countSpacesMigration(context.WithoutCancel(ctx))
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.sum, c.err, c.counting = sum, err, nil
+			if err == nil {
+				c.at = time.Now()
+			}
+			close(done)
+		}()
+	}
+	counting := c.counting
+	c.mu.Unlock()
+	if counting != nil {
+		select {
+		case <-counting:
+		case <-time.After(healthCountsWait):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return nil, c.err
+	}
+	return &spacesMigrationProgress{Publisher: s.spacesMigration.State(), spacesMigrationSummary: c.sum}, nil
+}
+
+func (s *Server) countSpacesMigration(ctx context.Context) (*spacesMigrationSummary, error) {
+	var sum spacesMigrationSummary
 	db := s.db.Client().WithContext(ctx)
 	var pending int64
 	counts := []struct {

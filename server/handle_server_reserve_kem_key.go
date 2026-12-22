@@ -2,9 +2,13 @@ package server
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
@@ -17,6 +21,10 @@ type ServerReserveKemKeyResponse struct {
 	KemKey string `json:"kemKey"`
 }
 
+// maxReservedKemKeys caps KEM key reservations, as maxReservedSigningKeys
+// does signing key reservations; they expire alike.
+const maxReservedKemKeys = 10_000
+
 // handleServerReserveKemKey reserves an #atproto_kem key for an account
 // migrating in, so the account can name it in its DID document before it
 // moves. Reserving again for the same DID returns the same key.
@@ -25,38 +33,53 @@ func (s *Server) handleServerReserveKemKey(e echo.Context) error {
 	logger := s.logger.With("name", "handleServerReserveKemKey")
 
 	var req ServerReserveKemKeyRequest
-	if err := e.Bind(&req); err != nil {
-		logger.Error("could not bind reserve kem key request", "error", err)
-		return helpers.ServerError(e, nil)
+	if err := xrpc.Bind(e, "com.atproto.server.reserveKemKey", &req); err != nil {
+		return xrpc.Write(e, err)
 	}
-	if req.Did != nil && *req.Did == "" {
-		req.Did = nil
+	if !s.allowKeyReservation(e, "kem") {
+		return rateLimitExceeded(e)
 	}
 
-	if req.Did != nil {
-		existing, err := s.getReservedKemKey(ctx, *req.Did)
+	unlock := s.lockRepoWrite("reserved-kem-keys")
+	defer unlock()
+	var keyDid string
+	err := s.db.Transaction(ctx, func(tx *db.DB) error {
+		if err := lockReservations(ctx, tx, "reserved_kem_keys"); err != nil {
+			return err
+		}
+		if err := expireReservations(ctx, tx, logger, "reserved_kem_keys"); err != nil {
+			return err
+		}
+		if req.Did != nil {
+			var existing []models.ReservedKemKey
+			if err := tx.Client().Where("did = ?", *req.Did).Order("created_at, key_did").Limit(1).Find(&existing).Error; err != nil {
+				return err
+			}
+			if len(existing) != 0 {
+				keyDid = existing[0].KeyDid
+				return nil
+			}
+		}
+		if err := makeReservationRoom(ctx, tx, "reserved_kem_keys", maxReservedKemKeys); err != nil {
+			return err
+		}
+		k, newKeyDid, err := newKemKey()
 		if err != nil {
-			logger.Error("error looking up reserved kem key", "error", err)
-			return helpers.ServerError(e, nil)
+			return err
 		}
-		if existing != nil {
-			return e.JSON(200, ServerReserveKemKeyResponse{KemKey: existing.KeyDid})
-		}
+		keyDid = newKeyDid
+		return tx.Create(ctx, &models.ReservedKemKey{
+			KeyDid:     keyDid,
+			Did:        req.Did,
+			PrivateKey: k.Bytes(),
+			CreatedAt:  time.Now().UTC(),
+		}, nil).Error
+	})
+	if errors.Is(err, errReservationCapacity) {
+		return e.JSON(http.StatusServiceUnavailable, map[string]string{"error": "ReservationCapacityExceeded", "message": "New reservations are unavailable; existing reservations remain usable."})
 	}
-
-	k, keyDid, err := newKemKey()
 	if err != nil {
-		logger.Error("error creating kem key", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-	reserved := models.ReservedKemKey{
-		KeyDid:     keyDid,
-		Did:        req.Did,
-		PrivateKey: k.Bytes(),
-		CreatedAt:  time.Now(),
-	}
-	if err := s.db.Create(ctx, &reserved, nil).Error; err != nil {
-		logger.Error("error storing reserved kem key", "error", err)
+		logger.Error("error reserving kem key", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 
@@ -78,6 +101,6 @@ func (s *Server) getReservedKemKey(ctx context.Context, keyDidOrDid string) (*mo
 	return &rows[0], nil
 }
 
-func (s *Server) deleteReservedKemKey(ctx context.Context, reserved *models.ReservedKemKey) error {
-	return s.db.Client().WithContext(ctx).Where("key_did = ?", reserved.KeyDid).Delete(&models.ReservedKemKey{}).Error
+func deleteReservedKemKey(ctx context.Context, tx *db.DB, reserved *models.ReservedKemKey) error {
+	return tx.Client().WithContext(ctx).Where("key_did = ?", reserved.KeyDid).Delete(&models.ReservedKemKey{}).Error
 }

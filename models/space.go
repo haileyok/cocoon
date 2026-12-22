@@ -38,9 +38,11 @@ type MemberspaceMember struct {
 // SpaceRecord is a record in this account's repo for a space. Uri is globally
 // unique since it names the author.
 type SpaceRecord struct {
-	Uri        string `gorm:"primaryKey"`
-	Did        string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:1;index:idx_space_record_rev,priority:1"`
-	Space      string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:2;index:idx_space_record_rev,priority:2"`
+	// idx_space_record_uri serves listRecords, which pages a member's
+	// records in a space by uri: without it every page sorted all of them.
+	Uri        string `gorm:"primaryKey;index:idx_space_record_uri,priority:3"`
+	Did        string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:1;index:idx_space_record_rev,priority:1;index:idx_space_record_uri,priority:1"`
+	Space      string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:2;index:idx_space_record_rev,priority:2;index:idx_space_record_uri,priority:2"`
 	Collection string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:3"`
 	Rkey       string `gorm:"not null;uniqueIndex:idx_space_record_path,priority:4"`
 	Cid        string `gorm:"not null"`
@@ -51,9 +53,12 @@ type SpaceRecord struct {
 
 // SpaceRecordBlob ties a blob to a space record that references it.
 type SpaceRecordBlob struct {
-	Did       string `gorm:"not null;index"`
-	BlobCid   string `gorm:"primaryKey"`
+	Did       string `gorm:"not null;index:idx_space_record_blobs_did_cid,priority:1;index:idx_space_record_blobs_space,priority:1"`
+	BlobCid   string `gorm:"primaryKey;index:idx_space_record_blobs_did_cid,priority:2;index:idx_space_record_blobs_space,priority:3"`
 	RecordUri string `gorm:"primaryKey;index"`
+	// Space is the record's. A version that doesn't know this column leaves it
+	// empty; see placeSpaceBlobs.
+	Space string `gorm:"not null;default:'';index:idx_space_record_blobs_space,priority:2"`
 }
 
 // SpaceRepo is this account's repo state in a space: the set hash state and
@@ -193,5 +198,5 @@ type ReservedKemKey struct {
 	KeyDid     string  `gorm:"primaryKey"`
 	Did        *string `gorm:"index"`
 	PrivateKey []byte
-	CreatedAt  time.Time
+	CreatedAt  time.Time `gorm:"index"`
 }

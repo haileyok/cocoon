@@ -1,33 +1,37 @@
 package server
 
 import (
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
 func (s *Server) handleGetRecommendedDidCredentials(e echo.Context) error {
-	logger := s.logger.With("name", "handleIdentityGetRecommendedDidCredentials")
-
 	repo := e.Get("repo").(*models.RepoActor)
-	k, err := atcrypto.ParsePrivateBytesK256(repo.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(repo.SigningKey)
 	if err != nil {
-		logger.Error("error parsing key", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("reading the account's signing key: %w", err))
 	}
 	// Includes the #atproto_kem key when the account has one, so a migration
 	// or a self-managed DID document publishes it.
 	kemDidKey, err := accountKemDIDKey(repo.Repo)
 	if err != nil {
-		logger.Error("error parsing kem key", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("reading the account's KEM key: %w", err))
 	}
 	creds, err := s.plcClient.CreateDidCredentials(k, kemDidKey, "", repo.Actor.Handle)
 	if err != nil {
-		logger.Error("error crating did credentials", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.InternalError(e, fmt.Errorf("making the credentials: %w", err))
 	}
-
-	return e.JSON(200, creds)
+	if !strings.HasPrefix(repo.Repo.Did, "did:plc:") {
+		creds.RotationKeys = nil // only PLC has them
+	}
+	if repo.Actor.Handle == "" {
+		creds.AlsoKnownAs = nil
+	}
+	return e.JSON(http.StatusOK, creds)
 }

@@ -21,13 +21,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/space"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -141,7 +141,7 @@ func (n *spaceNet) newPDS() *spacePDS {
 	s.passport = identity.NewPassport(n.http, noCache{}, identity.WithPlcURL(n.dir.srv.URL))
 	s.oauthProvider = provider.NewProvider(provider.Args{
 		Hostname:        host,
-		DpopManagerArgs: dpop.ManagerArgs{Hostname: host, NonceSecret: []byte("0123456789abcdef0123456789abcdef"), Logger: s.logger},
+		DpopManagerArgs: dpop.ManagerArgs{Hostname: host, Logger: s.logger},
 	})
 	s.repoman = NewRepoMan(s)
 	s.evtman = s.newTestEvtman(t)
@@ -161,8 +161,8 @@ type actor struct {
 	name   string
 	did    string
 	pds    *spacePDS
-	key    *atcrypto.PrivateKeyK256
-	kem    *atcrypto.PrivateKeyP256
+	key    *atcrypto.K256PrivateKey
+	kem    *atcrypto.P256PrivateKey
 	access string
 	// oauth, when set, makes the actor's requests over a DPoP OAuth session.
 	oauth *dpopSession
@@ -175,7 +175,7 @@ func (a *actor) auth() map[string]string {
 }
 
 func didDocFor(did string, key atcrypto.PrivateKey, endpoint string) *identity.DidDoc {
-	pub, _ := key.PublicKey()
+	pub := key.PublicKey()
 	doc := &identity.DidDoc{
 		Context: []string{"https://www.w3.org/ns/did/v1"},
 		Id:      did,
@@ -190,8 +190,8 @@ func didDocFor(did string, key atcrypto.PrivateKey, endpoint string) *identity.D
 }
 
 // withKemKey publishes an #atproto_kem key in a DID document.
-func withKemKey(doc *identity.DidDoc, kem *atcrypto.PrivateKeyP256) *identity.DidDoc {
-	pub, _ := kem.PublicKey()
+func withKemKey(doc *identity.DidDoc, kem *atcrypto.P256PrivateKey) *identity.DidDoc {
+	pub := kem.PublicKey()
 	doc.VerificationMethods = append(doc.VerificationMethods, identity.DidDocVerificationMethod{
 		Id: doc.Id + "#atproto_kem", Type: "Multikey", Controller: doc.Id, PublicKeyMultibase: pub.Multibase(),
 	})
@@ -202,11 +202,11 @@ func (p *spacePDS) createActor(name string) *actor {
 	t := p.net.t
 	t.Helper()
 	acct := p.s.createTestAccount(t, name+".test")
-	key, err := atcrypto.ParsePrivateBytesK256(acct.SigningKey)
+	key, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	kem, err := atcrypto.ParsePrivateBytesP256(acct.KemKey)
+	kem, err := atcrypto.ParsePrivateP256(acct.KemKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,24 @@ func (n *spaceNet) do(method, base, nsid string, params url.Values, body any, he
 	raw, _ := io.ReadAll(resp.Body)
 	out := xres{status: resp.StatusCode, raw: raw, header: resp.Header}
 	_ = json.Unmarshal(raw, &out.body)
+	if out.status == http.StatusOK && spaceMethodsWithoutOutput[nsid] && (len(raw) > 0 || resp.Header.Get("Content-Type") != "") {
+		n.t.Errorf("%s answered %q as %q, but its lexicon has no output", nsid, raw, resp.Header.Get("Content-Type"))
+	}
 	return out
+}
+
+// spaceMethodsWithoutOutput answer an empty 200. deleteRecord and clearRecords
+// aren't among them: their lexicons have an output, an empty object.
+var spaceMethodsWithoutOutput = map[string]bool{
+	"com.atproto.memberspace.putMembers":         true,
+	"com.atproto.memberspace.removeMembers":      true,
+	"com.atproto.space.deleteSpace":              true,
+	"com.atproto.space.importRepo":               true,
+	"com.atproto.space.importSpaceMeta":          true,
+	"com.atproto.space.notifyCredentialsRevoked": true,
+	"com.atproto.space.notifyRepoUpdate":         true,
+	"com.atproto.space.removeWriter":             true,
+	"com.atproto.space.updateSpace":              true,
 }
 
 func (a *actor) get(nsid string, params map[string]string) xres {
@@ -533,9 +550,9 @@ func expectSetHashMatchesStore(t *testing.T, a *actor, spaceURI string) {
 	}
 }
 
-func mustCid(t *testing.T, s string) cid.Cid {
+func mustCid(t *testing.T, s string) cbor.CID {
 	t.Helper()
-	c, err := cid.Decode(s)
+	c, err := cbor.ParseCIDString(s)
 	if err != nil {
 		t.Fatal(err)
 	}

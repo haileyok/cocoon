@@ -22,6 +22,8 @@
           {{ end }}
         </div>
 
+        {{ template "flashes" .flashes }}
+
         <div class="account-chip">
           <span class="avatar avatar-sm" aria-hidden="true">{{ initial .Handle }}</span>
           <div class="row-main">
@@ -51,6 +53,7 @@
               {{ end }}
               <a class="menu-item" href="{{ .SigninURL }}">+ Sign in to another account</a>
               <form action="{{ .SignoutURL }}" method="post">
+                <input type="hidden" name="did" value="{{ .ActiveDid }}" />
                 <button class="menu-item" type="submit">Sign out of {{ .Handle }}</button>
               </form>
             </div>
@@ -79,6 +82,7 @@
         </details>
 
         <form action="/oauth/authorize" method="post">
+          <input type="hidden" name="did" value="{{ .ActiveDid }}" />
           <input type="hidden" name="request_uri" value="{{ .RequestUri }}" />
           <div class="button-row split">
             <button class="secondary" name="accept_or_reject" value="reject">Cancel</button>

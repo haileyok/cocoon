@@ -18,12 +18,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/space"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/lestrrat-go/jwx/v2/jwa"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/lestrrat-go/jwx/v2/jws"
@@ -39,7 +40,7 @@ import (
 // the latest request's encapsulation and response headers in lastMac.
 type spaceCredential struct {
 	credential string
-	key        *atcrypto.PrivateKeyP256
+	key        *atcrypto.P256PrivateKey
 	dir        *didDirectory
 	lastMac    *lastMac
 }
@@ -151,9 +152,9 @@ func (c *spaceCredential) post(t *testing.T, p *spacePDS, nsid string, body map[
 	return p.post(nsid, body, c.headers(t, aud))
 }
 
-func newP256Key(t *testing.T) *atcrypto.PrivateKeyP256 {
+func newP256Key(t *testing.T) *atcrypto.P256PrivateKey {
 	t.Helper()
-	k, err := atcrypto.GeneratePrivateKeyP256()
+	k, err := atcrypto.GenerateP256()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,12 +176,12 @@ func (n *notifyReg) lex() map[string]any {
 // exchange posts authorizeSpaceSync to the authority's PDS, asking for a
 // credential bound to key. An empty token requests one without a delegation
 // token, as for a public space.
-func exchange(t *testing.T, authority *spacePDS, spaceURI, token string, key *atcrypto.PrivateKeyP256, attestation string) xres {
+func exchange(t *testing.T, authority *spacePDS, spaceURI, token string, key *atcrypto.P256PrivateKey, attestation string) xres {
 	t.Helper()
 	return exchangeWith(t, authority, spaceURI, token, key, attestation, nil)
 }
 
-func exchangeWith(t *testing.T, authority *spacePDS, spaceURI, token string, key *atcrypto.PrivateKeyP256, attestation string, notify *notifyReg) xres {
+func exchangeWith(t *testing.T, authority *spacePDS, spaceURI, token string, key *atcrypto.P256PrivateKey, attestation string, notify *notifyReg) xres {
 	t.Helper()
 	body := map[string]any{"space": spaceURI, "credentialKey": p256DIDKey(t, key)}
 	if token != "" {
@@ -298,7 +299,10 @@ func (p *spacePDS) newOAuthSession(a *actor, scope string) *dpopSession {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok := "oauth-" + uuid.NewString()
+	// Shaped as the endpoint's: once it is deleted, the shape decides how it is
+	// refused.
+	part := base64.RawURLEncoding.EncodeToString
+	tok := part([]byte(`{"alg":"ES256","typ":"at+jwt"}`)) + "." + part([]byte(`{"cnf":{"jkt":"`+jkt+`"},"jti":"`+uuid.NewString()+`"}`)) + "." + part([]byte("signature"))
 	row := provider.OauthToken{
 		ClientId:       "http://localhost",
 		Parameters:     provider.ParRequest{Scope: p.s.expandScopes(context.Background(), scope, a.did), DpopJkt: &jkt},
@@ -383,7 +387,7 @@ type mockService struct {
 	url       string
 	did       string
 	serviceID string
-	key       *atcrypto.PrivateKeyK256
+	key       *atcrypto.K256PrivateKey
 	mu        sync.Mutex
 	calls     []mockCall
 	respond   func(r *http.Request, call mockCall) (int, any)
@@ -418,12 +422,12 @@ func (n *spaceNet) newMockService(serviceID string, respond func(*http.Request, 
 	}))
 	t.Cleanup(m.srv.Close)
 	m.url = m.srv.URL
-	k, err := atcrypto.GeneratePrivateKeyK256()
+	k, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.key = k
-	m.did = "did:plc:" + strings.ToLower(strings.ReplaceAll(uuid.NewString(), "-", ""))[:24]
+	m.did = "did:plc:" + strings.ToLower(helpers.RandomVarchar(24))
 	doc := didDocFor(m.did, k, "")
 	doc.Service = []identity.DidDocService{{Id: "#" + serviceID, Type: "AtprotoSpaceService", ServiceEndpoint: m.url}}
 	n.dir.put(doc)
@@ -577,11 +581,8 @@ func (m *mockClientApp) attest(t *testing.T, spaceHost string, o attestOpts) str
 
 const cryptoSHA256 = crypto.SHA256
 
-func p256DIDKey(t *testing.T, k *atcrypto.PrivateKeyP256) string {
+func p256DIDKey(t *testing.T, k *atcrypto.P256PrivateKey) string {
 	t.Helper()
-	pub, err := k.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := k.PublicKey()
 	return pub.DIDKey()
 }

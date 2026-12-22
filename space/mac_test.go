@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 // Ported from packages/space/tests/mac.test.ts and tests/_util.ts.
@@ -55,7 +55,7 @@ func commitMacParams(t *testing.T, c Commit, secret, hostSecret []byte) VerifyMa
 	return VerifyMacParams{Encapsulation: Encapsulation{KeyShare: keyShare, SharedSecret: secret}, Headers: headersOf(headers)}
 }
 
-func recordMacParams(t *testing.T, uri string, c cid.Cid, secret, hostSecret []byte) VerifyMacParams {
+func recordMacParams(t *testing.T, uri string, c cbor.CID, secret, hostSecret []byte) VerifyMacParams {
 	t.Helper()
 	req, err := ParseMacRequest([]string{FormatMacRequest(RecordMacProfile, keyShare)}, RecordMacProfile)
 	if err != nil || req == nil {
@@ -299,7 +299,7 @@ func TestMacVectors(t *testing.T) {
 	for i, c := range v.Commits {
 		var recs []RecordRef
 		for _, r := range c.Records {
-			recs = append(recs, RecordRef{r.Collection, r.Rkey, cid.MustParse(r.Cid)})
+			recs = append(recs, RecordRef{r.Collection, r.Rkey, mustCID(r.Cid)})
 		}
 		commit := RepoCommitFromRecords(recs).ToCommit(c.Ctx)
 		secret := unhex(t, c.SharedSecret)
@@ -325,7 +325,7 @@ func TestMacVectors(t *testing.T) {
 		if err != nil || req == nil {
 			t.Fatal(err)
 		}
-		c := cid.MustParse(r.Cid)
+		c := mustCID(r.Cid)
 		got := CreateRecordMacHeaders(r.URI, c, CreateMacParams{MacRequest: *req, SharedSecret: secret})
 		for k, want := range r.Headers {
 			if got[k] != want {

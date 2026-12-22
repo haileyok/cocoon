@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -60,6 +62,8 @@ func TestProxyBlocksPrivateDestinations(t *testing.T) {
 			for _, host := range []string{"127.0.0.1", "localhost"} {
 				t.Run(fmt.Sprintf("%s/initialized=%t/%s", method, initialized, host), func(t *testing.T) {
 					s := newTestServer(t)
+					var log bytes.Buffer
+					s.logger = slog.New(slog.NewTextHandler(&log, nil))
 					if initialized {
 						s.proxyHTTPClient = defaultProxyHTTPClient
 					}
@@ -71,12 +75,12 @@ func TestProxyBlocksPrivateDestinations(t *testing.T) {
 					}
 					s.passport = identity.NewPassport(nil, cache)
 					s.config.FallbackProxy = "did:web:appview.test#view"
-					e, _ := newRequestContext("GET", "/xrpc/"+method+"?feed=at://did:web:owner.test/app.bsky.feed.generator/test", "", nil)
+					e, rec := newRequestContext("GET", "/xrpc/"+method+"?feed=at://did:web:owner.test/app.bsky.feed.generator/test", "", nil)
 					e.Set("credentialKind", credentialLegacyAccess)
 					if method == "app.bsky.feed.getFeed" {
 						_ = s.handleProxyBskyFeedGetFeed(e)
-					} else if err := s.handleProxy(e); !errors.Is(err, gttp.ErrBlockedByIPPolicy) {
-						t.Errorf("expected IP-policy rejection, got %v", err)
+					} else if err := s.handleProxy(e); err != nil || rec.Code != http.StatusBadGateway || !strings.Contains(log.String(), gttp.ErrBlockedByIPPolicy.Error()) {
+						t.Errorf("expected IP-policy rejection, got %v, %d %s, logged %s", err, rec.Code, rec.Body, &log)
 					}
 				})
 			}
@@ -258,6 +262,7 @@ func TestProxyBlocksZonedUnspecifiedAddress(t *testing.T) {
 }
 
 func TestProxyDialTimeoutIncludesDNS(t *testing.T) {
+	t.Parallel()
 	// Each UDP answer requests TCP fallback; both answers are delayed. DNS
 	// retries alone take longer than the connection-establishment budget.
 	testCtx := t.Context()
@@ -396,10 +401,11 @@ func TestProxyRedirectGuards(t *testing.T) {
 // request multiplexed onto that connection hangs for that long and then fails at
 // the same instant.
 func TestProxyHTTPClientHasTimeouts(t *testing.T) {
+	t.Parallel()
 	c := newProxyHTTPClient()
 
-	if c.Timeout != 2*time.Minute {
-		t.Errorf("client timeout = %v, want 2 minutes", c.Timeout)
+	if c.Timeout != 0 {
+		t.Errorf("client timeout = %v: doUpstream has one that takes no goroutine", c.Timeout)
 	}
 
 	for _, stage := range []string{"headers", "body"} {
@@ -587,6 +593,7 @@ func (r *blackholeRelay) blackhole() {
 // timeout, for minutes. HTTP/2 PING health checks must notice the dead
 // connection and close it, so that requests move to a new connection.
 func TestProxyDropsDeadHTTP2Connection(t *testing.T) {
+	t.Parallel()
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok")
 	}))

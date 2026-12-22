@@ -8,10 +8,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -25,7 +26,8 @@ const createAgentNSID = "at.hailey.cocoon.createAgent"
 const endorsementCollection = "link.ident.endorsement"
 
 type createAgentInput struct {
-	// Handle is the agent's handle under this PDS's domain; empty picks one.
+	// Handle is the agent's handle under this PDS's domain; without it, one is
+	// picked.
 	Handle string `json:"handle,omitempty"`
 	// RecoveryKey is a did:key the principal holds offline, put first in
 	// the agent's rotation keys.
@@ -102,11 +104,11 @@ func (s *Server) handleCreateAgentXrpc(e echo.Context) error {
 	}
 
 	var in createAgentInput
-	if err := e.Bind(&in); err != nil {
-		return helpers.InputError(e, nil)
+	if err := xrpc.Bind(e, createAgentNSID, &in); err != nil {
+		return xrpc.Write(e, err)
 	}
 	domains := s.handleDomains()
-	handle := strings.ToLower(strings.TrimSpace(in.Handle))
+	handle := strings.ToLower(in.Handle)
 	if handle == "" {
 		handle = "a-" + strings.ToLower(helpers.RandomVarchar(10)) + domains[0]
 	}

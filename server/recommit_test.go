@@ -7,11 +7,11 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
+	acomatproto "github.com/jcalabro/atmos/api/comatproto"
 )
 
 const badRev = "3lmbbsbe4m2a" // 12 chars; not a valid TID
@@ -20,7 +20,7 @@ func TestIsValidRev(t *testing.T) {
 	if isValidRev(badRev) {
 		t.Fatalf("expected %q (12 chars) to be invalid", badRev)
 	}
-	good := syntax.NewTIDNow(0).String()
+	good := atmos.NewTIDNow(0).String()
 	if !isValidRev(good) {
 		t.Fatalf("expected freshly minted TID %q to be valid", good)
 	}
@@ -44,6 +44,23 @@ func eventTypesFor(t *testing.T, s *Server, did string) []string {
 	var types []string
 	if err := s.db.Client().Raw("SELECT type FROM event_records WHERE did = ? ORDER BY seq", did).Scan(&types).Error; err != nil {
 		t.Fatalf("query event_records: %v", err)
+	}
+	return types
+}
+
+// replayedTypesFor returns the types of did's events that a consumer replaying from
+// the start gets.
+func replayedTypesFor(t *testing.T, s *Server, did string) []string {
+	t.Helper()
+	var types []string
+	if err := s.evtpersister.Playback(t.Context(), 0, func(e *firehose.Event) error {
+		typ, about, _, err := e.MarshalStored()
+		if about == did {
+			types = append(types, typ)
+		}
+		return err
+	}); err != nil {
+		t.Fatalf("replaying: %v", err)
 	}
 	return types
 }
@@ -168,8 +185,8 @@ func TestRunRecommitMigrationVisibility(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if err := p.Persist(context.Background(), &events.XRPCStreamEvent{
-						RepoAccount: &atproto.SyncSubscribeRepos_Account{Did: acct.Did, Active: false},
+					if err := p.Persist(context.Background(), &firehose.Event{
+						RepoAccount: &acomatproto.SyncSubscribeRepos_Account{DID: acct.Did, Active: false},
 					}); err != nil {
 						t.Fatal(err)
 					}
@@ -210,8 +227,11 @@ func TestRunRecommitMigrationVisibility(t *testing.T) {
 						if !isValidRev(after.Rev) || bytes.Equal(before.Root, after.Root) {
 							t.Fatal("invalid revision was not repaired locally")
 						}
+						if after.SinceFloor != after.Rev {
+							t.Fatalf("getRepo takes a since from %q on, want from %q", after.SinceFloor, after.Rev)
+						}
 						// Only the head and revision may change, never the account's visibility.
-						after.Repo.Root, after.Repo.Rev = before.Root, before.Rev
+						after.Repo.Root, after.Repo.Rev, after.Repo.SinceFloor = before.Root, before.Rev, before.SinceFloor
 					} else {
 						var newBlocks []models.Block
 						if err := gdb.Order("cid").Find(&newBlocks).Error; err != nil {
@@ -237,8 +257,8 @@ func TestRunRecommitMigrationVisibility(t *testing.T) {
 					if len(newEvents) != 4 || !reflect.DeepEqual(oldEvents[0], newEvents[0]) {
 						t.Fatalf("active migration must preserve history and append exactly three events: %+v", newEvents)
 					}
-					var emitted []*events.XRPCStreamEvent
-					if err := p.Playback(context.Background(), oldEvents[0].Seq, func(evt *events.XRPCStreamEvent) error {
+					var emitted []*firehose.Event
+					if err := p.Playback(context.Background(), oldEvents[0].Seq, func(evt *firehose.Event) error {
 						emitted = append(emitted, evt)
 						return nil
 					}); err != nil {
@@ -247,9 +267,9 @@ func TestRunRecommitMigrationVisibility(t *testing.T) {
 					if len(emitted) != 3 || emitted[0].RepoSync == nil || emitted[1].RepoIdentity == nil || emitted[2].RepoAccount == nil {
 						t.Fatalf("expected sync, identity, account: %+v", emitted)
 					}
-					if emitted[0].RepoSync.Did != acct.Did || emitted[0].RepoSync.Rev != r.NewRev ||
-						emitted[1].RepoIdentity.Did != acct.Did || emitted[1].RepoIdentity.Handle == nil || *emitted[1].RepoIdentity.Handle != before.Handle ||
-						emitted[2].RepoAccount.Did != acct.Did || !emitted[2].RepoAccount.Active {
+					if emitted[0].RepoSync.DID != acct.Did || emitted[0].RepoSync.Rev != r.NewRev ||
+						emitted[1].RepoIdentity.DID != acct.Did || !emitted[1].RepoIdentity.Handle.HasVal() || emitted[1].RepoIdentity.Handle.Val() != before.Handle ||
+						emitted[2].RepoAccount.DID != acct.Did || !emitted[2].RepoAccount.Active {
 						t.Fatal("active migration announced incorrect repo state")
 					}
 				})

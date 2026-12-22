@@ -11,7 +11,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 )
 
 // Resource identifiers for parsed scopes.
@@ -63,21 +63,6 @@ type Scope struct {
 	Space *SpacePermission
 }
 
-// ParseList splits a space-delimited scope string and parses each token. It
-// returns an error on the first token that fails to parse.
-func ParseList(scope string) ([]*Scope, error) {
-	fields := strings.Fields(scope)
-	out := make([]*Scope, 0, len(fields))
-	for _, f := range fields {
-		s, err := Parse(f)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, nil
-}
-
 // Parse parses a single scope token, returning an error if it is syntactically
 // invalid or uses a disallowed wildcard combination.
 func Parse(raw string) (*Scope, error) {
@@ -107,8 +92,12 @@ func Parse(raw string) (*Scope, error) {
 	positional := ""
 	hasPositional := false
 	if i := strings.IndexByte(left, ':'); i >= 0 {
-		resource, positional = left[:i], left[i+1:]
+		resource = left[:i]
 		hasPositional = true
+		var err error
+		if positional, err = url.PathUnescape(left[i+1:]); err != nil {
+			return nil, fmt.Errorf("invalid percent encoding in scope %q: %w", raw, err)
+		}
 	}
 
 	if resource == ResourceTransition {
@@ -160,7 +149,7 @@ func parseRepo(raw, positional string, hasPositional bool, params url.Values) (*
 		if c == "*" {
 			continue
 		}
-		if _, err := syntax.ParseNSID(c); err != nil {
+		if _, err := atmos.ParseNSID(c); err != nil {
 			return nil, fmt.Errorf("repo scope %q has invalid collection %q: %w", raw, c, err)
 		}
 	}
@@ -196,7 +185,7 @@ func parseRPC(raw, positional string, hasPositional bool, params url.Values) (*S
 			hasWildcardLxm = true
 			continue
 		}
-		if _, err := syntax.ParseNSID(l); err != nil {
+		if _, err := atmos.ParseNSID(l); err != nil {
 			return nil, fmt.Errorf("rpc scope %q has invalid lxm %q: %w", raw, l, err)
 		}
 	}
@@ -277,16 +266,19 @@ func parseAccount(raw, positional string, hasPositional bool, params url.Values)
 	if err != nil {
 		return nil, err
 	}
-	if attr != "email" && attr != "repo" {
+	if attr != "email" && attr != "repo" && attr != "status" {
 		return nil, fmt.Errorf("account scope %q has invalid attribute %q", raw, attr)
 	}
-	action := params.Get("action")
-	switch action {
-	case "", "read":
-		action = "read"
-	case "manage":
-	default:
-		return nil, fmt.Errorf("account scope %q has invalid action %q", raw, action)
+	// action may be repeated; manage includes read.
+	action := "read"
+	for _, a := range params["action"] {
+		switch a {
+		case "", "read":
+		case "manage":
+			action = "manage"
+		default:
+			return nil, fmt.Errorf("account scope %q has invalid action %q", raw, a)
+		}
 	}
 	return &Scope{Raw: raw, Resource: ResourceAccount, Attr: attr, Action: action}, nil
 }
@@ -307,10 +299,27 @@ func parseInclude(raw, positional string, hasPositional bool, params url.Values)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := syntax.ParseNSID(nsid); err != nil {
+	if _, err := atmos.ParseNSID(nsid); err != nil {
 		return nil, fmt.Errorf("include scope %q has invalid nsid %q: %w", raw, nsid, err)
 	}
-	return &Scope{Raw: raw, Resource: ResourceInclude, Nsid: nsid, Aud: params.Get("aud")}, nil
+	// As in the reference, aud is the only other parameter, given at most
+	// once, and names a service: a DID with a fragment.
+	for k, v := range params {
+		if k == "nsid" {
+			continue
+		}
+		if k != "aud" {
+			return nil, fmt.Errorf("include scope %q has unknown parameter %q", raw, k)
+		}
+		if len(v) != 1 {
+			return nil, fmt.Errorf("include scope %q repeats aud", raw)
+		}
+	}
+	aud := params.Get("aud")
+	if _, ok := params["aud"]; ok && !isAtprotoDidRefAbsolute(aud) {
+		return nil, fmt.Errorf("include scope %q has invalid aud %q", raw, aud)
+	}
+	return &Scope{Raw: raw, Resource: ResourceInclude, Nsid: nsid, Aud: aud}, nil
 }
 
 // AllowsRepoWrite reports whether this scope grants the given repo write action

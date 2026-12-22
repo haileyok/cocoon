@@ -10,6 +10,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // Ported from packages/space/src/http-signature.test.ts.
@@ -75,14 +78,14 @@ func TestHTTPSignatures(t *testing.T) {
 			t.Fatalf("%s %d", input, len(sig))
 		}
 		base := "\"authorization\": " + sigAuthorization + "\n\"atproto-space-audience\": " + sigAudience + "\n\"@signature-params\": " + input
-		pub, _ := key.PublicKey()
-		raw := pub.UncompressedBytes()
+		pub := key.PublicKey()
+		raw := pub.(*atcrypto.P256PublicKey).UncompressedBytes()
 		ek := &ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).SetBytes(raw[1:33]), Y: new(big.Int).SetBytes(raw[33:])}
 		d := sha256.Sum256([]byte(base))
 		if !ecdsa.Verify(ek, d[:], new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])) {
 			t.Fatal("stdlib does not verify the base")
 		}
-		if err := VerifyCredentialSig(signed(), keyID); err != nil {
+		if err := VerifyCredentialSig(signed(), keyID, nil); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -94,7 +97,7 @@ func TestHTTPSignatures(t *testing.T) {
 			t.Fatalf("not padded: %s", s)
 		}
 		h.Set("signature", strings.TrimRight(s[:len(s)-1], "=")+":")
-		if err := VerifyCredentialSig(h, keyID); err != nil {
+		if err := VerifyCredentialSig(h, keyID, nil); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -116,7 +119,7 @@ func TestHTTPSignatures(t *testing.T) {
 		t.Run("rejects a "+name+" tag on a credential use", func(t *testing.T) {
 			h := signed()
 			h.Set("signature-input", strings.Replace(h.Get("signature-input"), `;tag="atproto-space-credential"`, tag, 1))
-			expectSigErr(t, VerifyCredentialSig(h, keyID), `missing or malformed signature with tag "atproto-space-credential"`)
+			expectSigErr(t, VerifyCredentialSig(h, keyID, nil), `missing or malformed signature with tag "atproto-space-credential"`)
 		})
 	}
 
@@ -124,7 +127,7 @@ func TestHTTPSignatures(t *testing.T) {
 		h := signed()
 		h.Set("signature-input", strings.Replace(h.Get("signature-input"), "sig=", "atproto-space-credential=", 1))
 		h.Set("signature", strings.Replace(h.Get("signature"), "sig=", "atproto-space-credential=", 1))
-		if err := VerifyCredentialSig(h, keyID); err != nil {
+		if err := VerifyCredentialSig(h, keyID, nil); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -134,7 +137,7 @@ func TestHTTPSignatures(t *testing.T) {
 		in, sig := h.Get("signature-input"), h.Get("signature")
 		h.Set("signature-input", in+", "+strings.Replace(in, "sig=", "other=", 1))
 		h.Set("signature", sig+", "+strings.Replace(sig, "sig=", "other=", 1))
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "more than one signature")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "more than one signature")
 	})
 
 	t.Run("signs the authorization exactly as sent, whatever its case", func(t *testing.T) {
@@ -143,11 +146,11 @@ func TestHTTPSignatures(t *testing.T) {
 			t.Fatal(err)
 		}
 		h := hdrs(m)
-		if err := VerifyCredentialSig(h, keyID); err != nil {
+		if err := VerifyCredentialSig(h, keyID, nil); err != nil {
 			t.Fatal(err)
 		}
 		h.Set("authorization", sigAuthorization)
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "invalid HTTP message signature")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "invalid HTTP message signature")
 	})
 
 	t.Run("accepts high-S as well as low-S signatures", func(t *testing.T) {
@@ -160,7 +163,7 @@ func TestHTTPSignatures(t *testing.T) {
 		}
 		new(big.Int).Sub(n, lowS).FillBytes(sig[32:])
 		h.Set("signature", sigPrefix+base64.StdEncoding.EncodeToString(sig)+":")
-		if err := VerifyCredentialSig(h, keyID); err != nil {
+		if err := VerifyCredentialSig(h, keyID, nil); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -174,7 +177,7 @@ func TestHTTPSignatures(t *testing.T) {
 			"signature-input":        `other=("authorization");keyid="other", cred=` + input,
 			"signature":              "other=:YWJj:, cred=:" + signRaw(base) + ":",
 		})
-		if err := VerifyCredentialSig(h, keyID); err != nil {
+		if err := VerifyCredentialSig(h, keyID, nil); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -182,16 +185,16 @@ func TestHTTPSignatures(t *testing.T) {
 	for _, name := range []string{"authorization", "atproto-space-audience"} {
 		h := signed()
 		h.Set(name, h.Get(name)+"-changed")
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "")
 
 		h = signed()
 		h.Add(name, h.Get(name))
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "malformed")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "malformed")
 	}
 	for _, name := range []string{"authorization", "atproto-space-audience", "signature-input", "signature"} {
 		h := signed()
 		h.Del(name)
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "")
 	}
 
 	t.Run("requires the audience to be covered by the signature", func(t *testing.T) {
@@ -203,18 +206,18 @@ func TestHTTPSignatures(t *testing.T) {
 			"signature-input":        "sig=" + input,
 			"signature":              sigPrefix + signRaw(base) + ":",
 		})
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "must cover")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "must cover")
 	})
 
 	t.Run("rejects another signing key", func(t *testing.T) {
 		m, _ := CreateSpaceSigHeaders(newP256(t), sigAuthorization, sigAudience)
-		expectSigErr(t, VerifyCredentialSig(hdrs(m), keyID), "invalid HTTP message signature")
+		expectSigErr(t, VerifyCredentialSig(hdrs(m), keyID, nil), "invalid HTTP message signature")
 	})
 
 	t.Run("rejects an optional keyid that differs from the credential key", func(t *testing.T) {
 		h := signed()
 		h.Set("signature-input", h.Get("signature-input")+`;keyid="`+didKeyOf(t, newP256(t))+`"`)
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "keyid does not match the expected key")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "keyid does not match the expected key")
 	})
 
 	for name, comps := range map[string]string{
@@ -227,7 +230,7 @@ func TestHTTPSignatures(t *testing.T) {
 	} {
 		h := signed()
 		h.Set("signature-input", "sig="+comps+`;tag="atproto-space-credential"`)
-		err := VerifyCredentialSig(h, keyID)
+		err := VerifyCredentialSig(h, keyID, nil)
 		expectSigErr(t, err, "")
 		if !strings.Contains(err.Error(), "must cover exactly") && !strings.Contains(err.Error(), "missing or malformed") {
 			t.Fatalf("%s: %v", name, err)
@@ -237,13 +240,13 @@ func TestHTTPSignatures(t *testing.T) {
 	t.Run("rejects changed signature parameters", func(t *testing.T) {
 		h := signed()
 		h.Set("signature-input", h.Get("signature-input")+`;alg="ecdsa-p256-sha256"`)
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "invalid HTTP message signature")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "invalid HTTP message signature")
 	})
 
 	t.Run("rejects other algorithms", func(t *testing.T) {
 		h := signed()
 		h.Set("signature-input", h.Get("signature-input")+`;alg="ecdsa-p384-sha384"`)
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "algorithm")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "algorithm")
 	})
 
 	t.Run("rejects other key types", func(t *testing.T) {
@@ -251,13 +254,13 @@ func TestHTTPSignatures(t *testing.T) {
 		if _, err := CreateSpaceSigHeaders(other, sigAuthorization, sigAudience); err == nil || !strings.Contains(err.Error(), "P-256") {
 			t.Fatal(err)
 		}
-		expectSigErr(t, VerifyCredentialSig(signed(), didKeyOf(t, other)), "P-256")
+		expectSigErr(t, VerifyCredentialSig(signed(), didKeyOf(t, other), nil), "P-256")
 	})
 
 	for _, s := range []string{"not-a-byte-sequence", ":YWJj:", ":!!!:"} {
 		h := signed()
 		h.Set("signature", "sig="+s)
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "")
 	}
 
 	t.Run("rejects a DER-encoded signature", func(t *testing.T) {
@@ -274,14 +277,38 @@ func TestHTTPSignatures(t *testing.T) {
 		}
 		der := append([]byte{0x30, byte(len(ints))}, ints...)
 		h.Set("signature", sigPrefix+base64.StdEncoding.EncodeToString(der)+":")
-		expectSigErr(t, VerifyCredentialSig(h, keyID), "")
+		expectSigErr(t, VerifyCredentialSig(h, keyID, nil), "")
 	})
 }
 
 func TestHTTPSigVectors(t *testing.T) {
 	for i, v := range loadVectors(t).HTTPSig {
-		if err := VerifyCredentialSig(hdrs(v.Headers), v.KeyDid); err != nil {
+		if err := VerifyCredentialSig(hdrs(v.Headers), v.KeyDid, nil); err != nil {
 			t.Errorf("vector %d: %v", i, err)
 		}
+	}
+}
+
+// Whoever sends a token or publishes a DID document chooses the key in it, and
+// decoding base58 takes time that grows with the square of its length.
+func TestLongDIDKeyIsNotDecoded(t *testing.T) {
+	// "0" is not in the base58 alphabet, so decoding it would fail with another
+	// error, and at once.
+	long := "did:key:z" + strings.Repeat("0", maxDIDKeyLen)
+	_, parsed := ParseDIDKey(long)
+	_, encapsulated := Encapsulate(long)
+	_, verified := matchesSignature(long, &ParsedToken{}, nil)
+	for name, err := range map[string]error{"ParseDIDKey": parsed, "Encapsulate": errors.Unwrap(encapsulated), "matchesSignature": verified} {
+		if err == nil || !strings.Contains(err.Error(), "too long") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// IsP256DIDKey doesn't say why not. Decoding this takes seconds.
+	start := time.Now()
+	if IsP256DIDKey("did:key:z" + strings.Repeat("9", 900_000)) {
+		t.Error("IsP256DIDKey accepted it")
+	}
+	if took := time.Since(start); took > 500*time.Millisecond {
+		t.Errorf("IsP256DIDKey took %v", took)
 	}
 }

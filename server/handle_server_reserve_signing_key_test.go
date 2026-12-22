@@ -16,7 +16,6 @@ import (
 
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
-	"github.com/labstack/echo/v4"
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -28,14 +27,11 @@ func TestReserveSigningKeyRejectsIncompleteOversizedBody(t *testing.T) {
 		{"known length", "Content-Length: 153601\r\n\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newTestServer(t)
-			e := echo.New()
+			s := newRoutedTestServer(t)
 			done := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)
-				if err := s.handleServerReserveSigningKey(e.NewContext(r, w)); err != nil {
-					t.Error(err)
-				}
+				s.echo.ServeHTTP(w, r)
 			}))
 			defer server.Close()
 			conn, err := net.Dial("tcp", server.Listener.Addr().String())
@@ -47,7 +43,7 @@ func TestReserveSigningKeyRejectsIncompleteOversizedBody(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Keep the connection open without sending the remaining body.
-			if _, err := fmt.Fprint(conn, "POST / HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n"+tc.body); err != nil {
+			if _, err := fmt.Fprint(conn, "POST /xrpc/com.atproto.server.reserveSigningKey HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\n"+tc.body); err != nil {
 				t.Fatal(err)
 			}
 			response, err := http.ReadResponse(bufio.NewReader(conn), nil)
@@ -67,8 +63,34 @@ func TestReserveSigningKeyRejectsIncompleteOversizedBody(t *testing.T) {
 	}
 }
 
+// TestReserveKeyAnswers has the answers of the running reference.
+func TestReserveKeyAnswers(t *testing.T) {
+	s := newRoutedTestServer(t)
+	for _, tc := range []struct{ body, message string }{
+		{``, "A request body is expected but none was provided"},
+		{`[]`, "Expected object value type (got []) at $"},
+		{`{"did":null}`, "Expected string value type (got null) at $.did"},
+		{`{"did":7}`, "Expected string value type (got 7) at $.did"},
+		{`{"did":""}`, `Invalid DID (got "") at $.did`},
+		{`{"did":"nope"}`, `Invalid DID (got "nope") at $.did`},
+		{`{}`, ""},
+		{`{"did":"did:key:abc"}`, ""},
+	} {
+		for _, method := range []string{"reserveSigningKey", "reserveKemKey"} {
+			w := serve(s, "POST", "/xrpc/com.atproto.server."+method, tc.body, nil)
+			var got struct{ Error, Message, SigningKey, KemKey string }
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if tc.message == "" && (w.Code != 200 || got.SigningKey+got.KemKey == "") || tc.message != "" && (w.Code != 400 || got.Error != "InvalidRequest" || got.Message != tc.message) {
+				t.Errorf("%s with %q: %d %s, want %q", method, tc.body, w.Code, w.Body, tc.message)
+			}
+		}
+	}
+}
+
 func TestReserveSigningKeyInputAndReuse(t *testing.T) {
-	for _, body := range []string{`null`, `[]`, `{"did":""}`, `{"did":"not-a-did"}`, `{"did":3}`, `{} {}`, `{} garbage`, `{"did":"did:web:` + strings.Repeat("a", 2041) + `"}`} {
+	for _, body := range []string{`null`, `[]`, `{"did":""}`, `{"did":null}`, `{"did":"not-a-did"}`, `{"did":3}`, `{} {}`, `{} garbage`, `{"did":"did:web:` + strings.Repeat("a", 2041) + `"}`} {
 		t.Run(body, func(t *testing.T) {
 			s := newTestServer(t)
 			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", body, nil)
@@ -84,7 +106,7 @@ func TestReserveSigningKeyInputAndReuse(t *testing.T) {
 			}
 		})
 	}
-	for _, body := range []string{`{}`, `{"did":null}`, `{}` + strings.Repeat(" ", 150*1024-2), `{"did":"did:web:` + strings.Repeat("a", 2040) + `"}`} {
+	for _, body := range []string{`{}`, `{}` + strings.Repeat(" ", 150*1024-2), `{"did":"did:web:` + strings.Repeat("a", 2040) + `"}`} {
 		t.Run(fmt.Sprintf("valid bytes=%d", len(body)), func(t *testing.T) {
 			s := newTestServer(t)
 			c, w := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", body, nil)
@@ -307,17 +329,21 @@ func countReservations(t *testing.T, s *Server, where string, args ...any) int64
 	return count
 }
 
-// Cocoon's createAccount only consumes reservations by DID, so a reservation
-// made without one is never used: it expires instead of holding capacity.
-func TestReserveSigningKeyExpiresAnonymousReservations(t *testing.T) {
+// Unconsumed reservations expire, with a DID or without: createAccount only
+// consumes them by DID, so one made without a DID is never used and goes
+// after a day, and one for a DID that never moves here must not hold
+// capacity for good either, so it goes after a week.
+func TestReserveSigningKeyExpiresReservations(t *testing.T) {
 	s := newTestServer(t)
 	did := "did:web:kept.test"
+	oldDid := "did:web:abandoned.test"
 	empty := ""
 	if err := s.db.Client().Create(&[]models.ReservedKey{
 		{KeyDid: "anonymous-old", CreatedAt: time.Now().Add(-25 * time.Hour)},
 		{KeyDid: "anonymous-empty-old", Did: &empty, CreatedAt: time.Now().Add(-25 * time.Hour)},
 		{KeyDid: "anonymous-new", CreatedAt: time.Now().Add(-time.Hour)},
-		{KeyDid: "did-old", Did: &did, CreatedAt: time.Now().Add(-25 * time.Hour)},
+		{KeyDid: "did-old", Did: &oldDid, CreatedAt: time.Now().Add(-8 * 24 * time.Hour)},
+		{KeyDid: "did-new", Did: &did, CreatedAt: time.Now().Add(-25 * time.Hour)},
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -325,16 +351,21 @@ func TestReserveSigningKeyExpiresAnonymousReservations(t *testing.T) {
 	if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 200 {
 		t.Fatalf("reserve: %d %v", w.Code, err)
 	}
-	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-old", "anonymous-empty-old"}); n != 0 {
-		t.Fatalf("expired anonymous reservations kept: %d", n)
+	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-old", "anonymous-empty-old", "did-old"}); n != 0 {
+		t.Fatalf("expired reservations kept: %d", n)
 	}
-	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-new", "did-old"}); n != 2 {
-		t.Fatalf("unexpired or DID reservations removed: %d remain", n)
+	if n := countReservations(t, s, "key_did IN ?", []string{"anonymous-new", "did-new"}); n != 2 {
+		t.Fatalf("unexpired reservations removed: %d remain", n)
+	}
+	// Asking again for an expired DID's reservation gets a new key.
+	c, w = newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.reserveSigningKey", `{"did":"`+oldDid+`"}`, nil)
+	if err := s.handleServerReserveSigningKey(c); err != nil || w.Code != 200 || strings.Contains(w.Body.String(), "did-old") {
+		t.Fatalf("reserve for expired DID: %d %v %s", w.Code, err, w.Body.String())
 	}
 }
 
-// At capacity, the oldest anonymous reservation makes room; reservations for
-// a DID are never evicted.
+// At capacity, the oldest anonymous reservation makes room; unexpired
+// reservations for a DID are never evicted.
 func TestReserveSigningKeyEvictsAnonymousAtCapacity(t *testing.T) {
 	s := newTestServer(t)
 	rows := make([]models.ReservedKey, maxReservedSigningKeys)

@@ -20,16 +20,18 @@ package server
 //     into today's space_policies and memberspace_members.
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/haileyok/cocoon/models"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	gormlogger "gorm.io/gorm/logger"
 )
@@ -105,7 +107,7 @@ func (legacySimplespaceMember) TableName() string { return "simplespace_members"
 
 func openSpaceMigrateDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	gdb, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "legacy.db")), &gorm.Config{
+	gdb, err := gorm.Open(SQLiteDialector(filepath.Join(t.TempDir(), "legacy.db"), false), &gorm.Config{
 		Logger: gormlogger.Default.LogMode(gormlogger.Silent),
 	})
 	if err != nil {
@@ -542,6 +544,85 @@ func TestSpaceMigrateRewritesAlphaURIs(t *testing.T) {
 	var n models.SpaceSyncerNotificationRetry
 	if err := gdb.First(&n).Error; err != nil || n.Space != want || n.NoticeJson != `{"space":"`+want+`"}` {
 		t.Fatalf("notice = %q in %q, %v", n.NoticeJson, n.Space, err)
+	}
+}
+
+// The first start of this version makes the indexes that later ones need, says so
+// before, and goes on where it was when it is stopped in between.
+func TestAlphaURIIndexesAreMadeOnce(t *testing.T) {
+	gdb := openSpaceMigrateDB(t)
+	if err := gdb.AutoMigrate(models.SpaceModels()...); err != nil {
+		t.Fatal(err)
+	}
+	old := "at://did:plc:alice/space/com.example.group/default"
+	if err := gdb.Create(&models.Space{Did: "did:plc:alice", Uri: old, Authority: "did:plc:alice", Type: "com.example.group", CreatedAt: "now"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	indexes := func() int {
+		var n int
+		if err := gdb.Raw("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name LIKE '%\\_alpha\\_%' ESCAPE '\\'").Scan(&n).Error; err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	made, stop := 0, func() {}
+	if err := gdb.Callback().Raw().Before("gorm:raw").Register("test:indexes", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "CREATE INDEX IF NOT EXISTS") {
+			if made++; made == 5 {
+				stop()
+			}
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	logger := slog.New(slog.NewTextHandler(&out, nil))
+	const told = "looking for space uris in the old format"
+
+	ctx, cancel := context.WithCancel(t.Context())
+	stop = cancel
+	if err := migrateSpaceURIs(gdb.WithContext(ctx), logger); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stopped in the middle: %v", err)
+	}
+	if n := indexes(); n != 4 || strings.Count(out.String(), told) != 1 {
+		t.Errorf("%d indexes, log %q", n, out.String())
+	}
+	var sp models.Space
+	if err := gdb.First(&sp).Error; err != nil || sp.Uri != old {
+		t.Fatalf("%q, %v", sp.Uri, err)
+	}
+
+	made = 0
+	if err := migrateSpaceURIs(gdb, logger); err != nil {
+		t.Fatal(err)
+	}
+	all := 0
+	for _, c := range spaceURIColumns {
+		if !c.json {
+			all++
+		}
+	}
+	if n := indexes(); n != all || made != all-4 || strings.Count(out.String(), told) != 2 {
+		t.Errorf("%d indexes, %d of them made by the second start; log %q", n, made, out.String())
+	}
+	sp = models.Space{}
+	if err := gdb.First(&sp).Error; err != nil || sp.Uri != "at:space/did:plc:alice/com.example.group/default" {
+		t.Errorf("%q, %v", sp.Uri, err)
+	}
+
+	made = 0
+	out.Reset()
+	if err := migrateSpaceURIs(gdb, logger); err != nil || made != 0 || out.Len() > 0 {
+		t.Errorf("a later start: %v, made %d, log %q", err, made, out.String())
+	}
+}
+
+// A new server has nothing to look for and says nothing.
+func TestAlphaURIIndexesOfNewServer(t *testing.T) {
+	gdb := openSpaceMigrateDB(t)
+	var out strings.Builder
+	if err := migrateSpaceTables(gdb, slog.New(slog.NewTextHandler(&out, nil))); err != nil || out.Len() > 0 {
+		t.Errorf("%v, log %q", err, out.String())
 	}
 }
 

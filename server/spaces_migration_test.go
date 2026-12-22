@@ -3,13 +3,17 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
+	"gorm.io/gorm"
 )
 
 // The spaces migration, after the reference's spaces-migration at
@@ -80,14 +84,11 @@ func (m *migrationEnv) row(t *testing.T, did string) models.SpacesMigration {
 
 func signingDidKey(t *testing.T, acct *testAccount) string {
 	t.Helper()
-	k, err := atcrypto.ParsePrivateBytesK256(acct.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := k.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := k.PublicKey()
 	return pub.DIDKey()
 }
 
@@ -238,7 +239,7 @@ func TestSpacesMigrationParksDeactivatedAccounts(t *testing.T) {
 	if err := m.s.db.Exec(m.ctx, "UPDATE repos SET deactivated = ? WHERE did = ?", nil, false, acct.Did).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := m.s.unparkSpacesMigration(m.ctx, acct.Did); err != nil {
+	if err := unparkSpacesMigration(m.ctx, m.s.db, acct.Did); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.step(t); err != nil {
@@ -260,7 +261,7 @@ func TestSpacesMigrationBroughtDid(t *testing.T) {
 	if row := m.row(t, acct.Did); row.NextAttemptAt != nil || row.KemPublishedAt != nil {
 		t.Fatalf("row %+v", row)
 	}
-	if err := m.s.unparkSpacesMigration(m.ctx, acct.Did); err != nil {
+	if err := unparkSpacesMigration(m.ctx, m.s.db, acct.Did); err != nil {
 		t.Fatal(err)
 	}
 	if m.row(t, acct.Did).NextAttemptAt == nil {
@@ -376,6 +377,113 @@ func TestSpacesMigrationHealth(t *testing.T) {
 	}
 }
 
+// TestHealthCountsAreKept: many who ask at once cost one count, the numbers
+// don't get older than healthCountsAge, and a failed count isn't kept.
+func TestHealthCountsAreKept(t *testing.T) {
+	m := newMigrationEnv(t)
+	m.account(t, "first.pds.test")
+	var counts atomic.Int64
+	fail := false
+	broken := errors.New("broken")
+	if err := watched(m.s.db.Client()).Callback().Query().Before("gorm:query").Register("test:health", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Model.(*models.Repo); !ok {
+			return
+		}
+		counts.Add(1)
+		if fail {
+			tx.AddError(broken)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = watched(m.s.db.Client()).Callback().Query().Remove("test:health") })
+	total := func() any {
+		c, rec := newRequestContext(http.MethodGet, "/xrpc/_health", "", nil)
+		if err := m.s.handleHealth(c); err != nil {
+			t.Error(err)
+		}
+		var out struct{ SpacesMigration map[string]any }
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK {
+			t.Error(rec.Code, err)
+		}
+		return out.SpacesMigration["total"]
+	}
+
+	counts.Store(0)
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			if got := total(); got != float64(1) {
+				t.Errorf("total %v, want 1", got)
+			}
+		})
+	}
+	wg.Wait()
+	if n := counts.Load(); n != 1 {
+		t.Errorf("counted %d times for 20 requests, want once", n)
+	}
+
+	m.account(t, "second.pds.test")
+	m.s.healthCounts.at = m.s.healthCounts.at.Add(-healthCountsAge)
+	fail = true
+	if got := total(); got != nil {
+		t.Errorf("total %v after a failed count, want none", got)
+	}
+	fail = false
+	if got := total(); got != float64(2) {
+		t.Errorf("total %v once counting works again, want 2", got)
+	}
+}
+
+// _health answers while the accounts are still being counted, and that goes on without
+// it: after a start on a slow disk no request might last long enough.
+func TestHealthDoesNotWaitForCounts(t *testing.T) {
+	t.Parallel()
+	m := newMigrationEnv(t)
+	m.account(t, "first.pds.test")
+	var counts atomic.Int64
+	release := make(chan struct{})
+	if err := watched(m.s.db.Client()).Callback().Query().Before("gorm:query").Register("test:slow", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Model.(*models.Repo); ok {
+			counts.Add(1)
+			<-release
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	health := func(ctx context.Context) (map[string]any, time.Duration) {
+		c, rec := newRequestContext(http.MethodGet, "/xrpc/_health", "", nil)
+		c.SetRequest(c.Request().WithContext(ctx))
+		start := time.Now()
+		if err := m.s.handleHealth(c); err != nil || rec.Code != http.StatusOK {
+			t.Error(rec.Code, err)
+		}
+		var out struct {
+			Version         string
+			SpacesMigration map[string]any
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || out.Version == "" {
+			t.Errorf("%s: %v", rec.Body, err)
+		}
+		return out.SpacesMigration, time.Since(start)
+	}
+
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	health(gone)
+	got, took := health(t.Context())
+	if len(got) != 1 || got["publisher"] == nil || took < healthCountsWait || took > healthCountsWait+5*time.Second {
+		t.Errorf("%v after %v while the accounts are counted", got, took)
+	}
+	close(release)
+	if got, _ := health(t.Context()); got["total"] != float64(1) || got["publisher"] == nil {
+		t.Errorf("%v once they are", got)
+	}
+	if n := counts.Load(); n != 1 {
+		t.Errorf("counted %d times", n)
+	}
+}
+
 func TestReserveKemKey(t *testing.T) {
 	t.Parallel()
 	s := newTestServer(t)
@@ -395,7 +503,7 @@ func TestReserveKemKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := pub.(*atcrypto.PublicKeyP256); !ok {
+	if _, ok := pub.(*atcrypto.P256PublicKey); !ok {
 		t.Fatalf("not a P-256 key: %s", key)
 	}
 	if again := reserve(`{"did":"` + did + `"}`); again != key {

@@ -3,12 +3,16 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	mrand "math/rand/v2"
+	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
+	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
 )
@@ -27,7 +31,7 @@ func TestListMissingBlobsPagination(t *testing.T) {
 			var all []string
 			for i := range count {
 				c, record := blobRecord(t, fmt.Sprintf("payload-%d", i))
-				value, err := atdata.MarshalCBOR(map[string]any(record))
+				value, err := lexdata.EncodeCBOR(map[string]any(record))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -40,7 +44,7 @@ func TestListMissingBlobsPagination(t *testing.T) {
 			for i := count - 1; i >= 0; i-- {
 				for duplicate := range 2 {
 					rkey := fmt.Sprintf("%04d-%d", count-i, duplicate)
-					records = append(records, models.Record{Did: account.Did, Nsid: "app.bsky.feed.post", Rkey: rkey, Value: values[all[i]]})
+					records = append(records, models.Record{Did: account.Did, Nsid: "app.bsky.feed.post", Rkey: rkey, Cid: "x", Value: values[all[i]]})
 					if uris[all[i]] == nil {
 						uris[all[i]] = make(map[string]bool)
 					}
@@ -87,6 +91,9 @@ func TestListMissingBlobsPagination(t *testing.T) {
 						t.Fatalf("incorrect record URI: %+v", blob)
 					}
 				}
+				if (response.Cursor == nil) != (len(response.Blobs) == 0) {
+					t.Fatalf("a page of %d has cursor %v", len(response.Blobs), response.Cursor)
+				}
 				if response.Cursor == nil {
 					break
 				}
@@ -100,6 +107,46 @@ func TestListMissingBlobsPagination(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Clients that migrate an account poll these two. Reading every record for
+// them took a second and more on a large account, so they use the index.
+func TestBlobCountsDoNotReadRecords(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		attachStatusDID(t, s, acct, acct.Did, "valid")
+		publishBlob(t, s, acct, "uploaded", "text/plain")
+		missing, record := blobRecord(t, "missing")
+		insertTestRecord(t, s, acct.Did, "com.example.file", "missing", map[string]any(record))
+		if err := s.db.Exec(t.Context(), "INSERT INTO public_blob_refs (did, nsid, rkey, blob_cid, rev) VALUES (?, 'com.example.file', 'missing', ?, '')", nil, acct.Did, missing.String()).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := s.db.Exec(t.Context(), "UPDATE records SET value = ? WHERE did = ?", nil, []byte("unreadable"), acct.Did).Error; err != nil {
+			t.Fatal(err)
+		}
+
+		status := checkAccountStatus(t, s, acct)
+		if status.IndexedRecords != 2 || status.ExpectedBlobs != 2 || status.ImportedBlobs != 1 || status.RepoBlocks == 0 {
+			t.Errorf("checkAccountStatus: %+v", status)
+		}
+		session, err := s.createSession(t.Context(), &mustRepoActor(t, s, acct.Did).Repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list := func(query string) string {
+			w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.listMissingBlobs"+query, "", map[string]string{"Authorization": "Bearer " + session.AccessToken})
+			return fmt.Sprint(w.Code, " ", strings.TrimSpace(w.Body.String()))
+		}
+		c := missing.String()
+		if got, want := list(""), `200 {"cursor":"`+c+`","blobs":[{"cid":"`+c+`","recordUri":"at://`+acct.Did+`/com.example.file/missing"}]}`; got != want {
+			t.Errorf("listMissingBlobs: %s, want %s", got, want)
+		}
+		if got, want := list("?cursor="+c), `200 {"blobs":[]}`; got != want {
+			t.Errorf("listMissingBlobs after the last: %s, want %s", got, want)
+		}
+		if got := list("?limit=1001"); !strings.HasPrefix(got, `400 {"error":"InvalidRequest"`) {
+			t.Errorf("listMissingBlobs with a limit over 1000: %s", got)
+		}
+	})
 }
 
 func TestListMissingBlobsLookupError(t *testing.T) {
@@ -118,4 +165,70 @@ func TestListMissingBlobsLookupError(t *testing.T) {
 	if w.Code != 500 {
 		t.Fatalf("lookup failure: %d %s", w.Code, w.Body.String())
 	}
+}
+
+// Whatever the page, wherever the blobs that are there lie, the pages together
+// have each blob that isn't there once.
+func TestListMissingBlobsPages(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, _ string, newServer func(*testing.T) *Server) {
+		s := newServer(t)
+		r := mrand.New(mrand.NewPCG(3, 3))
+		var refs []models.PublicBlobRef
+		var texts []string
+		cids := map[string][]byte{}
+		for i := range 450 {
+			c, _ := blobRecord(t, fmt.Sprint(i))
+			texts, cids[c.String()] = append(texts, c.String()), c.Bytes()
+			// Some are in more records than a page has blobs.
+			n := 1
+			if i%90 == 0 {
+				n = 130
+			}
+			for j := range n {
+				refs = append(refs, models.PublicBlobRef{Did: "did:plc:a", Nsid: "com.example.file", Rkey: fmt.Sprint(i, "-", j), BlobCid: c.String(), Rev: fmt.Sprint(9 - j%10)})
+			}
+		}
+		sort.Strings(texts)
+		if err := s.db.Client().CreateInBatches(refs, 500).Error; err != nil {
+			t.Fatal(err)
+		}
+		// All there, in a row of more than a batch; none there; and some.
+		var blobs []models.Blob
+		var want []string
+		for i, text := range texts {
+			if i < 210 || i >= 330 && r.IntN(2) == 0 {
+				blobs = append(blobs, models.Blob{Did: "did:plc:a", Cid: cids[text]})
+			} else {
+				blobs = append(blobs, models.Blob{Did: "did:plc:b", Cid: cids[text]})
+				want = append(want, text)
+			}
+		}
+		if err := s.db.Client().CreateInBatches(blobs, 500).Error; err != nil {
+			t.Fatal(err)
+		}
+		for _, limit := range []int{1, 7, 99, 100, 101, 120, 1000} {
+			var got []string
+			for cursor := ""; ; cursor = got[len(got)-1] {
+				page, err := s.missingBlobs(t.Context(), "did:plc:a", cursor, limit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, b := range page {
+					got = append(got, b.Cid)
+					if n := countRows(t, s, "SELECT COUNT(*) FROM public_blob_refs WHERE blob_cid = ? AND ? = 'at://' || did || '/' || nsid || '/' || rkey AND rev = (SELECT MIN(rev) FROM public_blob_refs WHERE blob_cid = ?)", b.Cid, b.RecordUri, b.Cid); limit == 1000 && n != 1 {
+						t.Errorf("%s isn't the first record with %s", b.RecordUri, b.Cid)
+					}
+				}
+				if len(page) == 0 || len(got) > len(want) {
+					break
+				}
+				if left := len(want) - len(got); len(page) != limit && left != 0 {
+					t.Errorf("limit %d: a page of %d with %d to come", limit, len(page), left)
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("limit %d: %d blobs, want %d", limit, len(got), len(want))
+			}
+		}
+	})
 }

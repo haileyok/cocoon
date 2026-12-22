@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/labstack/echo/v4"
 )
 
@@ -20,6 +21,7 @@ func bodyLimitForRoute(path string) int64 {
 		"/xrpc/com.atproto.repo.importRepo",       // importRepoMaxBodyBytes
 		"/xrpc/com.atproto.space.importRepo",      // readImportBody
 		"/xrpc/com.atproto.space.importSpaceMeta", // readImportBody
+		"/oauth/par", "/oauth/token", "/oauth/revoke", // readOauthParams
 		"/xrpc/*": // the service proxy streams the body upstream, as pipethrough does
 		return -1
 	// Methods whose handlers raise jsonLimit in the reference PDS.
@@ -36,17 +38,35 @@ func bodyLimitForRoute(path string) int64 {
 	return defaultBodyLimit
 }
 
-func payloadTooLarge(e echo.Context) error {
-	return e.JSON(http.StatusRequestEntityTooLarge, map[string]string{
-		"error":   "PayloadTooLarge",
-		"message": "request entity too large",
-	})
+// closeAfterAnswer is for an answer to a request whose body isn't read.
+func closeAfterAnswer(e echo.Context) {
+	if e.Request().ProtoMajor == 1 {
+		// Otherwise net/http waits for the rest of the body before it answers.
+		e.Response().Header().Set("Connection", "close")
+	}
 }
 
-// requestBodyLimit caps every request body by its route, so an anonymous
-// request can't make a handler buffer an arbitrarily large body. It runs after
-// routing, so e.Path() is the matched route pattern.
-func requestBodyLimit(next echo.HandlerFunc) echo.HandlerFunc {
+func payloadTooLarge(e echo.Context) error {
+	closeAfterAnswer(e)
+	return xrpc.Fail(e, http.StatusRequestEntityTooLarge, "PayloadTooLargeError", "request entity too large")
+}
+
+// requestBodyLimit applies limitBody to every route but those that do so
+// themselves, so that a route has a limit unless someone decides otherwise. It
+// runs after routing, so e.Path() is the matched route pattern.
+func (s *Server) requestBodyLimit(next echo.HandlerFunc) echo.HandlerFunc {
+	limited := limitBody(next)
+	return func(e echo.Context) error {
+		if s.limitedAfterAuth[e.Path()] {
+			return next(e)
+		}
+		return limited(e)
+	}
+}
+
+// limitBody caps a request's body by its route, so that no request can make a
+// handler buffer an arbitrarily large one.
+func limitBody(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(e echo.Context) error {
 		limit := bodyLimitForRoute(e.Path())
 		req := e.Request()
@@ -62,7 +82,7 @@ func requestBodyLimit(next echo.HandlerFunc) echo.HandlerFunc {
 			// the handler makes of a truncated body.
 			buf, err := io.ReadAll(io.LimitReader(req.Body, limit+1))
 			if err != nil {
-				return e.JSON(http.StatusBadRequest, map[string]string{"error": "InvalidRequest", "message": "could not read request body"})
+				return xrpc.Write(e, xrpc.NewError(http.StatusBadRequest, "BadRequestError", "request aborted").Wrap(err))
 			}
 			if int64(len(buf)) > limit {
 				return payloadTooLarge(e)

@@ -3,9 +3,10 @@ package server
 import (
 	"context"
 	"testing"
+	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // TestCreateAgent wires a test server like the create-account tests do (test
@@ -15,14 +16,11 @@ import (
 //     writes no records of its own
 //   - a taken handle and an invalid recovery key fail
 func TestCreateAgent(t *testing.T) {
-	recovery, err := atcrypto.GeneratePrivateKeyK256()
+	recovery, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatalf("generate recovery key: %v", err)
 	}
-	recoveryPub, err := recovery.PublicKey()
-	if err != nil {
-		t.Fatalf("derive public key: %v", err)
-	}
+	recoveryPub := recovery.PublicKey()
 	recoveryDidKey := recoveryPub.DIDKey()
 
 	setup := func(t *testing.T) (*Server, *plcTestServer) {
@@ -95,4 +93,22 @@ func TestCreateAgent(t *testing.T) {
 			t.Fatal("a PLC op was sent for an invalid recovery key")
 		}
 	})
+}
+
+// TestCreateAgentSeedsSessionVersion: agent accounts, like createAccount's,
+// start session_version from the clock rather than 0, so nothing issued at
+// version 0 can match them.
+func TestCreateAgentSeedsSessionVersion(t *testing.T) {
+	s := newTestServer(t)
+	s.attachPlcClient(t, newPlcTestServer(t))
+	s.evtman = s.newTestEvtman(t)
+	s.repoman = NewRepoMan(s)
+	before := time.Now().UnixNano()
+	res, err := s.CreateAgent(context.Background(), CreateAgentArgs{Handle: "versioned.agents.pds.test"})
+	if err != nil {
+		t.Fatalf("CreateAgent: %v", err)
+	}
+	if v := mustRepoActor(t, s, res.Did).SessionVersion; v < before {
+		t.Fatalf("agent session_version = %d, want at least %d", v, before)
+	}
 }

@@ -4,95 +4,92 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/atclient"
-	"github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/bluesky-social/indigo/atproto/lexicon"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexschema"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/untrusted"
+	"github.com/jcalabro/atmos"
 )
 
 // PermissionSetResolver resolves an `include:<nsid>` scope to its permission-set
 // lexicon. ResolvePermissionSet returns the parsed permission-set when the NSID
 // resolves to a valid permission-set record, or an error otherwise.
 type PermissionSetResolver interface {
-	ResolvePermissionSet(ctx context.Context, nsid string) (*lexicon.SchemaPermissionSet, error)
+	ResolvePermissionSet(ctx context.Context, nsid string) (*lexschema.SchemaPermissionSet, error)
 }
 
 // LocalLexiconReader reads committed CBOR from a trusted local actor store.
 // hosted=false, err=nil is the only result that permits remote resolution.
 // Missing/unavailable local records and database failures must return errors.
-type LocalLexiconReader func(context.Context, syntax.DID, syntax.NSID) (record []byte, hosted bool, err error)
+type LocalLexiconReader func(context.Context, atmos.DID, atmos.NSID) (record []byte, hosted bool, err error)
 
-// directory is the subset of indigo's identity.Directory used here.
-type directory = identity.Directory
-
-type cacheEntry struct {
-	ps      *lexicon.SchemaPermissionSet
-	err     error
-	expires time.Time
-}
-
-// IndigoResolver resolves permission sets using indigo's lexicon resolution
-// (DNS TXT `_lexicon.<authority>` -> DID -> `com.atproto.lexicon.schema`
-// record), with a small in-memory TTL cache for both positive and negative
-// results.
-type IndigoResolver struct {
+// LexiconResolver resolves permission sets through lexicon resolution (DNS
+// TXT `_lexicon.<authority>` -> DID -> `com.atproto.lexicon.schema` record),
+// with a small in-memory TTL cache for both positive and negative results. It
+// resolves space types and the space permissions of sets too.
+type LexiconResolver struct {
 	dir         directory
-	dns         identity.BaseDirectory
+	dns         nsidResolver
 	httpClient  *http.Client
 	localReader LocalLexiconReader
 
-	posTTL time.Duration
-	negTTL time.Duration
+	posTTL    time.Duration
+	negTTL    time.Duration
+	lastAfter time.Duration // see current
 
-	mu         sync.Mutex
-	cache      map[string]cacheEntry
-	spaceCache map[string]spaceCacheEntry
+	cache *lookupCache
+	store LexiconStore // may be nil
 }
 
 // SetLocalLexiconReader installs the local actor-store hook during startup,
 // before the resolver is first used. DNS still determines the NSID authority.
-func (r *IndigoResolver) SetLocalLexiconReader(reader LocalLexiconReader) {
+func (r *LexiconResolver) SetLocalLexiconReader(reader LocalLexiconReader) {
 	r.localReader = reader
 }
 
-// NewIndigoResolver builds a resolver with guarded identity and record fetching.
-func NewIndigoResolver() *IndigoResolver {
-	return NewIndigoResolverWithPLCURL("")
+// NewLexiconResolver builds a resolver with guarded identity and record fetching.
+func NewLexiconResolver() *LexiconResolver {
+	return NewLexiconResolverWithPLCURL("")
 }
 
-// NewIndigoResolverWithPLCURL builds a resolver backed by indigo's default
-// identity directory configuration, but resolving did:plc identities against
-// plcURL. An empty plcURL uses indigo's default PLC directory. An explicitly
-// configured directory is trusted for direct DID-document fetches only.
-func NewIndigoResolverWithPLCURL(plcURL string) *IndigoResolver {
-	dir := identity.DefaultDirectory().(*identity.CacheDirectory)
-	base := dir.Inner.(*identity.BaseDirectory)
+// NewLexiconResolverWithPLCURL builds a resolver whose authority directory
+// resolves did:plc identities against plcURL. An empty plcURL uses
+// DefaultPLCURL. An explicitly configured directory is trusted for direct
+// DID-document fetches only.
+func NewLexiconResolverWithPLCURL(plcURL string) *LexiconResolver {
+	base := &baseDirectory{
+		PLCURL:     DefaultPLCURL,
+		HTTPClient: *newLexiconHTTPClient(plcURL, gttp.WithNoRedirects()),
+		UserAgent:  "cocoon",
+	}
 	if plcURL != "" {
 		base.PLCURL = strings.TrimRight(plcURL, "/")
 	}
-	base.HTTPClient = *newLexiconHTTPClient(plcURL, gttp.WithNoRedirects())
-	return NewIndigoResolverWithDirectory(dir)
+	// indigo's default cache sizes. Its 24-hour hit lifetime applied only to
+	// identities whose handle verified; this directory does not verify
+	// handles, so every hit gets indigo's 5-minute unverified lifetime.
+	return NewLexiconResolverWithDirectory(newCacheDirectory(base, 5*time.Minute, 2*time.Minute))
 }
 
-// NewIndigoResolverWithDirectory uses a caller-controlled identity directory.
+// NewLexiconResolverWithDirectory uses a caller-controlled identity directory.
 // Record fetching remains guarded even when the directory is supplied.
-func NewIndigoResolverWithDirectory(dir directory) *IndigoResolver {
-	return &IndigoResolver{
+func NewLexiconResolverWithDirectory(dir directory) *LexiconResolver {
+	return &LexiconResolver{
 		dir:        dir,
 		httpClient: newLexiconHTTPClient(""),
-		posTTL:     time.Hour,
-		negTTL:     time.Minute,
-		cache:      map[string]cacheEntry{},
+		// How soon a changed lexicon is used, as in the reference.
+		posTTL: 5 * time.Minute,
+		negTTL: time.Minute,
+		// What the reference gives each request of a lookup.
+		lastAfter: 10 * time.Second,
+		cache:     newLookupCache(),
 	}
 }
 
@@ -113,7 +110,7 @@ func newLexiconHTTPClient(plcURL string, opts ...gttp.Option) *http.Client {
 	// lexicon and DID hosts come from DNS records and DID documents.
 	trusted := plcURL
 	if trusted == "" {
-		trusted = identity.DefaultPLCURL
+		trusted = DefaultPLCURL
 	}
 	client.Transport = outbound.NewTransport(transport, outbound.ServiceLexicon, outbound.TrustHosts(trusted))
 	return client
@@ -128,7 +125,7 @@ type lexiconTransport struct {
 func (t *lexiconTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if t.plc != nil {
 		if suffix, ok := strings.CutPrefix(req.URL.String(), t.plcURL+"/"); ok && !strings.Contains(suffix, "%") {
-			if did, err := syntax.ParseDID(suffix); err == nil && did.Method() == "plc" {
+			if did, err := atmos.ParseDID(suffix); err == nil && did.Method() == "plc" {
 				return t.plc.Do(req)
 			}
 		}
@@ -143,45 +140,19 @@ func (t *lexiconTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return t.public.RoundTrip(req)
 }
 
-func (r *IndigoResolver) ResolvePermissionSet(ctx context.Context, nsidStr string) (*lexicon.SchemaPermissionSet, error) {
-	if cached, ok := r.lookup(nsidStr); ok {
-		return cached.ps, cached.err
+func (r *LexiconResolver) ResolvePermissionSet(ctx context.Context, nsid string) (*lexschema.SchemaPermissionSet, error) {
+	l, err := r.lexicon(ctx, nsid)
+	if err != nil {
+		return nil, err
 	}
-
-	ps, err := r.resolve(ctx, nsidStr)
-	r.store(nsidStr, ps, err)
-	return ps, err
+	if l.Set == nil {
+		return nil, fmt.Errorf("lexicon %q is not a permission set", nsid)
+	}
+	return l.Set, nil
 }
 
-func (r *IndigoResolver) resolve(ctx context.Context, nsidStr string) (*lexicon.SchemaPermissionSet, error) {
-	nsid, err := syntax.ParseNSID(nsidStr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid nsid %q: %w", nsidStr, err)
-	}
-
-	record, err := r.fetchLexicon(ctx, nsid)
-	if err != nil {
-		return nil, fmt.Errorf("could not resolve permission set %q: %w", nsidStr, err)
-	}
-	var sf lexicon.SchemaFile
-	if err := json.Unmarshal(record, &sf); err != nil {
-		return nil, fmt.Errorf("invalid lexicon %q: %w", nsidStr, err)
-	}
-
-	main, ok := sf.Defs["main"]
-	if !ok {
-		return nil, fmt.Errorf("lexicon %q has no main definition", nsidStr)
-	}
-	ps, ok := main.Inner.(lexicon.SchemaPermissionSet)
-	if !ok {
-		return nil, fmt.Errorf("lexicon %q main definition is not a permission-set", nsidStr)
-	}
-	return &ps, nil
-}
-
-// fetchLexicon keeps the HTTP client under the resolver's control; Indigo's
-// ResolveLexiconData/SchemaFile helpers construct an http.DefaultClient caller.
-func (r *IndigoResolver) fetchLexicon(ctx context.Context, nsid syntax.NSID) (json.RawMessage, error) {
+// fetchLexicon keeps the HTTP client under the resolver's control.
+func (r *LexiconResolver) fetchLexicon(ctx context.Context, nsid atmos.NSID) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	did, err := r.dns.ResolveNSID(ctx, nsid)
@@ -197,63 +168,103 @@ func (r *IndigoResolver) fetchLexicon(ctx context.Context, nsid syntax.NSID) (js
 			return nil, err
 		}
 		if hosted {
-			return parseLexiconRecord(record, nsid)
+			var doc json.RawMessage
+			err := untrusted.Decode(ctx, len(record), func() (err error) { doc, err = parseLexiconRecord(record, nsid); return err })
+			return doc, err
 		}
 	}
 	ident, err := r.dir.LookupDID(ctx, did)
 	if err != nil {
 		return nil, err
 	}
-	if ident == nil || ident.DID != did {
+	if ident == nil || ident.DID != did.String() {
 		return nil, fmt.Errorf("lexicon authority identity does not match %s", did)
 	}
-	client := atclient.NewAPIClient(ident.PDSEndpoint())
-	client.Client = r.httpClient
-	req := atclient.NewAPIRequest(http.MethodGet, "com.atproto.sync.getRecord", nil)
-	req.QueryParams.Set("collection", "com.atproto.lexicon.schema")
-	req.QueryParams.Set("did", did.String())
-	req.QueryParams.Set("rkey", nsid.String())
-	resp, err := client.Do(ctx, req)
+	req, err := lexiconRecordRequest(ctx, ident.PDSEndpoint(), did.String(), nsid.String())
+	if err != nil {
+		return nil, err
+	}
+	hc := r.httpClient
+	if hc == nil {
+		hc = http.DefaultClient // atclient's fallback
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	// Read the guarded body before decoding: json.Decoder can accept a complete
-	// value while ignoring a size-limit error returned with its final bytes.
-	body, err := io.ReadAll(resp.Body)
+	// All of it before decoding: json.Decoder can accept a complete value while
+	// ignoring a size-limit error returned with its final bytes.
+	body, err := untrusted.Read(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("reading lexicon response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var failure atclient.ErrorBody
-		if err := json.Unmarshal(body, &failure); err != nil {
-			return nil, &atclient.APIError{StatusCode: resp.StatusCode}
+		var failure struct {
+			Name    string `json:"error"`
+			Message string `json:"message,omitempty"`
 		}
-		return nil, failure.APIError(resp.StatusCode)
+		if err := untrusted.Decode(ctx, len(body), func() error { return json.Unmarshal(body, &failure) }); err != nil {
+			return nil, &APIError{StatusCode: resp.StatusCode}
+		}
+		return nil, &APIError{StatusCode: resp.StatusCode, Name: untrusted.ShortText(failure.Name, 100), Message: untrusted.ShortText(failure.Message, 300)}
 	}
-	record, err := verifyLexiconProof(ctx, body, ident, nsid)
+	var record json.RawMessage
+	err = untrusted.Decode(ctx, len(body), func() (err error) {
+		record, err = verifyLexiconProof(ctx, body, ident, nsid)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("invalid lexicon proof: %w", err)
 	}
 	return record, nil
 }
 
-func (r *IndigoResolver) lookup(nsid string) (cacheEntry, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	entry, ok := r.cache[nsid]
-	if !ok || time.Now().After(entry.expires) {
-		return cacheEntry{}, false
+// lexiconRecordRequest builds the com.atproto.sync.getRecord request for a
+// lexicon schema record, the way indigo's atclient built it: the PDS
+// endpoint's scheme and host with the XRPC path, any path or query on the
+// endpoint replaced.
+func lexiconRecordRequest(ctx context.Context, endpoint, did, nsid string) (*http.Request, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, err
 	}
-	return entry, true
+	if u.Host == "" {
+		return nil, fmt.Errorf("empty hostname in host URL")
+	}
+	if u.Scheme == "" {
+		return nil, fmt.Errorf("empty scheme in host URL")
+	}
+	u.Path = "/xrpc/com.atproto.sync.getRecord"
+	u.RawQuery = url.Values{
+		"collection": {"com.atproto.lexicon.schema"},
+		"did":        {did},
+		"rkey":       {nsid},
+	}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "indigo-sdk")
+	return req, nil
 }
 
-func (r *IndigoResolver) store(nsid string, ps *lexicon.SchemaPermissionSet, err error) {
-	ttl := r.posTTL
-	if err != nil {
-		ttl = r.negTTL
+// APIError is a non-2xx XRPC response from a lexicon authority's PDS. Its
+// message matches indigo's atclient.APIError.
+type APIError struct {
+	StatusCode int
+	Name       string
+	Message    string
+}
+
+func (ae *APIError) Error() string {
+	if ae.StatusCode > 0 {
+		if ae.Name != "" && ae.Message != "" {
+			return fmt.Sprintf("API request failed (HTTP %d): %s: %s", ae.StatusCode, ae.Name, ae.Message)
+		} else if ae.Name != "" {
+			return fmt.Sprintf("API request failed (HTTP %d): %s", ae.StatusCode, ae.Name)
+		}
+		return fmt.Sprintf("API request failed (HTTP %d)", ae.StatusCode)
 	}
-	r.mu.Lock()
-	r.cache[nsid] = cacheEntry{ps: ps, err: err, expires: time.Now().Add(ttl)}
-	r.mu.Unlock()
+	return "API request failed"
 }

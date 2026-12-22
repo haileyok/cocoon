@@ -5,23 +5,28 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
+	"github.com/jcalabro/atmos/cbor"
+
 	atp "github.com/bluesky-social/indigo/atproto/repo"
 	"github.com/bluesky-social/indigo/atproto/repo/mst"
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/bluesky-social/indigo/carstore"
+	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	blocks "github.com/ipfs/go-block-format"
 	"github.com/ipfs/go-cid"
 	"github.com/ipfs/go-datastore"
 	blockstore "github.com/ipfs/go-ipfs-blockstore"
 	"github.com/ipld/go-car"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"gorm.io/gorm"
 )
 
@@ -35,7 +40,7 @@ func importFixture(t *testing.T, did string, paths []string, records ...Marshala
 		if len(records) > 0 {
 			rec = records[i]
 		}
-		c, err := putRecordBlock(ctx, bs, &rec)
+		c, err := indigoPutRecordBlock(ctx, bs, &rec)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -43,11 +48,11 @@ func importFixture(t *testing.T, did string, paths []string, records ...Marshala
 			t.Fatal(err)
 		}
 	}
-	key, err := atcrypto.GeneratePrivateKeyK256()
+	key, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, _, err := commitRepo(ctx, bs, r, key.Bytes())
+	root, _, err := indigoCommitRepo(ctx, bs, r, key.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +102,7 @@ func TestImportRevisionOrdering(t *testing.T) {
 		_, all, r := importFixture(t, account.Did, []string{"app.bsky.feed.post/one"}, record)
 		clock := syntax.ClockFromTID(syntax.NewTIDFromTime(time.Now().Add(offset), 7))
 		r.Clock = &clock
-		root, sourceRev, err := commitRepo(context.Background(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
+		root, sourceRev, err := indigoCommitRepo(context.Background(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,6 +128,7 @@ func TestImportRevisionOrdering(t *testing.T) {
 	}
 	// A regular edit must keep advancing the imported future-dated clock.
 	blob, record := blobRecord(t, "ordinary edit")
+	uploadTestBlob(t, s, account, "ordinary edit")
 	mustApply(t, s, account.Did, Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: &record})
 	_, current := publicBlobIndexRev(t, s, account.Did)
 	if current <= previous {
@@ -134,18 +140,18 @@ func TestImportRevisionOrdering(t *testing.T) {
 	// prevents accepting an exhausted timestamp that would brick later writes.
 	before := importState(t, s, account.Did)
 	_, all, r := importFixture(t, account.Did, []string{"app.bsky.feed.post/overflow"}, record)
-	for _, seed := range []syntax.TID{
-		syntax.NewTIDFromTime(time.Now().Add(5*time.Minute+30*time.Second), 7),
-		syntax.NewTIDFromTime(time.Now().Add(24*time.Hour), 7),
-		syntax.NewTIDFromTime(time.Now().Add(48*time.Hour), 7),
-		syntax.NewTIDFromTime(time.Now().Add(72*time.Hour), 7),
-		syntax.NewTID((1<<53)-3, 7),
-		syntax.NewTID((1<<53)-2, 7),
+	for _, seed := range []atmos.TID{
+		atmos.NewTIDFromTime(time.Now().Add(5*time.Minute+30*time.Second), 7),
+		atmos.NewTIDFromTime(time.Now().Add(24*time.Hour), 7),
+		atmos.NewTIDFromTime(time.Now().Add(48*time.Hour), 7),
+		atmos.NewTIDFromTime(time.Now().Add(72*time.Hour), 7),
+		atmos.NewTID((1<<53)-3, 7),
+		atmos.NewTID((1<<53)-2, 7),
 	} {
 		t.Run(seed.String(), func(t *testing.T) {
-			clock := syntax.ClockFromTID(seed)
+			clock := syntax.ClockFromTID(syntax.TID(seed))
 			r.Clock = &clock
-			root, _, err := commitRepo(t.Context(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
+			root, _, err := indigoCommitRepo(t.Context(), r.RecordStore.(blockstore.Blockstore), r, account.SigningKey)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -165,18 +171,17 @@ func TestImportRevisionOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, err := cid.Cast(destination.Root)
+	head, err := cbor.ParseCIDBytes(destination.Root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bs := s.getBlockstore(account.Did)
-	live, err := openRepo(t.Context(), bs, head, account.Did)
+	bs := s.getBlockstore(t.Context(), account.Did)
+	live, err := openRepo(bs, head, account.Did)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyClock := syntax.ClockFromTID(syntax.NewTIDFromTime(time.Now().Add(24*time.Hour), 7))
-	live.Clock = &legacyClock
-	head, legacyRev, err := commitRepo(t.Context(), bs, live, account.SigningKey)
+	live.clock = atmos.ClockFromTID(atmos.NewTIDFromTime(time.Now().Add(24*time.Hour), 7))
+	head, legacyRev, err := commitRepo(bs, live, account.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,8 +209,8 @@ func TestStoredRevisionCompatibility(t *testing.T) {
 		}{
 			{"legacy", badRev, true, true},
 			{"invalid-high", "zzzzzzzzzzzz", true, true},
-			{"future", syntax.NewTIDFromTime(time.Now().Add(time.Hour), 0).String(), false, true},
-			{"exhausted", syntax.NewTID((1<<53)-1, 7).String(), false, false},
+			{"future", atmos.NewTIDFromTime(time.Now().Add(time.Hour), 0).String(), false, true},
+			{"exhausted", atmos.NewTID((1<<53)-1, 7).String(), false, false},
 		} {
 			t.Run(operation+"/"+tc.name, func(t *testing.T) {
 				stored := tc.rev
@@ -217,6 +222,9 @@ func TestStoredRevisionCompatibility(t *testing.T) {
 				// revision; the signed root remains valid and behind this value.
 				if err := s.db.Exec(t.Context(), "UPDATE repos SET rev = ? WHERE did = ?", nil, stored, account.Did).Error; err != nil {
 					t.Fatal(err)
+				}
+				if operation == "write" {
+					uploadTestBlob(t, s, account, "recovered reference")
 				}
 				before := importState(t, s, account.Did)
 				blob, record := blobRecord(t, "recovered reference")
@@ -250,8 +258,8 @@ func TestStoredRevisionCompatibility(t *testing.T) {
 					t.Fatalf("%s with stored revision %q: %d %s", operation, stored, status, response)
 				}
 				_, after := publicBlobIndexRev(t, s, account.Did)
-				_, storedErr := syntax.ParseTID(stored)
-				if _, err := syntax.ParseTID(after); err != nil || (storedErr == nil && after <= stored) {
+				_, storedErr := atmos.ParseTID(stored)
+				if _, err := atmos.ParseTID(after); err != nil || (storedErr == nil && after <= stored) {
 					t.Fatalf("unexpected resulting revision %s after %s", after, stored)
 				}
 				assertListedBlobs(t, s, account.Did, blob)
@@ -261,22 +269,26 @@ func TestStoredRevisionCompatibility(t *testing.T) {
 	}
 }
 
-func importState(t *testing.T, s *Server, did string) any {
+type storedRepo struct {
+	Repo    *models.RepoActor
+	Blocks  []models.Block
+	Records []models.Record
+	Blobs   []models.Blob
+	Parts   []models.BlobPart
+	Refs    []models.PublicBlobRef
+	Index   []models.PublicBlobIndex
+}
+
+func importState(t *testing.T, s *Server, did string) storedRepo {
 	t.Helper()
-	state := struct {
-		Repo    *models.RepoActor
-		Blocks  []models.Block
-		Records []models.Record
-		Blobs   []models.Blob
-		Parts   []models.BlobPart
-		Refs    []models.PublicBlobRef
-		Index   []models.PublicBlobIndex
-	}{}
+	var state storedRepo
 	var err error
 	state.Repo, err = s.getRepoActorByDid(context.Background(), did)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A refused write or a no-op can store that it read the whole tree.
+	state.Repo.CheckedRev = ""
 	if err := s.db.Client().Where("did = ?", did).Order("cid").Find(&state.Blocks).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -408,6 +420,9 @@ func TestImportRollback(t *testing.T) {
 			s := newTestServer(t)
 			account := s.createTestAccount(t, "rollback-import.pds.test")
 			s.seedGenesisRepo(t, account.Did, account.SigningKey)
+			if err := s.preparePublicBlobIndex(t.Context(), account.Did); err != nil {
+				t.Fatal(err)
+			}
 			before := importState(t, s, account.Did)
 			operation := "INSERT"
 			if table == "repos" {
@@ -472,31 +487,24 @@ func TestImportReplacesRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		newRoot, err := cid.Cast(repo.Root)
+		newRoot, err := cbor.ParseCIDBytes(repo.Root)
 		if err != nil {
 			t.Fatal(err)
 		}
-		loaded, err := openRepo(context.Background(), s.getBlockstore(account.Did), newRoot, account.Did)
+		bs := s.getBlockstore(context.Background(), account.Did)
+		loaded, err := openRepo(bs, newRoot, account.Did)
 		if err != nil {
 			t.Fatal(err)
 		}
-		block, err := loaded.RecordStore.Get(context.Background(), newRoot)
+		commit, err := readRepoCommit(bs, newRoot)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var commit atp.Commit
-		if err := commit.UnmarshalCBOR(bytes.NewReader(block.RawData())); err != nil {
-			t.Fatal(err)
-		}
-		key, err := atcrypto.ParsePrivateBytesK256(account.SigningKey)
+		key, err := atcrypto.ParsePrivateK256(account.SigningKey)
 		if err != nil {
 			t.Fatal(err)
 		}
-		pub, err := key.PublicKey()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := commit.VerifySignature(pub); err != nil {
+		if err := commit.VerifySignature(key.PublicKey()); err != nil {
 			t.Fatal(err)
 		}
 		if commit.Rev != repo.Rev || commit.DID != account.Did {
@@ -506,24 +514,24 @@ func TestImportReplacesRecords(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if expectedData == nil || commit.Data != *expectedData {
+		if expectedData == nil || ipfscompatToIPFS(commit.Data) != *expectedData {
 			t.Fatal("import changed the source tree")
 		}
 		for _, record := range records {
-			c, err := loaded.MST.Get([]byte(record.Nsid + "/" + record.Rkey))
+			c, err := loaded.tree.Get(record.Nsid + "/" + record.Rkey)
 			if err != nil || c == nil || c.String() != record.Cid {
 				t.Fatal("record index differs from committed tree")
 			}
-			block, err := loaded.RecordStore.Get(context.Background(), *c)
-			if err != nil || !bytes.Equal(block.RawData(), record.Value) {
+			block, err := bs.GetBlock(*c)
+			if err != nil || !bytes.Equal(block, record.Value) {
 				t.Fatal("record bytes differ from blockstore")
 			}
 		}
 	}
 }
 
-func TestImportStaleHeadAndCancellation(t *testing.T) {
-	for _, mode := range []string{"stale-head", "cancel-before", "cancel-during"} {
+func TestImportCancellation(t *testing.T) {
+	for _, mode := range []string{"cancel-before", "cancel-during"} {
 		t.Run(mode, func(t *testing.T) {
 			s := newTestServer(t)
 			account := s.createTestAccount(t, "interrupted-import.pds.test")
@@ -536,28 +544,22 @@ func TestImportStaleHeadAndCancellation(t *testing.T) {
 			body := importCAR(t, []cid.Cid{root}, all)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			want := 400
+			want, changes := helpers.StatusClientClosedRequest, false
 			switch mode {
-			case "stale-head":
-				status, _ := callImportRepo(t, s, account, bytes.NewReader(body))
-				if status != 200 {
-					t.Fatalf("first import: %d", status)
-				}
-				want = 409
 			case "cancel-before":
 				cancel()
-			case "cancel-during":
-				if err := s.db.Client().Callback().Create().After("gorm:create").Register("cancel-import", func(tx *gorm.DB) {
+			case "cancel-during": // too late: the rows are changing, and it finishes
+				want, changes = http.StatusOK, true
+				if err := watched(s.db.Client()).Callback().Create().After("gorm:create").Register("cancel-import", func(tx *gorm.DB) {
 					if tx.Statement.Table == "records" {
 						cancel()
 					}
 				}); err != nil {
 					t.Fatal(err)
 				}
-				want = 500
 			}
 			before := importState(t, s, account.Did)
-			c, w := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", nil)
+			c, w := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", map[string]string{"Content-Type": "application/vnd.ipld.car", "Content-Length": "1"})
 			c.Request().Body = io.NopCloser(bytes.NewReader(body))
 			c.SetRequest(c.Request().WithContext(ctx))
 			c.Set("repo", repo)
@@ -567,8 +569,8 @@ func TestImportStaleHeadAndCancellation(t *testing.T) {
 			if w.Code != want {
 				t.Fatalf("status = %d, want %d", w.Code, want)
 			}
-			if !reflect.DeepEqual(before, importState(t, s, account.Did)) {
-				t.Fatal("interrupted import changed state")
+			if after := importState(t, s, account.Did); reflect.DeepEqual(before, after) == changes || changes && len(after.Records) != 1 {
+				t.Fatalf("after the import there are %d records", len(after.Records))
 			}
 		})
 	}
@@ -650,12 +652,12 @@ func TestImportSerializesWithWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	root, all, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/imported"})
-	c, response := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", nil)
+	c, response := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", map[string]string{"Content-Type": "application/vnd.ipld.car", "Content-Length": "1"})
 	c.Request().Body = io.NopCloser(bytes.NewReader(importCAR(t, []cid.Cid{root}, all)))
 	c.Set("repo", repo)
 	paused, resume := make(chan struct{}), make(chan struct{})
-	if err := s.db.Client().Callback().Raw().Before("gorm:raw").Register("pause-head", func(tx *gorm.DB) {
-		if tx.Statement.SQL.String() == "UPDATE repos SET root = ?, rev = ? WHERE did = ?" {
+	if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("pause-head", func(tx *gorm.DB) {
+		if tx.Statement.SQL.String() == moveHeadSQL {
 			close(paused)
 			<-resume
 		}

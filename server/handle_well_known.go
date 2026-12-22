@@ -6,6 +6,8 @@ import (
 
 	"github.com/Azure/go-autorest/autorest/to"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
+	"github.com/haileyok/cocoon/oauth/jws"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm"
 )
@@ -18,6 +20,10 @@ var (
 		"transition:chat.bsky",
 	}
 )
+
+// oauthDocumentCacheControl lets clients keep the authorization server metadata and
+// the signing keys as long as the reference does.
+const oauthDocumentCacheControl = "max-age=300"
 
 type OauthAuthorizationMetadata struct {
 	Issuer                                     string   `json:"issuer"`
@@ -32,7 +38,7 @@ type OauthAuthorizationMetadata struct {
 	CodeChallengeMethodsSupported              []string `json:"code_challenge_methods_supported"`
 	UILocalesSupported                         []string `json:"ui_locales_supported"`
 	DisplayValuesSupported                     []string `json:"display_values_supported"`
-	RequestObjectSigningAlgValuesSupported     []string `json:"request_object_signing_alg_values_supported"`
+	PromptValuesSupported                      []string `json:"prompt_values_supported"`
 	AuthorizationResponseISSParameterSupported bool     `json:"authorization_response_iss_parameter_supported"`
 	RequestObjectEncryptionAlgValuesSupported  []string `json:"request_object_encryption_alg_values_supported"`
 	RequestObjectEncryptionEncValuesSupported  []string `json:"request_object_encryption_enc_values_supported"`
@@ -42,7 +48,6 @@ type OauthAuthorizationMetadata struct {
 	TokenEndpointAuthMethodsSupported          []string `json:"token_endpoint_auth_methods_supported"`
 	TokenEndpointAuthSigningAlgValuesSupported []string `json:"token_endpoint_auth_signing_alg_values_supported"`
 	RevocationEndpoint                         string   `json:"revocation_endpoint"`
-	IntrospectionEndpoint                      string   `json:"introspection_endpoint"`
 	PushedAuthorizationRequestEndpoint         string   `json:"pushed_authorization_request_endpoint"`
 	RequirePushedAuthorizationRequests         bool     `json:"require_pushed_authorization_requests"`
 	DpopSigningAlgValuesSupported              []string `json:"dpop_signing_alg_values_supported"`
@@ -79,26 +84,38 @@ func (s *Server) handleAtprotoDid(e echo.Context) error {
 	host = strings.ToLower(strings.TrimSpace(host))
 
 	if host == s.config.Hostname {
-		return e.String(200, s.config.Did)
+		return plainText(e, s.config.Did)
 	}
 
 	if !s.isServiceHandle(host) {
-		return e.NoContent(404)
+		return handleNotHere(e)
 	}
 
-	actor, err := s.getActorByHandle(ctx, host)
+	actor, err := s.getAvailableActorByHandle(ctx, host)
 	if err != nil {
 		if err == gorm.ErrRecordNotFound {
-			return e.NoContent(404)
+			return handleNotHere(e)
 		}
 		logger.Error("error looking up actor by handle", "error", err)
 		return helpers.ServerError(e, nil)
 	}
 
-	return e.String(200, actor.Did)
+	return plainText(e, actor.Did)
+}
+
+func plainText(e echo.Context, body string) error {
+	return xrpc.Text(e, 200, "text/plain; charset=utf-8", body)
+}
+
+// handleNotHere is the reference's answer about a handle no account here has.
+func handleNotHere(e echo.Context) error {
+	return xrpc.Text(e, 404, "text/html; charset=utf-8", "User not found")
 }
 
 func (s *Server) handleOauthProtectedResource(e echo.Context) error {
+	// The reference sends these two, the first spelled like this.
+	e.Response().Header().Set("Access-Control-Allow-Method", "*")
+	e.Response().Header().Set("Access-Control-Allow-Headers", "*")
 	return e.JSON(200, map[string]any{
 		"resource": "https://" + s.config.Hostname,
 		"authorization_servers": []string{
@@ -111,20 +128,24 @@ func (s *Server) handleOauthProtectedResource(e echo.Context) error {
 }
 
 func (s *Server) handleOauthAuthorizationServer(e echo.Context) error {
+	e.Response().Header().Set("Cache-Control", oauthDocumentCacheControl)
 	return e.JSON(200, OauthAuthorizationMetadata{
-		Issuer:                                     "https://" + s.config.Hostname,
-		RequestParameterSupported:                  true,
-		RequestUriParameterSupported:               true,
-		RequireRequestUriRegistration:              to.BoolPtr(true),
-		ScopesSupported:                            CocoonSupportedScopes,
-		SubjectTypesSupported:                      []string{"public"},
-		ResponseTypesSupported:                     []string{"code"},
-		ResponseModesSupported:                     []string{"query", "fragment", "form_post"},
-		GrantTypesSupported:                        []string{"authorization_code", "refresh_token"},
-		CodeChallengeMethodsSupported:              []string{"S256"},
-		UILocalesSupported:                         []string{"en-US"},
-		DisplayValuesSupported:                     []string{"page", "popup", "touch"},
-		RequestObjectSigningAlgValuesSupported:     []string{"ES256"}, // only es256 for now...
+		Issuer: "https://" + s.config.Hostname,
+		// The reference also takes request objects (RFC 9101); cocoon doesn't.
+		RequestParameterSupported:     false,
+		RequestUriParameterSupported:  true,
+		RequireRequestUriRegistration: to.BoolPtr(true),
+		ScopesSupported:               CocoonSupportedScopes,
+		SubjectTypesSupported:         []string{"public"},
+		ResponseTypesSupported:        []string{"code"},
+		ResponseModesSupported:        []string{"query", "fragment", "form_post"},
+		GrantTypesSupported:           []string{"authorization_code", "refresh_token"},
+		CodeChallengeMethodsSupported: []string{"S256"},
+		UILocalesSupported:            []string{"en-US"},
+		DisplayValuesSupported:        []string{"page", "popup", "touch"},
+		// "create" works like "login": there is no sign-up page to send the
+		// user to.
+		PromptValuesSupported:                      []string{"none", "login", "consent", "select_account"},
 		AuthorizationResponseISSParameterSupported: true,
 		RequestObjectEncryptionAlgValuesSupported:  []string{},
 		RequestObjectEncryptionEncValuesSupported:  []string{},
@@ -132,12 +153,11 @@ func (s *Server) handleOauthAuthorizationServer(e echo.Context) error {
 		AuthorizationEndpoint:             fmt.Sprintf("https://%s/oauth/authorize", s.config.Hostname),
 		TokenEndpoint:                     fmt.Sprintf("https://%s/oauth/token", s.config.Hostname),
 		TokenEndpointAuthMethodsSupported: []string{"none", "private_key_jwt"},
-		TokenEndpointAuthSigningAlgValuesSupported: []string{"ES256"}, // Same as above, just es256
+		TokenEndpointAuthSigningAlgValuesSupported: jws.Algs,
 		RevocationEndpoint:                         fmt.Sprintf("https://%s/oauth/revoke", s.config.Hostname),
-		IntrospectionEndpoint:                      fmt.Sprintf("https://%s/oauth/introspect", s.config.Hostname),
 		PushedAuthorizationRequestEndpoint:         fmt.Sprintf("https://%s/oauth/par", s.config.Hostname),
 		RequirePushedAuthorizationRequests:         true,
-		DpopSigningAlgValuesSupported:              []string{"ES256"}, // again same as above
+		DpopSigningAlgValuesSupported:              jws.Algs,
 		ProtectedResources:                         []string{"https://" + s.config.Hostname},
 		ClientIDMetadataDocumentSupported:          true,
 	})

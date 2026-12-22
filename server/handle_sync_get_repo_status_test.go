@@ -32,3 +32,37 @@ func TestSyncRepoNotFound(t *testing.T) {
 		}
 	}
 }
+
+// TestGetRepoStatusRevOnlyWhenActive checks that rev is reported for an
+// active repo and left out for a deactivated or taken-down one, as the
+// reference's getRepoStatus does.
+func TestGetRepoStatusRevOnlyWhenActive(t *testing.T) {
+	s, a := endpointTestServer(t)
+	if err := s.db.Exec(t.Context(), "UPDATE repos SET rev = ? WHERE did = ?", nil, "3laaaaaaaaaaa", a.Did).Error; err != nil {
+		t.Fatal(err)
+	}
+	status := func() map[string]any {
+		t.Helper()
+		w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepoStatus?did="+a.Did, "", nil)
+		var res map[string]any
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &res) != nil {
+			t.Fatalf("getRepoStatus: %d %s", w.Code, w.Body.String())
+		}
+		return res
+	}
+	if res := status(); res["active"] != true || res["rev"] != "3laaaaaaaaaaa" {
+		t.Fatalf("active: %v", res)
+	}
+	for _, update := range []string{
+		"UPDATE repos SET deactivated = true WHERE did = ?",
+		"UPDATE repos SET deactivated = false, takedown_ref = 'ref' WHERE did = ?",
+	} {
+		if err := s.db.Exec(t.Context(), update, nil, a.Did).Error; err != nil {
+			t.Fatal(err)
+		}
+		res := status()
+		if _, ok := res["rev"]; ok || res["active"] != false || res["status"] == nil {
+			t.Fatalf("%s: %v", update, res)
+		}
+	}
+}

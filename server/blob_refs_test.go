@@ -10,28 +10,27 @@ import (
 	"net/url"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 	"github.com/mattn/go-sqlite3"
-	"github.com/multiformats/go-multihash"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
-func blobRecord(t *testing.T, payload string) (cid.Cid, MarshalableMap) {
+func blobRecord(t *testing.T, payload string) (cbor.CID, MarshalableMap) {
 	t.Helper()
-	c, err := cid.NewPrefixV1(cid.Raw, multihash.SHA2_256).Sum([]byte(payload))
-	if err != nil {
-		t.Fatal(err)
-	}
-	blob := atdata.Blob{Ref: atdata.CIDLink(c), MimeType: "text/plain", Size: int64(len(payload))}
+	c := cbor.ComputeCID(cbor.CodecRaw, []byte(payload))
+	blob := lexdata.Blob{Ref: lexdata.CIDLink(c), MimeType: "text/plain", Size: int64(len(payload))}
 	return c, MarshalableMap{"$type": "app.bsky.feed.post", "embed": map[string]any{
 		"images": []any{map[string]any{"image": blob}, map[string]any{"image": blob}},
 	}}
@@ -50,7 +49,7 @@ func uploadTestBlob(t *testing.T, s *Server, account *testAccount, payload strin
 	}
 }
 
-func assertBlobRefs(t *testing.T, s *Server, did string, c cid.Cid, want int) {
+func assertBlobRefs(t *testing.T, s *Server, did string, c cbor.CID, want int) {
 	t.Helper()
 	var blobs []models.Blob
 	if err := s.db.Client().Where("did = ? AND cid = ?", did, c.Bytes()).Find(&blobs).Error; err != nil {
@@ -66,7 +65,7 @@ func assertBlobRefs(t *testing.T, s *Server, did string, c cid.Cid, want int) {
 	}
 }
 
-func assertListedBlobs(t *testing.T, s *Server, did string, cids ...cid.Cid) {
+func assertListedBlobs(t *testing.T, s *Server, did string, cids ...cbor.CID) {
 	t.Helper()
 	e, w := newRequestContext("GET", "/xrpc/com.atproto.sync.listBlobs?did="+did, "", nil)
 	if err := s.handleSyncListBlobs(e); err != nil || w.Code != 200 {
@@ -86,7 +85,7 @@ func assertListedBlobs(t *testing.T, s *Server, did string, cids ...cid.Cid) {
 	}
 }
 
-func assertBlobsSince(t *testing.T, s *Server, did, since string, cids ...cid.Cid) {
+func assertBlobsSince(t *testing.T, s *Server, did, since string, cids ...cbor.CID) {
 	t.Helper()
 	want := make([]string, 0, len(cids))
 	for _, c := range cids {
@@ -129,6 +128,8 @@ func TestSyncListBlobsSince(t *testing.T) {
 	s.seedGenesisRepo(t, account.Did, account.SigningKey)
 	a, first := blobRecord(t, "first")
 	b, second := blobRecord(t, "second")
+	uploadTestBlob(t, s, account, "first")
+	uploadTestBlob(t, s, account, "second")
 	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("first"), Record: &first})
 	_, r1 := publicBlobIndexRev(t, s, account.Did)
 	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("second"), Record: &second})
@@ -136,10 +137,11 @@ func TestSyncListBlobsSince(t *testing.T) {
 	other := s.createTestAccount(t, "other-since.pds.test")
 	s.seedGenesisRepo(t, other.Did, other.SigningKey)
 	_, unrelated := blobRecord(t, "other account")
+	uploadTestBlob(t, s, other, "other account")
 	mustApply(t, s, other.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("other"), Record: &unrelated})
 	assertBlobsSince(t, s, account.Did, "", a, b)
 	assertBlobsSince(t, s, account.Did, r1, b)
-	assertBlobsSince(t, s, account.Did, syntax.NewTIDFromInteger(syntax.TID(r2).Integer()-1).String(), b)
+	assertBlobsSince(t, s, account.Did, atmos.NewTIDFromInteger(atmos.TID(r2).Integer()-1).String(), b)
 	assertBlobsSince(t, s, account.Did, r2)
 	// An update counts even when its blob is unchanged. Shared references
 	// are deduplicated, and deleting the new reference restores the boundary.
@@ -157,6 +159,8 @@ func TestSyncListBlobsSince(t *testing.T) {
 	}
 }
 
+// References from before revs were recorded get one at startup. Without it
+// every listing since a rev repeated them all.
 func TestSyncListBlobsUnknownRevisions(t *testing.T) {
 	s := newTestServer(t)
 	s.repoman = NewRepoMan(s)
@@ -170,6 +174,7 @@ func TestSyncListBlobsUnknownRevisions(t *testing.T) {
 	})
 	s.seedGenesisRepo(t, account.Did, account.SigningKey)
 	blob, record := blobRecord(t, "legacy reference")
+	uploadTestBlob(t, s, account, "legacy reference")
 	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: &record})
 	_, before := publicBlobIndexRev(t, s, account.Did)
 	// Exercise the real schema upgrade with existing reference rows and a
@@ -207,8 +212,10 @@ func TestSyncListBlobsUnknownRevisions(t *testing.T) {
 			if migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid") || !migrator.HasIndex(&models.PublicBlobRef{}, "idx_public_blob_did_cid_rev") {
 				t.Fatal("upgrade must replace the old index with the covering index")
 			}
-			assertBlobsSince(t, s, account.Did, before, blob)
-			assertBlobsSince(t, s, account.Did, "3zzzzzzzzzzzz", blob)
+			// The reference counts as made at the repo's rev when it was found.
+			assertBlobsSince(t, s, account.Did, atmos.NewTIDFromInteger(atmos.TID(before).Integer()-1).String(), blob)
+			assertBlobsSince(t, s, account.Did, before)
+			assertBlobsSince(t, s, account.Did, "3zzzzzzzzzzzz")
 			// A new edit gives this reference known history again.
 			mustApply(t, s, account.Did, Op{Type: OpTypeUpdate, Collection: "app.bsky.feed.post", Rkey: strPtr("one"), Record: &record})
 			_, after := publicBlobIndexRev(t, s, account.Did)
@@ -222,6 +229,39 @@ func TestSyncListBlobsUnknownRevisions(t *testing.T) {
 		}
 		legacyInsert()
 	}
+}
+
+func TestBlobReferencesWithoutRevOnEachDatabase(t *testing.T) {
+	eachReadServer(t, func(t *testing.T, s *Server, acct *testAccount) {
+		c := publishBlob(t, s, acct, "legacy reference", "text/plain")
+		empty := s.createTestAccount(t, "empty.pds.test")
+		_, rev := publicBlobIndexRev(t, s, acct.Did)
+		for _, stmt := range []string{
+			"UPDATE public_blob_refs SET rev = ''",
+			"UPDATE repos SET rev = NULL WHERE did = '" + empty.Did + "'",
+			// The commit has the rev that counts.
+			"UPDATE repos SET rev = '3222222222222' WHERE did = '" + acct.Did + "'",
+			"UPDATE public_blob_indices SET rev = '3222222222222' WHERE did = '" + acct.Did + "'",
+			"INSERT INTO public_blob_refs (did, nsid, rkey, blob_cid, rev) VALUES ('" + empty.Did + "', 'a.b.c', 'x', 'x', ''), ('did:plc:gone', 'a.b.c', 'x', 'x', '')",
+		} {
+			if err := s.db.Exec(t.Context(), stmt, nil).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 {
+			if err := s.migratePublicBlobIndexes(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			assertBlobsSince(t, s, acct.Did, "", c)
+			assertBlobsSince(t, s, acct.Did, "3222222222222", c)
+			assertBlobsSince(t, s, acct.Did, rev)
+		}
+		if s.db.Client().Dialector.Name() == "sqlite" {
+			if plan := sqliteQueryPlan(t, s, undatedBlobRefsQuery, ""); !strings.Contains(plan, "idx_public_blob_refs_undated") {
+				t.Errorf("a start reads all references: %s", plan)
+			}
+		}
+	})
 }
 
 func TestImportedBlobReferences(t *testing.T) {
@@ -324,13 +364,13 @@ func TestBlobReferenceExtraction(t *testing.T) {
 	c, rec := blobRecord(t, "nested blob")
 	otherCID, other := blobRecord(t, "another blob")
 	rec["other"] = map[string]any(other)
-	rec["ordinaryLink"] = atdata.CIDLink(cid.MustParse("bafkreigh2akiscaildc5fyk3eg6s6yxu2o2geslabjmxxmjmwkw2lxqg2e"))
-	raw, err := atdata.MarshalCBOR(rec)
+	rec["ordinaryLink"] = lexdata.CIDLink(mustCid(t, "bafkreigh2akiscaildc5fyk3eg6s6yxu2o2geslabjmxxmjmwkw2lxqg2e"))
+	raw, err := lexdata.EncodeCBOR(rec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got, err := getBlobCidsFromCbor(raw)
-	if err != nil || len(got) != 2 || !((got[0] == c && got[1] == otherCID) || (got[0] == otherCID && got[1] == c)) {
+	if err != nil || len(got) != 2 || !((got[0] == cidutil.KeyOf(c) && got[1] == cidutil.KeyOf(otherCID)) || (got[0] == cidutil.KeyOf(otherCID) && got[1] == cidutil.KeyOf(c))) {
 		t.Fatalf("blob refs = %v, %v; want one reference per record", got, err)
 	}
 }
@@ -367,6 +407,13 @@ func TestImportBlobRefsRollbackAndReplacement(t *testing.T) {
 			uploadTestBlob(t, s, account, "new")
 			mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("old"), Record: &old})
 			before := importState(t, s, account.Did)
+			// Going back writes the old record again. When it was written is then
+			// only known from its block.
+			for _, b := range before.Blocks {
+				if b.Rev == before.Repo.Rev {
+					before.Records[0].CreatedAt = b.Rev
+				}
+			}
 			if fail != "none" {
 				event := "UPDATE"
 				if fail == "public_blob_refs" {
@@ -379,6 +426,18 @@ func TestImportBlobRefsRollbackAndReplacement(t *testing.T) {
 			root, all, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/new"}, replacement)
 			status, msg := callImportRepo(t, s, account, bytes.NewReader(importCAR(t, []cid.Cid{root}, all)))
 			if fail != "none" {
+				if fail == "public_blob_refs" {
+					// Going back failed too. It succeeds once the database works.
+					if !s.repoGates.broken(account.Did) {
+						t.Fatal("the repo is open to readers")
+					}
+				}
+				if err := s.db.Exec(context.Background(), "DROP TRIGGER fail_blob_import", nil).Error; err != nil {
+					t.Fatal(err)
+				}
+				if err := s.settleImports(context.Background()); err != nil {
+					t.Fatal(err)
+				}
 				if status != 500 || !reflect.DeepEqual(before, importState(t, s, account.Did)) {
 					t.Fatalf("failed import changed state: %d %s", status, msg)
 				}
@@ -432,7 +491,7 @@ func TestIndexRecordsConcurrentSQLiteWriter(t *testing.T) {
 	account := s.createTestAccount(t, "concurrent-index.pds.test")
 	c, rec := blobRecord(t, "indexed blob")
 	uploadTestBlob(t, s, account, "indexed blob")
-	raw, err := atdata.MarshalCBOR(rec)
+	raw, err := lexdata.EncodeCBOR(rec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,8 +513,8 @@ func TestIndexRecordsConcurrentSQLiteWriter(t *testing.T) {
 	paused, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	if err := s.db.Client().Callback().Create().Before("gorm:create").Register("pause-index-insert", func(tx *gorm.DB) {
-		if tx.Statement.Table == "records" {
+	if err := watched(s.db.Client()).Callback().Raw().Before("gorm:raw").Register("pause-index-insert", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "INSERT INTO records") {
 			close(paused)
 			select {
 			case <-resume:
@@ -467,8 +526,10 @@ func TestIndexRecordsConcurrentSQLiteWriter(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := indexRecords(ctx, s.db, account.Did, "", []models.Record{{Did: account.Did, Nsid: "app.bsky.feed.post", Rkey: "one", Cid: c.String(), Value: raw}})
-		done <- err
+		done <- s.db.Transaction(ctx, func(tx *db.DB) error {
+			_, _, err := indexRecords(ctx, tx, account.Did, "", []models.Record{{Did: account.Did, Nsid: "app.bsky.feed.post", Rkey: "one", Cid: c.String(), Value: raw}}, nil, nil)
+			return err
+		})
 	}()
 	select {
 	case <-paused:
@@ -510,7 +571,7 @@ func TestUploadPublicationSerializesWithImport(t *testing.T) {
 	root, all, _ := importFixture(t, account.Did, []string{"app.bsky.feed.post/one", "app.bsky.feed.post/two"}, rec, rec)
 	upload, uploadResponse := newRequestContext("POST", "/xrpc/com.atproto.repo.uploadBlob", payload, nil)
 	upload.Set("repo", repo)
-	importRequest, importResponse := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", nil)
+	importRequest, importResponse := newRequestContext("POST", "/xrpc/com.atproto.repo.importRepo", "", map[string]string{"Content-Type": "application/vnd.ipld.car", "Content-Length": "1"})
 	importRequest.Set("repo", repo)
 	importRequest.Request().Body = io.NopCloser(bytes.NewReader(importCAR(t, []cid.Cid{root}, all)))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -520,8 +581,8 @@ func TestUploadPublicationSerializesWithImport(t *testing.T) {
 	paused, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
 	defer release()
-	if err := s.db.Client().Callback().Create().Before("gorm:create").Register("pause-upload-publication", func(tx *gorm.DB) {
-		if tx.Statement.Table == "blobs" {
+	if err := watched(s.db.Client()).Callback().Row().Before("gorm:row").Register("pause-upload-publication", func(tx *gorm.DB) {
+		if strings.HasPrefix(tx.Statement.SQL.String(), "INSERT INTO blobs ") {
 			close(paused)
 			select {
 			case <-resume:
@@ -587,11 +648,14 @@ func TestPublicBlobIndexRebuildsAfterRollback(t *testing.T) {
 	account := s.createTestAccount(t, "rollback.pds.test")
 	s.seedGenesisRepo(t, account.Did, account.SigningKey)
 	keptCID, kept := blobRecord(t, "kept")
+	uploadTestBlob(t, s, account, "kept")
+	uploadTestBlob(t, s, account, "gone")
 	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("kept"), Record: &kept})
 	goneCID, gone := blobRecord(t, "gone")
 	mustApply(t, s, account.Did, Op{Type: OpTypeCreate, Collection: "app.bsky.feed.post", Rkey: strPtr("gone"), Record: &gone})
-	if indexRev, repoRev := publicBlobIndexRev(t, s, account.Did); indexRev != repoRev {
-		t.Fatalf("write left index at rev %q, repo at %q", indexRev, repoRev)
+	indexRev, commitRev := publicBlobIndexRev(t, s, account.Did)
+	if indexRev != commitRev {
+		t.Fatalf("write left index at rev %q, repo at %q", indexRev, commitRev)
 	}
 	assertListedBlobs(t, s, account.Did, keptCID, goneCID)
 
@@ -616,8 +680,12 @@ func TestPublicBlobIndexRebuildsAfterRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertListedBlobs(t, s, account.Did, keptCID, addedCID)
-	assertBlobsSince(t, s, account.Did, "3zzzzzzzzzzzz", keptCID, addedCID)
+	assertBlobsSince(t, s, account.Did, atmos.NewTIDFromInteger(atmos.TID(commitRev).Integer()-1).String(), keptCID, addedCID)
+	assertBlobsSince(t, s, account.Did, commitRev)
 	if indexRev, repoRev := publicBlobIndexRev(t, s, account.Did); indexRev != repoRev {
 		t.Fatalf("rebuild left index at rev %q, repo at %q", indexRev, repoRev)
 	}
 }
+
+// rawCID is the CID of a raw blob payload.
+func rawCID(b []byte) (cbor.CID, error) { return cbor.ComputeCID(cbor.CodecRaw, b), nil }

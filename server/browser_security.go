@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -42,8 +43,15 @@ func browserSecurityHeaders(next echo.HandlerFunc) echo.HandlerFunc {
 // public https origin. The second keeps consent working behind proxies that
 // rewrite Host or don't forward the scheme; a page on another origin can't
 // send it.
+//
+// Sec-Fetch-Site is the browser's own answer to the same question, so when it is
+// there it has to agree. Older browsers, and current ones over plain http, don't
+// send it.
 func (s *Server) isSameOriginRequest(e echo.Context) bool {
 	r := e.Request()
+	if site := r.Header.Values("Sec-Fetch-Site"); len(site) > 1 || len(site) == 1 && site[0] != "same-origin" {
+		return false
+	}
 	values, hasOrigin := r.Header["Origin"]
 	if !hasOrigin {
 		values = r.Header.Values("Referer")
@@ -64,6 +72,17 @@ func (s *Server) isSameOriginRequest(e echo.Context) bool {
 		}
 	}
 	return false
+}
+
+// requireSameOrigin refuses form posts from other sites, before the handler
+// looks at the session.
+func (s *Server) requireSameOrigin(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		if !s.isSameOriginRequest(e) {
+			return e.JSON(http.StatusForbidden, map[string]string{"error": "Forbidden"})
+		}
+		return next(e)
+	}
 }
 
 func sameOrigin(source, target *url.URL) bool {

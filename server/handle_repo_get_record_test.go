@@ -3,19 +3,24 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/ipfs/go-cid"
+	"github.com/labstack/echo/v4"
 	"github.com/multiformats/go-multihash"
+	"gorm.io/gorm"
 )
 
 func insertTestRecord(t *testing.T, s *Server, did, nsid, rkey string, value map[string]any) string {
 	t.Helper()
-	cbor, err := atdata.MarshalCBOR(value)
+	cbor, err := lexdata.EncodeCBOR(value)
 	if err != nil {
 		t.Fatalf("marshal cbor: %v", err)
 	}
@@ -103,5 +108,129 @@ func TestHandleRepoGetRecordNotFound(t *testing.T) {
 	wantURI := "at://" + acct.Did + "/" + nsid + "/doesnotexist"
 	if msg := body["message"]; !strings.Contains(msg, "Could not locate record: "+wantURI) {
 		t.Fatalf("message = %q, want it to contain %q; body=%s", msg, "Could not locate record: "+wantURI, rec.Body.String())
+	}
+}
+
+// TestRepoReadsResolveHandles checks that getRecord and describeRepo take a
+// handle in repo, as the lexicon's at-identifier allows and the reference's
+// getDidForActor and assertRepoAvailability resolve, and that a handle no
+// account holds (or no repo at all) names nobody.
+func TestRepoReadsResolveHandles(t *testing.T) {
+	s, acct := endpointTestServer(t)
+	s.config.FallbackProxy = "" // else getRecord asks it about the others
+	other := s.createTestAccount(t, "other.pds.test")
+	const nsid = "app.bsky.feed.post"
+	insertTestRecord(t, s, other.Did, nsid, "one", map[string]any{"$type": nsid, "text": "other's"})
+	cidStr := insertTestRecord(t, s, acct.Did, nsid, "one", map[string]any{"$type": nsid, "text": "hello"})
+
+	for _, repo := range []string{acct.Did, acct.Handle, strings.ToUpper(acct.Handle)} {
+		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.getRecord?repo="+repo+"&collection="+nsid+"&rkey=one", "", nil)
+		var got ComAtprotoRepoGetRecordResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Uri != "at://"+acct.Did+"/"+nsid+"/one" || got.Cid != cidStr {
+			t.Fatalf("getRecord repo=%s: %d %s", repo, w.Code, w.Body.String())
+		}
+	}
+	// An empty repo is a missing one, which the lexicon refuses.
+	for _, repo := range []string{"nobody.pds.test", ""} {
+		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.getRecord?repo="+repo+"&collection="+nsid+"&rkey=one", "", nil)
+		if w.Code != 400 || errorName(w) != "InvalidRequest" {
+			t.Fatalf("getRecord repo=%q: %d %s", repo, w.Code, w.Body.String())
+		}
+	}
+
+	for repo, want := range map[string]string{"nobody.pds.test": "RepoNotFound", "": "InvalidRequest"} {
+		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.describeRepo?repo="+repo, "", nil)
+		if w.Code != 400 || errorName(w) != want {
+			t.Fatalf("describeRepo repo=%q: %d %s", repo, w.Code, w.Body.String())
+		}
+	}
+}
+
+// TestRepoReadsRejectNonASCIIHandles checks that a repo parameter which is
+// not valid handle syntax is refused before it is lowercased. Go's
+// strings.ToLower folds the Kelvin sign (U+212A) to "k", so without the
+// syntax check "Kelly.pds.test" would read kelly.pds.test's repo.
+func TestRepoReadsRejectNonASCIIHandles(t *testing.T) {
+	s, _ := endpointTestServer(t)
+	kelly := s.createTestAccount(t, "kelly.pds.test")
+	const nsid = "app.bsky.feed.post"
+	insertTestRecord(t, s, kelly.Did, nsid, "one", map[string]any{"$type": nsid, "text": "kelly's"})
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDoc(kelly.Did, &identity.DidDoc{Id: kelly.Did}); err != nil {
+		t.Fatal(err)
+	}
+	s.passport = identity.NewPassport(nil, cache)
+
+	kelvin := url.QueryEscape("Kelly.pds.test")
+	if strings.ToLower("Kelly.pds.test") != "kelly.pds.test" {
+		t.Fatal("test premise: the Kelvin sign no longer lowercases to k")
+	}
+	for _, target := range []string{
+		"/xrpc/com.atproto.repo.getRecord?repo=" + kelvin + "&collection=" + nsid + "&rkey=one",
+		"/xrpc/com.atproto.repo.describeRepo?repo=" + kelvin,
+		"/xrpc/com.atproto.repo.listRecords?repo=" + kelvin + "&collection=" + nsid,
+	} {
+		w := serve(s, http.MethodGet, target, "", nil)
+		if w.Code != 400 || errorName(w) != "InvalidRequest" {
+			t.Fatalf("%s: %d %s", target, w.Code, w.Body.String())
+		}
+	}
+	// The ASCII handle, in any case, still reads it.
+	w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.getRecord?repo=KELLY.pds.test&collection="+nsid+"&rkey=one", "", nil)
+	if w.Code != 200 {
+		t.Fatalf("ascii handle: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// TestGetActorByHandleEmpty checks that an empty handle names no one: gorm's
+// First drops a zero-valued condition and would return the first actor.
+func TestGetActorByHandleEmpty(t *testing.T) {
+	s := newTestServer(t)
+	s.createTestAccount(t, "first.pds.test")
+	if a, err := s.getActorByHandle(t.Context(), ""); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("empty handle: %+v, %v", a, err)
+	}
+}
+
+// TestRepoReadsServeTheAccountTheyCheck moves a handle to a deactivated account
+// between the middleware and the handler. The handler must check the account
+// that it serves, whichever the handle names by then.
+func TestRepoReadsServeTheAccountTheyCheck(t *testing.T) {
+	const nsid = "app.bsky.feed.post"
+	for _, target := range []string{
+		"getRecord?repo=swap.pds.test&collection=" + nsid + "&rkey=one",
+		"listRecords?repo=swap.pds.test&collection=" + nsid,
+		"describeRepo?repo=swap.pds.test",
+	} {
+		t.Run(target, func(t *testing.T) {
+			s := newTestServer(t)
+			active := s.createTestAccount(t, "swap.pds.test")
+			hidden := s.createTestAccount(t, "hidden.pds.test")
+			insertTestRecord(t, s, active.Did, nsid, "one", map[string]any{"$type": nsid, "text": "public"})
+			insertTestRecord(t, s, hidden.Did, nsid, "one", map[string]any{"$type": nsid, "text": "hidden"})
+			if err := s.db.Exec(t.Context(), "UPDATE repos SET deactivated = true WHERE did = ?", nil, hidden.Did).Error; err != nil {
+				t.Fatal(err)
+			}
+			handler := map[string]echo.HandlerFunc{
+				"getRecord": s.handleRepoGetRecord, "listRecords": s.handleListRecords, "describeRepo": s.handleDescribeRepo,
+			}[strings.Split(target, "?")[0]]
+			swap := func(e echo.Context) error {
+				for _, q := range []struct{ handle, did string }{
+					{"moved.pds.test", active.Did}, {"swap.pds.test", hidden.Did},
+				} {
+					if err := s.db.Exec(t.Context(), "UPDATE actors SET handle = ? WHERE did = ?", nil, q.handle, q.did).Error; err != nil {
+						t.Fatal(err)
+					}
+				}
+				return handler(e)
+			}
+			e, rec := newRequestContext(http.MethodGet, "/xrpc/com.atproto.repo."+target, "", nil)
+			if err := s.handleRepoReadMiddleware(swap)(e); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != 400 || strings.Contains(rec.Body.String(), hidden.Did) {
+				t.Fatalf("%d %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

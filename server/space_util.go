@@ -2,170 +2,76 @@ package server
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/space"
+	"github.com/jcalabro/atmos"
 	"github.com/labstack/echo/v4"
 )
 
-// xrpcError is an XRPC error response.
-type xrpcError struct {
-	Status  int
-	Name    string
-	Message string
-	// Header is set on the response, e.g. WWW-Authenticate.
-	Header map[string]string
+func errInvalid(name, format string, args ...any) *xrpc.Error {
+	return xrpc.NewError(http.StatusBadRequest, name, fmt.Sprintf(format, args...))
 }
 
-func (e *xrpcError) Error() string { return e.Name + ": " + e.Message }
-
-func errInvalid(name, format string, args ...any) *xrpcError {
-	if name == "" {
-		name = "InvalidRequest"
-	}
-	return &xrpcError{Status: 400, Name: name, Message: fmt.Sprintf(format, args...)}
+func errForbidden(format string, args ...any) *xrpc.Error {
+	return xrpc.NewError(http.StatusForbidden, "Forbidden", fmt.Sprintf(format, args...))
 }
 
-func errForbidden(format string, args ...any) *xrpcError {
-	return &xrpcError{Status: 403, Name: "Forbidden", Message: fmt.Sprintf(format, args...)}
-}
-
-func errAuthRequired(name, format string, args ...any) *xrpcError {
-	if name == "" {
-		name = "AuthenticationRequired"
-	}
-	return &xrpcError{Status: 401, Name: name, Message: fmt.Sprintf(format, args...)}
+func errAuthRequired(name, format string, args ...any) *xrpc.Error {
+	return xrpc.NewError(http.StatusUnauthorized, name, fmt.Sprintf(format, args...))
 }
 
 var (
-	errSpaceNotFound = func() *xrpcError { return errInvalid("SpaceNotFound", "Space not found") }
+	errSpaceNotFound = func() *xrpc.Error { return errInvalid("SpaceNotFound", "Space not found") }
 )
 
-// writeSpaceResult writes a handler's result: an *xrpcError, another error
-// (500), a nil body (an empty 200), or a JSON body.
+// writeSpaceResult writes a handler's result: an error, a nil body (an empty
+// 200), or a JSON body.
 func writeSpaceResult(e echo.Context, body any, err error) error {
 	if err != nil {
-		var xe *xrpcError
-		if errors.As(err, &xe) {
-			for k, v := range xe.Header {
-				e.Response().Header().Set(k, v)
-			}
-			return e.JSON(xe.Status, map[string]string{"error": xe.Name, "message": xe.Message})
-		}
-		slog.Error("space request failed", "path", e.Request().URL.Path, "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.Write(e, err)
 	}
 	if body == nil {
-		return e.JSON(http.StatusOK, map[string]any{})
+		return e.NoContent(http.StatusOK)
 	}
 	return e.JSON(http.StatusOK, body)
 }
 
-// bindSpaceJSON decodes a JSON request body.
-func bindSpaceJSON(e echo.Context, dst any) error {
-	b, err := io.ReadAll(io.LimitReader(e.Request().Body, 2<<20))
-	if err != nil {
-		return errInvalid("", "could not read the request body")
+// writeSpaceJSON answers with the JSON that build appends to b, or with its
+// error. What build does to the headers before it fails, stays.
+func writeSpaceJSON(e echo.Context, build func(b []byte) ([]byte, error)) error {
+	var failed error
+	err := xrpc.JSONFrom(e, func(b []byte) ([]byte, error) {
+		b, failed = build(b)
+		return b, failed
+	})
+	if failed != nil {
+		return xrpc.Write(e, failed)
 	}
-	if err := json.Unmarshal(b, dst); err != nil {
-		return errInvalid("", "Invalid request body: %v", err)
-	}
-	return nil
+	return err
 }
 
-// parseSpaceParam validates a space-ref param.
-func parseSpaceParam(name, v string) (space.Ref, error) {
-	if v == "" {
-		return space.Ref{}, errInvalid("", "Params must have the property %q", name)
-	}
+// toSpaceRef parses a space-ref that a lexicon has checked. The lexicon lets one
+// carry a fragment, which names no space.
+func toSpaceRef(v string) (space.Ref, error) {
 	ref, err := space.ParseRef(v)
 	if err != nil {
-		return space.Ref{}, errInvalid("", "%s must be a valid space reference", name)
+		return space.Ref{}, errInvalid("InvalidSpaceUri", "Not a space uri: %s", v)
 	}
 	return ref, nil
-}
-
-func parseDIDParam(name, v string) (string, error) {
-	if v == "" {
-		return "", errInvalid("", "Params must have the property %q", name)
-	}
-	if _, err := syntax.ParseDID(v); err != nil {
-		return "", errInvalid("", "%s must be a valid did", name)
-	}
-	return v, nil
-}
-
-func parseNSIDParam(name, v string, required bool) (string, error) {
-	if v == "" {
-		if required {
-			return "", errInvalid("", "Params must have the property %q", name)
-		}
-		return "", nil
-	}
-	if _, err := syntax.ParseNSID(v); err != nil {
-		return "", errInvalid("", "%s must be a valid nsid", name)
-	}
-	return v, nil
-}
-
-func parseRkeyParam(name, v string, required bool) (string, error) {
-	if v == "" {
-		if required {
-			return "", errInvalid("", "Params must have the property %q", name)
-		}
-		return "", nil
-	}
-	if _, err := syntax.ParseRecordKey(v); err != nil {
-		return "", errInvalid("", "%s must be a valid record key", name)
-	}
-	return v, nil
-}
-
-func parseTIDParam(name, v string) (string, error) {
-	if v == "" {
-		return "", nil
-	}
-	if _, err := syntax.ParseTID(v); err != nil {
-		return "", errInvalid("", "%s must be a valid tid", name)
-	}
-	return v, nil
-}
-
-func parseLimitParam(v string, def, min, max int) (int, error) {
-	if v == "" {
-		return def, nil
-	}
-	var n int
-	if _, err := fmt.Sscanf(v, "%d", &n); err != nil || fmt.Sprint(n) != v {
-		return 0, errInvalid("", "limit must be an integer")
-	}
-	if n < min || n > max {
-		return 0, errInvalid("", "limit must be between %d and %d", min, max)
-	}
-	return n, nil
-}
-
-func parseBoolParam(v string) (bool, error) {
-	switch v {
-	case "", "false":
-		return false, nil
-	case "true":
-		return true, nil
-	}
-	return false, errInvalid("", "expected a boolean")
 }
 
 var tidClock struct {
@@ -178,13 +84,13 @@ var tidClock struct {
 func nextTID(prev string) string {
 	tidClock.Lock()
 	defer tidClock.Unlock()
-	t := syntax.NewTIDNow(0)
+	t := atmos.NewTIDNow(0)
 	for _, floor := range []string{prev, tidClock.last} {
 		if floor == "" {
 			continue
 		}
-		if f, err := syntax.ParseTID(floor); err == nil && t.String() <= floor {
-			t = syntax.NewTIDFromInteger(f.Integer() + 1)
+		if f, err := atmos.ParseTID(floor); err == nil && t.String() <= floor {
+			t = atmos.NewTIDFromInteger(f.Integer() + 1)
 		}
 	}
 	tidClock.last = t.String()
@@ -208,6 +114,9 @@ type spaceAuth struct {
 	scopes []string
 	// credential is set for a space credential (no account).
 	credential *spaceCredentialAuth
+	// admin is set for the admin password (no account), which only the space
+	// reads take.
+	admin bool
 }
 
 // spaceCredentialAuth is a verified space credential presented with a request
@@ -263,13 +172,7 @@ func (a *spaceAuth) assertSpace(m scopes.SpaceMatch) error {
 			return nil
 		}
 	}
-	needed := scopes.SpaceScopeNeededFor(m)
-	return &xrpcError{
-		Status:  403,
-		Name:    "InsufficientScope",
-		Message: "Missing required scope " + needed,
-		Header:  map[string]string{"WWW-Authenticate": fmt.Sprintf(`DPoP error="insufficient_scope", error_description="Missing required scope %s"`, needed)},
-	}
+	return xrpc.NewError(http.StatusForbidden, "ScopeMissingError", `Missing required scope "`+scopes.SpaceScopeNeededFor(m)+`"`)
 }
 
 // assertSpaceRef checks a grant for an operation on a space.
@@ -280,8 +183,12 @@ func (a *spaceAuth) assertSpaceRef(ref space.Ref, m scopes.SpaceMatch) error {
 
 // assertSpaceRead lets an account read only its own repo in a space; reaching
 // another member's repo takes a space credential. A missing repo and a repo
-// the caller may not read get the same error.
+// the caller may not read get the same error. The admin reads any repo, as it
+// does with the sync methods.
 func assertSpaceRead(a *spaceAuth, ref space.Ref, repo string) error {
+	if a.admin {
+		return nil
+	}
 	if a.credential != nil {
 		return assertCredentialSpace(a.credential, ref, repo)
 	}
@@ -305,7 +212,7 @@ func assertCredentialSpace(c *spaceCredentialAuth, ref space.Ref, audience strin
 }
 
 func isSpaceSelfRead(a *spaceAuth, repo string) bool {
-	return a.credential == nil && a.did == repo
+	return a.credential == nil && !a.admin && a.did == repo
 }
 
 // assertSpaceAuthority checks the caller governs the space (a space created on
@@ -330,13 +237,59 @@ func trimDIDFragment(s string) string {
 	return s
 }
 
-// spaceClient is the client for space requests to endpoints DID documents
-// name. Unless overridden it refuses private and loopback addresses.
+// spaceClient is the client for space requests to endpoints DID documents and
+// syncers name. Unless overridden it refuses cleartext http, and private and
+// loopback addresses.
 func (s *Server) spaceClient() *http.Client {
 	s.spaceHTTPOnce.Do(func() {
 		if s.spaceHTTP == nil {
-			s.spaceHTTP = outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceSpace)
+			s.spaceHTTP = outbound.WrapClient(httpsOnlyClient(helpers.NewSafeFetchClient()), outbound.ServiceSpace)
 		}
 	})
 	return s.spaceHTTP
+}
+
+// uriPattern is the reference's isValidUri, the Lexicon "uri" format.
+var uriPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:(?://)?[^\s\v\p{Z}\x{feff}/][^\s\v\p{Z}\x{feff}]*$`)
+
+func isURI(s string) bool { return uriPattern.MatchString(s) }
+
+// xrpcURL is where a service serves a method. As for the reference, that is at
+// the root of the endpoint's origin: a path, query, fragment or password in
+// the endpoint is ignored, so that both agree on where a syncer is.
+func xrpcURL(endpoint, nsid string) (string, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("not a service endpoint: %q", endpoint)
+	}
+	return u.Scheme + "://" + u.Host + "/xrpc/" + nsid, nil
+}
+
+var errCleartextURL = errors.New("refusing to send a space request over cleartext http")
+
+// httpsOnly refuses every request that is not https, redirects included. What
+// spaces send holds bearer tokens: service auth in a header, or a syncer's
+// registration token in the body.
+type httpsOnly struct{ next http.RoundTripper }
+
+func (t httpsOnly) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme != "https" {
+		if r.Body != nil {
+			_ = r.Body.Close()
+		}
+		return nil, errCleartextURL
+	}
+	return t.next.RoundTrip(r)
+}
+
+func httpsOnlyClient(c *http.Client) *http.Client {
+	out := *c
+	if out.Transport == nil {
+		out.Transport = http.DefaultTransport
+	}
+	out.Transport = httpsOnly{out.Transport}
+	return &out
 }

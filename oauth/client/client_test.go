@@ -3,7 +3,7 @@ package client
 import "testing"
 
 func TestNativeIPv6LoopbackMetadata(t *testing.T) {
-	_, err := validateAndParseMetadata("https://example.com/client.json", []byte(`{
+	_, err := parseMetadata("https://example.com/client.json", []byte(`{
 		"client_id": "https://example.com/client.json",
 		"application_type": "native",
 		"redirect_uris": ["http://[::1]/callback"],

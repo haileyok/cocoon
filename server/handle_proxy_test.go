@@ -184,7 +184,7 @@ func TestProxyRPCPermissions(t *testing.T) {
 			if tc.method == "POST" && got.headers.Get("Content-Length") != fmt.Sprint(len(body)) {
 				t.Error("did not preserve POST content length")
 			}
-			if w.Header().Get("Content-Type") != "application/json" || w.Header().Get("Atproto-Repo-Rev") != "test-rev" || w.Header().Get("Retry-After") != "30" ||
+			if !strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") || w.Header().Get("Atproto-Repo-Rev") != "test-rev" || w.Header().Get("Retry-After") != "30" ||
 				!reflect.DeepEqual(w.Header().Values("Atproto-Content-Labelers"), []string{"did:web:labeler-one.test", "did:web:labeler-two.test"}) {
 				t.Error("changed allowed response headers or combined repeated values")
 			}
@@ -301,7 +301,7 @@ func TestProxyTransport(t *testing.T) {
 			if method == http.MethodPost {
 				body = io.NopCloser(strings.NewReader(payload))
 			}
-			req, err := http.NewRequest(method, frontend.URL+"/xrpc/app.bsky.feed.getTimeline", body)
+			req, err := http.NewRequest(method, frontend.URL+"/xrpc/app.bsky.example.method", body)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -375,5 +375,141 @@ func TestCopyProxyHeaders(t *testing.T) {
 				t.Fatal("copied headers alias the source")
 			}
 		})
+	}
+}
+
+// The upstream used to see Go's User-Agent, and a POST without a body arrived
+// without a Content-Length.
+func TestProxyRequestHeaders(t *testing.T) {
+	s, _, auth, up := newUpstreamServer(t, nil, answerJSON(`{}`))
+	auth["User-Agent"] = "client/1.0"
+	for _, tc := range []struct {
+		method, body, length string
+	}{{"GET", "", ""}, {"POST", "", "0"}, {"POST", `{"a":1}`, "7"}} {
+		r := httptest.NewRequest(tc.method, "/xrpc/app.bsky.example.method", strings.NewReader(tc.body))
+		r.Body = io.NopCloser(r.Body) // the request logger wraps it, so an empty one isn't http.NoBody
+		for name, value := range auth {
+			r.Header.Set(name, value)
+		}
+		w := httptest.NewRecorder()
+		s.echo.ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatalf("%s: %d %s", tc.method, w.Code, w.Body)
+		}
+		calls := up.take()
+		if len(calls) != 1 || calls[0].body != tc.body {
+			t.Fatalf("%s: upstream saw %+v", tc.method, calls)
+		}
+		h := calls[0].header
+		if _, sent := h["User-Agent"]; sent {
+			t.Errorf("%s: sent User-Agent %q", tc.method, h.Get("User-Agent"))
+		}
+		if got := h.Get("Content-Length"); got != tc.length {
+			t.Errorf("%s %q: Content-Length %q, want %q", tc.method, tc.body, got, tc.length)
+		}
+	}
+}
+
+// Moderation requests and reports that name no service go to the configured
+// moderation services. They used to go to the AppView, with its audience.
+func TestProxyDefaultServices(t *testing.T) {
+	const noHeader, labeler = "", "did:web:labeler.test#atproto_labeler"
+	docs := map[string]map[string]string{
+		"did:web:mod.test":     {"#atproto_labeler": "https://203.0.113.11"},
+		"did:web:report.test":  {"#atproto_labeler": "https://203.0.113.11"},
+		"did:web:labeler.test": {"#atproto_labeler": "https://203.0.113.11"},
+	}
+	for _, tc := range []struct {
+		mod, report, method, header, aud string
+	}{
+		{"did:web:mod.test", "did:web:report.test", "tools.ozone.moderation.emitEvent", noHeader, "did:web:mod.test"},
+		{"did:web:mod.test", "did:web:report.test", "tools.ozone.inbox.appealActionedSubject", noHeader, "did:web:mod.test"},
+		{"did:web:mod.test", "did:web:report.test", "com.atproto.moderation.createReport", noHeader, "did:web:report.test"},
+		{"did:web:mod.test", "did:web:report.test", "com.atproto.moderation.createReport", labeler, "did:web:labeler.test"},
+		{"did:web:mod.test", "did:web:report.test", "tools.ozone.server.getConfig", noHeader, "did:web:appview.test"},
+		{"did:web:mod.test", "did:web:report.test", "app.bsky.example.method", noHeader, "did:web:appview.test"},
+		{"", "did:web:report.test", "tools.ozone.team.addMember", noHeader, ""},
+		{"", "", "com.atproto.moderation.createReport", noHeader, ""},
+		{"", "", "com.atproto.moderation.createReport", labeler, "did:web:labeler.test"},
+	} {
+		t.Run(fmt.Sprintf("%s/mod=%s,report=%s,header=%s", tc.method, tc.mod, tc.report, tc.header), func(t *testing.T) {
+			s, _, auth, up := newUpstreamServer(t, docs, answerJSON(`{}`))
+			if tc.mod != "" {
+				s.config.ModProxy = tc.mod + "#atproto_labeler"
+			}
+			if tc.report != "" {
+				s.config.ReportProxy = tc.report + "#atproto_labeler"
+			}
+			auth["atproto-proxy"] = tc.header
+			w := serve(s, "POST", "/xrpc/"+tc.method, `{"a":1}`, auth)
+			calls := up.take()
+			if tc.aud == "" {
+				want := `{"error":"InvalidRequest","message":"No service configured for ` + tc.method + `"}`
+				if w.Code != 400 || strings.TrimSpace(w.Body.String()) != want || len(calls) != 0 {
+					t.Fatalf("%d %s, upstream saw %+v", w.Code, w.Body, calls)
+				}
+				return
+			}
+			if w.Code != 200 || len(calls) != 1 || calls[0].aud != tc.aud || calls[0].lxm != tc.method || calls[0].path != "/xrpc/"+tc.method {
+				t.Fatalf("%d %s, upstream saw %+v, want aud %s", w.Code, w.Body, calls, tc.aud)
+			}
+		})
+	}
+}
+
+// Express adds a charset on the methods that the reference has a handler for,
+// but not on the rest, which it proxies by itself.
+func TestProxyContentType(t *testing.T) {
+	var contentType string
+	s, _, auth, _ := newUpstreamServer(t, nil, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		io.WriteString(w, "{}")
+	})
+	for _, tc := range []struct{ sent, handled string }{
+		{"application/json", "application/json; charset=utf-8"},
+		{"Text/HTML; a=b", "Text/HTML; a=b; charset=utf-8"},
+		{"text/plain;Charset=latin1", "text/plain;Charset=latin1"},
+		{"application/problem+json", "application/problem+json"},
+		{"application/octet-stream", "application/octet-stream"},
+	} {
+		contentType = tc.sent
+		for path, want := range map[string]string{
+			"app.bsky.example.method":   tc.sent,
+			"app.bsky.feed.getTimeline": tc.handled,
+			"com.atproto.repo.getRecord?repo=did:web:x.test&collection=a.b.c&rkey=d": tc.handled,
+		} {
+			if got := serve(s, "GET", "/xrpc/"+path, "", auth).Header().Get("Content-Type"); got != want {
+				t.Errorf("%s: %s became %s, want %s", path, tc.sent, got, want)
+			}
+		}
+	}
+
+	// None stays none, over the wire too, where net/http would sniff one.
+	for name, answer := range map[string]http.HandlerFunc{
+		"204":       func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) },
+		"empty 200": func(w http.ResponseWriter, _ *http.Request) { w.Header()["Content-Type"] = nil },
+		"200": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header()["Content-Type"] = nil
+			io.WriteString(w, "<html>")
+		},
+	} {
+		s, _, auth, _ := newUpstreamServer(t, nil, answer)
+		front := httptest.NewServer(s.echo)
+		defer front.Close()
+		r, err := http.NewRequest("GET", front.URL+"/xrpc/app.bsky.example.method", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k, v := range auth {
+			r.Header.Set(k, v)
+		}
+		res, err := front.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if got, ok := res.Header["Content-Type"]; ok || res.StatusCode/100 != 2 {
+			t.Errorf("%s: %d with Content-Type %q", name, res.StatusCode, got)
+		}
 	}
 }

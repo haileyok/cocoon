@@ -9,9 +9,10 @@ import (
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/untrusted"
+	"github.com/jcalabro/atmos"
 )
 
 type BackingCache interface {
@@ -97,6 +98,8 @@ func (p *Passport) FetchDocLive(ctx context.Context, did string) (*DidDoc, error
 	return FetchDidDoc(ctx, h, p.plcURL, did)
 }
 
+// FetchDoc returns the DID document for did, from the cache when it holds
+// one. Only a document whose id is exactly did is returned or cached.
 func (p *Passport) FetchDoc(ctx context.Context, did string) (*DidDoc, error) {
 	skipCache, _ := ctx.Value("skip-cache").(bool)
 
@@ -105,11 +108,17 @@ func (p *Passport) FetchDoc(ctx context.Context, did string) (*DidDoc, error) {
 		cached, ok := p.bc.GetDoc(did)
 		p.mu.RUnlock()
 
-		if ok {
+		// FetchDocLive never yields a document for another DID, but a
+		// BackingCache may hold entries written some other way; one whose
+		// id doesn't match is a miss.
+		if ok && cached != nil && cached.Id == did {
 			return cached, nil
 		}
 	}
 
+	if err := untrusted.MayFetch(ctx); err != nil {
+		return nil, err
+	}
 	doc, err := p.FetchDocLive(ctx, did)
 	if err != nil {
 		return nil, err
@@ -160,7 +169,7 @@ func (p *Passport) BustDoc(ctx context.Context, did string) error {
 }
 
 func (p *Passport) BustDid(ctx context.Context, handle string) error {
-	if parsed, err := syntax.ParseHandle(handle); err == nil {
+	if parsed, err := atmos.ParseHandle(handle); err == nil {
 		handle = parsed.Normalize().String()
 	}
 	p.mu.Lock()

@@ -37,6 +37,9 @@ func (s *Server) handleAccountRevoke(e echo.Context) error {
 		}
 		return e.Redirect(303, "/account/signin")
 	}
+	if !formIsFor(e, repo) {
+		return s.outdatedForm(e, sess, repo, "/account")
+	}
 
 	var r *gorm.DB
 	switch {

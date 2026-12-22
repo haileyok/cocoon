@@ -25,8 +25,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
 )
 
 // fakeS3 is a minimal path-style S3 endpoint serving GetObject and
@@ -314,11 +314,11 @@ func TestS3CleanupDeleteAccount(t *testing.T) {
 func deleteTestAccount(t *testing.T, s *Server, a *testAccount, want int) {
 	t.Helper()
 	if err := s.db.Client().Model(&models.Repo{}).Where("did = ?", a.Did).Updates(map[string]any{
-		"account_delete_code": "confirm", "account_delete_code_expires_at": time.Now().Add(time.Hour),
+		"account_delete_code": "CONFIRM", "account_delete_code_expires_at": time.Now().Add(time.Hour),
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
-	body, err := json.Marshal(ComAtprotoServerDeleteAccountRequest{Did: a.Did, Password: a.Password, Token: "confirm"})
+	body, err := json.Marshal(ComAtprotoServerDeleteAccountRequest{Did: a.Did, Password: a.Password, Token: "CONFIRM"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +387,13 @@ func TestS3CleanupDeleteAccountAfterBatchTimeout(t *testing.T) {
 			}
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody}, nil
 		})
+		start := time.Now()
 		deleteTestAccount(t, s, a, http.StatusOK)
+		if took := time.Since(start); took != deletionAnswerWait {
+			t.Errorf("answered after %v although S3 hangs, want %v", took, deletionAnswerWait)
+		}
+		time.Sleep(time.Hour) // the rest goes on without the client
+		synctest.Wait()
 		if !slices.Equal(sizes, []int{500, 1}) {
 			t.Fatalf("delete batches after timeout = %v, want [500 1]", sizes)
 		}
@@ -406,7 +412,7 @@ func TestS3CleanupShutdown(t *testing.T) {
 		})
 		for i := range 6 {
 			c, _ := blobRecord(t, fmt.Sprint(i))
-			s.queueS3Deletes(testDid, []cid.Cid{c})
+			s.queueS3Deletes(testDid, []cidutil.Key{cidutil.KeyOf(c)})
 		}
 		synctest.Wait()
 		if len(started) != 5 {
@@ -418,7 +424,7 @@ func TestS3CleanupShutdown(t *testing.T) {
 			t.Fatalf("shutdown took %s, want %s", elapsed, spaceJobsGrace)
 		}
 		c, _ := blobRecord(t, "after shutdown")
-		s.queueS3Deletes(testDid, []cid.Cid{c})
+		s.queueS3Deletes(testDid, []cidutil.Key{cidutil.KeyOf(c)})
 		synctest.Wait()
 		if len(started) != 5 {
 			t.Fatal("cleanup started another request during or after shutdown")
@@ -445,7 +451,7 @@ func TestS3CleanupQueueWaitDoesNotConsumeTimeout(t *testing.T) {
 		})
 		for i := range 6 {
 			c, _ := blobRecord(t, fmt.Sprint(i))
-			s.queueS3Deletes(testDid, []cid.Cid{c})
+			s.queueS3Deletes(testDid, []cidutil.Key{cidutil.KeyOf(c)})
 		}
 		s.spaceJobs.wg.Wait()
 		if elapsed := time.Since(start); len(completed) != 6 || elapsed != 40*time.Second {
@@ -478,10 +484,10 @@ func TestS3CleanupContinuesAfterBatchFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 	s.s3Config = &S3Config{BlobstoreEnabled: true, Endpoint: srv.URL, Bucket: "bucket", Region: "us-east-1", AccessKey: "k", SecretKey: "s"}
-	var files []cid.Cid
+	var files []cidutil.Key
 	for i := range 501 {
 		c, _ := blobRecord(t, fmt.Sprint(i))
-		files = append(files, c)
+		files = append(files, cidutil.KeyOf(c))
 	}
 	s.deleteS3Blobs(t.Context(), testDid, files)
 	mu.Lock()
@@ -652,7 +658,7 @@ func TestGetS3BlobKeyLayouts(t *testing.T) {
 				SecretKey:        "s",
 			}
 
-			body, err := s.getS3Blob(context.Background(), did, c)
+			body, err := s.getS3Blob(context.Background(), did, cidutil.KeyOf(c))
 			if tc.wantErr {
 				if err == nil {
 					body.Close()
@@ -864,7 +870,7 @@ func TestS3ClientCompatibility(t *testing.T) {
 					SecretKey:        "s",
 				}
 				c, _ := blobRecord(t, "env-test")
-				body, err := s.getS3Blob(t.Context(), testDid, c)
+				body, err := s.getS3Blob(t.Context(), testDid, cidutil.KeyOf(c))
 				if err != nil {
 					t.Fatalf("getS3Blob: %v", err)
 				}
@@ -912,12 +918,12 @@ func TestS3ClientCompatibility(t *testing.T) {
 					SecretKey:        "s",
 				}
 				c, _ := blobRecord(t, "custom-endpoint-test")
-				body, err := s.getS3Blob(t.Context(), testDid, c)
+				body, err := s.getS3Blob(t.Context(), testDid, cidutil.KeyOf(c))
 				if err != nil {
 					t.Fatalf("getS3Blob: %v", err)
 				}
 				body.Close()
-				wantPath := "/s3/bucket/" + s3BlobKey(testDid, c)
+				wantPath := "/s3/bucket/" + s3BlobKey(testDid, cidutil.KeyOf(c))
 				if gotHost != "storage.example.com:444" || gotPath != wantPath {
 					t.Fatalf("request = %s %s, want storage.example.com:444 %s", gotHost, gotPath, wantPath)
 				}
@@ -927,7 +933,7 @@ func TestS3ClientCompatibility(t *testing.T) {
 
 	t.Run("aws_ca_bundle_trusts_private_ca", func(t *testing.T) {
 		c, _ := blobRecord(t, "tls-test")
-		key := s3BlobKey(testDid, c)
+		key := s3BlobKey(testDid, cidutil.KeyOf(c))
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path != "/bucket/"+key {
 				w.WriteHeader(http.StatusNotFound)
@@ -953,7 +959,7 @@ func TestS3ClientCompatibility(t *testing.T) {
 			AccessKey:        "k",
 			SecretKey:        "s",
 		}
-		body, err := s.getS3Blob(t.Context(), testDid, c)
+		body, err := s.getS3Blob(t.Context(), testDid, cidutil.KeyOf(c))
 		if err != nil {
 			t.Fatalf("getS3Blob with AWS_CA_BUNDLE: %v", err)
 		}
@@ -995,7 +1001,7 @@ func TestS3ClientCompatibility(t *testing.T) {
 							Request:    r,
 						}, nil
 					})
-					if !s.deleteS3Blobs(t.Context(), testDid, []cid.Cid{c}) {
+					if !s.deleteS3Blobs(t.Context(), testDid, []cidutil.Key{cidutil.KeyOf(c)}) {
 						t.Fatal("expected answered=true")
 					}
 					if attempts != 4 {

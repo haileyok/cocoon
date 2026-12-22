@@ -16,6 +16,11 @@ import (
 func repoSwapRequest(t *testing.T, did, token, endpoint string, body map[string]any) *http.Request {
 	t.Helper()
 	body["repo"] = did
+	// These tests write posts at keys such as "existing", which the post
+	// lexicon refuses, and are not about that.
+	if endpoint != "deleteRecord" {
+		body["validate"] = false
+	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
@@ -29,10 +34,10 @@ func repoSwapRequest(t *testing.T, did, token, endpoint string, body map[string]
 func TestRepoSwapPreconditions(t *testing.T) {
 	for _, endpoint := range []string{"createRecord", "putRecord", "deleteRecord", "applyWrites"} {
 		for _, field := range []string{"swapCommit", "swapRecord"} {
-			if field == "swapRecord" && endpoint == "applyWrites" {
+			if field == "swapRecord" && (endpoint == "applyWrites" || endpoint == "createRecord") {
 				continue
 			}
-			for _, mode := range []string{"omitted", "matching", "other-encoding", "stale", "null", "empty", "malformed", "wrong-type", "missing-matching", "missing-null", "unchanged-stale"} {
+			for _, mode := range []string{"omitted", "matching", "other-encoding", "stale", "null", "empty", "malformed", "wrong-type", "cidv0", "other-codec", "missing-matching", "missing-null", "unchanged-stale"} {
 				if field == "swapCommit" && (mode == "missing-matching" || mode == "missing-null" || mode == "unchanged-stale") {
 					continue
 				}
@@ -71,28 +76,38 @@ func TestRepoSwapPreconditions(t *testing.T) {
 							map[string]any{"$type": OpTypeDelete, "collection": "app.bsky.feed.post", "rkey": "existing"},
 						}}
 					}
-					if endpoint != "applyWrites" {
+					if endpoint == "createRecord" {
+						body["rkey"] = "new"
+						key = "new"
+					} else if endpoint != "applyWrites" {
 						if field == "swapRecord" {
 							body["swapCommit"] = head.String()
 						} else {
 							body["swapRecord"] = recordCID.String()
 						}
 					}
-					wantError := ""
+					wantError, wantNoop := "", false
 					switch mode {
 					case "matching", "missing-matching":
 						body[field] = matching.String()
 						if mode == "missing-matching" {
 							wantError = "InvalidSwap"
+							if endpoint == "deleteRecord" {
+								wantError, wantNoop = "", true
+							}
 						}
 					case "other-encoding":
 						encoded, err := matching.StringOfBase(multibase.Base58BTC)
 						if err != nil {
 							t.Fatal(err)
 						}
-						body[field] = encoded
+						// The lexicon's CIDs are base32, as on the reference.
+						body[field], wantError = encoded, "InvalidRequest"
 					case "stale", "unchanged-stale":
 						body[field], wantError = stale.String(), "InvalidSwap"
+						if mode == "unchanged-stale" && endpoint == "putRecord" {
+							wantError, wantNoop = "", true
+						}
 					case "null", "missing-null":
 						body[field], wantError = nil, "InvalidRequest"
 						if endpoint == "putRecord" && field == "swapRecord" {
@@ -101,29 +116,42 @@ func TestRepoSwapPreconditions(t *testing.T) {
 								wantError = ""
 							}
 						}
+					case "omitted":
 					case "empty":
 						body[field], wantError = "", "InvalidRequest"
 					case "malformed":
 						body[field], wantError = "not-a-cid", "InvalidRequest"
 					case "wrong-type":
 						body[field], wantError = 7, "InvalidRequest"
+					case "cidv0":
+						// Well-formed, but a CID atmos cannot represent:
+						// go-cid parsed it and it matched nothing.
+						body[field], wantError = cid.NewCidV0(matching.Hash()).String(), "InvalidSwap"
+					case "other-codec":
+						body[field], wantError = cid.NewCidV1(cid.DagProtobuf, matching.Hash()).String(), "InvalidSwap"
 					}
 					before := importState(t, s, account.Did)
 					w := httptest.NewRecorder()
 					s.echo.ServeHTTP(w, repoSwapRequest(t, account.Did, session.AccessToken, endpoint, body))
-					if wantError != "" {
-						var got struct{ Error string }
+					if wantError != "" || wantNoop {
+						var got struct {
+							Error  string
+							Commit any
+						}
 						if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 							t.Fatal(err)
 						}
-						if w.Code != 400 || got.Error != wantError {
+						if wantNoop && (w.Code != 200 || got.Commit != nil) {
+							t.Fatalf("got %d %s, want 200 without a commit", w.Code, w.Body.String())
+						}
+						if !wantNoop && (w.Code != 400 || got.Error != wantError) {
 							t.Fatalf("got %d %s, want 400 %s", w.Code, w.Body.String(), wantError)
 						}
 						if !reflect.DeepEqual(before, importState(t, s, account.Did)) {
-							t.Fatal("rejected swap changed repository or blob state")
+							t.Fatal("rejected swap or no-op changed repository or blob state")
 						}
 						if _, _, ok, err := persister.EventSeqRange(context.Background()); err != nil || ok {
-							t.Fatalf("rejected swap published an event: %v", err)
+							t.Fatalf("rejected swap or no-op published an event: %v", err)
 						}
 						return
 					}

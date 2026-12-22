@@ -6,13 +6,17 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
+	"github.com/jcalabro/atmos/cbor"
+
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
+	"github.com/haileyok/cocoon/recording_blockstore"
+	"github.com/haileyok/cocoon/sqlite_blockstore"
+	"github.com/jcalabro/atmos"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/gt"
 	"gorm.io/gorm"
 )
 
@@ -42,7 +46,7 @@ type RecommitResult struct {
 
 // isValidRev reports whether rev is a syntactically valid TID (13 chars).
 func isValidRev(rev string) bool {
-	_, err := syntax.ParseTID(rev)
+	_, err := atmos.ParseTID(rev)
 	return err == nil
 }
 
@@ -56,8 +60,8 @@ func isValidRev(rev string) bool {
 // stream; #sync is the spec's frame for out-of-band state changes.
 // Inactive and taken-down repos are repaired locally without emitting events.
 //
-// IMPORTANT: events carry an in-memory sequence number, so this must run with
-// the PDS stopped to avoid colliding with the live server's sequence.
+// IMPORTANT: the PDS must be stopped. The locks that let only one write at a
+// time change a repo are in its memory, and this takes none of them.
 func RunRecommitMigration(ctx context.Context, gdb *gorm.DB, opts RecommitOptions) ([]RecommitResult, error) {
 	logger := opts.Logger
 	if logger == nil {
@@ -76,12 +80,20 @@ func RunRecommitMigration(ctx context.Context, gdb *gorm.DB, opts RecommitOption
 	}
 
 	s := &Server{
-		db:     dbw,
-		logger: logger,
-		evtman: events.NewEventManager(persister),
-		config: &config{BlockstoreVariant: bsv},
+		db:           dbw,
+		logger:       logger,
+		evtman:       firehose.NewEventManager(persister),
+		evtpersister: persister,
+		config:       &config{BlockstoreVariant: bsv},
 	}
 	s.repoman = NewRepoMan(s)
+	if !opts.DryRun {
+		// The new head hides who stored the old one from migrateSinceFloor, so
+		// recommitOne sets this column itself. It may run before any server.
+		if err := gdb.WithContext(ctx).AutoMigrate(&models.Repo{}, &models.RecentBlocks{}); err != nil {
+			return nil, fmt.Errorf("migrating repos: %w", err)
+		}
+	}
 
 	results := make([]RecommitResult, 0, len(opts.Dids))
 	for _, did := range opts.Dids {
@@ -93,7 +105,13 @@ func RunRecommitMigration(ctx context.Context, gdb *gorm.DB, opts RecommitOption
 func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) RecommitResult {
 	res := RecommitResult{Did: did}
 
-	urepo, err := s.getRepoActorByDid(ctx, did)
+	if !dryRun {
+		if err := s.unpackRecentBlocks(ctx, s.db, did); err != nil {
+			res.Err = fmt.Errorf("moving the recent blocks: %w", err)
+			return res
+		}
+	}
+	urepo, err := s.storedAccount(ctx, did)
 	if err != nil {
 		res.Err = err
 		return res
@@ -103,7 +121,7 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 	// Active currently covers deactivation; takedowns must also stay private.
 	res.Inactive = !urepo.Active() || urepo.TakenDown()
 
-	head, err := cid.Cast(urepo.Repo.Root)
+	head, err := cbor.ParseCIDBytes(urepo.Repo.Root)
 	if err != nil {
 		res.Err = fmt.Errorf("stored root is not a valid cid: %w", err)
 		return res
@@ -124,6 +142,10 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 			res.Err = err
 			return res
 		}
+		if err := s.db.Exec(ctx, "UPDATE repos SET since_floor = rev WHERE did = ?", nil, did).Error; err != nil {
+			res.Err = fmt.Errorf("setting the repo's since_floor: %w", err)
+			return res
+		}
 		head = newHead
 		res.NewHead = newHead.String()
 		res.NewRev = newRev
@@ -139,19 +161,19 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 		return res
 	}
 
-	now := time.Now().Format(util.ISO8601)
+	now := httpclient.FormatISO8601(time.Now())
 	handle := urepo.Actor.Handle
-	s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-		RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
-			Did:    did,
-			Handle: &handle,
+	s.evtman.AddEvent(ctx, &firehose.Event{
+		RepoIdentity: &comatproto.SyncSubscribeRepos_Identity{
+			DID:    did,
+			Handle: gt.Some(handle),
 			Time:   now,
 		},
 	})
-	s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-		RepoAccount: &atproto.SyncSubscribeRepos_Account{
+	s.evtman.AddEvent(ctx, &firehose.Event{
+		RepoAccount: &comatproto.SyncSubscribeRepos_Account{
 			Active: true,
-			Did:    did,
+			DID:    did,
 			Time:   now,
 		},
 	})
@@ -162,27 +184,45 @@ func (s *Server) recommitOne(ctx context.Context, did string, dryRun bool) Recom
 // recommitRepo re-signs a repo's current MST under a fresh TID rev, persists the
 // new head, and returns it. The block store and signing key are unchanged; only
 // the commit (and therefore the rev and head CID) is new.
-func (s *Server) recommitRepo(ctx context.Context, repo models.Repo, head cid.Cid) (cid.Cid, string, error) {
-	bs := s.getBlockstore(repo.Did)
+func (s *Server) recommitRepo(ctx context.Context, repo models.Repo, head cbor.CID) (cbor.CID, string, error) {
+	// The commit is stored with its own rev, so sign it before writing it.
+	bs := recording_blockstore.New(sqlite_blockstore.NewReadOnly(ctx, repo.Did, s.db))
 
-	r, err := openRepo(ctx, bs, head, repo.Did)
+	r, err := openRepo(bs, head, repo.Did)
+	if needsRepair(err) {
+		// The repair writes a new commit with a fresh rev, which is what
+		// recommit is for; the caller emits #sync. Offline: a repair that
+		// drops records is left to the running PDS (errRepairNeedsServer).
+		return s.repairRepoHead(ctx, repo, repairOpts{offline: true})
+	}
 	if err != nil {
-		return cid.Undef, "", fmt.Errorf("open repo: %w", err)
+		return cbor.CID{}, "", fmt.Errorf("open repo: %w", err)
 	}
 	// Reset the clock so the next rev is minted from the current wall clock,
 	// independent of the (invalid) stored rev.
-	r.Clock = syntax.NewTIDClock(0)
+	r.clock = atmos.NewTIDClock(0)
 
-	newHead, newRev, err := commitRepo(ctx, bs, r, repo.SigningKey)
+	newHead, newRev, err := commitRepo(bs, r, repo.SigningKey)
 	if err != nil {
-		return cid.Undef, "", fmt.Errorf("commit repo: %w", err)
+		return cbor.CID{}, "", fmt.Errorf("commit repo: %w", err)
 	}
 	if !isValidRev(newRev) {
-		return cid.Undef, "", fmt.Errorf("minted rev %q is not a valid TID", newRev)
+		return cbor.CID{}, "", fmt.Errorf("minted rev %q is not a valid TID", newRev)
 	}
 
-	if err := s.UpdateRepo(ctx, repo.Did, newHead, newRev); err != nil {
-		return cid.Undef, "", fmt.Errorf("update repo head: %w", err)
+	if err := s.db.Transaction(ctx, func(tx *db.DB) error {
+		// written_rev stays as it is: there may be no such column yet. The next start
+		// looks at the account once more.
+		n, err := tx.Do(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ? AND root = ?", newHead.Bytes(), newRev, repo.Did, head.Bytes())
+		if err != nil {
+			return fmt.Errorf("update repo head: %w", err)
+		}
+		if n != 1 {
+			return errHeadMoved
+		}
+		return sqlite_blockstore.New(ctx, repo.Did, tx).AtRev(newRev).PutMany(bs.GetWriteLog())
+	}); err != nil {
+		return cbor.CID{}, "", fmt.Errorf("store commit: %w", err)
 	}
 
 	return newHead, newRev, nil

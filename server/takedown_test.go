@@ -10,24 +10,25 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/oauth/provider"
+	acomatproto "github.com/jcalabro/atmos/api/comatproto"
 )
 
 // takedownTestServer is a routed server whose firehose events can be read.
-func takedownTestServer(t *testing.T) (*Server, *testAccount, <-chan *events.XRPCStreamEvent) {
+func takedownTestServer(t *testing.T) (*Server, *testAccount, <-chan *firehose.Event) {
 	t.Helper()
 	s, acct := endpointTestServer(t)
 	persister, err := NewDbPersister(s.db.Client(), time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.evtman = events.NewEventManager(persister)
+	s.evtpersister = persister
+	s.evtman = firehose.NewEventManager(persister)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	evts, _, err := s.evtman.Subscribe(ctx, "takedown-test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+	evts, _, err := s.evtman.Subscribe(ctx, "takedown-test", func(*firehose.Event) bool { return true }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,13 +44,13 @@ func setTakedown(t *testing.T, s *Server, did string, applied bool, extra string
 	}
 }
 
-func nextAccountEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent, did string) *atproto.SyncSubscribeRepos_Account {
+func nextAccountEvent(t *testing.T, evts <-chan *firehose.Event, did string) *acomatproto.SyncSubscribeRepos_Account {
 	t.Helper()
 	timeout := time.After(2 * time.Second)
 	for {
 		select {
 		case ev := <-evts:
-			if ev.RepoAccount != nil && ev.RepoAccount.Did == did {
+			if ev.RepoAccount != nil && ev.RepoAccount.DID == did {
 				return ev.RepoAccount
 			}
 		case <-timeout:
@@ -85,7 +86,7 @@ func TestTakedownReportsAndAnnouncesStatus(t *testing.T) {
 
 	setTakedown(t, s, acct.Did, true, "")
 	ev := nextAccountEvent(t, evts, acct.Did)
-	if ev.Active || ev.Status == nil || *ev.Status != "takendown" {
+	if ev.Active || !ev.Status.HasVal() || ev.Status.Val() != "takendown" {
 		t.Fatalf("takedown event: active=%v status=%v", ev.Active, ev.Status)
 	}
 	w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepoStatus?did="+acct.Did, "", nil)
@@ -102,7 +103,7 @@ func TestTakedownReportsAndAnnouncesStatus(t *testing.T) {
 	setTakedown(t, s, acct.Did, false, `,"deactivated":{"applied":true}`)
 	nextAccountEvent(t, evts, acct.Did)
 	ev = nextAccountEvent(t, evts, acct.Did)
-	if ev.Active || ev.Status == nil || *ev.Status != "deactivated" {
+	if ev.Active || !ev.Status.HasVal() || ev.Status.Val() != "deactivated" {
 		t.Fatalf("reversal while deactivated: active=%v status=%v", ev.Active, ev.Status)
 	}
 	setTakedown(t, s, acct.Did, true, "")
@@ -112,7 +113,7 @@ func TestTakedownReportsAndAnnouncesStatus(t *testing.T) {
 		t.Fatalf("reactivate: %d %s", code, res)
 	}
 	ev = nextAccountEvent(t, evts, acct.Did)
-	if ev.Active || ev.Status == nil || *ev.Status != "takendown" {
+	if ev.Active || !ev.Status.HasVal() || ev.Status.Val() != "takendown" {
 		t.Fatalf("reactivating a taken-down account announced active=%v status=%v", ev.Active, ev.Status)
 	}
 
@@ -124,7 +125,7 @@ func TestTakedownReportsAndAnnouncesStatus(t *testing.T) {
 
 	setTakedown(t, s, acct.Did, false, "")
 	ev = nextAccountEvent(t, evts, acct.Did)
-	if !ev.Active || ev.Status != nil {
+	if !ev.Active || ev.Status.HasVal() {
 		t.Fatalf("reversal event: active=%v status=%v", ev.Active, ev.Status)
 	}
 }
@@ -221,10 +222,10 @@ func TestTakendownSessionCanLeave(t *testing.T) {
 	}
 
 	// Still hidden from everyone else, and the session reaches no one else's.
-	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did, "", nil); errorName(w) != "RepoTakedown" {
+	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+acct.Did, "", nil); errorName(w) != "RepoTakendown" {
 		t.Fatalf("anonymous export: %d %s", w.Code, w.Body.String())
 	}
-	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+other.Did, "", auth); errorName(w) != "RepoTakedown" {
+	if w := serve(s, http.MethodGet, "/xrpc/com.atproto.sync.getRepo?did="+other.Did, "", auth); errorName(w) != "RepoTakendown" {
 		t.Fatalf("another taken-down repo: %d %s", w.Code, w.Body.String())
 	}
 
@@ -255,7 +256,7 @@ func TestTakendownSessionCanLeave(t *testing.T) {
 	if w := serve(s, http.MethodPost, "/xrpc/com.atproto.server.deactivateAccount", "{}", auth); w.Code != 200 {
 		t.Fatalf("deactivateAccount: %d %s", w.Code, w.Body.String())
 	}
-	if ev := nextAccountEvent(t, evts, acct.Did); ev.Active || ev.Status == nil || *ev.Status != "takendown" {
+	if ev := nextAccountEvent(t, evts, acct.Did); ev.Active || !ev.Status.HasVal() || ev.Status.Val() != "takendown" {
 		t.Fatalf("deactivation while taken down announced active=%v status=%v", ev.Active, ev.Status)
 	}
 
@@ -316,7 +317,7 @@ func TestTakendownSessionRouteMatching(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.passport = identity.NewPassport(nil, cache)
-	refused := func(method, target string) bool {
+	answer := func(method, target string) (int, string, string) {
 		r := httptest.NewRequest(method, target, strings.NewReader("{}"))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Authorization", "Bearer "+sess.AccessJwt)
@@ -325,7 +326,11 @@ func TestTakendownSessionRouteMatching(t *testing.T) {
 		s.echo.ServeHTTP(w, r)
 		var out struct{ Error, Message string }
 		_ = json.Unmarshal(w.Body.Bytes(), &out)
-		return w.Code == 400 && out.Error == "InvalidToken" && out.Message == "Bad token scope"
+		return w.Code, out.Error, out.Message
+	}
+	refused := func(method, target string) bool {
+		code, name, message := answer(method, target)
+		return code == 400 && name == "InvalidToken" && message == "Bad token scope"
 	}
 
 	for _, tc := range []struct{ method, path string }{
@@ -341,11 +346,17 @@ func TestTakendownSessionRouteMatching(t *testing.T) {
 			t.Errorf("%s %s: refused, want it open to the restricted session", tc.method, tc.path)
 		}
 	}
+	// Encoded names of open methods name nothing, as in the reference.
 	for _, tc := range []struct{ method, path string }{
-		// Encoded names of open local methods fall to the proxy.
 		{"POST", "/xrpc/com.atproto.identity%2EsignPlcOperation"},
 		{"GET", "/xrpc/com.atproto.server%2EgetServiceAuth?aud=did:web:x.test&lxm=com.atproto.server.createAccount"},
 		{"GET", "/xrpc/tools.ozone.inbox%2ElistThreads"},
+	} {
+		if code, _, message := answer(tc.method, tc.path); code != 400 || message != "invalid xrpc path" {
+			t.Errorf("%s %s: %d %s, want it refused", tc.method, tc.path, code, message)
+		}
+	}
+	for _, tc := range []struct{ method, path string }{
 		// Other proxied methods.
 		{"GET", "/xrpc/app.bsky.feed.getTimeline"},
 		{"POST", "/xrpc/tools.ozone.moderation.emitEvent"},

@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"strings"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/ipfs/go-cid"
-	"github.com/multiformats/go-multihash"
+	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/lexdata"
+	"github.com/jcalabro/atmos"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 // Space repos serialized as STAR archives with the atproto-space-repo
@@ -34,30 +35,24 @@ func verr(format string, args ...any) error {
 	return &RepoVerificationError{Message: fmt.Sprintf(format, args...)}
 }
 
-var cborPrefix = cid.NewPrefixV1(cid.DagCBOR, multihash.SHA2_256)
-
 // CidForCBOR is the CID of DRISL-encoded bytes.
-func CidForCBOR(b []byte) cid.Cid { return cidForCBOR(b) }
+func CidForCBOR(b []byte) cbor.CID { return cidForCBOR(b) }
 
-func cidForCBOR(b []byte) cid.Cid {
-	c, err := cborPrefix.Sum(b)
-	if err != nil {
-		panic(err)
-	}
-	return c
+func cidForCBOR(b []byte) cbor.CID {
+	return cbor.ComputeCID(cbor.CodecDagCBOR, b)
 }
 
 // SerializedRecord is a record's DRISL encoding.
 type SerializedRecord struct {
 	Collection string
 	Rkey       string
-	Cid        cid.Cid
+	Cid        cbor.CID
 	Bytes      []byte
 }
 
 // SerializeRecord encodes a record (atproto data model) as DRISL.
 func SerializeRecord(collection, rkey string, record map[string]any) (SerializedRecord, error) {
-	b, err := atdata.MarshalCBOR(record)
+	b, err := lexdata.EncodeCBOR(record)
 	if err != nil {
 		return SerializedRecord{}, err
 	}
@@ -72,7 +67,7 @@ func RepoStarMeta(c Commit) map[string]any {
 		"repo":  c.Repo,
 		"space": c.Space,
 		"rev":   c.Rev,
-		"data":  atdata.Bytes(c.Data),
+		"data":  lexdata.Bytes(c.Data),
 	}
 }
 
@@ -90,7 +85,7 @@ func ParseRepoStarMeta(m map[string]any) (Commit, error) {
 	if c.Repo, ok = m["repo"].(string); !ok {
 		return c, errors.New("repo: expected a DID")
 	}
-	if _, err := syntax.ParseDID(c.Repo); err != nil {
+	if _, err := atmos.ParseDID(c.Repo); err != nil {
 		return c, errors.New("repo: expected a DID")
 	}
 	if c.Space, ok = m["space"].(string); !ok {
@@ -102,10 +97,10 @@ func ParseRepoStarMeta(m map[string]any) (Commit, error) {
 	if c.Rev, ok = m["rev"].(string); !ok {
 		return c, errors.New("rev: expected a TID")
 	}
-	if _, err := syntax.ParseTID(c.Rev); err != nil {
+	if _, err := atmos.ParseTID(c.Rev); err != nil {
 		return c, errors.New("rev: expected a TID")
 	}
-	data, ok := m["data"].(atdata.Bytes)
+	data, ok := m["data"].(lexdata.Bytes)
 	if !ok {
 		return c, errors.New("data: expected bytes")
 	}
@@ -114,14 +109,18 @@ func ParseRepoStarMeta(m map[string]any) (Commit, error) {
 }
 
 // SerializeRepo writes a space repo archive. Records must be in strict path
-// order, as the archive requires; it fails at the first that isn't.
-func SerializeRepo(w io.Writer, commit Commit, records []SerializedRecord) error {
+// order, as the archive requires; it fails at the first that isn't, or that
+// comes with an error. It keeps none of them, and ignores their CIDs.
+func SerializeRepo(w io.Writer, commit Commit, records iter.Seq2[SerializedRecord, error]) error {
 	sw, err := WriteStar(w, RepoStarMeta(commit))
 	if err != nil {
 		return err
 	}
 	var prev []byte
-	for _, r := range records {
+	for r, err := range records {
+		if err != nil {
+			return err
+		}
 		key := []byte(FormatRecordPath(r.Collection, r.Rkey))
 		if prev != nil && bytes.Compare(key, prev) <= 0 {
 			return fmt.Errorf("records out of order at %s", key)
@@ -140,7 +139,7 @@ type VerifyRepoParams = VerifyCommitParams
 type VerifiedRecord struct {
 	Collection string
 	Rkey       string
-	Cid        cid.Cid
+	Cid        cbor.CID
 	Record     map[string]any
 }
 
@@ -215,9 +214,9 @@ func (r *RepoStarReader) Next() (*VerifiedRecord, error) {
 		return nil, verr("records out of order at %s", path)
 	}
 	r.prev = key
-	rec, err := atdata.UnmarshalCBOR(value)
+	rec, err := lexdata.DecodeCBOR(value)
 	if err != nil {
-		return nil, verr("invalid record cbor at %s", path)
+		return nil, verr("invalid record cbor at %s: %v", path, err)
 	}
 	c := cidForCBOR(value)
 	r.repo.Add(collection, rkey, c)
@@ -255,10 +254,10 @@ func ParseRecordPath(p string) (string, string, error) {
 	if len(parts) != 2 {
 		return "", "", verr("invalid record path: %s", p)
 	}
-	if _, err := syntax.ParseNSID(parts[0]); err != nil {
+	if _, err := atmos.ParseNSID(parts[0]); err != nil {
 		return "", "", verr("invalid record path: %s", p)
 	}
-	if _, err := syntax.ParseRecordKey(parts[1]); err != nil {
+	if _, err := atmos.ParseRecordKey(parts[1]); err != nil {
 		return "", "", verr("invalid record path: %s", p)
 	}
 	return parts[0], parts[1], nil
@@ -278,18 +277,27 @@ func VerifyRecord(uri, cidStr string, value map[string]any, p VerifyRecordParams
 	if uri != p.URI {
 		return verr("record is not the one requested: %s", uri)
 	}
-	c, err := cid.Decode(cidStr)
-	if err != nil {
+	c, err := cidutil.Decode(cidStr)
+	var unsupported *cidutil.UnsupportedError
+	switch {
+	case errors.As(err, &unsupported):
+		// A well-formed CID no DRISL value can have: check the MAC as before,
+		// then refuse the value.
+		if err := verifyRecordMac(uri, unsupported.String(), p.VerifyMacParams); err != nil {
+			return err
+		}
+		return verr("record value does not match its cid")
+	case err != nil:
 		return verr("invalid record cid: %s", cidStr)
 	}
 	if err := VerifyRecordMac(uri, c, p.VerifyMacParams); err != nil {
 		return err
 	}
-	b, err := atdata.MarshalCBOR(value)
+	b, err := lexdata.EncodeCBOR(value)
 	if err != nil {
 		return verr("record value does not match its cid")
 	}
-	if !cidForCBOR(b).Equals(c) {
+	if cidForCBOR(b) != c {
 		return verr("record value does not match its cid")
 	}
 	return nil

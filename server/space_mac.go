@@ -1,13 +1,14 @@
 package server
 
 import (
+	"crypto/ecdh"
 	"errors"
 	"fmt"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 )
 
@@ -21,19 +22,19 @@ import (
 // starContentType is the content type of STAR archives.
 const starContentType = "application/vnd.dasl.star"
 
-// accountKemKey is the account's #atproto_kem private key, nil for an account
-// that has none yet.
-func accountKemKey(repo models.Repo) (*atcrypto.PrivateKeyP256, error) {
-	if len(repo.KemKey) == 0 {
+// accountKemKey parses an account's #atproto_kem private key. It is nil for an
+// account that has none yet.
+func accountKemKey(stored []byte) (*atcrypto.P256PrivateKey, error) {
+	if len(stored) == 0 {
 		return nil, nil
 	}
-	return atcrypto.ParsePrivateBytesP256(repo.KemKey)
+	return atcrypto.ParsePrivateP256(stored)
 }
 
 // spaceMacRequest reads the MAC a syncer requested with Accept-Signature, and
 // derives the shared secret to answer it with. A request presenting a space
-// credential must ask for a MAC; an account reading its own data gets one only
-// if it asks, and nil otherwise.
+// credential must ask for a MAC; an account reading its own data and the admin
+// get one only if they ask, and nil otherwise.
 func (s *Server) spaceMacRequest(e echo.Context, p *spaceReadParams, profile string) (*space.CreateMacParams, error) {
 	h := e.Response().Header()
 	h.Add("Vary", space.HeaderAcceptSignature)
@@ -55,16 +56,12 @@ func (s *Server) spaceMacRequest(e echo.Context, p *spaceReadParams, profile str
 	}
 	h.Add("Access-Control-Expose-Headers", covered+", Signature-Input, Signature")
 
-	repo, err := s.getRepoActorByDid(e.Request().Context(), p.repo)
-	if err != nil {
-		return nil, err
-	}
-	kem, err := accountKemKey(repo.Repo)
-	if err != nil {
-		return nil, err
-	}
-	if kem == nil {
+	if len(p.owner.kemKey) == 0 {
 		return nil, fmt.Errorf("account has no KEM key: %s", p.repo)
+	}
+	kem, err := ecdh.P256().NewPrivateKey(p.owner.kemKey)
+	if err != nil {
+		return nil, err
 	}
 	secret, err := space.Decapsulate(kem, req.KeyShare)
 	if err != nil {
@@ -97,7 +94,7 @@ func setCommitMac(e echo.Context, mac *space.CreateMacParams, c space.Commit) {
 
 // setRecordMac sets the MAC response headers for a record, when a MAC was
 // requested.
-func setRecordMac(e echo.Context, mac *space.CreateMacParams, uri string, c cid.Cid) {
+func setRecordMac(e echo.Context, mac *space.CreateMacParams, uri string, c cbor.CID) {
 	if mac == nil {
 		return
 	}
@@ -111,28 +108,22 @@ func setHeaders(e echo.Context, headers map[string]string) {
 }
 
 // newKemKey generates an account's dedicated #atproto_kem keypair.
-func newKemKey() (*atcrypto.PrivateKeyP256, string, error) {
-	k, err := atcrypto.GeneratePrivateKeyP256()
+func newKemKey() (*atcrypto.P256PrivateKey, string, error) {
+	k, err := atcrypto.GenerateP256()
 	if err != nil {
 		return nil, "", err
 	}
-	pub, err := k.PublicKey()
-	if err != nil {
-		return nil, "", err
-	}
+	pub := k.PublicKey()
 	return k, pub.DIDKey(), nil
 }
 
 // accountKemDIDKey is the did:key of the account's #atproto_kem key, empty
 // when it has none.
 func accountKemDIDKey(repo models.Repo) (string, error) {
-	k, err := accountKemKey(repo)
+	k, err := accountKemKey(repo.KemKey)
 	if err != nil || k == nil {
 		return "", err
 	}
-	pub, err := k.PublicKey()
-	if err != nil {
-		return "", err
-	}
+	pub := k.PublicKey()
 	return pub.DIDKey(), nil
 }

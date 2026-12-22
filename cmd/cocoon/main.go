@@ -6,6 +6,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,27 +16,35 @@ import (
 	"time"
 
 	"github.com/bluesky-social/go-util/pkg/telemetry"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/internal/logging"
+	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/server"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	_ "github.com/joho/godotenv/autoload"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/urfave/cli/v2"
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/postgres"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
 var Version = "dev"
 
 func main() {
-	app := &cli.App{
+	if err := newApp().Run(os.Args); err != nil {
+		fmt.Printf("Error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func newApp() *cli.App {
+	return &cli.App{
 		Name:  "cocoon",
 		Usage: "An atproto PDS",
 		Flags: []cli.Flag{
@@ -55,6 +64,17 @@ func main() {
 				Value:   "sqlite",
 				Usage:   "Database type: sqlite or postgres",
 				EnvVars: []string{"COCOON_DB_TYPE"},
+			},
+			&cli.BoolFlag{
+				Name:    "sqlite-synchronous-full",
+				Usage:   "Run SQLite with synchronous=FULL (an fsync on every commit) instead of the default NORMAL, as the reference PDS's PDS_SQLITE_SYNCHRONOUS_FULL does. With NORMAL a power loss or OS crash can cost the writes of about the last second on ext4 and XFS, or of two to three seconds under constant full load, and of about half a minute on other file systems; the database is not corrupted either way. With FULL, writers wait now and then while the write-ahead log is copied into the database, for up to 2.5 seconds on a slow disk. On one that proves fast enough that happens in the background.",
+				EnvVars: []string{"COCOON_SQLITE_SYNCHRONOUS_FULL"},
+			},
+			&cli.BoolFlag{
+				Name:    "sqlite-mmap",
+				Usage:   "Read the SQLite database file through a memory mapping, which takes less of the CPU, if all of it is in memory after the start. The system has to be able to do that (64-bit Linux, and not every file system). The process looks larger then by the part of the file that it has read, though that memory belongs to the system's page cache.",
+				EnvVars: []string{"COCOON_SQLITE_MMAP"},
+				Value:   true,
 			},
 			&cli.StringFlag{
 				Name:    "database-url",
@@ -135,6 +155,11 @@ func main() {
 				EnvVars: []string{"COCOON_SPACES_MIGRATION_JITTER_WINDOW"},
 				Value:   24 * time.Hour,
 			},
+			&cli.BoolFlag{
+				Name:    "space-write-limits",
+				Usage:   "limit each account's space writes to 5,000 points an hour and 35,000 a day (a create costs 3, a put 2, a delete 1)",
+				EnvVars: []string{"COCOON_SPACE_WRITE_LIMITS"},
+			},
 			&cli.StringFlag{
 				Name:    "smtp-user",
 				EnvVars: []string{"COCOON_SMTP_USER"},
@@ -201,6 +226,11 @@ func main() {
 				EnvVars: []string{"COCOON_SESSION_COOKIE_KEY"},
 				Value:   "session",
 			},
+			&cli.BoolFlag{
+				Name:    "session-hs256",
+				Usage:   "sign new session tokens with HS256, as the reference PDS does, instead of ES256; both are accepted either way",
+				EnvVars: []string{"COCOON_SESSION_HS256"},
+			},
 			&cli.StringFlag{
 				Name:    "blockstore-variant",
 				EnvVars: []string{"COCOON_BLOCKSTORE_VARIANT"},
@@ -208,7 +238,23 @@ func main() {
 			},
 			&cli.StringFlag{
 				Name:    "fallback-proxy",
+				Usage:   "AppView that requests go to when they name no service, as did#service_id (e.g. did:web:api.bsky.app#bsky_appview)",
 				EnvVars: []string{"COCOON_FALLBACK_PROXY"},
+			},
+			&cli.StringFlag{
+				Name:    "mod-proxy",
+				Usage:   "moderation service that tools.ozone.* requests go to when they name none, as did#service_id",
+				EnvVars: []string{"COCOON_MOD_PROXY"},
+			},
+			&cli.StringFlag{
+				Name:    "report-proxy",
+				Usage:   "moderation service that reports go to when they name none, as did#service_id (default: the mod-proxy)",
+				EnvVars: []string{"COCOON_REPORT_PROXY"},
+			},
+			&cli.StringFlag{
+				Name:    "appview-cdn-url-pattern",
+				Usage:   "where the AppView's CDN has an account's images, with %s for the preset, the DID and the CID",
+				EnvVars: []string{"COCOON_APPVIEW_CDN_URL_PATTERN"},
 			},
 			&cli.StringFlag{
 				Name:    "plc-url",
@@ -237,15 +283,11 @@ func main() {
 			runResetPassword,
 			runRecommitRepos,
 			runGcRepos,
+			runUnpackRecentBlocks,
 			runCreateAgent,
 		},
 		ErrWriter: os.Stdout,
 		Version:   Version,
-	}
-
-	if err := app.Run(os.Args); err != nil {
-		fmt.Printf("Error: %v\n", err)
-		os.Exit(1)
 	}
 }
 
@@ -264,6 +306,11 @@ var runServe = &cli.Command{
 
 		logger := newServeLogger(os.Stdout, cmd.String("log-level"), cmd.Bool("debug"))
 		slog.SetDefault(logger)
+		// From now on no request waits for the log. Whatever ends this function, a panic too,
+		// has it written first. A panic elsewhere or a kill can cost the last lines.
+		lines := logging.LinesOf(logger)
+		lines.Buffer()
+		defer lines.Unbuffer()
 		telemetry.StartMetrics(cmd)
 
 		s, err := server.New(&server.Args{
@@ -271,6 +318,8 @@ var runServe = &cli.Command{
 			Addr:            cmd.String("addr"),
 			DbName:          cmd.String("db-name"),
 			DbType:          cmd.String("db-type"),
+			SqliteSyncFull:  cmd.Bool("sqlite-synchronous-full"),
+			SqliteNoMmap:    !cmd.Bool("sqlite-mmap"),
 			DatabaseURL:     cmd.String("database-url"),
 			Did:             cmd.String("did"),
 			Hostname:        cmd.String("hostname"),
@@ -302,12 +351,17 @@ var runServe = &cli.Command{
 			},
 			SessionSecret:     cmd.String("session-secret"),
 			SessionCookieKey:  cmd.String("session-cookie-key"),
+			SessionHS256:      cmd.Bool("session-hs256"),
 			BlobUploadLimit:   cmd.Int64("blob-upload-limit"),
 			BlockstoreVariant: server.MustReturnBlockstoreVariant(cmd.String("blockstore-variant")),
 			FallbackProxy:     cmd.String("fallback-proxy"),
+			ModProxy:          cmd.String("mod-proxy"),
+			ReportProxy:       cmd.String("report-proxy"),
+			AppViewCDNPattern: cmd.String("appview-cdn-url-pattern"),
 			PlcURL:            cmd.String("plc-url"),
 			YubicoClientID:    cmd.String("yubico-client-id"),
 			YubicoAPIKey:      cmd.String("yubico-api-key"),
+			SpaceWriteLimits:  cmd.Bool("space-write-limits"),
 			SpacesMigration: server.SpacesMigrationConfig{
 				State:           cmd.String("spaces-migration"),
 				PublishInterval: cmd.Duration("spaces-migration-publish-interval"),
@@ -345,7 +399,7 @@ var runCreateRotationKey = &cli.Command{
 		},
 	},
 	Action: func(cmd *cli.Context) error {
-		key, err := atcrypto.GeneratePrivateKeyK256()
+		key, err := atcrypto.GenerateK256()
 		if err != nil {
 			return err
 		}
@@ -420,9 +474,9 @@ var runCreateInviteCode = &cli.Command{
 			return err
 		}
 
-		forDid := "did:plc:123"
+		forDid := "admin"
 		if cmd.String("for") != "" {
-			did, err := syntax.ParseDID(cmd.String("for"))
+			did, err := atmos.ParseDID(cmd.String("for"))
 			if err != nil {
 				return err
 			}
@@ -434,7 +488,11 @@ var runCreateInviteCode = &cli.Command{
 
 		code := fmt.Sprintf("%s-%s", helpers.RandomVarchar(8), helpers.RandomVarchar(8))
 
-		if err := db.Exec("INSERT INTO invite_codes (did, code, remaining_use_count) VALUES (?, ?, ?)", forDid, code, uses).Error; err != nil {
+		// The server may not have run since this version was installed.
+		if err := db.AutoMigrate(&models.InviteCode{}); err != nil {
+			return err
+		}
+		if err := db.Create(&models.InviteCode{Code: code, Did: forDid, RemainingUseCount: uses, CreatedAt: httpclient.FormatISO8601(time.Now())}).Error; err != nil {
 			return err
 		}
 
@@ -465,18 +523,23 @@ var runResetPassword = &cli.Command{
 		defer conn.Close()
 
 		didStr := cmd.String("did")
-		did, err := syntax.ParseDID(didStr)
+		did, err := atmos.ParseDID(didStr)
 		if err != nil {
 			return err
 		}
 
 		newPass := fmt.Sprintf("%s-%s", helpers.RandomVarchar(12), helpers.RandomVarchar(12))
-		hashed, err := bcrypt.GenerateFromPassword([]byte(newPass), 10)
+		hashed, err := password.Hash(newPass)
 		if err != nil {
 			return err
 		}
 
-		if err := db.NewDB(database).ResetPassword(cmd.Context, did.String(), string(hashed), nil); err != nil {
+		// The server adds these tables when it starts, which after an upgrade
+		// it may not have done yet.
+		if err := database.AutoMigrate(&models.Session{}, &models.SessionRefreshToken{}); err != nil {
+			return err
+		}
+		if err := db.NewDB(database).ResetPassword(cmd.Context, did.String(), hashed, nil); err != nil {
 			return err
 		}
 
@@ -492,8 +555,8 @@ var runRecommitRepos = &cli.Command{
 	Description: "Re-commits each listed repo so its rev becomes a valid 13-char TID (producing a new head), " +
 		"then emits #sync, #identity, and #account events for active repos. Inactive and taken-down repos " +
 		"are repaired locally without emitting events.\n\n" +
-		"Dry-run by default; pass --confirm to apply. Because firehose events use an in-memory sequence " +
-		"counter, the PDS MUST be stopped while this runs, or sequence numbers will collide with the live server.",
+		"Dry-run by default; pass --confirm to apply. The PDS MUST be stopped while this runs: it doesn't know " +
+		"of the repos being changed, and a write to one of them at the same time could be lost.",
 	Flags: []cli.Flag{
 		&cli.StringSliceFlag{
 			Name:     "dids",
@@ -511,7 +574,7 @@ var runRecommitRepos = &cli.Command{
 			return fmt.Errorf("at least one --dids value is required")
 		}
 		for _, d := range dids {
-			if _, err := syntax.ParseDID(d); err != nil {
+			if _, err := atmos.ParseDID(d); err != nil {
 				return fmt.Errorf("invalid did %q: %w", d, err)
 			}
 		}
@@ -578,8 +641,8 @@ var runGcRepos = &cli.Command{
 		"not reachable from it: superseded MST nodes, blocks of deleted or overwritten records, " +
 		"and historical commit objects — the strata accumulated before commits started deleting " +
 		"their removedCids. This shrinks the database and future getRepo exports.\n\n" +
-		"Dry-run by default; pass --confirm to apply. Run with the PDS STOPPED (a concurrent write " +
-		"would race this pass). For SQLite, run VACUUM afterwards to return the freed space to the OS. " +
+		"Dry-run by default; pass --confirm to apply. Best run with the PDS STOPPED: a repo that it " +
+		"changes meanwhile is left alone. For SQLite, run VACUUM afterwards to return the freed space to the OS. " +
 		"The repos themselves are never mutated: no new commits, no firehose events.",
 	Flags: []cli.Flag{
 		&cli.StringSliceFlag{
@@ -598,7 +661,7 @@ var runGcRepos = &cli.Command{
 			return fmt.Errorf("at least one --dids value is required")
 		}
 		for _, d := range dids {
-			if _, err := syntax.ParseDID(d); err != nil {
+			if _, err := atmos.ParseDID(d); err != nil {
 				return fmt.Errorf("invalid did %q: %w", d, err)
 			}
 		}
@@ -612,7 +675,7 @@ var runGcRepos = &cli.Command{
 		if dryRun {
 			fmt.Println("DRY RUN — no changes will be made. Re-run with --confirm to apply.")
 		} else {
-			fmt.Println("APPLYING changes. Ensure the PDS is STOPPED so no write races this pass.")
+			fmt.Println("APPLYING changes. Repos that a running PDS changes meanwhile are left alone.")
 		}
 
 		logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -626,8 +689,13 @@ var runGcRepos = &cli.Command{
 			return err
 		}
 
-		var failures int
+		var failures, leftAlone int
 		for _, r := range results {
+			if r.LeftAlone() {
+				leftAlone++
+				fmt.Printf("  %s: left alone: %v\n", r.Did, r.Err)
+				continue
+			}
 			if r.Err != nil {
 				failures++
 				fmt.Printf("  %s: ERROR: %v\n", r.Did, r.Err)
@@ -644,12 +712,80 @@ var runGcRepos = &cli.Command{
 				fmt.Printf("  %s: already clean (head %s, %d live)\n", r.Did, r.Head, r.LiveBlocks)
 			}
 		}
-		if failures > 0 {
-			return fmt.Errorf("%d repo(s) failed", failures)
+		if leftAlone > 0 {
+			fmt.Printf("%d repo(s) left alone. Run this again for them, best with the PDS stopped.\n", leftAlone)
+		}
+		if failures+leftAlone > 0 {
+			return fmt.Errorf("%d repo(s) failed and %d left alone", failures, leftAlone)
 		}
 		if !dryRun {
 			fmt.Println("Done. For SQLite, run VACUUM to return freed space to the OS.")
 		}
+		return nil
+	},
+}
+
+var runUnpackRecentBlocks = &cli.Command{
+	Name:  "unpack-recent-blocks",
+	Usage: "Move accounts' last blocks to where older versions look for them",
+	Description: "A later version keeps the blocks of each account's last commits together in the table recent_blocks. " +
+		"Versions that don't know it don't find those: writes, exports and proofs of these accounts would fail. " +
+		"This moves them to the table blocks, so that any version can be started afterwards.\n\n" +
+		"It is only needed to go straight back to such a version. This version does the same by itself while it runs, " +
+		"and its log says when it is done. An import that was cut off, or a deletion, needs this version to run once more: " +
+		"the command says so at its end.\n\n" +
+		"Dry-run by default, which says how many accounts are left; pass --confirm to apply. The PDS MUST be stopped " +
+		"while this runs. It can be interrupted at any time and run again. On a spinning disk it can take hours.",
+	Flags: []cli.Flag{
+		&cli.BoolFlag{
+			Name:  "confirm",
+			Usage: "actually move them (otherwise dry-run)",
+		},
+	},
+	Action: func(cmd *cli.Context) error {
+		gdb, err := newDb(cmd)
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		left, err := server.CountRecentBlocks(ctx, gdb)
+		if err != nil {
+			return err
+		}
+		if !cmd.Bool("confirm") {
+			fmt.Fprintf(cmd.App.Writer, "DRY RUN: %d accounts are left. Re-run with --confirm to move their last blocks.\n", left)
+			return nil
+		}
+		fmt.Fprintf(cmd.App.Writer, "%d accounts to move. Ensure the PDS is STOPPED.\n", left)
+		logger := slog.New(slog.NewTextHandler(cmd.App.Writer, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		left, err = server.RunUnpackRecentBlocks(ctx, gdb, logger)
+		stopped := ctx.Err() != nil
+		if err != nil { // then left can be from before it
+			var countErr error
+			if left, countErr = server.CountRecentBlocks(context.Background(), gdb); countErr != nil {
+				return errors.Join(err, countErr)
+			}
+		}
+		if left > 0 {
+			fmt.Fprintf(cmd.App.Writer, "%d accounts are left. Run this again before you start an older version.\n", left)
+			if stopped {
+				return nil
+			}
+			return errors.Join(err, fmt.Errorf("%d accounts are left", left))
+		}
+		if err != nil && !stopped {
+			return err
+		}
+		rest, err := server.ReadUnfinished(context.Background(), gdb)
+		if err != nil {
+			return err
+		}
+		if n := len(rest.Imports) + len(rest.Deletions); n > 0 {
+			fmt.Fprintf(cmd.App.Writer, "Done. 0 accounts are left. But don't start an older version yet: the server stopped before it had finished something that older versions don't know of (imports: %d, deletions of accounts: %d). Start this version again first, and wait until its log says when any version can be started.\n", len(rest.Imports), len(rest.Deletions))
+			return nil
+		}
+		fmt.Fprintln(cmd.App.Writer, "Done. 0 accounts are left, and any version can be started.")
 		return nil
 	},
 }
@@ -661,7 +797,8 @@ var runCreateAgent = &cli.Command{
 		"The genesis PLC operation's rotationKeys put --recovery-key FIRST, before the PDS's own key, so the operator " +
 		"holds identity recovery offline. It writes no records.\n\n" +
 		"Uses the same config as `run` (COCOON_* env vars): needs the database, rotation key, JWK, and PLC settings. " +
-		"Run with the PDS stopped (it opens the same database).",
+		"It opens the PDS's database and can run while the PDS does, if the PDS has this version or a later one. " +
+		"Stop an older one first: its next writes would fail, and no relay would hear of the new account.",
 	Flags: []cli.Flag{
 		&cli.StringFlag{
 			Name:     "handle",
@@ -752,7 +889,20 @@ func newAgentServer(cmd *cli.Context) (*server.Server, error) {
 	})
 }
 
-func newDb(cmd *cli.Context) (*gorm.DB, error) {
+// newDb opens the database, unless it needs something that this version doesn't know. A
+// command that undoes such a thing passes its name.
+func newDb(cmd *cli.Context, undoes ...string) (*gorm.DB, error) {
+	gdb, err := openDb(cmd)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.CheckNeeds(gdb, undoes...); err != nil {
+		return nil, err
+	}
+	return gdb, nil
+}
+
+func openDb(cmd *cli.Context) (*gorm.DB, error) {
 	dbType := cmd.String("db-type")
 	if dbType == "" {
 		dbType = "sqlite"
@@ -770,7 +920,8 @@ func newDb(cmd *cli.Context) (*gorm.DB, error) {
 		if dbName == "" {
 			dbName = "cocoon.db"
 		}
-		return gorm.Open(sqlite.Open(dbName), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
+		// Commands write a little and then exit, so wait for the disk.
+		return gorm.Open(server.SQLiteDialector(dbName, true), &gorm.Config{Logger: server.NewGormLogger(slog.Default())})
 	}
 }
 

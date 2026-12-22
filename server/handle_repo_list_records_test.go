@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
+	"github.com/haileyok/cocoon/internal/lexdata"
 )
 
 // listRecords orders records by rkey and pages with the last rkey as the cursor, as the reference PDS does,
@@ -16,7 +16,7 @@ import (
 func TestListRecordsOrdersByRkey(t *testing.T) {
 	s := newTestServer(t)
 	acct := s.createTestAccount(t, "lister.pds.test")
-	value, err := atdata.MarshalCBOR(map[string]any{"$type": "com.example.note"})
+	value, err := lexdata.EncodeCBOR(map[string]any{"$type": "com.example.note"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,5 +61,23 @@ func TestListRecordsOrdersByRkey(t *testing.T) {
 		if code, _, _ := list("&limit=" + limit); code != http.StatusBadRequest {
 			t.Errorf("listRecords with limit %s: %d, want 400", limit, code)
 		}
+	}
+}
+
+// TestListRecordsUnknownRepo checks that a repo this PDS doesn't host, named
+// by DID or by handle, is InvalidRequest (the reference's "Could not find
+// repo"), not an empty page.
+func TestListRecordsUnknownRepo(t *testing.T) {
+	s, a := endpointTestServer(t)
+	for _, repo := range []string{"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "nobody.pds.test"} {
+		w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.listRecords?repo="+repo+"&collection=app.bsky.feed.post", "", nil)
+		if w.Code != 400 || errorName(w) != "InvalidRequest" || !strings.Contains(w.Body.String(), "Could not find repo: "+repo) {
+			t.Fatalf("repo=%s: %d %s", repo, w.Code, w.Body.String())
+		}
+	}
+	// A hosted repo with nothing in the collection is still an empty page.
+	w := serve(s, http.MethodGet, "/xrpc/com.atproto.repo.listRecords?repo="+a.Did+"&collection=app.bsky.feed.post", "", nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"records":[]`) {
+		t.Fatalf("hosted empty repo: %d %s", w.Code, w.Body.String())
 	}
 }

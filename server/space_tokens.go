@@ -10,11 +10,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/bluesky-social/gttp"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/sqliteread"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/space"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 	"github.com/labstack/echo/v4"
 	"gorm.io/gorm/clause"
 )
@@ -31,11 +34,15 @@ func (s *Server) fetchDidDoc(ctx context.Context, did string, fresh bool) (*iden
 }
 
 // didDocKey returns the did:key of a DID document's verification method
-// (keyID without '#', e.g. "atproto").
+// (keyID without '#', e.g. "atproto"). It applies the controller rule of
+// identity.ParseAtprotoIdentity: a method counts only when its controller is
+// the document's DID (which FetchDidDoc has checked is the DID asked for),
+// and one with another controller does not hide a later method with the same
+// id. Its id matching and key-type handling still differ from that parser's.
 func didDocKey(doc *identity.DidDoc, keyID string) (string, bool) {
 	for _, vm := range doc.VerificationMethods {
-		if vm.Id == "#"+keyID || vm.Id == doc.Id+"#"+keyID {
-			pub, err := atcrypto.ParsePublicMultibase(vm.PublicKeyMultibase)
+		if (vm.Id == "#"+keyID || vm.Id == doc.Id+"#"+keyID) && vm.Controller == doc.Id {
+			pub, err := space.ParseDIDKey("did:key:" + vm.PublicKeyMultibase)
 			if err != nil {
 				return "", false
 			}
@@ -65,7 +72,22 @@ func didDocService(doc *identity.DidDoc, id string) (string, bool) {
 func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 	return func(iss string, fresh bool) (string, error) {
 		doc, err := s.fetchDidDoc(ctx, iss, fresh)
-		if err != nil {
+		if limited := tooManyFetches(err); limited != nil {
+			return "", limited
+		} else if err != nil {
+			// When the resolver rejects a document for another DID, the
+			// reference's resolveSpaceKey throws and its verifySpaceToken
+			// answers BadJwt ("Invalid <type> token: ..."). Returned as is,
+			// verifySpaceToken does the same here. BadJwtIss stays for the
+			// rest.
+			// The same goes for a document that is too large.
+			var mismatch *identity.DidDocIdMismatchError
+			if errors.As(err, &mismatch) {
+				return "", err
+			}
+			if errors.Is(err, gttp.ErrResponseTooLarge) {
+				return "", errors.New("Response too large")
+			}
 			return "", errAuthRequired("BadJwtIss", "could not resolve DID: %s", iss)
 		}
 		didKey, ok := didDocKey(doc, "atproto")
@@ -78,9 +100,13 @@ func (s *Server) resolveSpaceKey(ctx context.Context) space.SigningKeyFunc {
 
 // verifySpaceToken verifies a space token, mapping every failure to a 401.
 func (s *Server) verifySpaceToken(ctx context.Context, typ space.TokenType, jwt string) (*space.Token, error) {
-	tok, err := space.VerifySpaceToken(typ, jwt, space.VerifyTokenOpts{GetSigningKey: s.resolveSpaceKey(ctx)})
+	opts := space.VerifyTokenOpts{GetSigningKey: s.resolveSpaceKey(ctx)}
+	if !space.TokenSpecs[typ].SingleUse {
+		opts.Good = s.credentialSigs
+	}
+	tok, err := space.VerifySpaceToken(typ, jwt, opts)
 	if err != nil {
-		var xe *xrpcError
+		var xe *xrpc.Error
 		if errors.As(err, &xe) {
 			return nil, xe
 		}
@@ -95,36 +121,24 @@ func (s *Server) verifySpaceToken(ctx context.Context, typ space.TokenType, jwt 
 
 // verifyRequestSignature checks the signature on a request presenting a
 // space credential, by the credential's bound key.
-func verifyRequestSignature(e echo.Context, keyID string) error {
-	if err := space.VerifyCredentialSig(e.Request().Header, keyID); err != nil {
+func (s *Server) verifyRequestSignature(e echo.Context, keyID string) error {
+	if err := space.VerifyCredentialSig(e.Request().Header, keyID, s.requestSigs); err != nil {
 		return errAuthRequired("BadSpaceSignature", "%s", err.Error())
 	}
 	return nil
-}
-
-// authorizationToken splits an Authorization header into scheme and token.
-func authorizationToken(e echo.Context) (string, string, error) {
-	v := e.Request().Header.Get("Authorization")
-	if v == "" {
-		return "", "", nil
-	}
-	parts := strings.Split(v, " ")
-	if len(parts) != 2 {
-		return "", "", errInvalid("InvalidToken", "Malformed authorization header")
-	}
-	return parts[0], parts[1], nil
 }
 
 // verifySpaceCredentialRequest verifies a request presenting a space
 // credential: the credential, the request signature by its bound key, and
 // that it has not been revoked. Handlers check the space and audience.
 func (s *Server) verifySpaceCredentialRequest(e echo.Context) (*spaceCredentialAuth, error) {
-	ctx := e.Request().Context()
-	scheme, jwt, err := authorizationToken(e)
+	setAuthHeaders(e)
+	ctx := s.limitFetches(e)
+	scheme, jwt, err := parseAuthorization(e.Request())
 	if err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(scheme, space.CredentialScheme) || jwt == "" {
+	if scheme != space.CredentialScheme || jwt == "" {
 		return nil, errAuthRequired("MissingJwt", "missing space credential")
 	}
 	tok, err := s.verifySpaceToken(ctx, space.TokenCredential, jwt)
@@ -139,10 +153,10 @@ func (s *Server) verifySpaceCredentialRequest(e echo.Context) (*spaceCredentialA
 		return nil, errAuthRequired("BadJwtIss", "space credential issuer is not the space authority")
 	}
 	audience := e.Request().Header.Get(space.HeaderSpaceAudience)
-	if _, err := syntax.ParseDID(audience); err != nil {
+	if _, err := atmos.ParseDID(audience); err != nil {
 		return nil, errAuthRequired("BadSpaceSignature", "missing or invalid space audience DID")
 	}
-	if err := verifyRequestSignature(e, tok.Payload.Cnf.Kid); err != nil {
+	if err := s.verifyRequestSignature(e, tok.Payload.Cnf.Kid); err != nil {
 		return nil, err
 	}
 	revoked, err := s.isSpaceCredentialRevoked(ctx, ref.String(), tok.Payload.Jti)
@@ -181,7 +195,7 @@ func (s *Server) verifyDelegationToken(ctx context.Context, jwt string) (*delega
 		if tok.Payload.Aud != ref.HostAud() {
 			return nil, errAuthRequired("BadJwtAudience", "delegation token audience does not match the space authority")
 		}
-		if _, err := syntax.ParseDID(tok.Payload.Iss); err != nil {
+		if _, err := atmos.ParseDID(tok.Payload.Iss); err != nil {
 			return nil, errAuthRequired("BadJwtIss", "delegation token issuer is not a DID")
 		}
 		unique, err := s.useSpaceTokenOnce(ctx, "delegation", tok.Payload.Iss, tok.Payload.Jti, tok.Payload.Exp)
@@ -193,20 +207,30 @@ func (s *Server) verifyDelegationToken(ctx context.Context, jwt string) (*delega
 		}
 		return &delegationAuth{userDid: tok.Payload.Iss, space: ref.String()}, nil
 	}()
-	var xe *xrpcError
+	var xe *xrpc.Error
 	if errors.As(err, &xe) && xe.Status == 401 {
 		return nil, errInvalid("InvalidDelegationToken", "%s", xe.Message)
 	}
 	return d, err
 }
 
+// jtiSweepIntervalSec is how often useSpaceTokenOnce deletes expired jtis.
+const jtiSweepIntervalSec = 30
+
 // useSpaceTokenOnce records a single-use token's jti until it expires,
 // reporting false if it was already used.
 func (s *Server) useSpaceTokenOnce(ctx context.Context, kind, iss, jti string, exp int64) (bool, error) {
 	db := s.db.Client().WithContext(ctx)
 	now := time.Now().Unix()
-	if err := db.Where("expires_at < ?", now-space.ClockSkewSec).Delete(&models.SpaceUsedJti{}).Error; err != nil {
-		return false, err
+	// Sweep expired jtis at most every jtiSweepInterval. Each sweep is a
+	// write transaction; run on every token use, it queued behind and
+	// blocked other writers. Keeping an expired row a little longer changes
+	// nothing: callers reject an expired token before they get here.
+	if last := s.jtiSweptAt.Load(); now-last >= jtiSweepIntervalSec && s.jtiSweptAt.CompareAndSwap(last, now) {
+		if err := db.Where("expires_at < ?", now-space.ClockSkewSec).Delete(&models.SpaceUsedJti{}).Error; err != nil {
+			s.jtiSweptAt.Store(last)
+			return false, err
+		}
 	}
 	res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.SpaceUsedJti{Namespace: kind + ":" + iss, Jti: jti, ExpiresAt: exp})
 	if res.Error != nil {
@@ -229,11 +253,15 @@ func (s *Server) addRevokedSpaceCredentials(ctx context.Context, spaceURI string
 }
 
 func (s *Server) isSpaceCredentialRevoked(ctx context.Context, spaceURI, jti string) (bool, error) {
-	var n int64
-	err := s.db.Client().WithContext(ctx).Model(&models.RevokedSpaceCredential{}).
-		Where("space = ? AND jti = ? AND expires_at > ?", spaceURI, jti, time.Now().UTC().Format(time.RFC3339Nano)).Count(&n).Error
-	return n > 0, err
+	rows, err := s.db.ReadAll(ctx, revokedCredentialQuery, spaceURI, jti, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	return rows.Len() > 0, nil
 }
+
+var revokedCredentialQuery = sqliteread.NewQuery("SELECT 1 FROM revoked_space_credentials WHERE space = ? AND jti = ? AND expires_at > ?")
 
 // mintServiceAuth signs a service auth JWT as iss.
 func mintServiceAuth(key atcrypto.PrivateKey, iss, aud, lxm string, ttl time.Duration) (string, error) {
@@ -259,16 +287,41 @@ type serviceAuthClaims struct {
 	Lxm string `json:"lxm"`
 }
 
+// spaceServiceAuth is the auth middleware of a method that takes service auth.
+// Its handler gets the claims from serviceAuthOf, and has to check the audience.
+func (s *Server) spaceServiceAuth(lxm string) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(e echo.Context) error {
+			claims, err := s.verifyServiceAuth(e, lxm)
+			if err != nil {
+				return xrpc.Write(e, err)
+			}
+			e.Set("serviceAuth", claims)
+			return next(e)
+		}
+	}
+}
+
+func serviceAuthOf(e echo.Context) *serviceAuthClaims {
+	return e.Get("serviceAuth").(*serviceAuthClaims)
+}
+
 // verifyServiceAuth verifies a service auth JWT for a method, leaving the
 // audience to the caller. The issuer may carry a service fragment.
 func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClaims, error) {
-	ctx := e.Request().Context()
-	scheme, jwt, err := authorizationToken(e)
+	setAuthHeaders(e)
+	ctx := s.limitFetches(e)
+	scheme, jwt, err := parseAuthorization(e.Request())
 	if err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(scheme, "Bearer") || jwt == "" {
+	if scheme != schemeBearer || jwt == "" {
 		return nil, errAuthRequired("MissingJwt", "missing jwt")
+	}
+	// This gives the reference's answer to a bad token. What follows is older,
+	// stricter about types, and reads the claims the handlers go by.
+	if _, err := parseServiceToken(jwt, lxm); err != nil {
+		return nil, err
 	}
 	parts := strings.Split(jwt, ".")
 	if len(parts) != 3 {
@@ -298,33 +351,64 @@ func (s *Server) verifyServiceAuth(e echo.Context, lxm string) (*serviceAuthClai
 	if claims.Lxm != lxm {
 		return nil, errAuthRequired("BadJwtLexiconMethod", "bad jwt lexicon method (\"lxm\"). must match: %s", lxm)
 	}
+	// Cheap checks first, as in validateServiceAuth: an alg no issuer key can
+	// have, or an issuer that is not a lowercase DID, is refused unresolved.
+	if header.Alg != "ES256" && header.Alg != "ES256K" {
+		return nil, errAuthRequired("BadJwtSignature", "could not verify jwt signature")
+	}
 	did, frag, _ := strings.Cut(claims.Iss, "#")
+	if validServiceAuthIssuer(did) != nil {
+		return nil, errAuthRequired("BadJwtIss", "jwt iss is not a valid did")
+	}
 	keyID := "atproto"
 	if frag == "atproto_labeler" {
 		keyID = "atproto_label"
 	}
 	input := []byte(parts[0] + "." + parts[1])
-	for _, fresh := range []bool{false, true} {
+	key := func(fresh bool) (atcrypto.PublicKey, error) {
 		doc, err := s.fetchDidDoc(ctx, did, fresh)
-		if err != nil {
+		if limited := tooManyFetches(err); limited != nil {
+			return nil, limited
+		} else if errors.Is(err, gttp.ErrResponseTooLarge) {
+			return nil, fmt.Errorf("resolving the issuer of a service token: %w", err) // a 500, as in the reference
+		} else if err != nil {
 			return nil, errAuthRequired("", "could not resolve iss did")
 		}
 		didKey, ok := didDocKey(doc, keyID)
 		if !ok {
 			return nil, errAuthRequired("", "missing or bad key in did doc")
 		}
-		pub, err := atcrypto.ParsePublicDIDKey(didKey)
+		pub, err := space.ParseDIDKey(didKey)
 		if err != nil {
 			return nil, errAuthRequired("", "missing or bad key in did doc")
 		}
-		if alg, _ := space.JWTAlg(pub); alg != header.Alg {
-			return nil, errAuthRequired("BadJwtSignature", "jwt signature does not match jwt issuer")
+		return pub, nil
+	}
+	// As in verifyServiceAuthSignature: the cached key first, then, once and
+	// within serviceAuthRefresh's bound, a freshly fetched one if it differs.
+	// An alg that does not match the cached key also gets the retry, since the
+	// issuer may have rotated to a key on the other curve.
+	pub, err := key(false)
+	if err != nil {
+		return nil, err
+	}
+	mismatch := verifyServiceAuthWithKey(pub, header.Alg, input, sig)
+	if mismatch == nil {
+		return &claims, nil
+	}
+	if s.serviceAuthRefresh.take(did, time.Now()) {
+		fresh, err := key(true)
+		if err != nil {
+			return nil, err
 		}
-		if pub.HashAndVerifyLenient(input, sig) == nil {
+		if !fresh.Equal(pub) {
+			mismatch = verifyServiceAuthWithKey(fresh, header.Alg, input, sig)
+		}
+		if mismatch == nil {
 			return &claims, nil
 		}
 	}
-	return nil, errAuthRequired("BadJwtSignature", "jwt signature does not match jwt issuer")
+	return nil, mismatch
 }
 
 // resolveServiceEndpoint resolves a service identifier (a DID with an
@@ -368,7 +452,7 @@ func (s *Server) resolveNotifyTarget(ctx context.Context, iss, service, lxm stri
 	if err != nil {
 		return nil, err
 	}
-	return &notifyTarget{endpoint: strings.TrimRight(ep, "/"), headers: map[string]string{"Authorization": "Bearer " + tok}}, nil
+	return &notifyTarget{endpoint: ep, headers: map[string]string{"Authorization": "Bearer " + tok}}, nil
 }
 
 var errNoTarget = fmt.Errorf("could not resolve target")

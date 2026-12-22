@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // seedLocalIdentity makes the passport resolve acct's handle to its DID and
@@ -18,28 +20,31 @@ import (
 // does for a locally hosted account.
 func seedLocalIdentity(t *testing.T, s *Server, acct *testAccount) {
 	t.Helper()
-	k, err := atcrypto.ParsePrivateBytesK256(acct.SigningKey)
+	k, err := atcrypto.ParsePrivateK256(acct.SigningKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := k.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := k.PublicKey()
 	cache := identity.NewMemCache(10)
 	if err := cache.PutDid(acct.Handle, acct.Did); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.PutDoc(acct.Did, &identity.DidDoc{
+	doc := &identity.DidDoc{
 		Id:          acct.Did,
 		AlsoKnownAs: []string{"at://" + acct.Handle},
 		VerificationMethods: []identity.DidDocVerificationMethod{{
 			Id: acct.Did + "#atproto", Type: "Multikey", Controller: acct.Did, PublicKeyMultibase: pub.Multibase(),
 		}},
-	}); err != nil {
+	}
+	if err := cache.PutDoc(acct.Did, doc); err != nil {
 		t.Fatal(err)
 	}
-	s.passport = identity.NewPassport(nil, cache)
+	// A signature that fails is tried again with a fresh document.
+	plc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(doc)
+	}))
+	t.Cleanup(plc.Close)
+	s.passport = identity.NewPassport(nil, cache, identity.WithPlcURL(plc.URL))
 }
 
 // A createAccount service token for a DID this PDS already hosts must not
@@ -94,7 +99,7 @@ func TestCreateAccountRefusesExistingDid(t *testing.T) {
 				t.Fatalf("account changed: email %q handle %q", after.Email, after.Handle)
 			}
 			var sessions int64
-			if err := s.db.Client().Model(&models.Token{}).Where("did = ?", victim.Did).Count(&sessions).Error; err != nil {
+			if err := s.db.Client().Model(&models.Session{}).Where("did = ?", victim.Did).Count(&sessions).Error; err != nil {
 				t.Fatal(err)
 			}
 			if sessions != 0 {
@@ -125,7 +130,8 @@ func TestGetServiceAuthRefusesSelfCreateAccount(t *testing.T) {
 			c.Set("scopes", scopes)
 		}
 		if err := s.authorizeEndpoint(c, s.handleServerGetServiceAuth); err != nil {
-			t.Fatalf("getServiceAuth: %v", err)
+			c.Echo().HTTPErrorHandler = xrpc.ErrorHandler
+			c.Error(err)
 		}
 		return rec.Code
 	}

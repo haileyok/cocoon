@@ -14,12 +14,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/xrpc"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/cidutil"
+	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/metrics"
+	acomatproto "github.com/jcalabro/atmos/api/comatproto"
 	"github.com/labstack/echo/v4"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
@@ -166,14 +168,46 @@ func TestPersistRunsAfterPersist(t *testing.T) {
 	var calls atomic.Int32
 	p.AfterPersist = func() { calls.Add(1) }
 	for range 2 {
-		if err := p.Persist(t.Context(), &events.XRPCStreamEvent{
-			RepoAccount: &atproto.SyncSubscribeRepos_Account{Did: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", Active: true},
+		if err := p.Persist(t.Context(), &firehose.Event{
+			RepoAccount: &acomatproto.SyncSubscribeRepos_Account{DID: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", Active: true},
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("AfterPersist ran %d times, want 2", calls.Load())
+	}
+}
+
+// Events stored together are one update: AfterPersist runs once per batch,
+// after every event in it has been broadcast.
+func TestPersistRunsAfterPersistOncePerBatch(t *testing.T) {
+	s := newTestServer(t)
+	p, err := NewDbPersister(s.db.Client(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var broadcast []string
+	p.Broadcast = func(e *firehose.Event) { broadcast = append(broadcast, e.RepoAccount.DID) }
+	var calls atomic.Int32
+	p.AfterPersist = func() {
+		calls.Add(1)
+		if len(broadcast) != 2 {
+			t.Errorf("AfterPersist ran after %d of 2 broadcasts", len(broadcast))
+		}
+	}
+	events := []*firehose.Event{
+		{RepoAccount: &acomatproto.SyncSubscribeRepos_Account{DID: "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", Active: true}},
+		{RepoAccount: &acomatproto.SyncSubscribeRepos_Account{DID: "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb", Active: true}},
+	}
+	if err := p.persistWith(t.Context(), func(*db.DB) error { return nil }, events...); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("AfterPersist ran %d times for one batch, want 1", calls.Load())
+	}
+	if fmt.Sprint(broadcast) != "[did:plc:aaaaaaaaaaaaaaaaaaaaaaaa did:plc:bbbbbbbbbbbbbbbbbbbbbbbb]" {
+		t.Fatalf("broadcast %v, want both events in order", broadcast)
 	}
 }
 
@@ -185,9 +219,9 @@ func TestRequestCrawlResult(t *testing.T) {
 		want string
 	}{
 		{"ok", nil, "success"},
-		{"bad_request", &xrpc.Error{StatusCode: 400}, "4xx"},
-		{"rate_limited", &xrpc.Error{StatusCode: 429}, "429"},
-		{"server_error", &xrpc.Error{StatusCode: 502}, "5xx"},
+		{"bad_request", &xrpcclient.Error{StatusCode: 400}, "4xx"},
+		{"rate_limited", &xrpcclient.Error{StatusCode: 429}, "429"},
+		{"server_error", &xrpcclient.Error{StatusCode: 502}, "5xx"},
 		{"refused", fmt.Errorf("request failed: %w", refused), "conn_refused"},
 		{"timeout", fmt.Errorf("request failed: %w", context.DeadlineExceeded), "timeout"},
 	} {
@@ -315,7 +349,7 @@ func TestS3RequestsAreCounted(t *testing.T) {
 
 	host := outbound.HostLabel(srv.URL)
 	before := outboundCount(outbound.ServiceS3, host, "GET", "2xx")
-	body, err := s.getS3Blob(t.Context(), did, mustCid(t, cstr))
+	body, err := s.getS3Blob(t.Context(), did, cidutil.KeyOf(mustCid(t, cstr)))
 	if err != nil {
 		t.Fatal(err)
 	}

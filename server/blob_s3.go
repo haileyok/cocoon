@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -28,8 +29,8 @@ import (
 	"github.com/aws/smithy-go"
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/haileyok/cocoon/internal/cidutil"
 	"github.com/haileyok/cocoon/internal/outbound"
-	"github.com/ipfs/go-cid"
 	"gorm.io/gorm"
 )
 
@@ -146,14 +147,14 @@ func s3DeleteOptions(o *s3.Options) {
 	})
 }
 
-// s3BodyHashMiddleware computes Content-MD5 and the SigV4 SHA-256 payload hash
-// in a single pass over a seekable PutObject stream before retries, matching
-// SDK v1's computeBodyHashes.
-type s3BodyHashMiddleware struct{}
+// s3BodyHashMiddleware sets Content-MD5 and the SigV4 SHA-256 payload hash before
+// retries, matching SDK v1's computeBodyHashes. Unless they are known, it computes them
+// in a single pass over a seekable stream.
+type s3BodyHashMiddleware struct{ md5, sha256 []byte }
 
 func (*s3BodyHashMiddleware) ID() string { return "CocoonS3BodyHash" }
 
-func (*s3BodyHashMiddleware) HandleBuild(
+func (m *s3BodyHashMiddleware) HandleBuild(
 	ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler,
 ) (middleware.BuildOutput, middleware.Metadata, error) {
 	req, ok := in.Request.(*smithyhttp.Request)
@@ -164,19 +165,22 @@ func (*s3BodyHashMiddleware) HandleBuild(
 		if !req.IsStreamSeekable() {
 			return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("unseekable stream is not supported for computing body hashes")
 		}
-		md5Sum := md5.New()
-		shaSum := sha256.New()
-		if _, err := io.Copy(io.MultiWriter(md5Sum, shaSum), stream); err != nil {
-			return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("computing body hashes: %w", err)
-		}
-		if err := req.RewindStream(); err != nil {
-			return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("rewinding stream after computing body hashes: %w", err)
+		md5Sum, shaSum := m.md5, m.sha256
+		if md5Sum == nil || shaSum == nil {
+			md5Hash, shaHash := md5.New(), sha256.New()
+			if _, err := io.Copy(io.MultiWriter(md5Hash, shaHash), stream); err != nil {
+				return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("computing body hashes: %w", err)
+			}
+			if err := req.RewindStream(); err != nil {
+				return middleware.BuildOutput{}, middleware.Metadata{}, fmt.Errorf("rewinding stream after computing body hashes: %w", err)
+			}
+			md5Sum, shaSum = md5Hash.Sum(nil), shaHash.Sum(nil)
 		}
 		if req.Header.Get("Content-Md5") == "" {
-			req.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(md5Sum.Sum(nil)))
+			req.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(md5Sum))
 		}
 		if v4.GetPayloadHash(ctx) == "" {
-			ctx = v4.SetPayloadHash(ctx, hex.EncodeToString(shaSum.Sum(nil)))
+			ctx = v4.SetPayloadHash(ctx, hex.EncodeToString(shaSum))
 		}
 	}
 	return next.HandleBuild(ctx, in)
@@ -185,26 +189,32 @@ func (*s3BodyHashMiddleware) HandleBuild(
 // s3PutObjectOptions restores SDK v1's single-pass Content-MD5 and signed
 // SHA-256 payload hashing over both HTTP and HTTPS without aws-chunked
 // encoding or optional CRC32 headers.
-func s3PutObjectOptions(o *s3.Options) {
-	o.APIOptions = append(o.APIOptions,
-		func(stack *middleware.Stack) error {
-			if err := stack.Build.Add(&s3BodyHashMiddleware{}, middleware.Before); err != nil {
+func s3PutObjectOptions(o *s3.Options) { s3PutHashed(nil, nil)(o) }
+
+// s3PutHashed is s3PutObjectOptions for a body whose hashes are known: it is only read
+// to be sent. S3 refuses a body that has others.
+func s3PutHashed(md5, sha256 []byte) func(*s3.Options) {
+	return func(o *s3.Options) {
+		o.APIOptions = append(o.APIOptions,
+			func(stack *middleware.Stack) error {
+				if err := stack.Build.Add(&s3BodyHashMiddleware{md5: md5, sha256: sha256}, middleware.Before); err != nil {
+					return err
+				}
+				m := &v4.ComputePayloadSHA256{}
+				_, err := stack.Finalize.Swap(m.ID(), m)
 				return err
-			}
-			m := &v4.ComputePayloadSHA256{}
-			_, err := stack.Finalize.Swap(m.ID(), m)
-			return err
-		},
-	)
+			},
+		)
+	}
 }
 
-func s3BlobKey(did string, c cid.Cid) string {
+func s3BlobKey(did string, c cidutil.Key) string {
 	return fmt.Sprintf("blobs/%s/%s", did, c.String())
 }
 
 // Both public and Space writes call this after checking the last reference.
 // Report whether the outer transaction should queue an S3 delete on commit.
-func deleteUnreferencedBlob(tx *gorm.DB, did string, c cid.Cid) (bool, error) {
+func deleteUnreferencedBlob(tx *gorm.DB, did string, c cidutil.Key) (bool, error) {
 	if err := tx.Exec("DELETE FROM blob_parts WHERE blob_id IN (SELECT id FROM blobs WHERE did = ? AND cid = ? AND ref_count <= 0)", did, c.Bytes()).Error; err != nil {
 		return false, err
 	}
@@ -232,7 +242,7 @@ type s3PendingDeletes struct {
 	keys map[string]int
 }
 
-func (p *s3PendingDeletes) add(did string, cids []cid.Cid, n int) {
+func (p *s3PendingDeletes) add(did string, cids []cidutil.Key, n int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.keys == nil {
@@ -246,7 +256,7 @@ func (p *s3PendingDeletes) add(did string, cids []cid.Cid, n int) {
 	}
 }
 
-func (p *s3PendingDeletes) has(did string, c cid.Cid) bool {
+func (p *s3PendingDeletes) has(did string, c cidutil.Key) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.keys[s3BlobKey(did, c)] > 0
@@ -261,7 +271,7 @@ var s3DeleteSettle = 30 * time.Second
 //
 // The caller holds the account write lock, as uploadBlob does when it checks
 // for a pending delete, so an upload can't slip in before the keys are marked.
-func (s *Server) queueS3Deletes(did string, cids []cid.Cid) {
+func (s *Server) queueS3Deletes(did string, cids []cidutil.Key) {
 	if len(cids) == 0 || s.s3Config == nil || !s.s3Config.BlobstoreEnabled {
 		return
 	}
@@ -297,7 +307,15 @@ func (s *Server) queueS3Deletes(did string, cids []cid.Cid) {
 
 // deleteS3Blobs reports whether S3 answered every request, even with an
 // error. A request that got no answer may still be applied.
-func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cid.Cid) bool {
+func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cidutil.Key) bool {
+	keys := make([]string, len(cids))
+	for i, c := range cids {
+		keys[i] = s3BlobKey(did, c)
+	}
+	return s.deleteS3Objects(ctx, did, keys)
+}
+
+func (s *Server) deleteS3Objects(ctx context.Context, did string, keys []string) bool {
 	logger := s.logger.With("did", did)
 	svc, err := s.s3Client(ctx)
 	if err != nil {
@@ -305,10 +323,10 @@ func (s *Server) deleteS3Blobs(ctx context.Context, did string, cids []cid.Cid) 
 		return true
 	}
 	answered := true
-	for batch := range slices.Chunk(cids, 500) {
+	for batch := range slices.Chunk(keys, 500) {
 		objects := make([]types.ObjectIdentifier, len(batch))
-		for i, c := range batch {
-			objects[i] = types.ObjectIdentifier{Key: aws.String(s3BlobKey(did, c))}
+		for i, key := range batch {
+			objects[i] = types.ObjectIdentifier{Key: aws.String(key)}
 		}
 		batchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		out, err := svc.DeleteObjects(batchCtx, &s3.DeleteObjectsInput{
@@ -349,13 +367,16 @@ func isS3NoSuchKey(err error) bool {
 // by the cid (blobs/{did}/{cid}/{name}), so if the flat key doesn't exist we
 // fall back to the first object under that prefix. The caller must close the
 // returned body. A missing blob yields a NoSuchKey error (see isS3NoSuchKey).
-func (s *Server) getS3Blob(ctx context.Context, did string, c cid.Cid) (io.ReadCloser, error) {
+func (s *Server) getS3Blob(ctx context.Context, did string, c cidutil.Key) (io.ReadCloser, error) {
+	return s.getS3Object(ctx, s3BlobKey(did, c))
+}
+
+func (s *Server) getS3Object(ctx context.Context, key string) (io.ReadCloser, error) {
 	svc, err := s.s3Client(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	key := s3BlobKey(did, c)
 	out, err := svc.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: aws.String(key)})
 	if err == nil {
 		return out.Body, nil
@@ -364,19 +385,59 @@ func (s *Server) getS3Blob(ctx context.Context, did string, c cid.Cid) (io.ReadC
 		return nil, err
 	}
 
-	list, lerr := svc.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-		Bucket:  aws.String(s.s3Config.Bucket),
-		Prefix:  aws.String(key + "/"),
-		MaxKeys: aws.Int32(1),
-	})
-	if lerr != nil || len(list.Contents) == 0 || list.Contents[0].Key == nil {
+	nested, lerr := s.nestedS3Key(ctx, svc, key)
+	if lerr != nil || nested == nil {
 		// report the original miss, not the listing outcome
 		return nil, err
 	}
 
-	out, err = svc.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: list.Contents[0].Key})
+	out, err = svc.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.s3Config.Bucket), Key: nested})
 	if err != nil {
 		return nil, err
 	}
 	return out.Body, nil
+}
+
+// nestedS3Key finds a blob that is a file inside the directory key, or nil.
+func (s *Server) nestedS3Key(ctx context.Context, svc *s3.Client, key string) (*string, error) {
+	list, err := svc.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:  aws.String(s.s3Config.Bucket),
+		Prefix:  aws.String(key + "/"),
+		MaxKeys: aws.Int32(1),
+	})
+	if err != nil || len(list.Contents) == 0 {
+		return nil, err
+	}
+	return list.Contents[0].Key, nil
+}
+
+// moveS3Blob renames a blob's file. It is no error if there is none: it may
+// have been moved already.
+func (s *Server) moveS3Blob(ctx context.Context, from, to string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	svc, err := s.s3Client(ctx)
+	if err != nil {
+		return err
+	}
+	bucket := s.s3Config.Bucket
+	move := func(from string) error {
+		source := (&url.URL{Path: bucket + "/" + from}).EscapedPath()
+		if _, err := svc.CopyObject(ctx, &s3.CopyObjectInput{Bucket: &bucket, CopySource: &source, Key: &to}); err != nil {
+			return err
+		}
+		_, err := svc.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: &from})
+		return err
+	}
+	err = move(from)
+	if isS3NoSuchKey(err) {
+		var nested *string
+		if nested, err = s.nestedS3Key(ctx, svc, from); err == nil && nested != nil {
+			err = move(*nested)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("moving a blob on S3: %w", err)
+	}
+	return nil
 }

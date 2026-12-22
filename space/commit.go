@@ -3,7 +3,7 @@ package space
 import (
 	"crypto/hmac"
 
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
 )
 
 // CommitVersion is the only commit version this package understands.
@@ -37,7 +37,7 @@ type Commit struct {
 type RecordRef struct {
 	Collection string
 	Rkey       string
-	Cid        cid.Cid
+	Cid        cbor.CID
 }
 
 // RepoOp is one oplog entry: a create has no Prev, a delete no Cid, an update
@@ -45,8 +45,8 @@ type RecordRef struct {
 type RepoOp struct {
 	Collection string
 	Rkey       string
-	Cid        *cid.Cid
-	Prev       *cid.Cid
+	Cid        *cbor.CID
+	Prev       *cbor.CID
 }
 
 // FormatRecordPath is "{collection}/{rkey}".
@@ -55,7 +55,7 @@ func FormatRecordPath(collection, rkey string) string { return collection + "/" 
 // FormatSetHashElement is the element a record contributes to its repo's set
 // hash: "{collection}/{rkey}/{cid}". It stays injective because the outer two
 // fields (an NSID and a base32 CID) never contain a slash.
-func FormatSetHashElement(collection, rkey string, c cid.Cid) string {
+func FormatSetHashElement(collection, rkey string, c cbor.CID) string {
 	return FormatRecordPath(collection, rkey) + "/" + c.String()
 }
 
@@ -85,12 +85,12 @@ func RepoCommitFromRecords(records []RecordRef) *RepoCommit {
 	return r
 }
 
-func (r *RepoCommit) Add(collection, rkey string, c cid.Cid) *RepoCommit {
+func (r *RepoCommit) Add(collection, rkey string, c cbor.CID) *RepoCommit {
 	r.SetHash.Add(FormatSetHashElement(collection, rkey, c))
 	return r
 }
 
-func (r *RepoCommit) Remove(collection, rkey string, c cid.Cid) *RepoCommit {
+func (r *RepoCommit) Remove(collection, rkey string, c cbor.CID) *RepoCommit {
 	r.SetHash.Remove(FormatSetHashElement(collection, rkey, c))
 	return r
 }

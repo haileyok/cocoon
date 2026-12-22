@@ -9,8 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/labstack/echo/v4"
 )
 
@@ -80,43 +79,39 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 		if err := s.handleCreateRecord(c); err != nil {
 			t.Fatalf("handleCreateRecord: %v", err)
 		}
-		if rec.Code != http.StatusBadRequest {
+		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("taken-down account write should be refused, got %d: %s", rec.Code, rec.Body.String())
 		}
 
 		// its repo is hidden from ordinary reads
-		c, rec = newRequestContext(http.MethodGet, "/xrpc/com.atproto.sync.getRepoStatus?did="+url.QueryEscape(acct.Did), "", nil)
-		handler := s.handleRepoReadMiddleware(s.handleSyncGetRepoStatus)
+		c, rec = newRequestContext(http.MethodGet, "/xrpc/com.atproto.sync.listBlobs?did="+url.QueryEscape(acct.Did), "", nil)
+		handler := s.handleRepoReadMiddleware(s.handleSyncListBlobs)
 		if err := handler(c); err != nil {
-			t.Fatalf("getRepoStatus: %v", err)
+			t.Fatalf("listBlobs: %v", err)
 		}
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("taken-down repo read should be refused, got %d: %s", rec.Code, rec.Body.String())
 		}
 
-		// but an admin can still read it, on sync and repo read paths alike
-		for _, target := range []string{
-			"/xrpc/com.atproto.sync.getRepoStatus?did=" + url.QueryEscape(acct.Did),
-			"/xrpc/com.atproto.repo.describeRepo?repo=" + url.QueryEscape(acct.Did),
-		} {
-			c, rec = newRequestContext(http.MethodGet, target, "", nil)
-			c.Request().SetBasicAuth("admin", s.config.AdminPassword)
-			reached := false
-			handler = s.handleRepoReadMiddleware(func(e echo.Context) error { reached = true; return e.NoContent(http.StatusOK) })
+		// but an admin can still read it, on repo read paths too
+		for password, want := range map[string]int{s.config.AdminPassword: http.StatusOK, "wrong": http.StatusBadRequest} {
+			c, rec = newRequestContext(http.MethodGet, "/xrpc/com.atproto.repo.listRecords?collection=app.bsky.feed.post&repo="+url.QueryEscape(acct.Did), "", nil)
+			c.Request().SetBasicAuth("admin", password)
+			if err := s.handleRepoReadMiddleware(s.handleListRecords)(c); err != nil {
+				t.Fatalf("admin read: %v", err)
+			}
+			if rec.Code != want {
+				t.Fatalf("admin listRecords with password %q: %d %s, want %d", password, rec.Code, rec.Body.String(), want)
+			}
+		}
+		for password, want := range map[string]int{s.config.AdminPassword: http.StatusOK, "wrong": http.StatusUnauthorized} {
+			c, rec = newRequestContext(http.MethodGet, "/xrpc/com.atproto.sync.listBlobs?did="+url.QueryEscape(acct.Did), "", nil)
+			c.Request().SetBasicAuth("admin", password)
 			if err := handler(c); err != nil {
-				t.Fatalf("admin read %s: %v", target, err)
+				t.Fatalf("admin read: %v", err)
 			}
-			if !reached || rec.Code != http.StatusOK {
-				t.Fatalf("admin read of %s should be allowed, got %d: %s", target, rec.Code, rec.Body.String())
-			}
-			// a wrong admin password is still refused
-			c, rec = newRequestContext(http.MethodGet, target, "", nil)
-			c.Request().SetBasicAuth("admin", "wrong")
-			if err := s.handleRepoReadMiddleware(func(e echo.Context) error { return e.NoContent(http.StatusOK) })(c); err != nil {
-				t.Fatal(err)
-			}
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("bad admin read of %s should be refused, got %d", target, rec.Code)
+			if rec.Code != want {
+				t.Fatalf("admin read with password %q: %d %s, want %d", password, rec.Code, rec.Body.String(), want)
 			}
 		}
 
@@ -168,12 +163,13 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 		if err != nil {
 			t.Fatalf("new persister: %v", err)
 		}
-		s.evtman = events.NewEventManager(persister)
+		s.evtpersister = persister
+		s.evtman = firehose.NewEventManager(persister)
 		acct := s.createTestAccount(t, "bob.pds.test")
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		evts, _, err := s.evtman.Subscribe(ctx, "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+		evts, _, err := s.evtman.Subscribe(ctx, "test", func(*firehose.Event) bool { return true }, nil)
 		if err != nil {
 			t.Fatalf("subscribe: %v", err)
 		}
@@ -205,19 +201,6 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 		waitAccountEvent(t, evts, acct.Did, true, "")
 	})
 
-	t.Run("record and blob subjects unsupported", func(t *testing.T) {
-		s := newTestServer(t)
-		for _, subject := range []string{
-			`{"$type": "com.atproto.admin.defs#recordRef", "uri": "at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/3jxyzabcdef"}`,
-			`{"$type": "com.atproto.admin.defs#blobRef", "did": "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa", "cid": "bafyreicdd"}`,
-		} {
-			code, body := adminCall(t, s, http.MethodPost, "/xrpc/com.atproto.admin.updateSubjectStatus", `{"subject": `+subject+`}`)
-			if code != http.StatusBadRequest && code != http.StatusNotImplemented {
-				t.Fatalf("subject %s: expected 400/501, got %d: %s", subject, code, body)
-			}
-		}
-	})
-
 	t.Run("unauthenticated admin request refused", func(t *testing.T) {
 		s := newTestServer(t)
 		s.createTestAccount(t, "carol.pds.test")
@@ -237,7 +220,7 @@ func TestAdminUpdateSubjectStatus(t *testing.T) {
 }
 
 // waitAccountEvent reads events until an #account event for did appears.
-func waitAccountEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent, did string, active bool, status string) {
+func waitAccountEvent(t *testing.T, evts <-chan *firehose.Event, did string, active bool, status string) {
 	t.Helper()
 	deadline := time.After(2 * time.Second)
 	for {
@@ -249,16 +232,16 @@ func waitAccountEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent, did str
 				continue
 			}
 			acct := ev.RepoAccount
-			if acct.Did != did {
+			if acct.DID != did {
 				continue
 			}
 			if acct.Active != active {
 				t.Fatalf("#account event active=%t, want %t", acct.Active, active)
 			}
-			if status == "" && acct.Status != nil && *acct.Status != "" {
-				t.Fatalf("#account event status=%q, want none", *acct.Status)
+			if status == "" && acct.Status.HasVal() && acct.Status.Val() != "" {
+				t.Fatalf("#account event status=%q, want none", acct.Status.Val())
 			}
-			if status != "" && (acct.Status == nil || *acct.Status != status) {
+			if status != "" && (!acct.Status.HasVal() || acct.Status.Val() != status) {
 				t.Fatalf("#account event status=%v, want %q", acct.Status, status)
 			}
 			return
@@ -266,4 +249,32 @@ func waitAccountEvent(t *testing.T, evts <-chan *events.XRPCStreamEvent, did str
 	}
 }
 
-var _ = atproto.SyncSubscribeRepos_Account{}
+// TestAdminUpdateSubjectStatusUnknownDid: as in the reference, taking down what
+// isn't here is no error, and deactivating it is. Neither is announced.
+func TestAdminUpdateSubjectStatusUnknownDid(t *testing.T) {
+	const subject = `"subject":{"$type":"com.atproto.admin.defs#repoRef","did":"did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"}`
+	const notFound = `{"error":"InvalidRequest","message":"Account not found"}`
+	for status, want := range map[string]string{
+		`,"takedown":{"applied":true,"ref":"spam"}`: "",
+		`,"takedown":{"applied":false}`:             "",
+		`,"deactivated":{"applied":true}`:           notFound,
+		`,"deactivated":{"applied":false}`:          notFound,
+		``:                                          "",
+	} {
+		t.Run(status, func(t *testing.T) {
+			s := newTestServer(t)
+			s.evtman = s.newTestEvtman(t)
+			wantCode := 400
+			if want == "" {
+				wantCode, want = 200, "{"+subject+status+"}"
+			}
+			code, resp := adminCall(t, s, http.MethodPost, "/xrpc/com.atproto.admin.updateSubjectStatus", "{"+subject+status+"}")
+			if code != wantCode || !sameBody(resp, want) {
+				t.Fatalf("got %d %s, want %d %s", code, resp, wantCode, want)
+			}
+			if types := eventTypesFor(t, s, "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"); len(types) != 0 {
+				t.Fatalf("unknown subject emitted events: %v", types)
+			}
+		})
+	}
+}

@@ -5,15 +5,15 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos/cbor"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // Ported from packages/space/tests/repo-commit.test.ts.
 
 var (
-	cidA = cid.MustParse("bafyreidefdycgbfy3oglcb6ism3eqhyp5llsrpzxjsuac2gsy4mtrtx244")
-	cidB = cid.MustParse("bafyreidpw4cbv6gr4ukh33z23pvvrpr3wi4gnpmi4doamlsl3sa4rgri2a")
+	cidA = mustCID("bafyreidefdycgbfy3oglcb6ism3eqhyp5llsrpzxjsuac2gsy4mtrtx244")
+	cidB = mustCID("bafyreidpw4cbv6gr4ukh33z23pvvrpr3wi4gnpmi4doamlsl3sa4rgri2a")
 )
 
 var testCtx = CommitCtx{
@@ -22,9 +22,17 @@ var testCtx = CommitCtx{
 	Rev:   "3kbcq3p7ad400",
 }
 
-func newK256(t *testing.T) *atcrypto.PrivateKeyK256 {
+func mustCID(s string) cbor.CID {
+	c, err := cbor.ParseCIDString(s)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+func newK256(t *testing.T) *atcrypto.K256PrivateKey {
 	t.Helper()
-	k, err := atcrypto.GeneratePrivateKeyK256()
+	k, err := atcrypto.GenerateK256()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,10 +41,7 @@ func newK256(t *testing.T) *atcrypto.PrivateKeyK256 {
 
 func didKeyOf(t *testing.T, k atcrypto.PrivateKey) string {
 	t.Helper()
-	pub, err := k.PublicKey()
-	if err != nil {
-		t.Fatal(err)
-	}
+	pub := k.PublicKey()
 	return pub.DIDKey()
 }
 
@@ -169,7 +174,7 @@ func TestCommitVectors(t *testing.T) {
 	for i, v := range loadVectors(t).Commits {
 		var recs []RecordRef
 		for _, r := range v.Records {
-			recs = append(recs, RecordRef{r.Collection, r.Rkey, cid.MustParse(r.Cid)})
+			recs = append(recs, RecordRef{r.Collection, r.Rkey, mustCID(r.Cid)})
 		}
 		repo := RepoCommitFromRecords(recs)
 		c := repo.ToCommit(v.Ctx)

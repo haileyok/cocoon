@@ -4,18 +4,12 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"time"
 
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/util"
 	"github.com/haileyok/cocoon/internal/helpers"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
-	"github.com/ipfs/go-cid"
-	"golang.org/x/crypto/bcrypt"
+	"github.com/jcalabro/atmos"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 // agentEmailDomain is the placeholder domain for agent account emails. It is
@@ -70,7 +64,7 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 	logger := s.logger.With("name", "CreateAgent")
 
 	handle := strings.ToLower(strings.TrimSpace(args.Handle))
-	if _, err := syntax.ParseHandle(handle); err != nil {
+	if _, err := atmos.ParseHandle(handle); err != nil {
 		return nil, fmt.Errorf("invalid handle: %w", err)
 	}
 
@@ -86,6 +80,12 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 		return nil, err
 	}
 
+	unlock, err := s.handleLocks.lock(ctx, handle)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	// The handle must be free here, like createAccount.
 	if actor, err := s.getActorByHandle(ctx, handle); err == nil && actor.Did != "" {
 		return nil, fmt.Errorf("handle not available: %s", handle)
@@ -96,75 +96,24 @@ func (s *Server) CreateAgent(ctx context.Context, args CreateAgentArgs) (*Create
 	}
 
 	// A random password the agent never needs (it signs in via OAuth).
-	password := fmt.Sprintf("%s-%s", helpers.RandomVarchar(12), helpers.RandomVarchar(12))
-	hashed, err := bcrypt.GenerateFromPassword([]byte(password), 10)
+	pw := fmt.Sprintf("%s-%s", helpers.RandomVarchar(12), helpers.RandomVarchar(12))
+	hashed, err := s.passwords.Hash(ctx, "", pw)
 	if err != nil {
 		return nil, err
 	}
 
-	k, err := atcrypto.GeneratePrivateKeyK256()
+	repo, _, err := s.signUp(ctx, &signup{
+		handle:         handle,
+		email:          email,
+		passwordHash:   hashed,
+		recoveryKey:    recovery,
+		alsoKnownAs:    extraAka,
+		agent:          true,
+		agentPrincipal: args.Principal,
+	})
 	if err != nil {
+		logger.Error("error creating agent account", "error", err)
 		return nil, err
 	}
-
-	kemKey, kemDidKey, err := newKemKey()
-	if err != nil {
-		return nil, err
-	}
-
-	did, op, err := s.plcClient.CreateDID(k, kemDidKey, recovery, handle, extraAka...)
-	if err != nil {
-		logger.Error("error creating plc operation", "error", err)
-		return nil, err
-	}
-	if err := s.plcClient.SendOperation(ctx, did, op); err != nil {
-		logger.Error("error sending plc op", "error", err)
-		return nil, err
-	}
-
-	urepo := models.Repo{
-		Did:                   did,
-		CreatedAt:             time.Now(),
-		Email:                 email,
-		EmailVerificationCode: nil, // no email to verify
-		Password:              string(hashed),
-		SigningKey:            k.Bytes(),
-		KemKey:                kemKey.Bytes(),
-		Agent:                 true,
-	}
-	if args.Principal != "" {
-		urepo.AgentPrincipal = &args.Principal
-	}
-	actor := models.Actor{Did: did, Handle: handle}
-	if err := s.db.Create(ctx, &urepo, nil).Error; err != nil {
-		return nil, err
-	}
-	if err := s.db.Create(ctx, &actor, nil).Error; err != nil {
-		return nil, err
-	}
-
-	// Commit an empty repo head, like createAccount's genesis repo, so the
-	// first record write has a valid root to apply on.
-	if _, _, err := s.initializeGenesisRepo(ctx, did, urepo.SigningKey); err != nil {
-		return nil, fmt.Errorf("initializing genesis repo: %w", err)
-	}
-
-	// Announce the new identity and repo head on the firehose, like
-	// createAccount does for an active account.
-	if s.evtman != nil {
-		s.evtman.AddEvent(ctx, &events.XRPCStreamEvent{
-			RepoIdentity: &atproto.SyncSubscribeRepos_Identity{
-				Did:    did,
-				Handle: &handle,
-				Time:   time.Now().Format(util.ISO8601),
-			},
-		})
-		if root, err := cid.Cast(urepo.Root); err == nil {
-			if err := s.emitRepoSync(ctx, did, urepo.Rev, root); err != nil {
-				logger.Error("error emitting repo sync event", "error", err)
-			}
-		}
-	}
-
-	return &CreateAgentResult{Did: did, Handle: handle, Password: password}, nil
+	return &CreateAgentResult{Did: repo.Did, Handle: handle, Password: pw}, nil
 }

@@ -26,9 +26,10 @@ func (db *DB) ResetPassword(ctx context.Context, did, hash string, resetCode *st
 		if result.RowsAffected != 1 {
 			return gorm.ErrRecordNotFound
 		}
+		if err := tx.EndPasswordSessions(ctx, did); err != nil {
+			return err
+		}
 		for _, query := range []string{
-			"DELETE FROM tokens WHERE did = ?",
-			"DELETE FROM refresh_tokens WHERE did = ?",
 			"DELETE FROM oauth_tokens WHERE sub = ?",
 			"DELETE FROM oauth_authorization_requests WHERE sub = ?",
 		} {

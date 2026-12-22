@@ -14,8 +14,9 @@ import (
 	"strings"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/util"
+	"github.com/haileyok/cocoon/internal/httpclient"
+	"github.com/haileyok/cocoon/internal/untrusted"
+	"github.com/jcalabro/atmos"
 )
 
 // Handle resolution errors distinguish two outcomes so callers can tell
@@ -108,7 +109,7 @@ func parseHandleTXTRecords(recs []string) (string, error) {
 		if found != "" {
 			return "", fmt.Errorf("%w: handle could not be resolved via txt: multiple did records found", ErrHandleNotFound)
 		}
-		if _, err := syntax.ParseDID(did); err != nil {
+		if _, err := atmos.ParseDID(did); err != nil {
 			return "", fmt.Errorf("%w: handle could not be resolved via txt: invalid did in record", ErrHandleNotFound)
 		}
 		found = did
@@ -188,7 +189,7 @@ func ResolveHandleFromWellKnown(ctx context.Context, cli *http.Client, handle st
 
 	maybeDid := string(bytes.TrimSpace(b))
 
-	if _, err := syntax.ParseDID(maybeDid); err != nil {
+	if _, err := atmos.ParseDID(maybeDid); err != nil {
 		return "", fmt.Errorf("%w: handle could not be resolved via web: invalid did in document", ErrHandleNotFound)
 	}
 
@@ -196,7 +197,7 @@ func ResolveHandleFromWellKnown(ctx context.Context, cli *http.Client, handle st
 }
 
 func normalizeResolvableHandle(handle string) (string, error) {
-	parsed, err := syntax.ParseHandle(handle)
+	parsed, err := atmos.ParseHandle(handle)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrHandleNotFound, err)
 	}
@@ -208,7 +209,7 @@ func normalizeResolvableHandle(handle string) (string, error) {
 
 func resolveHandle(ctx context.Context, cli *http.Client, lookupTXT txtLookupFunc, handle string) (string, error) {
 	if cli == nil {
-		cli = util.RobustHTTPClient()
+		cli = httpclient.Robust()
 	}
 
 	normalized, err := normalizeResolvableHandle(handle)
@@ -305,7 +306,11 @@ func DidToDocUrl(plcURL, did string) (string, error) {
 		if len(host) > 253 || !webDidHostPattern.MatchString(host) {
 			return "", fmt.Errorf("invalid did:web %q", did)
 		}
-		return fmt.Sprintf("https://%s/.well-known/did.json", host), nil
+		// Hostnames are case-insensitive, so the host can't tell which
+		// casing was asked for; the reference's URL parsing lowercases it
+		// too. FetchDidDoc then requires the document's id to match the DID
+		// exactly, so at most one casing of a did:web resolves.
+		return fmt.Sprintf("https://%s/.well-known/did.json", strings.ToLower(host)), nil
 	} else {
 		return "", fmt.Errorf("did was not a supported did type")
 	}
@@ -322,9 +327,24 @@ func (e *FetchStatusError) Error() string {
 	return fmt.Sprintf("unable to find did doc at url. did: %s. url: %s", e.Did, e.URL)
 }
 
+// DidDocIdMismatchError reports a DID document whose id is not the DID it
+// was fetched for.
+type DidDocIdMismatchError struct {
+	Did string
+	Id  string
+}
+
+func (e *DidDocIdMismatchError) Error() string {
+	return fmt.Sprintf("did document id %q does not match did %q", e.Id, e.Did)
+}
+
+// FetchDidDoc fetches the DID document for did. As in the reference
+// resolver (packages/identity did/base-resolver.ts validateDidDoc), the
+// document's id must equal did exactly, with no normalization: a document
+// served for one DID is never accepted as another's.
 func FetchDidDoc(ctx context.Context, cli *http.Client, plcURL, did string) (*DidDoc, error) {
 	if cli == nil {
-		cli = util.RobustHTTPClient()
+		cli = httpclient.Robust()
 	}
 
 	ustr, err := DidToDocUrl(plcURL, did)
@@ -348,13 +368,16 @@ func FetchDidDoc(ctx context.Context, cli *http.Client, plcURL, did string) (*Di
 		return nil, &FetchStatusError{StatusCode: resp.StatusCode, Did: did, URL: ustr}
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := untrusted.Read(resp.Body)
 	if err != nil {
 		return nil, err
 	}
 	var diddoc DidDoc
-	if err := json.Unmarshal(body, &diddoc); err != nil {
+	if err := untrusted.Decode(ctx, len(body), func() error { return json.Unmarshal(body, &diddoc) }); err != nil {
 		return nil, err
+	}
+	if diddoc.Id != did {
+		return nil, &DidDocIdMismatchError{Did: did, Id: diddoc.Id}
 	}
 
 	return &diddoc, nil
@@ -362,7 +385,7 @@ func FetchDidDoc(ctx context.Context, cli *http.Client, plcURL, did string) (*Di
 
 func FetchDidData(ctx context.Context, cli *http.Client, plcURL, did string) (*DidData, error) {
 	if cli == nil {
-		cli = util.RobustHTTPClient()
+		cli = httpclient.Robust()
 	}
 
 	ustr := fmt.Sprintf("%s/%s/data", plcBase(plcURL), did)
@@ -393,7 +416,7 @@ func FetchDidData(ctx context.Context, cli *http.Client, plcURL, did string) (*D
 
 func FetchDidAuditLog(ctx context.Context, cli *http.Client, plcURL, did string) (DidAuditLog, error) {
 	if cli == nil {
-		cli = util.RobustHTTPClient()
+		cli = httpclient.Robust()
 	}
 
 	ustr := fmt.Sprintf("%s/%s/log/audit", plcBase(plcURL), did)
@@ -424,7 +447,7 @@ func FetchDidAuditLog(ctx context.Context, cli *http.Client, plcURL, did string)
 
 func ResolveService(ctx context.Context, cli *http.Client, plcURL, did string) (string, error) {
 	if cli == nil {
-		cli = util.RobustHTTPClient()
+		cli = httpclient.Robust()
 	}
 
 	diddoc, err := FetchDidDoc(ctx, cli, plcURL, did)

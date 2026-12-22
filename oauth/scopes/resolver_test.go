@@ -15,37 +15,36 @@ import (
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/atproto/atclient"
-	"github.com/bluesky-social/indigo/atproto/identity"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/untrusted"
+	"github.com/jcalabro/atmos"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
-func basePLCURL(t *testing.T, r *IndigoResolver) string {
+func basePLCURL(t *testing.T, r *LexiconResolver) string {
 	t.Helper()
-	cache, ok := r.dir.(*identity.CacheDirectory)
+	cache, ok := r.dir.(*cacheDirectory)
 	if !ok {
-		t.Fatalf("expected *identity.CacheDirectory, got %T", r.dir)
+		t.Fatalf("expected *cacheDirectory, got %T", r.dir)
 	}
-	base, ok := cache.Inner.(*identity.BaseDirectory)
+	base, ok := cache.Inner.(*baseDirectory)
 	if !ok {
-		t.Fatalf("expected *identity.BaseDirectory inner, got %T", cache.Inner)
+		t.Fatalf("expected *baseDirectory inner, got %T", cache.Inner)
 	}
 	return base.PLCURL
 }
 
-func TestNewIndigoResolverWithPLCURL(t *testing.T) {
-	r := NewIndigoResolverWithPLCURL("http://localhost:2582")
+func TestNewLexiconResolverWithPLCURL(t *testing.T) {
+	r := NewLexiconResolverWithPLCURL("http://localhost:2582")
 	if got := basePLCURL(t, r); got != "http://localhost:2582" {
 		t.Fatalf("PLCURL = %q, want %q", got, "http://localhost:2582")
 	}
 }
 
-func TestNewIndigoResolverWithPLCURLEmptyUsesDefault(t *testing.T) {
-	r := NewIndigoResolverWithPLCURL("")
-	if got := basePLCURL(t, r); got != identity.DefaultPLCURL {
-		t.Fatalf("PLCURL = %q, want %q", got, identity.DefaultPLCURL)
+func TestNewLexiconResolverWithPLCURLEmptyUsesDefault(t *testing.T) {
+	r := NewLexiconResolverWithPLCURL("")
+	if got := basePLCURL(t, r); got != DefaultPLCURL {
+		t.Fatalf("PLCURL = %q, want %q", got, DefaultPLCURL)
 	}
 }
 
@@ -110,7 +109,7 @@ func TestLexiconResolutionBlocksPrivateDestinations(t *testing.T) {
 					fmt.Fprintf(w, `{"id":%q,"service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":%q}]}`, did, "http://"+net.JoinHostPort(host, port))
 				}))
 				defer plc.Close()
-				r := NewIndigoResolverWithPLCURL(plc.URL)
+				r := NewLexiconResolverWithPLCURL(plc.URL)
 				r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
 				var err error
 				if kind == "space" {
@@ -130,9 +129,9 @@ func TestLexiconResolutionBlocksPrivateDestinations(t *testing.T) {
 
 func TestLexiconResolutionBlocksPrivateDIDWeb(t *testing.T) {
 	dns := lexiconTestDNS(t, "did:web:lexicon.example.com")
-	r := NewIndigoResolver()
+	r := NewLexiconResolver()
 	r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
-	base := r.dir.(*identity.CacheDirectory).Inner.(*identity.BaseDirectory)
+	base := r.dir.(*cacheDirectory).Inner.(*baseDirectory)
 	// Check constructor wiring before adding the test-only DNS resolver.
 	if response, err := base.HTTPClient.Get("https://127.0.0.1/.well-known/did.json"); err == nil {
 		response.Body.Close()
@@ -148,7 +147,7 @@ func TestLexiconResolutionBlocksPrivateDIDWeb(t *testing.T) {
 }
 
 func TestLexiconResolutionCancelsDNS(t *testing.T) {
-	r := NewIndigoResolver()
+	r := NewLexiconResolver()
 	started := make(chan struct{}, 1)
 	r.dns.Resolver = net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		select {
@@ -178,11 +177,10 @@ func TestLexiconSuppliedDirectoryPrivatePDS(t *testing.T) {
 	dns := lexiconTestDNS(t, did)
 	for _, endpoint := range []string{"https://private.example.com", "https://127.0.0.1", "https://[::%25lo]", "https://[64:ff9b::7f00:1%25lo]", "https://public.example.com:8443"} {
 		t.Run(endpoint, func(t *testing.T) {
-			dir := identity.NewMockDirectory()
-			dir.Insert(identity.Identity{DID: syntax.DID(did), Services: map[string]identity.ServiceEndpoint{
+			dir := mockDirectory{did: {DID: did, Services: map[string]identity.ServiceEndpoint{
 				"atproto_pds": {Type: "AtprotoPersonalDataServer", URL: endpoint},
-			}})
-			r := NewIndigoResolverWithDirectory(dir)
+			}}}
+			r := NewLexiconResolverWithDirectory(dir)
 			r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
 			// Keep the production guard; only route DNS to the disposable test server.
 			r.httpClient = newLexiconHTTPClient("", gttp.WithResolver(dns), gttp.WithDialContext(func(context.Context, string, string) (net.Conn, error) {
@@ -219,7 +217,7 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 			}
 			proof, publicKey := lexiconProofFixture(t, kind, fixtureMode)
 			if strings.HasSuffix(mode, "limit") {
-				size := 2 << 20
+				size := untrusted.MaxText
 				if strings.Contains(mode, "over limit") {
 					size++
 				}
@@ -274,7 +272,7 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 					return
 				}
 				if mode == "oversized" {
-					fmt.Fprintf(w, `{"padding":%q,`, strings.Repeat("x", helpers.SafeFetchClientMaxBodyBytes))
+					fmt.Fprintf(w, `{"padding":%q,`, strings.Repeat("x", untrusted.MaxText))
 					return
 				}
 				if mode == "unsigned JSON" {
@@ -289,11 +287,12 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 				fmt.Fprintf(w, `{"id":%q,"verificationMethod":[{"id":"#atproto","type":"Multikey","controller":%q,"publicKeyMultibase":%q}],"service":[{"id":"#atproto_pds","type":"AtprotoPersonalDataServer","serviceEndpoint":"https://public.example.com"}]}`, did, did, publicKey)
 			}))
 			defer plc.Close()
-			r := NewIndigoResolverWithPLCURL(plc.URL)
+			r := NewLexiconResolverWithPLCURL(plc.URL)
 			r.dns.Resolver = net.Resolver{PreferGo: true, Dial: dns.Dial}
-			r.SetLocalLexiconReader(func(_ context.Context, authority syntax.DID, nsid syntax.NSID) ([]byte, bool, error) {
+			r.SetLocalLexiconReader(func(_ context.Context, authority atmos.DID, nsid atmos.NSID) ([]byte, bool, error) {
 				if authority.String() != did || nsid != "com.example.lexicon" {
-					t.Fatalf("wrong local lookup before remote fallback: %s/%s", authority, nsid)
+					t.Errorf("wrong local lookup before remote fallback: %s/%s", authority, nsid)
+					return nil, true, errors.New("wrong local lookup")
 				}
 				return nil, false, nil
 			})
@@ -313,7 +312,7 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 			}
 			r.httpClient = newLexiconHTTPClient("", opts...)
 			if strings.HasPrefix(mode, "DID-web") {
-				base := r.dir.(*identity.CacheDirectory).Inner.(*identity.BaseDirectory)
+				base := r.dir.(*cacheDirectory).Inner.(*baseDirectory)
 				base.HTTPClient = *newLexiconHTTPClient("", append(opts, gttp.WithNoRedirects())...)
 			}
 			ctx, cancel := context.WithCancel(t.Context())
@@ -385,7 +384,7 @@ func TestLexiconResolutionPublicFetch(t *testing.T) {
 					t.Fatalf("want deadline, got %v", err)
 				}
 			case "API error", "non-JSON error":
-				var apiErr *atclient.APIError
+				var apiErr *APIError
 				if !errors.As(err, &apiErr) {
 					t.Fatalf("want API error, got %v", err)
 				}
@@ -428,7 +427,7 @@ func TestLexiconConfiguredPLC(t *testing.T) {
 				case "redirect":
 					http.Redirect(w, req, target.URL, http.StatusFound)
 				case "oversized":
-					fmt.Fprintf(w, `{"id":%q,"padding":%q}`, did, strings.Repeat("x", helpers.SafeFetchClientMaxBodyBytes))
+					fmt.Fprintf(w, `{"id":%q,"padding":%q}`, did, strings.Repeat("x", untrusted.MaxText))
 				case "cancel":
 					close(started)
 					<-req.Context().Done()
@@ -437,7 +436,7 @@ func TestLexiconConfiguredPLC(t *testing.T) {
 				}
 			}))
 			defer plc.Close()
-			r := NewIndigoResolverWithPLCURL(plc.URL + "/directory/")
+			r := NewLexiconResolverWithPLCURL(plc.URL + "/directory/")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if mode == "cancel" {
@@ -449,13 +448,13 @@ func TestLexiconConfiguredPLC(t *testing.T) {
 					}
 				}()
 			}
-			ident, err := r.dir.LookupDID(ctx, syntax.DID(did))
+			ident, err := r.dir.LookupDID(ctx, did)
 			switch mode {
 			case "document":
-				if err != nil || ident.DID.String() != did {
+				if err != nil || ident.DID != did {
 					t.Fatalf("configured PLC: identity=%v, error=%v", ident, err)
 				}
-				base := r.dir.(*identity.CacheDirectory).Inner.(*identity.BaseDirectory)
+				base := r.dir.(*cacheDirectory).Inner.(*baseDirectory)
 				for _, path := range []string{"/.well-known/did.json", "/directory/did:plc:abc%2F..%2Fsecret", "/directory/" + did + "?other=path"} {
 					if resp, err := base.HTTPClient.Get(plc.URL + path); err == nil {
 						resp.Body.Close()

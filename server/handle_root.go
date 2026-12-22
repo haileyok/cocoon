@@ -3,7 +3,7 @@ package server
 import "github.com/labstack/echo/v4"
 
 func (s *Server) handleRoot(e echo.Context) error {
-	return e.String(200, `
+	return plainText(e, `
 
                                  ....-*%%%##### 
                      .%#+++****#%%%%%%%%%#+:....

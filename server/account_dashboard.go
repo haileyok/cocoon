@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"math"
 	"net/url"
 	"sort"
 	"strings"
@@ -9,7 +10,9 @@ import (
 	"time"
 
 	cache "github.com/go-pkgz/expirable-cache/v3"
+	"github.com/haileyok/cocoon/internal/db"
 	"github.com/haileyok/cocoon/models"
+	"github.com/haileyok/cocoon/oauth/client"
 	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/hako/durafmt"
@@ -29,7 +32,66 @@ const (
 	maxOauthRefreshLifetime = constants.ConfidentialClientRefreshLifetime
 
 	oauthTokenCleanupInterval = time.Hour
+
+	// authorizationRequestPruneDelay is how long an authorization request is
+	// kept after it expires. The reference PDS keeps one 10 minutes
+	// (removeOldExpiredQB), so someone who comes back to an expired sign-in
+	// is told it expired, rather than that it doesn't exist.
+	authorizationRequestPruneDelay = 10 * time.Minute
+
+	// authorizationRequestCleanupInterval is how often the expired ones are
+	// looked for while there may be some.
+	authorizationRequestCleanupInterval = time.Minute
 )
+
+// Variables so tests can change them.
+var (
+	// authorizationRequestPruneBatchSize is the most authorization requests
+	// one prune statement deletes.
+	authorizationRequestPruneBatchSize = 1000
+	// authorizationRequestPrunePause is the wait between full batches. A
+	// SQLite write that finds the database locked sleeps up to 100ms before
+	// it tries again, so with no pause, other writes could wait out the
+	// whole prune and fail at the busy timeout.
+	authorizationRequestPrunePause = 100 * time.Millisecond
+)
+
+// pruneAuthorizationRequestsBatchSQL deletes one batch of authorization
+// requests that expired before the cutoff. The batch is picked in expires_at
+// order, so it is read off the expires_at index and stops at the cutoff, and
+// deleted by id, the primary key on SQLite and the primary key's first
+// column on Postgres. Postgres stores expires_at as a timestamptz and
+// compares it exactly.
+const pruneAuthorizationRequestsBatchSQL = "DELETE FROM oauth_authorization_requests WHERE id IN (" +
+	"SELECT id FROM oauth_authorization_requests WHERE expires_at < ? ORDER BY expires_at LIMIT ?)"
+
+// pruneAuthorizationRequestsBatchSQLite is the batch for SQLite, which stores
+// expires_at as text. Cocoon writes it in UTC (see sqliteDriver), but rows
+// from earlier versions have the server's local zone with its offset, as in
+// "2026-11-01 01:10:00.5-05:00", and a rollback brings more of them.
+// A text comparison misorders times written at different offsets. After
+// clocks go back, a request that expires at 01:10 EST sorts before a cutoff
+// of 01:50 EDT, 20 minutes earlier, and a server moved from
+// America/Los_Angeles to UTC sees every request written before the move as
+// hours older than it is. So the batch
+// keeps the text range, which the expires_at index serves, and also
+// compares julianday values, which SQLite computes from the text and its
+// offset, to the millisecond. A request that has not expired fails that
+// test whatever its offset. One that has expired and was written at a
+// later-sorting offset falls outside the text range for up to the
+// difference between the offsets, and is deleted when the range reaches it.
+const pruneAuthorizationRequestsBatchSQLite = "DELETE FROM oauth_authorization_requests WHERE id IN (" +
+	"SELECT id FROM oauth_authorization_requests WHERE expires_at < ? AND julianday(expires_at) < julianday(?) " +
+	"ORDER BY expires_at LIMIT ?)"
+
+// pruneAuthorizationRequestsBatch is the statement that deletes one batch of
+// at most limit requests that expired before cutoff, and its arguments.
+func (s *Server) pruneAuthorizationRequestsBatch(cutoff time.Time, limit int) (string, []any) {
+	if s.db.Client().Dialector.Name() == "sqlite" {
+		return pruneAuthorizationRequestsBatchSQLite, []any{cutoff, cutoff, limit}
+	}
+	return pruneAuthorizationRequestsBatchSQL, []any{cutoff, limit}
+}
 
 // accountSession is one signed-in OAuth session shown on the account page.
 type accountSession struct {
@@ -97,13 +159,7 @@ func (s *Server) liveOauthTokens(ctx context.Context, did string, sessionVersion
 	return live, nil
 }
 
-func clientHost(clientID string) string {
-	u, err := url.Parse(clientID)
-	if err != nil || u.Host == "" {
-		return clientID
-	}
-	return u.Hostname()
-}
+func clientHost(clientID string) string { return client.Host(clientID) }
 
 func (s *Server) clientDisplayCache() cache.Cache[string, clientDisplay] {
 	s.clientDisplayOnce.Do(func() {
@@ -228,47 +284,190 @@ func (s *Server) loadAccountApps(ctx context.Context, repo *models.RepoActor, no
 	return apps, nil
 }
 
-// pruneOauthTokens deletes OAuth tokens that can never be used again:
-// past every lifetime, or issued before the account's current session
-// version (a password reset or "sign out everywhere"). It also deletes refresh
-// replay history whose session no longer exists.
+// The conditions for a session that can never be used again: it is past every
+// lifetime, or was signed in before the account's current session version (a
+// password reset or "sign out everywhere").
+const (
+	oauthTokenTooOld  = "(created_at < ? OR updated_at < ?)"
+	oauthTokenRevoked = "session_version < (SELECT r.session_version FROM repos r WHERE r.did = oauth_tokens.sub)"
+)
+
+const (
+	// oauthPruneIDs is how many session IDs pruneOauthTokens looks at with one
+	// query, and oauthPruneBatchSize the most rows that one statement deletes.
+	oauthPruneIDs       = 1000
+	oauthPruneBatchSize = 1000
+)
+
+// pruneOauthTokens deletes the OAuth sessions that can never be used again, and
+// returns how many. It also deletes the used refresh tokens of sessions that no
+// longer exist: they only serve to notice a replay while the session does, and
+// several paths revoke a session by deleting just its row.
+//
+// To find them it has to look at every session, so it does that without the
+// write lock, a range of IDs at a time. A session can be refreshed in the
+// meantime, so what is deleted is checked again.
 func (s *Server) pruneOauthTokens(ctx context.Context, now time.Time) (int64, error) {
-	res := s.db.Exec(ctx,
-		"DELETE FROM oauth_tokens WHERE created_at < ? OR updated_at < ?",
-		nil, now.Add(-maxOauthSessionLifetime), now.Add(-maxOauthRefreshLifetime),
-	)
-	if res.Error != nil {
-		return 0, res.Error
+	var ids struct{ Oldest, OldestUsed, Newest, NewestUsed *int64 }
+	if err := s.db.Raw(ctx, `SELECT (SELECT MIN(id) FROM oauth_tokens) AS oldest, (SELECT MAX(id) FROM oauth_tokens) AS newest,
+		(SELECT MIN(oauth_token_id) FROM oauth_used_refresh_tokens) AS oldest_used,
+		(SELECT MAX(oauth_token_id) FROM oauth_used_refresh_tokens) AS newest_used`, nil).Scan(&ids).Error; err != nil {
+		return 0, err
 	}
-	n := res.RowsAffected
-
-	res = s.db.Exec(ctx,
-		"DELETE FROM oauth_tokens WHERE session_version < (SELECT r.session_version FROM repos r WHERE r.did = oauth_tokens.sub)",
-		nil,
-	)
-	if res.Error != nil {
-		return n, res.Error
+	first, last := int64(math.MaxInt64), int64(0)
+	for _, id := range []*int64{ids.Oldest, ids.OldestUsed, ids.Newest, ids.NewestUsed} {
+		if id != nil {
+			first, last = min(first, *id), max(last, *id)
+		}
 	}
-	n += res.RowsAffected
+	lifetimes := []any{now.Add(-maxOauthSessionLifetime), now.Add(-maxOauthRefreshLifetime)}
 
-	// Several paths revoke sessions by deleting them directly. Replay history
-	// is only needed while its session exists, so remove it afterward.
-	res = s.db.Exec(ctx,
-		"DELETE FROM oauth_used_refresh_tokens WHERE NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.id = oauth_used_refresh_tokens.oauth_token_id)",
-		nil,
-	)
-	return n, res.Error
+	var total int64
+	for ; first <= last; first += oauthPruneIDs {
+		end := first + oauthPruneIDs
+		var dead []int64
+		// Not one condition: the first half reads the sessions from the disk in
+		// one go, and the second then looks up their accounts all over it.
+		if err := s.db.Raw(ctx, "SELECT id FROM oauth_tokens WHERE id >= ? AND id < ? AND "+oauthTokenTooOld+
+			" UNION SELECT id FROM oauth_tokens WHERE id >= ? AND id < ? AND "+oauthTokenRevoked, nil,
+			first, end, lifetimes[0], lifetimes[1], first, end).Scan(&dead).Error; err != nil {
+			return total, err
+		}
+		if len(dead) > 0 {
+			if _, err := deleteInSteps(ctx, s.db, oauthPruneBatchSize, func(tx *db.DB, n int) (int64, error) {
+				n = min(n, len(dead))
+				if n == 0 {
+					return 0, nil
+				}
+				res := tx.Exec(ctx, "DELETE FROM oauth_tokens WHERE id IN ? AND ("+oauthTokenTooOld+" OR "+oauthTokenRevoked+")", nil,
+					dead[:n], lifetimes[0], lifetimes[1])
+				dead = dead[n:]
+				total += res.RowsAffected
+				return int64(n), res.Error
+			}); err != nil {
+				return total, err
+			}
+		}
+
+		var gone []int64
+		if err := s.db.Raw(ctx, `SELECT oauth_token_id FROM oauth_used_refresh_tokens WHERE oauth_token_id >= ? AND oauth_token_id < ?
+			EXCEPT SELECT id FROM oauth_tokens WHERE id >= ? AND id < ?`, nil, first, end, first, end).Scan(&gone).Error; err != nil {
+			return total, err
+		}
+		if err := s.deleteUsedRefreshTokens(ctx, gone); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+// deleteUsedRefreshTokens deletes the used refresh tokens of the sessions,
+// except those of a session that exists.
+func (s *Server) deleteUsedRefreshTokens(ctx context.Context, sessions []int64) error {
+	if len(sessions) == 0 {
+		return nil
+	}
+	_, err := deleteInSteps(ctx, s.db, oauthPruneBatchSize, func(tx *db.DB, n int) (int64, error) {
+		res := tx.Exec(ctx, `DELETE FROM oauth_used_refresh_tokens WHERE token_hash IN
+			(SELECT u.token_hash FROM oauth_used_refresh_tokens u WHERE u.oauth_token_id IN ?
+			AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.id = u.oauth_token_id) LIMIT ?)`, nil, sessions, n)
+		return res.RowsAffected, res.Error
+	})
+	return err
+}
+
+// pruneOauthAuthorizationRequests deletes authorization requests that can no
+// longer be used: those that expired more than authorizationRequestPruneDelay
+// before now. Abandoned requests are otherwise never deleted, and anyone can
+// create them through PAR.
+//
+// expires_at is the deadline in every state of a request. PAR sets it
+// ParExpiresIn ahead. Before consent, each authorize page view moves it
+// ParExpiresIn ahead, and consent issues the code and moves it
+// AuthorizationInactivityTimeout ahead for the exchange. Past expires_at the
+// authorize page and consent refuse the request, and the token endpoint
+// refuses its code, answering just as for an unknown code. Neither extension
+// can revive an expired request: each runs only after the handler has found
+// the request unexpired, and neither applies once a code is issued. So once
+// expired, with a code or without, a request is only ever shown as expired
+// or rejected, and the delay keeps it for that.
+//
+// It deletes in batches, each its own statement, so a large backlog never
+// holds the SQLite write lock for long, and pauses between them so other
+// writes get in.
+func (s *Server) pruneOauthAuthorizationRequests(ctx context.Context, now time.Time) (int64, error) {
+	cutoff := now.Add(-authorizationRequestPruneDelay)
+	var n int64
+	for {
+		query, args := s.pruneAuthorizationRequestsBatch(cutoff, authorizationRequestPruneBatchSize)
+		res := s.db.Exec(ctx, query, nil, args...)
+		if res.Error != nil {
+			return n, res.Error
+		}
+		n += res.RowsAffected
+		if res.RowsAffected < int64(authorizationRequestPruneBatchSize) {
+			return n, nil
+		}
+		pause := time.NewTimer(authorizationRequestPrunePause)
+		select {
+		case <-ctx.Done():
+			pause.Stop()
+			return n, ctx.Err()
+		case <-pause.C:
+		}
+	}
+}
+
+// authorizationRequestExpires notes that a request expires at t, for the
+// cleanup. Call it for every request written or extended.
+func (s *Server) authorizationRequestExpires(t time.Time) {
+	for {
+		last := s.lastRequestExpiry.Load()
+		if t.UnixNano() <= last || s.lastRequestExpiry.CompareAndSwap(last, t.UnixNano()) {
+			return
+		}
+	}
+}
+
+// authorizationRequestCleanupRoutine deletes authorization requests at the
+// first tick after they have been expired for authorizationRequestPruneDelay.
+// Anyone can add them, so they must not wait for the hourly cleanup. Once the
+// last one is gone it leaves the database alone until there is another.
+func (s *Server) authorizationRequestCleanupRoutine(ctx context.Context, ticks <-chan time.Time) {
+	s.authorizationRequestExpires(time.Now().Add(max(constants.ParExpiresIn, constants.AuthorizationInactivityTimeout))) // an earlier run's
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticks:
+			// One interval more than it takes, as a tick can come late.
+			if now.UnixNano() > s.lastRequestExpiry.Load()+int64(authorizationRequestPruneDelay+2*authorizationRequestCleanupInterval) {
+				continue
+			}
+			if _, err := s.pruneOauthAuthorizationRequests(ctx, now); err != nil && ctx.Err() == nil {
+				s.logger.Error("pruning expired oauth authorization requests", "error", err)
+			}
+		}
+	}
 }
 
 func (s *Server) oauthTokenCleanupRoutine(ctx context.Context) {
 	run := func() {
-		n, err := s.pruneOauthTokens(ctx, time.Now())
-		if err != nil {
-			s.logger.Error("pruning expired oauth tokens", "error", err)
-			return
-		}
+		now := time.Now()
+		n, err := s.pruneOauthTokens(ctx, now)
 		if n > 0 {
 			s.logger.Info("pruned expired oauth tokens", "count", n)
+		}
+		if err != nil && ctx.Err() == nil {
+			s.logger.Error("pruning expired oauth tokens", "error", err)
+		}
+
+		n, err = s.pruneOauthAuthorizationRequests(ctx, now)
+		if n > 0 {
+			s.logger.Info("pruned expired oauth authorization requests", "count", n)
+		}
+		if err != nil && ctx.Err() == nil {
+			s.logger.Error("pruning expired oauth authorization requests", "error", err)
 		}
 	}
 

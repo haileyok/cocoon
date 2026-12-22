@@ -1,8 +1,10 @@
 package server
 
 import (
+	"fmt"
+
 	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
 )
@@ -29,10 +31,9 @@ func (s *Server) handleGetSession(e echo.Context) error {
 	if s.hasEndpointScope(e, "account:email") {
 		response.Email = &repo.Email
 		response.EmailConfirmed = to.BoolPtr(repo.EmailConfirmedAt != nil)
-		hasSecondFactor, err := s.hasSecondFactor(e.Request().Context(), &repo.Repo)
+		hasSecondFactor, err := s.hasSecondFactor(e.Request().Context(), repo)
 		if err != nil {
-			s.logger.Error("checking second factor", "error", err)
-			return helpers.ServerError(e, nil)
+			return xrpc.InternalError(e, fmt.Errorf("checking second factor: %w", err))
 		}
 		// The protocol only knows about email 2FA; report any second factor
 		// so clients show sign-in codes as enabled.

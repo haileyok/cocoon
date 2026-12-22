@@ -1,65 +1,84 @@
 package server
 
 import (
-	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 
-	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/carstore"
-	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/haileyok/cocoon/models"
-	"github.com/ipfs/go-cid"
-	cbor "github.com/ipfs/go-ipld-cbor"
-	"github.com/ipld/go-car"
+	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/xrpc"
+	"github.com/jcalabro/atmos/cbor"
 	"github.com/labstack/echo/v4"
-	"gorm.io/gorm"
 )
 
 func (s *Server) handleSyncGetRepo(e echo.Context) error {
+	params, err := xrpc.GetParams(e, "com.atproto.sync.getRepo")
+	if err != nil {
+		return xrpc.Write(e, err)
+	}
+	return s.sendRepo(e, params.String("did"), params.String("since"))
+}
+
+// sendRepo answers with did's repo as a CAR, or with only the blocks written
+// after the rev since, if that is set.
+func (s *Server) sendRepo(e echo.Context, did, since string) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleSyncGetRepo")
-
-	did := e.QueryParam("did")
-	if did == "" {
-		return helpers.InputError(e, nil)
-	}
-
-	urepo, err := s.getRepoActorByDid(ctx, did)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
-	}
-	if err != nil {
-		s.logger.Error("error looking up repo", "endpoint", "com.atproto.sync.getRepo", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	rc, err := cid.Cast(urepo.Root)
-	if err != nil {
-		return err
-	}
-
-	hb, err := cbor.DumpObject(&car.CarHeader{
-		Roots:   []cid.Cid{rc},
-		Version: 1,
-	})
-
-	buf := new(bytes.Buffer)
-
-	if _, err := carstore.LdWrite(buf, hb); err != nil {
-		logger.Error("error writing to car", "error", err)
-		return helpers.ServerError(e, nil)
-	}
-
-	var blocks []models.Block
-	if err := s.db.Raw(ctx, "SELECT * FROM blocks WHERE did = ? ORDER BY rev ASC", nil, urepo.Repo.Did).Scan(&blocks).Error; err != nil {
-		return err
-	}
-
-	for _, block := range blocks {
-		if _, err := carstore.LdWrite(buf, block.Cid, block.Value); err != nil {
-			return err
+	var head cbor.CID
+	var car *readAhead // nil if the client needs none of the blocks
+	stop := func() {
+		if car != nil {
+			car.stop()
+			car = nil
 		}
 	}
-
-	return e.Stream(200, "application/vnd.ipld.car", bytes.NewReader(buf.Bytes()))
+	defer stop()
+	// The account and the blocks are read in two statements. A write in between
+	// does no harm, as writeRepoCAR reads the head again. An import would: the
+	// floor is from before it then.
+	_, err := readStoredBlocks(ctx, s, did, func() (none struct{}, err error) {
+		stop()
+		repo, err := s.repoForRead(e, did)
+		if err != nil {
+			return none, err
+		}
+		if head, err = repo.head(); err != nil {
+			return none, err
+		}
+		if e.Request().Method == http.MethodHead || since != "" && isValidRev(repo.Rev) && repo.Rev <= since {
+			return none, nil
+		}
+		from := since
+		if from < repo.SinceFloor {
+			from = "" // what is newer than that isn't known: send it all
+		}
+		car = s.readAheads.start(ctx, func(ctx context.Context, w io.Writer) error { return s.writeRepoCAR(ctx, w, repo.Did, from) })
+		return none, car.wait()
+	})
+	if errors.Is(err, errNoRepoRoot) {
+		return xrpc.InvalidRequest(e, "Could not find repo for DID: "+did)
+	}
+	if errors.Is(err, errNoRepoBlocks) {
+		// Either the account was deleted just now, or its blocks are missing.
+		if _, gone := s.repoForRead(e, did); gone != nil {
+			err = gone
+		}
+	}
+	if err != nil {
+		return writeReadAheadError(e, err)
+	}
+	if e.Request().Method == http.MethodHead {
+		// The size isn't known without reading it all.
+		return e.Blob(http.StatusOK, carType, nil)
+	}
+	if car == nil {
+		// The client has everything: a CAR that names the head and is empty.
+		header, err := carutil.Header(head)
+		if err != nil {
+			return xrpc.InternalError(e, fmt.Errorf("encoding CAR header: %w", err))
+		}
+		return e.Blob(http.StatusOK, carType, header)
+	}
+	return s.sendReadAhead(e, carType, car)
 }

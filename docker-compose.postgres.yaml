@@ -75,6 +75,7 @@ services:
       COCOON_RELAYS: ${COCOON_RELAYS:-https://bsky.network}
       COCOON_ADMIN_PASSWORD: ${COCOON_ADMIN_PASSWORD}
       COCOON_SESSION_SECRET: ${COCOON_SESSION_SECRET}
+      COCOON_SESSION_HS256: ${COCOON_SESSION_HS256:-false}
 
       # Database configuration - PostgreSQL
       COCOON_ADDR: ":8080"
@@ -99,8 +100,11 @@ services:
       COCOON_S3_ACCESS_KEY: ${COCOON_S3_ACCESS_KEY:-}
       COCOON_S3_SECRET_KEY: ${COCOON_S3_SECRET_KEY:-}
 
-      # Optional: Fallback proxy
+      # Optional: services that requests go to when they name none
       COCOON_FALLBACK_PROXY: ${COCOON_FALLBACK_PROXY:-}
+      COCOON_MOD_PROXY: ${COCOON_MOD_PROXY:-}
+      COCOON_REPORT_PROXY: ${COCOON_REPORT_PROXY:-}
+      COCOON_APPVIEW_CDN_URL_PATTERN: ${COCOON_APPVIEW_CDN_URL_PATTERN:-}
       COCOON_PLC_URL: ${COCOON_PLC_URL:-}
 
       # Optional: let YubiKeys be added by tapping them (checked with Yubico)

@@ -1,54 +1,60 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"errors"
 	"fmt"
 	"html/template"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/smtp"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/xrpc"
-	"github.com/domodwyer/mailyak/v3"
 	cache "github.com/go-pkgz/expirable-cache/v3"
 	"github.com/go-playground/validator"
 	"github.com/gorilla/sessions"
 	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/db"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/internal/helpers"
+	"github.com/haileyok/cocoon/internal/lexicon"
 	"github.com/haileyok/cocoon/internal/outbound"
+	"github.com/haileyok/cocoon/internal/password"
+	"github.com/haileyok/cocoon/internal/sigmemo"
+	"github.com/haileyok/cocoon/internal/sqliteread"
+	"github.com/haileyok/cocoon/internal/xrpc"
+	"github.com/haileyok/cocoon/internal/xrpcclient"
 	"github.com/haileyok/cocoon/internal/yubicloud"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/oauth/client"
-	"github.com/haileyok/cocoon/oauth/constants"
 	"github.com/haileyok/cocoon/oauth/dpop"
 	"github.com/haileyok/cocoon/oauth/provider"
 	"github.com/haileyok/cocoon/oauth/scopes"
 	"github.com/haileyok/cocoon/plc"
-	"github.com/ipfs/go-cid"
-	"github.com/labstack/echo-contrib/echoprometheus"
+	"github.com/jcalabro/atmos"
 	echo_session "github.com/labstack/echo-contrib/session"
 	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
 	"github.com/lestrrat-go/jwx/v2/jwk"
+	sqlite3 "github.com/mattn/go-sqlite3"
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -72,31 +78,94 @@ type S3Config struct {
 	CDNUrl           string
 }
 
+// What the signatures remembered may take. 8 MB are 260,000 access tokens: half
+// of 500,000 accounts may use theirs within its two hours. Space credentials
+// have a table of their own, since anyone can make good ones, for a space of
+// their own, and push out others.
+const (
+	sessionSignatureMemory = 8 << 20
+	// Refresh tokens are remembered when they are issued, and come back two hours later.
+	// With 100,000 in that time 93% are still here then, with 200,000 half, and with
+	// 500,000 hardly any. They have a table of their own so as not to push out access
+	// tokens in use.
+	refreshSignatureMemory    = 8 << 20
+	credentialSignatureMemory = 4 << 20
+	// A client that signs each request anew fills this one, so credentials have
+	// theirs apart.
+	requestSignatureMemory = 4 << 20
+)
+
 type Server struct {
+	// jtiSweptAt is when useSpaceTokenOnce last deleted expired jtis (unix s).
+	jtiSweptAt atomic.Int64
+
+	// readAheads is what slow clients have yet to take of their downloads. Uploads
+	// in memory count there, too.
+	readAheads readAheads
+	// exportReads is what exports have the disk read before they come to it.
+	exportReads readLimit
+	// passwords hashes every password of a request.
+	passwords password.Queue
+
 	// agentLimits counts agents each principal created in the last hour.
 	agentLimits agentLimiter
-	// loginLimits counts password sign-in attempts per identifier and IP.
+	// loginLimits counts password attempts per client, and per identifier
+	// and client.
 	loginLimits loginLimiter
+	// adminGuesses counts wrong admin passwords per client (admin_login.go).
+	adminGuesses adminGuesses
+	// serviceAuthRefresh bounds forced DID refetches after a failed
+	// service-auth signature.
+	serviceAuthRefresh refreshLimiter
+	// deleteAccountLimits counts deleteAccount calls per client /64 and /48.
+	deleteAccountLimits limitPool
+	// fetchLimits counts the documents of others that are fetched for requests
+	// without a login, per client /64 and /48.
+	fetchLimits limitPool
+	// notifyRepoUpdateLimits and notifyRevokedLimits count unauthenticated
+	// space notifications per service-auth issuer.
+	notifyRepoUpdateLimits spaceNotifyLimiter
+	notifyRevokedLimits    spaceNotifyLimiter
+	// spaceWriteLimiter counts each account's space writes, if it is enabled.
+	spaceWriteLimiter spaceWriteLimiter
+	oauthLimits       oauthLimiter
+	// lastRequestExpiry is when the last OAuth authorization request expires,
+	// in Unix nanoseconds. See authorizationRequestExpires.
+	lastRequestExpiry atomic.Int64
 
-	http          *http.Client
-	httpd         *http.Server
-	listen        func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
-	mail          *mailyak.MailYak
-	mailLk        *sync.Mutex
-	echo          *echo.Echo
-	db            *db.DB
-	plcClient     *plc.Client
-	logger        *slog.Logger
-	config        *config
-	privateKey    *ecdsa.PrivateKey
-	publicJwk     jwk.Key
-	publicKid     string
-	repoman       *RepoMan
-	oauthProvider *provider.Provider
-	evtman        *events.EventManager
-	evtpersister  *DbPersister
-	passport      *identity.Passport
-	scopeResolver scopes.PermissionSetResolver
+	http   *http.Client
+	httpd  *http.Server
+	listen func(ctx context.Context, addr string) (net.Listener, error) // nil means serveListener; tests swap it
+	// mapDatabase: see mappedReads.
+	mapDatabase bool
+	wholeReads  wholeReads
+	// preloadFile is db.Preload if nil; tests swap it.
+	preloadFile func(ctx context.Context, sqlDB *sql.DB, pace db.Pace) (db.Preloaded, error)
+	// slowestPreload is the longest that reading the file took so far, without pauses.
+	slowestPreload atomic.Int64
+	echo           *echo.Echo
+	// limitedAfterAuth holds the routes whose body handleMethod limits, and so
+	// requestBodyLimit doesn't. It is written only while routes are registered.
+	limitedAfterAuth map[string]bool
+	db               *db.DB
+	plcClient        *plc.Client
+	logger           *slog.Logger
+	config           *config
+	privateKey       *ecdsa.PrivateKey
+	publicJwk        jwk.Key
+	publicKid        string
+	sessionMAC       sessionMAC   // signs session tokens with HS256
+	sessionSigs      *sigmemo.Set // of access tokens signed with ES256
+	refreshSigs      *sigmemo.Set // of refresh tokens signed with ES256
+	credentialSigs   *sigmemo.Set // of space credentials
+	requestSigs      *sigmemo.Set // of requests with a space credential
+	signingKeys      signingKeys  // of accounts
+	repoman          *RepoMan
+	oauthProvider    *provider.Provider
+	evtman           *firehose.EventManager
+	evtpersister     *DbPersister
+	passport         *identity.Passport
+	scopeResolver    scopes.PermissionSetResolver
 	// spaceTypes resolves space type declarations; nil uses scopeResolver.
 	spaceTypes    scopes.SpaceTypeResolver
 	fallbackProxy string
@@ -105,10 +174,19 @@ type Server struct {
 	// registered by tapping them. Nil when no Yubico API key is configured.
 	yubiCloud *yubicloud.Client
 
-	repoWriteLocks sync.Map // DID -> *sync.Mutex; shared by writes and imports.
-	// handleUpdateLocks: DID -> *sync.Mutex; one handle update per account.
-	handleUpdateLocks sync.Map
-	relayStreams      relayStreams
+	repoWriteLocks keyedMutexes // by DID; shared by writes and imports
+	repoGates      repoGates
+	oldBlocks      repoGates // shut for repos that still have blocks of the one before an import
+	// handleUpdateLocks, by DID: one handle update per account.
+	handleUpdateLocks keyedMutexes
+	// handleLocks: one signup or update at a time that claims a handle, so
+	// that none publishes in PLC a handle another is about to take.
+	handleLocks keyedLocks
+
+	accountDeletions accountDeletions
+	// imports lets one importRepo at a time be parsed and stored.
+	imports      importQueue
+	relayStreams relayStreams
 
 	// spaceJobs tracks notification fan-out and post-commit S3 cleanup.
 	spaceJobs spaceJobs
@@ -116,7 +194,8 @@ type Server struct {
 	spaceWorker spaceWorker
 	// spaceFetchHTTP fetches client metadata and JWKS for client
 	// attestations. Nil uses the SSRF-guarded client.
-	spaceFetchHTTP *http.Client
+	spaceFetchHTTP     *http.Client
+	attestationClients attestationClients
 	// spaceHTTP sends space requests to endpoints DID documents name
 	// (managing apps, notification recipients, space hosts). Nil uses the
 	// SSRF-guarded client.
@@ -124,6 +203,7 @@ type Server struct {
 	spaceHTTPOnce sync.Once
 
 	spacesMigration *spacesMigrationPublisher
+	healthCounts    healthCounts
 
 	// Responses from other services are forwarded with this client. It is never
 	// nil in production: the proxy paths must not fall back to
@@ -147,6 +227,33 @@ type Server struct {
 	s3DeleteOnce   sync.Once
 	s3DeleteSlots  chan struct{}
 	s3Pending      s3PendingDeletes
+
+	// unauthLimits counts unauthenticated password reset requests and key
+	// reservations, per client IP and per mailbox; see unauth_limits.go.
+	unauthLimits unauthLimiters
+	// limitClock, if set, is the time unauthLimits, oauthLimits and
+	// deleteAccountLimits count at; for tests.
+	limitClock func() time.Time
+	// noRecentBlocks is set once recent_blocks has no row, as this version adds
+	// none.
+	noRecentBlocks atomic.Bool
+	olderVersions  olderVersions
+
+	// resetMail sends password reset mail for requests made without a
+	// session, one at a time, from a bounded queue.
+	resetMail mailQueue
+	// sendResetMail sends a password reset code; nil means
+	// sendPasswordReset. Tests replace it to see what is sent.
+	sendResetMail func(email, handle, code string) error
+
+	// smtpAddr, smtpAuth and smtpTimeout are what sendMail needs. smtpAddr is
+	// empty if there is no mail server; a zero smtpTimeout means
+	// defaultSMTPTimeout.
+	smtpAddr    string
+	smtpAuth    smtp.Auth
+	smtpTimeout time.Duration
+	// smtpDial dials the SMTP server; nil means a net.Dialer. For tests.
+	smtpDial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 type Args struct {
@@ -157,6 +264,8 @@ type Args struct {
 	Addr            string // TCP address (":8080") or "unix:/path/to/socket"
 	DbName          string
 	DbType          string
+	SqliteSyncFull  bool // synchronous=FULL instead of NORMAL on every SQLite connection
+	SqliteNoMmap    bool // read the database file with system calls alone; see db.SQLitePool.MapReads
 	DatabaseURL     string
 	Version         string
 	Did             string
@@ -181,9 +290,15 @@ type Args struct {
 
 	SessionSecret    string
 	SessionCookieKey string
+	// SessionHS256 signs new session tokens with HS256 instead of ES256. Both are accepted
+	// either way.
+	SessionHS256 bool
 
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
+	ModProxy          string
+	ReportProxy       string
+	AppViewCDNPattern string
 
 	// PlcURL is the PLC directory used for creating, updating, and resolving
 	// did:plc identities. Empty defaults to identity.DefaultPlcURL.
@@ -206,6 +321,9 @@ type Args struct {
 	// SpacesMigration paces publishing the #atproto_kem keys of accounts
 	// created before they existed.
 	SpacesMigration SpacesMigrationConfig
+
+	// SpaceWriteLimits limits each account's space writes by the hour and day.
+	SpaceWriteLimits bool
 }
 
 type config struct {
@@ -222,8 +340,12 @@ type config struct {
 	SmtpEmail         string
 	SmtpName          string
 	SessionCookieKey  string
+	SessionHS256      bool
 	BlockstoreVariant BlockstoreVariant
 	FallbackProxy     string
+	ModProxy          string
+	ReportProxy       string
+	AppViewCDNPattern string
 	AgentPrincipals   []string
 	AgentsPerHour     int
 	SpacesMigration   SpacesMigrationConfig
@@ -320,14 +442,30 @@ func (t *TemplateRenderer) Render(w io.Writer, name string, data any, c echo.Con
 	return t.templates.ExecuteTemplate(w, name, data)
 }
 
+// gorm's Scan takes the statement to log from a package-level recorder, whose
+// filter keeps bound values unless it is replaced. It is set once, here, because
+// it is shared by every gorm connection in the process.
+func init() {
+	gormlogger.RecorderParamsFilter = func(_ context.Context, sql string, _ ...any) (string, []any) {
+		return sql, nil
+	}
+}
+
 // NewGormLogger returns a gorm logger that emits through the given slog logger,
 // so database logs are structured like the rest of the server's output. It
-// logs failed queries and queries slower than 200ms. Record not found is
+// logs failed queries and queries slower than db.SlowQuery, of which only the first
+// few of each minute have a line of their own: see slowLogHandler. Record not found is
 // left to callers, which treat it as an ordinary result. SQL is logged with
 // placeholders, never bound values: those can be DIDs, emails, tokens or codes.
+//
+// A query that a stop of the server cut off is no failure: see stopLogHandler.
+//
+// Scan logs through a recorder of gorm's own, which ignores the logger's
+// ParameterizedQueries. See init.
 func NewGormLogger(logger *slog.Logger) gormlogger.Interface {
-	return gormlogger.NewSlogLogger(logger.With("component", "gorm"), gormlogger.Config{
-		SlowThreshold:             200 * time.Millisecond,
+	logger = slog.New(slowLogHandler{stopLogHandler{logger.With("component", "gorm").Handler()}, &slowStatements{}})
+	return gormlogger.NewSlogLogger(logger, gormlogger.Config{
+		SlowThreshold:             db.SlowQuery,
 		LogLevel:                  gormlogger.Warn,
 		IgnoreRecordNotFoundError: true,
 		ParameterizedQueries:      true,
@@ -381,7 +519,7 @@ func New(args *Args) (*Server, error) {
 		return nil, fmt.Errorf("cocoon contact email is required")
 	}
 
-	if _, err := syntax.ParseDID(args.Did); err != nil {
+	if _, err := atmos.ParseDID(args.Did); err != nil {
 		return nil, fmt.Errorf("error parsing cocoon did: %w", err)
 	}
 
@@ -397,6 +535,10 @@ func New(args *Args) (*Server, error) {
 		panic("SESSION SECRET WAS NOT SET. THIS IS REQUIRED. ")
 	}
 
+	if p := args.AppViewCDNPattern; p != "" && strings.Count(p, "%s") != 3 {
+		return nil, fmt.Errorf("appview cdn url pattern %q must have %%s three times", p)
+	}
+
 	plcURL, err := identity.NormalizePlcURL(args.PlcURL)
 	if err != nil {
 		return nil, err
@@ -407,12 +549,15 @@ func New(args *Args) (*Server, error) {
 
 	e := echo.New()
 	// Take the client IP from X-Forwarded-For only when the request came
-	// through a proxy on a loopback, link-local or private address. Without
-	// an extractor echo believes those headers from anyone, and IP-keyed
-	// limits could be dodged by sending a new one each time.
-	e.IPExtractor = echo.ExtractIPFromXFFHeader()
+	// through a proxy on a loopback, link-local or private address, or on a
+	// Unix socket. Without an extractor echo believes those headers from
+	// anyone, and IP-keyed limits could be dodged by sending a new one each
+	// time.
+	clientIP := newClientIPExtractor(args.Logger.With("component", "client-ip"))
+	e.IPExtractor = clientIP.extract
+	e.Pre(clientIP.countMissing)
 
-	e.Pre(middleware.RemoveTrailingSlash())
+	e.Pre(removeTrailingSlash)
 	e.Logger = newEchoLogger(args.Logger, e.Logger)
 	e.Pre(newRequestLogger(args.Logger))
 	store := sessions.NewCookieStore([]byte(args.SessionSecret))
@@ -423,36 +568,32 @@ func New(args *Args) (*Server, error) {
 	store.Options.Secure = args.Version != "dev"
 	e.Use(browserSecurityHeaders)
 	e.Use(echo_session.Middleware(store))
-	e.Use(echoprometheus.NewMiddleware("cocoon"))
-	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins:     []string{"*"},
-		AllowHeaders:     []string{"*"},
-		AllowMethods:     []string{"*"},
-		AllowCredentials: true,
-		MaxAge:           100_000_000,
-	}))
+	e.Use(newHTTPMetricsMiddleware(args.Hostname, nil))
+	e.Use(cors)
+	e.Use(compress)
+	e.Use(clientClosedRequest) // after compress, which answers errors
 
 	vdtor := validator.New()
 	vdtor.RegisterValidation("atproto-handle", func(fl validator.FieldLevel) bool {
-		if _, err := syntax.ParseHandle(fl.Field().String()); err != nil {
+		if _, err := atmos.ParseHandle(fl.Field().String()); err != nil {
 			return false
 		}
 		return true
 	})
 	vdtor.RegisterValidation("atproto-did", func(fl validator.FieldLevel) bool {
-		if _, err := syntax.ParseDID(fl.Field().String()); err != nil {
+		if _, err := atmos.ParseDID(fl.Field().String()); err != nil {
 			return false
 		}
 		return true
 	})
 	vdtor.RegisterValidation("atproto-rkey", func(fl validator.FieldLevel) bool {
-		if _, err := syntax.ParseRecordKey(fl.Field().String()); err != nil {
+		if _, err := atmos.ParseRecordKey(fl.Field().String()); err != nil {
 			return false
 		}
 		return true
 	})
 	vdtor.RegisterValidation("atproto-nsid", func(fl validator.FieldLevel) bool {
-		if _, err := syntax.ParseNSID(fl.Field().String()); err != nil {
+		if _, err := atmos.ParseNSID(fl.Field().String()); err != nil {
 			return false
 		}
 		return true
@@ -460,14 +601,7 @@ func New(args *Args) (*Server, error) {
 
 	e.Validator = &CustomValidator{validator: vdtor}
 
-	httpd := &http.Server{
-		Addr:    args.Addr,
-		Handler: e,
-		// shitty defaults but okay for now, needed for import repo
-		ReadTimeout:  5 * time.Minute,
-		WriteTimeout: 5 * time.Minute,
-		IdleTimeout:  5 * time.Minute,
-	}
+	httpd := newHTTPServer(args.Addr, e)
 
 	dbType := args.DbType
 	if dbType == "" {
@@ -484,25 +618,30 @@ func New(args *Args) (*Server, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to postgres: %w", err)
 		}
+		if err := db.CheckNeeds(gdb); err != nil {
+			return nil, err
+		}
 		logger.Info("connected to PostgreSQL database")
 	default:
-		// Every pooled connection waits for the write lock, and transactions
-		// take it up front, so concurrent writers queue instead of failing
-		// with "database is locked".
-		dsn := args.DbName
-		if strings.Contains(dsn, "?") {
-			dsn += "&"
-		} else {
-			dsn += "?"
-		}
-		gdb, err = gorm.Open(sqlite.Open(dsn+"_busy_timeout=10000&_txlock=immediate"), &gorm.Config{Logger: NewGormLogger(args.Logger)})
+		gdb, err = gorm.Open(SQLiteDialector(args.DbName, args.SqliteSyncFull), &gorm.Config{Logger: NewGormLogger(args.Logger)})
 		if err != nil {
 			return nil, fmt.Errorf("failed to open sqlite database: %w", err)
 		}
+		if err := db.CheckNeeds(gdb); err != nil {
+			return nil, err
+		}
 		gdb.Exec("PRAGMA journal_mode=WAL")
-		gdb.Exec("PRAGMA synchronous=NORMAL")
+		sqlDB, err := gdb.DB()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get sqlite connection pool: %w", err)
+		}
+		configureSQLitePool(sqlDB)
 
-		logger.Info("connected to SQLite database", "path", args.DbName)
+		logger.Info("connected to SQLite database", "path", args.DbName, "fdatasync", db.Fdatasync)
+		logWALWriter(args.Logger, sqliteread.WALWriter())
+		if !sqliteread.CacheSet() {
+			args.Logger.Debug("SQLite searches all pages that it holds in memory at each commit, as it doesn't take the cache that avoids it: that works too, but takes more of the CPU while the database file is smaller than 1 GB")
+		}
 	}
 	dbw := db.NewDB(gdb)
 
@@ -542,17 +681,13 @@ func New(args *Args) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	mac, err := newSessionMAC(&pkey)
+	if err != nil {
+		return nil, err
+	}
 
 	// OAuth client IDs are URLs chosen by the client, so no host is trusted.
 	oauthCli := outbound.WrapClient(helpers.NewSafeFetchClient(), outbound.ServiceOAuthClientMetadata)
-
-	var nonceSecret []byte
-	maybeSecret, err := os.ReadFile("nonce.secret")
-	if err != nil && !os.IsNotExist(err) {
-		logger.Error("error attempting to read nonce secret", "error", err)
-	} else {
-		nonceSecret = maybeSecret
-	}
 
 	evtPersister, err := NewDbPersister(gdb, 72*time.Hour)
 	if err != nil {
@@ -560,15 +695,21 @@ func New(args *Args) (*Server, error) {
 	}
 
 	s := &Server{
-		http:       h,
-		httpd:      httpd,
-		echo:       e,
-		logger:     args.Logger,
-		db:         dbw,
-		plcClient:  plcClient,
-		privateKey: &pkey,
-		publicJwk:  publicJwk,
-		publicKid:  publicKid,
+		mapDatabase:    !args.SqliteNoMmap,
+		http:           h,
+		httpd:          httpd,
+		echo:           e,
+		logger:         args.Logger,
+		db:             dbw,
+		plcClient:      plcClient,
+		privateKey:     &pkey,
+		publicJwk:      publicJwk,
+		publicKid:      publicKid,
+		sessionMAC:     mac,
+		sessionSigs:    sigmemo.New(sessionSignatureMemory),
+		refreshSigs:    sigmemo.New(refreshSignatureMemory),
+		credentialSigs: sigmemo.New(credentialSignatureMemory),
+		requestSigs:    sigmemo.New(requestSignatureMemory),
 		config: &config{
 			Version:           args.Version,
 			Did:               args.Did,
@@ -586,13 +727,17 @@ func New(args *Args) (*Server, error) {
 			SmtpName:          args.SmtpName,
 			SmtpEmail:         args.SmtpEmail,
 			SessionCookieKey:  args.SessionCookieKey,
+			SessionHS256:      args.SessionHS256,
 			BlockstoreVariant: args.BlockstoreVariant,
 			FallbackProxy:     args.FallbackProxy,
+			ModProxy:          args.ModProxy,
+			ReportProxy:       cmp.Or(args.ReportProxy, args.ModProxy),
+			AppViewCDNPattern: args.AppViewCDNPattern,
 		},
-		evtman:        events.NewEventManager(evtPersister),
+		evtman:        firehose.NewEventManager(evtPersister),
 		evtpersister:  evtPersister,
-		passport:      identity.NewPassport(nil, identity.NewMemCache(10_000), identity.WithPlcURL(plcURL)),
-		scopeResolver: scopes.NewIndigoResolverWithPLCURL(plcURL),
+		passport:      identity.NewPassport(nil, identity.NewMemCache(10_000, args.FallbackProxy, args.ModProxy, args.ReportProxy), identity.WithPlcURL(plcURL)),
+		scopeResolver: scopes.NewLexiconResolverWithPLCURL(plcURL),
 
 		dbName:   args.DbName,
 		dbType:   dbType,
@@ -607,18 +752,13 @@ func New(args *Args) (*Server, error) {
 				Logger: args.Logger.With("component", "oauth-client-manager"),
 			},
 			DpopManagerArgs: dpop.ManagerArgs{
-				NonceSecret:           nonceSecret,
-				NonceRotationInterval: constants.NonceMaxRotationInterval / 3,
-				OnNonceSecretCreated: func(newNonce []byte) {
-					if err := os.WriteFile("nonce.secret", newNonce, 0644); err != nil {
-						logger.Error("error writing new nonce secret", "error", err)
-					}
-				},
-				Logger:   args.Logger.With("component", "dpop-manager"),
-				Hostname: args.Hostname,
+				Logger:      args.Logger.With("component", "dpop-manager"),
+				Hostname:    args.Hostname,
+				ProofMemory: proofMemory(db.MemoryRoom()),
 			},
 		}),
-		spacesMigration: newSpacesMigrationPublisher(args.SpacesMigration),
+		spacesMigration:   newSpacesMigrationPublisher(args.SpacesMigration),
+		spaceWriteLimiter: spaceWriteLimiter{enabled: args.SpaceWriteLimits},
 	}
 
 	// Like the reference PDS, which notifies its crawlers whenever it
@@ -628,18 +768,16 @@ func New(args *Args) (*Server, error) {
 	s.loadTemplates()
 
 	s.repoman = NewRepoMan(s) // TODO: this is way too lazy, stop it
-	s.scopeResolver.(*scopes.IndigoResolver).SetLocalLexiconReader(s.readLocalLexicon)
+	lexicons := s.scopeResolver.(*scopes.LexiconResolver)
+	lexicons.SetLocalLexiconReader(s.readLocalLexicon)
+	lexicons.SetStore(lexiconStore{s})
 
 	// TODO: should validate these args
 	if args.SmtpUser == "" || args.SmtpPass == "" || args.SmtpHost == "" || args.SmtpPort == "" || args.SmtpEmail == "" || args.SmtpName == "" {
 		args.Logger.Warn("not enough smtp args were provided. mailing will not work for your server.")
 	} else {
-		mail := mailyak.New(args.SmtpHost+":"+args.SmtpPort, smtp.PlainAuth("", args.SmtpUser, args.SmtpPass, args.SmtpHost))
-		mail.From(s.config.SmtpEmail)
-		mail.FromName(s.config.SmtpName)
-
-		s.mail = mail
-		s.mailLk = &sync.Mutex{}
+		s.smtpAddr = args.SmtpHost + ":" + args.SmtpPort
+		s.smtpAuth = smtp.PlainAuth("", args.SmtpUser, args.SmtpPass, args.SmtpHost)
 	}
 
 	yc, err := newYubiCloudFromConfig(args.YubicoClientID, args.YubicoAPIKey)
@@ -654,10 +792,33 @@ func New(args *Args) (*Server, error) {
 	return s, nil
 }
 
+// handleMethod registers an XRPC method. Its lexicon says whether it is a GET or
+// a POST and what its parameters are. The order of checks is the reference's:
+// parameters, auth, the size of the body, the rate limit, the handler.
+func (s *Server) handleMethod(nsid string, h echo.HandlerFunc, auth ...echo.MiddlewareFunc) {
+	s.limitedAfterAuth["/xrpc/"+nsid] = true
+	xrpc.Handle(s.echo, nsid, limitBody(s.limitMethod(nsid, h)), auth...)
+}
+
+// forWebsockets serves a subscription. In the reference one isn't an HTTP route
+// at all, so other requests for it go where those for an unknown method go.
+func forWebsockets(h, others echo.HandlerFunc) echo.HandlerFunc {
+	return func(e echo.Context) error {
+		if e.IsWebSocket() {
+			return h(e)
+		}
+		return others(e)
+	}
+}
+
 func (s *Server) addRoutes() {
 	// Registered here, rather than in New, so tests that build their own echo
-	// with addRoutes get the same limits as production.
-	s.echo.Use(requestBodyLimit)
+	// with addRoutes get the same limits and errors as production.
+	s.echo.HTTPErrorHandler = xrpc.ErrorHandler
+	s.echo.JSONSerializer = xrpc.JSONSerializer{}
+	s.limitedAfterAuth = map[string]bool{}
+	s.echo.Use(s.requestBodyLimit)
+	s.echo.Use(s.logAdminUse)
 
 	// static
 	if s.config.Version == "dev" {
@@ -676,47 +837,51 @@ func (s *Server) addRoutes() {
 	s.echo.GET("/.well-known/oauth-authorization-server", s.handleOauthAuthorizationServer)
 	s.echo.GET("/robots.txt", s.handleRobots)
 
+	method := s.handleMethod
+	session := []echo.MiddlewareFunc{s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware}
+	// what the server does with a request for a method it doesn't have
+	proxy := s.handleLegacySessionMiddleware(s.handleOauthSessionMiddleware(s.handleProxy))
+
 	// public
-	s.echo.GET("/xrpc/com.atproto.identity.resolveHandle", s.handleResolveHandle)
-	s.echo.POST("/xrpc/com.atproto.server.createAccount", s.handleCreateAccount)
-	s.echo.POST("/xrpc/com.atproto.server.createSession", s.handleCreateSession)
-	s.echo.GET("/xrpc/com.atproto.server.describeServer", s.handleDescribeServer)
-	s.echo.POST("/xrpc/com.atproto.server.reserveSigningKey", s.handleServerReserveSigningKey)
-	s.echo.POST("/xrpc/com.atproto.server.reserveKemKey", s.handleServerReserveKemKey)
+	method("com.atproto.identity.resolveHandle", s.handleResolveHandle)
+	method("com.atproto.server.createAccount", s.handleCreateAccount)
+	method("com.atproto.server.createSession", s.handleCreateSession)
+	method("com.atproto.server.describeServer", s.handleDescribeServer)
+	method("com.atproto.server.reserveSigningKey", s.handleServerReserveSigningKey)
+	method("com.atproto.server.reserveKemKey", s.handleServerReserveKemKey)
 
-	s.echo.GET("/xrpc/com.atproto.repo.describeRepo", s.handleDescribeRepo, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.listRepos", s.handleListRepos)
-	s.echo.GET("/xrpc/com.atproto.repo.listRecords", s.handleListRecords, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.repo.getRecord", s.handleRepoGetRecord, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getRecord", s.handleSyncGetRecord, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getBlocks", s.handleGetBlocks, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
-	s.echo.GET("/xrpc/com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.subscribeRepos", s.handleSyncSubscribeRepos)
-	s.echo.GET("/xrpc/com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
-	s.echo.GET("/xrpc/com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
-
-	// labels
-	s.echo.GET("/xrpc/com.atproto.label.queryLabels", s.handleLabelQueryLabels)
+	method("com.atproto.repo.describeRepo", s.handleDescribeRepo, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.listRepos", s.handleListRepos)
+	method("com.atproto.repo.listRecords", s.handleListRecords, s.handleRepoReadMiddleware)
+	method("com.atproto.repo.getRecord", s.handleRepoGetRecord, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getRecord", s.handleSyncGetRecord, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getBlocks", s.handleGetBlocks, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getLatestCommit", s.handleSyncGetLatestCommit, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getRepoStatus", s.handleSyncGetRepoStatus)
+	method("com.atproto.sync.getRepo", s.handleSyncGetRepo, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getHead", s.handleSyncGetHead, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getCheckout", s.handleSyncGetCheckout, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.subscribeRepos", forWebsockets(s.handleSyncSubscribeRepos, proxy))
+	method("com.atproto.sync.listBlobs", s.handleSyncListBlobs, s.handleRepoReadMiddleware)
+	method("com.atproto.sync.getBlob", s.handleSyncGetBlob, s.handleRepoReadMiddleware)
 
 	// account
 	s.echo.GET("/account", s.handleAccount)
 	s.echo.POST("/account/revoke", s.handleAccountRevoke)
 	s.echo.POST("/account/switch", s.handleAccountSwitchPost)
 	s.echo.GET("/account/signin", s.handleAccountSigninGet)
-	s.echo.POST("/account/signin", s.handleAccountSigninPost)
+	s.echo.POST("/account/signin", s.handleAccountSigninPost, s.requireSameOrigin)
 	s.echo.GET("/account/signin/verify", s.handleAccountSigninVerifyGet)
-	s.echo.POST("/account/signin/verify", s.handleAccountSigninVerifyPost)
+	s.echo.POST("/account/signin/verify", s.handleAccountSigninVerifyPost, s.requireSameOrigin)
 	s.echo.POST("/account/signout", s.handleAccountSignout)
 	s.echo.GET("/account/2fa", s.handleAccountTwoFactor)
 	s.echo.GET("/account/2fa/totp", s.handleAccountTwoFactorTOTPGet)
-	s.echo.POST("/account/2fa/totp", s.handleAccountTwoFactorTOTPPost)
+	s.echo.POST("/account/2fa/totp", s.handleAccountTwoFactorTOTPPost, s.requireSameOrigin)
 	s.echo.GET("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyGet)
-	s.echo.POST("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyPost)
-	s.echo.POST("/account/2fa/email-code", s.handleAccountTwoFactorEmailCode)
-	s.echo.POST("/account/2fa/remove", s.handleAccountTwoFactorRemove)
-	s.echo.POST("/account/2fa/backup-codes", s.handleAccountTwoFactorBackupCodes)
+	s.echo.POST("/account/2fa/yubikey", s.handleAccountTwoFactorYubiKeyPost, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/email-code", s.handleAccountTwoFactorEmailCode, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/remove", s.handleAccountTwoFactorRemove, s.requireSameOrigin)
+	s.echo.POST("/account/2fa/backup-codes", s.handleAccountTwoFactorBackupCodes, s.requireSameOrigin)
 
 	// oauth account
 	s.echo.GET("/oauth/jwks", s.handleOauthJwks)
@@ -724,62 +889,95 @@ func (s *Server) addRoutes() {
 	s.echo.POST("/oauth/authorize", s.handleOauthAuthorizePost)
 
 	// oauth authorization
-	s.echo.POST("/oauth/par", s.handleOauthPar, s.oauthProvider.BaseMiddleware)
-	s.echo.POST("/oauth/token", s.handleOauthToken, s.oauthProvider.BaseMiddleware)
-	s.echo.POST("/oauth/revoke", s.handleOauthRevoke, s.oauthProvider.BaseMiddleware)
+	s.echo.POST("/oauth/par", s.handleOauthPar, s.parRateLimit, s.limitClientFetches, s.oauthProvider.BaseMiddleware)
+	s.echo.POST("/oauth/token", s.handleOauthToken, s.limitClientFetches, s.oauthProvider.BaseMiddleware)
+	s.echo.POST("/oauth/revoke", s.handleOauthRevoke, s.limitClientFetches, s.oauthProvider.BaseMiddleware)
 
 	// authed
-	s.echo.GET("/xrpc/com.atproto.server.getSession", s.handleGetSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.refreshSession", s.handleRefreshSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.deleteSession", s.handleDeleteSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/com.atproto.identity.getRecommendedDidCredentials", s.handleGetRecommendedDidCredentials, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.updateHandle", s.handleIdentityUpdateHandle, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.requestPlcOperationSignature", s.handleIdentityRequestPlcOperationSignature, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.signPlcOperation", s.handleSignPlcOperation, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.identity.submitPlcOperation", s.handleSubmitPlcOperation, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.confirmEmail", s.handleServerConfirmEmail, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.requestEmailConfirmation", s.handleServerRequestEmailConfirmation, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.requestPasswordReset", s.handleServerRequestPasswordReset) // AUTH NOT REQUIRED FOR THIS ONE
-	s.echo.POST("/xrpc/com.atproto.server.requestEmailUpdate", s.handleServerRequestEmailUpdate, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.resetPassword", s.handleServerResetPassword)
-	s.echo.POST("/xrpc/com.atproto.server.updateEmail", s.handleServerUpdateEmail, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/com.atproto.server.getServiceAuth", s.handleServerGetServiceAuth, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/com.atproto.server.checkAccountStatus", s.handleServerCheckAccountStatus, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.deactivateAccount", s.handleServerDeactivateAccount, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.activateAccount", s.handleServerActivateAccount, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.requestAccountDelete", s.handleServerRequestAccountDelete, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.deleteAccount", s.handleServerDeleteAccount)
+	method("com.atproto.server.getSession", s.handleGetSession, session...)
+	method("com.atproto.server.refreshSession", s.handleRefreshSession, session...)
+	method("com.atproto.server.deleteSession", s.handleDeleteSession, session...)
+	method("com.atproto.server.createAppPassword", s.handleCreateAppPassword, session...)
+	method("com.atproto.server.listAppPasswords", s.handleListAppPasswords, session...)
+	method("com.atproto.server.revokeAppPassword", s.handleRevokeAppPassword, session...)
+	method("com.atproto.identity.getRecommendedDidCredentials", s.handleGetRecommendedDidCredentials, session...)
+	method("com.atproto.identity.updateHandle", s.handleIdentityUpdateHandle, session...)
+	method("com.atproto.identity.requestPlcOperationSignature", s.handleIdentityRequestPlcOperationSignature, session...)
+	method("com.atproto.identity.signPlcOperation", s.handleSignPlcOperation, session...)
+	method("com.atproto.identity.submitPlcOperation", s.handleSubmitPlcOperation, session...)
+	method("com.atproto.server.confirmEmail", s.handleServerConfirmEmail, session...)
+	method("com.atproto.server.requestEmailConfirmation", s.handleServerRequestEmailConfirmation, session...)
+	method("com.atproto.server.requestPasswordReset", s.handleServerRequestPasswordReset) // AUTH NOT REQUIRED FOR THIS ONE
+	method("com.atproto.server.requestEmailUpdate", s.handleServerRequestEmailUpdate, session...)
+	method("com.atproto.server.resetPassword", s.handleServerResetPassword)
+	method("com.atproto.server.updateEmail", s.handleServerUpdateEmail, session...)
+	s.echo.GET("/xrpc/com.atproto.server.getServiceAuth", s.handleServerGetServiceAuth,
+		append([]echo.MiddlewareFunc{wholeServiceAuthExp, xrpc.CheckParams(lexicon.MethodFor("com.atproto.server.getServiceAuth"))}, session...)...)
+	method("com.atproto.server.checkAccountStatus", s.handleServerCheckAccountStatus, session...)
+	method("com.atproto.server.deactivateAccount", s.handleServerDeactivateAccount, session...)
+	method("com.atproto.server.activateAccount", s.handleServerActivateAccount, session...)
+	method("com.atproto.server.requestAccountDelete", s.handleServerRequestAccountDelete, session...)
+	method("com.atproto.temp.checkSignupQueue", s.handleTempCheckSignupQueue, session...)
+	method("com.atproto.server.getAccountInviteCodes", s.handleServerGetAccountInviteCodes, session...)
+	method("com.atproto.server.deleteAccount", s.handleServerDeleteAccount)
 
 	// repo
-	s.echo.GET("/xrpc/com.atproto.repo.listMissingBlobs", s.handleListMissingBlobs, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.createRecord", s.handleCreateRecord, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.putRecord", s.handlePutRecord, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/"+createAgentNSID, s.handleCreateAgentXrpc, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.deleteRecord", s.handleDeleteRecord, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.applyWrites", s.handleApplyWrites, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.uploadBlob", s.handleRepoUploadBlob, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/com.atproto.repo.importRepo", s.handleRepoImportRepo, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	method("com.atproto.repo.listMissingBlobs", s.handleListMissingBlobs, session...)
+	method("com.atproto.repo.createRecord", s.handleCreateRecord, session...)
+	method("com.atproto.repo.putRecord", s.handlePutRecord, session...)
+	method(createAgentNSID, s.handleCreateAgentXrpc, session...)
+	method("com.atproto.repo.deleteRecord", s.handleDeleteRecord, session...)
+	method("com.atproto.repo.applyWrites", s.handleApplyWrites, session...)
+	method("com.atproto.repo.uploadBlob", s.handleRepoUploadBlob, session...)
+	method("com.atproto.repo.importRepo", s.handleRepoImportRepo, session...)
 
 	// stupid silly endpoints
-	s.echo.GET("/xrpc/app.bsky.actor.getPreferences", s.handleActorGetPreferences, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/app.bsky.actor.putPreferences", s.handleActorPutPreferences, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.GET("/xrpc/app.bsky.ageassurance.getState", s.handleAgeAssurance, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	method("app.bsky.actor.getPreferences", s.handleActorGetPreferences, session...)
+	method("app.bsky.actor.putPreferences", s.handleActorPutPreferences, session...)
+	method("app.bsky.notification.registerPush", s.handlePushRegistration, session...)
+	method("app.bsky.notification.unregisterPush", s.handlePushRegistration, session...)
+	method("app.bsky.feed.getFeed", s.handleProxyBskyFeedGetFeed, session...)
+	for nsid, rule := range readAfterWrites {
+		if !rule.brackets {
+			method(nsid, s.handleReadAfterWrite, session...)
+			continue
+		}
+		// As method does, but with bracketParams before anything else.
+		s.echo.GET("/xrpc/"+nsid, s.handleReadAfterWrite, append(append([]echo.MiddlewareFunc{
+			bracketParams, xrpc.CheckParams(lexicon.MethodFor(nsid)),
+		}, session...), refuseBody)...)
+	}
+	// The reference has no lexicon for this one.
+	xrpc.HandleMethod(s.echo, &lexicon.Method{NSID: "app.bsky.ageassurance.getState"}, s.handleAgeAssurance, session...)
 	// admin routes
-	s.echo.POST("/xrpc/com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)
-	s.echo.POST("/xrpc/com.atproto.server.createInviteCodes", s.handleCreateInviteCodes, s.handleAdminMiddleware)
-	s.echo.GET("/xrpc/com.atproto.admin.getSubjectStatus", s.handleAdminGetSubjectStatus, s.handleModeratorMiddleware)
-	s.echo.POST("/xrpc/com.atproto.admin.updateSubjectStatus", s.handleAdminUpdateSubjectStatus, s.handleModeratorMiddleware)
+	method("com.atproto.server.createInviteCode", s.handleCreateInviteCode, s.handleAdminMiddleware)
+	method("com.atproto.server.createInviteCodes", s.handleCreateInviteCodes, s.handleAdminMiddleware)
+	method("com.atproto.admin.getAccountInfo", s.handleAdminGetAccountInfo, s.handleModeratorMiddleware)
+	method("com.atproto.admin.getAccountInfos", s.handleAdminGetAccountInfos, s.handleModeratorMiddleware)
+	method("com.atproto.admin.deleteAccount", s.handleAdminDeleteAccount, s.handleAdminMiddleware)
+	method("com.atproto.admin.updateAccountEmail", s.handleAdminUpdateAccountEmail, s.handleAdminMiddleware)
+	method("com.atproto.admin.updateAccountHandle", s.handleAdminUpdateAccountHandle, s.handleAdminMiddleware)
+	method("com.atproto.admin.updateAccountPassword", s.handleAdminUpdateAccountPassword, s.handleAdminMiddleware)
+	method("com.atproto.admin.sendEmail", s.handleAdminSendEmail, s.handleModeratorMiddleware)
+	method("com.atproto.admin.getInviteCodes", s.handleAdminGetInviteCodes, s.handleModeratorMiddleware)
+	method("com.atproto.admin.disableInviteCodes", s.handleAdminDisableInviteCodes, s.handleModeratorMiddleware)
+	method("com.atproto.admin.disableAccountInvites", s.handleAdminDisableAccountInvites, s.handleModeratorMiddleware)
+	method("com.atproto.admin.enableAccountInvites", s.handleAdminEnableAccountInvites, s.handleModeratorMiddleware)
+	method("com.atproto.admin.getSubjectStatus", s.handleAdminGetSubjectStatus, s.handleModeratorMiddleware)
+	method("com.atproto.admin.updateSubjectStatus", s.handleAdminUpdateSubjectStatus, s.handleModeratorMiddleware)
 
 	s.addSpaceRoutes()
 
 	// are there any routes that we should be allowing without auth? i dont think so but idk
-	s.echo.GET("/xrpc/*", s.handleProxy, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
-	s.echo.POST("/xrpc/*", s.handleProxy, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware)
+	s.echo.GET(proxyRoute, proxy)
+	s.echo.POST(proxyRoute, proxy)
+
+	xrpc.CompleteRoutes(s.echo)
 }
 
 // Migrate runs the database migrations Serve applies at startup, so offline
-// commands (like create-agent) operate on an up-to-date schema. The space
+// commands (like create-agent) operate on an up-to-date schema. It leaves
+// sessions alone: copying them is for Serve only (see migrateSessions). The space
 // tables are migrated even if the main migration fails, as Serve always has.
 // Cancelling ctx interrupts the running statement and stops the rest.
 func (s *Server) Migrate(ctx context.Context) error {
@@ -788,10 +986,21 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if err := gdb.AutoMigrate(
 		&models.Actor{},
 		&models.Repo{},
+		&models.PendingSignup{},
+		&models.AccountDeletion{},
+		&models.UnfinishedImport{},
+		&models.Lexicon{},
 		&models.InviteCode{},
+		&models.InviteCodeUse{},
+		&models.Takedown{},
+		&models.Session{},
+		&models.SessionRefreshToken{},
+		&models.AppPassword{},
 		&models.Token{},
 		&models.RefreshToken{},
 		&models.Block{},
+		&models.RecentBlocks{},
+		&models.RepeatedRecord{},
 		&models.Record{},
 		&models.PublicBlobRef{},
 		&models.PublicBlobIndex{},
@@ -811,8 +1020,26 @@ func (s *Server) Migrate(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return errors.Join(append(errs, ctx.Err())...)
 	}
+	if err := dropUnusedIndexes(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("dropping unused indexes failed: %w", err))
+	}
+	if err := dropReplacedIndexes(gdb); err != nil {
+		errs = append(errs, fmt.Errorf("dropping replaced indexes failed: %w", err))
+	}
+	if err := migrateBacklinks(gdb, s.logger); err != nil {
+		errs = append(errs, fmt.Errorf("indexing backlinks failed: %w", err))
+	}
+	if err := indexUncheckedRepos(gdb, s.logger); err != nil {
+		errs = append(errs, fmt.Errorf("listing the repos that are unchecked: %w", err))
+	}
+	if err := gdb.Exec("CREATE INDEX IF NOT EXISTS idx_repos_outdated ON repos (created_at, did) WHERE " + outdatedAccount).Error; err != nil {
+		errs = append(errs, fmt.Errorf("listing the accounts stored by older versions: %w", err))
+	}
 	if err := normalizeStoredEmails(gdb, s.logger); err != nil {
 		errs = append(errs, fmt.Errorf("email normalization failed: %w", err))
+	}
+	if err := gdb.Exec(dateDeactivationsQuery, time.Now().UTC()).Error; err != nil {
+		errs = append(errs, fmt.Errorf("dating deactivations from before this was recorded: %w", err))
 	}
 	if err := markAgentRepos(gdb); err != nil {
 		errs = append(errs, fmt.Errorf("marking agent accounts failed: %w", err))
@@ -821,6 +1048,76 @@ func (s *Server) Migrate(ctx context.Context) error {
 		errs = append(errs, fmt.Errorf("space table migration failed; spaces will not work: %w", err))
 	}
 	return errors.Join(errs...)
+}
+
+// outdatedAccount is what the migrations of accounts look for. A partial index
+// with this condition keeps a start from reading every account to find, as a
+// rule, none. It is used only by statements that repeat all of it.
+const (
+	outdatedAccount = "(" + mixedCaseEmail + " OR " + undatedDeactivation + " OR " + unmarkedAgent + ")"
+
+	mixedCaseEmail      = "(email <> lower(email))"
+	undatedDeactivation = "(deactivated AND deactivated_at IS NULL)"
+	unmarkedAgent       = "(NOT agent AND lower(email) LIKE '%@" + agentEmailDomain + "')"
+
+	mixedCaseEmailsQuery   = "SELECT did, email FROM repos WHERE " + outdatedAccount + " AND " + mixedCaseEmail + " ORDER BY created_at, did"
+	dateDeactivationsQuery = "UPDATE repos SET deactivated_at = ? WHERE " + outdatedAccount + " AND " + undatedDeactivation
+	markAgentsQuery        = "UPDATE repos SET agent = true WHERE " + outdatedAccount + " AND " + unmarkedAgent
+)
+
+// unusedIndexes are indexes older versions created, and create again when they
+// are started in between. Each one only made every write update one more B-tree.
+var unusedIndexes = []struct {
+	model any
+	names []string
+}{
+	// No query filters or sorts records by created_at, and the primary key (did,
+	// nsid, rkey) already serves lookups by (did, nsid).
+	{&models.Record{}, []string{"idx_records_created_at", "idx_record_did_created_at", "idx_record_did_nsid"}},
+	// No query looks for the requests of a client, or for deleted ones.
+	{&provider.OauthAuthorizationRequest{}, []string{"idx_oauth_authorization_requests_client_id", "idx_oauth_authorization_requests_deleted_at"}},
+	// The same goes for sessions, and the cleanup looks at when they were made and refreshed.
+	{&provider.OauthToken{}, []string{"idx_oauth_tokens_client_id", "idx_oauth_tokens_deleted_at", "idx_oauth_tokens_expires_at"}},
+}
+
+// dropUnusedIndexes drops unusedIndexes where they exist.
+func dropUnusedIndexes(gdb *gorm.DB) error {
+	m := gdb.Migrator()
+	for _, i := range unusedIndexes {
+		for _, name := range i.names {
+			if !m.HasIndex(i.model, name) {
+				continue
+			}
+			if err := m.DropIndex(i.model, name); err != nil {
+				return fmt.Errorf("dropping %s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// replacedIndexes are indexes older versions created on an account's sessions.
+// The one that takes the place of each starts with the same column.
+var replacedIndexes = []struct {
+	model    any
+	name, by string
+}{
+	{&models.Session{}, "idx_sessions_did", "idx_sessions_did_app_password"},
+	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_did", "idx_session_refresh_tokens_did_session"},
+	{&models.SessionRefreshToken{}, "idx_session_refresh_tokens_expires_at", "idx_session_refresh_tokens_used"},
+}
+
+// dropReplacedIndexes drops replacedIndexes where the new one exists.
+func dropReplacedIndexes(gdb *gorm.DB) error {
+	for _, i := range replacedIndexes {
+		if !gdb.Migrator().HasIndex(i.model, i.by) {
+			continue
+		}
+		if err := gdb.Exec("DROP INDEX IF EXISTS " + i.name).Error; err != nil {
+			return fmt.Errorf("dropping %s: %w", i.name, err)
+		}
+	}
+	return nil
 }
 
 // parseListenAddr resolves addr into the network and address for net.Listen.
@@ -834,6 +1131,22 @@ func parseListenAddr(addr string) (network, address string, err error) {
 	}
 
 	return "tcp", addr, nil
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr: addr,
+		// Bodies and responses have limits of their own, which allow for
+		// their size.
+		Handler:           defaultTransferLimits.handler(handler),
+		ReadHeaderTimeout: time.Minute,
+		IdleTimeout:       5 * time.Minute,
+		// Node's limits, so the reference's: 16 KiB of URL and headers, and 1000
+		// headers. Node doesn't count what separates them. Go does, and allows 4096
+		// bytes more than this, which is room for the separators of 1000 headers.
+		MaxHeaderBytes:      16 << 10,
+		MaxHeaderValueCount: 1000,
+	}
 }
 
 // serveListener binds addr for the HTTP server. TCP listeners explicitly
@@ -905,8 +1218,30 @@ func listenUnix(ctx context.Context, path string, probe func(path string) error)
 
 func (s *Server) Serve(ctx context.Context) error {
 	logger := s.logger.With("name", "Serve")
+	ctx = untilStop(ctx)
+	// The server keeps so little in memory that the garbage collector would run
+	// after every few MB of requests. These bytes are never touched and so take no
+	// memory, but they count: it lets as much more pile up first. GOMEMLIMIT
+	// counts them too, so not with one.
+	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
+		gcFloor := make([]byte, 16<<20)
+		defer runtime.KeepAlive(gcFloor)
+	}
 
 	s.addRoutes()
+
+	// Nothing waits for this but the check of the repos.
+	preloadCtx, stopPreload := context.WithCancel(ctx)
+	listening, preloaded := make(chan struct{}), make(chan struct{})
+	var mapped *mappedReads // from then on
+	go func() {
+		defer close(preloaded)
+		mapped = s.preloadAtStart(preloadCtx, logger, listening)
+	}()
+	defer func() {
+		stopPreload()
+		<-preloaded
+	}()
 
 	logger.Info("migrating...")
 
@@ -922,16 +1257,39 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err != nil {
 		logger.Error("migrations failed", "error", err)
 	}
-	// Preserve unrelated migration handling, but never serve an incomplete
-	// public blob index for an existing account.
-	if err := s.migratePublicBlobIndexes(ctx); err != nil {
+	err = migrateSessions(s.db.Client().WithContext(ctx), time.Now())
+	switch {
+	case err != nil && ctx.Err() != nil:
+		logger.Info("startup stopped; the sessions of an earlier version will be copied on next start")
+		return nil
+	case errors.Is(err, errSessionsNotCopied):
+		logger.Error("migrating sessions failed", "error", err)
+	case err != nil:
+		// Some may have been ended by that version since.
+		return fmt.Errorf("forgetting the sessions of an earlier version: %w", err)
+	}
+	// Preserve unrelated migration handling, but never serve repos whose blocks
+	// may be left out, or an incomplete public blob index for an existing
+	// account.
+	if err = s.indexOlderWrites(ctx); err != nil {
+		err = fmt.Errorf("listing the accounts that an older version wrote to failed: %w", err)
+	} else if err = s.closeUnfinishedImports(ctx); err != nil {
+		err = fmt.Errorf("looking for unfinished imports failed: %w", err)
+	} else if err = s.noteUnfinished(ctx); err != nil {
+		err = fmt.Errorf("looking for what older versions don't know of failed: %w", err)
+	} else if err = s.migratePublicBlobIndexes(ctx); err != nil {
+		err = fmt.Errorf("public blob indexing failed: %w", err)
+	} else if err = s.hidePastEvents(ctx); err != nil { // a consumer could come at once
+		err = fmt.Errorf("hiding the events of accounts that an older version deleted failed: %w", err)
+	}
+	if err != nil {
 		// Cancellation may roll back a transaction before Commit sees it,
 		// producing ErrTxDone rather than the context error.
 		if ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, sql.ErrTxDone)) {
-			logger.Info("startup stopped; public blob indexing will resume on next start")
+			logger.Info("startup stopped; what an older version wrote will be checked on next start")
 			return nil
 		}
-		return fmt.Errorf("public blob indexing failed: %w", err)
+		return err
 	}
 
 	logger.Info("starting cocoon")
@@ -949,16 +1307,52 @@ func (s *Server) Serve(ctx context.Context) error {
 		return fmt.Errorf("listen on %q: %w", s.httpd.Addr, err)
 	}
 	logger.Info("listening for HTTP", "network", ln.Addr().Network(), "addr", ln.Addr())
+	if _, ok := ln.Addr().(*net.UnixAddr); ok {
+		logger.Warn(unixSocketTrustWarning, "addr", ln.Addr())
+	}
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.httpd.Serve(ln) }()
+	close(listening)
 
-	backupCtx, stopBackups := context.WithCancel(ctx)
-	var backups sync.WaitGroup
-	backups.Go(func() { s.backupRoutine(backupCtx) })
+	routinesCtx, stopRoutines := context.WithCancel(ctx)
+	var routines sync.WaitGroup
+	routines.Go(func() { s.backupRoutine(routinesCtx) })
+	routines.Go(func() { s.spacesMigrationRoutine(routinesCtx) })
+	routines.Go(func() { s.oauthTokenCleanupRoutine(routinesCtx) })
+	routines.Go(func() {
+		ticker := time.NewTicker(authorizationRequestCleanupInterval)
+		defer ticker.Stop()
+		s.authorizationRequestCleanupRoutine(routinesCtx, ticker.C)
+	})
+	routines.Go(func() { s.accountCleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.accountDeletionRoutine(routinesCtx) })
+	routines.Go(func() { s.sessionPruneRoutine(routinesCtx) })
+	routines.Go(func() { s.evtpersister.broadcastOtherEvents(routinesCtx) })
+	routines.Go(func() { s.evtpersister.cleanupRoutine(routinesCtx) })
+	routines.Go(func() { s.checkpointRoutine(routinesCtx) })
+	routines.Go(func() { s.unpackRoutine(routinesCtx) })
+	routines.Go(func() { s.walSyncRoutine(routinesCtx) })
+	routines.Go(func() {
+		if err := s.evtpersister.dropDidIndex(routinesCtx); err != nil && routinesCtx.Err() == nil {
+			logger.Error("dropping the index of events by DID; will try again at the next start", "error", err)
+		}
+	})
+	routines.Go(func() {
+		select {
+		case <-preloaded:
+			s.checkReposRoutine(routinesCtx)
+		case <-routinesCtx.Done():
+		}
+	})
+	routines.Go(func() {
+		select {
+		case <-preloaded:
+			mapped.run(routinesCtx)
+		case <-routinesCtx.Done():
+		}
+	})
 	s.startSpaceWorkers()
-	go s.spacesMigrationRoutine(ctx)
-	go s.oauthTokenCleanupRoutine(ctx)
 
 	s.notifyRelays(crawlTriggerStartup)
 
@@ -971,8 +1365,11 @@ func (s *Server) Serve(ctx context.Context) error {
 		logger.Error("http server failed", "network", ln.Addr().Network(), "addr", ln.Addr(), "error", httpErr)
 	}
 
-	// Stop backups even if HTTP failed while the parent context was still live.
-	stopBackups()
+	// Stop the routines even if HTTP failed while the parent context was still
+	// live.
+	stopRoutines()
+	s.imports.stop()
+	s.accountDeletions.stop()
 	// Drain HTTP and hijacked relay streams within the same budget. Leave the
 	// database open for handlers that outlive the deadline.
 	drainCtx, cancelDrain := context.WithTimeout(context.Background(), shutdownGracePeriod)
@@ -997,7 +1394,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	<-streamsDone
 	// SQLite can finish a disk sync after cancellation. Let it release the
 	// snapshot and journal before the process exits, even after HTTP drains.
-	backups.Wait()
+	routines.Wait()
+	s.accountDeletions.wait()
+	s.sayAtStop()
 	if httpErr != nil {
 		return fmt.Errorf("http server on %s: %w", ln.Addr(), httpErr)
 	}
@@ -1060,9 +1459,9 @@ func (s *Server) requestCrawl(ctx context.Context) {
 			logger := logger.With("relay", relay)
 			ctx, cancel := context.WithTimeout(ctx, requestCrawlTimeout)
 			defer cancel()
-			err := atproto.SyncRequestCrawl(ctx, &xrpc.Client{Host: relay, Client: cli}, &atproto.SyncRequestCrawl_Input{
-				Hostname: s.config.Hostname,
-			})
+			err := xrpcclient.Procedure(ctx, cli, relay, "com.atproto.sync.requestCrawl", map[string]string{
+				"hostname": s.config.Hostname,
+			}, nil)
 			metrics.RelayRequestCrawls.WithLabelValues(outbound.HostLabel(relay), requestCrawlResult(err)).Inc()
 			if err != nil {
 				logger.Warn("failed to request crawl", "error", err)
@@ -1080,162 +1479,263 @@ func requestCrawlResult(err error) string {
 	if err == nil {
 		return "success"
 	}
-	var xrpcErr *xrpc.Error
+	var xrpcErr *xrpcclient.Error
 	if errors.As(err, &xrpcErr) && xrpcErr.StatusCode != 0 {
 		return outbound.StatusResult(xrpcErr.StatusCode)
 	}
 	return outbound.ErrorResult(err)
 }
 
-// Keep the snapshot seekable for S3 retries. A slow backup can span multiple
-// hourly ticks as long as the SDK keeps reading it.
-type backupBody struct {
-	io.ReadSeeker
-	idle *time.Timer
+// sqliteMaxIdleConns is how many SQLite connections the pool keeps open
+// between uses. database/sql's default of 2 closes every connection beyond
+// the second as soon as it is returned, so under concurrent load each query
+// opened a fresh connection and re-ran its PRAGMAs.
+const sqliteMaxIdleConns = 64
+
+// sqliteStmtCacheSize is how many prepared statements each SQLite connection
+// keeps for reuse.
+const sqliteStmtCacheSize = 128
+
+// configureSQLitePool keeps enough idle connections that concurrent requests
+// reuse them, and lets ones idle for a while close to free their page caches.
+func configureSQLitePool(db *sql.DB) {
+	db.SetMaxIdleConns(sqliteMaxIdleConns)
+	db.SetConnMaxIdleTime(5 * time.Minute)
 }
 
-func (b *backupBody) Read(p []byte) (int, error) {
-	n, err := b.ReadSeeker.Read(p)
-	if n > 0 {
-		b.idle.Reset(time.Hour)
-	}
-	return n, err
-}
+// sqliteWalAutocheckpoint is the WAL size, in pages, at which a commit
+// checkpoints it into the database file. SQLite's default of 1000 pages
+// (4 MB) meant a busy PDS checkpointed every few dozen commits, inside the
+// commit that crossed the line and while it held the write lock, and copied
+// the same hot pages again each time. 10000 pages (40 MB) cut disk writes per
+// record write by about 40%.
+//
+// Where checkpointRoutine runs, that does the work, and slows writers down from
+// db.LongWALPages on if it has to. Commits checkpoint only from
+// sqliteWalSafetyLimit (400 MB) on: that is for when the routine does not run. Each
+// checkpoint in a commit holds up every writer, and on a slow disk for long: one of
+// a WAL that had grown under constant load took 107 s on a simulated spinning disk.
+//
+// With synchronous=FULL the lower limit stays, as each checkpoint is to be short there.
+// While checkpointRoutine runs it doesn't leave them to commits either, but lets writers
+// wait for them at the same length, unless the disk is fast enough to do them meanwhile.
+const (
+	sqliteWalAutocheckpoint = 10000
+	sqliteWalSafetyLimit    = 100000
+)
 
-func (s *Server) doBackup(ctx context.Context) {
-	logger := s.logger.With("name", "doBackup")
-
-	if ctx.Err() != nil {
+// checkpointRoutine checkpoints SQLite's WAL outside of commits. If it fails it is
+// started again: commits do it until then.
+func (s *Server) checkpointRoutine(ctx context.Context) {
+	pool, ok := s.db.Client().ConnPool.(*db.SQLitePool)
+	if !ok {
 		return
 	}
-
-	start := time.Now()
-	logger.Info("beginning backup to s3...")
-
-	// VACUUM INTO accepts an empty file. Keep the private, seekable handle
-	// for S3 signing and retries instead of loading the database into memory.
-	file, err := os.CreateTemp("", "cocoon-backup-*.db")
-	if err != nil {
-		logger.Error("error creating tmp backup file", "error", err)
-		return
-	}
-	defer func() {
-		if err := os.Remove(file.Name()); err != nil {
-			logger.Error("error removing temporary backup", "error", err)
-		}
-	}()
-	closeFile := sync.OnceFunc(func() {
-		if err := file.Close(); err != nil {
-			logger.Error("error closing temporary backup", "error", err)
-		}
-	})
-	defer closeFile()
-
-	// Report snapshot errors here so GORM doesn't log shutdown as a SQL error.
-	snapshot := s.db.Client().Session(&gorm.Session{Context: ctx, Logger: gormlogger.Discard})
-	if err := snapshot.Exec("VACUUM INTO ?", file.Name()).Error; err != nil && !errors.Is(err, ctx.Err()) {
-		logger.Error("error creating SQLite snapshot", "error", err)
-		return
-	}
-	if ctx.Err() != nil {
-		logger.Info("backup cancelled")
-		return
-	}
-
-	logger.Info("sending to s3...")
-
-	currTime := time.Now().Format("2006-01-02_15-04-05")
-	key := "cocoon-backup-" + currTime + ".db"
-
-	svc, err := s.s3Client(ctx)
-	if err != nil {
-		logger.Error("error creating s3 client", "error", err)
-		return
-	}
-
-	uploadCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	idle := time.AfterFunc(time.Hour, cancel)
-	defer idle.Stop()
-	// The SDK also reads the whole file to hash it before sending the request.
-	stopClose := context.AfterFunc(uploadCtx, closeFile)
-	defer stopClose()
-	if _, err := svc.PutObject(uploadCtx, &s3.PutObjectInput{
-		Bucket: aws.String(s.s3Config.Bucket),
-		Key:    aws.String(key),
-		Body:   &backupBody{ReadSeeker: file, idle: idle},
-	}, s3PutObjectOptions); err != nil {
-		switch {
-		case ctx.Err() != nil:
-			logger.Info("backup cancelled")
-		case uploadCtx.Err() != nil:
-			logger.Error("backup upload stalled for an hour")
-		default:
-			logger.Error("error uploading file to s3", "error", err)
-		}
-		return
-	}
-
-	logger.Info("finished uploading backup to s3", "key", key, "duration", time.Since(start).Seconds())
-
-	if err := os.WriteFile("last-backup.txt", []byte(time.Now().Format(time.RFC3339Nano)), 0644); err != nil {
-		logger.Error("error recording backup completion", "error", err)
-	}
-}
-
-func (s *Server) backupRoutine(ctx context.Context) {
-	logger := s.logger.With("name", "backupRoutine")
-
-	if s.s3Config == nil || !s.s3Config.BackupsEnabled {
-		return
-	}
-
-	if s.dbType == "postgres" {
-		logger.Info("skipping S3 backup - PostgreSQL backups should be handled externally (pg_dump, managed database backups, etc.)")
-		return
-	}
-
-	if s.s3Config.Region == "" {
-		logger.Warn("no s3 region configured but backups are enabled. backups will not run.")
-		return
-	}
-
-	if s.s3Config.Bucket == "" {
-		logger.Warn("no s3 bucket configured but backups are enabled. backups will not run.")
-		return
-	}
-
-	if s.s3Config.AccessKey == "" {
-		logger.Warn("no s3 access key configured but backups are enabled. backups will not run.")
-		return
-	}
-
-	if s.s3Config.SecretKey == "" {
-		logger.Warn("no s3 secret key configured but backups are enabled. backups will not run.")
-		return
-	}
-
-	ticker := time.NewTicker(time.Hour)
-	defer ticker.Stop()
-	stamp, err := os.ReadFile("last-backup.txt")
-	lastBackup, parseErr := time.Parse(time.RFC3339Nano, string(stamp))
-	if err != nil || parseErr != nil || time.Since(lastBackup) > time.Hour {
-		s.doBackup(ctx)
-	}
+	pool.HeldUp = func(held time.Duration, total, copied int) { logHeldUpWrites(s.logger, held, total, copied) }
 	for {
+		err := pool.KeepCheckpointed(ctx, db.CheckpointPages)
+		if ctx.Err() != nil {
+			return
+		}
+		logCheckpointFailure(ctx, s.logger, pool, err)
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			s.doBackup(ctx)
+		case <-time.After(checkpointRetry): // from their limit on commits try too, but say nothing
 		}
 	}
 }
 
-func (s *Server) UpdateRepo(ctx context.Context, did string, root cid.Cid, rev string) error {
-	if err := s.db.Exec(ctx, "UPDATE repos SET root = ?, rev = ? WHERE did = ?", nil, root.Bytes(), rev, did).Error; err != nil {
-		return err
+// walSyncRoutine has the disk write SQLite's WAL about a second after each write, beside
+// the writers, unless every commit does that or writers might have to wait for it. If it
+// fails it is started again.
+func (s *Server) walSyncRoutine(ctx context.Context) {
+	if pool, ok := s.db.Client().ConnPool.(*db.SQLitePool); ok {
+		keepWALSynced(ctx, s.logger, pool)
 	}
+}
 
-	return nil
+type walSyncer interface {
+	WALToSync(ctx context.Context) (wal string, beside bool, err error)
+	KeepSynced(ctx context.Context, wal string) error
+}
+
+func keepWALSynced(ctx context.Context, logger *slog.Logger, pool walSyncer) {
+	for said := false; ; {
+		wal, beside, err := pool.WALToSync(ctx)
+		if err == nil {
+			if wal == "" {
+				return
+			}
+			if !said {
+				logWALSync(logger, beside)
+				said = true
+			}
+			if !beside {
+				return
+			}
+			err = pool.KeepSynced(ctx, wal)
+		}
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		logger.Error("could not have the disk write SQLite's write-ahead log (WAL): until that works, a power loss can take more than the writes of the last second with it. Check the disk's health",
+			"error", err, "retryIn", checkpointRetry.String())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(checkpointRetry):
+		}
+	}
+}
+
+// logWALSync says what a power loss can cost.
+func logWALSync(logger *slog.Logger, beside bool) {
+	if beside {
+		logger.Info("the disk stores new writes about a second later: a power loss can cost those of about the last second")
+		return
+	}
+	logger.Info("the system decides when the disk stores new writes, on Linux after about half a minute: a power loss can cost those. On ext4 and XFS it would be about a second. On this file system writes might have to wait for that")
+}
+
+// logWALWriter says so if there is no VFS that writes the pages of a transaction together.
+func logWALWriter(logger *slog.Logger, vfs string) {
+	if vfs == "" {
+		logger.Info("writing each page to SQLite's write-ahead log (WAL) with system calls of its own, as SQLite doesn't take the layer that puts them together: that works too, but takes more of the CPU")
+	}
+}
+
+// logHeldUpWrites says why writes are slow.
+func logHeldUpWrites(logger *slog.Logger, held time.Duration, total, copied int) {
+	logger.Warn("writes had to wait because the disk is slower in copying SQLite's write-ahead log (WAL) into the database file than they fill it, or because a long read, like a backup, keeps it from being copied",
+		"waited", held.Round(time.Millisecond).String(), "walPages", total, "notCopiedPages", total-copied)
+}
+
+// checkpointRetry is how long checkpointRoutine and walSyncRoutine wait after a failure.
+const checkpointRetry = time.Minute
+
+// logCheckpointFailure says what a failed checkpoint means. Writes still succeed,
+// so nothing else would tell that the disk is filling up.
+func logCheckpointFailure(ctx context.Context, logger *slog.Logger, pool *db.SQLitePool, failure error) {
+	attrs := []any{"error", failure, "retryIn", checkpointRetry.String()}
+	if size, waiting, err := pool.WALSize(ctx); err != nil {
+		attrs = append(attrs, "walSizeError", err)
+	} else {
+		attrs = append(attrs, "walMB", size/1e6, "notCopiedMB", waiting/1e6)
+	}
+	logger.Error("could not copy SQLite's write-ahead log (WAL) into the database file: the WAL keeps growing until that works. Check the disk's free space and health", attrs...)
+}
+
+// SQLiteDriverName is mattn/go-sqlite3 with cocoon's per-connection setup and
+// times in UTC. Everything that opens cocoon's database has to use it.
+const SQLiteDriverName = "sqlite3_cocoon"
+
+func init() {
+	sql.Register(SQLiteDriverName, &sqliteDriver{SQLiteDriver: sqlite3.SQLiteDriver{
+		// Settings the DSN has no parameter for. The hook runs on every
+		// connection the pool opens.
+		ConnectHook: func(c *sqlite3.SQLiteConn) error {
+			full, err := syncsEveryCommit(c)
+			if err != nil {
+				return err
+			}
+			limit := sqliteWalSafetyLimit
+			if full {
+				limit = sqliteWalAutocheckpoint
+			}
+			_, err = c.Exec("PRAGMA wal_autocheckpoint="+strconv.Itoa(limit), nil)
+			return err
+		},
+	}})
+}
+
+// syncsEveryCommit tells if c runs with synchronous=FULL, or with EXTRA.
+func syncsEveryCommit(c *sqlite3.SQLiteConn) (bool, error) {
+	rows, err := c.Query("PRAGMA synchronous", nil)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	row := make([]driver.Value, 1)
+	if err := rows.Next(row); err != nil {
+		return false, err
+	}
+	level, ok := row[0].(int64)
+	if !ok {
+		return false, fmt.Errorf("PRAGMA synchronous returned %v", row[0])
+	}
+	return level >= 2, nil
+}
+
+// sqliteDriver opens connections that take times in UTC.
+//
+// SQLite has no type for a time. The driver stores one as text in the zone
+// that the time.Time is in, and SQL compares the text. So a time that was
+// stored in the server's zone (gorm fills in created_at that way) and compared
+// with one in UTC is hours off, unless the server is in UTC. In a zone with
+// summer time, even two local times can compare wrongly. Rows that such a
+// server stored before keep their text.
+type sqliteDriver struct{ sqlite3.SQLiteDriver }
+
+func (d *sqliteDriver) Open(name string) (driver.Conn, error) {
+	c, err := d.SQLiteDriver.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return sqliteConn{c.(*sqlite3.SQLiteConn)}, nil
+}
+
+type sqliteConn struct{ *sqlite3.SQLiteConn }
+
+// CheckNamedValue converts an argument as database/sql does without it, and
+// then a time to UTC. It is asked for the arguments of prepared statements too.
+func (sqliteConn) CheckNamedValue(arg *driver.NamedValue) error {
+	v, err := driver.DefaultParameterConverter.ConvertValue(arg.Value)
+	if t, ok := v.(time.Time); ok {
+		v = t.UTC()
+	}
+	arg.Value = v
+	return err
+}
+
+// SQLiteDialector opens the database name with the settings cocoon relies on;
+// see sqliteDSN. Anything that writes to cocoon's database has to use it.
+func SQLiteDialector(name string, syncFull bool) gorm.Dialector {
+	pool, err := db.OpenSQLitePool(SQLiteDriverName, sqliteDSN(name, syncFull))
+	if err != nil {
+		panic(err) // only for a driver that isn't registered
+	}
+	return sqlite.New(sqlite.Config{Conn: pool})
+}
+
+// sqliteDSN adds cocoon's connection settings to the SQLite database name.
+// They go in the DSN because the driver applies them to every connection it
+// opens; a PRAGMA run through gorm reaches only one pooled connection.
+//
+//   - Every pooled connection waits for the write lock, and transactions
+//     take it up front, so concurrent writers queue instead of failing with
+//     "database is locked".
+//   - Each connection keeps its most recent prepared statements, so a
+//     repeated query skips SQLite's prepare step. The driver resets a
+//     statement before caching it and re-prepares it after a schema change.
+//   - synchronous is NORMAL, the driver's default and what the reference PDS
+//     runs in WAL mode, unless syncFull asks for FULL (the reference PDS's
+//     PDS_SQLITE_SYNCHRONOUS_FULL).
+//   - The pages of a transaction go to the WAL together: see
+//     sqliteread.WALWriter.
+func sqliteDSN(name string, syncFull bool) string {
+	sync := "NORMAL"
+	if syncFull {
+		sync = "FULL"
+	}
+	sep := "?"
+	if strings.Contains(name, "?") {
+		sep = "&"
+	}
+	dsn := name + sep + "_busy_timeout=10000&_txlock=immediate&_synchronous=" + sync +
+		"&_stmt_cache_size=" + strconv.Itoa(sqliteStmtCacheSize)
+	if vfs := sqliteread.WALWriter(); vfs != "" && !strings.Contains(name, "vfs=") {
+		dsn += "&vfs=" + vfs
+	}
+	return dsn
 }

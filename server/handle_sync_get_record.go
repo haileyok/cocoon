@@ -2,63 +2,106 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"net/http"
 
-	"github.com/Azure/go-autorest/autorest/to"
-	"github.com/bluesky-social/indigo/carstore"
-	"github.com/haileyok/cocoon/internal/helpers"
-	"github.com/ipfs/go-cid"
-	cbor "github.com/ipfs/go-ipld-cbor"
-	"github.com/ipld/go-car"
+	"github.com/haileyok/cocoon/internal/carutil"
+	"github.com/haileyok/cocoon/internal/repocore"
+	"github.com/haileyok/cocoon/internal/xrpc"
+	"github.com/jcalabro/atmos/cbor"
+	"github.com/jcalabro/atmos/mst"
 	"github.com/labstack/echo/v4"
-	"gorm.io/gorm"
 )
 
+// handleSyncGetRecord serves a CAR proving one record's presence or absence
+// under the repo's head commit. As in the reference PDS (sync/getRecord.ts,
+// repo's getRecords), a record that isn't there is not an error: the CAR
+// holds the commit and the MST nodes a lookup visits, which together prove
+// the key absent. An unknown DID is RepoNotFound.
 func (s *Server) handleSyncGetRecord(e echo.Context) error {
 	ctx := e.Request().Context()
-	logger := s.logger.With("name", "handleSyncGetRecord")
 
-	did := e.QueryParam("did")
-	collection := e.QueryParam("collection")
-	rkey := e.QueryParam("rkey")
-
-	// Only allocate a persistent repository lock for a local account.
-	exists, err := s.accountExists(ctx, did)
+	params, err := xrpc.GetParams(e, "com.atproto.sync.getRecord")
 	if err != nil {
-		logger.Error("error getting repo", "error", err)
-		return helpers.ServerError(e, nil)
+		return xrpc.Write(e, err)
 	}
-	if !exists {
-		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
+	did := params.String("did")
+	key := params.String("collection") + "/" + params.String("rkey")
+	repo, err := s.repoForRead(e, did)
+	if err != nil {
+		return xrpc.Write(e, err)
 	}
 
-	root, blocks, err := s.repoman.getRecordProof(ctx, did, collection, rkey)
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		// The account was deleted after the check above.
-		return helpers.InputError(e, to.StringPtr("RepoNotFound"))
+	// The head and its blocks are read in separate queries. A write that
+	// commits in between deletes the old head's commit and the nodes and
+	// records it replaced, and the proof hits a missing block. (A proof that
+	// reads completely is a proof at one head: every block is reached by hash
+	// from it.) On a missing block, read again holding the repo's write lock.
+	// Every writer that deletes blocks holds it, so the second read can't
+	// race one. Reads that don't race a write never take the lock.
+	root, blocks, err := s.recordProofAtHead(ctx, repo, key)
+	if errors.Is(err, mst.ErrBlockNotFound) {
+		root, blocks, err = func() (cbor.CID, []carutil.Block, error) {
+			unlock := s.lockRepoWrite(did)
+			defer unlock()
+			repo, err := s.repoForRead(e, did)
+			if err != nil {
+				return cbor.CID{}, nil, err
+			}
+			return s.recordProofAtHead(ctx, repo, key)
+		}()
+	}
+	if errors.Is(err, errNoRepoRoot) {
+		return xrpc.InvalidRequest(e, "Could not find repo for DID: "+did)
 	}
 	if err != nil {
-		return err
+		return xrpc.Write(e, err)
 	}
 
-	buf := new(bytes.Buffer)
-
-	hb, err := cbor.DumpObject(&car.CarHeader{
-		Roots:   []cid.Cid{root},
-		Version: 1,
-	})
-
-	if _, err := carstore.LdWrite(buf, hb); err != nil {
-		logger.Error("error writing to car", "error", err)
-		return helpers.ServerError(e, nil)
+	hb, err := carutil.Header(root)
+	if err != nil {
+		return xrpc.InternalError(e, fmt.Errorf("encoding CAR header: %w", err))
 	}
-
+	buf := bytes.NewBuffer(hb)
 	for _, blk := range blocks {
-		if _, err := carstore.LdWrite(buf, blk.Cid().Bytes(), blk.RawData()); err != nil {
-			logger.Error("error writing to car", "error", err)
-			return helpers.ServerError(e, nil)
+		if err := carutil.WriteBlock(buf, blk.CID.Bytes(), blk.Data); err != nil {
+			return xrpc.InternalError(e, fmt.Errorf("writing CAR: %w", err))
 		}
 	}
+	return e.Blob(http.StatusOK, carType, buf.Bytes())
+}
 
-	return e.Stream(200, "application/vnd.ipld.car", bytes.NewReader(buf.Bytes()))
+// recordProofAtHead reads the blocks proving key's presence or absence under
+// repo's head.
+func (s *Server) recordProofAtHead(ctx context.Context, repo *servedRepo, key string) (cbor.CID, []carutil.Block, error) {
+	root, err := repo.head()
+	if err != nil {
+		return cbor.CID{}, nil, err
+	}
+	store := &readBlocks{BlockStore: s.getBlockstore(ctx, repo.Did), got: map[cbor.CID][]byte{}}
+	blocks, _, err := repocore.RecordProof(store, root, key)
+	if err != nil {
+		return cbor.CID{}, nil, fmt.Errorf("building record proof: %w", err)
+	}
+	return root, blocks, nil
+}
+
+// readBlocks reads each block once. RecordProof asks for the nodes on the way to
+// a key to find it, and again to return them.
+type readBlocks struct {
+	mst.BlockStore
+	got map[cbor.CID][]byte
+}
+
+func (r *readBlocks) GetBlock(c cbor.CID) ([]byte, error) {
+	if b, ok := r.got[c]; ok {
+		return b, nil
+	}
+	b, err := r.BlockStore.GetBlock(c)
+	if err == nil {
+		r.got[c] = b
+	}
+	return b, err
 }

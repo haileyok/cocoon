@@ -9,9 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atcrypto"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/haileyok/cocoon/models"
+	atcrypto "github.com/jcalabro/atmos/crypto"
 )
 
 func TestCreateAccountStaging(t *testing.T) {
@@ -20,14 +21,11 @@ func TestCreateAccountStaging(t *testing.T) {
 			s := newTestServer(t)
 			s.attachPlcClient(t, newPlcTestServer(t))
 
-			k, err := atcrypto.GeneratePrivateKeyK256()
+			k, err := atcrypto.GenerateK256()
 			if err != nil {
 				t.Fatalf("generate key: %v", err)
 			}
-			pub, err := k.PublicKey()
-			if err != nil {
-				t.Fatalf("derive public key: %v", err)
-			}
+			pub := k.PublicKey()
 
 			did := "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
 			const handle = "alice.pds.test"
@@ -69,17 +67,21 @@ func TestCreateAccountStaging(t *testing.T) {
 				if err := s.db.Client().Create(&[]models.ReservedKey{reserved, sibling}).Error; err != nil {
 					t.Fatal(err)
 				}
-				request["password"] = strings.Repeat("x", 73)
+				if err := s.db.Client().Exec("CREATE TRIGGER refuse BEFORE INSERT ON repos BEGIN SELECT RAISE(ABORT, 'disk full'); END").Error; err != nil {
+					t.Fatal(err)
+				}
 				badBody, _ := json.Marshal(request)
 				c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.createAccount", string(badBody), map[string]string{"authorization": "Bearer " + tok})
 				if err := s.handleCreateAccount(c); err != nil || rec.Code != 500 {
-					t.Fatalf("expected password-hashing failure: %d %v", rec.Code, err)
+					t.Fatalf("expected the database's refusal: %d %v", rec.Code, err)
+				}
+				if err := s.db.Client().Exec("DROP TRIGGER refuse").Error; err != nil {
+					t.Fatal(err)
 				}
 				var kept models.ReservedKey
 				if err := s.db.Client().Where("key_did = ?", reserved.KeyDid).First(&kept).Error; err != nil || !bytes.Equal(kept.PrivateKey, k.Bytes()) {
 					t.Fatalf("failed migration discarded reserved private key: %v", err)
 				}
-				request["password"] = "correct-horse-battery-staple"
 			}
 			body, err := json.Marshal(request)
 			if err != nil {
@@ -155,6 +157,95 @@ func TestCreateAccountStaging(t *testing.T) {
 				if !contains(types, want) {
 					t.Fatalf("missing %q event after account creation; got %v", want, types)
 				}
+			}
+			if !existingDID {
+				// Reference sequenceAccountCreation: #identity, #account
+				// (active), #commit, #sync.
+				if want := []string{"identity", "account", "commit", "sync"}; strings.Join(types, ",") != strings.Join(want, ",") {
+					t.Fatalf("account creation events = %v, want %v", types, want)
+				}
+				var rec models.EventRecord
+				if err := s.db.Client().Where("did = ? AND type = ?", did, firehose.TypeAccount).First(&rec).Error; err != nil {
+					t.Fatal(err)
+				}
+				evt, err := firehose.UnmarshalStored(rec.Type, rec.Data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if evt.RepoAccount == nil || !evt.RepoAccount.Active || evt.RepoAccount.DID != did {
+					t.Fatalf("account creation #account event = %+v, want active for %s", evt.RepoAccount, did)
+				}
+			}
+		})
+	}
+}
+
+// TestCreateAccountSignupEmailCodeConfirms: the confirmation code mailed at
+// signup must be accepted by confirmEmail. It used to be stored without an
+// expiry, which confirmEmail reads as expired, so it could never be used.
+func TestCreateAccountSignupEmailCodeConfirms(t *testing.T) {
+	s := newTestServer(t)
+	s.attachPlcClient(t, newPlcTestServer(t))
+
+	const handle = "newcomer.pds.test"
+	cache := identity.NewMemCache(10)
+	if err := cache.PutDid(handle, ""); err != nil {
+		t.Fatal(err)
+	}
+	s.passport = identity.NewPassport(nil, cache)
+
+	body, err := json.Marshal(map[string]string{
+		"handle":   handle,
+		"email":    "signup@test.invalid",
+		"password": "correct-horse-battery-staple",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.createAccount", string(body), nil)
+	if err := s.handleCreateAccount(c); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("createAccount: %d %s %v", rec.Code, rec.Body.String(), err)
+	}
+	var resp ComAtprotoServerCreateAccountResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := mustRepoActor(t, s, resp.Did)
+	if repo.EmailVerificationCode == nil {
+		t.Fatal("no signup verification code stored")
+	}
+	if code := callEmailChallenge(t, s, repo, "confirmEmail", "signup@test.invalid", *repo.EmailVerificationCode); code != http.StatusOK {
+		t.Fatalf("confirmEmail with the signup code: got %d, want 200", code)
+	}
+	if mustRepoActor(t, s, resp.Did).EmailConfirmedAt == nil {
+		t.Fatal("email not confirmed")
+	}
+	// Same lifetime as requestEmailConfirmation, which the mail states.
+	if left := time.Until(*repo.EmailVerificationCodeExpiresAt); left <= 0 || left > emailCodeLifetime {
+		t.Fatalf("signup code expiry %s away, want within %s", left, emailCodeLifetime)
+	}
+}
+
+// TestCreateAccountRejectsInvalidDid answers a malformed did with
+// InvalidRequest. Validation errors other than the email, handle, password
+// and invite code ones used to fall through to account creation.
+func TestCreateAccountRejectsInvalidDid(t *testing.T) {
+	for _, did := range []string{"not-a-did", "did:plc:", ""} {
+		t.Run(did, func(t *testing.T) {
+			s := newTestServer(t)
+			body, _ := json.Marshal(map[string]string{
+				"handle":   "alice.pds.test",
+				"email":    "alice@test.invalid",
+				"password": "correct-horse-battery-staple",
+				"did":      did,
+			})
+			c, rec := newRequestContext(http.MethodPost, "/xrpc/com.atproto.server.createAccount", string(body), nil)
+			if err := s.handleCreateAccount(c); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Code != 400 || !strings.Contains(rec.Body.String(), `"InvalidRequest"`) {
+				t.Fatalf("got %d %s, want 400 InvalidRequest", rec.Code, rec.Body.String())
 			}
 		})
 	}

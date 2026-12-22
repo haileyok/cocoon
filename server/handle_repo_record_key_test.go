@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/jcalabro/atmos"
 )
 
 func TestRepoWriteRecordKeys(t *testing.T) {
@@ -14,7 +14,9 @@ func TestRepoWriteRecordKeys(t *testing.T) {
 	const collection = "app.bsky.feed.post"
 	firstKey := strings.Repeat("a", 512)
 	batch := func(item map[string]any) xres {
-		return alice.post("com.atproto.repo.applyWrites", map[string]any{"repo": alice.did, "writes": []any{
+		// Unvalidated, because the lexicon of a post wants a TID, and firstKey isn't
+		// one: the batch must fail for item.
+		return alice.post("com.atproto.repo.applyWrites", map[string]any{"repo": alice.did, "validate": false, "writes": []any{
 			map[string]any{"$type": OpTypeCreate, "collection": collection, "rkey": firstKey, "value": postRecord("first")},
 			item,
 		}})
@@ -41,9 +43,6 @@ func TestRepoWriteRecordKeys(t *testing.T) {
 		})
 	}
 	expectErr(t, alice.post("com.atproto.repo.createRecord", map[string]any{
-		"repo": alice.did, "collection": collection, "swapRecord": currentRoot(t, pds.s, alice.did).String(), "record": postRecord("edit"),
-	}), 400, "InvalidRequest")
-	expectErr(t, alice.post("com.atproto.repo.createRecord", map[string]any{
 		"repo": alice.did, "collection": 42, "record": postRecord("single"),
 	}), 400, "InvalidRequest")
 	for name, item := range map[string]map[string]any{
@@ -58,10 +57,16 @@ func TestRepoWriteRecordKeys(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) { expectErr(t, batch(item), 400, "InvalidRequest") })
 	}
-	expectErr(t, alice.post("com.atproto.repo.applyWrites", map[string]any{"repo": alice.did, "writes": []any{}}), 400, "InvalidRequest")
 	if !reflect.DeepEqual(before, importState(t, pds.s, alice.did)) {
 		t.Fatal("rejected write changed the repository")
 	}
+
+	// As in the reference: createRecord has no swapRecord, so one is ignored, and
+	// an empty batch is accepted.
+	mustOK(t, alice.post("com.atproto.repo.createRecord", map[string]any{
+		"repo": alice.did, "collection": collection, "swapRecord": currentRoot(t, pds.s, alice.did).String(), "record": postRecord("swap"),
+	}))
+	mustOK(t, alice.post("com.atproto.repo.applyWrites", map[string]any{"repo": alice.did, "writes": []any{}}))
 
 	single := mustOK(t, alice.post("com.atproto.repo.createRecord", map[string]any{
 		"repo": alice.did, "collection": collection, "record": postRecord("single"),
@@ -77,7 +82,7 @@ func TestRepoWriteRecordKeys(t *testing.T) {
 	}
 	for _, uri := range []string{single.str("uri"), batchURI} {
 		key, ok := strings.CutPrefix(uri, prefix)
-		if _, err := syntax.ParseTID(key); !ok || err != nil {
+		if _, err := atmos.ParseTID(key); !ok || err != nil {
 			t.Fatalf("expected a generated record key in %q", uri)
 		}
 	}
@@ -86,5 +91,5 @@ func TestRepoWriteRecordKeys(t *testing.T) {
 	item := map[string]any{"$type": OpTypeCreate, "collection": collection, "rkey": "..", "value": postRecord("new")}
 	expectErr(t, batch(item), 400, "InvalidRequest")
 	item["rkey"] = "valid"
-	expectErr(t, batch(item), 403, "insufficient_scope")
+	expectErr(t, batch(item), 403, "ScopeMissingError")
 }

@@ -12,11 +12,19 @@ import (
 	"github.com/haileyok/cocoon/oauth/constants"
 )
 
+// Nonce makes the nonces that DPoP proofs must carry. Each has a number, its
+// generation. Those before, at and after the current one are accepted.
 type Nonce struct {
 	rotationInterval time.Duration
 	secret           []byte
 
-	mu sync.RWMutex
+	// Generations count on from the time at the start by a clock that nobody can
+	// set back. Otherwise nonces would be accepted again whose proofs are
+	// forgotten.
+	start   time.Time
+	elapsed func() time.Duration
+
+	mu sync.Mutex
 
 	counter int64
 	prev    string
@@ -27,27 +35,23 @@ type Nonce struct {
 type NonceArgs struct {
 	RotationInterval time.Duration
 	Secret           []byte
-	OnSecretCreated  func([]byte)
 }
 
 func NewNonce(args NonceArgs) *Nonce {
-	if args.RotationInterval == 0 {
-		args.RotationInterval = constants.NonceMaxRotationInterval / 3
-	}
-
-	if args.RotationInterval > constants.NonceMaxRotationInterval {
+	if args.RotationInterval == 0 || args.RotationInterval > constants.NonceMaxRotationInterval {
 		args.RotationInterval = constants.NonceMaxRotationInterval
 	}
 
 	if args.Secret == nil {
 		args.Secret = helpers.RandomBytes(constants.NonceSecretByteLength)
-		args.OnSecretCreated(args.Secret)
 	}
 
+	start := time.Now()
 	n := &Nonce{
 		rotationInterval: args.RotationInterval,
 		secret:           args.Secret,
-		mu:               sync.RWMutex{},
+		start:            start,
+		elapsed:          func() time.Duration { return time.Since(start) }, // monotonic
 	}
 
 	n.counter = n.currentCounter()
@@ -59,7 +63,7 @@ func NewNonce(args NonceArgs) *Nonce {
 }
 
 func (n *Nonce) currentCounter() int64 {
-	return time.Now().UnixNano() / int64(n.rotationInterval)
+	return (n.start.UnixNano() + int64(n.elapsed())) / int64(n.rotationInterval)
 }
 
 func (n *Nonce) compute(counter int64) string {
@@ -101,9 +105,26 @@ func (n *Nonce) NextNonce() string {
 	return n.next
 }
 
-func (n *Nonce) Check(nonce string) bool {
+// Check returns nonce's generation, or false if it isn't accepted.
+func (n *Nonce) Check(nonce string) (gen int64, ok bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.rotate()
-	return nonce == n.prev || nonce == n.curr || nonce == n.next
+	switch nonce {
+	case n.prev:
+		return n.counter - 1, true
+	case n.curr:
+		return n.counter, true
+	case n.next:
+		return n.counter + 1, true
+	}
+	return 0, false
+}
+
+// oldest is the first generation whose nonce is accepted.
+func (n *Nonce) oldest() int64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.rotate()
+	return n.counter - 1
 }

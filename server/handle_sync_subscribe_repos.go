@@ -1,30 +1,29 @@
 package server
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
-	"strconv"
+	"os"
 	"sync"
 	"time"
 
-	comatproto "github.com/bluesky-social/indigo/api/atproto"
-	"github.com/bluesky-social/indigo/events"
-	"github.com/bluesky-social/indigo/lex/util"
-	"github.com/btcsuite/websocket"
+	"github.com/gorilla/websocket"
+	"github.com/haileyok/cocoon/internal/firehose"
+	"github.com/haileyok/cocoon/internal/xrpc"
 	"github.com/haileyok/cocoon/metrics"
+	comatproto "github.com/jcalabro/atmos/api/comatproto"
+	"github.com/jcalabro/gt"
 	"github.com/labstack/echo/v4"
 )
 
-// errSkipEvent marks an event that cannot be represented as a subscribeRepos
-// frame. It is not fatal to the connection: the caller logs it and moves on.
-var errSkipEvent = errors.New("event has no subscribeRepos frame type")
-
 // wsWriteTimeout bounds how long a single frame write may block.
 //
-// The websocket write path is synchronous, and Upgrade clears the deadlines
+// The write path is synchronous, and Upgrade clears the deadlines
 // net/http had set on the connection, so nothing bounds a write by default. A
 // relay that stays connected but stops reading fills the socket buffers and
 // blocks that write indefinitely — and a blocked write cannot be interrupted by
@@ -47,101 +46,119 @@ var (
 	wsPongTimeout  = 90 * time.Second
 )
 
-// subscribeReposMsgType maps a stream event to its com.atproto.sync.subscribeRepos
-// message frame type and the object to serialize. The bool is false for events
-// that are not message frames (e.g. error frames, handled separately).
-func subscribeReposMsgType(evt *events.XRPCStreamEvent) (string, util.CBOR, bool) {
-	switch {
-	case evt.RepoCommit != nil:
-		return "#commit", evt.RepoCommit, true
-	case evt.RepoSync != nil:
-		return "#sync", evt.RepoSync, true
-	case evt.RepoIdentity != nil:
-		return "#identity", evt.RepoIdentity, true
-	case evt.RepoAccount != nil:
-		return "#account", evt.RepoAccount, true
-	case evt.RepoInfo != nil:
-		return "#info", evt.RepoInfo, true
-	default:
-		return "", nil, false
-	}
+// streamConn is a stream's connection. The events go out here, several in one
+// write, and the websocket package writes only its control frames to it.
+type streamConn struct {
+	net.Conn
+
+	// mu keeps control frames out of the middle of an event, and their deadline
+	// from an event that is stuck.
+	mu     sync.Mutex
+	failed error // no more may be written: it would continue a broken message, or follow a close
+
+	messages net.Buffers // those being written, empty between writes
 }
 
-// writeFrame writes one frame — the CBOR header followed by the body — to the
-// relay connection.
-//
-// btcsuite/websocket buffers each frame inside the connection and flushes it
-// only when the writer is closed. A writer abandoned without Close is flushed
-// by the *next* NextWriter call rather than discarded, so a partial frame would
-// reach the relay and be read as a malformed event. Every error path here
-// returns before Close and leaves the buffer untouched; the caller tears the
-// connection down so nothing stale is ever written.
-func writeFrame(conn *websocket.Conn, header *events.EventHeader, obj util.CBOR) error {
-	// Bound the whole frame: NextWriter, the CBOR writes below and Close all
-	// flush through the same socket, and any of them can block on a stalled peer.
-	if err := conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout)); err != nil {
-		return fmt.Errorf("setting websocket write deadline: %w", err)
-	}
+// streamHijacker gives the websocket package the connection as a streamConn.
+type streamHijacker struct {
+	http.ResponseWriter
+	conn *streamConn
+}
 
-	wc, err := conn.NextWriter(websocket.BinaryMessage)
-	if err != nil {
-		return fmt.Errorf("opening websocket writer: %w", err)
-	}
+func (h streamHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	h.conn.Conn = conn
+	return h.conn, rw, err
+}
 
-	if err := header.MarshalCBOR(wc); err != nil {
-		return fmt.Errorf("writing event header: %w", err)
+// Write is for the websocket package, which writes a control frame at once.
+func (c *streamConn) Write(b []byte) (n int, err error) {
+	const finalClose = 0x88
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.failed != nil {
+		return 0, c.failed
 	}
-	if err := obj.MarshalCBOR(wc); err != nil {
-		return fmt.Errorf("writing event body: %w", err)
+	n, err = c.Conn.Write(b)
+	if c.failed = err; err == nil && len(b) > 0 && b[0] == finalClose {
+		c.failed = websocket.ErrCloseSent
 	}
-	if err := wc.Close(); err != nil {
-		return fmt.Errorf("flushing event frame: %w", err)
-	}
+	return n, err
+}
 
+func (c *streamConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+// send writes the events, in one system call if the connection takes them all.
+// Each has wsWriteTimeout to go out.
+func (c *streamConn) send(events ...*firehose.Event) error {
+	messages := c.messages[:0]
+	for _, evt := range events {
+		m, err := evt.Message()
+		if errors.Is(err, firehose.ErrUnknownEvent) {
+			continue // for the caller to log
+		} else if err != nil {
+			return fmt.Errorf("encoding event frame: %w", err)
+		}
+		messages = append(messages, m)
+	}
+	c.messages = messages
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for c.failed == nil && len(messages) > 0 {
+		left := len(messages)
+		if c.failed = c.Conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout)); c.failed != nil {
+			break
+		}
+		// WriteTo takes what is written out of messages.
+		_, c.failed = messages.WriteTo(c.Conn)
+		if errors.Is(c.failed, os.ErrDeadlineExceeded) && len(messages) < left {
+			c.failed = nil // slow, but it moves
+		}
+	}
+	if c.failed != nil {
+		return fmt.Errorf("writing event frames: %w", c.failed)
+	}
 	return nil
 }
 
-// writeErrorFrame writes an error frame (op -1) naming a lexicon error, which
-// is how a stream reports that it will not serve the request at all.
-func writeErrorFrame(conn *websocket.Conn, name, message string) error {
-	header := events.EventHeader{Op: events.EvtKindErrorFrame}
-	return writeFrame(conn, &header, &events.ErrorFrame{Error: name, Message: message})
+// relayLevel is the level for an error of a relay's connection: info if the relay has left,
+// as every one does now and then, and level otherwise. A close with a code for something
+// that went wrong, a relay that has stopped reading and one that no longer answers aren't
+// that.
+func relayLevel(level slog.Level, err error) slog.Level {
+	left := connectionClosed(err) || errors.Is(err, websocket.ErrCloseSent)
+	if e := new(websocket.CloseError); errors.As(err, &e) {
+		switch e.Code {
+		case websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived, websocket.CloseAbnormalClosure:
+			left = true
+		}
+	}
+	if left {
+		return slog.LevelInfo
+	}
+	return level
 }
 
-// writeInfoFrame writes an #info message frame. The stream continues normally
-// afterwards — this is a notice, not a refusal — which is why it is a message
-// frame rather than an error frame.
-func writeInfoFrame(conn *websocket.Conn, name, message string) error {
-	header := events.EventHeader{Op: events.EvtKindMessage, MsgType: "#info"}
+// errorEvent is an error frame (op -1) naming a lexicon error, which is how a
+// stream reports that it will not serve the request at all.
+func errorEvent(name, message string) *firehose.Event {
+	return &firehose.Event{Error: &firehose.ErrorFrame{Error: name, Message: message}}
+}
+
+// infoEvent builds an #info message. Message is omitted when empty. The stream
+// continues normally afterwards — this is a notice, not a refusal — which is why
+// it is a message frame rather than an error frame.
+func infoEvent(name, message string) *firehose.Event {
 	body := &comatproto.SyncSubscribeRepos_Info{Name: name}
 	if message != "" {
-		body.Message = &message
+		body.Message = gt.Some(message)
 	}
-	return writeFrame(conn, &header, body)
-}
-
-func writeEventFrame(conn *websocket.Conn, header *events.EventHeader, evt *events.XRPCStreamEvent) (string, error) {
-	var obj util.CBOR
-
-	if evt.Error != nil {
-		header.Op = events.EvtKindErrorFrame
-		header.MsgType = ""
-		obj = evt.Error
-	} else {
-		msgType, o, ok := subscribeReposMsgType(evt)
-		if !ok {
-			return "", errSkipEvent
-		}
-		header.Op = events.EvtKindMessage
-		header.MsgType = msgType
-		obj = o
-	}
-
-	if err := writeFrame(conn, header, obj); err != nil {
-		return "", err
-	}
-
-	return header.MsgType, nil
+	return &firehose.Event{RepoInfo: body}
 }
 
 // relayStreams owns connections hijacked by subscribeRepos. Admission and
@@ -195,8 +212,24 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 
 	logger := s.logger.With("component", "subscribe-repos-websocket")
 
-	conn, err := websocket.Upgrade(e.Response().Writer, e.Request(), e.Response().Header(), 1<<10, 1<<10)
+	upgrader := websocket.Upgrader{
+		ReadBufferSize: 1 << 10, WriteBufferSize: 1 << 10,
+		// The stream is public: a page of any origin may read it.
+		CheckOrigin: func(*http.Request) bool { return true },
+		Error: func(_ http.ResponseWriter, r *http.Request, status int, reason error) {
+			if !websocket.IsWebSocketUpgrade(r) {
+				status = http.StatusUpgradeRequired
+				e.Response().Header().Set("Upgrade", "websocket")
+			}
+			_ = xrpc.Fail(e, status, "InvalidRequest", reason.Error())
+		},
+	}
+	stream := new(streamConn)
+	conn, err := upgrader.Upgrade(streamHijacker{e.Response().Writer, stream}, e.Request(), e.Response().Header())
 	if err != nil {
+		if e.Response().Committed {
+			return nil // a bad handshake, and Error has answered it
+		}
 		logger.Error("unable to establish websocket with relay", "error", err)
 		return err
 	}
@@ -221,6 +254,10 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	// Send a close frame first: a bare TCP close is indistinguishable from a
 	// crash on the peer's side — the relay logs it as "close 1006 (abnormal
 	// closure)" — which turns a routine teardown into an apparent outage.
+	// The close frame says why the stream ended: going away by default, or
+	// a policy violation naming the error after an error frame, as the
+	// reference's xrpc-server closes (CloseCode.Policy, the error name).
+	closeCode, closeReason := websocket.CloseGoingAway, ""
 	defer func() {
 		deadline := time.Now().Add(wsWriteTimeout)
 		streams.mu.Lock()
@@ -229,9 +266,9 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		}
 		streams.mu.Unlock()
 		if err := conn.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseGoingAway, ""),
+			websocket.FormatCloseMessage(closeCode, closeReason),
 			deadline); err != nil && !errors.Is(err, websocket.ErrCloseSent) {
-			logger.Warn("error sending websocket close frame", "error", err)
+			logger.Log(ctx, relayLevel(slog.LevelWarn, err), "error sending websocket close frame", "error", err)
 		}
 		if err := conn.Close(); err != nil {
 			logger.Warn("error closing websocket", "error", err)
@@ -263,6 +300,11 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(wsPongTimeout))
 	})
+	// Answer a close with its own code and reason, as the reference does.
+	conn.SetCloseHandler(func(code int, reason string) error {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason), time.Now().Add(wsWriteTimeout))
+		return nil
+	})
 	// Mirrors the ping handler indigo's own relay uses downstream: keep
 	// answering pings, and treat transient write failures as survivable rather
 	// than tearing the stream down on a moment's contention.
@@ -281,15 +323,27 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		return err
 	})
 
-	var since *int64
-	if cursorStr := e.QueryParam("cursor"); cursorStr != "" {
-		cursor, err := strconv.ParseInt(cursorStr, 10, 64)
-		if err != nil {
-			logger.Warn("invalid cursor parameter", "cursor", cursorStr, "error", err)
-		} else {
-			since = &cursor
-			logger.Info("subscribing with cursor", "cursor", cursor)
+	// The reference checks the parameters after the upgrade, and answers bad
+	// ones with an error frame. Going live instead would hand the consumer a
+	// stream that skips everything between its real position and now.
+	params, err := xrpc.GetParams(e, "com.atproto.sync.subscribeRepos")
+	if err != nil {
+		name, message := "InvalidRequest", err.Error()
+		if xe := new(xrpc.Error); errors.As(err, &xe) {
+			name, message = xe.Name, xe.Message
 		}
+		logger.Warn("invalid parameters", "query", e.Request().URL.RawQuery, "error", err)
+		if err := stream.send(errorEvent(name, message)); err != nil {
+			logger.Log(ctx, relayLevel(slog.LevelError, err), "error writing invalid parameters frame", "error", err)
+		}
+		closeCode, closeReason = websocket.ClosePolicyViolation, name
+		return nil
+	}
+	var since *int64
+	if n, ok := params.LookupInt("cursor"); ok {
+		cursor := int64(n)
+		since = &cursor
+		logger.Info("subscribing with cursor", "cursor", cursor)
 	}
 
 	// Report a cursor behind the retained window before playback silently skips
@@ -306,45 +360,60 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	// started sequencing, not that the consumer's cursor is invalid.
 	if since != nil && s.evtpersister != nil {
 		if oldest, newest, ok, err := s.evtpersister.EventSeqRange(ctx); err != nil {
+			// The replay needs the same store. Let the consumer reconnect
+			// rather than guess where its cursor lies.
 			logger.Error("unable to read retained event range", "error", err)
-		} else if ok && *since <= newest {
-			switch {
-			case *since+1 < oldest:
-				// The consumer asked for events we have already pruned. The
-				// precise question is whether its *next* event still exists: it
-				// has seen everything up to `since`, so it needs `since+1`
-				// onward, and if `since+1` is below our floor then the events in
-				// [since+1, oldest) are gone. A cursor at exactly oldest-1 is
-				// therefore not behind at all — it needs `oldest`, which we still
-				// hold — and warning there would be a false alarm that grows
-				// likelier as retention trims the bottom of the range.
-				//
-				// (The reference PDS warns when the next needed event is older
-				// than a wall-clock backfill limit, which fires while the event
-				// is still present. Keying off the retained floor instead warns
-				// only once the event is genuinely unservable.)
-				//
-				// Playback will serve from the oldest retained event, silently
-				// skipping the gap; the info frame is how the consumer learns
-				// that happened.
+			return err
+		} else if !ok || *since > newest {
+			// Every event from here on is new to this consumer, whatever its
+			// seq: join at the tip (0 when the store is empty).
+			since = &newest
+		} else if *since+1 < oldest {
+			// The consumer asked for events we have already pruned. The
+			// precise question is whether its *next* event still exists: it
+			// has seen everything up to `since`, so it needs `since+1`
+			// onward, and if `since+1` is below our floor then the events in
+			// [since+1, oldest) are gone. A cursor at exactly oldest-1 is
+			// therefore not behind at all — it needs `oldest`, which we still
+			// hold — and warning there would be a false alarm that grows
+			// likelier as retention trims the bottom of the range.
+			//
+			// (The reference PDS warns when the next needed event is older
+			// than a wall-clock backfill limit, which fires while the event
+			// is still present. Keying off the retained floor instead warns
+			// only once the event is genuinely unservable.)
+			//
+			// Cursor 0 asks for everything, and seqs do not start at 1 here, so
+			// it is only behind if something was pruned. Any other cursor below
+			// the floor came from an event that this database doesn't have.
+			all := false
+			if *since <= 0 {
+				if all, err = s.evtpersister.holdsFirstEvent(ctx, oldest); err != nil {
+					logger.Error("unable to read the first event seq", "error", err)
+				}
+			}
+			// Playback will serve from the oldest retained event, silently
+			// skipping the gap; the info frame is how the consumer learns
+			// that happened.
+			if !all {
 				logger.Warn("cursor is older than the oldest retained event",
 					"cursor", *since, "oldest", oldest)
-				if err := writeInfoFrame(conn, "OutdatedCursor",
-					"Requested cursor exceeded limit. Possibly missing events"); err != nil {
-					logger.Error("error writing outdated cursor frame", "error", err)
-					return err
+				if err := stream.send(infoEvent("OutdatedCursor",
+					"Requested cursor exceeded limit. Possibly missing events")); err != nil {
+					logger.Log(ctx, relayLevel(slog.LevelError, err), "error writing outdated cursor frame", "error", err)
+					return nil // there is nobody to answer
 				}
-				metrics.RelaySends.WithLabelValues(ident, "OutdatedCursor").Inc()
+				metrics.RelaySends.WithLabelValues("OutdatedCursor").Inc()
 			}
 		}
 	}
 
-	metrics.RelaysConnected.WithLabelValues(ident).Inc()
+	metrics.RelaysConnected.Inc()
 	defer func() {
-		metrics.RelaysConnected.WithLabelValues(ident).Dec()
+		metrics.RelaysConnected.Dec()
 	}()
 
-	evts, evtManCancel, err := s.evtman.Subscribe(ctx, ident, func(evt *events.XRPCStreamEvent) bool {
+	evts, evtManCancel, err := s.evtman.SubscribeBatches(ctx, ident, func(evt *firehose.Event) bool {
 		return true
 	}, since)
 	if err != nil {
@@ -352,15 +421,17 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 	}
 	defer evtManCancel()
 
-	// drop the connection whenever a subscriber disconnects from the socket, we should get errors
+	// Reading handles the client's control frames, and fails once it is gone.
+	// NextReader skips what else it sends: ReadMessage would hold all of a
+	// message in memory, of any size and from anyone.
 	go func() {
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			default:
-				if _, _, err := conn.ReadMessage(); err != nil {
-					logger.Warn("websocket error", "error", err)
+				if _, _, err := conn.NextReader(); err != nil {
+					logger.Log(ctx, relayLevel(slog.LevelWarn, err), "websocket error", "error", err)
 					cancel()
 					return
 				}
@@ -368,10 +439,9 @@ func (s *Server) handleSyncSubscribeRepos(e echo.Context) error {
 		}
 	}()
 
-	header := events.EventHeader{Op: events.EvtKindMessage}
-
 	ping := time.NewTicker(wsPingInterval)
 	defer ping.Stop()
+	sent := make(map[string]float64) // of a batch, by type
 
 forward:
 	for {
@@ -391,25 +461,33 @@ forward:
 				time.Now().Add(wsWriteTimeout)); err != nil {
 				logger.Warn("error pinging relay", "error", err)
 			}
-		case evt, ok := <-evts:
+		case batch, ok := <-evts:
 			if !ok {
 				// The event manager retired this subscription (e.g. a slow
 				// consumer); no further events will arrive.
 				break forward
 			}
 
-			msgType, err := writeEventFrame(conn, &header, evt)
-			if err != nil {
-				if errors.Is(err, errSkipEvent) {
-					logger.Warn("unrecognized event kind")
-					continue
-				}
-
-				logger.Error("error writing message to relay", "error", err)
+			if err := stream.send(batch...); err != nil {
+				logger.Log(ctx, relayLevel(slog.LevelError, err), "error writing message to relay", "error", err)
 				break forward
 			}
-
-			metrics.RelaySends.WithLabelValues(ident, msgType).Inc()
+			clear(sent)
+			for _, evt := range batch {
+				if msgType, ok := evt.MsgType(); ok {
+					sent[msgType]++
+				} else {
+					logger.Warn("unrecognized event kind")
+				}
+			}
+			for msgType, n := range sent {
+				metrics.RelaySends.WithLabelValues(msgType).Add(n)
+			}
+			if last := batch[len(batch)-1]; last.Error != nil {
+				// An error frame ends the stream.
+				closeCode, closeReason = websocket.ClosePolicyViolation, last.Error.Error
+				break forward
+			}
 		}
 	}
 

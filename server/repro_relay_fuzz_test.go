@@ -9,9 +9,9 @@ import (
 
 	comatproto "github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/atproto/repo"
-	"github.com/bluesky-social/indigo/atproto/syntax"
-	"github.com/bluesky-social/indigo/events"
+	"github.com/haileyok/cocoon/internal/firehose"
 	"github.com/ipfs/go-cid"
+	"github.com/jcalabro/atmos"
 )
 
 // TestReproRelayDeleteFuzz drives single-record deletes across a variety of
@@ -39,7 +39,7 @@ func TestReproRelayDeleteFuzz(t *testing.T) {
 
 			// spread records across collections with TID rkeys; varying the
 			// collection prefix varies MST heights and tree shapes
-			clk := syntax.NewTIDClock(0)
+			clk := atmos.NewTIDClock(0)
 			type keyRef struct {
 				collection string
 				rkey       string
@@ -53,12 +53,17 @@ func TestReproRelayDeleteFuzz(t *testing.T) {
 					Type:       OpTypeCreate,
 					Collection: kr.collection,
 					Rkey:       &kr.rkey,
-					Record:     rmPostRecord(fmt.Sprintf("post %d", i)),
+					Record:     typedRecord(kr.collection, fmt.Sprintf("post %d", i)),
 				})
 			}
-			mustApply(t, s, did, ops...)
+			// a batch holds at most maxWrites ops
+			for len(ops) > 0 {
+				k := min(len(ops), maxWrites)
+				mustApply(t, s, did, ops[:k]...)
+				ops = ops[k:]
+			}
 
-			evts, cancel, err := s.evtman.Subscribe(context.Background(), "test", func(*events.XRPCStreamEvent) bool { return true }, nil)
+			evts, cancel, err := s.evtman.Subscribe(context.Background(), "test", func(*firehose.Event) bool { return true }, nil)
 			if err != nil {
 				t.Fatalf("subscribe: %v", err)
 			}
@@ -71,7 +76,7 @@ func TestReproRelayDeleteFuzz(t *testing.T) {
 					if e.RepoCommit == nil {
 						t.Fatalf("expected #commit, got %+v", e)
 					}
-					return e.RepoCommit
+					return toIndigoCommit(t, e.RepoCommit)
 				case <-time.After(3 * time.Second):
 					t.Fatal("timed out waiting for #commit event")
 					return nil

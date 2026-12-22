@@ -77,14 +77,14 @@ func errorName(rec *httptest.ResponseRecorder) string {
 func ptr(s string) *string { return &s }
 
 func TestCreateSessionTOTPRequiredWithoutEmail(t *testing.T) {
-	s := newTestServer(t) // s.mail is nil: any attempt to email a code fails the request
+	s := newTestServer(t) // there is no mail server: any attempt to email a code fails the request
 	acct := s.createTestAccount(t, "totp.pds.test")
 	s.addTOTP(t, acct.Did)
 	// Even with email 2FA also switched on, no email code is sent.
 	s.setTwoFactor(t, acct.Did, "EMAIL-CODES", time.Now().Add(time.Hour))
 
 	rec := createSessionWith(t, s, acct, nil)
-	if rec.Code != http.StatusBadRequest || errorName(rec) != "AuthFactorTokenRequired" {
+	if rec.Code != http.StatusUnauthorized || errorName(rec) != "AuthFactorTokenRequired" {
 		t.Fatalf("expected AuthFactorTokenRequired, got %d %s", rec.Code, rec.Body.String())
 	}
 
@@ -241,6 +241,7 @@ func TestCreateSessionReportsAuthFactorForTOTP(t *testing.T) {
 func signinPost(s *Server, form url.Values) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("POST", "/account/signin", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", "http://"+r.Host)
 	w := httptest.NewRecorder()
 	s.echo.ServeHTTP(w, r)
 	return w

@@ -29,12 +29,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bluesky-social/indigo/atproto/atdata"
-	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/haileyok/cocoon/identity"
+	"github.com/haileyok/cocoon/internal/lexdata"
 	"github.com/haileyok/cocoon/models"
 	"github.com/haileyok/cocoon/plc"
 	"github.com/haileyok/cocoon/space"
+	"github.com/jcalabro/atmos"
 )
 
 // syncNet matches the reference suite's network: alice (the authority) and dan
@@ -408,7 +408,7 @@ func syncAtdataFromJSON(v map[string]any) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return atdata.UnmarshalJSON(raw)
+	return lexdata.ParseJSON(raw)
 }
 
 func TestSpaceSyncOplogPaging(t *testing.T) {
@@ -963,7 +963,11 @@ func TestSpaceSyncMacs(t *testing.T) {
 		if err := space.VerifyCommit(commit, space.VerifyCommitParams{Space: sp, Repo: bob.did, VerifyMacParams: wrongSecret}); err == nil {
 			t.Fatal("commit verified under the wrong HPKE secret")
 		}
-		serverSecret, err := space.Decapsulate(bob.kem, enc.KeyShare)
+		kem, err := bob.kem.ECDH()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverSecret, err := space.Decapsulate(kem, enc.KeyShare)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1472,8 +1476,8 @@ func TestSpaceSyncNotifyRepoUpdate(t *testing.T) {
 	t.Run("keeps the newest repo revision when notifications race", func(t *testing.T) {
 		// Reference: notifyRepoUpdate / keeps the newest repo revision when notifications race.
 		sp := createSpace(t, alice, spaceOpts{members: []*actor{bob}})
-		older := syntax.NewTIDNow(0)
-		newer := syntax.NewTIDFromInteger(older.Integer() + 1)
+		older := atmos.NewTIDNow(0)
+		newer := atmos.NewTIDFromInteger(older.Integer() + 1)
 		hash := syncEmptyHash()
 		start := make(chan struct{})
 		responses := make(chan xres, 2)
@@ -1508,12 +1512,12 @@ func TestSpaceSyncNotifyRepoUpdate(t *testing.T) {
 	t.Run("rejects future revisions while allowing a small clock skew", func(t *testing.T) {
 		// Reference: notifyRepoUpdate / rejects future revisions while allowing a small clock skew.
 		sp := createSpace(t, alice, spaceOpts{members: []*actor{bob}})
-		future := syntax.NewTIDFromTime(time.Now().Add(10*time.Minute), 0).String()
+		future := atmos.NewTIDFromTime(time.Now().Add(10*time.Minute), 0).String()
 		expectErr(t, syncNotify(t, r, bob, syncNotifyBody(sp, bob.did, future, syncEmptyHash()), syncNotifyOpts{}), 400, "FutureRev")
 		if got := syncWriterDids(t, r, sp); len(got) != 0 {
 			t.Fatalf("future revision created writers: %v", got)
 		}
-		skew := syntax.NewTIDFromTime(time.Now().Add(time.Minute), 0).String()
+		skew := atmos.NewTIDFromTime(time.Now().Add(time.Minute), 0).String()
 		mustOK(t, syncNotify(t, r, bob, syncNotifyBody(sp, bob.did, skew, syncEmptyHash()), syncNotifyOpts{}))
 		if got := syncWriterDids(t, r, sp); !reflect.DeepEqual(got, []string{bob.did}) {
 			t.Fatalf("small clock skew was not accepted: %v", got)
@@ -1523,7 +1527,7 @@ func TestSpaceSyncNotifyRepoUpdate(t *testing.T) {
 	t.Run("rejects one that spoofs the writer", func(t *testing.T) {
 		// Reference: notifyRepoUpdate / rejects one that spoofs the writer.
 		sp := createSpace(t, alice, spaceOpts{members: []*actor{bob, carol}})
-		res := syncNotify(t, r, bob, syncNotifyBody(sp, carol.did, syntax.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{})
+		res := syncNotify(t, r, bob, syncNotifyBody(sp, carol.did, atmos.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{})
 		if res.status != 403 || !strings.Contains(res.message(), "iss does not match the repo") {
 			t.Fatalf("want 403 iss mismatch, got %d %s", res.status, res.raw)
 		}
@@ -1544,7 +1548,7 @@ func TestSpaceSyncNotifyRepoUpdate(t *testing.T) {
 		// Service-auth counterpart to the iss/aud cases: a token for another
 		// method must not authorize notifyRepoUpdate.
 		sp := createSpace(t, alice, spaceOpts{members: []*actor{bob}})
-		res := syncNotify(t, r, bob, syncNotifyBody(sp, bob.did, syntax.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{lxm: "com.atproto.space.notifyCredentialsRevoked"})
+		res := syncNotify(t, r, bob, syncNotifyBody(sp, bob.did, atmos.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{lxm: "com.atproto.space.notifyCredentialsRevoked"})
 		expectErr(t, res, 401, "BadJwtLexiconMethod")
 		if got := syncWriterDids(t, r, sp); len(got) != 0 {
 			t.Fatalf("wrong-lxm token changed the writer set: %v", got)
@@ -1554,7 +1558,7 @@ func TestSpaceSyncNotifyRepoUpdate(t *testing.T) {
 	t.Run("rejects one from a non member", func(t *testing.T) {
 		// Reference: notifyRepoUpdate / rejects one from a non-member.
 		sp := createSpace(t, alice, spaceOpts{members: []*actor{bob}})
-		res := syncNotify(t, r, carol, syncNotifyBody(sp, carol.did, syntax.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{})
+		res := syncNotify(t, r, carol, syncNotifyBody(sp, carol.did, atmos.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{})
 		if res.status != 403 || !strings.Contains(res.message(), "not authorized") {
 			t.Fatalf("want 403 unauthorized non-member, got %d %s", res.status, res.raw)
 		}
@@ -1564,7 +1568,7 @@ func TestSpaceSyncNotifyRepoUpdate(t *testing.T) {
 		// Reference: notifyRepoUpdate / rejects a member without write access.
 		sp := createSpace(t, alice, spaceOpts{})
 		putMember(t, alice, sp, bob, true, false)
-		res := syncNotify(t, r, bob, syncNotifyBody(sp, bob.did, syntax.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{})
+		res := syncNotify(t, r, bob, syncNotifyBody(sp, bob.did, atmos.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{})
 		if res.status != 403 || !strings.Contains(res.message(), "not authorized") {
 			t.Fatalf("want 403 read-only member, got %d %s", res.status, res.raw)
 		}
@@ -1574,11 +1578,11 @@ func TestSpaceSyncNotifyRepoUpdate(t *testing.T) {
 		// Reference: notifyRepoUpdate / rejects a member without write access even when writes are public.
 		sp := createSpace(t, alice, spaceOpts{policy: memberPolicy(map[string]any{"publicWrite": true})})
 		putMember(t, alice, sp, bob, true, false)
-		res := syncNotify(t, r, bob, syncNotifyBody(sp, bob.did, syntax.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{})
+		res := syncNotify(t, r, bob, syncNotifyBody(sp, bob.did, atmos.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{})
 		if res.status != 403 || !strings.Contains(res.message(), "not authorized") {
 			t.Fatalf("publicWrite bypassed an explicit read-only member: %d %s", res.status, res.raw)
 		}
-		mustOK(t, syncNotify(t, r, carol, syncNotifyBody(sp, carol.did, syntax.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{}))
+		mustOK(t, syncNotify(t, r, carol, syncNotifyBody(sp, carol.did, atmos.NewTIDNow(0).String(), syncEmptyHash()), syncNotifyOpts{}))
 		if got := syncWriterDids(t, r, sp); !reflect.DeepEqual(got, []string{carol.did}) {
 			t.Fatalf("public non-member writer was not admitted: %v", got)
 		}

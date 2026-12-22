@@ -1,8 +1,9 @@
 package server
 
 import (
+	"context"
+
 	"github.com/haileyok/cocoon/sqlite_blockstore"
-	blockstore "github.com/ipfs/go-ipfs-blockstore"
 )
 
 type BlockstoreVariant int
@@ -20,11 +21,11 @@ func MustReturnBlockstoreVariant(maybeBsv string) BlockstoreVariant {
 	}
 }
 
-func (s *Server) getBlockstore(did string) blockstore.Blockstore {
+func (s *Server) getBlockstore(ctx context.Context, did string) *sqlite_blockstore.SqliteBlockstore {
 	switch s.config.BlockstoreVariant {
 	case BlockstoreVariantSqlite:
-		return sqlite_blockstore.New(did, s.db)
+		return sqlite_blockstore.New(ctx, did, s.db)
 	default:
-		return sqlite_blockstore.New(did, s.db)
+		return sqlite_blockstore.New(ctx, did, s.db)
 	}
 }

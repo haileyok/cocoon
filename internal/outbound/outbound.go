@@ -37,7 +37,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/gttp"
-	"github.com/bluesky-social/indigo/util"
+	"github.com/haileyok/cocoon/internal/httpclient"
 	"github.com/haileyok/cocoon/metrics"
 	"github.com/hashicorp/go-retryablehttp"
 )
@@ -136,18 +136,18 @@ func WrapClient(c *http.Client, service string, opts ...Option) *http.Client {
 	return &cp
 }
 
-// NewRobustClient is indigo's util.RobustHTTPClient (retryablehttp, 3 retries,
+// NewRobustClient is httpclient.Robust (retryablehttp, 3 retries,
 // 30s timeout) with the transport underneath the retry loop instrumented, so
 // that every attempt is counted.
 func NewRobustClient(service string, opts ...Option) *http.Client {
-	c := util.RobustHTTPClient()
+	c := httpclient.Robust()
 	if rt, ok := c.Transport.(*retryablehttp.RoundTripper); ok && rt.Client != nil && rt.Client.HTTPClient != nil {
 		// The retryablehttp client is freshly built and owned by c, so
 		// replacing its inner client is not visible to anyone else.
 		rt.Client.HTTPClient = WrapClient(rt.Client.HTTPClient, service, opts...)
 		return c
 	}
-	// indigo changed how it builds the client; count logical requests rather
+	// httpclient.Robust changed how it builds the client; count logical requests rather
 	// than nothing. TestRobustClientCountsEveryAttempt catches this.
 	return WrapClient(c, service, opts...)
 }

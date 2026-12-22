@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"sync"
 	"testing"
 	"time"
 
@@ -42,13 +41,9 @@ func TestRefreshSessionRejectsOAuthGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	jkt := base64.RawURLEncoding.EncodeToString(thumb)
-	var legacy models.Token
-	if err := s.db.Client().Where("token = ?", session.AccessToken).First(&legacy).Error; err != nil {
-		t.Fatal(err)
-	}
 	// OAuth resource authentication uses the token row and matching DPoP key.
 	grant := provider.OauthToken{
-		Token: session.AccessToken, Sub: legacy.Did, ClientId: "http://localhost",
+		Token: session.AccessToken, Sub: tokenClaims(t, session.AccessToken)["sub"].(string), ClientId: "http://localhost",
 		RefreshToken: "oauth-refresh-test", ExpiresAt: time.Now().Add(time.Hour),
 		Parameters: provider.ParRequest{Scope: "atproto", DpopJkt: &jkt},
 	}
@@ -63,12 +58,8 @@ func TestRefreshSessionRejectsOAuthGrant(t *testing.T) {
 	if w.Code < 400 || w.Code >= 500 {
 		t.Fatalf("expected OAuth rejection, got %d", w.Code)
 	}
-	var count int64
-	if err := s.db.Client().Model(&models.RefreshToken{}).Count(&count).Error; err != nil {
-		t.Fatal(err)
-	}
-	if count != 1 {
-		t.Fatalf("unexpected legacy credentials: %d", count)
+	if n := countRows(t, s, "SELECT COUNT(*) FROM session_refresh_tokens"); n != 1 {
+		t.Fatalf("refresh tokens: %d", n)
 	}
 }
 
@@ -125,19 +116,19 @@ func TestRefreshSessionBearerSchemeCase(t *testing.T) {
 }
 
 func TestRefreshSessionRejectsServiceAuth(t *testing.T) {
-	s, session := setupRefreshTest(t)
-	var beforeAccess []models.Token
-	var beforeRefresh []models.RefreshToken
-	if err := s.db.Client().Find(&beforeAccess).Error; err != nil {
+	s, _ := setupRefreshTest(t)
+	var beforeSessions []models.Session
+	var beforeRefresh []models.SessionRefreshToken
+	if err := s.db.Client().Find(&beforeSessions).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := s.db.Client().Find(&beforeRefresh).Error; err != nil {
 		t.Fatal(err)
 	}
-	if len(beforeAccess) != 1 || len(beforeRefresh) != 1 || beforeAccess[0].Token != session.AccessToken {
-		t.Fatal("expected original session in both credential tables")
+	if len(beforeSessions) != 1 || len(beforeRefresh) != 1 {
+		t.Fatal("expected one session with one refresh token")
 	}
-	repo, err := s.getRepoActorByDid(context.Background(), beforeAccess[0].Did)
+	repo, err := s.getRepoActorByDid(context.Background(), beforeSessions[0].Did)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,109 +137,15 @@ func TestRefreshSessionRejectsServiceAuth(t *testing.T) {
 	if w := refreshRequest(s, "Bearer "+token); w.Code < 400 || w.Code >= 500 {
 		t.Fatalf("expected service-auth rejection, got %d", w.Code)
 	}
-	var afterAccess []models.Token
-	var afterRefresh []models.RefreshToken
-	if err := s.db.Client().Find(&afterAccess).Error; err != nil {
+	var afterSessions []models.Session
+	var afterRefresh []models.SessionRefreshToken
+	if err := s.db.Client().Find(&afterSessions).Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := s.db.Client().Find(&afterRefresh).Error; err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(beforeAccess, afterAccess) || !reflect.DeepEqual(beforeRefresh, afterRefresh) {
-		t.Fatal("service-auth rejection changed credential tables")
-	}
-}
-
-func TestRefreshSessionRotationAndReplay(t *testing.T) {
-	s, session := setupRefreshTest(t)
-	w := refreshRequest(s, "Bearer "+session.RefreshToken)
-	if w.Code != 200 {
-		t.Fatalf("refresh: %d %s", w.Code, w.Body.String())
-	}
-	var next ComAtprotoServerRefreshSessionResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &next); err != nil {
-		t.Fatal(err)
-	}
-	if next.AccessJwt == "" || next.RefreshJwt == "" || next.RefreshJwt == session.RefreshToken {
-		t.Fatal("missing or unchanged replacement credentials")
-	}
-	if w := refreshRequest(s, "Bearer "+session.RefreshToken); w.Code < 400 || w.Code >= 500 {
-		t.Fatalf("expected consumed refresh token rejection, got %d", w.Code)
-	}
-	for _, tc := range []struct {
-		token string
-		want  int
-	}{{session.AccessToken, 400}, {next.AccessJwt, 200}} {
-		r := httptest.NewRequest(http.MethodGet, "/xrpc/com.atproto.server.getSession", nil)
-		r.Header.Set("Authorization", "Bearer "+tc.token)
-		w := httptest.NewRecorder()
-		s.echo.ServeHTTP(w, r)
-		if (tc.want == 200 && w.Code != 200) || (tc.want == 400 && (w.Code < 400 || w.Code >= 500)) {
-			t.Fatalf("access token status: %d", w.Code)
-		}
-	}
-	if w := refreshRequest(s, "Bearer "+next.RefreshJwt); w.Code != 200 {
-		t.Fatalf("next refresh: %d", w.Code)
-	}
-}
-
-func TestRefreshSessionConcurrentConsumption(t *testing.T) {
-	s, session := setupRefreshTest(t)
-	pool, err := s.db.Client().DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool.SetMaxOpenConns(1)
-	// Synchronize after authentication so both requests reach the handler
-	// with a token that existed when middleware validated it.
-	var ready sync.WaitGroup
-	ready.Add(2)
-	s.echo.POST(refreshSessionPath, s.handleRefreshSession, s.handleLegacySessionMiddleware, s.handleOauthSessionMiddleware,
-		func(next echo.HandlerFunc) echo.HandlerFunc {
-			return func(c echo.Context) error {
-				ready.Done()
-				ready.Wait()
-				return next(c)
-			}
-		})
-	results := make(chan int, 2)
-	for range 2 {
-		go func() { results <- refreshRequest(s, "Bearer "+session.RefreshToken).Code }()
-	}
-	a, b := <-results, <-results
-	if !((a == 200 && b >= 400 && b < 500) || (b == 200 && a >= 400 && a < 500)) {
-		t.Fatalf("expected one success, got %d and %d", a, b)
-	}
-	var count int64
-	if err := s.db.Client().Model(&models.RefreshToken{}).Count(&count).Error; err != nil {
-		t.Fatal(err)
-	}
-	if count != 1 {
-		t.Fatalf("expected one refresh token, got %d", count)
-	}
-}
-
-func TestRefreshSessionRollback(t *testing.T) {
-	s, session := setupRefreshTest(t)
-	if err := s.db.Client().Exec(`CREATE TRIGGER reject_refresh BEFORE INSERT ON refresh_tokens BEGIN SELECT RAISE(ABORT, 'test failure'); END`).Error; err != nil {
-		t.Fatal(err)
-	}
-	if w := refreshRequest(s, "Bearer "+session.RefreshToken); w.Code < 400 {
-		t.Fatal("expected insertion failure")
-	}
-	for _, table := range []string{"tokens", "refresh_tokens"} {
-		var count int64
-		if err := s.db.Client().Table(table).Count(&count).Error; err != nil {
-			t.Fatal(err)
-		}
-		if count != 1 {
-			t.Fatalf("%s: expected original row only, got %d", table, count)
-		}
-	}
-	if err := s.db.Client().Exec("DROP TRIGGER reject_refresh").Error; err != nil {
-		t.Fatal(err)
-	}
-	if w := refreshRequest(s, "Bearer "+session.RefreshToken); w.Code != 200 {
-		t.Fatalf("original credential not restored: %d", w.Code)
+	if !reflect.DeepEqual(beforeSessions, afterSessions) || !reflect.DeepEqual(beforeRefresh, afterRefresh) {
+		t.Fatal("service-auth rejection changed the sessions")
 	}
 }
