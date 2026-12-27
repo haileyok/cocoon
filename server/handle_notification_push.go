@@ -70,8 +70,12 @@ func (s *Server) handlePushRegistration(e echo.Context) error {
 }
 
 // notificationTarget finds where to reach did's notification service. Our own
-// AppView has one, whether its DID document says so or not.
+// AppView has one, whether its DID document says so or not. See checkSigner for
+// whose requests go to none.
 func (s *Server) notificationTarget(e echo.Context, did string) (proxyTarget, error) {
+	if err := s.checkSigner(e); err != nil {
+		return proxyTarget{}, err
+	}
 	ctx := e.Request().Context()
 	if appView, _, _ := strings.Cut(s.config.FallbackProxy, "#"); did == appView {
 		return s.resolveConfigured(ctx, s.config.FallbackProxy)

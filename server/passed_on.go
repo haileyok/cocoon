@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 
+	"github.com/haileyok/cocoon/identity"
 	"github.com/haileyok/cocoon/internal/sqliteread"
 	"github.com/haileyok/cocoon/models"
 	"github.com/labstack/echo/v4"
@@ -13,12 +15,13 @@ import (
 
 // tokenSigner is what a service token needs of the account that it speaks for.
 type tokenSigner struct {
-	did string
-	key []byte // as in models.Repo's SigningKey
+	did         string
+	key         []byte // as in models.Repo's SigningKey
+	deactivated bool
 }
 
 func signerOf(r *models.RepoActor) tokenSigner {
-	return tokenSigner{did: r.Repo.Did, key: r.SigningKey}
+	return tokenSigner{did: r.Repo.Did, key: r.SigningKey, deactivated: r.Repo.Deactivated}
 }
 
 // passedOnAccount is the account of a request on proxyRoute, all that passing one
@@ -32,10 +35,10 @@ type passedOnAccount struct {
 }
 
 var (
-	passedOnBySessionQuery = sqliteread.NewQuery(`SELECT r.did, r.signing_key, r.agent, r.session_version FROM sessions s
+	passedOnBySessionQuery = sqliteread.NewQuery(`SELECT r.did, r.signing_key, r.deactivated, r.agent, r.session_version FROM sessions s
 		JOIN repos r ON r.did = s.did AND r.session_version = s.session_version
 		WHERE s.id = ? AND s.did = ?`)
-	passedOnByDidQuery = sqliteread.NewQuery("SELECT did, signing_key, agent, session_version FROM repos WHERE did = ?")
+	passedOnByDidQuery = sqliteread.NewQuery("SELECT did, signing_key, deactivated, agent, session_version FROM repos WHERE did = ?")
 )
 
 // readPassedOn returns the account of the one row that q returns and its session
@@ -49,9 +52,9 @@ func (s *Server) readPassedOn(ctx context.Context, q *sqliteread.Query, args ...
 	if !rows.Next() {
 		return nil, 0, gorm.ErrRecordNotFound
 	}
-	did, key := rows.String(), bytes.Clone(rows.Bytes())
+	did, key, deactivated := rows.String(), bytes.Clone(rows.Bytes()), rows.Bool()
 	agent := rows.Bool()
-	return &passedOnAccount{tokenSigner{did, key}, agent}, rows.Int(), nil
+	return &passedOnAccount{tokenSigner{did, key, deactivated}, agent}, rows.Int(), nil
 }
 
 // The account of an authenticated request, its "repo", is a *passedOnAccount on
@@ -102,6 +105,39 @@ func requestSigner(e echo.Context) (tokenSigner, bool) {
 		return a.tokenSigner, true
 	}
 	return tokenSigner{}, false
+}
+
+// checkSigner refuses to pass on a request of an account that has moved away: one
+// that is deactivated, and whose DID document names another key than ours. No
+// service takes the token that we would sign for it, but an app that is still
+// signed in here goes on asking.
+//
+// That an account is deactivated is not enough. The Bluesky app, for one,
+// unregisters from push notifications after it has deactivated an account. The
+// reference passes on the requests of either.
+//
+// This comes before the service is resolved, which may take a request to it.
+func (s *Server) checkSigner(e echo.Context) error {
+	signer, ok := requestSigner(e)
+	if !ok || !signer.deactivated {
+		return nil
+	}
+	// Apps send many requests at once, and one of them going away is not to
+	// fail the others.
+	ctx := context.WithoutCancel(e.Request().Context())
+	found, err, _ := s.signerDocs.Do(signer.did, func() (any, error) { return s.passport.FetchDoc(ctx, signer.did) })
+	if err != nil {
+		return nil // it may be ours still, and the service will look for itself
+	}
+	own, err := s.signingKeys.of(signer.did, signer.key)
+	if err != nil {
+		return err
+	}
+	named, err := identity.AtprotoSigningKey(signer.did, found.(*identity.DidDoc).VerificationMethods)
+	if err == nil && named.Equal(own.PublicKey()) {
+		return nil
+	}
+	return &proxyError{status: http.StatusUnauthorized, name: errAccountDeactivated.name, message: errAccountDeactivated.msg, cause: err}
 }
 
 // isAgentRequest is isAgentRepo for the account of a request.

@@ -80,17 +80,21 @@ func badProxyTarget(message string) *proxyError {
 }
 
 // proxyTargetFor returns the service a request for method goes to: the one its
-// atproto-proxy header names, or else the default.
-func (s *Server) proxyTargetFor(r *http.Request, method string) (proxyTarget, error) {
-	header := r.Header.Get("atproto-proxy")
+// atproto-proxy header names, or else the default. See checkSigner for whose
+// requests go to none.
+func (s *Server) proxyTargetFor(e echo.Context, method string) (proxyTarget, error) {
+	if err := s.checkSigner(e); err != nil {
+		return proxyTarget{}, err
+	}
+	ctx, header := e.Request().Context(), e.Request().Header.Get("atproto-proxy")
 	if header != "" && header != s.config.FallbackProxy {
-		return s.resolveProxyTarget(r.Context(), header)
+		return s.resolveProxyTarget(ctx, header)
 	}
 	service := cmp.Or(header, s.defaultService(method))
 	if service == "" {
 		return proxyTarget{}, badProxyTarget("No service configured for " + method)
 	}
-	return s.resolveConfigured(r.Context(), service)
+	return s.resolveConfigured(ctx, service)
 }
 
 // resolveConfigured is resolveProxyTarget for a service from the settings. The
@@ -183,7 +187,7 @@ func (s *Server) authorizeProxy(e echo.Context) (method string, target proxyTarg
 	if isProtectedMethod(method) {
 		return "", proxyTarget{}, false, xrpc.Fail(e, http.StatusBadRequest, "InvalidToken", "Bad token method")
 	}
-	target, err = s.proxyTargetFor(e.Request(), method)
+	target, err = s.proxyTargetFor(e, method)
 	if err != nil {
 		return "", proxyTarget{}, false, s.writeProxyError(e, err)
 	}

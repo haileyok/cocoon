@@ -33,7 +33,7 @@ func (s *Server) handleProxyBskyFeedGetFeed(e echo.Context) error {
 		return xrpc.InvalidRequest(e, "invalid feed: "+err.Error())
 	}
 
-	target, err := s.proxyTargetFor(e.Request(), method)
+	target, err := s.proxyTargetFor(e, method)
 	if err != nil {
 		return s.writeProxyError(e, err)
 	}
