@@ -40,12 +40,13 @@ func TestDisposable(t *testing.T) {
 			t.Errorf("%s passes", email)
 		}
 	}
-	for _, email := range []string{"a@example.com", "a@mailinator.example", "a@sub.mailinator.com", ""} {
+	for _, email := range []string{"a@example.com", "a@mailinator.example", "a@sub.mailinator.com", "a@xmail.com", ""} {
 		if Disposable(email) {
 			t.Errorf("%s is refused", email)
 		}
 	}
-	if n := len(disposable()); n != 3797 {
-		t.Errorf("%d domains, the reference has 3797", n)
+	// The reference has 3797, xmail.com among them.
+	if n := len(disposable()); n != 3796 {
+		t.Errorf("%d domains, want the reference's 3797 less xmail.com", n)
 	}
 }

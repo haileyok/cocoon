@@ -97,7 +97,8 @@ func utf16Length(s string) int {
 }
 
 // disposableText has one domain per line, from the list in
-// disposable-email-domains-js 1.5.0, which the reference uses (CC0).
+// disposable-email-domains-js 1.5.0, which the reference uses (CC0), less
+// xmail.com: it has permanent mailboxes, and later versions drop it.
 //
 //go:embed disposable.txt
 var disposableText string
