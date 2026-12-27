@@ -23,7 +23,8 @@ type fullPool struct {
 	*SQLitePool
 	delay atomic.Int64
 	sync  atomic.Int64
-	busy  atomic.Bool // a checkpoint is under way
+	began atomic.Int64 // commits, before the disk has to write anything for them
+	busy  atomic.Bool  // a checkpoint is under way
 
 	mu    sync.Mutex
 	modes []string
@@ -43,7 +44,11 @@ func openFull(t *testing.T, limit int) *fullPool {
 			t.Fatal(err)
 		}
 		_ = conns[i].Raw(func(c any) error {
-			c.(*sqlite3.SQLiteConn).RegisterCommitHook(func() int { time.Sleep(time.Duration(p.sync.Load())); return 0 })
+			c.(*sqlite3.SQLiteConn).RegisterCommitHook(func() int {
+				p.began.Add(1)
+				time.Sleep(time.Duration(p.sync.Load()))
+				return 0
+			})
 			return nil
 		})
 	}
@@ -282,7 +287,8 @@ func TestFullSlowDiskDoesNotStopWriters(t *testing.T) {
 	const perPage = 10 * time.Millisecond
 	p := openFull(t, limit)
 	p.longestStop = 60 * time.Millisecond
-	p.maxWait = limit * perPage // who waits for all of it fails, but not who waits for a slow sync of the real disk
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
 	copyWAL := p.copyWAL
 	var full, stops atomic.Int64 // checkpoints of a WAL that had started over
 	p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {
@@ -291,20 +297,25 @@ func TestFullSlowDiskDoesNotStopWriters(t *testing.T) {
 			if err != nil {
 				return 0, 0, err
 			}
+			stop := total-copied >= limit && conn != rowQuerier(p.DB)
 			if total-copied >= limit {
 				full.Add(1)
-				if conn != rowQuerier(p.DB) {
-					stops.Add(1)
-				}
 			}
+			if stop {
+				stops.Add(1)
+			}
+			// Nobody commits when a stop begins. How long a write takes wouldn't tell
+			// if one had to wait for all of it: a sync of the real disk can take as long.
+			began := p.began.Load()
 			time.Sleep(time.Duration(total-copied) * perPage)
+			if stop && p.began.Load() == began && ctx.Err() == nil {
+				t.Errorf("writers waited until all %d pages were copied", total-copied)
+			}
 		}
 		return copyWAL(ctx, conn, mode)
 	}
 	keepCheckpointed(t, p.SQLitePool, 50)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
 	var wg sync.WaitGroup
 	var writes, longest atomic.Int64
 	for range 4 {
