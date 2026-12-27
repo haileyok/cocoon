@@ -6,7 +6,12 @@ on:
     branches:
       - main
 
+env:
+  CGO_ENABLED: "1"
+  COCOON_TEST_POSTGRES_URL: postgres://cocoon:cocoon-test@localhost:5432/cocoon_test?sslmode=disable
+
 jobs:
+  # Everything but the tests of the server package.
   test:
     runs-on: ubuntu-latest
     services:
@@ -23,9 +28,6 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    env:
-      CGO_ENABLED: "1"
-      COCOON_TEST_POSTGRES_URL: postgres://cocoon:cocoon-test@localhost:5432/cocoon_test?sslmode=disable
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,8 +45,9 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        # The server package alone takes longer than go test's default of 10 minutes.
-        run: go test -race -timeout 60m ./...
+        run: |
+          packages=$(go list ./...)
+          go test -race -timeout 30m $(grep -vx 'github.com/haileyok/cocoon/server' <<<"$packages")
 
       - name: Check binary dependencies
         # The cocoon module's non-test packages must not link indigo or the
@@ -63,4 +66,42 @@ jobs:
 
       - name: Test compat module
         working-directory: compat
-        run: go test -race -timeout 60m ./...
+        run: go test -race -timeout 30m ./...
+
+  # The server package takes some 25 minutes, as its tests mostly run one after another. So
+  # each of these jobs runs a part of them. For more or fewer jobs only change the list.
+  server:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: cocoon
+          POSTGRES_PASSWORD: cocoon-test
+          POSTGRES_DB: cocoon_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cocoon -d cocoon_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            compat/go.sum
+
+      - name: Test
+        run: .github/test-part.sh ./server ${{ strategy.job-index }} ${{ strategy.job-total }}

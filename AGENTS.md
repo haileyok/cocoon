@@ -8,6 +8,7 @@ Guidance for working on cocoon, focused on how tests work here.
 make test          # go clean -testcache && go test -v ./...
 go test ./...      # quick, uses the test cache
 go test -race ./...# what CI runs
+.github/test-part.sh ./server 0 4  # the first of four parts of a package's tests
 ```
 
 Tests **require CGO and a C compiler.** The SQLite driver (`gorm.io/driver/sqlite`,
@@ -74,3 +75,6 @@ standing up your own database or echo context:
 
 `.github/workflows/go-test.yml` runs `go vet ./...` and `go test -race ./...` (CGO on)
 on every pull request and on pushes to `main`. Keep it green.
+
+The tests of `server` take most of the time, so four jobs share them
+(`.github/test-part.sh`). New tests are dealt out to them on their own.
