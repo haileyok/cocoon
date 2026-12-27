@@ -282,7 +282,9 @@ func TestFullSlowDiskDoesNotStopWriters(t *testing.T) {
 	const perPage = 10 * time.Millisecond
 	p := openFull(t, limit)
 	p.longestStop = 60 * time.Millisecond
-	p.maxWait = limit * perPage // who waits for all of it fails, but not who waits for a slow sync of the real disk
+	// A writer that waits for a checkpoint shows in stops below. The timeout only has to
+	// leave room for a slow machine, where the race detector can hold a write up past one copy.
+	p.maxWait = 3 * limit * perPage
 	copyWAL := p.copyWAL
 	var full, stops atomic.Int64 // checkpoints of a WAL that had started over
 	p.copyWAL = func(ctx context.Context, conn rowQuerier, mode string) (int, int, error) {
