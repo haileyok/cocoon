@@ -55,6 +55,7 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	sqlite3 "github.com/mattn/go-sqlite3"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -117,6 +118,8 @@ type Server struct {
 	// serviceAuthRefresh bounds forced DID refetches after a failed
 	// service-auth signature.
 	serviceAuthRefresh refreshLimiter
+	// signerDocs has checkSigner look an account up once for requests at once.
+	signerDocs singleflight.Group
 	// deleteAccountLimits counts deleteAccount calls per client /64 and /48.
 	deleteAccountLimits limitPool
 	// fetchLimits counts the documents of others that are fetched for requests

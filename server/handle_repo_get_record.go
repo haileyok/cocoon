@@ -89,7 +89,7 @@ func (s *Server) getRecordElsewhere(e echo.Context) error {
 	if s.config.FallbackProxy == "" {
 		return xrpc.InvalidRequest(e, "Could not locate record")
 	}
-	target, err := s.proxyTargetFor(e.Request(), method)
+	target, err := s.proxyTargetFor(e, method)
 	if err != nil {
 		return s.writeProxyError(e, err)
 	}
